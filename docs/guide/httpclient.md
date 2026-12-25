@@ -236,7 +236,8 @@ Set or left alone, and each on purpose:
   declares none. A content that ends inside its first piece, and the whole declared body written at once, go in
   one post, as a kept content does.
 - **A content that writes more or fewer octets than it declared** fails its request with an
-  `HttpRequestException`, as .NET's handler fails it; so does a content that throws, its exception inside.
+  `HttpRequestException`, as .NET's handler fails it. What a content throws comes out of the request as it does there: an
+  `IOException` and an `InvalidOperationException` inside an `HttpRequestException`, any other as it was thrown.
 - **`Expect: 100-continue`** (`request.Headers.ExpectContinue = true`): under `Workers` the head goes first and the
   body once the server's 100 came or `Expect100ContinueTimeout` passed, as .NET's handler sends it - and a content
   that writes itself is serialized only then. A server that answers first (a 413, say) gets no body, and the

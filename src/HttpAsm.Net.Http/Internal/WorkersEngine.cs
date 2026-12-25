@@ -428,8 +428,8 @@ internal sealed class WorkersEngine : IClientEngine
     /// says).</param>
     /// <returns>The response.</returns>
     /// <exception cref="ObjectDisposedException">The engine was disposed before the request was posted.</exception>
-    /// <exception cref="HttpRequestException">The content failed or broke its declared length, the library refused the
-    /// request, or head() failed it.</exception>
+    /// <exception cref="HttpRequestException">The content broke its declared length or failed (<see cref="RequestBody.ThrowFailure"/>:
+    /// what else it may have thrown comes out as it is), the library refused the request, or head() failed it.</exception>
     /// <exception cref="OperationCanceledException">The token was canceled.</exception>
     private async Task<HttpResponseMessage> SendWithBodyAsync(HttpRequestMessage request, Origin origin, RequestHop? hop, HttpContent content,
         CancellationToken cancellationToken)
@@ -455,8 +455,8 @@ internal sealed class WorkersEngine : IClientEngine
     /// serialization.</param>
     /// <returns>The response.</returns>
     /// <exception cref="ObjectDisposedException">The engine was disposed before the request was posted.</exception>
-    /// <exception cref="HttpRequestException">The library refused the request, head() failed it, or its content
-    /// failed or broke its declared length (the content's own exception inside, as .NET's handler reports it).</exception>
+    /// <exception cref="HttpRequestException">The library refused the request, head() failed it, or its content broke
+    /// its declared length or failed (<see cref="RequestBody.ThrowFailure"/>: what else it may have thrown comes out as it is).</exception>
     /// <exception cref="OperationCanceledException">The token was canceled.</exception>
     /// <remarks>
     /// The request's GC handle has three references here: the send's (until its task completed and its token's
@@ -498,9 +498,9 @@ internal sealed class WorkersEngine : IClientEngine
         catch (Exception) when (upload.ContentFailure is { } failure && !cancellationToken.IsCancellationRequested)
         {
             // The content failed or broke its declared length, and its writer ended the request in the worker: the
-            // content's failure is the request's, as .NET's handler reports it (HttpRequestException, the cause inside).
-            throw failure as HttpRequestException
-                  ?? new HttpRequestException($"HttpAsm's client engine: the request's content failed: {failure.Message}", failure);
+            // content's failure is the request's. (Until 2026-12-25 whatever it was went into an HttpRequestException.)
+            RequestBody.ThrowFailure(failure);
+            throw;                                                      // (never reached: the compiler does not read [DoesNotReturn])
         }
         catch (HttpRequestException) when (pending.GoesLower)
         {

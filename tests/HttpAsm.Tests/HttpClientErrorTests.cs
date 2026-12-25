@@ -161,6 +161,70 @@ public sealed class HttpClientErrorTests
         return uri;
     }
 
+    /// <summary>
+    /// What a content throws while it writes itself, a program that knows its content catches around its request: it comes out as under .NET's handler, whether the content had written something before or not. An I/O
+    /// failure, and a content that is in no state to be read, stand inside an HttpRequestException; anything else comes as it was thrown, a cancellation of the content's own too. (Until 2026-12-25 the workers' engine
+    /// put all of them into one.)
+    /// </summary>
+    /// <param name="type">What the content throws.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(typeof(IOException))]
+    [InlineData(typeof(InvalidOperationException))]
+    [InlineData(typeof(ObjectDisposedException))]
+    [InlineData(typeof(HttpRequestException))]
+    [InlineData(typeof(InvalidDataException))]
+    [InlineData(typeof(ArgumentException))]
+    [InlineData(typeof(TimeoutException))]
+    [InlineData(typeof(OperationCanceledException))]
+    public async Task TellsWhatAContentThrew(Type type)
+    {
+        Platform.RequireLinuxX64();
+        foreach (int before in new[] { 0, 10, 300_000 })
+        {
+            var told = new List<string>();
+            foreach (SideBySideHandler which in SideBySide.Every)
+            {
+                using RawUpstream server = new((socket, _) =>
+                {
+                    if (RawUpstream.TryReadHead(socket, out string _, out List<byte> _))
+                    {
+                        RawUpstream.WaitForClose(socket);                       // (a request that fails has no answer)
+                    }
+                });
+                using HttpClient client = SideBySide.Client(which);
+                Exception? failure = await Record.ExceptionAsync(() => client.PostAsync($"http://127.0.0.1:{server.Port}/", new Throwing(type, before), TestContext.Current.CancellationToken));
+                told.Add(failure is null ? "nothing" : $"{SideBySide.Describe(failure)}, inside {failure.InnerException?.GetType().Name ?? "nothing"}");
+            }
+
+            Assert.Equal((before, told[0], told[0]), (before, told[1], told[2]));
+        }
+    }
+
+    /// <summary>A content that writes some octets and then throws.</summary>
+    /// <param name="type">What: an exception with a constructor that takes a text.</param>
+    /// <param name="before">How many octets come before it.</param>
+    private sealed class Throwing(Type type, int before) : HttpContent
+    {
+        /// <inheritdoc/>
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            if (before > 0)
+            {
+                await stream.WriteAsync(new byte[before], TestContext.Current.CancellationToken);
+            }
+
+            throw (Exception)Activator.CreateInstance(type, "the content's own words")!;
+        }
+
+        /// <inheritdoc/>
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+
     /// <summary>A server that says of a request each time that it did not process it (HTTP/2's REFUSED_STREAM, or a GOAWAY that takes no stream) is asked three times more, by .NET's handler and by
     /// ours; then the request fails, with the same kind.</summary>
     /// <param name="goAway">The server answers with GOAWAY rather than with RST_STREAM.</param>
