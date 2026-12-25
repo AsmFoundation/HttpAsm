@@ -353,10 +353,7 @@ ha_tunnel_create:
     xor     edx, edx
     div     ecx                             ; eax = the digit, edx = the rest
     or      r8d, eax
-    jnz     .put
-    cmp     ecx, 1
-    jne     .put_not                        ; (a leading zero; the last digit goes whatever it is, though no port is 0)
-.put:
+    jz      .put_not                        ; a leading zero (the last digit is none: create took no port 0)
     add     al, '0'
     stosb
     mov     r8d, 1
@@ -1021,8 +1018,8 @@ ha_tunnel_over:
 
 ; -----------------------------------------------------------------------------
 ; ha_tunnel_drop: a dial's block goes, its message wiped: the tunnel is open, or the connection closes (up_close) - and on_tunnel, when
-;   it was asked anything, hears that no tunnel came of it. None: nothing.
-;   In: rdi = conn. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+;   it was asked anything, hears that no tunnel came of it.
+;   In: rdi = conn, which has a block (upx.tunnel: both callers know). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_tunnel_drop:function hidden (ha_tunnel_drop.end - ha_tunnel_drop)
 align 16
@@ -1032,15 +1029,12 @@ ha_tunnel_drop:
     sub     rsp, 8                          ; two pushes + 8: aligned for the calls
     mov     rbx, rdi
     mov     r12, [rbx + UPX + upx.tunnel]
-    test    r12, r12
-    jz      .out
     mov     qword [rbx + UPX + upx.tunnel], 0
     xor     ecx, ecx
     call    tunnel_told                     ; (an open tunnel's was told by its answer)
     call    tunnel_unsaid
     mov     rdi, r12
     call    free wrt ..plt
-.out:
     add     rsp, 8
     pop     r12
     pop     rbx

@@ -1,0 +1,17 @@
+ HTTP/1.1 407 N$
+Connection: close
+Content-Length: 0
+
+þHTTP/1.1 407 No
+Ch: 1
+
+þHTTP/1.1 407 No
+Connection: cl¤oŠšòõCottent-Length: 0
+
+þHTTP/1.1 407 No
+Connectionz: close
+Content-Length: 0
+
+þHTength: 0
+
+þ

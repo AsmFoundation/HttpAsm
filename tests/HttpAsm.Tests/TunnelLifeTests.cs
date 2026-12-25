@@ -15,7 +15,7 @@ namespace HttpAsm.Tests;
 public sealed class TunnelLifeTests
 {
     /// <summary>Linux's errno's, less their sign.</summary>
-    private const int Econnrefused = 111, Econnreset = 104, Ecanceled = 125;
+    private const int Econnrefused = 111, Econnreset = 104, Ecanceled = 125, Eproto = 71;
 
     /// <summary>What a 200 to CONNECT looks like.</summary>
     private const string Opens = "HTTP/1.1 200 Connection established\r\n\r\n";
@@ -184,6 +184,36 @@ public sealed class TunnelLifeTests
 
         Assert.Empty(upstream.Failures);
         Assert.Equal(1, proxy.Connections);
+        proxy.AssertNoFailures();
+    }
+
+    /// <summary>An origin that speaks no HTTP/2, though its member does, and speaks first: what lies behind the grant is no SETTINGS frame, and ends the connection with a GOAWAY.
+    /// The proxy did its part, so the request hears of a broken protocol as it would without one.</summary>
+    /// <param name="http1">What it says: an answer of HTTP/1.1's, whose first octets make a frame of 4.7 million octets; or a PING, a frame of HTTP/2's before its time.</param>
+    /// <param name="code">The code of the GOAWAY.</param>
+    [Theory]
+    [InlineData(true, H2Peer.FrameSizeError)]
+    [InlineData(false, H2Peer.ProtocolError)]
+    public void RefusesWhatIsNoHttp2BehindTheGrant(bool http1, uint code)
+    {
+        Platform.RequireLinuxX64();
+        byte[] behind = http1 ? "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"u8.ToArray() : H2Peer.Frame(H2Peer.Ping, 0, 0, new byte[8]);
+        var codes = new ConcurrentQueue<uint>();
+        using var proxy = new ScriptedProxy(hop =>
+        {
+            hop.ReadHead();
+            hop.Send([.. Encoding.Latin1.GetBytes(Opens), .. behind]);
+            using var peer = new H2Peer(hop.Socket);
+            peer.ReadPreface();
+            codes.Enqueue(peer.ExpectGoAway());
+        });
+        using var upstream = new TunnelUpstream { Proxies = [proxy.Port], Member = UpstreamAbi.MemberH2c }.Open();
+        using var engine = new H2Engine();
+        H2Call call = engine.Send(upstream.Pointer, "GET", "/");
+        call.Wait();
+        Assert.Equal(-Eproto, call.Error);
+        Assert.True(SpinWait.SpinUntil(() => !codes.IsEmpty, TunnelAbi.Patience), "no GOAWAY came");
+        Assert.Equal([code], codes);
         proxy.AssertNoFailures();
     }
 
@@ -786,6 +816,124 @@ public sealed class TunnelLifeTests
     }
 
     /// <summary>
+    /// A dial beside a connection that is full already, refused over a connection that its proxy closes: what it is moves to a new one, and there it stands where it stood among its
+    /// member's connections, behind the full one. So a third request finds it, and a fourth the first once that is free again, with no dial more.
+    /// </summary>
+    [Fact]
+    public void MovesADialBesideAnotherConnection()
+    {
+        Platform.RequireLinuxX64();
+        using var free = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, index) =>
+        {
+            peer.Handshake((3, 1));                                                     // SETTINGS_MAX_CONCURRENT_STREAMS 1
+            while (peer.ReadRequest() is { } r)
+            {
+                if (r.Pseudo(":path") == "/0")
+                {
+                    free.Wait(TunnelAbi.Patience);
+                }
+
+                peer.Respond(r.Stream, 200, Encoding.Latin1.GetBytes($"{index} {r.Pseudo(":path")}"));
+            }
+        });
+        using var proxy = new ScriptedProxy(hop =>
+        {
+            hop.ReadHead();
+            if (hop.Number == 2)
+            {
+                hop.Send("HTTP/1.1 407 No\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                return;
+            }
+
+            hop.Send(Opens);
+            hop.Relay(origin.Port);
+        });
+        using var engine = new H2Engine();
+        using var upstream = new TunnelUpstream
+        {
+            Proxies = [proxy.Port], Member = UpstreamAbi.MemberH2c, Change = o => o with { Flags = UpstreamAbi.FailFast | UpstreamAbi.MultipleHttp2Connections },
+            OnTunnel = ask => ask.Status == 0 ? 0 : TunnelUpstream.Authorize(engine.Server, ask.Tunnel, "Again") == 0 ? 1 : 0,
+        }.Open();
+        H2Call first = engine.Send(upstream.Pointer, "GET", "/0");
+        Assert.True(SpinWait.SpinUntil(() => origin.Connections == 1, TunnelAbi.Patience));
+        Pause.AtLeast(100);                                                             // (its SETTINGS came)
+        foreach (string target in new[] { "/1", "/2" })
+        {
+            H2Call second = engine.Send(upstream.Pointer, "GET", target);
+            second.Wait();
+            Assert.Equal((0, $"2 {target}"), (second.Error, second.BodyText));
+        }
+
+        free.Set();
+        first.Wait();
+        H2Call last = engine.Send(upstream.Pointer, "GET", "/3");
+        last.Wait();
+        Assert.Equal((0, "1 /0", 0, "1 /3"), (first.Error, first.BodyText, last.Error, last.BodyText));
+        Assert.Equal((3, 2), (proxy.Connections, origin.Connections));
+        Assert.Empty(upstream.Failures);
+        proxy.AssertNoFailures();
+        origin.AssertNoFailures();
+    }
+
+    /// <summary>
+    /// A dial that lasts longer than its connection may live (HTTPASM_UPSTREAM's lifetime_ms, 1 ms here): the next request has it leave its member's list and dials one of its own, while the first
+    /// waits for on_tunnel's answer. That dial goes on over a new connection all the same, for the request that waits on it; and so does the second's.
+    /// </summary>
+    [Fact]
+    public void MovesADialPastItsLifetime()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new EchoOrigin(Spoken.Http2);
+        using var proxy = new ScriptedProxy(hop =>
+        {
+            if (hop.ReadHead()!.Contains("Proxy-Authorization: Again", StringComparison.Ordinal))
+            {
+                hop.Send(Opens);
+                hop.Relay(origin.Port);
+                return;
+            }
+
+            hop.Send("HTTP/1.1 407 No\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        });
+        var waiting = new ConcurrentQueue<ulong>();
+        using var engine = new H2Engine();
+        using var upstream = new TunnelUpstream
+        {
+            Proxies = [proxy.Port], Member = origin.Member, Change = o => o with { LifetimeMs = 1 },
+            OnTunnel = ask =>
+            {
+                if (ask.Status == 0)
+                {
+                    return 0;
+                }
+
+                waiting.Enqueue(ask.Tunnel);
+                return 1;                                                               // (its answer comes below, once both dials wait for one)
+            },
+        }.Open();
+        var calls = new H2Call[2];
+        for (int i = 0; i < calls.Length; i++)
+        {
+            calls[i] = engine.Send(upstream.Pointer, "GET", $"/{i}");
+            Assert.True(SpinWait.SpinUntil(() => waiting.Count == i + 1, TunnelAbi.Patience), $"dial {i} was not refused");
+            Pause.AtLeast(10);
+        }
+
+        Assert.All(waiting, tunnel => Assert.Equal(0, TunnelUpstream.Authorize(engine.Server, tunnel, "Again")));
+        for (int i = 0; i < calls.Length; i++)
+        {
+            calls[i].Wait();
+            Assert.Equal((0, origin.Echo("GET", $"/{i}")), (calls[i].Error, calls[i].BodyText));
+        }
+
+        Assert.Equal((4, 2), (proxy.Connections, origin.Connections));
+        Assert.Empty(upstream.Failures);
+        proxy.AssertNoFailures();
+        origin.AssertNoFailures();
+    }
+
+    /// <summary>
     /// A request that went to the origin once and goes again, and whose second tunnel the proxy refuses: it hears of that way, with HTTPASM_ERROR_PROXY in the code, though the
     /// origin has seen it. What the bit promises holds - it may go another way, whatever its method -, for the client sent it again by no other right: the origin said that it had not
     /// processed it (a POST behind GOAWAY's last stream, RFC 9113 8.7), or the method may be repeated (a GET whose kept connection closed before any answer, RFC 9110 9.2.2).
@@ -937,6 +1085,73 @@ public sealed class TunnelLifeTests
         Assert.Equal(0, kernel.Asked);
         proxy.AssertNoFailures();
         origin.AssertNoFailures();
+    }
+
+    /// <summary>
+    /// An origin that answers before it acknowledged our SETTINGS - it owes that "as soon as possible" (RFC 9113 6.5.3), and no sooner - is as far as they have been on their way when the first credit is
+    /// due: far when its answer took 30 ms, next door when it is there at once. At once is right behind the grant here, so that no thread's delay stands between: the client reads it after it has
+    /// opened its first stream.
+    /// </summary>
+    /// <param name="far">Whether the answer takes its time.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TakesSettingsOnTheirWayForTheDistance(bool far)
+    {
+        Platform.RequireLinuxX64();
+        const uint first = 1 << 16, wide = 1 << 20;
+        var grants = new ConcurrentQueue<uint>();
+        using var proxy = new ScriptedProxy(hop =>
+        {
+            hop.ReadHead();
+            using var peer = new H2Peer(hop.Socket);
+            byte[] grant = [.. Encoding.Latin1.GetBytes(Opens), .. H2Peer.Frame(H2Peer.Settings, 0, 0, [])];
+            byte[] answer =
+            [
+                .. H2Peer.Frame(H2Peer.Headers, H2Peer.EndHeaders, 1, peer.Block((":status", "200"), ("content-length", "200000"))),
+                .. H2Peer.Frame(H2Peer.Data, 0, 1, new byte[16_384]), .. H2Peer.Frame(H2Peer.Data, 0, 1, new byte[16_384]),
+            ];
+            hop.Send(far ? grant : [.. grant, .. answer]);
+            peer.ReadPreface();
+            H2Frame frame;
+            do
+            {
+                frame = peer.NextFrame();                                               // (read, and never acknowledged)
+            }
+            while (frame.Type != H2Peer.Headers);
+            if (far)
+            {
+                Pause.AtLeast(30);
+                hop.Send(answer);
+            }
+
+            do
+            {
+                frame = peer.NextFrame();
+            }
+            while (frame.Type != H2Peer.WindowUpdate || frame.Stream != 1);
+            grants.Enqueue(System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(frame.Payload));
+        });
+        using var kernel = new KernelRoundTrip(far ? 5 : 1_000_000);                    // (what the kernel says of the proxy: the opposite of the truth)
+        using StreamEngine engine = kernel.Run(() => new StreamEngine(workers: 1));
+        uint expected = far ? (first / 4) + wide - first : first / 4;
+        for (int attempt = 1; ; attempt++)
+        {
+            using var upstream = new TunnelUpstream { Proxies = [proxy.Port], Member = UpstreamAbi.MemberH2c }.Open();
+            StreamCall call = engine.Post(upstream.Pointer, "/", pull: false);
+            Assert.True(call.WaitEnd() < 0, "an answer cut short was whole");
+            Assert.True(SpinWait.SpinUntil(() => grants.Count == attempt, TunnelAbi.Patience));
+            if (grants.Last() == expected)
+            {
+                break;
+            }
+
+            // (a busy machine may stop the worker for a millisecond between its SETTINGS and what lies behind the grant; not twenty times in a row)
+            Assert.True(!far && attempt < 20, $"attempt {attempt}: {grants.Last()}, not {expected}");
+        }
+
+        Assert.Equal(0, kernel.Asked);
+        proxy.AssertNoFailures();
     }
 
     // ---- a request to a proxy that reads it, from everywhere one can come -------------------------------------------------------------

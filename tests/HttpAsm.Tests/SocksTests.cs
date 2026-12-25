@@ -70,6 +70,9 @@ public sealed class SocksTests
             }
         }
 
+        /// <summary>Takes the host's length away, its pointer staying: a name of no octets, as an empty string is one.</summary>
+        public void Empty() => At->HostLength = 0;
+
         /// <summary>The message that is due, written into exactly its own room.</summary>
         /// <returns>The message; empty when none is due; null when it is refused.</returns>
         /// <exception cref="Xunit.Sdk.XunitException">One octet of room less is not refused, or moves the state; or with room to spare
@@ -460,7 +463,7 @@ public sealed class SocksTests
     }
 
     /// <summary>The lengths at their bounds: 255 octets of a name, a user and a password are taken, 256 are not; a length without its
-    /// pointer is refused, never followed.</summary>
+    /// pointer is refused, never followed, and so is a host's pointer without a length.</summary>
     [Fact]
     public void CountsInOneOctet()
     {
@@ -479,6 +482,13 @@ public sealed class SocksTests
         {
             using var socks = new Handshake(TunnelAbi.Socks5, Octets("host"), 80, Octets("user"), Octets("password"));
             socks.Forget(missing);
+            Assert.Null(socks.Write());
+        }
+
+        foreach (byte version in new[] { TunnelAbi.Socks4, TunnelAbi.Socks4A, TunnelAbi.Socks5 })
+        {
+            using var socks = new Handshake(version, Octets("192.0.2.1"), 80, [], []);
+            socks.Empty();
             Assert.Null(socks.Write());
         }
     }

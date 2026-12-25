@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -15,7 +16,7 @@ namespace HttpAsm.Tests;
 public sealed class TunnelTests
 {
     /// <summary>Linux's errno's, as a request hears them behind HTTPASM_ERROR_PROXY.</summary>
-    private const int Econnrefused = 111, Etimedout = 110, Econnreset = 104, Eproto = 71;
+    private const int Econnrefused = 111, Etimedout = 110, Econnreset = 104, Enetunreach = 101, Eproto = 71;
 
     /// <summary>The structure's size as the library reports it, and the options' with it: a mirror that lags would have create refuse
     /// everything.</summary>
@@ -444,7 +445,8 @@ public sealed class TunnelTests
         Assert.Empty(upstream.Failures);
     }
 
-    /// <summary>A proxy that is not there, and one that says nothing: the connect's own error, and the window's end, each the proxy's. The
+    /// <summary>A proxy that is not there, one at an address to which nothing can connect (224.0.0.1, a multicast one: connect refuses it at once, before any packet
+    /// leaves), and one that says nothing: the connect's own errors, and the window's end, each the proxy's. The
     /// window is one for the whole way: the TCP connect took none of it here, and it ends all the same.</summary>
     /// <param name="kind">The proxy's kind.</param>
     [Theory]
@@ -461,12 +463,59 @@ public sealed class TunnelTests
         refused.Wait();
         Assert.Equal(-(TunnelAbi.Error + Econnrefused), refused.Error);
 
+        using var nowhere = new TunnelUpstream { Kind = kind, Host = "192.0.2.1", Address = IPAddress.Parse("224.0.0.1"), Proxies = [80] }.Open();
+        H2Call atOnce = engine.Send(nowhere.Pointer, "GET", "/");
+        atOnce.Wait();
+        Assert.Equal(-(TunnelAbi.Error + Enetunreach), atOnce.Error);
+
         using var quiet = new TunnelUpstream { Kind = kind, Host = "192.0.2.1", Proxies = [silent.Port], Change = o => o with { ConnectTimeoutMs = 300 } }.Open();
         long from = Environment.TickCount64;
         H2Call late = engine.Send(quiet.Pointer, "GET", "/");
         late.Wait();
         Assert.Equal(-(TunnelAbi.Error + Etimedout), late.Error);
         Assert.InRange(Environment.TickCount64 - from, 250, TunnelAbi.Patience);
+    }
+
+    /// <summary>A proxy whose machine takes no connection (a listener whose accept queue, of one, is full: later SYNs are dropped): the window ends while the connect is still on
+    /// its way, and that is the proxy's as well.</summary>
+    [Fact]
+    public void TellsAProxyThatTakesNoConnection()
+    {
+        Platform.RequireLinuxX64();
+        using var full = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        full.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        full.Listen(0);
+        using var filler = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        filler.Connect(full.LocalEndPoint!);
+        using var engine = new H2Engine();
+        using var upstream = new TunnelUpstream { Proxies = [((IPEndPoint)full.LocalEndPoint!).Port], Change = o => o with { ConnectTimeoutMs = 300 } }.Open();
+        H2Call late = engine.Send(upstream.Pointer, "GET", "/");
+        late.Wait();
+        Assert.Equal(-(TunnelAbi.Error + Etimedout), late.Error);
+    }
+
+    /// <summary>A proxy whose TLS chooses another protocol that the caller's own configuration offered: HTTP/1.1 is all that is spoken with a proxy, so the dial ends there,
+    /// and nothing was said to this one.</summary>
+    /// <param name="chosen">What it chooses: a name as long as HTTP/1.1's, and a shorter one.</param>
+    [Theory]
+    [InlineData("http/1.0")]
+    [InlineData("spdy/3")]
+    public void SpeaksHttp11AloneWithAProxy(string chosen)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        var heard = new System.Collections.Concurrent.ConcurrentQueue<int>();
+        using var proxy = new ScriptedProxy(hop => heard.Enqueue(hop.ReadToEnd()), pki.Server) { Alpn = [new SslApplicationProtocol(chosen)] };
+        using var offered = new HttpsClientConfig([chosen, "http/1.1"]);
+        using var upstream = new TunnelUpstream { Proxies = [proxy.Port], ProxyTls = offered }.Open();
+        using var engine = new H2Engine();
+        H2Call call = engine.Send(upstream.Pointer, "GET", "/");
+        call.Wait();
+        Assert.Equal(-(TunnelAbi.Error + Eproto), call.Error);
+        Assert.True(SpinWait.SpinUntil(() => !heard.IsEmpty, TunnelAbi.Patience), "the connection did not end");
+        Assert.Equal([chosen], proxy.Protocols);
+        Assert.Equal([0], heard);
+        proxy.AssertNoFailures();
     }
 
     /// <summary>In the open tunnel a failure is the origin's, told as without a proxy: a TLS handshake that never ends, one that is cut short,

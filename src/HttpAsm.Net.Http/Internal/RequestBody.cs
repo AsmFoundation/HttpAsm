@@ -1,5 +1,7 @@
 using System.Buffers;
+using System.Diagnostics.CodeAnalysis;
 using System.Net.Http;
+using System.Runtime.ExceptionServices;
 
 namespace HttpAsm.Net.Http.Internal;
 
@@ -81,10 +83,25 @@ internal sealed class RequestBody : Stream
         {
             // The array would otherwise stay rented: nobody else holds the body.
             body.Dispose();
-            if (e is InvalidOperationException or IOException)
-                throw new HttpRequestException($"The request's content failed: {e.Message}", e);
+            ThrowFailure(e);
             throw;
         }
+    }
+
+    /// <summary>
+    /// (C5) Throws what a request throws whose content failed while it wrote itself, as .NET's handler tells it (its MapSendException): a content that is in no state to be read, inside an
+    /// <see cref="HttpRequestException"/>; anything else as the content threw it, for a program may have an exception of its own there and catch it around its request.
+    /// </summary>
+    /// <param name="failure">What the content threw. Never a bare <see cref="IOException"/>: every content is asked through <see cref="HttpContent.CopyToAsync(Stream, CancellationToken)"/>, which has put an I/O failure, and a stream
+    /// that was disposed, inside an <see cref="HttpRequestException"/> before it comes here.</param>
+    /// <exception cref="HttpRequestException"><paramref name="failure"/> is an <see cref="InvalidOperationException"/>, which it has inside; or one itself.</exception>
+    /// <exception cref="Exception"><paramref name="failure"/>, with the stack it was thrown with.</exception>
+    [DoesNotReturn]
+    internal static void ThrowFailure(Exception failure)
+    {
+        if (failure is InvalidOperationException)
+            throw new HttpRequestException($"The request's content failed: {failure.Message}", failure);
+        ExceptionDispatchInfo.Throw(failure);
     }
 
     /// <summary>

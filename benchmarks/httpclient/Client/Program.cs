@@ -140,11 +140,12 @@ if (http3 && kind == "sockets" && !(OperatingSystem.IsLinux() && QuicConnection.
 // (C5) What lies above the connection, set alike for both handlers, so that neither does work the other is spared. HTTPCLIENT_BENCH_DECOMPRESS=1: every
 // content coding undone; =default: so too, but by HttpAsmHandler's rule while nobody set its option, which asks for the codings in the request's head and
 // leaves its message alone (.NET's handler has no such rule: it is set as for 1). HTTPCLIENT_BENCH_CREDENTIALS=1: a user and a password for any server, sent ahead once a place asked for them
-// (PreAuthenticate). HTTPCLIENT_BENCH_PROXY=<uri>: every request through that proxy; without it neither handler asks the system for one.
+// (PreAuthenticate); =asked: not sent ahead, so that each request is refused first. HTTPCLIENT_BENCH_PROXY=<uri>: every request through that proxy; without it neither handler asks the system for one.
 // Redirects are followed and cookies kept by both handlers' defaults.
 var decompressByDefault = Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_DECOMPRESS") == "default";
 var decompress = decompressByDefault || Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_DECOMPRESS") == "1";
-var credentials = Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_CREDENTIALS") == "1" ? new NetworkCredential("bench", "a password of some length") : null;
+var ahead = Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_CREDENTIALS") == "1";
+var credentials = ahead || Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_CREDENTIALS") == "asked" ? new NetworkCredential("bench", "a password of some length") : null;
 var proxy = Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_PROXY") is { Length: > 0 } p ? new WebProxy(p) : null;
 
 long requests = 0, octets = 0, failures = 0;
@@ -221,7 +222,7 @@ switch (kind)
 SocketsHttpHandler Above(SocketsHttpHandler handler)
 {
     handler.AutomaticDecompression = decompress ? DecompressionMethods.All : DecompressionMethods.None;
-    (handler.Credentials, handler.PreAuthenticate) = (credentials, credentials is not null);
+    (handler.Credentials, handler.PreAuthenticate) = (credentials, ahead);
     (handler.Proxy, handler.UseProxy) = (proxy, proxy is not null);
     return handler;
 }
@@ -229,7 +230,7 @@ HttpAsmClientOptions AboveOurs(HttpAsmClientOptions options)
 {
     if (!decompressByDefault)
         options.Decompression = decompress ? DecompressionMethods.All : DecompressionMethods.None;
-    (options.Credentials, options.PreAuthenticate) = (credentials, credentials is not null);
+    (options.Credentials, options.PreAuthenticate) = (credentials, ahead);
     options.Proxy = proxy;
     return options;
 }

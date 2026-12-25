@@ -53,7 +53,7 @@ closes with it; the server may have the request all the same.
 With `HttpAsmClientEngine.Blocking` a request that had begun ended with its answer or not at all: neither its token nor `HttpClient.Timeout` reached it, and a server that never answered
 held the request, a thread of the pool and one of the origin's connections. Both end it at once now, wherever it waits. Not released yet.
 
-### Fixed: where `HttpAsmHandler` differed from .NET's handler without a reason (2026-12-24)
+### Fixed: where `HttpAsmHandler` differed from .NET's handler without a reason (2026-12-25)
 
 - A request whose token was cancelled before it was sent is not sent. The workers engine had sent it, and only the wait for its answer ended.
 - An answer without a Content-Length shows none. One of our own making had stood beside the server's `Transfer-Encoding: chunked`.
@@ -61,7 +61,12 @@ held the request, a thread of the pool and one of the origin's connections. Both
 - `HttpRequestException.HttpRequestError` says what failed (the name, the connection, TLS, a cut or a broken answer), with .NET's own exception inside; it had been `Unknown` for all of them.
 - A copy of a content to a stream of the program's writes what came as it comes. It had gathered a megabyte first, so an event stream passed on stood still.
 - A `User-Agent` of several products, as .NET's typed `UserAgent` property holds it, goes out with spaces between them. It had gone out with commas, "a/1, (b), c/2".
-- A host name longer than any name is fails its request with an `HttpRequestException`. The resolver's `ArgumentOutOfRangeException` had come out. Not released yet.
+- A host name longer than any name is fails its request with an `HttpRequestException`. The resolver's `ArgumentOutOfRangeException` had come out.
+- A content of no octets goes with its length, whatever the method (an empty `StringContent` with a DELETE), and a request without content says `Content-Length: 0` where HTTP itself does not define its method
+  (`PROPFIND`, `QUERY`, one of the program's own): a server that wants a length answers 411 to one without. It had been said of POST, PUT and PATCH alone. In the C ABI a caller says so with
+  `HTTPASM_REQUEST_CONTENT_LENGTH` in the request's flags, to `httpasm_client_send` and to the upstream's posts.
+- What a request's content throws while it writes itself comes out as it was thrown, but for an `IOException` and an `InvalidOperationException`, which stand inside an `HttpRequestException`. The workers engine had put
+  everything into one, so a program's own exception was not caught where it had been. Not released yet.
 
 ### Changed: a blocking client says when nothing was sent (2026-12-25)
 

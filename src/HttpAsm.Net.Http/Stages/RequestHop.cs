@@ -86,7 +86,8 @@ internal sealed class RequestHop : IDisposable
     /// <summary>
     /// The engine begins a sending: what the last answer left is over - a connection that nobody claimed goes back to its pool -, and the connection that this one names is the engine's.
     /// </summary>
-    /// <returns>The connection to go over, or null for any. The engine calls <see cref="KeptConnection.Take"/> once the request is on it, and <see cref="KeptConnection.Release"/> however the sending ended.</returns>
+    /// <returns>The connection to go over, or null for any. The engine calls <see cref="KeptConnection.Take"/> once the request is on it, and <see cref="KeptConnection.Close"/> however the sending ended: where the request never came to be on
+    /// it - cancelled, or its content failed -, its server may be waiting for that message, and nobody else's may come instead.</returns>
     internal KeptConnection? Begin()
     {
         Kept?.Release();

@@ -186,7 +186,7 @@ internal static partial class AuthenticationHelper
     {
         var scheme = challenge.AuthenticationType;
         var held = response;
-        // Whether the server has said something on the connection that waits, and hears nothing of it yet.
+        // Whether the server waits for something of ours on the connection that is kept: it said something and heard nothing of it, or our message is on its way.
         var owed = false;
         try
         {
@@ -225,6 +225,7 @@ internal static partial class AuthenticationHelper
                     throw new HttpRequestException(HttpRequestError.UserAuthenticationError,
                         $"The server closed its connection in the middle of {NameOf(scheme)}, which authenticates a connection in several messages: they cannot go on over another one.");
 
+                owed = true;
                 try
                 {
                     response = await InnerSendAsync(request, hop, async, inner, cancellationToken).ConfigureAwait(false);

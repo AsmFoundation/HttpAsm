@@ -333,6 +333,12 @@ scenario_args() {
     redirect) echo "/hop/1 32 128" ;;
     cookie) echo "/cookie 32 128" ;;
     private) echo "/private 32 128 0 keep 0 0 bytes none credentials" ;;
+    # digest: the same by Digest, which .NET's handler never sends ahead. -asked: PreAuthenticate off, so that both handlers have each request refused
+    # first. unasked: small, with credentials that nobody asks for: what having some costs a request.
+    private-asked) echo "/private 32 128 0 keep 0 0 bytes none asked" ;;
+    digest) echo "/digest 32 128 0 keep 0 0 bytes none credentials" ;;
+    digest-asked) echo "/digest 32 128 0 keep 0 0 bytes none asked" ;;
+    unasked) echo "/bytes/128 32 128 0 keep 0 0 bytes none credentials" ;;
     # forward: small, through an HTTP proxy in the clear - the server itself, which answers for every origin (serve.c's header).
     forward) echo "/bytes/128 32 128 0 keep 0 0 bytes none proxy" ;;
     *) echo "httpclient.sh: no scenario named $1" >&2; exit 2 ;;
@@ -368,7 +374,7 @@ for round in $(seq "$rounds"); do
       expectflag=""
       [ "${expect:-}" = expect ] && expectflag=1
       decompressflag=""; credentialsflag=""; proxyurl=""
-      case "${above:-}" in decompress) decompressflag="${DECOMPRESS:-1}" ;; credentials) credentialsflag=1 ;; proxy) proxyurl="http://$host:$port" ;; esac
+      case "${above:-}" in decompress) decompressflag="${DECOMPRESS:-1}" ;; credentials) credentialsflag=1 ;; asked) credentialsflag=asked ;; proxy) proxyurl="http://$host:$port" ;; esac
       line="$(HTTPCLIENT_BENCH_DECOMPRESS="$decompressflag" HTTPCLIENT_BENCH_CREDENTIALS="$credentialsflag" HTTPCLIENT_BENCH_PROXY="$proxyurl" HTTPCLIENT_BENCH_CLOSE="$closeflag" HTTPCLIENT_BENCH_EXPECT="$expectflag" HTTPCLIENT_BENCH_UPLOAD="${upload:-0}" HTTPCLIENT_BENCH_READ="${readsize:-0}" \
         HTTPCLIENT_BENCH_READ_DELAY_MS="${readdelay:-0}" HTTPCLIENT_BENCH_UPLOAD_CONTENT="${content:-bytes}" "${keep[@]}" "$dotnet" "$dll" "$kind" "$scheme://$host:$port$path" \
         "$inflight" "$seconds" "$expected" "$warmup" 2> "$work/err")" || code=$?

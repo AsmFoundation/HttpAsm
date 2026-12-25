@@ -538,7 +538,9 @@ static int judged(void)
         common = heard_length < n ? heard_length : n;
         if (memcmp(heard, want, common) == 0)
             break;
-        FUZZ_CHECK(asks < last, "another message came than the one that is due: %zu octets, due %zu, step %d, question %d", heard_length, n, step, asks);
+        const uint8_t *h = heard;
+        FUZZ_CHECK(asks < last, "another message came than the one that is due: %zu octets (%02x %02x %02x %02x ...), due %zu, step %d, question %d", heard_length,
+                   h[0], heard_length > 1 ? h[1] : 0, heard_length > 2 ? h[2] : 0, heard_length > 3 ? h[3] : 0, n, step, asks);
     }
     if (common < n)
         return 0;
@@ -718,12 +720,15 @@ static void on_done(void *context, httpasm_exchange *exchange, const httpasm_cli
     sem_post(&event);
 }
 
-/* set_up: once: the listener, the client's worker, an upstream for each way, without on_tunnel and with it. */
+/* set_up: once: the listener, the client's worker, an upstream for each way, without on_tunnel and with it. The listener has a loopback address of this process's own:
+ * on 127.0.0.1 it is found by any program of the machine that still connects to a port which was somebody else's a moment ago (two processes of a campaign heard the same
+ * 1,499 octets in one minute, which no input brought again). */
 static void set_up(void)
 {
     listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     woken = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    const uint32_t mine = 0x7F400000u | ((uint32_t)getpid() & 0x3FFF) << 8 | (1 + (uint32_t)getpid() % 254);      /* 127.64.0.1 to 127.127.255.254 */
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(mine) };
     socklen_t length = sizeof a;
     FUZZ_CHECK(listener >= 0 && bind(listener, (struct sockaddr *)&a, sizeof a) == 0 && listen(listener, 16) == 0
                && getsockname(listener, (struct sockaddr *)&a, &length) == 0, "listen");
@@ -741,8 +746,7 @@ static void set_up(void)
             memset(&member, 0, sizeof member);
             member.address.family = AF_INET;
             member.address.port = ntohs(a.sin_port);
-            member.address.address[0] = 127;
-            member.address.address[3] = 1;
+            memcpy(member.address.address, &a.sin_addr, 4);
             member.flags = s->h2c ? HTTPASM_UPSTREAM_MEMBER_H2C : HTTPASM_UPSTREAM_MEMBER_PLAIN;
             httpasm_upstream_proxy p;
             memset(&p, 0, sizeof p);

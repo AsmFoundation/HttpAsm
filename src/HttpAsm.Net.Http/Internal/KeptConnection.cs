@@ -6,9 +6,9 @@ namespace HttpAsm.Net.Http.Internal;
 /// </summary>
 /// <param name="origin">The origin its engine keeps it under.</param>
 /// <remarks>
-/// It is used once: by the sending it is given to (<see cref="Take"/>), or by <see cref="Release"/>, whichever comes first; the answer to that sending makes a new one where the connection waits again. So whoever holds one may release it
-/// at any time, and more than once, and never takes a connection away under a request. One that is forgotten holds its place among its origin's connections: for two minutes with the workers' engine, whose library gives it up then, and for good
-/// with the blocking one.
+/// It is used once: by the sending it is given to (<see cref="Take"/>), by <see cref="Release"/> or by <see cref="Close"/>, whichever comes first; the answer to that sending makes a new one where the connection waits again. So whoever holds one
+/// may let it go at any time, and more than once, and never takes a connection away under a request. One that is forgotten holds its place among its origin's connections: for two minutes with the workers' engine, whose library gives it up then,
+/// and for good with the blocking one. Footgun: <see cref="Release"/> only while the server waits for nothing - from the first message on, <see cref="Close"/>.
 /// </remarks>
 internal abstract class KeptConnection(Origin origin)
 {

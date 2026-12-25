@@ -105,7 +105,8 @@ request asks for it with `HTTPASM_REQUEST_PIN`:
    connection that did not see the first. A connection that is gone is an error of its own, and nothing was sent.
 3. **The server's last word pins too:** a token of one of the two schemes under any other status. With it the server proves who it is, as Kerberos has it, and
    nobody else's request may go over the connection before its caller has judged that. The caller gives the connection back (`httpasm_upstream_unpin`), or, when
-   the proof is wrong, closes it (`httpasm_upstream_unpin_close`).
+   the proof is wrong, closes it (`httpasm_upstream_unpin_close`). It closes one too in the middle of an exchange that nobody goes on with: given back, the
+   next request there would be a stranger among its messages.
 4. **Any other answer pins nothing,** and the connection goes back to its pool. So it does when the caller gives it back, having no answer to a challenge.
 
 The number is the worker's place and a count that never comes twice, so one that is over names nothing, rather than some later connection. There is no
