@@ -410,7 +410,7 @@ public sealed unsafe partial class UpstreamRaceTests
                 for (int i = 0; i < 3; i++)
                 {
                     calls[i].Wait();
-                    Assert.Equal(tcpStays ? (0, $"h2 /{i}") : (Econnrefused, ""), (calls[i].Error, calls[i].BodyText));
+                    Assert.Equal(tcpStays ? (0, $"h2 /{i}") : (DialError.Of(Econnrefused), ""), (calls[i].Error, calls[i].BodyText));
                 }
 
                 Assert.InRange(clock.ElapsedMilliseconds, 0, 2_000);
@@ -864,7 +864,7 @@ public sealed unsafe partial class UpstreamRaceTests
                 using var engine = new H2Engine();
                 var clock = Stopwatch.StartNew();
                 H2Call[] calls = [.. Enumerable.Range(0, 2).Select(i => engine.Send(upstream, "GET", $"/{i}"))];
-                int expected = tcp switch { "refused" => Econnrefused, "alert" => NoApplicationProtocol, _ => Eproto };
+                int expected = tcp switch { "refused" => DialError.Of(Econnrefused), "alert" => NoApplicationProtocol, _ => Eproto };
                 foreach (H2Call call in calls)
                 {
                     call.Wait();
@@ -898,7 +898,7 @@ public sealed unsafe partial class UpstreamRaceTests
             for (int i = 0; i < 3; i++)
             {
                 H2Call call = Get(engine, upstream);
-                Assert.True(call.Error is -101 or -113 or -99 or -22, $"{call.Error}: neither ENETUNREACH, EHOSTUNREACH, EADDRNOTAVAIL nor EINVAL");
+                Assert.True(call.Error + DialError.Base is -101 or -113 or -99 or -22, $"{call.Error}: no dial's ENETUNREACH, EHOSTUNREACH, EADDRNOTAVAIL or EINVAL");
             }
 
             Assert.InRange(clock.ElapsedMilliseconds, 0, 1_000);
@@ -1210,7 +1210,7 @@ public sealed unsafe partial class UpstreamRaceTests
                 }
                 else
                 {
-                    int expected = protocol != "" ? NoApplicationProtocol : Econnreset;     // (the failure it met last, retried or not)
+                    int expected = protocol != "" ? NoApplicationProtocol : DialError.Of(Econnreset);     // (the failure it met last, retried or not)
                     Assert.Equal((expected, expected), (one.Error, other.Error));
                     if (failFast)
                     {

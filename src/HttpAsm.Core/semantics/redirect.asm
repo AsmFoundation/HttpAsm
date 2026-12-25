@@ -25,7 +25,8 @@ default rel
 %include "semantics/resolve.inc"
 
 extern ha_uri_split                         ; semantics/resolve.asm: (rdi = text, rsi = octets, rdx = struc uri_parts, ecx)
-extern ha_uri_resolve                       ; its (rdi = room, rsi, rdx = the base, rcx, r8 = the reference, r9 = struc uri_written, eax = URI_*)
+extern ha_uri_resolve                       ; its (rdi = room, rsi = the base's struc uri_parts, rcx, r8 = the reference, r9 = struc uri_written, eax = URI_*)
+extern ha_octets_equal                      ; hpack/hpack.asm: (rsi, rdi, rcx = octets) -> ZF; clobbers these and rax
 
 ; The delimiters among a request-target's octets, by their distance from 0x20: what no host may hold.
 HOST_DELIMITERS equ 1 << ('%' - 0x20) | 1 << ('/' - 0x20) | 1 << (':' - 0x20) | 1 << ('?' - 0x20) | 1 << ('@' - 0x20) | 1 << ('[' - 0x20) | 1 << (']' - 0x20)
@@ -34,20 +35,48 @@ section .text
 
 ; -----------------------------------------------------------------------------
 ; redirect_authority: the host and the port of an http or https URI's authority, its userinfo cut off before.
-;   In: rsi = its first octet, rdx = its end, ecx = the scheme's port. Out: eax = the port, 1 to 65535, and r8 = the host's end; or
-;   eax = 0: no host, or no port, that a client could reach. Clobbers rdi, r9-r11 and the flags; keeps rsi, rdx, rcx.
+;   In: rsi = its first octet, rdx = its end, ecx = the scheme's port. Out: eax = the port, 1 to 65535, r8 = the host's end, and r9d = 0
+;   when the host is known to hold no letter in upper case and no "%"; or eax = 0: no host, or no port, that a client could reach.
+;   Clobbers rdi, r9-r11 and the flags; keeps rsi, rdx, rcx.
 ; -----------------------------------------------------------------------------
 align 16
 redirect_authority:
     lea     r9, [rel ha_char_class]
+    ; Nearly every host is made of letters, digits, "-" and ".", which no rule has anything against: one look at each octet.
+    mov     r8, rsi
+    xor     r11d, r11d                      ; r11d: the classes of all of them
+.octet:
+    cmp     r8, rdx
+    jae     .plain
+    movzx   eax, byte [r8]
+    movzx   r10d, byte [r9 + rax]
+    test    r10d, HA_CC_ALPHA | HA_CC_DIGIT
+    jz      .mark
+.goes_on:
+    or      r11d, r10d
+    inc     r8
+    jmp     .octet
+.mark:
+    cmp     al, '.'
+    je      .goes_on
+    cmp     al, '-'
+    je      .goes_on
+    cmp     al, ':'
+    jne     .whole_rule
+.plain:
+    cmp     r8, rsi
+    je      .none                           ; (RFC 9110 4.2.1, 4.2.2: an empty host is rejected)
+    mov     r9d, r11d
+    and     r9d, HA_CC_UPPER
+    jmp     .port
+.whole_rule:
+    ; Anything else is held to the rule that every HTTP version's authority is.
     lea     r10, [rel ha_hex_value]
     mov     rdi, rsi
     HA_URI_HOST rdi, rdx, r9, r10, rax, eax, al, r11, r11d, .none
-    ; uri-host [ ":" port ] it is, or nothing. The host's end: past an IP-literal's "]" (no "]" stands before that one), else the
+    ; uri-host [ ":" port ] it is, and not empty. The host's end: past an IP-literal's "]" (no "]" stands before that one), else the
     ; first ":", which no name holds.
     mov     r8, rsi
-    cmp     rsi, rdx
-    jae     .none                           ; (RFC 9110 4.2.1, 4.2.2: an empty host is rejected)
     cmp     byte [rsi], '['
     jne     .name
 .literal:
@@ -56,10 +85,10 @@ redirect_authority:
     jne     .literal                        ; (the "]" itself is passed over below, as a name's octet)
 .name:
     cmp     r8, rdx
-    jae     .default
+    jae     .named
     movzx   eax, byte [r8]
     cmp     al, ':'
-    je      .port
+    je      .named
     inc     r8
     cmp     al, '%'
     jne     .name
@@ -83,16 +112,18 @@ redirect_authority:
     bt      r11, rax
     jnc     .name
     jmp     .none
+.named:
+    mov     r9d, 1                          ; (what its letters are was not looked at)
 .port:
-    cmp     r8, rsi
-    je      .none                           ; a port without a host
     lea     rdi, [r8 + 1]
     cmp     rdi, rdx
-    jae     .default                        ; ":" alone (RFC 3986 3.2.3)
+    jae     .default                        ; no ":", or nothing behind it (RFC 3986 3.2.3)
     xor     eax, eax
 .digit:
     movzx   r11d, byte [rdi]
     sub     r11d, '0'
+    cmp     r11d, 9
+    ja      .none
     lea     eax, [rax + rax * 4]
     lea     eax, [r11 + rax * 2]
     cmp     eax, 65535
@@ -119,7 +150,8 @@ RD_NEXT     equ RD_URI + uri_parts_size         ; struc uri_written: the next on
 RD_HOST     equ RD_NEXT + uri_written_size      ; the request's host, its octets and its port
 RD_HOST_LENGTH equ RD_HOST + 8
 RD_PORT     equ RD_HOST_LENGTH + 8
-RD_FRAME    equ RD_PORT + 8 + 8
+RD_FOLD     equ RD_PORT + 4                     ; 0: its host is in lower case (redirect_authority's r9d)
+RD_FRAME    equ RD_FOLD + 4                     ; (nothing called here needs rsp aligned)
 global httpasm_redirect_next:function (httpasm_redirect_next.end - httpasm_redirect_next)
 align 16
 httpasm_redirect_next:
@@ -174,20 +206,11 @@ httpasm_redirect_next:
     call    ha_uri_split
     cmp     qword [rsp + RD_URI + uri_parts.http], 0
     je      .no_uri
-    mov     rsi, [rsp + RD_URI + uri_parts.authority]
-    test    rsi, rsi
-    jz      .no_uri
-    mov     rdx, [rsp + RD_URI + uri_parts.authority_end]
-    mov     rax, rsi
-.user:
+    cmp     qword [rsp + RD_URI + uri_parts.authority], 0
+    je      .no_uri
     ; (its own userinfo, if a caller's URI has one, is not part of what it names)
-    cmp     rax, rdx
-    jae     .request_host
-    cmp     byte [rax], '@'
-    lea     rax, [rax + 1]
-    cmove   rsi, rax
-    jmp     .user
-.request_host:
+    mov     rsi, [rsp + RD_URI + uri_parts.host]
+    mov     rdx, [rsp + RD_URI + uri_parts.authority_end]
     mov     ecx, 80
     mov     eax, 443
     xor     r12d, r12d                      ; r12d: 1 when the request went over https
@@ -201,11 +224,11 @@ httpasm_redirect_next:
     sub     r8, rsi
     mov     [rsp + RD_HOST_LENGTH], r8
     mov     [rsp + RD_PORT], eax
+    mov     [rsp + RD_FOLD], r9d
     ; ---- where it goes: the Location against the request's URI
     mov     rdi, [rbx + httpasm_redirect.next]
     mov     r13, rdi                        ; r13: the next URI
-    mov     rsi, [rbx + httpasm_redirect.uri]
-    mov     edx, [rbx + httpasm_redirect.uri_length]
+    lea     rsi, [rsp + RD_URI]
     mov     rcx, [rbx + httpasm_redirect.location]
     mov     r8d, [rbx + httpasm_redirect.location_length]
     lea     r9, [rsp + RD_NEXT]
@@ -232,29 +255,34 @@ httpasm_redirect_next:
     test    r14, r14
     jz      .out                            ; "https:x" from http: no authority at all
     add     r14, r13                        ; r14: the authority
+    mov     ecx, 80
+    mov     edx, 443
+    test    r15d, r15d
+    cmovnz  ecx, edx                        ; ecx: the port its scheme stands for
+    cmp     qword [rsp + RD_NEXT + uri_written.of_base], 0
+    jne     .same_place
+    mov     eax, HTTPASM_REDIRECT_USERINFO
+    cmp     qword [rsp + RD_NEXT + uri_written.user], 0
+    jne     .out
+    mov     rsi, r14
     mov     rdx, [rsp + RD_NEXT + uri_written.path]
     add     rdx, r13
-    mov     rsi, r14
-    mov     eax, HTTPASM_REDIRECT_USERINFO
-.at:
-    cmp     rsi, rdx
-    jae     .no_user
-    cmp     byte [rsi], '@'
-    je      .out
-    inc     rsi
-    jmp     .at
-.no_user:
-    mov     rsi, r14
-    mov     ecx, 80
-    mov     eax, 443
-    test    r15d, r15d
-    cmovnz  ecx, eax
     call    redirect_authority
     mov     ebp, eax                        ; ebp: the next port
     test    eax, eax
     mov     eax, HTTPASM_REDIRECT_MALFORMED
     jz      .out
+    jmp     .judged
+.same_place:
+    ; The request's own host and port, copied octet for octet: judged already.
+    mov     ebp, [rsp + RD_PORT]
+    mov     r8, r14
+    add     r8, [rsp + RD_HOST_LENGTH]
+    mov     r9d, [rsp + RD_FOLD]
+.judged:
     ; ---- its normal form: the host in lower case - but for a percent-encoding's digits, whose normal case is the upper one
+    test    r9d, r9d
+    jz      .port
     mov     rax, r14
 .lower:
     cmp     rax, r8
@@ -366,6 +394,8 @@ httpasm_redirect_next:
     sub     eax, [rbx + httpasm_redirect.target]
     mov     [rbx + httpasm_redirect.target_length], eax
     ; ---- another origin (4.3.1, 4.3.2: scheme, host, port)?
+    cmp     qword [rsp + RD_NEXT + uri_written.of_base], 0
+    jne     .method
     mov     eax, r15d
     and     eax, HTTPASM_NEXT_SECURE
     cmp     eax, r12d
@@ -375,6 +405,11 @@ httpasm_redirect_next:
     mov     ecx, [rbx + httpasm_redirect.host_length]
     cmp     rcx, [rsp + RD_HOST_LENGTH]
     jne     .crosses
+    mov     rsi, [rsp + RD_HOST]
+    mov     rdi, r14
+    call    ha_octets_equal                 ; the same octets, nearly always, when it is the same host
+    je      .method
+    mov     ecx, [rbx + httpasm_redirect.host_length]
     mov     rsi, [rsp + RD_HOST]
 .same:
     ; (both sides folded: in the normal form a percent-encoding's digits are as they came)

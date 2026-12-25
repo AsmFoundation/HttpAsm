@@ -92,6 +92,10 @@ internal sealed class ScriptedProxy : IDisposable
     /// <param name="socket">It.</param>
     public void Keep(Socket socket) => sockets.Add(socket);
 
+    /// <summary>Keeps what one more thread of a connection's threw, for <see cref="AssertNoFailures"/>.</summary>
+    /// <param name="e">It.</param>
+    public void Fail(Exception e) => failures.Enqueue(e);
+
     /// <summary>Stops listening and closes every connection.</summary>
     public void Dispose()
     {
@@ -271,7 +275,7 @@ internal sealed class ProxyHop(ScriptedProxy proxy, Stream stream, Socket socket
 
     /// <summary>Ends this side as politely as it can be: close_notify over TLS - SslStream's own Dispose sends none, which its client has to take for a cut -, then
     /// a FIN. What the client says still arrives. The proxy does so itself when the test's code returns; a second call does nothing.</summary>
-    /// <exception cref="IOException">The connection is gone.</exception>
+    /// <exception cref="IOException">The connection is gone, or its TLS layer takes no close_notify any more: the inner exception is what SslStream threw then.</exception>
     /// <exception cref="ObjectDisposedException">The test's code closed the socket.</exception>
     /// <exception cref="SocketException">The connection is gone.</exception>
     public void End()
@@ -282,7 +286,17 @@ internal sealed class ProxyHop(ScriptedProxy proxy, Stream stream, Socket socket
         }
 
         ended = true;
-        (Stream as SslStream)?.ShutdownAsync().GetAwaiter().GetResult();
+        try
+        {
+            (Stream as SslStream)?.ShutdownAsync().GetAwaiter().GetResult();
+        }
+        catch (Exception e) when (e is not (IOException or SocketException or InvalidOperationException))
+        {
+            // OpenSSL's refusal - of a layer that a read on the other thread found broken, say - comes as it is out of ShutdownAsync alone: Interop.OpenSsl.SslException, a
+            // type that nobody outside .NET can name (2026-12-25: past every catch here it ended a whole run on CI).
+            throw new IOException("the TLS layer takes no close_notify", e);
+        }
+
         Socket.Shutdown(SocketShutdown.Send);
     }
 
@@ -318,10 +332,24 @@ internal sealed class ProxyHop(ScriptedProxy proxy, Stream stream, Socket socket
     {
         using (origin)
         {
-            var back = new Thread(() => Carry(origin, Stream, End, Reset, delayMs, piece)) { IsBackground = true };
+            var back = new Thread(() => Guarded(() => Carry(origin, Stream, End, Reset, delayMs, piece))) { IsBackground = true };
             back.Start();
             Carry(Stream, origin, () => under.Shutdown(SocketShutdown.Send), () => Abort(under), delayMs, piece, holdEvery);
             back.Join(TunnelAbi.Patience);
+        }
+    }
+
+    /// <summary>A thread's work, whose exceptions are the proxy's failures: out of a thread one would end the whole run, without a failed test to say why.</summary>
+    /// <param name="work">It.</param>
+    private void Guarded(Action work)
+    {
+        try
+        {
+            work();
+        }
+        catch (Exception e)
+        {
+            proxy.Fail(e);
         }
     }
 
@@ -341,14 +369,14 @@ internal sealed class ProxyHop(ScriptedProxy proxy, Stream stream, Socket socket
     /// <param name="delayMs">How long an octet is on its way.</param>
     /// <param name="piece">Octets a piece at most, or 0.</param>
     /// <param name="holdEvery">After how many octets it reads nothing for 300 ms, or 0.</param>
-    private static void Carry(Stream from, Stream to, Action end, Action reset, int delayMs, int piece, int holdEvery = 0)
+    private void Carry(Stream from, Stream to, Action end, Action reset, int delayMs, int piece, int holdEvery = 0)
     {
         // A queue between two threads where there is a distance to cover: what is on its way holds nothing up behind it.
         using var way = new BlockingCollection<(long Due, byte[] Octets)>();
         Thread? sender = null;
         if (delayMs > 0)
         {
-            sender = new Thread(() =>
+            sender = new Thread(() => Guarded(() =>
             {
                 foreach ((long due, byte[] octets) in way.GetConsumingEnumerable())
                 {
@@ -368,7 +396,7 @@ internal sealed class ProxyHop(ScriptedProxy proxy, Stream stream, Socket socket
                         return;
                     }
                 }
-            }) { IsBackground = true };
+            })) { IsBackground = true };
             sender.Start();
         }
 
@@ -417,6 +445,11 @@ internal sealed class ProxyHop(ScriptedProxy proxy, Stream stream, Socket socket
             {
                 // the other side went first
             }
+        }
+        finally
+        {
+            // Before the queue goes: a thread that still takes from it would throw where nobody catches, which ends the whole process without a failed test.
+            sender?.Join(TunnelAbi.Patience);
         }
     }
 
@@ -524,14 +557,26 @@ internal sealed unsafe class TunnelUpstream : IDisposable
     /// <summary>The last question's number of each dial whose way is not over (under its own lock: every worker asks).</summary>
     private readonly HashSet<ulong> open = [];
 
-    /// <summary>This object, on_tunnel's context.</summary>
-    private GCHandle self;
+    /// <summary>The objects that <see cref="Asked"/> may be called for, by their numbers. on_tunnel's context is such a number and no handle, for a call may
+    /// come after its object went: until the server has stopped (httpasm.h), and a test closes its engine after its upstreams. It then finds nobody here.
+    /// (Until 2026-12-25 it found a freed handle, and threw on the worker's thread, where nobody catches: xUnit's handler for that waits for the
+    /// run's end, and the run waited for the worker.)</summary>
+    private static readonly ConcurrentDictionary<nint, TunnelUpstream> numbered = new();
+
+    /// <summary>The last number given in <see cref="numbered"/>.</summary>
+    private static long lastNumber;
+
+    /// <summary>This object's number there; 0: none yet.</summary>
+    private nint number;
 
     /// <summary>httpasm_upstream_proxy_kind.</summary>
     public uint Kind { get; init; } = TunnelAbi.Connect;
 
-    /// <summary>The proxies' ports on 127.0.0.1, one a member.</summary>
+    /// <summary>The proxies' ports, one a member.</summary>
     public required int[] Proxies { get; init; }
+
+    /// <summary>Where they all are.</summary>
+    public IPAddress Address { get; init; } = IPAddress.Loopback;
 
     /// <summary>The origin's host as the proxy is told it, or null.</summary>
     public string? Host { get; init; } = "origin.test";
@@ -647,11 +692,7 @@ internal sealed unsafe class TunnelUpstream : IDisposable
             Pointer = 0;
         }
 
-        if (self.IsAllocated)
-        {
-            self.Free();
-        }
-
+        numbered.TryRemove(number, out _);
         foreach (NativeOctets o in octets)
         {
             o.Dispose();
@@ -665,7 +706,8 @@ internal sealed unsafe class TunnelUpstream : IDisposable
     /// <returns>0 with <see cref="Pointer"/> set, or its error.</returns>
     private int Create()
     {
-        self = self.IsAllocated ? self : GCHandle.Alloc(this);
+        number = number != 0 ? number : (nint)Interlocked.Increment(ref lastNumber);
+        numbered[number] = this;
         names[0] = Name(ProxyName);
         names[1] = Name(OriginName);
         using var host = Text(Host);
@@ -676,7 +718,7 @@ internal sealed unsafe class TunnelUpstream : IDisposable
         var members = new UpstreamMember[Proxies.Length];
         for (int i = 0; i < members.Length; i++)
         {
-            members[i] = new UpstreamMember { Address = HttpAsmAddress.Loopback(Proxies[i]), Flags = Member };
+            members[i] = new UpstreamMember { Address = HttpAsmAddress.From(Address, Proxies[i]), Flags = Member };
         }
 
         var proxy = new UpstreamProxy
@@ -696,7 +738,7 @@ internal sealed unsafe class TunnelUpstream : IDisposable
         if (OnTunnel != null)
         {
             proxy.OnTunnel = &Asked;
-            proxy.TunnelContext = GCHandle.ToIntPtr(self);
+            proxy.TunnelContext = number;
         }
 
         proxy = ChangeProxy?.Invoke(proxy) ?? proxy;
@@ -735,15 +777,19 @@ internal sealed unsafe class TunnelUpstream : IDisposable
     }
 
     /// <summary>on_tunnel, on a worker: the call copied out and held to those before it, the test's code asked, or told.</summary>
-    /// <param name="context">This object's handle.</param>
+    /// <param name="context">This object's number (<see cref="numbered"/>).</param>
     /// <param name="upstream">The upstream: this one's.</param>
     /// <param name="tunnel">The question's number, or 0: the way is over.</param>
     /// <param name="answer">What the proxy said to the CONNECT before, or null: a dial's first question.</param>
-    /// <returns>What the test's code returned.</returns>
+    /// <returns>What the test's code returned; 0 once this object is disposed.</returns>
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static int Asked(nint context, nint upstream, ulong tunnel, ClientResponse* answer)
     {
-        var it = (TunnelUpstream)GCHandle.FromIntPtr(context).Target!;
+        if (!numbered.TryGetValue(context, out TunnelUpstream? it))
+        {
+            return 0;
+        }
+
         try
         {
             Assert.Equal(it.Pointer, upstream);

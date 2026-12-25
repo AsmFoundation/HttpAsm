@@ -21,7 +21,7 @@
 ;   - One message, then its whole answer: microsocks 1.0.5 loses a request that comes with the greeting.
 ;
 ; What a request hears of a failure before the tunnel is open has HTTPASM_ERROR_PROXY in it (httpasm.h has every code in words):
-; nothing of the request went towards the origin. This side's own failures (no memory) have not.
+; nothing of the request went towards the origin on this way. This side's own failures (no memory) have not.
 ;
 ; The value of Proxy-Authorization, SOCKS' user name and password are secrets: no branch, address or system call depends on an
 ; octet of one (tunnel_value looks at each and decides once), and every block that held one is wiped before it is freed.
@@ -353,10 +353,7 @@ ha_tunnel_create:
     xor     edx, edx
     div     ecx                             ; eax = the digit, edx = the rest
     or      r8d, eax
-    jnz     .put
-    cmp     ecx, 1
-    jne     .put_not                        ; (a leading zero; the last digit goes whatever it is, though no port is 0)
-.put:
+    jz      .put_not                        ; a leading zero (the last digit is none: create took no port 0)
     add     al, '0'
     stosb
     mov     r8d, 1
@@ -774,6 +771,7 @@ tunnel_steps:
     cmp     dword [r13 + uproxy.kind], HTTPASM_UPSTREAM_PROXY_CONNECT
     cmovne  eax, ecx
     mov     [r12 + utunnel.step], eax
+    mov     dword [r12 + utunnel.interim], 0
     cmp     qword [rbx + conn.rlen], 0
     jne     .look                           ; a server that answers before it is asked: it may be all there already
 
@@ -791,7 +789,8 @@ tunnel_steps:
     je      .reply
 
 .head:
-    ; ---- CONNECT's answer: an interim one is dropped, any 2xx opens the tunnel, any other refuses it.
+    ; ---- CONNECT's answer: an interim one is dropped, any 2xx opens the tunnel, any other refuses it. The interim ones may be as long
+    ; together as one head may: a proxy that says them for ever would have this worker read for nothing until the dial's window ends.
     mov     rdi, [rbx + conn.rbuf]
     mov     rsi, [rbx + conn.rlen]
     lea     rdx, [r12 + utunnel.scan]
@@ -815,6 +814,9 @@ tunnel_steps:
     jae     .refusal                        ; (000 to 099 too: no status there is, and no 2xx)
     cmp     ecx, 101
     je      .no_status                      ; a switch of protocols that nobody asked for
+    add     [r12 + utunnel.interim], eax
+    cmp     dword [r12 + utunnel.interim], HA_H1_DEFAULT_MAX_HEAD
+    ja      .too_much
     mov     rsi, rax
     call    tunnel_taken
     mov     qword [r12 + utunnel.scan], 0
@@ -943,6 +945,9 @@ tunnel_steps:
     mov     esi, -EACCES
     xor     edx, edx                        ; UF_NONE: another connection to it would be refused alike
     jmp     .proxys
+.too_much:
+    mov     esi, HTTPASM_ERROR_HEAD_TOO_LARGE
+    jmp     .rule
 .no_status:
     mov     esi, HTTPASM_ERROR_STATUS
 .rule:
@@ -1013,8 +1018,8 @@ ha_tunnel_over:
 
 ; -----------------------------------------------------------------------------
 ; ha_tunnel_drop: a dial's block goes, its message wiped: the tunnel is open, or the connection closes (up_close) - and on_tunnel, when
-;   it was asked anything, hears that no tunnel came of it. None: nothing.
-;   In: rdi = conn. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+;   it was asked anything, hears that no tunnel came of it.
+;   In: rdi = conn, which has a block (upx.tunnel: both callers know). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_tunnel_drop:function hidden (ha_tunnel_drop.end - ha_tunnel_drop)
 align 16
@@ -1024,15 +1029,12 @@ ha_tunnel_drop:
     sub     rsp, 8                          ; two pushes + 8: aligned for the calls
     mov     rbx, rdi
     mov     r12, [rbx + UPX + upx.tunnel]
-    test    r12, r12
-    jz      .out
     mov     qword [rbx + UPX + upx.tunnel], 0
     xor     ecx, ecx
     call    tunnel_told                     ; (an open tunnel's was told by its answer)
     call    tunnel_unsaid
     mov     rdi, r12
     call    free wrt ..plt
-.out:
     add     rsp, 8
     pop     r12
     pop     rbx

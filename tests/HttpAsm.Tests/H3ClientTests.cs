@@ -482,6 +482,41 @@ public sealed class H3ClientTests
     }
 
     /// <summary>
+    /// (M5's client, C5) httpasm_client_timeout over HTTP/3, whose waits no socket bounds but the client itself: the connect's second holds until the client is given another bound. With none, an answer that
+    /// comes after a second and a half is read; with 100 ms the same answer comes too late (-ETIMEDOUT).
+    /// </summary>
+    [Fact]
+    public void WaitsAsLongAsItIsTold()
+    {
+        Platform.RequireLinuxX64();
+        using var tickets = new TlsTickets();
+        using QuicServerConfig quic = ServerConfig(tickets);
+        using var server = new TestServer(x =>
+        {
+            x.Defer();                                                      // (held until it is answered, whoever waits for it then)
+            new Thread(() =>
+            {
+                Pause.AtLeast(1500);
+                x.Respond(200, "late"u8.ToArray());
+            }) { IsBackground = true }.Start();
+        }, workers: 1, edit: quic.Options());
+        using HttpsClientConfig config = ClientConfig();
+        (AsmClient? client, int error) = AsmClient.ConnectQuic(server.Port, config, timeoutMs: 1000);
+        Assert.Equal(0, error);
+        using (client)
+        {
+            Assert.Equal(0, client!.Timeout(0));
+            Assert.Equal("late", client.Send("GET", "/").Text);
+            Assert.Equal(0, client.Timeout(100));
+            var clock = Stopwatch.StartNew();
+            Assert.Equal(-110, client.Send("GET", "/").Result);             // -ETIMEDOUT
+            Assert.True(clock.ElapsedMilliseconds < 1400, $"{clock.ElapsedMilliseconds} ms");
+        }
+
+        Pause.AtLeast(1600);                                                // (the second answer is given before its server goes)
+    }
+
+    /// <summary>
     /// (M4 step 9b) httpasm_client_send_many against our server: 300 requests at once - more than the server's 100
     /// streams and our 127, so the rest open as earlier ones end (MAX_STREAMS, our slots) - answered with 0 octets to
     /// 256 KiB each, every response its own (its body and head kept apart, all of them valid together until the next
@@ -542,8 +577,8 @@ public sealed class H3ClientTests
     /// <summary>
     /// A server that asks every client for a Retry first (HTTPASM_SERVER_QUIC_RETRY) is connected to all the same (the
     /// core answers the Retry); a server that stops says GOAWAY and closes: the client, idle meanwhile, learns of it at its
-    /// next send, which fails before anything is sent (-ECONNRESET: safe to retry on a new connection), and the client
-    /// takes no more (-ENOTCONN).
+    /// next send, which fails before anything is sent (-ENOTCONN: safe to retry on a new connection), and the client
+    /// takes no more (-ENOTCONN again).
     /// </summary>
     [Fact]
     public async Task FollowsTheServersRetryAndStop()
@@ -558,7 +593,7 @@ public sealed class H3ClientTests
         Task stop = server.StopInBackground(TestContext.Current.CancellationToken);
         await Task.Delay(300, TestContext.Current.CancellationToken);       // its GOAWAY sent (nobody reads it yet)
         int result = client.Send("GET", "/").Result;
-        Assert.True(result == -104, $"the send after the stop: {result}");  // -ECONNRESET
+        Assert.True(result == -107, $"the send after the stop: {result}");  // -ENOTCONN
         Assert.Equal(-107, client.Send("GET", "/").Result);
         await stop.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
     }

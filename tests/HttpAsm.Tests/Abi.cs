@@ -1184,8 +1184,8 @@ internal static class Abi
     /// which an attacker may replay - the handler's to refuse (425) or act on.</summary>
     public const uint RequestEarlyData = 0x0100;
 
-    /// <summary>HTTPASM_REQUEST_PIN (M5's client, C5): a post whose answer, when it is a challenge of NTLM's or Negotiate's, pins its
-    /// connection.</summary>
+    /// <summary>HTTPASM_REQUEST_PIN (M5's client, C5): a post whose answer, when it is a challenge of NTLM's or Negotiate's or has the server's last
+    /// word in one, pins its connection.</summary>
     public const uint RequestPin = 0x0400;
 
     /// <summary>HTTPASM_REQUEST_ABSOLUTE (M5's client, C5): the request writer names the target whole, for an HTTP proxy.</summary>
@@ -1228,6 +1228,21 @@ internal static class ErrorRule
     /// <param name="rule">The rule broken.</param>
     /// <returns>-(<see cref="Base"/> + rule).</returns>
     public static int Of(ParseError rule) => -(Base + (int)rule);
+}
+
+/// <summary>
+/// (M5's client, C5) How an asynchronous upstream tells its requests of a dial that failed (httpasm.h's HTTPASM_ERROR_CONNECT): -(<see cref="Base"/> + the errno), apart from the same errno of
+/// a connection that was open.
+/// </summary>
+internal static class DialError
+{
+    /// <summary>HTTPASM_ERROR_CONNECT.</summary>
+    public const int Base = 0x8000;
+
+    /// <summary>What a request hears of a dial's errno.</summary>
+    /// <param name="error">The errno, below 0 as the kernel gives it.</param>
+    /// <returns>-(<see cref="Base"/> + the errno).</returns>
+    public static int Of(int error) => error - Base;
 }
 
 /// <summary>httpasm.h's HTTPASM_ERROR_* values (public: theory tests take them as parameters).</summary>

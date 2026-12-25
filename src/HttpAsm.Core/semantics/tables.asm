@@ -76,6 +76,30 @@ ha_char_class:
 .end:
 
 ; -----------------------------------------------------------------------------
+; ha_uri_class: 256 bytes, one per octet value, each a set of HA_UC_* bits: which loops over a URI
+; reference (semantics/resolve.asm) stop at it. Most octets stop none of them: one test an octet.
+; -----------------------------------------------------------------------------
+align 64
+global ha_uri_class:data hidden (ha_uri_class.end - ha_uri_class)
+ha_uri_class:
+%assign c 0
+%rep 256
+    %assign bits 0
+    %if !HA_IS_TARGET_RUN(c)                        ; what no URI holds as it is, "#", and "%"
+        %assign bits bits | HA_UC_COPY
+    %endif
+    %if c == 0x2F || c == 0x3F || c == 0x23 || c == 0x5C || c == 0x40       ; / ? # \ @
+        %assign bits bits | HA_UC_AUTHORITY
+    %endif
+    %if c == 0x3F || c == 0x23 || c == 0x2E || c == 0x25 || c == 0x5C       ; ? # \ . % (a "\" may not end this line: NASM would join it to the next)
+        %assign bits bits | HA_UC_PATH
+    %endif
+    db      bits
+    %assign c c + 1
+%endrep
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_hex_value: 256 bytes; an octet's value as HEXDIG (RFC 5234 B.1: DIGIT / "A"-"F", and the
 ; lower-case letters, since ABNF strings are case-insensitive), 0xFF otherwise. Chunk sizes
 ; (RFC 9112 7.1) and percent-encodings (RFC 3986 2.1) are read through it.

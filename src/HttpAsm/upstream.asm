@@ -501,20 +501,17 @@ upstream_free:
     ret
 
 ; -----------------------------------------------------------------------------
-; ha_up_wipe: (C5) octets that held a secret, zeroed before their memory goes back. None (rdi 0): nothing.
-;   In: rdi = the octets, or 0, rsi = their count. Keeps rdi. Clobbers rax, rcx.
+; ha_up_wipe: (C5) octets that held a secret, zeroed before their memory goes back.
+;   In: rdi = the octets (never NULL: whoever may have none has looked), rsi = their count, 0 for none. Keeps rdi. Clobbers rax, rcx.
 ; -----------------------------------------------------------------------------
 global ha_up_wipe:function hidden (ha_up_wipe.end - ha_up_wipe)
 align 16
 ha_up_wipe:
-    test    rdi, rdi
-    jz      .out
     push    rdi
     xor     eax, eax
     mov     rcx, rsi
     rep     stosb
     pop     rdi
-.out:
     ret
 .end:
 
@@ -743,7 +740,8 @@ httpasm_exchange_send:
 ; up_prepare: a request's record, framed and serialized once - the part httpasm_exchange_send and
 ;   (M5's client, C0) httpasm_upstream_post share, so a posted request leaves with exactly the
 ;   octets an exchange's would. The request is framed as httpasm_client_send frames it
-;   (Content-Length from length, or 0 for POST, PUT and PATCH; of the caller's flags only those r8d
+;   (Content-Length from length, or 0 for POST, PUT and PATCH, and where the caller's flags say
+;   HTTPASM_REQUEST_CONTENT_LENGTH; of the caller's flags only those r8d
 ;   names kept) and written with its body into one block, so the caller's request and body
 ;   may go once this returns, and a retry on another connection sends the very same octets.
 ;   (C2: Expect: 100-continue) A post keeps HTTPASM_REQUEST_EXPECT_CONTINUE: when the writer wrote
@@ -759,7 +757,8 @@ httpasm_exchange_send:
 ;   In: rdi = request, rsi = body (the caller checked it: not NULL when length is not 0),
 ;       rdx = length, ecx = 1 to borrow the body, 0 to copy it, (C2) 2 for an upload's head alone;
 ;       r8d = the caller's flags kept: HTTPASM_REQUEST_CLOSE (an exchange's), and
-;       HTTPASM_REQUEST_EXPECT_CONTINUE too (a post's); (C5) r9 = upstream.forward.
+;       HTTPASM_REQUEST_EXPECT_CONTINUE and _CONTENT_LENGTH too (a post's: UP_POST_FLAGS; an upload's without the
+;       second, whose length is an argument); (C5) r9 = upstream.forward.
 ;   Out: rax = the record - .bytes, .length, .head, .method, .close, .hold, .body and .body_length set; .next,
 ;   .error, .attempts, .upstream and .worker 0; .exchange, .done, .context and .started left for
 ;   the caller - or a negative rax: -(HTTPASM_ERROR_RULE + a rule) (the writer refused the request) or -ENOMEM,
@@ -821,6 +820,8 @@ up_prepare:
 .framing:
     test    r14, r14
     jnz     .with_length
+    test    dword [rsp + PRE_REQUEST + httpasm_request.flags], HTTPASM_REQUEST_CONTENT_LENGTH
+    jnz     .with_length                    ; (M5's client, C5) content of no octets, or a method that the caller knows better
     cmp     eax, HTTPASM_METHOD_POST        ; methods that define content get Content-Length: 0
     je      .with_length                    ; (RFC9110-8.6-5#1); others send none (8.6-5#2)
     cmp     eax, HTTPASM_METHOD_PUT
@@ -1045,6 +1046,7 @@ up_prepare:
 ;   Footgun: the server must outlive the call - httpasm_server_destroy frees the workers this
 ;   reads and pushes onto (httpasm.h: stop, let every poster return, then destroy).
 ; -----------------------------------------------------------------------------
+UP_POST_FLAGS equ HTTPASM_REQUEST_CLOSE | HTTPASM_REQUEST_EXPECT_CONTINUE | HTTPASM_REQUEST_CONTENT_LENGTH  ; a post's own flags that up_prepare keeps
 PST_FRAME   equ 8       ; six pushes + 8: aligned for the calls
 PST_MODE    equ 0       ; (C1's write side) the frame's one slot: 1 the body borrowed, 0 copied
 PST_CONTEXT equ PST_FRAME + 56      ; the 7th argument, past the pushes and the return address
@@ -1113,7 +1115,7 @@ httpasm_upstream_post:
     mov     rsi, r13
     mov     rdx, r14
     mov     ecx, [rsp + PST_MODE]           ; borrowed (httpasm_upstream_post_borrowed) or copied
-    mov     r8d, HTTPASM_REQUEST_CLOSE | HTTPASM_REQUEST_EXPECT_CONTINUE  ; (C2) a post's expectation kept
+    mov     r8d, UP_POST_FLAGS
     mov     r9, [rbp + upstream.forward]    ; (C5)
     call    up_prepare
     test    rax, rax
@@ -1362,7 +1364,7 @@ httpasm_upstream_post_streamed:
     mov     ecx, r15d
     shr     ecx, 1
     and     ecx, 1                          ; up_prepare's mode: 1 lent (HTTPASM_UPSTREAM_STREAM_LENT), 0 copied
-    mov     r8d, HTTPASM_REQUEST_CLOSE | HTTPASM_REQUEST_EXPECT_CONTINUE  ; (C2) a post's expectation kept
+    mov     r8d, UP_POST_FLAGS
     mov     r9, [rbp + upstream.forward]    ; (C5)
     call    up_prepare
     test    rax, rax
@@ -2493,6 +2495,7 @@ up_dispatch:
     je      .whose
     sub     esi, HTTPASM_ERROR_PROXY        ; (C5) the proxy could not be reached, whatever the origin
 .whose:
+    DIAL_ERROR esi
     call    up_fail_request
     jmp     .out
 .none:
@@ -2530,7 +2533,8 @@ up_dispatch:
     je      .refusal
     sub     esi, HTTPASM_ERROR_PROXY        ; (C5) no proxy would take it
 .refusal:
-    mov     eax, -ETIMEDOUT
+    DIAL_ERROR esi
+    mov     eax, -ETIMEDOUT                 ; (every member that lives is full: no dial failed)
     cmp     r15d, 2
     cmove   esi, eax
     mov     rdi, r12
@@ -6251,6 +6255,7 @@ drive_client:
 ; fails with the error (UF_NONE). (C3a) An HTTP/2 connection's failure - a dial, a timeout - is
 ; ha_uh2_fail's: its requests are its streams and its queue, each judged there.
 ; (C5) A request that named this connection fails with it, and never goes again: -ENOTCONN when nothing of it had left.
+; (C5) A dial's errno is told with HTTPASM_ERROR_CONNECT.
 ;   In: rdi = conn, esi = the error (-errno or one of HTTPASM_ERROR_RULE's, _TLS_ALERT's or _PROXY's), edx = the kind.
 ;   Clobbers the caller-saved registers. (C5: ha_up_fail to tunnel.asm.)
 ; -----------------------------------------------------------------------------
@@ -6271,15 +6276,9 @@ up_fail:
     mov     r14, [rbx + UPX + upx.send]
     mov     r15, [rbx + UPX + upx.pool]
     mov     qword [rbx + UPX + upx.send], 0
-    cmp     r13d, UF_NONE
-    je      .closing
-    test    r14, r14
-    jz      .kind
-    cmp     qword [r14 + usend.pin], 0
-    jne     .named
-.kind:
     cmp     r13d, UF_DIAL
     jne     .closing
+    DIAL_ERROR r12d
     ; (C1) HTTPASM_UPSTREAM_FAIL_FAST: the request fails with the dial's error, and no member rests
     mov     rax, [r15 + upool.upstream]
     test    dword [rax + upstream.flags], HTTPASM_UPSTREAM_FAIL_FAST
@@ -6298,6 +6297,8 @@ up_fail:
     jz      .out
     test    r13d, r13d
     jz      .give_up
+    cmp     qword [r14 + usend.pin], 0
+    jne     .named
     inc     dword [r14 + usend.attempts]    ; a retry: up_dispatch judges its window
     mov     [r14 + usend.error], r12d       ; (the failure it reports if the window closed)
     mov     rdi, r15
@@ -6310,11 +6311,10 @@ up_fail:
     call    up_fail_request
     jmp     .out
 .named:
-    xor     r13d, r13d                      ; UF_NONE
-    cmp     qword [rbx + UPX + upx.written], 0
-    jne     .closing
+    cmp     qword [rbx + UPX + upx.written], 0  ; (a closed connection's memory stays to the turn's end)
+    jne     .give_up
     mov     r12d, -ENOTCONN
-    jmp     .closing
+    jmp     .give_up
 .out:
     pop     r15
     pop     r14

@@ -59,7 +59,7 @@
 ; client's reads; httpasm_client_limit's total_ms bounds a send as a whole. Footgun: between calls nothing runs the
 ; connection - what the server sends meanwhile waits in the socket, the acknowledgments owed wait for the next call -
 ; so a connection left idle past the idle timeout (30 s, or the server's shorter one) is over at the next send, which
-; then fails with -ECONNRESET before anything is sent (safe to retry on a new connection).
+; then fails with -ENOTCONN before anything is sent (safe to retry on a new connection).
 ;
 ; Registers: rbx the client (struc client, driver.inc), r12 its QUIC block (struc qclient, below) in every routine
 ; past the entry points; an event's handlers take it in r15 (qc_events' cursor).
@@ -2029,7 +2029,7 @@ ha_qc_send:
 ;   (MAX_STREAMS: the rest open as earlier ones end), and the call returns once every one settled - its answer whole, or
 ;   its failure - or the time ends (httpasm_client_limit's total_ms: the whole call's; the connect's timeout_ms without a
 ;   datagram). Every request goes without content (the approved call carries none: a request with a body is
-;   httpasm_client_send's; POST, PUT and PATCH go with content-length 0, as HTTP/1.1's framing has it). Each response is
+;   httpasm_client_send's; POST, PUT and PATCH go with content-length 0, and whatever has HTTPASM_REQUEST_CONTENT_LENGTH, as HTTP/1.1's framing has it). Each response is
 ;   what httpasm_client_send would have filled, its .result that call's answer for this request alone; the call returns
 ;   0 when every one was answered, else the first failure's answer in the requests' order. count 0 returns 0 and reads
 ;   nothing. Every pointer stays valid until the next call on the client.
@@ -2146,13 +2146,14 @@ httpasm_client_update_keys:
 ;   stream is slot k) as the server's limits and ours allow, each response read as it comes (qc_events' handlers), until
 ;   every request settled. First the last exchange's answers go (qc_release: their pointers were valid until this call),
 ;   then what came while the client was idle is taken - one round that waits for nothing: a server that closed shows
-;   now (every request answers the connection's end, nothing sent: -ECONNRESET for the server's close, safe to retry),
-;   and a GOAWAY leaves every request at or past its ID unsent (-ECONNRESET, the connection closed with H3_NO_ERROR: the
+;   now (every request answers -ENOTCONN, nothing sent, safe to retry - but on a connection that never carried a request,
+;   where the end is the handshake's last word and keeps its code, a TLS alert's say),
+;   and a GOAWAY leaves every request at or past its ID unsent (-ENOTCONN, the connection closed with H3_NO_ERROR: the
 ;   server takes no more). When nothing more can open, the wait is for progress (QC_PROGRESS: a request settled, a
 ;   stream freed) within the exchange's time; past it every open request is cancelled (H3_REQUEST_CANCELLED) and every
-;   one unopened fails unsent, all answering -ETIMEDOUT (or poll's own error). The connection's end settles every request
-;   left with it and closes the client. A request that asked to close (HTTPASM_REQUEST_CLOSE) closes the connection after
-;   the exchange, as HTTP/1.1's.
+;   one unopened fails unsent, all answering -ETIMEDOUT (or poll's own error). The connection's end settles every open
+;   request with its error, every unopened one with -ENOTCONN, and closes the client. A request that asked to close
+;   (HTTPASM_REQUEST_CLOSE) closes the connection after the exchange, as HTTP/1.1's.
 ;   In: rdi = the client, rsi = the requests, rdx = their count, rcx = the body (0: none; count 1 alone gives one), r8 =
 ;   its length, r9 = the responses. Out: eax = 0 when every request was answered, else the first failure's .result in
 ;   the requests' order. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
@@ -2269,9 +2270,9 @@ qc_exchange:
     mov     qword [rsp + EX_NEXT], 0
     jmp     .round
 .goaway:
-    ; Past the GOAWAY's ID the server takes nothing (RFC 9114 5.2): every request not opened goes unsent (-ECONNRESET:
+    ; Past the GOAWAY's ID the server takes nothing (RFC 9114 5.2): every request not opened goes unsent (-ENOTCONN:
     ; safe to retry on a new connection), those in flight below it are waited for, and the connection closes at the end.
-    mov     ebp, -ECONNRESET
+    mov     ebp, -ENOTCONN
     call    .fail_unopened
     jmp     .all_opened
 .expired:
@@ -2293,14 +2294,14 @@ qc_exchange:
     dec     r14
     jmp     .cancel
 .connection_over:
-    ; The connection's end answers every request left; the client takes no more.
+    ; The connection's end answers every request that was open; the client takes no more.
     mov     dword [rbx + client.open], 0
     mov     ebp, [r12 + qclient.error]
     mov     r15, [r12 + qclient.slots]
     mov     r14, [r12 + qclient.slot_count]
 .over:
     test    r14, r14
-    jz      .unopened
+    jz      .never_sent
     cmp     dword [r15 + qcslot.settled], 0
     jne     .over_next
     mov     rdi, r15
@@ -2310,6 +2311,13 @@ qc_exchange:
     add     r15, qcslot_size
     dec     r14
     jmp     .over
+.never_sent:
+    ; What was not opened went nowhere, whatever ended the connection: a new one may have it. But where none ever was, the
+    ; end is the server's answer to the handshake (it refuses the client's certificate, say), which a new connection would
+    ; only hear again: its code is told.
+    cmp     qword [r12 + qclient.next_request], 0
+    je      .unopened
+    mov     ebp, -ENOTCONN
 .unopened:
     call    .fail_unopened
 .done:
@@ -2504,6 +2512,8 @@ qc_open:
     call    .item
     test    r15, r15
     jnz     .length
+    test    dword [r13 + httpasm_request.flags], HTTPASM_REQUEST_CONTENT_LENGTH
+    jnz     .length                         ; (M5's client, C5) content of no octets, or a method that the caller knows better
     mov     eax, [rsp + OP_METHOD]
     cmp     eax, HTTPASM_METHOD_POST
     je      .length
@@ -3149,7 +3159,7 @@ qc_block_free:
 align 16
 qc_block_gone:
     mov     rsi, [rdi + QB_SECRET]
-    call    ha_up_wipe                      ; (a leaf: no octets for 0; rdi kept)
+    call    ha_up_wipe                      ; (a leaf; a count of 0 wipes nothing; rdi kept)
     jmp     free wrt ..plt                  ; (a tail call)
 
 ; -----------------------------------------------------------------------------

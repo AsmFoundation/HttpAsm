@@ -161,7 +161,7 @@ internal static partial class AuthenticationHelper
     /// <param name="isProxyAuth">Whether a proxy asks.</param>
     /// <param name="challengeData">The data; null where there is none, which is a challenge all the same.</param>
     /// <returns>Whether the scheme is among the challenges.</returns>
-    private static bool TryGetChallengeDataForScheme(AuthenticationType scheme, byte[][] authenticationHeaderValues, bool isProxyAuth, out byte[]? challengeData) =>
+    internal static bool TryGetChallengeDataForScheme(AuthenticationType scheme, byte[][] authenticationHeaderValues, bool isProxyAuth, out byte[]? challengeData) =>
         ChooseChallenge(scheme, authenticationHeaderValues, isProxyAuth, out challengeData, out _) != AuthenticationType.None;
 
     /// <summary>The challenge to answer among an answer's: the strongest that may be answered here and that the program has credentials for.</summary>
@@ -246,30 +246,11 @@ internal static partial class AuthenticationHelper
         return octets;
     }
 
-    /// <summary>Basic's value for some credentials. A name with a domain goes as "domain\user", .NET's form of it.</summary>
-    /// <param name="credential">The credentials.</param>
-    /// <param name="composed">The server asks for UTF-8 (charset="UTF-8"), and expects Unicode's form C then (RFC 7617 2.1).</param>
-    /// <returns>The value, for whoever gets it to wipe; null for what Basic cannot carry: a name with a colon, after which the server would read
-    /// the password, or a control character in either.</returns>
-    private static unsafe byte[]? GetBasicToken(NetworkCredential credential, bool composed)
-    {
-        using var user = new SecretText(!string.IsNullOrEmpty(credential.Domain) ? credential.Domain + "\\" + credential.UserName : credential.UserName, composed);
-        using var password = new SecretText(credential.Password, composed);
-        var length = Native.BasicTextLength((nuint)user.Octets.Length, (nuint)password.Octets.Length);
-        if (length > (nuint)Array.MaxLength)
-            return null;
-        var value = new byte[length];
-        fixed (byte* v = value)
-        fixed (byte* u = user.Octets)
-        fixed (byte* p = password.Octets)
-            return Native.BasicWrite(v, length, u, (nuint)user.Octets.Length, p, (nuint)password.Octets.Length) > 0 ? value : null;
-    }
-
     /// <summary>Whether a challenge asks for UTF-8 (its parameter charset, which has no other value: RFC 7617 2.1, RFC 7616 3.3), and so for
     /// names and passwords in Unicode's form C.</summary>
     /// <param name="challengeData">The challenge's text, or null.</param>
     /// <returns>True when it does.</returns>
-    private static unsafe bool AsksForUtf8(byte[]? challengeData)
+    internal static unsafe bool AsksForUtf8(byte[]? challengeData)
     {
         if (challengeData is null)
             return false;
@@ -308,7 +289,7 @@ internal static partial class AuthenticationHelper
         PreAuthCredentialCache? preAuthCredentials, bool isProxyAuth, HttpMessageHandlerStage inner, CancellationToken cancellationToken)
     {
         PreAuthCredential? preAuthCredential = null;
-        var digest = default(DigestAnswer);
+        DigestValue? digest = null;
         HttpResponseMessage? response = null;
         try
         {
@@ -319,20 +300,20 @@ internal static partial class AuthenticationHelper
                 if (kept.Session is { } session)
                 {
                     digest = await TrySetDigestAuthToken(request, hop, session, isProxyAuth, cancellationToken).ConfigureAwait(false);
-                    if (digest.IsSet)
+                    if (digest is not null)
                         preAuthCredential = kept;
                 }
-                else if (GetBasicToken(kept.Credential, kept.Composed) is { } token)
+                else
                 {
-                    hop.Authorize(isProxyAuth, token);
+                    hop.Authorize(isProxyAuth, kept.Basic);
                     preAuthCredential = kept;
                 }
             }
 
             (response, var challenge) = await SendWithNtAuthAsync(request, hop, authUri, async, credentials, isProxyAuth, inner, cancellationToken).ConfigureAwait(false);
             // What came with an answer that let the request in: Digest's next nonce, and its proof.
-            if (digest.IsSet && !IsAuthenticationChallenge(response, isProxyAuth))
-                preAuthCredentials!.Learn(request, preAuthCredential!, digest.ReadInformation(request, response, isProxyAuth));
+            if (digest is not null && !IsAuthenticationChallenge(response, isProxyAuth))
+                preAuthCredentials!.Learn(request, preAuthCredential!, digest.ReadInformation(GetInformation(response, isProxyAuth)));
 
             switch (challenge.AuthenticationType)
             {
@@ -347,8 +328,8 @@ internal static partial class AuthenticationHelper
                         if (DigestSession.Create(challenge, AsksForUtf8(challenge.ChallengeData)) is not { } session)
                             break;
                         var credential = challenge.Credential;
-                        digest.Dispose();
-                        digest = default;
+                        digest?.Dispose();
+                        digest = null;
                         try
                         {
                             digest = await TrySetDigestAuthToken(request, hop, session, isProxyAuth, cancellationToken).ConfigureAwait(false);
@@ -358,13 +339,13 @@ internal static partial class AuthenticationHelper
                             // (the answer holds it from here on, until this request is over; what is kept holds it for itself)
                             session.Release();
                         }
-                        if (!digest.IsSet)
+                        if (digest is null)
                             break;
                         response.Dispose();
                         response = null;
                         (response, challenge) = await SendWithNtAuthAsync(request, hop, authUri, async, credentials, isProxyAuth, inner, cancellationToken).ConfigureAwait(false);
                         if (preAuthCredentials is not null && !IsAuthenticationChallenge(response, isProxyAuth))
-                            preAuthCredentials.Add(request, credential, digest.ReadInformation(request, response, isProxyAuth), instead: preAuthCredential);
+                            preAuthCredentials.Add(request, credential, digest.ReadInformation(GetInformation(response, isProxyAuth)), instead: preAuthCredential);
                     }
                     break;
 
@@ -377,17 +358,15 @@ internal static partial class AuthenticationHelper
 
                     // Pre-auth credentials have changed, continue with the new ones.
                     // The old ones will be removed below.
-                    var composed = AsksForUtf8(challenge.ChallengeData);
-                    if (GetBasicToken(challenge.Credential, composed) is { } basic)
+                    if (BasicValue.For(challenge.Credential, AsksForUtf8(challenge.ChallengeData)) is { } basic)
                     {
-                        var credential = challenge.Credential;
                         hop.Authorize(isProxyAuth, basic);
                         response.Dispose();
                         response = null;
                         (response, _) = await SendWithNtAuthAsync(request, hop, authUri, async, credentials, isProxyAuth, inner, cancellationToken).ConfigureAwait(false);
                         // remove previously cached (failing) creds, and keep these
                         if (preAuthCredentials is not null && !IsAuthenticationChallenge(response, isProxyAuth))
-                            preAuthCredentials.Add(request, credential, composed, instead: preAuthCredential);
+                            preAuthCredentials.Add(request, basic, instead: preAuthCredential);
                     }
                     break;
             }
@@ -403,9 +382,9 @@ internal static partial class AuthenticationHelper
         }
         finally
         {
-            digest.Dispose();
             // Whatever this hop sends next is another matter: a proxy's loop runs once for each message of the origin's.
             hop.Authorize(isProxyAuth, null);
+            digest?.Dispose();
         }
     }
 

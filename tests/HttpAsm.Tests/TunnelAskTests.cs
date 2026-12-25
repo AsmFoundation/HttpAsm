@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Net;
 using System.Net.Sockets;
 using System.Text;
 
@@ -464,6 +465,47 @@ public sealed class TunnelAskTests
         }
     }
 
+    /// <summary>
+    /// A refusal's content is read out behind its head, which stays where it is for on_tunnel: with less than 1 KiB of the input's room left there, and where a trailer section does not fit
+    /// behind it whole, the connection is not kept. The room is 16 KiB for a dial of HTTP/1.1's, doubled while a head does not fit, and 64 KiB for one of HTTP/2's.
+    /// </summary>
+    /// <param name="spoken">What the dial is for.</param>
+    /// <param name="room">The input's room once the head is whole.</param>
+    [Theory]
+    [InlineData(Spoken.Http1, 16_384)]
+    [InlineData(Spoken.Http1, 32_768)]
+    [InlineData(Spoken.Http1, 65_536)]
+    [InlineData(Spoken.Http2, 65_536)]
+    public void KeepsAConnectionWithRoomForTheContent(Spoken spoken, int room)
+    {
+        Platform.RequireLinuxX64();
+        const string wide = "HTTP/1.1 407 No\r\nContent-Length: 2\r\nX-Wide: ", chunked = "HTTP/1.1 407 No\r\nTransfer-Encoding: chunked\r\n\r\n", last = "0\r\n", end = "\r\n\r\n";
+        int first = spoken == Spoken.Http1 ? 16_384 : room;                             // (the chunked refusal's head is a short one)
+        var cases = new List<(string Refusal, bool Kept)>();
+        foreach (int past in new[] { 0, 1 })
+        {
+            cases.Add((wide + new string('w', room - 1_024 + past - wide.Length - end.Length) + end + "no", past == 0));
+            cases.Add((chunked + last + "T: " + new string('w', first + past - chunked.Length - "T: ".Length - end.Length) + end, past == 0));
+        }
+
+        foreach ((string refusal, bool kept) in cases)
+        {
+            using var origin = new EchoOrigin(spoken);
+            using var proxy = Guards(origin.Port, "The right one", refusal);
+            using var engine = new H2Engine();
+            using var upstream = new TunnelUpstream
+            {
+                Proxies = [proxy.Port], Member = origin.Member, OnTunnel = ask => ask.Status == 0 ? 0 : TunnelUpstream.Authorize(engine.Server, ask.Tunnel, "The right one") == 0 ? 1 : 0,
+            }.Open();
+            H2Call call = engine.Send(upstream.Pointer, "GET", "/");
+            call.Wait();
+            Assert.Equal((0, origin.Echo("GET", "/")), (call.Error, call.BodyText));
+            Assert.Equal((kept, kept ? 1 : 2), (upstream.Asks.Last().Kept, proxy.Connections));
+            Assert.Empty(upstream.Failures);
+            proxy.AssertNoFailures();
+        }
+    }
+
     /// <summary>A refusal that comes octet by octet, its content and its trailers too: read out all the same, and the connection kept.</summary>
     /// <param name="refusal">The refusal.</param>
     [Theory]
@@ -605,12 +647,35 @@ public sealed class TunnelAskTests
                 }
 
                 proxy.Dispose();
+                while (Listens(once.Port))
+                {
+                    Thread.Sleep(1);                                                    // (its accept may hold the listener for a moment more, and a connection made then is reset, not refused)
+                }
+
                 return TunnelUpstream.Authorize(engine.Server, ask.Tunnel, "Again") == 0 ? 1 : 0;
             },
         }.Open();
         H2Call call = engine.Send(upstream.Pointer, "GET", "/");
         call.Wait();
         Assert.Equal(-(TunnelAbi.Error + Econnrefused), call.Error);
+        Assert.Empty(upstream.Failures);
+    }
+
+    /// <summary>Whether a port of 127.0.0.1 takes a connection still.</summary>
+    /// <param name="port">The port.</param>
+    /// <returns>False once a connection to it is refused.</returns>
+    private static bool Listens(int port)
+    {
+        using var probe = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        try
+        {
+            probe.Connect(IPAddress.Loopback, port);
+            return true;
+        }
+        catch (SocketException e)
+        {
+            return e.SocketErrorCode != SocketError.ConnectionRefused;
+        }
     }
 
     // ---- whose question it is, and how its way ended ----------------------------------------------------------------------------------
@@ -856,7 +921,9 @@ public sealed class TunnelAskTests
         using var proxy = new ScriptedProxy(hop =>
         {
             hop.ReadHead();
-            hop.Send($"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 299 Odd\r\nProxy-Authentication-Info: nextnonce=\"n\"\r\nX-Proof: {(proves ? "right" : "wrong")}\r\nContent-Length: 7\r\n\r\n");
+            // (Octets behind the head of the one who is turned away: the fields must be told where they still lie.)
+            hop.Send($"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 299 Odd\r\nProxy-Authentication-Info: nextnonce=\"n\"\r\nX-Proof: {(proves ? "right" : "wrong")}\r\nContent-Length: 7\r\n\r\n"
+                + (proves ? "" : new string('x', 500)));
             if (proves)
             {
                 hop.Relay(origin.Port);

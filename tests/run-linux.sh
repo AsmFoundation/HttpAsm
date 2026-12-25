@@ -244,10 +244,12 @@ run_native() {
   # gone, on both backends.
   # tests/native/keylog (4f): the key log logs both sides (this configuration's library), and the
   # NoKeyLog configuration's refuses one (keylog-off: RFC 9850 1.1's conditional compilation).
-  echo "run-linux.sh: tests/native/fallback, signals, faults, floods, dates and forks (epoll, io_uring), random, stack, keylog, resolve, deadline, cancel, registers, residue, leftovers, cpu and tiers, natively" >&2
+  # tests/native/cookies: a reader and a writer of the cookie store, each made to stand before every instruction of the
+  # other's: one of every seven of the four million orders, half a minute.
+  echo "run-linux.sh: tests/native/fallback, signals, faults, floods, dates and forks (epoll, io_uring), random, stack, keylog, resolve, deadline, cancel, registers, residue, leftovers, cookies, cpu and tiers, natively" >&2
   on_linux "$linux_env set -e; b=$bin; bash '$repo/tests/native/build.sh' $config \$b >/dev/null; \$b/fallback; \$b/signals; \$b/faults; \
     $floods_env \$b/floods; $floods_env HTTPASM_TEST_IO=uring \$b/floods; \$b/dates; HTTPASM_TEST_IO=uring \$b/dates; \
-    \$b/forks; HTTPASM_TEST_IO=uring \$b/forks; \$b/random; \$b/stack; \$b/keylog on; \$b/keylog-off off; \$b/resolve; \$b/deadline; \$b/cancel; \$b/registers; \$b/residue; \$b/leftovers; \$b/leftovers uring; \$b/cpu; \$b/tiers" || code=$?
+    \$b/forks; HTTPASM_TEST_IO=uring \$b/forks; \$b/random; \$b/stack; \$b/keylog on; \$b/keylog-off off; \$b/resolve; \$b/deadline; \$b/cancel; \$b/registers; \$b/residue; \$b/leftovers; \$b/leftovers uring; \$b/cookies; \$b/cpu; \$b/tiers" || code=$?
   # The CPU detection on CPUs this machine is not: tests/native/cpu under SDE's models, each
   # with the x86-64 level it must reach exactly, from SSE3-only (p4p) to AVX-512 with SHA512
   # (future), the AVX-512-less hybrids (adl, arl) included; then under the synthetic CPUs of

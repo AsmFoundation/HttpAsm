@@ -12,9 +12,13 @@ struc uri_parts
     .scheme:        resq 1  ; the scheme's octets, its ":" not counted; 0: a relative reference
     .http:          resq 1  ; 1: the URI it stands for is an http or https one, where a "\" before the query is a "/"
     .authority:     resq 1  ; past the "//", or 0
+    .host:          resq 1  ; its host: past its last "@", which ends a user - an earlier one, which should have been encoded,
+                            ; is the user's (as httpasm_uri_equal reads it) -, or where the authority begins
     .authority_end: resq 1
     .path:          resq 1  ; (never 0: a path is always there, if only empty)
     .path_end:      resq 1
+    .dots:          resq 1  ; 0: the path holds no dot segment, and no "\" that stands for a "/": it can be copied as it is. 1: it
+                            ; may (a segment begins with a "." or a "%", or a "\" is there)
     .query:         resq 1  ; past the "?", or 0
     .query_end:     resq 1
     .fragment:      resq 1  ; past the "#", or 0
@@ -26,6 +30,8 @@ struc uri_written
     .length:        resq 1
     .scheme:        resq 1  ; its octets: the ":" is at this offset
     .authority:     resq 1  ; past the "//", or 0
+    .of_base:       resq 1  ; 1: the authority is the base's, and with it the scheme: the same place
+    .user:          resq 1  ; 1: a user stands before its host
     .path:          resq 1  ; where the authority ends, when there is one
     .query:         resq 1  ; past the "?", or 0
     .fragment:      resq 1  ; past the "#", or 0

@@ -65,7 +65,7 @@ public sealed class HttpClientHttp3Tests
     /// <summary>A PKI's server certificate and key, as the library's servers take them.</summary>
     /// <param name="pki">The PKI.</param>
     /// <returns>The credential.</returns>
-    private static TlsInteropTests.Credential CredentialOf(TlsTestPki pki)
+    internal static TlsInteropTests.Credential CredentialOf(TlsTestPki pki)
     {
         using var key = pki.Server.GetECDsaPrivateKey()!;
         return new TlsInteropTests.Credential(key.ExportPkcs8PrivateKey(), pki.Server.RawData);
@@ -93,12 +93,38 @@ public sealed class HttpClientHttp3Tests
     /// <returns>The client (dispose it).</returns>
     private static HttpClient Theirs() => new(new SocketsHttpHandler { SslOptions = { RemoteCertificateValidationCallback = (_, _, _, _) => true } });
 
+    /// <summary>
+    /// (C5) A handshake over HTTP/3 that its server breaks off has the kind that .NET's handler gives it: one ended by a TLS alert is TLS's, one ended for a reason of QUIC's own is the connection's. (.NET's ConnectHelper reads a kind from the
+    /// exception: QUIC's AuthenticationException, which an alert makes, is a SecureConnectionError, and every other end of its handshake a ConnectionError.)
+    /// </summary>
+    /// <param name="error">The error that the server's CONNECTION_CLOSE has.</param>
+    /// <param name="kind">The kind.</param>
+    [Theory]
+    [InlineData(0x0150UL, HttpRequestError.SecureConnectionError)]                  // CRYPTO_ERROR with the alert internal_error
+    [InlineData(0x000aUL, HttpRequestError.ConnectionError)]                        // PROTOCOL_VIOLATION
+    [InlineData(0x0002UL, HttpRequestError.ConnectionError)]                        // CONNECTION_REFUSED
+    public async Task TellsWhoBrokeAHandshakeOff(ulong error, HttpRequestError kind)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        using var origin = new RawH3Origin((_, _) => { }) { RefusesWith = error };
+        using HttpClient client = Ours(pki.Root);
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"https://localhost:{origin.Port}/")
+        {
+            Version = HttpVersion.Version30,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+        };
+        var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.SendAsync(request, TestContext.Current.CancellationToken));
+        Assert.True(failure.HttpRequestError == kind, failure.ToString());
+        Assert.Null(origin.Failure);
+    }
+
     /// <summary>A GET with this version and policy: the answer's version and body, or the exception's type and its error.</summary>
     /// <param name="client">The client.</param>
     /// <param name="url">The URL.</param>
     /// <param name="version">The request's version.</param>
     /// <param name="policy">Its policy.</param>
-    /// <returns>"version body", or the exception's type name - with the HttpRequestError when it is about the version.</returns>
+    /// <returns>"version body", or the exception's type name - with the HttpRequestError when it is about the version, (C5) and of the exception inside where ConnectTimeout passed.</returns>
     private static async Task<string> Probe(HttpMessageInvoker client, string url, Version version, HttpVersionPolicy policy)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, url) { Version = version, VersionPolicy = policy };
@@ -114,6 +140,10 @@ public sealed class HttpClientHttp3Tests
         catch (NotSupportedException)
         {
             return "NotSupportedException";
+        }
+        catch (TaskCanceledException e) when (e.InnerException is TimeoutException)
+        {
+            return "TimeoutException";
         }
     }
 
@@ -246,9 +276,11 @@ public sealed class HttpClientHttp3Tests
             var version = new Version(major, major == 1 ? 1 : 0);
             var clock = Stopwatch.StartNew();
             string first = await Probe(ours, $"https://localhost:{origin.Port}/", version, policy);
-            Assert.StartsWith(expected, first, StringComparison.Ordinal);
+            // (C5: where only the time ends it, it is ours that passes, and QUIC's own ten seconds for .NET's handler here)
+            string oursExpected = expected[0] == 'H' && silent ? "TimeoutException" : expected;
+            Assert.StartsWith(oursExpected, first, StringComparison.Ordinal);
             Assert.True(clock.ElapsedMilliseconds < (expected[0] == 'H' ? 5_000 : 1_000), $"{clock.ElapsedMilliseconds} ms: {first}");
-            Assert.StartsWith(expected, await Probe(ours, $"https://localhost:{origin.Port}/", version, policy), StringComparison.Ordinal);
+            Assert.StartsWith(oursExpected, await Probe(ours, $"https://localhost:{origin.Port}/", version, policy), StringComparison.Ordinal);
             Assert.StartsWith(expected, await Probe(theirs, $"https://localhost:{origin.Port}/", version, policy), StringComparison.Ordinal);
         }
     }

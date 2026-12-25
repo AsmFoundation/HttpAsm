@@ -1,0 +1,8 @@
+HTTP/1.1 100 Continue
+
+þHTTP/1.1 103 Early
+Li
+
+þHTTP/1.1 103.1 2þ00P/1.1 200 Oth: 2
+
+ok

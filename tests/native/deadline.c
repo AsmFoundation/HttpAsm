@@ -36,11 +36,17 @@
  *      GSO) in one buffer without waiting for room: such a send never blocks, here or on any GSO path, so the TLS
  *      flush's MSG_DONTWAIT (the step 7d mutation run's c10) is kept for an engine whose output would hold more, and
  *      no test can catch its loss. The parent continues the server (SIGCONT) after each run, whatever it did.
+ *   3. A bound that the kernel refuses (M5's client, C5). httpasm_client_timeout gives a connected client's waits another
+ *      bound, by two calls of setsockopt, the sends' and then the reads'. No healthy kernel refuses either; a filter
+ *      around a container may. The caller has to hear it, for a wait that it believes unbounded would end at the
+ *      connect's time: the first call refused, both bounds are as the connect left them; the second, the sends' alone is
+ *      the new one, as httpasm.h says; and the client goes on in either case. Each run is a child process under part 1's
+ *      filter and supervisor, which reads both bounds back from the socket.
  *
  * The server: a process of its own (the library's server, cleartext and HTTPS on loopback, forked before this
  * process makes any thread) answering POST /echo with the body it got and GET /big with 256 KiB.
  *
- * Usage: deadline [transient | stopped]   (one part alone: a failure's quicker repetition, or a trace of one part)
+ * Usage: deadline [transient | stopped | refused]   (one part alone: a failure's quicker repetition, or a trace of one part)
  * Exit status: 0 when every run held; 1 with the failing ones listed (2: an unknown argument).
  * Build: tests/native/build.sh.
  */
@@ -65,6 +71,7 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -537,18 +544,13 @@ static long now_ms(void)
     return (long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
-/* stopped_run: a part 2 run's whole life in its child (this file's header): the connect, the socket found and its
- * send buffer shrunk, the bound, word to the parent (ready), the parent's word back once the server stopped (go),
- * then the request under the total. Never returns; ends by exit (transient_run says why), 0 when the request failed
- * with -ETIMEDOUT within the total and its slack; 2 the connect failed; 5 the socket was not found or refused the
- * buffer's size; 6 the outcome was another (printed); 7 the parent's word never came.
- *   ready  the pipe's write end the run's word goes to.
- *   go     the read end of the pipe the parent's word comes from. */
-static void stopped_run(int ready, int go)
+/* connect_found: connect_client, and which socket it is: the connect takes the lowest free descriptor (this process opens
+ * nothing else meanwhile; part 3's other thread opens none), probed before and checked after by its peer's port. Exits the run
+ * with 5 when it was another one.
+ *   descriptor  the socket, out; the client's, and open as long as that is.
+ * Returns the client. */
+static httpasm_client *connect_found(int *descriptor)
 {
-    alarm(RUN_SECONDS);
-    /* The connect's socket takes the lowest free descriptor (this process opens nothing else meanwhile, and has no
-     * other thread): probed here, checked after by its peer's port. */
     int probe = open("/dev/null", O_RDONLY);
     if (probe < 0)
         exit(5);
@@ -561,6 +563,22 @@ static void stopped_run(int ready, int go)
         fprintf(stderr, "    the client's socket was not descriptor %d\n", probe);
         exit(5);
     }
+    *descriptor = probe;
+    return c;
+}
+
+/* stopped_run: a part 2 run's whole life in its child (this file's header): the connect, the socket found and its
+ * send buffer shrunk, the bound, word to the parent (ready), the parent's word back once the server stopped (go),
+ * then the request under the total. Never returns; ends by exit (transient_run says why), 0 when the request failed
+ * with -ETIMEDOUT within the total and its slack; 2 the connect failed; 5 the socket was not found or refused the
+ * buffer's size; 6 the outcome was another (printed); 7 the parent's word never came.
+ *   ready  the pipe's write end the run's word goes to.
+ *   go     the read end of the pipe the parent's word comes from. */
+static void stopped_run(int ready, int go)
+{
+    alarm(RUN_SECONDS);
+    int probe;
+    httpasm_client *c = connect_found(&probe);
     int size = 4096;                                /* the kernel keeps twice it, 8 KiB at least, and stops tuning it */
     if (setsockopt(probe, SOL_SOCKET, SO_SNDBUF, &size, sizeof size) != 0)
         exit(5);
@@ -645,16 +663,96 @@ static int stopped(const char *name, int tls, int upload)
     return failed;
 }
 
+/* ---- 3. A bound that the kernel refuses. */
+
+/* The bound that part 3 asks for: a whole second, which every kernel's clock tick divides, so that it is read back as it was
+ * written; and less than the connect's, so that neither is taken for the other. */
+#define REFUSED_MS 1000
+
+/* socket_bound: how long the kernel lets one of a socket's calls wait, in milliseconds (0: for ever). Exits the run with 5 where
+ * it does not say.
+ *   fd      the socket.
+ *   option  SO_SNDTIMEO or SO_RCVTIMEO. */
+static long socket_bound(int fd, int option)
+{
+    struct timeval bound;
+    socklen_t size = sizeof bound;
+    if (getsockopt(fd, SOL_SOCKET, option, &bound, &size) != 0)
+        exit(5);
+    return (long)bound.tv_sec * 1000 + bound.tv_usec / 1000;
+}
+
+/* refused_run: a part 3 run's whole life in its child (this file's header): the supervisor, the connect, its socket found, the
+ * filter, httpasm_client_timeout with its run_fail_at-th setsockopt refused, and a request over what is left. Never returns; ends
+ * by exit (transient_run says why): 0 when call and bounds were as they must be and the request was answered; 2 the connect
+ * failed; 3 the request failed; 5 no socket found; 6 another result, or another bound (printed); 100 no filter. */
+static void refused_run(void)
+{
+    alarm(RUN_SECONDS);
+    pthread_t t;
+    if (pthread_create(&t, NULL, supervise, NULL) != 0)
+        _exit(100);
+    int fd;
+    httpasm_client *c = connect_found(&fd);
+    install_filter();
+    int result = httpasm_client_timeout(c, REFUSED_MS);
+    long sends = socket_bound(fd, SO_SNDTIMEO), reads = socket_bound(fd, SO_RCVTIMEO), calls = atomic_load(&notify_calls);
+    int result_due = run_fail_at == 0 ? 0 : -run_err;
+    long sends_due = run_fail_at == 1 ? CONNECT_MS : REFUSED_MS, reads_due = run_fail_at == 0 ? REFUSED_MS : CONNECT_MS;
+    if (result != result_due || sends != sends_due || reads != reads_due || calls != (run_fail_at == 1 ? 1 : 2)) {
+        fprintf(stderr, "    %d after %ld calls, the sends' bound %ld ms, the reads' %ld ms (%d, %ld and %ld expected)\n",
+                result, calls, sends, reads, result_due, sends_due, reads_due);
+        exit(6);
+    }
+    httpasm_client_response r;
+    result = send_request(c, "GET", "/big", NULL, 0, &r);
+    if (result != 0 || r.head.status != 200 || r.body_length != sizeof big_body) {
+        fprintf(stderr, "    GET /big afterwards: %d\n", result);
+        exit(3);
+    }
+    httpasm_client_close(c);
+    exit(0);
+}
+
+/* refused: one part 3 run in a child process, waited for. Prints its line.
+ *   name     the run's name.
+ *   fail_at  which of the two calls is refused: 1, 2, or 0 for none.
+ * Returns 0 when the run held, 1 otherwise. */
+static int refused(const char *name, long fail_at)
+{
+    char how[128];
+    run_nr = SYS_setsockopt;
+    run_err = EPERM;                                /* what a container's filter answers */
+    run_tls = 0;
+    run_fail_at = fail_at;
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid < 0) {
+        printf("deadline: %-26s FAILED: fork failed (%s)\n", name, strerror(errno));
+        return 1;
+    }
+    if (pid == 0)
+        refused_run();
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+        ;
+    int failed = judge(status, how, sizeof how);
+    printf("deadline: %-26s %s%s\n", name, failed ? "FAILED: " : fail_at == 0 ? "both bounds set" : "told, and the client goes on", how);
+    return failed;
+}
+
 int main(int argc, char **argv)
 {
-    /* which parts run: both, or the one named */
-    int transient = 1, stopped_part = 1;
+    /* which parts run: all of them, or the one named */
+    int transient = 1, stopped_part = 1, refused_part = 1;
     if (argc == 2 && strcmp(argv[1], "transient") == 0) {
-        stopped_part = 0;
+        stopped_part = refused_part = 0;
     } else if (argc == 2 && strcmp(argv[1], "stopped") == 0) {
-        transient = 0;
+        transient = refused_part = 0;
+    } else if (argc == 2 && strcmp(argv[1], "refused") == 0) {
+        transient = stopped_part = 0;
     } else if (argc != 1) {
-        fprintf(stderr, "usage: deadline [transient | stopped]\n");
+        fprintf(stderr, "usage: deadline [transient | stopped | refused]\n");
         return 2;
     }
     for (size_t i = 0; i < sizeof upload; i++)
@@ -707,6 +805,11 @@ int main(int argc, char **argv)
         failures += stopped("stopped: an upload (TLS)", 1, 1);
         failures += stopped("stopped: a GET (TLS)", 1, 0);
     }
+    if (refused_part) {
+        failures += refused("refused: no bound", 0);
+        failures += refused("refused: the sends' bound", 1);
+        failures += refused("refused: the reads' bound", 2);
+    }
     close(stop_pipe[1]);                            /* the server process's stop */
     int status = 0;
     while (waitpid(server_pid, &status, 0) < 0 && errno == EINTR)
@@ -715,6 +818,6 @@ int main(int argc, char **argv)
         printf("deadline: FAILED: the server process ended badly (status %d)\n", status);
         failures++;
     }
-    printf("deadline: %s\n", failures == 0 ? "every transient failure retried, every deadline kept" : "FAILED");
+    printf("deadline: %s\n", failures == 0 ? "every transient failure retried, every deadline kept, every refusal told" : "FAILED");
     return failures == 0 ? 0 : 1;
 }

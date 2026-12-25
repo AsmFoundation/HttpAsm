@@ -38,7 +38,8 @@
  *     the same status, body and trailers, the stream's FIN sent;
  *   - every request the server saw is one the harness asked for (h_check_request), its fields as asked; one that came in early data
  *     is a GET, HEAD, OPTIONS or TRACE without content; a POST or a PATCH is seen a second time only where the server said that it
- *     did not process the first (H3_REQUEST_REJECTED, or past its GOAWAY);
+ *     did not process the first (H3_REQUEST_REJECTED, or past its GOAWAY), and one that ended with -EAGAIN is none that a server may
+ *     have processed;
  *   - on each connection one unidirectional stream of the client's at most, its control stream (h_check_client_streams);
  *   - (LeakSanitizer) nothing the client allocated is lost.
  *
@@ -398,13 +399,18 @@ static void attend(struct call *c)
     }
 }
 
-/* documented: whether a request's end is one httpasm.h names for it. */
+/* documented: whether a request's end is one httpasm.h names for it. A failed dial's errno comes with HTTPASM_ERROR_CONNECT, and
+ * ECONNREFUSED is a dial's alone; -EAGAIN is a request's that every server it went to disowned (judge_requests holds it to that). */
 static int documented(const struct call *c)
 {
     int error = c->error;
     if (error == -ECANCELED)
         return c->gives_up;
-    if (error == 0 || error == -ECONNREFUSED || error == -ECONNRESET || error == -EPROTO || error == -ETIMEDOUT || error == -EMSGSIZE
+    if (error < -HTTPASM_ERROR_CONNECT && error > -(HTTPASM_ERROR_CONNECT + 4096)) {
+        error += HTTPASM_ERROR_CONNECT;
+        return error == -ECONNREFUSED || error == -ECONNRESET || error == -EPROTO || error == -ETIMEDOUT || error == -ENOMEM;
+    }
+    if (error == 0 || error == -EAGAIN || error == -ECONNRESET || error == -EPROTO || error == -ETIMEDOUT || error == -EMSGSIZE
         || error == -ENOMEM)
         return 1;
     return (error < -HTTPASM_ERROR_RULE && error > -(HTTPASM_ERROR_RULE + 0x1000))
@@ -476,6 +482,10 @@ static void judge_requests(void)
         h_check_client_streams(s, answered);
     }
     for (unsigned j = 0; j < call_count; j++) {
+        if (calls[j].error == -EAGAIN && processed[j] != 0) {
+            show_request(j);
+            FUZZ_CHECK(0, "request %s ended with -EAGAIN, processed by nobody, and a server may have processed it", calls[j].path);
+        }
         if (processed[j] <= 1 || (strcmp(asked[j].method, "POST") != 0 && strcmp(asked[j].method, "PATCH") != 0))
             continue;
         show_request(j);

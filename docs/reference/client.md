@@ -1,8 +1,8 @@
 # The client
 
-The client (Linux): one blocking HTTP/1.1 connection, requests answered in order, in the clear (httpasm\_client\_connect) or over TLS (httpasm\_client\_connect\_tls: TLS 1.3, or 1.2 to a server that speaks no more) - or (M4 step 9) one HTTP/3 connection over QUIC (httpasm\_client\_connect\_quic), one request at a time, driven by the calling thread. Not thread-safe: one thread at a time per client.
+The client (Linux): one blocking HTTP/1.1 connection, requests answered in order, in the clear (httpasm\_client\_connect) or over TLS (httpasm\_client\_connect\_tls: TLS 1.3, or 1.2 to a server that speaks no more) - or (M4 step 9) one HTTP/3 connection over QUIC (httpasm\_client\_connect\_quic), one request at a time, driven by the calling thread. Not thread-safe: one thread at a time per client, but for httpasm\_client\_cancel, by which another thread ends what that one waits for.
 
-**In this section:** [`httpasm_client`](#httpasm_client) · [`httpasm_client_response`](#httpasm_client_response) · [`httpasm_client_connect`](#httpasm_client_connect) · [`httpasm_client_send`](#httpasm_client_send) · [`httpasm_client_close`](#httpasm_client_close) · [`httpasm_client_limit`](#httpasm_client_limit) · [`httpasm_client_connect_quic`](#httpasm_client_connect_quic) · [`httpasm_client_send_many`](#httpasm_client_send_many) · [`httpasm_client_update_keys`](#httpasm_client_update_keys) · [`httpasm_client_connect_tls`](#httpasm_client_connect_tls) · [`httpasm_client_tls`](#httpasm_client_tls) · [`httpasm_client_session`](#httpasm_client_session)
+**In this section:** [`httpasm_client`](#httpasm_client) · [`httpasm_client_response`](#httpasm_client_response) · [`httpasm_client_connect`](#httpasm_client_connect) · [`httpasm_client_create`](#httpasm_client_create) · [`httpasm_client_open`](#httpasm_client_open) · [`httpasm_client_cancel`](#httpasm_client_cancel) · [`httpasm_client_send`](#httpasm_client_send) · [`httpasm_client_close`](#httpasm_client_close) · [`httpasm_client_limit`](#httpasm_client_limit) · [`httpasm_client_timeout`](#httpasm_client_timeout) · [`httpasm_client_connect_quic`](#httpasm_client_connect_quic) · [`httpasm_client_send_many`](#httpasm_client_send_many) · [`httpasm_client_update_keys`](#httpasm_client_update_keys) · [`httpasm_client_connect_tls`](#httpasm_client_connect_tls) · [`httpasm_client_tls`](#httpasm_client_tls) · [`httpasm_client_session`](#httpasm_client_session)
 
 > [!NOTE]
 > The declarations and their comments below are `httpasm.h`'s own. A label such as `(M4 step 6a)` names the
@@ -59,6 +59,57 @@ httpasm_client *httpasm_client_connect(const httpasm_address *address, uint32_t 
                                        int *error);
 ```
 
+<a id="httpasm_client_create"></a>
+
+### `httpasm_client_create`
+
+```c
+/* (M5's client, C5) A client in two steps, made and then opened. httpasm_client_connect and
+ * httpasm_client_connect_tls are both in one, and hand the client out once it is connected: too late
+ * for whoever may want to give the connecting up, since httpasm_client_cancel needs the client.
+ * Returns a client without a connection, or NULL (no memory). Before it is opened
+ * httpasm_client_send answers -ENOTCONN, and httpasm_client_limit may be set. httpasm_client_close
+ * frees it, opened or not. */
+httpasm_client *httpasm_client_create(void);
+```
+
+<a id="httpasm_client_open"></a>
+
+### `httpasm_client_open`
+
+```c
+/* (M5's client, C5) Connects a client of httpasm_client_create's: without a config (NULL; options are
+ * not read then) as httpasm_client_connect does, with one as httpasm_client_connect_tls, the
+ * handshake complete before it returns. Returns 0; or what those two give as *error; -EISCONN for a
+ * client that was opened before, whatever became of that: a client has one connection in its life;
+ * -ECANCELED once httpasm_client_cancel was called, before or meanwhile. After a failure there is
+ * nothing to do with the client but httpasm_client_close - except for a config or options refused
+ * with -EINVAL, which are looked at before anything is tried: it may be opened again with others. */
+int httpasm_client_open(httpasm_client *client, const httpasm_address *address, uint32_t timeout_ms,
+                        const httpasm_tls13_client_config *config,
+                        const httpasm_tls13_client_options *options);
+```
+
+<a id="httpasm_client_cancel"></a>
+
+### `httpasm_client_cancel`
+
+```c
+/* (M5's client, C5) From any thread, and from several at once: ends what another thread waits for in
+ * httpasm_client_open or httpasm_client_send on this client, whatever it waits for - the server's
+ * answer to a connect, room to send, the next octet -, and all that is asked of the client later. Each
+ * such call answers -ECANCELED, its connection closed, as soon as its thread runs again, where a
+ * timeout would have ended it only in its own time. Returns 0 without waiting for that; -EOPNOTSUPP
+ * for a QUIC client (httpasm_client_connect_quic's), whose calls go on.
+ * For good: close the client and make another. The server learns no more than that the connection was
+ * closed, so a request that had left may be carried out. An answer that came whole in the same moment
+ * is not given.
+ * Footguns: never beside or after httpasm_client_close, which frees the client: whoever may cancel has
+ * to be kept from it first. Not from a signal handler: it may have interrupted the very connect that
+ * the cancel would wait to see begin. */
+int httpasm_client_cancel(httpasm_client *client);
+```
+
 <a id="httpasm_client_send"></a>
 
 ### `httpasm_client_send`
@@ -70,15 +121,21 @@ httpasm_client *httpasm_client_connect(const httpasm_address *address, uint32_t 
  * (chunked decoded, trailers apart, or until the close). 0; -(HTTPASM_ERROR_RULE + the rule's
  * HTTPASM_ERROR_*) for a request the writer refuses (nothing sent) or an invalid response
  * (connection closed; a trailer section's rule too, and the limits of HTTPASM_CLIENT_FIELDS:
- * HTTPASM_ERROR_TOO_MANY_FIELDS); -errno for I/O
+ * HTTPASM_ERROR_TOO_MANY_FIELDS, and of the 1xx before one answer, 64 KiB together:
+ * HTTPASM_ERROR_HEAD_TOO_LARGE); -errno for I/O
  * (ETIMEDOUT, ECONNRESET, ENOMEM; connection closed) - httpasm_client_limit's bounds among them:
  * -EMSGSIZE for a response past its max_response, -ETIMEDOUT past its total_ms (connection
  * closed); -ENOTCONN once the connection is closed,
- * which also follows a response that does not keep it, or a request that asked to close.
+ * which also follows a response that does not keep it, or a request that asked to close - and when it
+ * ended since the last call, the server having closed or reset it while it was idle, which this call
+ * finds before it sends anything (its own TLS failure too, once a request was answered here).
  * Unsolicited octets are never read as a response (RFC 9112 9.2): octets after a response
  * close the connection once it is returned; octets that came while idle fail the next send
- * with -EPROTO, and an idle connection the server closed with -ECONNRESET, before anything is
- * sent (so that request can safely be retried on a new connection).
+ * with -EPROTO, before anything is sent.
+ * So -ENOTCONN and -EPROTO on a connection that had answered say that nothing of this request was
+ * sent: a new connection may have it, whatever its method. -ECONNRESET, -EPIPE and a TLS failure
+ * do not: the server may have acted on it, so only a request that may be repeated goes again
+ * (RFC 9110 9.2.2). (Until 2026-12-25 an idle connection's end was -ECONNRESET as well.)
  * (M4 step 9) Over HTTP/3 (httpasm_client_connect_quic's client): one request on a new stream -
  * HEADERS (:method; :scheme, the request's or "https"; :authority, the request's or the connect's
  * server_name; :path; content-length as HTTP/1.1's framing; expect: 100-continue when asked; the
@@ -90,7 +147,8 @@ httpasm_client *httpasm_client_connect(const httpasm_address *address, uint32_t 
  * server's SETTINGS_MAX_FIELD_SECTION_SIZE (HTTPASM_ERROR_HEAD_TOO_LARGE): refused,
  * -(HTTPASM_ERROR_RULE + rule), nothing sent. A malformed response - its head's rule, DATA past or
  * short of content-length or where none may come (HTTPASM_ERROR_CONTENT_LENGTH), a section past
- * 64 KiB, 128 fields or QPACK's integers - fails the request alone, -(HTTPASM_ERROR_RULE + rule):
+ * 64 KiB (the interim ones' together too), 128 fields or QPACK's integers - fails the request alone,
+ * -(HTTPASM_ERROR_RULE + rule):
  * the stream is stopped and reset (H3_MESSAGE_ERROR, RFC 9114 4.1.2; H3_EXCESSIVE_LOAD past the
  * limits) and the connection goes on; so does a request past max_response (-EMSGSIZE) or past
  * total_ms or the connect's timeout_ms without a datagram (-ETIMEDOUT), its stream cancelled
@@ -98,13 +156,18 @@ httpasm_client *httpasm_client_connect(const httpasm_address *address, uint32_t 
  * GOAWAY) - safe to retry; -ECONNRESET: it reset the stream otherwise, or ended it before a final
  * answer. A GOAWAY that leaves the next request unprocessed closes the client once the call it
  * came in ends (-ENOTCONN after); one found before anything is sent fails the call with
- * -ECONNRESET, nothing sent. The connection's end fails the call and closes the client: the
- * server's close (-ECONNRESET - while idle too, found before anything is sent: safe to retry), a
+ * -ENOTCONN, nothing sent. The connection's end fails the call and closes the client: the
+ * server's close (-ECONNRESET - but -ENOTCONN for one found before anything is sent, whatever ended
+ * the connection, once it carried a request: safe to retry), a
  * breach of HTTP/3's or QUIC's rules (-EPROTO: the connection closed with its code, frames out of
  * order H3_FRAME_UNEXPECTED ...), the idle timeout (-ETIMEDOUT). Footgun: between calls nothing runs a
  * QUIC client - what the server sends waits in the socket and acknowledgments owed wait for the
  * next call - so one left idle past its idle timeout (30 s, or the server's shorter one) finds its
- * connection over at the next send. */
+ * connection over at the next send.
+ * (M5's client, C5) A request's own Authorization or Proxy-Authorization is wiped from the client's
+ * memory once its head left, or never will. Over HTTP/3 that is when the server's acknowledgment
+ * was heard, which the next call may be the first to hear, and at the client's close at the
+ * latest. httpasm_upstream_post says what of a request is a secret, and what is not. */
 int httpasm_client_send(httpasm_client *client, const httpasm_request *request,
                         const uint8_t *body, size_t length, httpasm_client_response *response);
 ```
@@ -143,6 +206,20 @@ void httpasm_client_close(httpasm_client *client);
  * DATA), and either bound fails the request alone: its stream is cancelled, the connection goes
  * on. */
 void httpasm_client_limit(httpasm_client *client, size_t max_response, uint32_t total_ms);
+```
+
+<a id="httpasm_client_timeout"></a>
+
+### `httpasm_client_timeout`
+
+```c
+/* (M5's client, C5) What each later wait of a connected client may take, in the place of the connect's
+ * timeout_ms, which holds for them until this is called: room to send, the response's next octets, over HTTP/3
+ * the server's next datagram. 0: no bound, for a caller who gives a connect little time and an answer as much as
+ * it needs; from another thread httpasm_client_cancel still ends the call. httpasm_client_limit's total_ms bounds
+ * a send besides, whichever is nearer. Returns 0; -EINVAL (a NULL client); -ENOTCONN (not connected yet, or no
+ * more); the socket's own -errno. */
+int httpasm_client_timeout(httpasm_client *client, uint32_t timeout_ms);
 ```
 
 <a id="httpasm_client_connect_quic"></a>
@@ -291,10 +368,12 @@ int httpasm_client_update_keys(httpasm_client *client);
  * KiB - see the engine's sections).
  * httpasm_client_send over TLS: the idle check before a request takes the records the server
  * may send while idle (NewSessionTicket: saved for httpasm_client_session; KeyUpdate) and keeps
- * its answers for the rest (application data: -EPROTO; close_notify or FIN: -ECONNRESET, the
- * request not sent); a body delimited by the close ends only at close_notify - a FIN without it
+ * its answers for the rest (application data: -EPROTO; close_notify, a FIN or a reset: -ENOTCONN,
+ * the request not sent); a body delimited by the close ends only at close_notify - a FIN without it
  * is a truncation (RFC 9112 9.8): -ECONNRESET; a record that fails (a changed octet, the
- * server's alert) fails the call with its TLS code and closes the connection. */
+ * server's alert) fails the call with its TLS code and closes the connection. One met by the idle
+ * check has that code before the first answer alone - a server that refuses the client's certificate
+ * says so behind the handshake -, and is -ENOTCONN after it. */
 httpasm_client *httpasm_client_connect_tls(const httpasm_address *address, uint32_t timeout_ms,
                                            const httpasm_tls13_client_config *config,
                                            const httpasm_tls13_client_options *options,

@@ -39,6 +39,8 @@ One run of the scenario is a whole life, through the public API as any caller dr
   frames, a frame that breaks the protocol, a body past its content-length, windows taken to their grant,
   a pulled body's octets past its read, and more of them than their first room takes, a lent body answered before
   it all left, an upload whose last piece is empty.
+  Three requests have an `Authorization` of their own - this lent body's, the echoed POST and the one that the handler sends -, for
+  what the library made of it is wiped wherever it is freed, on the ways that a failure takes too.
 - **The upstream client over HTTP/3:** an upstream over IPv6 and one over IPv4, whose member speaks HTTP/3 on
   the same server's UDP side - a request on each (the worker's HTTP/3 side made at the first dial), a 64 KB
   head cut between datagrams, a 2 MiB answer, a 200,000-octet POST echoed, an upload in pieces small (copied)
@@ -66,6 +68,9 @@ One run of the scenario is a whole life, through the public API as any caller dr
   fetches over HTTP (a large body under the client's limit and deadline, a query too long for the fetch's
   frame, a name through the resolver, OCSP requests as GET and as POST); the online verification asking
   both responders, answering again from its cache, and fetching CRLs into its store.
+- **Cookies:** a store created, twelve cookies received, which make it ask for memory in each way it does (its first
+  piece, another for a cookie that does not fit, another for the domain of one that did). After a refusal the store must
+  hold what it held, and take the same cookie when it comes again.
 
 ## What fails, and what must hold
 
@@ -125,7 +130,7 @@ HTTP/2 server: the copy of an answer's rest that waited for a window, when the o
 - **Give every step a row of its own.** The worker threads' allocations are named by step, in tables with
   room for a fixed number of steps; past the last, steps share its row and their sites are named alike.
   The scenario had grown to 29 steps against room for 24 - found on 2026-12-12, when the upstream client's
-  steps listed their sites under "the trust stores' loads". The tables hold 64 now, for the scenario's 58.
+  steps listed their sites under "the trust stores' loads". The tables hold 80 now, for the scenario's 65.
 - **End a step where nothing allocates after it.** A step ends when its request is answered, and the upstream client gives a
   large input back after it told the answer: the small block that replaces it was named by whichever thread was quicker, and
   a sweep whose counting runs and child disagreed never failed it. On 2026-12-23 the coverage gate showed the branch

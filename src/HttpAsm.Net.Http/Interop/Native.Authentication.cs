@@ -95,7 +95,8 @@ internal static unsafe partial class Native
     /// <summary>HTTPASM_FIELD_*: the ids of the two fields that challenge.</summary>
     internal const ushort FieldProxyAuthenticate = 39, FieldWwwAuthenticate = 52;
 
-    /// <summary>HTTPASM_REQUEST_PIN: a challenge of NTLM's or Negotiate's keeps the connection it came over for the request that answers it.</summary>
+    /// <summary>HTTPASM_REQUEST_PIN: an answer with a word of NTLM's or Negotiate's keeps the connection it came over - a challenge for the request that answers it, the server's last word until somebody judged it. Footgun: each one that is kept is
+    /// the caller's to let go, by a request that names it, by <see cref="UpstreamUnpin"/> or by <see cref="UpstreamUnpinClose"/>.</summary>
     internal const uint RequestPin = 0x0400;
 
     /// <summary>HTTPASM_ERROR_HTTP11_REQUIRED: the server did nothing of a request but say that it takes it over HTTP/1.1 alone.</summary>
@@ -281,6 +282,13 @@ internal static unsafe partial class Native
     /// <returns>0, also for one that is gone; -EINVAL; -ECANCELED: the server is not running; -ENOMEM: it closes when its wait ends.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_unpin")]
     internal static partial int UpstreamUnpin(nint server, ulong connection);
+
+    /// <summary>Closes a pinned connection instead, from any thread: at once where it waits, and where its answer is still on its way once that is whole, its reader hearing nothing of it.</summary>
+    /// <param name="server">The server whose worker keeps it, not destroyed.</param>
+    /// <param name="connection">Its number.</param>
+    /// <returns>As <see cref="UpstreamUnpin"/>'s.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_unpin_close")]
+    internal static partial int UpstreamUnpinClose(nint server, ulong connection);
 
     /// <summary>What binds a token to the TLS connection an answer came over (RFC 5929's tls-server-end-point). Footgun: inside head() alone, for a request with <see cref="RequestPin"/>.</summary>
     /// <param name="answer">The answer.</param>

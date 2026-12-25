@@ -29,7 +29,8 @@
  * same world in TLS 1.2 (tls_ct.h's tls12): the client's whole side and the server's, each receive under kept_call.
  * (M5's client, C5) The content codings' decoder: a body of each coding in pieces, until every answer it has was met.
  * (M5's client, C5) An upstream behind a proxy (tunnel_calls): SOCKS' messages and answers, create with all that each kind may name, its
- * refusals, a request to a proxy that reads it, posted, on_tunnel's answer, and the release. The blocking client in two steps
+ * refusals, a request to a proxy that reads it, posted, on_tunnel's answer, and the release. Pinned connections' own (pin_calls): both unpins, and what
+ * binds a token to a connection and to a certificate. The blocking client in two steps
  * (client_calls): made, opened in vain, cancelled, closed; and opened to a server whose answer to its TLS hello is no TLS.
  *
  * Usage: registers
@@ -521,6 +522,30 @@ static int tunnel_asked(void *context, httpasm_upstream *upstream, uint64_t tunn
     return 0;
 }
 
+/* pin_calls: (M5's client, C5) the entry points of pinned connections: both unpins of a number that the server's one worker may give and gave nobody, and
+ * of one that names a worker it has not; what binds a token to a connection that an answer does not have, and to a certificate (its signature's
+ * hash is SHA-384).
+ *   server  running, with one worker. */
+static void pin_calls(httpasm_server *server)
+{
+    static const struct {
+        const char *what;
+        int (*unpin)(httpasm_server *, uint64_t);
+    } unpins[2] = { { "httpasm_upstream_unpin", httpasm_upstream_unpin }, { "httpasm_upstream_unpin_close", httpasm_upstream_unpin_close } };
+    const uint64_t number = (uint64_t)1 << 63;
+    for (int i = 0; i < 2; i++) {
+        const uint64_t nobodys[KEPT_ARGS] = { (uint64_t)server, number }, elsewhere[KEPT_ARGS] = { (uint64_t)server, number | 1 };
+        check(unpins[i].what, (const void *)unpins[i].unpin, nobodys, 0);
+        check(unpins[i].what, (const void *)unpins[i].unpin, elsewhere, (int64_t)(uint32_t)-EINVAL);
+    }
+    static httpasm_client_response answer;
+    static uint8_t out[64];
+    const uint64_t answer_args[KEPT_ARGS] = { (uint64_t)&answer, (uint64_t)out };
+    check("httpasm_upstream_end_point, of no connection", (const void *)httpasm_upstream_end_point, answer_args, 0);
+    const uint64_t certificate_args[KEPT_ARGS] = { (uint64_t)tr_leaf, sizeof tr_leaf, (uint64_t)out };
+    check("httpasm_tls_server_end_point", (const void *)httpasm_tls_server_end_point, certificate_args, 48);
+}
+
 /* tunnel_calls: (M5's client, C5) the proxies' entry points under kept_call: a SOCKS handshake of each version by hand; an upstream of each kind with
  * everything it may name, made and released, CONNECT's head outgrowing its first room; two refusals, before create's block and behind it; then, on a server
  * that never listens, a request with credentials of its own to a proxy that is not there - the head outgrows its room, the post says 0 and done() the
@@ -668,6 +693,7 @@ static int tunnel_calls(void)
     check("httpasm_upstream_tunnel_authorize, NULL", (const void *)httpasm_upstream_tunnel_authorize, none_args, 0);
     uint64_t wrong_args[KEPT_ARGS] = { (uint64_t)server, nobodys, (uint64_t)"no\nvalue", 8 };
     check("httpasm_upstream_tunnel_authorize, no value", (const void *)httpasm_upstream_tunnel_authorize, wrong_args, (int64_t)(uint32_t)-EINVAL);
+    pin_calls(server);
     httpasm_server_stop(server);
     httpasm_server_destroy(server);
     httpasm_upstream_destroy(upstream);
@@ -713,6 +739,8 @@ static int client_calls(void)
     uint64_t open_args[KEPT_ARGS] = { (uint64_t)client, (uint64_t)&address, 3000 };
     uint64_t send_args[KEPT_ARGS] = { (uint64_t)client, (uint64_t)&request, 0, 0, (uint64_t)&response };
     uint64_t client_args[KEPT_ARGS] = { (uint64_t)client };
+    uint64_t timeout_args[KEPT_ARGS] = { (uint64_t)client, 1000 };
+    check("httpasm_client_timeout, without a connection", (const void *)httpasm_client_timeout, timeout_args, (int64_t)(uint32_t)-ENOTCONN);
     check("httpasm_client_open, where nobody listens", (const void *)httpasm_client_open, open_args, (int64_t)(uint32_t)-ECONNREFUSED);
     check("httpasm_client_open, again", (const void *)httpasm_client_open, open_args, (int64_t)(uint32_t)-EISCONN);
     check("httpasm_client_send, without a connection", (const void *)httpasm_client_send, send_args, (int64_t)(uint32_t)-ENOTCONN);

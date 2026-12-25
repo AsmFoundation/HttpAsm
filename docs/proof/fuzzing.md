@@ -1,7 +1,7 @@
 # Fuzzing
 
 Every parser in HttpAsm takes bytes from the network, a file or a peer it does not trust. Each one has a
-fuzzer, and so do the whole server and client: 77 fuzzers in `tests/fuzz/`.
+fuzzer, and so do the whole server and client: 79 fuzzers in `tests/fuzz/`.
 
 ## How a fuzzer runs
 
@@ -37,6 +37,7 @@ Some fuzzers hold HttpAsm to an implementation written apart from it, input by i
 | `redirect` | uriparser 1.0.3, wherever both texts are URI references by RFC 3986's grammar; and, for every input, RFC 3986 5.2 and the rules of a redirect written out in the harness |
 | `cookie`, `cookies` | RFC 6265's algorithms written out in C beside the harnesses: the grammar, and a store that is a list, given every call that the real one is given |
 | `challenge`, `credentials` | A reader of the fields and Digest's formulas, written a second time in the harness: every challenge, parameter, text and verdict the same |
+| `endpoint` | A reading of the signature's algorithm written in the harness: the hash that RFC 5929 names for the certificate, or none |
 | `socks` | A client's side of SOCKS 4, 4a and 5 written in the harness from RFC 1928, RFC 1929 and the texts of SOCKS 4: every message and every verdict |
 | `xdp_frame` | A frame reader written in the harness from RFC 791, 768, 8200 and 1071: the same verdict on every input, the same view of every frame taken, and each frame built again from that view read back the same |
 
@@ -46,7 +47,7 @@ Some fuzzers hold HttpAsm to an implementation written apart from it, input by i
 |---|---|
 | HTTP/1.1 | `h1_request`, `h1_request_diff`, `h1_response`, `h1_write`, `chunked`, `url`, `alt_svc` |
 | Redirects and cookies | `redirect`, `cookie`, `cookies` |
-| Authentication | `challenge` (the challenges and parameters read), `credentials` (Basic's and Digest's answers) |
+| Authentication | `challenge` (the challenges and parameters read), `credentials` (Basic's and Digest's answers), `endpoint` (the certificate's hash that a token is bound to), `pinned` (the connection that one caller keeps for it) |
 | HTTP/2 and HPACK | `h2_request`, `h2_client`, `h2_reads`, `hpack`, `hpack_nghttp2` |
 | HTTP/3 and QPACK | `h3_frame`, `h3_request`, `h3_client`, `qpack`, `qpack_nghttp3` |
 | QUIC | `quic_codec`, `quic_protect`, `quic_conn`, `quic_heap`, `quic_table`, `quic_server`, `quic_client` |
@@ -73,7 +74,12 @@ and a request that may not go twice is seen again only where the server said it 
 
 `tunnel` plays a hostile proxy to the upstream client: an input is a dialogue, over as many connections as the client makes of it. Every message to
 the proxy must be the one that is due, octet for octet, and a request may come only over a connection whose last answer granted it, as the harness reads that
-answer itself. An error that says that nothing was sent must be true.
+answer itself. An error that says that the request may go another way must be true, whoever is asked for credentials must hear once how each dial ended, and nothing
+may wait for the end of a window, for the proxy ends every connection.
+
+`pinned` plays a hostile origin to callers who keep a connection from one message to the next, as NTLM needs. A message that names a connection
+must come over that one, right behind the message whose answer named it, once or not at all, and nobody else's request between the two, whatever the origin
+said, and whatever the caller did with the connection: named it, gave it back, closed it, forgot it, or named it twice.
 
 ## In CI, and as tests
 
@@ -97,6 +103,10 @@ Longer runs close a step's work, each input at every tier. Some of them, as reco
 | 2026-12-23 | `h3_client`, new: 25 minutes in four processes, after its first find was fixed; and `quic_client`, moved onto the same hostile server, 10 minutes in four | `h3_client` 178,146, `quic_client` 35,852 | Within `h3_client`'s first 400 inputs: every HTTP/3 connection of a worker shared one QPACK decoder and encoder, which take nothing more after a refusal, so one server's malformed field section ended HTTP/3 to every other server. Each connection has its own now, and a test with two servers holds it. Nothing after that |
 | 2026-12-23 | `quic_conn`, its connections given a pool of one block that grows into memory of the harness's own: 15 minutes in four processes, and 25 in four after the fix | 1,332,213, then 3,165,549 | A client's CONNECTION_CLOSE in its very first datagram: the connection ended without ever telling CLOSED, on which a program frees what it keeps for it. The next call tells it now; the input is in the corpus. Nothing in the pool, and nothing after the fix |
 | 2026-12-24 | `h2_reads`, new: 25 minutes in twelve processes, after its find was fixed; beside it `quic_conn` and `h2_client` for 15 and `h3_client` for 20 minutes in four each | `h2_reads` 5,413,720, `quic_conn` 2,846,118, `h2_client` 185,036, `h3_client` 174,118 | Within `h2_reads`' first 20 inputs: a streamed answer whose last octets came before its reader took them could not be cancelled. The cancel found nothing to end, the final call never came, and the octets stayed in memory: of `HttpAsmHandler` too, where its draining is off. A cancel ends such an answer now. Nothing after that |
+| 2026-12-24 | `challenge` and `credentials`, new: 21 minutes in two processes each | `challenge` 3,638,769, `credentials` 4,664,181 | Nothing |
+| 2026-12-24 | `redirect`, `cookie` and `cookies`, new: 25 minutes each, and 25 again after what they found was mended; and `redirect` on the 25th, its code worked over for speed, 15 minutes in four processes | 34.4 million, then 17.0 million (`redirect` 8,739,624, `cookie` 6,042,049, `cookies` 2,255,140), then 14,667,880 | Two faults within `redirect`'s first minutes. A host that differed only in the case of a percent-encoding's digits passed for another origin, so what a request keeps for its own origin (Referer, Origin) would have stayed behind on the way to the same server. And `Content\rType` passed for a field that describes content, for the step that folds a letter's case makes a "-" of a CR. Both are fixed, each with a test. Nothing after that |
+| 2026-12-25 | `tunnel`, new: 25 minutes in four processes; `socks`, new, and `h1_response` and `h1_write`, which had learned what proxies need, 25 minutes each | `tunnel` 105,286 dialogues, `socks` 31,986,646, `h1_response` 15,340,508, `h1_write` 1,178,220 | Nothing wrong in the code, but in what it promised: the errors that say that a proxy failed said too that nothing had been sent to the origin, and one came after an HTTP/2 origin had read the request and sent GOAWAY. The rest were slips of the harness on a machine that others used: two CONNECTs heard at once, pauses that took longer than a window, another program's client at its port |
+| 2026-12-25 | `pinned`, new: 21 minutes in three processes; `endpoint`, new: 21 minutes | `pinned` 342,533 conversations, `endpoint` 24,745,339 certificates | Nothing |
 
 ## What fuzzing does not cover
 

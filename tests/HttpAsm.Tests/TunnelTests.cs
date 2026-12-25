@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -15,7 +16,7 @@ namespace HttpAsm.Tests;
 public sealed class TunnelTests
 {
     /// <summary>Linux's errno's, as a request hears them behind HTTPASM_ERROR_PROXY.</summary>
-    private const int Econnrefused = 111, Etimedout = 110, Econnreset = 104, Eproto = 71;
+    private const int Econnrefused = 111, Etimedout = 110, Econnreset = 104, Enetunreach = 101, Eproto = 71;
 
     /// <summary>The structure's size as the library reports it, and the options' with it: a mirror that lags would have create refuse
     /// everything.</summary>
@@ -389,7 +390,63 @@ public sealed class TunnelTests
         Assert.Equal(-(TunnelAbi.Error + 0x3000 + (int)ParseError.HeadTooLarge), call.Error);
     }
 
-    /// <summary>A proxy that is not there, and one that says nothing: the connect's own error, and the window's end, each the proxy's. The
+    /// <summary>
+    /// What a proxy may say before its answer: interim heads, 64 KiB of them for one CONNECT, as many octets as one head may have; the answer behind them
+    /// opens the tunnel. One octet more, and the dial is over there and then, though the answer lies behind it: a proxy that says "102 Processing"
+    /// for ever would else have a worker read for nothing until the dial's window ends (.NET's handler counts them so too, against its
+    /// MaxResponseHeadersLength). In pieces that end anywhere, for the count goes over reads. Each CONNECT has a count of its own: a refusal behind
+    /// as many, and the next CONNECT on the same connection may be answered so again.
+    /// </summary>
+    /// <param name="more">Octets beyond the 64 KiB.</param>
+    /// <param name="error">What the request hears.</param>
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(1, -(TunnelAbi.Error + 0x3000 + (int)ParseError.HeadTooLarge))]
+    [Requirement("RFC9110-15.2-3#1")]
+    public void BoundsTheInterimAnswers(int more, int error)
+    {
+        Platform.RequireLinuxX64();
+        const string Interim = "HTTP/1.1 102 Processing\r\n\r\n";
+        int whole = 65536 / Interim.Length - 2;
+        string last = "HTTP/1.1 103 Early Hints\r\nX: \r\n\r\n";
+        string heads = string.Concat(Enumerable.Repeat(Interim, whole));
+        last = last.Insert(last.Length - 4, new string('x', 65536 - heads.Length - last.Length + more));    // (of the size that is missing)
+        using var origin = new EchoOrigin(Spoken.Http1);
+        using var proxy = new ScriptedProxy(hop =>
+        {
+            hop.ReadHead();
+            Say("HTTP/1.1 407 No\r\nContent-Length: 0\r\n\r\n");
+            if (error == 0)
+            {
+                hop.ReadHead();
+                Say("HTTP/1.1 200 OK\r\n\r\n");
+                hop.Relay(origin.Port);
+                return;
+            }
+
+            hop.ReadToEnd();
+
+            void Say(string answer)
+            {
+                string all = heads + last + answer;
+                for (int at = 0; at < all.Length; at += 7001)
+                {
+                    hop.Send(all[at..Math.Min(all.Length, at + 7001)]);
+                }
+            }
+        });
+        using var engine = new H2Engine();
+        using var upstream = new TunnelUpstream { Proxies = [proxy.Port], OnTunnel = ask => TunnelUpstream.Authorize(engine.Server, ask.Tunnel, "Basic x") == 0 ? 1 : 0 }.Open();
+        H2Call call = engine.Send(upstream.Pointer, "GET", "/");
+        call.Wait();
+        Assert.Equal((error, error == 0 ? 2 : 1), (call.Error, upstream.Asks.Count));
+        Assert.Equal(1, proxy.Connections);
+        proxy.AssertNoFailures();
+        Assert.Empty(upstream.Failures);
+    }
+
+    /// <summary>A proxy that is not there, one at an address to which nothing can connect (224.0.0.1, a multicast one: connect refuses it at once, before any packet
+    /// leaves), and one that says nothing: the connect's own errors, and the window's end, each the proxy's. The
     /// window is one for the whole way: the TCP connect took none of it here, and it ends all the same.</summary>
     /// <param name="kind">The proxy's kind.</param>
     [Theory]
@@ -406,12 +463,59 @@ public sealed class TunnelTests
         refused.Wait();
         Assert.Equal(-(TunnelAbi.Error + Econnrefused), refused.Error);
 
+        using var nowhere = new TunnelUpstream { Kind = kind, Host = "192.0.2.1", Address = IPAddress.Parse("224.0.0.1"), Proxies = [80] }.Open();
+        H2Call atOnce = engine.Send(nowhere.Pointer, "GET", "/");
+        atOnce.Wait();
+        Assert.Equal(-(TunnelAbi.Error + Enetunreach), atOnce.Error);
+
         using var quiet = new TunnelUpstream { Kind = kind, Host = "192.0.2.1", Proxies = [silent.Port], Change = o => o with { ConnectTimeoutMs = 300 } }.Open();
         long from = Environment.TickCount64;
         H2Call late = engine.Send(quiet.Pointer, "GET", "/");
         late.Wait();
         Assert.Equal(-(TunnelAbi.Error + Etimedout), late.Error);
         Assert.InRange(Environment.TickCount64 - from, 250, TunnelAbi.Patience);
+    }
+
+    /// <summary>A proxy whose machine takes no connection (a listener whose accept queue, of one, is full: later SYNs are dropped): the window ends while the connect is still on
+    /// its way, and that is the proxy's as well.</summary>
+    [Fact]
+    public void TellsAProxyThatTakesNoConnection()
+    {
+        Platform.RequireLinuxX64();
+        using var full = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        full.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        full.Listen(0);
+        using var filler = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        filler.Connect(full.LocalEndPoint!);
+        using var engine = new H2Engine();
+        using var upstream = new TunnelUpstream { Proxies = [((IPEndPoint)full.LocalEndPoint!).Port], Change = o => o with { ConnectTimeoutMs = 300 } }.Open();
+        H2Call late = engine.Send(upstream.Pointer, "GET", "/");
+        late.Wait();
+        Assert.Equal(-(TunnelAbi.Error + Etimedout), late.Error);
+    }
+
+    /// <summary>A proxy whose TLS chooses another protocol that the caller's own configuration offered: HTTP/1.1 is all that is spoken with a proxy, so the dial ends there,
+    /// and nothing was said to this one.</summary>
+    /// <param name="chosen">What it chooses: a name as long as HTTP/1.1's, and a shorter one.</param>
+    [Theory]
+    [InlineData("http/1.0")]
+    [InlineData("spdy/3")]
+    public void SpeaksHttp11AloneWithAProxy(string chosen)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        var heard = new System.Collections.Concurrent.ConcurrentQueue<int>();
+        using var proxy = new ScriptedProxy(hop => heard.Enqueue(hop.ReadToEnd()), pki.Server) { Alpn = [new SslApplicationProtocol(chosen)] };
+        using var offered = new HttpsClientConfig([chosen, "http/1.1"]);
+        using var upstream = new TunnelUpstream { Proxies = [proxy.Port], ProxyTls = offered }.Open();
+        using var engine = new H2Engine();
+        H2Call call = engine.Send(upstream.Pointer, "GET", "/");
+        call.Wait();
+        Assert.Equal(-(TunnelAbi.Error + Eproto), call.Error);
+        Assert.True(SpinWait.SpinUntil(() => !heard.IsEmpty, TunnelAbi.Patience), "the connection did not end");
+        Assert.Equal([chosen], proxy.Protocols);
+        Assert.Equal([0], heard);
+        proxy.AssertNoFailures();
     }
 
     /// <summary>In the open tunnel a failure is the origin's, told as without a proxy: a TLS handshake that never ends, one that is cut short,
@@ -431,7 +535,7 @@ public sealed class TunnelTests
         using var never = new TunnelUpstream { Proxies = [silent.Port], Member = UpstreamAbi.MemberTls, OriginTls = tls, Change = o => o with { ConnectTimeoutMs = 300 } }.Open();
         H2Call late = engine.Send(never.Pointer, "GET", "/");
         late.Wait();
-        Assert.Equal(-Etimedout, late.Error);
+        Assert.Equal(DialError.Of(-Etimedout), late.Error);
 
         using var cut = new ScriptedProxy(hop =>
         {
@@ -444,7 +548,7 @@ public sealed class TunnelTests
         using var ended = new TunnelUpstream { Proxies = [cut.Port], Member = UpstreamAbi.MemberTls, OriginTls = tls }.Open();
         H2Call reset = engine.Send(ended.Pointer, "GET", "/");
         reset.Wait();
-        Assert.Equal(-Econnreset, reset.Error);
+        Assert.Equal(DialError.Of(-Econnreset), reset.Error);
 
         using var early = new ScriptedProxy(hop =>
         {
