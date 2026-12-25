@@ -105,6 +105,8 @@
 #      test that .NET's handler passes passes, or has its reason in tests/dotnet-suite/verdicts.tsv.
 #      What .NET's passes is a file there (control.tsv); its handler itself runs only over what
 #      failed without a reason, to tell a fault from a test that fails now and then by itself.
+#      And tests/grpc-suite/run.sh: grpc-dotnet's own functional tests, 449, whose client stands on
+#      the handler, with HTTP/2 and then HTTP/3 as what a test uses that names no version.
 #   4. tests/coverage/run.sh: the Coverage build (every block and branch edge marked by
 #      tests/coverage/instrument.cs), the same runs as step 3 against it, the report, and the
 #      gate: every marker of libhttpasm.so runs under the tests or is listed, with its reason,
@@ -467,6 +469,28 @@ jobs:
           path: tests/dotnet-suite/results
           if-no-files-found: ignore
           retention-days: 3
+
+  # grpc-dotnet's own functional tests over HttpAsmHandler (tests/grpc-suite): gRPC's client asks more of a handler than any other program does.
+  grpc-suite:
+    name: "grpc-dotnet's own tests"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *dotnet
+
+      - name: msquic, on which the services' HTTP/3 stands (Kestrel's)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libmsquic
+
+      - name: grpc-dotnet's own tests over HttpAsmHandler, over HTTP/2 and over HTTP/3 (every test passes, or has its reason in verdicts.tsv; one that fails now and then for .NET's handler as well is a warning)
+        # (the step's shell is bash -e: without the "||" a failure would end it before its summary)
+        run: |
+          set -o pipefail; status=0
+          AGAIN=5 bash tests/grpc-suite/run.sh 2>&1 | tee grpc-suite.txt || status=$?
+          { echo "### grpc-dotnet's own tests"; echo '```'; head -c 60000 grpc-suite.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
 
   # The coverage gate, in two: every test against the marked build, each part's marks on a machine of its own, and the
   # job that judges them together.

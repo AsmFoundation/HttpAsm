@@ -76,7 +76,7 @@ root added to the bundle and another beside it as a file of its own. `HttpClient
 engines and over .NET's own handler, for nine settings of `SSL_CERT_FILE` and `SSL_CERT_DIR`, each in a process of its own. Both handlers have to trust the same roots. In CI
 every case must pass.
 
-**gRPC over the `HttpClient` handler:** grpc-dotnet's own client runs on `HttpAsmHandler` against grpc-dotnet's own server on Kestrel, over HTTP/2 in
+**gRPC over the `HttpClient` handler** (and [grpc-dotnet's own tests](dotnet-tests.md#grpcs-own-tests) over it): grpc-dotnet's own client runs on `HttpAsmHandler` against grpc-dotnet's own server on Kestrel, over HTTP/2 in
 the clear and over TLS, and over HTTP/3 with msquic. The cases: calls of every kind with metadata both ways, a message of 4 MiB there and back, a
 thousand messages from either side, both sides talking at once, calls that fail at once and later, a deadline, a cancel in the middle, 200 calls at once.
 Each runs over .NET's handler as well and is held to the same. Beside them run the tests of an answer's trailer fields, of contents that go on while

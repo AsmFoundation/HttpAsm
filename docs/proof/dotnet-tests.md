@@ -95,3 +95,30 @@ The first run left some 400 tests without a reason. What a program would have me
 | Writes a method in small letters: `post` | Sent it so, and servers refuse it | Sends `POST` |
 | Cancels a request whose content knows no token, over the blocking engine | Waited until the content was done | The content's next write ends it |
 | Has a password for a server that offers `Basic` beside `Negotiate`, as IIS does | Opened a second connection for the answer, now and then | The answer goes over the connection of the refusal |
+
+## gRPC's own tests
+
+gRPC asks more of a handler than any other program does: a content that goes on beside its answer, an outcome that comes in a trailer, a cancel
+or a deadline at any moment of a call. grpc-dotnet, .NET's gRPC, has a client that stands on an `HttpClient` handler, and functional tests that
+start services on Kestrel and call them. `tests/grpc-suite/run.sh` compiles those (v2.85.0) over both handlers, out of a clone, as .NET's own.
+
+2026-12-25, with HTTP/2 or HTTP/3 as what a test uses that names no version:
+
+| | Over HTTP/2 | Over HTTP/3 |
+|---|---:|---:|
+| Tests | 449 | 449 |
+| .NET's own handler passes | 449 | 444 |
+| `HttpAsmHandler` passes | 441 | 441 |
+
+The eight are the same over both, and `tests/grpc-suite/verdicts.tsv` has the reason of each:
+
+- **Six want .NET's own class.** grpc-dotnet knows it by its type, balances between the addresses of a name over nothing else, and one test compares
+  the words of its exception.
+- **Two look for trace headers,** which `HttpAsmHandler` does not send yet.
+
+A ninth fails now and then. It goes on as soon as its server has heard of a request's timeout, and asks the call at once what became of it. Over
+.NET's handler the program had heard of it 0.1 to 1 ms before the server, in 16 of 18 cases; over HttpAsm's by less, and in 4 of 18 it was the later of the two.
+
+These tests found what none of .NET's asks: a program that wrote a message just as its call ended got an `ObjectDisposedException`, once in a while.
+grpc-dotnet makes its `RpcException` of a cancel's exception and of no other, and that is what such a write throws since. Over HTTP/3 .NET's own
+handler lets the exceptions of its QUIC stream out there, which is one of the five tests that it fails.

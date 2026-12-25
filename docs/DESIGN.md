@@ -13877,6 +13877,13 @@ control: a test that .NET's passes and ours does not is a fault, or has its reas
 *Other projects looked at,* and what for: grpc-dotnet's functional tests run likewise since the same day (below); .NET's `HttpStress` is worth running, Kestrel's interop tests after it; YARP's, SignalR's and `ClientWebSocket`'s want the `101` first. `Microsoft.Extensions.Http`, `Http.Resilience` and Azure's clients test what lies above a
 handler.
 
+*grpc-dotnet's functional tests* (`tests/grpc-suite`; 450 at v2.85.0, one of them skipped by grpc-dotnet) start services on Kestrel and call them through grpc-dotnet's own client. The shims are the same, put in place by an alias (`Aliases.cs`), since these tests stand in another namespace. Over HTTP/2 .NET's
+handler passes 449 and ours 441; over HTTP/3, for which their servers had to be told that Windows 11 is not the only system with QUIC, 444 and 441. What they found is in "What a program is told" below: the exception of a write whose request is over.
+
+- *One that asks too soon.* `ClientStream_HttpClientWithTimeout_Success` failed over ours in 29 of 40 processes that ran it alone, and never over .NET's handler. It waits until its server has heard of the client's timeout, writes once more, and asks the call for its status: by then grpc-dotnet has to have caught its own
+  request's exception. A probe of twenty timeouts in a process says who hears first: over .NET's handler the program, by 0.1 to 1 ms in 16 of 18 cases, over ours by less, and in 4 of 18 the server. Our worker wakes a thread of .NET's pool for it, where .NET's cancel runs on one already. No order was ever promised there, so the test's line in
+  `verdicts.tsv` says so. (To end the program's wait on the cancelling thread, before the worker has heard of it, was looked at and left: a content's memory is lent to the worker until that gives it back.)
+
 *Traps.* xunit prints "began" and "ended" from another thread than the test's, so a line of a test's own may stand at its neighbour: `InOrder.cs` sets the switch that reports on the test's thread. xunit's console runs what fits any of `-class` and `-method`: with both, the whole class. A .NET host made by `Host.CreateDefaultBuilder` watches the folder it is
 started in with all below it: a minute on a busy disk. NuGet takes the next version up where the one asked for is on no feed: two packages are named for that. And a report that begins with a pattern of classes compares log by log: a class' inner loop held to the control's inner and outer ones had 655 tests "absent" once.
 

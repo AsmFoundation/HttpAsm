@@ -2,7 +2,8 @@
 
 Every push to `main` runs every gate HttpAsm has, on Linux x64 (the only platform built so far), in jobs side by side:
 the tests in three parts, the coverage run in the same three and the gate that judges them together, the fuzzers in
-thirds, .NET's own tests over three ways through the `HttpClient` handler, and the tables, the TLS suites and interop each on a machine of its own.
+thirds, .NET's own tests over three ways through the `HttpClient` handler, grpc-dotnet's over HTTP/2 and HTTP/3, and the tables, the TLS suites and interop
+each on a machine of its own.
 A step that fails fails the run, and `main` moves only once a run passes.
 
 | Step | What must hold |
@@ -17,6 +18,7 @@ A step that fails fails the run, and `main` moves only once a run passes.
 | tlsfuzzer | Its TLS 1.3 and 1.2 scripts against the test server: every script passes |
 | Interop | Our server and client against curl, OpenSSL, GnuTLS, BoringSSL, rustls, nginx, h2o, Chromium and Firefox over TLS 1.3 and 1.2, and `HttpClient` over `HttpAsmHandler` through squid, tinyproxy, microsocks and OpenSSH, and before Apache, lighttpd and nginx that ask who is there: every case passes, and a missing peer fails the run |
 | .NET's own tests | Some 4,300 tests that .NET keeps of its `HttpClient` handler, over `HttpAsmHandler` with one worker, with four on io_uring and with the blocking engine: what .NET's handler passes passes, or has its reason in writing (see [.NET's own tests](dotnet-tests.md)) |
+| gRPC's own tests | The 449 functional tests that grpc-dotnet keeps of its client and its server, whose client stands on `HttpAsmHandler` here, over HTTP/2 and then over HTTP/3: each passes, or has its reason in writing (see [the same page](dotnet-tests.md#grpcs-own-tests)) |
 | Coverage | Every block and branch edge runs under the tests, or is listed with its reason (see [The coverage gate](coverage.md)) |
 | Constant time | Every secret through valgrind's memcheck, a negative control first (see [Constant time](constant-time.md)) |
 | Fuzzing | Each fuzzer 30 seconds at every CPU tier; a finding fails the run and prints its input |
