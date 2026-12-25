@@ -158,7 +158,7 @@ public sealed class HttpClientDisposeEndTests
     public void LeavesNothingOfManyEngines(HttpAsmClientEngine which)
     {
         Platform.RequireLinuxX64();
-        const int Engines = 200, Most = 100;
+        const int Engines = 800, Most = 50;
         using var pki = new TlsTestPki();
         HttpAsmClientOptions options = new HttpAsmClientOptions { Engine = which, Workers = 1, Tls = new HttpAsmTlsOptions { TrustedRoots = [pki.Root] } }.Clone();
         using var request = new HttpRequestMessage(HttpMethod.Get, "https://a.example/");
@@ -194,7 +194,7 @@ public sealed class HttpClientDisposeEndTests
             GC.WaitForPendingFinalizers();
         }
 
-        // (The least that one of them could leave, TLS's options for one name, takes 112 octets of the heap.)
+        // (The least that one of them could leave, TLS's options for one name, takes 112 octets of the heap: together more than twice what is borne. And that is more than .NET's runtime was seen to take from one round to the next for a while, up to thirty thousand octets.)
         HeapRounds.AssertNoGrowth(Engines * Most, Round);
     }
 

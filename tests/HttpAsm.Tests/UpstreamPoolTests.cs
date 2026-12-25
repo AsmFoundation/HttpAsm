@@ -260,7 +260,8 @@ public sealed class UpstreamPoolTests
 
     /// <summary>
     /// Many upstreams on one worker, each with a connection of its own: every one of them is found again, in any order, by its connection - when there are as many as the worker has slots, one more, many times as many -, and so are
-    /// those that are left when a third lost its owner and another third its connections. And all of it once more behind the last one's end, when the worker has its first few slots again.
+    /// those that are left when a third lost its owner and another third its connections. And all of it once more behind the last one's end, when the worker has its first few slots again. (A table that stayed then would show in no answer: the
+    /// leak tracker names it, under which CI runs this class too.)
     /// </summary>
     /// <param name="count">How many.</param>
     [Theory]

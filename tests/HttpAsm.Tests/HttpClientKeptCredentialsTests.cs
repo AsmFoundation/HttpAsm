@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http;
+using System.Net.Security;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -93,6 +94,30 @@ public sealed class HttpClientKeptCredentialsTests
         Assert.Same(next, cache.GetCredential(request)!.Session);
         session.Release();
         Assert.False(IsThere(session));
+    }
+
+    /// <summary>
+    /// Two places of a server's, one inside the other, each with a session of its own: what lies in the inner one goes with the inner one's, the closer of the two. So it does once the server has named the nonce after the first, whose session is for the same place as the one before.
+    /// </summary>
+    [Fact]
+    public void KeepsToTheCloserSpaceBehindANextNonce()
+    {
+        Platform.RequireLinuxX64();
+        using var cache = new PreAuthCredentialCache(User, proxy: null);
+        using HttpRequestMessage outer = To("/a/x"), inner = To("/a/b/x");
+        Session around = Digest("realm=\"r\", domain=\"/a/\", nonce=\"1\""), within = Digest("realm=\"r\", domain=\"/a/b/\", nonce=\"2\"");
+        cache.Add(inner, User, within, instead: null);
+        cache.Add(outer, User, around, instead: null);
+        PreAuthCredential kept = cache.GetCredential(inner)!;
+        Assert.Same(within, kept.Session);
+        using DigestValue value = DigestValue.For(within, "GET", "/a/b/x", null)!;
+        Assert.NotNull(value.ToArray());
+        Session next = value.ReadInformation(["nextnonce=\"3\""u8.ToArray()])!;
+        Assert.NotSame(within, next);
+        cache.Learn(inner, kept, next);
+        Assert.Same(next, cache.GetCredential(inner)!.Session);
+        Assert.Same(around, cache.GetCredential(outer)!.Session);
+        Assert.Equal((within.Space, within.Depth), (next.Space, next.Depth));
     }
 
     /// <summary>A server whose every folder has credentials of its own fills no process: past sixty-four of them, those that were let in longest ago are asked for again.</summary>
@@ -272,10 +297,20 @@ public sealed class HttpClientKeptCredentialsTests
         /// <summary>What each sending carried: its credentials' scheme, "-" for none, "/1" behind it where the request goes over HTTP/1.1 alone.</summary>
         public List<string> Sent { get; } = [];
 
+        /// <summary>Digest's part of them, whose sessions they hold: each has let go of its own by the time that another one is sent.</summary>
+        private readonly List<DigestValue> digests = [];
+
         /// <inheritdoc/>
         internal override ValueTask<HttpResponseMessage> SendAsync(HttpRequestMessage request, bool async, CancellationToken cancellationToken)
         {
             Assert.All(Contents, content => Assert.True(content.IsGone, $"sending {Sent.Count + 1}: an answer before it was not let go"));
+            // (a value whose session is gone writes nothing any more)
+            Assert.All(digests, digest => Assert.True(digest.ToArray() is null, $"sending {Sent.Count + 1}: a session before it is held still"));
+            if (hop.ProxyAuthorization is DigestValue now)
+            {
+                digests.Add(now);
+            }
+
             byte[]? value = hop.ProxyAuthorization?.ToArray();
             string? text = value is null ? null : Encoding.ASCII.GetString(value);
             Said?.Invoke(text);
@@ -378,23 +413,77 @@ public sealed class HttpClientKeptCredentialsTests
         await CheckAsync("407", "- Basic", User, Says(407, "Basic realm=\"r\""), Says(407, "Basic realm=\"r\""));
         await CheckAsync("200", "- Digest Digest", User, Says(407, Digest), Says(407, Digest + ", stale=true"), Says(200));
         await CheckAsync("407", "- Digest Digest", User, Says(407, Digest), Says(407, Digest + ", stale=true"), Says(407, Digest + ", stale=true"));
-        // the content fails when its digest is wanted
+        // the content fails when its digest is wanted: with the first challenge, and with the one that says that the nonce grew old
         await CheckAsync("FormatException", "-", User, Says(407, Digest.Replace("auth", "auth-int", StringComparison.Ordinal)));
-        // the program's credentials throw: at a scheme for one request, at one for a connection, and at the second question
+        await CheckAsync("FormatException", "- Digest", User, Says(407, Digest), Says(407, Digest.Replace("auth", "auth-int", StringComparison.Ordinal) + ", stale=true"));
+        // the program's credentials throw: at a scheme for one request, at one for a connection, and at the second question - of what is offered in a refused one's place, or over HTTP/1.1
         await CheckAsync("FormatException", "-", throws, Says(407, "Basic realm=\"r\""));
         await CheckAsync("FormatException", "-", throws, Says(407, "NTLM"));
         await CheckAsync("FormatException", "- Basic", new Chosen(Once(User)), Says(407, "Basic realm=\"r\""), Says(407, Digest));
+        await CheckAsync("FormatException", "- NTLM", new Chosen(Once(User)), Says(407, "NTLM"), Says(407, "Basic realm=\"r\""));
+        await CheckAsync("FormatException", "- -/1", new Chosen(Once(User)), Says(407, "NTLM", "2.0"), Says(407, "NTLM"));
         // over HTTP/2, where the request goes again over HTTP/1.1
         await CheckAsync("200", "- -/1", User, Says(407, "NTLM", "2.0"), Says(200));
         await CheckAsync("200", "- Basic -/1", User, Says(407, "Basic realm=\"r\""), Says(407, "NTLM", "2.0"), Says(200));
         // and NTLM, which another scheme takes the place of
         await CheckAsync("200", "- NTLM Basic", User, Says(407, "NTLM"), Says(407, "Basic realm=\"r\""), Says(200));
         await CheckAsync("407", "- NTLM", User, Says(407, "NTLM"), Says(407, "NTLM AAAA"));
+        // one that lets the request in while its own word refuses (SPNEGO's answer with the state "reject", RFC 4178 4.2.2)
+        await CheckAsync("HttpRequestException", "- Negotiate", User, Says(407, "Negotiate"), Says(200, "Negotiate oQcwBaADCgEC"));
 
         static Func<string, NetworkCredential?> Once(NetworkCredential credentials)
         {
             int asked = 0;
             return _ => ++asked == 1 ? credentials : throw new FormatException("no vault here");
+        }
+    }
+
+    /// <summary>
+    /// A proxy's loop runs once for each message that goes on to the origin, inside the origin's own loop, and is over long before that one is. So the connection that waits for the next message to the origin, and the credentials that are meant for it, are none of its business: if they went with
+    /// it, a conversation with a server behind a proxy that asks who is there itself would break off at its second message.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task LeavesTheOriginsConversationAlone()
+    {
+        Platform.RequireLinuxX64();
+        using var hop = new RequestHop();
+        BasicValue origins = BasicValue.For(User, composed: false)!;
+        hop.Authorize(proxy: false, origins);
+        var waiting = new Waiting();
+        var script = new Script(hop, Says(407, "Basic realm=\"r\""), () =>
+        {
+            hop.Kept = waiting;
+            return Says(401)();
+        });
+        Assert.Equal("401", await SendAsync(User, hop, script, null, TestContext.Current.CancellationToken));
+        Assert.Equal("- Basic", string.Join(' ', script.Sent));
+        Assert.Same(waiting, hop.Kept);
+        Assert.Same(origins, hop.Authorization);
+        Assert.Null(hop.ProxyAuthorization);
+        hop.Dispose();
+        Assert.Equal((1, 0), (waiting.Returned, waiting.Closed));
+    }
+
+    /// <summary>
+    /// A conversation with a server asks for a signature of what follows it, as .NET's handler has it; one with a proxy does not, for some proxies know nothing of that, and a proxy is the program's own choice.
+    /// </summary>
+    /// <param name="isProxyAuth">Whether a proxy asks.</param>
+    /// <param name="signs">Whether what follows is to be signed.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task AsksForASignatureOfAServerAlone(bool isProxyAuth, bool signs)
+    {
+        Platform.RequireLinuxX64();
+        HttpClientNegotiateTests.UseManagedNtlm();
+        var challenge = new AuthenticationHelper.AuthenticationChallenge(AuthenticationHelper.AuthenticationType.Ntlm, User, null, 0);
+        (NegotiateAuthentication conversation, IDisposable? binding) = await AuthenticationHelper.ConverseAsync(challenge, null, Proxy, isProxyAuth, endPoint: null, TestContext.Current.CancellationToken);
+        using (conversation)
+        {
+            Assert.Null(binding);
+            Assert.Equal(signs, conversation.IsSigned);
         }
     }
 

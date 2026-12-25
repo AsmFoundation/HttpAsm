@@ -513,6 +513,34 @@ public sealed partial class HttpClientNegotiateTests
         Assert.All(run.Requests, r => Assert.Equal(1, r.Connection));
     }
 
+    /// <summary>
+    /// A server that lets the request in while its own word refuses, or is none that can be read: whoever answered has not shown who they are, so the request fails, as with .NET's handler, and nothing else ever goes over that connection. The handler may have one at a time, and
+    /// the next request gets another all the same. (The word comes early here, in the place of NTLM's challenge, while the client still waits for one: a wrong proof at the end of a conversation takes Kerberos, and a realm, <see cref="HttpClientCredentialsInteropTests"/>.)
+    /// </summary>
+    /// <param name="word">What stands behind "Negotiate" in the 200: SPNEGO's answer with the state "reject" (RFC 4178 4.2.2), or octets that are no token.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("oQcwBaADCgEC")]
+    [InlineData("AAAA")]
+    public async Task BelievesNoServerWhoseOwnWordRefuses(string word)
+    {
+        Platform.RequireLinuxX64();
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            SideBySideRun run = await SideBySide.RunAsync(which, () => r => UpstreamReply.Raw(
+                r.Target == "/open" ? "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nin"
+                : r.Header("Authorization") is null ? "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Negotiate\r\nContent-Length: 2\r\n\r\nno"
+                : $"HTTP/1.1 200 OK\r\nWWW-Authenticate: Negotiate {word}\r\nContent-Length: 2\r\n\r\nin"),
+                async (client, origin) =>
+                {
+                    Exception refused = await Assert.ThrowsAnyAsync<Exception>(() => client.GetStringAsync(new Uri(origin, "/"), Ends));
+                    return $"{SideBySide.Describe(refused)}; {await client.GetStringAsync(new Uri(origin, "/open"), Ends)}";
+                }, h => (h.Credentials, h.MaxConnectionsPerServer) = (Right(), 1));
+            Assert.Equal((which, "HttpRequestException: UserAuthenticationError, status 401; in"), (which, run.Program));
+            Assert.Equal((string[])["GET / on 1: -", "GET / on 1: 1", "GET /open on 2: -"], Requests(run));
+        }
+    }
+
     /// <summary>A server that has a word of Negotiate's in every answer, whether or not anybody spoke of it: nothing is made of it, and every request goes over the one connection there may be.</summary>
     /// <returns>The test.</returns>
     [Fact]
@@ -691,6 +719,36 @@ public sealed partial class HttpClientNegotiateTests
                 Assert.Equal((which, "- 3 - 3"), (which, SaidToClose(run)));
             }
         }
+    }
+
+    /// <summary>
+    /// Such a handler keeps none that a conversation held open either, where that breaks off: a server that has forgotten what it was told, and asks for the scheme anew without a challenge to answer. The program gets the 401, and the connection closes behind it. (Given back, the
+    /// library would leave it a millisecond where the handler allows none, and a request that comes right behind would find it. The blocking client would wait among its pool's idle ones, open, until somebody looked at them.)
+    /// </summary>
+    /// <param name="engine">The engine.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task LeavesNoConnectionBehindAConversationThatBreaksOff(HttpAsmClientEngine engine)
+    {
+        Platform.RequireLinuxX64();
+        const int Many = 200;
+        using var server = new ScriptedUpstream(_ => UpstreamReply.Raw("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: NTLM\r\nContent-Length: 2\r\n\r\nno"));
+        var handler = new HttpAsmHandler(new HttpAsmClientOptions { Engine = engine, Workers = 1, Credentials = Right(), IdleTimeout = TimeSpan.Zero });
+        using var client = new HttpClient(handler);
+        for (int i = 0; i < Many; i++)
+        {
+            using HttpResponseMessage response = await client.GetAsync($"http://127.0.0.1:{server.Port}/{i}", Ends);
+            Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+            if (engine == HttpAsmClientEngine.Blocking)
+            {
+                handler.Engine!.Pools.ForEach(pool => Assert.False(pool.IsOpen, "a client waits among the idle ones of a handler that keeps none"));
+            }
+        }
+
+        // (each request goes twice, without credentials and with NTLM's first message: the first refusal closes its connection, for the handler asks for that, and the second one is kept for a message that never comes)
+        Assert.Equal((2 * Many, 2 * Many), (server.Requests.Count, server.Connections));
     }
 
     /// <summary>A refusal with a long content is read to its end, however it is framed, and the conversation goes on over the connection it came by, as with .NET's handler: up to what a handler reads for nothing (MaxResponseDrainSize, 1 MiB).</summary>
