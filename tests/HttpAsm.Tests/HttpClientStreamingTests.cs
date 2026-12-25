@@ -390,6 +390,51 @@ public sealed class HttpClientStreamingTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => response.Content.CopyToAsync(Stream.Null, TestContext.Current.CancellationToken));
     }
 
+    /// <summary>
+    /// (C5) One read at a time: whatever else asks for an answer's octets while a read waits for them is refused, and leaves the read what it has, its buffer above all. (A copy gave that buffer to the next answer first, and was refused then,
+    /// until 2026-12-25: the worker filled it for both, and each read what the other's server had sent.)
+    /// </summary>
+    [Fact]
+    public async Task RefusesWhateverComesBesideARead()
+    {
+        Platform.RequireLinuxX64();
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Gate ofA, Gate ofB) = (new Gate(), new Gate());
+        using var origin = new StreamOrigin((socket, request) =>
+        {
+            bool isA = request.Target == "/a";
+            socket.Send(Head(1000));
+            (isA ? ofA : ofB).Pass();
+            byte[] octets = new byte[1000];
+            octets.AsSpan().Fill(isA ? (byte)'a' : (byte)'b');
+            socket.Send(octets);
+            return StreamOrigin.Next.Serve;
+        });
+        using var client = Client();
+        using HttpResponseMessage a = await client.GetAsync($"http://127.0.0.1:{origin.Port}/a", HttpCompletionOption.ResponseHeadersRead, ct);
+        Stream first = await a.Content.ReadAsStreamAsync(ct);
+        byte[] some = new byte[100];
+        Task<int> waits = first.ReadAsync(some, ct).AsTask();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => first.ReadAsync(new byte[10], ct).AsTask());
+        Assert.Throws<InvalidOperationException>(() => first.Read(new byte[10]));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => first.CopyToAsync(Stream.Null, ct));
+        Assert.False(waits.IsCompleted);
+
+        // Another answer, of which one octet is read and the others lie in its own buffer when the first one's octets come.
+        using HttpResponseMessage b = await client.GetAsync($"http://127.0.0.1:{origin.Port}/b", HttpCompletionOption.ResponseHeadersRead, ct);
+        Stream second = await b.Content.ReadAsStreamAsync(ct);
+        ofB.Open();
+        byte[] whole = new byte[1000];
+        Assert.Equal(1, await second.ReadAsync(whole.AsMemory(0, 1), ct));
+        ofA.Open();
+        Assert.Equal(100, await waits);
+        await second.ReadExactlyAsync(whole.AsMemory(1), ct);
+        Assert.Equal((new string('a', 100), new string('b', 1000)), (Encoding.ASCII.GetString(some), Encoding.ASCII.GetString(whole)));
+        var rest = new MemoryStream();
+        await first.CopyToAsync(rest, ct);
+        Assert.Equal(new string('a', 900), Encoding.ASCII.GetString(rest.ToArray()));
+    }
+
     /// <summary>A body over TLS streams the same way: its records opened into the worker's input, the plaintext pushed or
     /// read into the reader's buffers (never straight from the socket: the records must be opened first).</summary>
     [Fact]

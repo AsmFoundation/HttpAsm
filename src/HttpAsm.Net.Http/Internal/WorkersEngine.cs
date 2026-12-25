@@ -233,7 +233,7 @@ internal sealed partial class WorkersEngine : IClientEngine
 
     /// <summary>(C2) Read-ahead buffers given back by bodies that ended, pinned (the POH), at most
     /// <see cref="AheadKept"/> kept.</summary>
-    private readonly ConcurrentQueue<byte[]> _ahead = new();
+    private readonly ConcurrentQueue<ReadAheadBuffer> _ahead = new();
 
     /// <summary>(C2) How many read-ahead buffers the engine keeps for the next bodies.</summary>
     private const int AheadKept = 64;
@@ -242,22 +242,23 @@ internal sealed partial class WorkersEngine : IClientEngine
     private int _aheadCount;
 
     /// <summary>(C2) A read-ahead buffer: a kept one, or a new pinned one (no GCHandle per read).</summary>
-    /// <returns>A buffer of <see cref="AheadSize"/> octets.</returns>
-    internal byte[] RentAhead()
+    /// <returns>A buffer of <see cref="AheadSize"/> octets, with none in it.</returns>
+    internal ReadAheadBuffer RentAhead()
     {
         if (_ahead.TryDequeue(out var kept))
         {
             Interlocked.Decrement(ref _aheadCount);
             return kept;
         }
-        return GC.AllocateUninitializedArray<byte>(AheadSize, pinned: true);
+        return new ReadAheadBuffer(AheadSize);
     }
 
-    /// <summary>(C2) A body that ended gives its read-ahead buffer back (kept up to <see cref="AheadKept"/>;
-    /// past that the collector takes it).</summary>
+    /// <summary>(C2) A body that ended, or (C5) was given up, gives its read-ahead buffer back (kept up to <see cref="AheadKept"/>;
+    /// past that the collector takes it). Footgun: once, by the one who has it, and never while it is lent: two answers would share it.</summary>
     /// <param name="buffer">The buffer, no longer lent.</param>
-    internal void ReturnAhead(byte[] buffer)
+    internal void ReturnAhead(ReadAheadBuffer buffer)
     {
+        buffer.Filled(0);                                                   // (whoever gets it next finds nothing in it that came for another)
         if (Interlocked.Increment(ref _aheadCount) <= AheadKept)
             _ahead.Enqueue(buffer);
         else
