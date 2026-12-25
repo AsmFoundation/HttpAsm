@@ -170,9 +170,19 @@ internal sealed class TlsOrigin : IDisposable
     /// <param name="number">Its number.</param>
     private void Run(Socket socket, int number)
     {
-        socket.ReceiveTimeout = 20_000;
-        socket.SendTimeout = 20_000;
-        using var stream = new SslStream(new NetworkStream(socket, ownsSocket: true));
+        NetworkStream network;
+        try
+        {
+            socket.ReceiveTimeout = 20_000;
+            socket.SendTimeout = 20_000;
+            network = new NetworkStream(socket, ownsSocket: true);
+        }
+        catch (Exception e) when (e is IOException or SocketException or ObjectDisposedException)
+        {
+            return;                                                         // the test ended as its client connected, or the client went at once
+        }
+
+        using var stream = new SslStream(network);
         try
         {
             stream.AuthenticateAsServer(options);

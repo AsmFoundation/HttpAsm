@@ -288,25 +288,27 @@ internal sealed unsafe class TlsClient : IDisposable
     }
 
     /// <summary>
-    /// The connection options for an origin's host, made at its first use and kept until <see cref="Dispose"/>: a DNS
+    /// The connection options for a server's host - an https origin's, or (C5) an https proxy's -, made at its first use and kept until
+    /// <see cref="Dispose"/>: a DNS
     /// name is sent as server_name (without a trailing dot, RFC 6066 3) and is the identity the certificate must name;
     /// an address is never sent (RFC 6066 3 allows no address there) and is itself the identity.
     /// </summary>
-    /// <param name="origin">An https origin.</param>
+    /// <param name="host">The host, as its certificate must name it.</param>
+    /// <param name="isAddress">Whether it is an address literal.</param>
     /// <returns>The options; valid until <see cref="Dispose"/>.</returns>
-    internal HttpAsmTlsClientOptions* OptionsFor(in Origin origin)
+    internal HttpAsmTlsClientOptions* OptionsFor(string host, bool isAddress)
     {
         lock (_gate)
         {
-            if (_hosts.TryGetValue(origin.Host, out var known))
+            if (_hosts.TryGetValue(host, out var known))
                 return (HttpAsmTlsClientOptions*)known;
-            var name = origin.HostIsAddress ? origin.Host : origin.Host.TrimEnd('.');
+            var name = isAddress ? host : host.TrimEnd('.');
             var octets = Encoding.ASCII.GetByteCount(name);   // IdnHost: ASCII by construction
             var block = (byte*)NativeMemory.AllocZeroed((nuint)(sizeof(HttpAsmTlsClientOptions) + octets));
             var options = (HttpAsmTlsClientOptions*)block;
             var text = block + sizeof(HttpAsmTlsClientOptions);
             Encoding.ASCII.GetBytes(name, new Span<byte>(text, octets));
-            if (origin.HostIsAddress)
+            if (isAddress)
             {
                 options->Identity = text;
                 options->IdentityLength = (nuint)octets;
@@ -316,7 +318,7 @@ internal sealed unsafe class TlsClient : IDisposable
                 options->ServerName = text;
                 options->ServerNameLength = (nuint)octets;
             }
-            _hosts.Add(origin.Host, (nint)block);
+            _hosts.Add(host, (nint)block);
             return options;
         }
     }

@@ -10,7 +10,7 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
-### Added: redirects, cookies, credentials and content codings in the `HttpClient` handler (2026-12-25)
+### Added: redirects, cookies, credentials, proxies and content codings in the `HttpClient` handler (2026-12-25)
 
 `HttpAsmHandler` does above the connection what an application expects of .NET's handler. Each part began as .NET's own code (dotnet/runtime v10.0.16, MIT: `THIRD-PARTY-NOTICES.txt`); what computes in it is the
 library's now, and tests run .NET's handler beside this one. Where the two differ it is on purpose, and [the guide](docs/guide/httpclient.md) says where, and why.
@@ -23,9 +23,12 @@ library's now, and tests run .NET's handler beside this one. Where the two diffe
   `JsonSerializer`. `Cookies = null` keeps none.
 - **A server that asks who is there is answered** (`Credentials`, `PreAuthenticate`): Basic, Digest with MD5, SHA-256 and SHA-512/256, NTLM and Negotiate. With `PreAuthenticate` a Digest session goes on, where .NET's
   handler is refused before every request. No credentials show in the program's request, and no octet of a password stays in memory while an answer is waited for.
+- **Proxies are gone through:** the one that the machine's settings name (`http_proxy` and its like), or `Proxy`, in HTTP, HTTPS, SOCKS 4, 4a or 5. An HTTP proxy reads `http` requests and passes them on; every other
+  one goes through a tunnel, over HTTP/2 too. A proxy that asks who is there is answered (`IWebProxy.Credentials`, `DefaultProxyCredentials`). HTTP/3 goes through none, and neither does `HttpAsmClientEngine.Blocking`,
+  which refuses a request that has one before it.
 - `SocketsHttpHandlerOptions` has the same settings under .NET's names and with .NET's defaults, for an application that moves over: `new HttpAsmHandler(new SocketsHttpHandlerOptions { AllowAutoRedirect = false })`.
-- **An application that moves up** sees three defaults change with this: redirects are followed, cookies are kept, and compressed answers come decoded. `MaxRedirects = 0`, `Cookies = null` and
-  `Decompression = DecompressionMethods.None` are what was. Not released yet.
+- **An application that moves up** sees four defaults change with this: redirects are followed, cookies are kept, compressed answers come decoded, and the machine's proxy is gone through. `MaxRedirects = 0`,
+  `Cookies = null`, `Decompression = DecompressionMethods.None` and `Proxy = null` are what was. Not released yet.
 
 ### Added: what computes them, in the library's C ABI (2026-12-25)
 

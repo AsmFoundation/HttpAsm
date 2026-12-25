@@ -29,7 +29,7 @@ public sealed class HttpClientCredentialsMemoryTests
     /// The forms in which a password could lie around once the handler had it, and the search for them through all the memory that the process can write. The forms are made in one block of native memory and never leave it, so that
     /// the search does not find itself; that block it passes over.
     /// </summary>
-    private sealed unsafe class Forms : IDisposable
+    internal sealed unsafe class Forms : IDisposable
     {
         /// <summary>The octets read at a time, and the room for the forms before them.</summary>
         private const int Piece = 1 << 20, Room = 16384;
@@ -183,11 +183,18 @@ public sealed class HttpClientCredentialsMemoryTests
             return parts;
         }
 
-        /// <summary>Looks for every form, by its last half (<see cref="Part"/>).</summary>
+        /// <summary>Looks for every form (<see cref="Find"/>).</summary>
         /// <returns>What was found: the form's name, and the kind of memory with the place in it.</returns>
-        public string[] Search()
+        public string[] Search() => [.. Find().Values.Select(one => one.Text)];
+
+        /// <summary>Looks for every form, by its last half (<see cref="Part"/>).</summary>
+        /// <returns>
+        /// What was found, by the address behind its last octet: how long the form is, and its name with the kind of memory and the place in it. What Basic encodes and what Digest hashes first both end with the password, and by its last half nobody can tell which of the three
+        /// lies there: of forms that end at one place the shortest is named, whose octets are there whichever it is.
+        /// </returns>
+        public Dictionary<long, (int Length, string Text)> Find()
         {
-            var found = new List<string>();
+            var found = new Dictionary<long, (int Length, string Text)>();
             int longest = all.Max(form => Part(form.Length));
             using SafeFileHandle memory = File.OpenHandle("/proc/self/mem", FileMode.Open, FileAccess.Read, FileShare.ReadWrite),
                 pages = File.OpenHandle("/proc/self/pagemap", FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
@@ -220,10 +227,10 @@ public sealed class HttpClientCredentialsMemoryTests
                             var form = new ReadOnlySpan<byte>(block + start + length - Part(length), Part(length));
                             for (int from = 0, next; (next = new ReadOnlySpan<byte>(block + Room + from, read - from).IndexOf(form)) >= 0; from += next + 1)
                             {
-                                long place = at + from + next;
-                                if (place < (long)block || place >= (long)block + Room + Piece)
+                                long place = at + from + next, behind = place + form.Length;
+                                if ((place < (long)block || place >= (long)block + Room + Piece) && (!found.TryGetValue(behind, out (int Length, string Text) other) || other.Length > length))
                                 {
-                                    found.Add($"{name} at {place:x} in {(parts.Length > 5 ? parts[5] : "memory without a name")} ({parts[0]})");
+                                    found[behind] = (length, $"{name} at {place:x} in {(parts.Length > 5 ? parts[5] : "memory without a name")} ({parts[0]})");
                                 }
                             }
                         }
@@ -236,7 +243,7 @@ public sealed class HttpClientCredentialsMemoryTests
                 }
             }
 
-            return [.. found.Distinct()];
+            return found;
         }
 
         /// <summary>Wipes the forms and gives the block back.</summary>
@@ -358,7 +365,10 @@ public sealed class HttpClientCredentialsMemoryTests
         public void Dispose() => listener.Dispose();
     }
 
-    /// <summary>The search that the next test believes: it finds each form in an array of .NET's, a form whose beginning was written over too, and none where there is none, before and after.</summary>
+    /// <summary>
+    /// The search that the next test believes: it finds each form in an array of .NET's, a form whose beginning was written over too, and none where there is none, before and after. Each is asked for by its place, and named as itself; the two that end with the password, as
+    /// the password.
+    /// </summary>
     [Fact]
     public void FindsEachFormWhereItLies()
     {
@@ -372,16 +382,25 @@ public sealed class HttpClientCredentialsMemoryTests
             forms[form].CopyTo(planted.AsSpan((256 * form) + 64));
         }
 
-        string[] found = forms.Search();
-        Assert.All(names, name => Assert.Contains(found, place => place.StartsWith(name + " at ", StringComparison.Ordinal)));
+        void Finds(IEnumerable<int> which)
+        {
+            Dictionary<long, (int Length, string Text)> found = forms.Find();
+            foreach (int form in which)
+            {
+                ReadOnlySpan<byte> octets = forms[form];
+                Assert.True(found.TryGetValue(Marshal.UnsafeAddrOfPinnedArrayElement(planted, (256 * form) + 64 + octets.Length), out (int Length, string Text) one), names[form]);
+                Assert.StartsWith((octets.EndsWith(forms[0]) ? names[0] : names[form]) + " at ", one.Text, StringComparison.Ordinal);
+            }
+        }
+
+        Finds(Enumerable.Range(0, names.Length));
         // as malloc leaves a chunk that somebody freed (all but the hash, whose 16 octets are all there is of it)
         for (int form = 0; form < names.Length; form++)
         {
             planted.AsSpan((256 * form) + 64, 16).Fill(0xA5);
         }
 
-        found = forms.Search();
-        Assert.All(names.Where(name => name != "its hash"), name => Assert.Contains(found, place => place.StartsWith(name + " at ", StringComparison.Ordinal)));
+        Finds(Enumerable.Range(0, names.Length).Where(form => names[form] != "its hash"));
         CryptographicOperations.ZeroMemory(planted);
         Assert.Equal([], forms.Search());
     }

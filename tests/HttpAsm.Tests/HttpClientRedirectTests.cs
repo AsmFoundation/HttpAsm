@@ -1029,7 +1029,8 @@ public sealed class HttpClientRedirectTests
             between.Cancel();
             return (302, "/to");
         });
-        var stages = new RedirectHandler(50, new HttpConnectionHandler(engine, new HostResolver()), disableAuthOnRedirect: false);
+        using var connection = new HttpConnectionHandler(engine, new HostResolver(), proxy: null, proxyCredentials: null);
+        var stages = new RedirectHandler(50, connection, disableAuthOnRedirect: false);
         await Assert.ThrowsAsync<TaskCanceledException>(async () => await stages.SendAsync(new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.1/from"), async: true, between.Token));
         Assert.Single(engine.Asked);
     }
@@ -1046,6 +1047,9 @@ public sealed class HttpClientRedirectTests
 
         /// <summary>Yes.</summary>
         public bool SpeaksHttp2 => true;
+
+        /// <summary>Yes; no test here has one.</summary>
+        public bool GoesThroughProxies => true;
 
         /// <summary>Answers.</summary>
         /// <param name="request">The request.</param>
