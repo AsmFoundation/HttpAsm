@@ -2697,6 +2697,119 @@ public sealed unsafe class ContentCodingTests
     }
 
     /// <summary>
+    /// A category with one type has one block, of 16,777,216 symbols (RFC 7932 10), and no code that names another. A meta-block has no more literals than that. But it may have commands without an end, each with a distance: one that copies a word of
+    /// four letters by the change that leaves four out gives nothing. So many are taken and the next is refused, be it the commands or the distances alone that run out, whole and in pieces with the decoder carried from block to block; also behind a
+    /// meta-block with two types of both, whose codes lay where this one's lie. .NET's decoder confirms the streams that are taken; the others are not given to it.
+    /// </summary>
+    [Fact]
+    public void CountsTheBlockOfALoneType()
+    {
+        Platform.RequireLinuxX64();
+        const int Block = 1 << 24;
+        foreach ((int types, bool before, bool pieces) in new[] { (1, false, true), (2, false, false), (1, true, false) })
+        {
+            int most = types == 1 ? Block - 1 : Block;                      // (the command that ends the meta-block is one more, and has no distance)
+            string expected = before ? "bbbbbaaaaa" : "aaaaa";
+            byte[] good = Silent(most, types, before);
+            byte[] bad = Silent(most + 1, types, before);
+            Assert.Equal(expected, Encoding.ASCII.GetString(BrotliTests.Reference(good) ?? []));
+            foreach (int piece in pieces ? new[] { int.MaxValue, 1_000_003 } : [int.MaxValue])
+            {
+                CodingEnd end = CodingDecoder.Decode(Coding.Br, good, _ => piece, 100, moving: pieces);
+                Assert.Equal((Coding.Done, expected), (end.Answer, Encoding.ASCII.GetString(end.Content)));
+                end = CodingDecoder.Decode(Coding.Br, bad, _ => piece, 100, moving: pieces);
+                Assert.Equal((Coding.BadData, expected[..^5]), (end.Answer, Encoding.ASCII.GetString(end.Content)));
+            }
+        }
+
+        // as many literals as a meta-block can have, in the one block of their one type
+        BrotliCraft craft = new BrotliCraft(16).Meta(Block).Number(1).Number(1).Number(1).Add(0, 6).Add(0, 2).Number(1).Number(1);
+        const int Command = 448 + (7 << 3);                                 // (literals alone, 22,594 at the least)
+        craft.Simple(256, 'a', 'b');
+        craft.Simple(704, Command);
+        craft.Simple(64, 0);
+        craft.Add(Block - 22_594, 24);
+        byte[] literals = [.. craft.ToArray(), .. new byte[Block / 8]];      // (an "a" is a bit, 0)
+        byte[] content = new byte[Block];
+        content.AsSpan().Fill((byte)'a');
+        byte[]? reference = BrotliTests.Reference(literals, Block);
+        Assert.True(content.AsSpan().SequenceEqual(reference), $"the reference gives {reference?.Length} octets");
+        CodingEnd whole = CodingDecoder.Decode(Coding.Br, literals, room: 1 << 20);
+        Assert.Equal((Coding.Done, literals.Length), (whole.Answer, whole.Used));
+        Assert.True(content.AsSpan().SequenceEqual(whole.Content));
+    }
+
+    /// <summary>
+    /// "aaaaa" as Brotli, behind commands that give nothing. Each is a bit for itself and eleven for a distance that leads past the stream's beginning, to the dictionary: 34 times 1,024 words of four letters and a few more, which names one of the first
+    /// words and the change that leaves out four letters.
+    /// </summary>
+    /// <param name="commands">How many of them, 18 at the least.</param>
+    /// <param name="types">The types of commands: 1, or 2, the first block of which goes on for more than any of these.</param>
+    /// <param name="before">Whether a meta-block "bbbbb" comes first, with two types of commands and of distances.</param>
+    /// <returns>The stream.</returns>
+    /// <remarks>Two such commands are three octets, so the stream repeats three octets of itself some millions of times; nothing is kept for each command.</remarks>
+    private static byte[] Silent(int commands, int types, bool before)
+    {
+        const int Five = 5 << 3;                                            // the command: five literals, and a copy of two octets that never comes
+        const int Word = 128 + 2;                                           // no literal, and a copy of four octets
+        const int Far = 176;                                                // the distance: 32,737 and eight times its eleven extra bits
+        var craft = new BrotliCraft(24);
+        if (before)
+        {
+            craft.Meta(5, last: false).Number(1);
+            for (int category = 0; category < 2; category++)
+            {
+                craft.Number(2);
+                craft.Simple(4, 0, 1);
+                craft.Simple(26, 0);
+                craft.Add(3, 2);                                            // (a first block of four)
+            }
+
+            craft.Add(0, 6).Add(0, 2).Number(1).Number(1);
+            craft.Simple(256, 'b');
+            craft.Simple(704, Five);
+            craft.Simple(704, Five);
+            craft.Simple(64, 0);
+        }
+
+        craft.Meta(5).Number(1).Number(types);
+        if (types == 2)
+        {
+            craft.Simple(4, 0, 1);
+            craft.Simple(26, 25);
+            craft.Add((1 << 24) - 1, 24);                                   // (16,793,840 commands)
+        }
+
+        craft.Number(1).Add(3, 2).Add(0, 4).Add(0, 2).Number(1).Number(1);
+        craft.Simple(256, 'a');
+        (int Code, int Length)[] codes = craft.Simple(704, Five, Word);
+        if (types == 2)
+        {
+            craft.Simple(704, Five, Word);
+        }
+
+        craft.Simple(16 + (48 << 3), Far);
+        int header = craft.ToArray().Length;
+        int written = 16 + (commands & 1);
+        for (int i = 0; i < written; i++)
+        {
+            craft.Symbol(codes[Word]).Add(before ? 261 : 260, 11);          // (five octets more there are to reach back to, behind "bbbbb")
+        }
+
+        byte[] once = craft.Symbol(codes[Five]).ToArray();
+        byte[] stream = new byte[once.Length + ((commands - written) / 2 * 3)];
+        once.AsSpan(0, header).CopyTo(stream);
+        int rest = once.Length - header;
+        for (int at = header; at < stream.Length - rest; at += 3)
+        {
+            once.AsSpan(header, 3).CopyTo(stream.AsSpan(at));
+        }
+
+        once.AsSpan(header).CopyTo(stream.AsSpan(stream.Length - rest));
+        return stream;
+    }
+
+    /// <summary>
     /// In a block that a body grew, a body like it asks for nothing, whatever it grew for. Here br's codes take 400 KiB, more than the
     /// tables' part of such a block has at first: the window gives them what it has too much, at the stream's beginning, and in a
     /// later meta-block with content to keep; and where there is not enough, the decoder asks.

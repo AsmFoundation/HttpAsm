@@ -73,8 +73,10 @@ CDB_WINDOW_MOST equ ((1 << 24) - 16 + CDB_BEHIND + 63) & -64 ; and at the most: 
 CDB_RUN_LEAST   equ 4096                    ; octets decoded at a time: at the least, however small the room is,
 CDB_RUN_MOST    equ 65536                   ;  and at the most: they are to be in the near caches when they are handed on
 CDB_RING        equ 128                     ; the last distances' array: so many commands between two moves back
-CDB_NEVER       equ 0x7FFFFFFF              ; symbols left in the block of a category that has one type: more than a
-                                            ;  meta-block has octets
+CDB_ONE_BLOCK   equ 1 << 24                 ; symbols in the block of a category that has one type (10: 16777216), and it
+                                            ;  has no other. Of literals a meta-block has no more; but a command may put
+                                            ;  out nothing, a word cut down to none, and there is no end to how many such
+                                            ;  commands, and distances, can be written into one: .switch refuses the next
 %define CDB_EXTRA_MOST 31                   ; a command with more extra bits than this is left to the careful reader: so
                                             ;  one refill has every bit of a command, and 10 more (%define: an %if asks)
 CDB_CONTEXTS    equ 80                      ; the 64 there are, and 16 that a sum leads to where the RFC has an or
@@ -1368,6 +1370,9 @@ align 32
 
 .switch:
     ; ---- the category ecx goes on with another block (6): its type, its count; 54 bits at the most
+    cmp     dword [r13 + cdb.types + rcx * 4], 2
+    jb      .bad                            ; (one type: no code was read that could say so. The tables' places are then
+                                            ;  an earlier meta-block's, or none)
     mov     [r13 + cdb.category], ecx
     mov     ecx, 54
     call    .need                           ; (or all there are)
@@ -1759,7 +1764,7 @@ align 32
     mov     [r13 + cdb.types + rcx * 4], eax
     mov     dword [r13 + cdb.type + rcx * 4], 0
     mov     dword [r13 + cdb.type_before + rcx * 4], 1
-    mov     dword [r13 + cdb.block_left + rcx * 4], CDB_NEVER
+    mov     dword [r13 + cdb.block_left + rcx * 4], CDB_ONE_BLOCK
     cmp     eax, 2
     jb      .types_next
     add     eax, 2

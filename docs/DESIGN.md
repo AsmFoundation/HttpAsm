@@ -12826,6 +12826,10 @@ the empty bodies we know, none costs more than those maps.
   come upon two such frames. The handler moves a decoder only where it asks, and never met it. `CarriesAFrameThatGathersLessThanTheOneBefore` makes the two frames.
 - br asked for 23,343,936 octets where `httpasm.h` names 23,081,792 as the most: in a block of just so many, which another body had grown, a stream of the largest window took all but the tables' first part for that window, and behind more than
   16 MiB of content nothing of it could go to the tables any more. A window never has more now than the largest needs (`CDB_WINDOW_MOST`). The end of `HoldsAsMuchAsAStreamCanMakeIt` holds it. The handler keeps no block of more than 1 MiB.
+- **A br body could go on for minutes and give nothing.** A category with one block type has one block, of 16,777,216 symbols (RFC 7932 10). We counted 2^31 - 1 for it, "more than a meta-block has octets", which is true of literals alone: a
+  command may give nothing, a word of four letters by the change that leaves four out. So 2,298 octets, br inside br, kept a request for 129.5 s, and what ended it was a look for the next block's type in a table that nobody had written. The
+  17-millionth such command is refused now. `CountsTheBlockOfALoneType` holds both sides of the count. What the RFC allows stays: 2^24 - 1 commands a meta-block without an octet of content, some 30 ns an octet of the stream on the lab, so
+  what bounds a hostile body is a reader that hears its caller between two pieces.
 - A body cut short inside an entry of two joined symbols gave one octet less than zlib, though the literal was all there.
 - A test that failed once in three runs was itself wrong: it carried br's decoder into the least block it could live in, and its content was other octets in every run, so that its codes took more memory in some. What a test draws
   comes from a fixed seed.
