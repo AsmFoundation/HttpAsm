@@ -41,6 +41,7 @@ HA_RACE_JOIN_MS     equ 250     ; TCP joins a known origin's dial after this at 
                                 ; took (one that lost a datagram waited a second): RFC 8305 8's attempt delay
 HA_RACE_QUIC_MS     equ 10000   ; a QUIC side's handshake at most, connect_ms or not: .NET's (msquic's) own limit
 HA_RACE_LAST_MS     equ 100     ; what QUIC's side has at least once TCP's failed
+HA_SPREAD_LEAST     equ 64      ; (C5) the least share of an upstream's connections that is worth a worker's having (HttpAsmHandler's WorkersEngine.LeastShare)
 HA_RACE_AGAIN_MS    equ 250     ; a TCP side this process had no memory or descriptor for: tried again (HA_UP_TICK_MS)
 UF_DIAL             equ 1       ; up_fail's kinds (upstream.asm's), as ha_uh2_fail takes them
 UF_UNSENT           equ 2
@@ -796,6 +797,9 @@ ha_race_opened:
 ;   nothing. So its posts go to every worker in turn from here on, each worker within its share of max_connections: what an upstream
 ;   made without the flag has, and just that is written - the flag's bit, and the limit -, for a post and a dispatch read no more
 ;   than those. Two workers that learn at once leave either's words.
+;   (C5) Not where that share is below HA_SPREAD_LEAST. A request stays with the worker that its post went to, so one whose few connections
+;   are taken for long, by answers that last, would keep it waiting though the others had room - and with fewer connections than workers
+;   each had one all the same, more together than the caller had allowed. The upstream's one worker goes on, within the whole.
 ;   In: rdi = conn. Clobbers rax, rcx, rdx, r8.
 ; -----------------------------------------------------------------------------
 global ha_race_spread:function hidden (ha_race_spread.end - ha_race_spread)
@@ -810,8 +814,8 @@ ha_race_spread:
     mov     r8, [r8 + worker.server]
     xor     edx, edx
     div     dword [r8 + server.worker_count]
-    cmp     eax, 1
-    adc     eax, 0                          ; (one connection each at least)
+    cmp     eax, HA_SPREAD_LEAST
+    jb      .out
     mov     [rcx + upstream.max_conns], eax
     lock and dword [rcx + upstream.flags], ~HTTPASM_UPSTREAM_ONE_WORKER
 .out:

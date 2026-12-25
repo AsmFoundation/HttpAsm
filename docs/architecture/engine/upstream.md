@@ -152,6 +152,11 @@ bursts keeps as many as its largest burst had requests.
   ends after five seconds all the same. That is nobody's failure: the requests that wait begin another, and none of them hears of it. .NET's handler has the
   same rule. Without it a server that takes a connection and then says nothing would hold every later request to it, wherever no window is set
   for a connect.
+- **A limit that has to hold is one worker's, or the caller's.** `max_connections` counts for each worker, and a request waits for a connection of its own worker's,
+  though another one's idles. So either one worker has the whole limit (`HTTPASM_UPSTREAM_ONE_WORKER`) and its one thread carries every request, or
+  the caller counts, and posts no request that would wait: a post finds the connection that idles, whichever worker has it, and whoever hears an answer's end
+  posts the next request there and then, from inside the callback. `HttpAsmHandler` counts so for HTTP/1.1. An upstream that races HTTP/3 and
+  finds its server at HTTP/1.1 spreads its requests over the workers by itself where that gives each 64 connections or more, and stays on the one otherwise.
 - **A server has the worker for a turn at a time.** The worker reads what a connection's socket holds, but sixteen times at the most (64 times over HTTP/3); the rest
   is reported again at the next wait, after the others had theirs. Read until it is empty, a server that never pauses would keep the worker for itself, with frames
   that hold nothing and cost it nine octets each: every other request of that worker would wait for it, and so would their cancels. An idle TLS connection whose server

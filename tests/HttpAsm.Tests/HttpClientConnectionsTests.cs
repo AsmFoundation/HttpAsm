@@ -1,12 +1,15 @@
 using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
 using HttpAsm.Net.Http;
 
 namespace HttpAsm.Tests;
 
 /// <summary>
 /// (M5's client, C5) How many connections a program's requests take over HTTP/1.1, the same for .NET's handler and for both engines of ours: one after the other, a redirect's hops among them,
-/// they keep to one, however many workers the engine has; and as many at once as there are idle connections open none. <see cref="UpstreamIdleTests"/> has the rule under it.
+/// they keep to one, however many workers the engine has; and as many at once as there are idle connections open none. <see cref="UpstreamIdleTests"/> has the rule under it. And a program's limit on them holds.
 /// </summary>
+[Collection(nameof(OneWorkerCollection))]          // (a low limit's upstreams are ONE_WORKER ones)
 public sealed class HttpClientConnectionsTests
 {
     /// <summary>Who sends the requests (public: a theory's parameter).</summary>
@@ -31,6 +34,25 @@ public sealed class HttpClientConnectionsTests
         Workers,
     }
 
+    /// <summary>How requests come to a server of HTTP/1.1 (public: a theory's parameter).</summary>
+    public enum Way
+    {
+        /// <summary>http.</summary>
+        InTheClear,
+
+        /// <summary>http, through a proxy that reads the requests, to five servers by turns: the connections to it are all there are.</summary>
+        ThroughAProxy,
+
+        /// <summary>https, asked for as HTTP/1.1.</summary>
+        OverTls,
+
+        /// <summary>https, asked for as HTTP/2 or lower: TLS says which.</summary>
+        AsHttp2OrLower,
+
+        /// <summary>https, asked for as HTTP/3 or lower, which nobody speaks there.</summary>
+        AsHttp3OrLower,
+    }
+
     /// <summary>A client on a handler with a program's defaults.</summary>
     /// <param name="sender">Which.</param>
     /// <returns>It.</returns>
@@ -38,11 +60,311 @@ public sealed class HttpClientConnectionsTests
     {
         Sender.DotNet => new SocketsHttpHandler { UseProxy = false },
         Sender.Blocking => new HttpAsmHandler(new HttpAsmClientOptions { Engine = HttpAsmClientEngine.Blocking }),
-        _ => new HttpAsmHandler(new HttpAsmClientOptions
-        {
-            Workers = sender switch { Sender.OneWorker => 1, Sender.FourWorkers => 4, Sender.TwentyWorkers => 20, _ => 0 },
-        }),
+        _ => new HttpAsmHandler(new HttpAsmClientOptions { Workers = WorkersOf(sender) }),
     });
+
+    /// <summary>How many workers a sender has.</summary>
+    /// <param name="sender">Which.</param>
+    /// <returns>The option's value.</returns>
+    internal static int WorkersOf(Sender sender) => sender switch { Sender.OneWorker => 1, Sender.FourWorkers => 4, Sender.TwentyWorkers => 20, _ => 0 };
+
+    /// <summary>A client whose program limits its connections, whichever handler it has.</summary>
+    /// <param name="sender">Which.</param>
+    /// <param name="limit">MaxConnectionsPerServer.</param>
+    /// <param name="way">How it reaches its server, or null: in the clear.</param>
+    /// <param name="port">The server's port, for a proxy.</param>
+    /// <param name="pki">What signed the server's certificate.</param>
+    /// <returns>It.</returns>
+    private static HttpClient Limited(Sender sender, int limit, Way way = Way.InTheClear, int port = 0, TlsTestPki? pki = null)
+    {
+        HttpClient client = ProxyCases.Client(sender switch { Sender.DotNet => SideBySideHandler.DotNet, Sender.Blocking => SideBySideHandler.Blocking, _ => SideBySideHandler.Workers },
+            way == Way.ThroughAProxy ? ProxyCases.At(port) : null, pki?.Root, handler => handler.MaxConnectionsPerServer = limit, options => options.Workers = WorkersOf(sender));
+        client.DefaultRequestVersion = way switch { Way.AsHttp2OrLower => HttpVersion.Version20, Way.AsHttp3OrLower => HttpVersion.Version30, _ => HttpVersion.Version11 };
+        client.DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower;
+        return client;
+    }
+
+    /// <summary>A server of HTTP/1.1 that counts the connections open to it, over a socket or over TLS.</summary>
+    /// <param name="holds">How long it takes for each answer, ms.</param>
+    /// <param name="all">How many connections have to be open before the first answer goes out: so a client that may have them needs them, however long its machine takes. One that opens fewer has its answers after ten seconds, and is told by the count.</param>
+    private sealed class Counting(int holds, int all = 1) : IDisposable
+    {
+        /// <summary>Set once as many were open.</summary>
+        private readonly ManualResetEventSlim _full = new();
+
+        /// <summary>The connections open now.</summary>
+        private int _open;
+
+        /// <summary>The most that were open at once.</summary>
+        private int _most;
+
+        /// <summary><see cref="_most"/>.</summary>
+        internal int Most => Volatile.Read(ref _most);
+
+        /// <summary><see cref="_open"/>.</summary>
+        internal int Open => Volatile.Read(ref _open);
+
+        /// <summary>Lets an event stream end.</summary>
+        internal ManualResetEventSlim Ends { get; } = new();
+
+        /// <inheritdoc/>
+        public void Dispose()
+        {
+            Ends.Dispose();
+            _full.Dispose();
+        }
+
+        /// <summary>Serves a connection to its end: "ok" for each request, and "/events" a content that goes on until <see cref="Ends"/>.</summary>
+        /// <param name="stream">The connection.</param>
+        internal void Serve(Stream stream)
+        {
+            int open = Interlocked.Increment(ref _open);
+            for (int most = Most; open > most && Interlocked.CompareExchange(ref _most, open, most) != most; most = Most)
+            {
+            }
+
+            if (open >= all)
+            {
+                _full.Set();
+            }
+
+            try
+            {
+                var head = new List<byte>();
+                byte[] buffer = new byte[4096];
+                for (int got = stream.Read(buffer); got > 0; got = stream.Read(buffer))
+                {
+                    head.AddRange(buffer.AsSpan(0, got));
+                    if (!System.Runtime.InteropServices.CollectionsMarshal.AsSpan(head).EndsWith("\r\n\r\n"u8))
+                    {
+                        continue;
+                    }
+
+                    if (System.Text.Encoding.Latin1.GetString([.. head]).Split(' ', 3)[1].EndsWith("/events", StringComparison.Ordinal))
+                    {
+                        stream.Write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\none\r\n"u8);
+                        Ends.Wait(60_000);
+                        stream.Write("0\r\n\r\n"u8);
+                    }
+                    else
+                    {
+                        _full.Wait(10_000);
+                        Thread.Sleep(holds);
+                        stream.Write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8);
+                    }
+
+                    head.Clear();
+                }
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _open);
+            }
+        }
+    }
+
+    /// <summary>Every sender, with every way that it goes and some limits: below the number of workers, not a multiple of it, and above.</summary>
+    /// <returns>They.</returns>
+    public static TheoryData<Sender, Way, int> Limits()
+    {
+        var cases = new TheoryData<Sender, Way, int>();
+        foreach (Way way in Enum.GetValues<Way>())
+        {
+            foreach (int limit in new[] { 1, 2, 7, 30 })
+            {
+                foreach (Sender sender in new[] { Sender.DotNet, Sender.Blocking, Sender.OneWorker, Sender.FourWorkers, Sender.TwentyWorkers })
+                {
+                    // (the blocking engine goes through no proxy, and .NET's pool gives it no thirty threads at once)
+                    if (sender != Sender.Blocking || (way != Way.ThroughAProxy && limit < 30))
+                    {
+                        cases.Add(sender, way, limit);
+                    }
+                }
+            }
+        }
+
+        // (64 for each of four workers: a share each then)
+        cases.Add(Sender.DotNet, Way.InTheClear, 256);
+        cases.Add(Sender.FourWorkers, Way.InTheClear, 256);
+        return cases;
+    }
+
+    /// <summary>
+    /// A program's limit on its connections holds, however many workers there are and however its requests come to HTTP/1.1, and all of it is used: two bursts of more requests than it allows at once, none answered before that many connections are open, have as many as it says, no more and no fewer. (Until
+    /// 2026-12-25 every worker had one at the least: sixteen where one was allowed, for a program with a worker on each of 16 CPUs.)
+    /// </summary>
+    /// <param name="sender">Who sends them.</param>
+    /// <param name="way">How they come to HTTP/1.1.</param>
+    /// <param name="limit">The limit.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Limits))]
+    public async Task KeepsToTheLimitOfItsProgram(Sender sender, Way way, int limit)
+    {
+        Platform.RequireLinuxX64();
+        CancellationToken token = TestContext.Current.CancellationToken;
+        using var counting = new Counting(holds: 5, all: limit);
+        bool secure = way is not (Way.InTheClear or Way.ThroughAProxy);
+        using TlsTestPki? pki = secure ? new TlsTestPki() : null;
+        using var plain = secure ? null : new RawUpstream((socket, _) =>
+        {
+            using var stream = new NetworkStream(socket);
+            counting.Serve(stream);
+        });
+        using var tls = pki is null ? null : new TlsOrigin(pki.Server, connection => counting.Serve(connection.Stream), alpn: [SslApplicationProtocol.Http11]);
+        int port = plain?.Port ?? tls!.Port;
+        using HttpClient client = Limited(sender, limit, way, port, pki);
+        for (int burst = 0; burst < 2; burst++)
+        {
+            string[] answers = await Task.WhenAll(Enumerable.Range(0, (limit * 2) + 5).Select(i => client.GetStringAsync(way switch
+            {
+                Way.InTheClear => $"http://127.0.0.1:{port}/",
+                Way.ThroughAProxy => $"http://n{i % 5}.example/",
+                _ => $"https://localhost:{port}/",
+            }, token)));
+            Assert.All(answers, answer => Assert.Equal("ok", answer));
+            Assert.Equal((limit, limit), (counting.Most, plain?.Connections ?? tls!.Connections));
+        }
+
+        Assert.Empty(tls?.Failures ?? []);
+    }
+
+    /// <summary>
+    /// Where the workers share an origin's connections, the requests to a server that may speak HTTP/2 are one worker's until its first answer says that it speaks HTTP/1.1. What was opened for them closes with them then, and does not idle beside the connections that the workers have from
+    /// there on: else there were up to twice as many as the program allows.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task ClosesWhatItOpenedBeforeTheServerChose()
+    {
+        Platform.RequireLinuxX64();
+        const int Burst = 10;
+        CancellationToken token = TestContext.Current.CancellationToken;
+        using var counting = new Counting(holds: 0, all: Burst);
+        using var pki = new TlsTestPki();
+        using var server = new TlsOrigin(pki.Server, connection => counting.Serve(connection.Stream), alpn: [SslApplicationProtocol.Http11]);
+        using HttpClient client = Limited(Sender.FourWorkers, 4 * 64, Way.AsHttp2OrLower, pki: pki);
+        async Task AskAsync() => Assert.All(await Task.WhenAll(Enumerable.Range(0, Burst).Select(_ => client.GetStringAsync($"https://localhost:{server.Port}/", token))), answer => Assert.Equal("ok", answer));
+        await AskAsync();
+        Assert.Equal(Burst, server.Connections);
+        await ProxyCases.UntilAsync(() => counting.Open == 0, "the end of the connections from before");
+        await AskAsync();
+        await Task.Delay(300, token);
+        Assert.InRange(server.Connections, Burst + 1, 2 * Burst);
+        Assert.Equal(server.Connections - Burst, counting.Open);                    // the later ones are kept, every one of them
+        Assert.Empty(server.Failures);
+    }
+
+    /// <summary>
+    /// Answers that last - event streams, a content that nobody reads - hold a connection each, and no request waits for one of those while there is room: 200 requests, one after the other and then all at once, go over what is left. (Until 2026-12-25 each worker had its share of a low
+    /// limit: a request that was handed to one whose share an event stream held waited as long as that.)
+    /// </summary>
+    /// <param name="sender">Who sends them.</param>
+    /// <param name="limit">The limit.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(Sender.DotNet, 2)]
+    [InlineData(Sender.Blocking, 2)]
+    [InlineData(Sender.OneWorker, 2)]
+    [InlineData(Sender.FourWorkers, 2)]
+    [InlineData(Sender.TwentyWorkers, 2)]
+    [InlineData(Sender.DotNet, 9)]
+    [InlineData(Sender.FourWorkers, 9)]
+    [InlineData(Sender.TwentyWorkers, 9)]
+    public async Task WaitsForNoAnswerThatLasts(Sender sender, int limit)
+    {
+        Platform.RequireLinuxX64();
+        CancellationToken token = TestContext.Current.CancellationToken;
+        using var counting = new Counting(holds: 0);
+        using var server = new RawUpstream((socket, _) =>
+        {
+            using var stream = new NetworkStream(socket);
+            counting.Serve(stream);
+        });
+        using HttpClient client = Limited(sender, limit);
+        client.BaseAddress = new Uri($"http://127.0.0.1:{server.Port}");
+        Task<string>[] last;
+        if (sender == Sender.Blocking)
+        {
+            last = [.. Enumerable.Range(1, limit - 1).Select(_ => client.GetStringAsync("/events", token))];       // (it hands no answer over before its end)
+        }
+        else
+        {
+            last = [.. (await Task.WhenAll(Enumerable.Range(1, limit - 1).Select(_ => client.GetAsync("/events", HttpCompletionOption.ResponseHeadersRead, token)))).Select(async response =>
+            {
+                using (response)
+                {
+                    return await response.Content.ReadAsStringAsync(token);
+                }
+            })];
+        }
+
+        await ProxyCases.UntilAsync(() => server.Connections == limit - 1, "the answers that last");
+        for (int i = 0; i < 200; i++)
+        {
+            Assert.Equal("ok", await client.GetStringAsync("/", token));
+        }
+
+        if (sender != Sender.Blocking)                  // (.NET's pool gives it no two hundred threads at once)
+        {
+            Assert.All(await Task.WhenAll(Enumerable.Range(0, 200).Select(_ => client.GetStringAsync("/", token))), answer => Assert.Equal("ok", answer));
+        }
+
+        Assert.Equal(limit, server.Connections);
+        counting.Ends.Set();
+        Assert.All(await Task.WhenAll(last), content => Assert.Equal("one", content));
+    }
+
+    /// <summary>
+    /// HTTP/2 with a connection for each of four workers (Http2ConnectionPerWorker), which a limit below four does not give: the origin has one connection then, as without that option. And where a request allows HTTP/1.1 as well, whose connections the limit has to count, it takes a
+    /// limit that gives each worker a share.
+    /// </summary>
+    /// <param name="limit">The limit.</param>
+    /// <param name="exact">Whether nothing but HTTP/2 will do.</param>
+    /// <param name="connections">The connections that sixteen requests at once have.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(3, true, 1)]
+    [InlineData(4, true, 4)]
+    [InlineData(int.MaxValue, true, 4)]
+    [InlineData(4, false, 1)]
+    [InlineData((4 * 64) - 1, false, 1)]
+    [InlineData(4 * 64, false, 4)]
+    [InlineData(int.MaxValue, false, 4)]
+    public async Task GivesEachWorkerAConnectionWhereTheLimitDoes(int limit, bool exact, int connections)
+    {
+        Platform.RequireLinuxX64();
+        CancellationToken token = TestContext.Current.CancellationToken;
+        using var pki = new TlsTestPki();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            while (peer.ReadRequest() is { } request)
+            {
+                Thread.Sleep(20);
+                peer.Respond(request.Stream, 200, "ok"u8.ToArray());
+            }
+        }, tls: _ => UpstreamH2TlsTests.Engine(HttpClientHttp3Tests.CredentialOf(pki), "h2"));
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions
+        {
+            Workers = 4,
+            Http2ConnectionPerWorker = true,
+            MaxConnectionsPerOrigin = limit,
+            Tls = new HttpAsmTlsOptions { TrustedRoots = [pki.Root] },
+        }))
+        {
+            DefaultRequestVersion = HttpVersion.Version20,
+            DefaultVersionPolicy = exact ? HttpVersionPolicy.RequestVersionExact : HttpVersionPolicy.RequestVersionOrLower,
+        };
+        for (int burst = 0; burst < 3; burst++)
+        {
+            string[] answers = await Task.WhenAll(Enumerable.Range(0, 16).Select(_ => client.GetStringAsync($"https://localhost:{origin.Port}/", token)));
+            Assert.All(answers, answer => Assert.Equal("ok", answer));
+        }
+
+        Assert.Equal(connections, origin.Connections);
+        origin.AssertNoFailures();
+    }
 
     /// <summary>
     /// One request after the other, as programs ask: answers read whole and as a stream, contents with a length and without one, seven hops of a redirect. Each of them goes over the

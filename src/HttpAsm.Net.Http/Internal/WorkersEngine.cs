@@ -62,14 +62,28 @@ internal sealed partial class WorkersEngine : IClientEngine
     private static RequestScratch? t_scratch;
 
     /// <summary>
-    /// Each origin's upstream may hold this many connections on each worker (httpasm_upstream_options.max_connections
+    /// (C5) The least share of an origin's connections that is worth a worker's having, where the server chooses what is spoken there: HTTP/2 or HTTP/3, for which a connection is enough, or HTTP/1.1. A request stays with the worker that it was handed to: one whose few
+    /// connections are all taken for long - by event streams, by answers that nobody reads - would keep it waiting though the others had room. So a limit that gives each worker fewer than this is one worker's, whole, whatever the server chose. (Requests that are HTTP/1.1's
+    /// from the first need none of this: <see cref="ConnectionLimit"/>.)
+    /// </summary>
+    /// <remarks>The library has the same number where it spreads such an origin's requests over the workers by itself (race.asm, HA_SPREAD_LEAST): change both.</remarks>
+    internal const int LeastShare = 64;
+
+    /// <summary>
+    /// An origin's connections that each worker may hold where all of them carry it and nobody else counts (httpasm_upstream_options.max_connections
     /// counts per member and worker): <see cref="HttpAsmClientOptions.MaxConnectionsPerOrigin"/> shared equally among
-    /// the workers, at least one each - so with fewer connections allowed than workers, each worker still gets one and
-    /// the total is the worker count.
+    /// the workers. (C5) Until 2026-12-25 at least one each, so that a limit below the number of workers was theirs: sixteen connections where the program had allowed one.
     /// </summary>
     /// <remarks>Until 2026-12-14 the engine left the upstream's own default here, 64 a worker, whatever the option
     /// said: C0's slow scenario (256 requests in flight) would have queued three in four of them behind it.</remarks>
     private readonly uint _connectionsPerWorker;
+
+    /// <summary>(C5) Whether the workers share the connections to an origin whose server chooses the protocol: where the limit gives each at least <see cref="LeastShare"/>. False: one worker has them all, over one upstream, and the limit whole. (One worker alone is asked the same:
+    /// under a low limit it has one upstream for such an origin too, and not a second one for what its server chose, whose connections would be counted anew.)</summary>
+    private readonly bool _shares;
+
+    /// <summary>(C5) Whether the program limits its connections to an origin at all: for HTTP/1.1 the engine keeps the limit then (<see cref="ConnectionLimit"/>).</summary>
+    private readonly bool _isLimited;
 
     /// <summary>
     /// (C3e) <see cref="HttpAsmClientOptions.MaxConnectionsPerOrigin"/> whole: what an upstream that carries its origin
@@ -77,6 +91,7 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// worker. Every connection to the origin is there, so the share each worker gets
     /// (<see cref="_connectionsPerWorker"/>) would cut the origin's limit by the worker count - two connections where
     /// the option allows eight on four workers, say, with <see cref="HttpAsmClientOptions.EnableMultipleHttp2Connections"/>.
+    /// (C5) And what each worker may hold of an origin over HTTP/1.1 alone, whose limit the engine keeps (<see cref="ConnectionLimit"/>).
     /// </summary>
     private readonly uint _connectionsPerOrigin;
 
@@ -299,7 +314,9 @@ internal sealed partial class WorkersEngine : IClientEngine
         // on): the per-worker share of the connection limit needs it, and the server has no call that reports it.
         // .NET's count is the affinity mask too, and a container's CPU limit besides.
         var workers = options.Workers != 0 ? options.Workers : Environment.ProcessorCount;
-        _connectionsPerWorker = (uint)Math.Max(1, options.MaxConnectionsPerOrigin / workers);
+        _connectionsPerWorker = (uint)(options.MaxConnectionsPerOrigin / workers);      // (0 where there are fewer than workers: read for no upstream then)
+        _shares = _connectionsPerWorker >= LeastShare;
+        _isLimited = options.MaxConnectionsPerOrigin != int.MaxValue;
         _connectionsPerOrigin = (uint)options.MaxConnectionsPerOrigin;       // (C3e) a one-worker upstream's: the whole limit
         _connectTimeoutMs = options.ConnectTimeout == Timeout.InfiniteTimeSpan
             ? uint.MaxValue
@@ -431,7 +448,7 @@ internal sealed partial class WorkersEngine : IClientEngine
             ? RequestBody.Keeps(content) && !AsksForChunks(request)
                 ? SendWithBodyAsync(request, origin, kept, hop, content, cancellationToken)
                 : SendUploadAsync(request, origin, kept, hop, content, cancellationToken)
-            : PostAsync(request, origin, kept, hop, null, cancellationToken);
+            : PostWithinAsync(request, origin, kept, hop, null, cancellationToken);
     }
 
     /// <summary>(C5) Whether a program asks for a content in chunks, whatever the content knows of its length (<see cref="System.Net.Http.Headers.HttpRequestHeaders.TransferEncodingChunked"/>): the length goes nowhere then, over any protocol, and is not held against
@@ -443,7 +460,8 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// <summary>
     /// (C3e) The origin a request goes to: an <see cref="ProtocolKind.Either"/> origin whose server chose HTTP/1.1
     /// before (<see cref="_http11Chosen"/>, noted by <see cref="OnHead"/>) as <see cref="ProtocolKind.Http11"/> - an
-    /// upstream of its own, offering http/1.1 alone, its requests spread over the workers -, any other as it is.
+    /// upstream of its own, offering http/1.1 alone, its requests spread over the workers -, any other as it is. (C5) Under a low limit nobody notes it
+    /// (<see cref="NoteChoice"/>): one worker carries either kind then, and a second upstream would count its connections anew.
     /// </summary>
     /// <param name="origin">The request's origin, its kind from the request's version and policy.</param>
     /// <returns>The origin to send it to.</returns>
@@ -456,13 +474,15 @@ internal sealed partial class WorkersEngine : IClientEngine
 
     /// <summary>(C3e) head()'s note of the server's choice: an answer in HTTP/1.x to a request whose server could have
     /// chosen h2 sends that origin's later requests as HTTP/1.1 (<see cref="Route"/>). Called on the worker; once per
-    /// origin it adds an entry, after that a lookup.</summary>
+    /// origin it adds an entry, after that a lookup. (C5) Not under a low limit (<see cref="_shares"/>): nothing is spread then, and the origin's connections stay together, within the one limit. Where it is noted, the connections
+    /// from before close as soon as their requests are over: nobody asks for those any more, and they would idle beside the later ones, up to as many again as the program allows.</summary>
     /// <param name="pending">The request.</param>
     /// <param name="version">The answer's version (httpasm_response_head.version: 10 or 11, 20 over HTTP/2).</param>
     private static void NoteChoice(Pending pending, byte version)
     {
-        if (pending.Origin.Kind == ProtocolKind.Either && version < 20)
-            pending.Engine._http11Chosen.TryAdd(pending.Origin, pending.Origin with { Kind = ProtocolKind.Http11 });
+        if (pending.Origin.Kind == ProtocolKind.Either && version < 20 && pending.Engine._shares
+            && pending.Engine._http11Chosen.TryAdd(pending.Origin, pending.Origin with { Kind = ProtocolKind.Http11 }))
+            pending.Pool.Retire(last: true);
     }
 
     /// <summary>Reads a request's body whole - the content's own memory for the types that keep it, else a pooled copy
@@ -483,7 +503,7 @@ internal sealed partial class WorkersEngine : IClientEngine
         CancellationToken cancellationToken)
     {
         using var body = await RequestBody.ReadAsync(content, cancellationToken).ConfigureAwait(false);
-        return await PostAsync(request, origin, pool, hop, body.Memory, cancellationToken).ConfigureAwait(false);
+        return await PostWithinAsync(request, origin, pool, hop, body.Memory, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>(C5) Whether a content is sent to its end before the program has the answer, though the server answered sooner: .NET's own kinds are, by its handler too (their HttpContent.AllowDuplex, which nobody else can read, is false). A program
@@ -540,6 +560,12 @@ internal sealed partial class WorkersEngine : IClientEngine
         var chunked = AsksForChunks(request);
         var declared = chunked ? null : content.Headers.ContentLength;
         var pending = new Pending(this, request, origin, pool, hop, cancellationToken);
+        if (pool.Limit is { } limit && pending.Over is null)
+        {
+            // (C5) The program limits the connections there: the slot first, for the content goes out by itself once enough of it is written. (A connection that waits for this request has one.)
+            await limit.EnterAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.None);
+            pending.TakeSlot();
+        }
         var handle = GCHandle.Alloc(pending);
         pending.Handle = handle;
         pending.Context = GCHandle.ToIntPtr(handle);
@@ -642,6 +668,91 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// </remarks>
     private static readonly ConditionalWeakTable<HttpContent, Task> s_writing = new();
 
+    /// <summary>(C5) Posts a request within the program's limit on connections: at once where there is none, else with a slot (<see cref="PostInTurnAsync"/>).</summary>
+    /// <param name="request">The request.</param>
+    /// <param name="origin">Its origin.</param>
+    /// <param name="pool">Its origin's pool, held by the caller until this ended.</param>
+    /// <param name="hop">What answers a challenge, or null.</param>
+    /// <param name="body">Its whole body, or null, as <see cref="PostAsync"/> takes it.</param>
+    /// <param name="cancellationToken">As <see cref="PostAsync"/> takes it.</param>
+    /// <returns>The response.</returns>
+    /// <exception cref="HttpRequestException">As <see cref="PostAsync"/>.</exception>
+    /// <exception cref="OperationCanceledException">As <see cref="PostAsync"/>.</exception>
+    private Task<HttpResponseMessage> PostWithinAsync(HttpRequestMessage request, Origin origin, KeptUpstream pool, RequestHop? hop, ReadOnlyMemory<byte>? body, CancellationToken cancellationToken) =>
+        pool.Limit is null ? PostAsync(request, origin, pool, hop, body, cancellationToken) : PostInTurnAsync(pool.Limit, request, origin, pool, hop, body, cancellationToken);
+
+    /// <summary>
+    /// (C5) <see cref="PostAsync"/> to an origin whose HTTP/1.1 connections the program limits: with a slot, at once where one is free, else when the requests that came before had theirs. Whoever leaves the slot posts the request then
+    /// (<see cref="InTurn"/>), so that its wait for a slot and the one for its answer are one. A request that a connection waits for goes at once, for that connection has a slot.
+    /// </summary>
+    /// <param name="limit">The limit, the pool's.</param>
+    /// <param name="request">The request.</param>
+    /// <param name="origin">Its origin.</param>
+    /// <param name="pool">Its origin's pool, held by the caller until this ended.</param>
+    /// <param name="hop">What answers a challenge, or null.</param>
+    /// <param name="body">Its whole body, or null, as <see cref="PostAsync"/> takes it.</param>
+    /// <param name="cancellationToken">Ends the wait for a slot: nothing was sent then. Behind that, as <see cref="PostAsync"/> takes it.</param>
+    /// <returns>The response.</returns>
+    /// <exception cref="HttpRequestException">As <see cref="PostAsync"/>.</exception>
+    /// <exception cref="OperationCanceledException">The token was cancelled while the request waited, or was on its way.</exception>
+    private async Task<HttpResponseMessage> PostInTurnAsync(ConnectionLimit limit, HttpRequestMessage request, Origin origin, KeptUpstream pool, RequestHop? hop, ReadOnlyMemory<byte>? body, CancellationToken cancellationToken)
+    {
+        // As in PostAsync: pinned until head() has run, for the worker reads it from this address.
+        using var pin = body is { } lent ? lent.Pin() : default;
+        var pending = new Pending(this, request, origin, pool, hop, cancellationToken);
+        var handle = GCHandle.Alloc(pending);
+        pending.Handle = handle;
+        pending.Context = GCHandle.ToIntPtr(handle);
+        InTurn? waiting = null;
+        if (pending.Over is null)
+        {
+            if (!limit.TryEnter())
+            {
+                waiting = new InTurn(pending, body, pin);
+                if (!limit.Wait(waiting))
+                    waiting = null;                                 // (a slot came free meanwhile)
+            }
+            if (waiting is null)
+                pending.TakeSlot();
+        }
+        if (waiting is null)
+        {
+            var result = -1;                                        // stays non-zero unless the post took the request
+            try
+            {
+                result = Post(pending, body, pin, pool.Upstream, pending.Context);
+            }
+            finally
+            {
+                // As in PostAsync: head() will never run for this handle.
+                if (result != 0)
+                {
+                    pending.Over?.Close();
+                    pending.LeaveSlot();
+                    handle.Free();
+                }
+            }
+            if (result != 0)
+                throw Refused(result);
+        }
+        try
+        {
+            using (waiting is null
+                       ? cancellationToken.UnsafeRegister(static state => ((Pending)state!).Cancel(), pending)
+                       : cancellationToken.UnsafeRegister(static state => ((InTurn)state!).Cancel(), waiting))
+                return await pending.Completion!.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            pending.Sent();
+        }
+    }
+
+    /// <summary>What the caller hears of a request that the library would not take: nothing of it was sent.</summary>
+    /// <param name="result">The post's result, not 0.</param>
+    /// <returns>The exception.</returns>
+    private static HttpRequestException Refused(int result) => new($"HttpAsm's client engine refused the request: {Errors.Describe(result)}.");
+
     /// <summary>Posts a request to a worker and waits for its head() (done()'s place in a streamed post).</summary>
     /// <param name="request">The request.</param>
     /// <param name="origin">Its origin.</param>
@@ -686,7 +797,7 @@ internal sealed partial class WorkersEngine : IClientEngine
             }
         }
         if (result != 0)
-            throw new HttpRequestException($"HttpAsm's client engine refused the request: {Errors.Describe(result)}.");
+            throw Refused(result);
         pending.Context = GCHandle.ToIntPtr(handle);
         try
         {
@@ -715,7 +826,7 @@ internal sealed partial class WorkersEngine : IClientEngine
         var below = (KeptUpstream)_pools.Hold(origin, request);
         try
         {
-            return await PostAsync(request, origin, below, hop, body, cancellationToken).ConfigureAwait(false);
+            return await PostWithinAsync(request, origin, below, hop, body, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -742,8 +853,62 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// two minutes after it began.</summary>
     /// <param name="connection">Its number, as an answer's head named it.</param>
     /// <param name="close">True: it closes. False: it goes back to its pool, for any request.</param>
-    private void Unpin(ulong connection, bool close) =>
-        _ = close ? Native.UpstreamUnpinClose(_server, connection) : Native.UpstreamUnpin(_server, connection);
+    /// <returns>True: its worker will hear of it, in its turn. False: refused.</returns>
+    private bool Unpin(ulong connection, bool close) =>
+        (close ? Native.UpstreamUnpinClose(_server, connection) : Native.UpstreamUnpin(_server, connection)) == 0;
+
+    /// <summary>
+    /// (C5) Leaves the slot of a connection that waits no longer, behind its worker's <see cref="Unpin"/>: whoever has the slot next finds that connection idle then, or closed. Left at once, the next request would come to the workers first and dial, beside a connection
+    /// that idles a moment later: one more than the program allows, for as long as an idle one lives.
+    /// </summary>
+    /// <param name="pool">Its pool, held by the caller.</param>
+    /// <param name="connection">Its number. Footgun: of one whose unpin was taken. A request that names a connection which nobody keeps is refused on that connection's worker, in its turn, and nothing of it is sent: that is all this one is for. One that is still kept would take it to the server.</param>
+    /// <param name="limit">The slot's limit.</param>
+    /// <remarks>Refused itself (no memory), it leaves the slot at once.</remarks>
+    private unsafe void LeaveBehind(KeptUpstream pool, ulong connection, ConnectionLimit limit)
+    {
+        pool.TryHold();
+        var handle = GCHandle.Alloc((pool, limit));
+        var result = -1;
+        try
+        {
+            var text = "GET/x"u8;
+            fixed (byte* t = text)
+            {
+                var native = new HttpAsmRequest
+                {
+                    Method = t, MethodLength = 3, MethodId = Native.MethodGet, Target = t + 3, TargetLength = 1, TargetForm = Native.TargetOrigin, Authority = t + 4, AuthorityLength = 1, Version = 11,
+                    Connection = connection,
+                };
+                result = Native.UpstreamPostStreamed(_server, pool.Upstream, &native, null, 0, Native.StreamPull, (nint)(delegate* unmanaged[Cdecl]<nint, nint, HttpAsmClientResponse*, int, void>)&OnUnpinned,
+                    (nint)(delegate* unmanaged[Cdecl]<nint, byte*, nuint, int, int>)&OnBody, GCHandle.ToIntPtr(handle));
+            }
+        }
+        finally
+        {
+            if (result != 0)
+            {
+                handle.Free();
+                limit.Leave();
+                pool.LetGo();
+            }
+        }
+    }
+
+    /// <summary>(C5) head() of the request that nobody sends (<see cref="LeaveBehind"/>), on the worker that had the connection and is through with it: the slot goes. Never throws: neither does what is called here.</summary>
+    /// <param name="context">The pool and the slot's limit, a GCHandle that ends here.</param>
+    /// <param name="stream">0: no answer comes.</param>
+    /// <param name="response">Null.</param>
+    /// <param name="error">-ENOTCONN, or -ECANCELED where the engine ends.</param>
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe void OnUnpinned(nint context, nint stream, HttpAsmClientResponse* response, int error)
+    {
+        var handle = GCHandle.FromIntPtr(context);
+        var (pool, limit) = ((KeptUpstream, ConnectionLimit))handle.Target!;
+        handle.Free();
+        limit.Leave();
+        pool.LetGo();
+    }
 
     /// <summary>(C2) Ends a streamed body in its worker (<see cref="Cancel"/>): a read's token, or the body disposed
     /// before its end when it is not drained (<see cref="DrainStream"/>). Called under the body's gate, never after its
@@ -945,9 +1110,10 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// ALPN list: one upstream per origin and kind; a kind that may speak HTTP/2 takes .NET's HTTP/2 options (more
     /// connections past the server's stream limit, the keep-alive ping), which an HTTP/1.1 upstream has no use for.
     /// (C3e) Such an upstream is carried on one worker by default (one connection per origin), and then holds
-    /// <see cref="HttpAsmClientOptions.MaxConnectionsPerOrigin"/> whole on it rather than a worker's share. (C4d) A kind that
+    /// <see cref="HttpAsmClientOptions.MaxConnectionsPerOrigin"/> whole on it rather than a worker's share. (C5) So is a kind that may be HTTP/1.1 as well where that share is below <see cref="LeastShare"/>; for HTTP/1.1 alone the
+    /// pool counts (<see cref="KeptUpstream.Limit"/>), and every worker carries it. (C4d) A kind that
     /// may speak HTTP/3 takes the engine's QUIC configuration beside TLS's; where a lower version may carry the request too
-    /// the member is raced, and the library itself spreads it over the workers while its server speaks HTTP/1.1. (C5) Behind a proxy the member is
+    /// the member is raced, and the library itself spreads it over the workers while its server speaks HTTP/1.1, (C5) by the same rule. Behind a proxy the member is
     /// the proxy, everything else is the origin's still, and what leads from the one to the other is <see cref="CreateBehind"/>'s; no such origin's
     /// kind speaks HTTP/3.
     /// </summary>
@@ -1042,11 +1208,24 @@ internal sealed partial class WorkersEngine : IClientEngine
             options.Flags |= _h2Flags;
             options.PingDelayMs = _pingDelayMs;
             options.PingTimeoutMs = _pingTimeoutMs;
-            // (C3e) Carried on one worker (one connection per origin, the default): every connection to the origin is
-            // that worker's, so it may hold the whole limit - a worker's share would divide it by the worker count.
-            if ((options.Flags & Native.UpstreamOneWorker) != 0)
-                options.MaxConnections = _connectionsPerOrigin;
         }
+        // (C5) HTTP/1.1 takes a connection a request, and a program may limit those. The engine keeps the limit: no worker has more requests than it, so each may open as many, and none keeps one waiting.
+        if (origin.Kind == ProtocolKind.Http11)
+        {
+            if (_isLimited)
+            {
+                kept.Limit = new ConnectionLimit((int)_connectionsPerOrigin);
+                options.MaxConnections = _connectionsPerOrigin;
+            }
+        }
+        // Where the server chooses between that and streams, a low limit is one worker's. Streams need no connection each: where they are all that is spoken, every worker has its own if the program asked for that (Http2ConnectionPerWorker) and
+        // there is one for each.
+        else if (origin.Kind is ProtocolKind.Either or ProtocolKind.Any ? !_shares : _connectionsPerWorker == 0)
+            options.Flags |= Native.UpstreamOneWorker;
+        // (C3e) Carried on one worker: every connection to the origin is
+        // that worker's, so it may hold the whole limit - a worker's share would divide it by the worker count.
+        if ((options.Flags & Native.UpstreamOneWorker) != 0)
+            options.MaxConnections = _connectionsPerOrigin;
         int error;
         kept.Upstream = origin.Way is { } way ? CreateBehind(way, request, kept, &options, &error) : Native.UpstreamCreate(&options, &error);
         if (kept.Upstream == 0)
@@ -1262,6 +1441,7 @@ internal sealed partial class WorkersEngine : IClientEngine
             pending.Upload?.End(stream == 0 ? error : 0, goesOn: stream != 0);
             if (stream == 0)
             {
+                pending.LeaveSlot();                // (first: whoever asks one after the other finds it free)
                 Answer(pending, response, error);
                 return;
             }
@@ -1293,7 +1473,7 @@ internal sealed partial class WorkersEngine : IClientEngine
     {
         ref var head = ref response->Head;
         if (head.Connection != 0)
-            hop.Kept = new PinnedConnection(pending.Pool, head.Connection, pending.Origin);
+            hop.Kept = pending.Keeps = new PinnedConnection(pending.Pool, head.Connection, pending.Origin);
         // A challenge that closes its connection keeps none, and its token is bound all the same, to the certificate that this connection showed: which one the next will show, nobody knows before it is
         // made. Every other answer is spared the certificate's hash.
         else if (head.Status is not (401 or 407) || head.Version >= 20 || (head.Flags & Native.HeadKeepAlive) != 0)
@@ -1316,7 +1496,10 @@ internal sealed partial class WorkersEngine : IClientEngine
     {
         try
         {
-            return ((Pending)GCHandle.FromIntPtr(context).Target!).Body!.Deliver(octets, length, status);
+            var pending = (Pending)GCHandle.FromIntPtr(context).Target!;
+            if (status != 0)
+                pending.LeaveSlot();                // (first, as in OnHead)
+            return pending.Body!.Deliver(octets, length, status);
         }
         catch (Exception)
         {
@@ -1508,6 +1691,31 @@ internal sealed partial class WorkersEngine : IClientEngine
         /// <summary>(C5) Whether the request was posted for <see cref="Over"/>: then its hold on the pool is this one's, and goes with the send.</summary>
         private bool _isOver;
 
+        /// <summary>(C5) The limit that it has a slot of, null: none. A slot has one owner - a request, or the connection that waits for one (<see cref="PinnedConnection"/>) - and goes from hand to hand by an exchange, for a worker and the send may let go at once: left twice it would
+        /// raise the program's limit for good, and left by nobody lower it.</summary>
+        private ConnectionLimit? _slot;
+
+        /// <summary>(C5) The connection that waits for the next message once this answer has ended; null: none does. The slot goes with it.</summary>
+        internal PinnedConnection? Keeps { get; set; }
+
+        /// <summary>(C5) The slot is this request's from now on. Before the post: the answer may be here when that returns.</summary>
+        internal void TakeSlot() => _slot = Pool.Limit;
+
+        /// <summary>(C5) The slot is somebody else's.</summary>
+        /// <returns>Its limit; null: there was none.</returns>
+        internal ConnectionLimit? GiveSlot() => _slot is null ? null : Interlocked.Exchange(ref _slot, null);
+
+        /// <summary>(C5) The request's use of its connection is over: the slot goes with that one, where it waits for the next message, else to the request that has waited longest, which is posted here and now. Nothing where it has none, or left it before.</summary>
+        internal void LeaveSlot()
+        {
+            if (GiveSlot() is not { } limit)
+                return;
+            if (Keeps is null)
+                limit.Leave();
+            else
+                Keeps.TakeSlot(limit);
+        }
+
         /// <summary>(C5) The server answered nothing but that it takes this request over HTTP/1.1 alone.</summary>
         private bool _http11Required;
 
@@ -1534,15 +1742,18 @@ internal sealed partial class WorkersEngine : IClientEngine
         }
 
         /// <summary>(C5) Says in the native request what the hop asks for: that a challenge of NTLM's or Negotiate's keeps its connection
-        /// for the next message, and which connection this one goes over. Nothing without a hop: the library then
+        /// for the next message, and which connection this one goes over - with whose slot it goes. Nothing without a hop: the library then
         /// looks at no challenge.</summary>
-        /// <param name="native">The request, filled.</param>
+        /// <param name="native">The request, filled, and posted next.</param>
         internal unsafe void Name(HttpAsmRequest* native)
         {
             if (Hop is null)
                 return;
             native->Flags |= Native.RequestPin;
-            native->Connection = Over?.Number ?? 0;
+            if (Over is null)
+                return;
+            native->Connection = Over.Number;
+            _slot = Over.GiveSlot();
         }
 
         /// <summary>(C5) The post returned: the credentials are wiped out of the head's buffer, which the library copied, and the connection that
@@ -1594,6 +1805,9 @@ internal sealed partial class WorkersEngine : IClientEngine
         internal void Sent()
         {
             Completion = null;
+            // (C5) An answer that streams leaves the slot at its end (OnBody). Every other request is over: its head() has done that already, or it was never posted.
+            if (Body is null)
+                LeaveSlot();
             if (_isOver)
                 Over!.Pool.LetGo();
             else
@@ -1632,6 +1846,58 @@ internal sealed partial class WorkersEngine : IClientEngine
     }
 
     /// <summary>
+    /// (C5) A request that waits for a slot of its origin's limit (<see cref="ConnectionLimit"/>): whoever leaves one posts it, a worker mostly, from inside the callback that told of an answer's end. The library allows that, and has told of the idle connection by then.
+    /// </summary>
+    /// <param name="pending">The request. Its owner waits for its outcome, and frees its handle behind that.</param>
+    /// <param name="body">Its body, or null.</param>
+    /// <param name="pin">The body's pin, the owner's.</param>
+    private sealed class InTurn(Pending pending, ReadOnlyMemory<byte>? body, MemoryHandle pin) : ConnectionLimit.Waiter
+    {
+        /// <summary><see cref="_state"/>: it was not posted yet; it is with a worker; its token was cancelled while it was being posted.</summary>
+        private const int Waiting = 0, Posted = 1, Cancelled = 2;
+
+        /// <summary>Where it is, for a cancel that comes when the slot does.</summary>
+        private int _state;
+
+        /// <inheritdoc/>
+        /// <remarks>Never throws: what breaks a rule of HTTP's is the request's failure, and its owner's to hear.</remarks>
+        internal override bool Go()
+        {
+            // (its owner may have the outcome, and be through with the handle, before the post has returned here)
+            pending.AddHandleReference();
+            pending.TakeSlot();
+            var result = -1;
+            Exception? failure = null;
+            try
+            {
+                result = pending.Engine.Post(pending, body, pin, pending.Pool.Upstream, pending.Context);
+            }
+            catch (Exception e)
+            {
+                failure = e;
+            }
+            if (result != 0)
+            {
+                _ = pending.GiveSlot();                             // (the next one's, whom the caller finds)
+                pending.Completion!.TrySetException(failure ?? Refused(result));
+            }
+            else if (Interlocked.CompareExchange(ref _state, Posted, Waiting) == Cancelled)
+                pending.Cancel();                                   // (behind the post: a cancel finds what was posted before it)
+            pending.ReleaseHandle();
+            return result == 0;
+        }
+
+        /// <summary>The token's callback: a request that waits still is over, and nothing of it was sent; one that was posted is ended by its worker.</summary>
+        internal void Cancel()
+        {
+            if (pending.Pool.Limit!.Withdraw(this))
+                pending.Completion!.TrySetCanceled(pending.Token);
+            else if (Interlocked.CompareExchange(ref _state, Cancelled, Waiting) == Posted)
+                pending.Cancel();
+        }
+    }
+
+    /// <summary>
     /// (C5) A connection that a worker keeps for the next message of NTLM or Negotiate (httpasm.h, "Pinned connections"), by the number the library gave it. It holds the pool that it belongs to, where alone the library looks for it: until it is given
     /// back or closed, or until the sending is over that it was given to (<see cref="Pending.Sent"/>).
     /// </summary>
@@ -1646,6 +1912,40 @@ internal sealed partial class WorkersEngine : IClientEngine
         {
             (Pool, Number) = (pool, number);
             pool.TryHold();
+        }
+
+        /// <summary><see cref="_slot"/> once the wait is over: nobody's limit.</summary>
+        private static readonly ConnectionLimit s_over = new(0);
+
+        /// <summary>
+        /// The limit that it has a slot of: it is a connection of the origin's though no request is on it, and the request that names it goes with this slot, for another it might wait for ever, all of them being with connections like this one. Null: the answer that it came with has not
+        /// ended, and has the slot still, or there is no limit.
+        /// </summary>
+        private ConnectionLimit? _slot;
+
+        /// <summary>Whether the worker heard that nobody waits for it (<see cref="WorkersEngine.Unpin"/>). Written before the wait is over (<see cref="s_over"/>), and read behind that.</summary>
+        private bool _isUnpinned;
+
+        /// <summary>The answer that it came with has ended, and the slot is this connection's. Or the wait was over before - the program reads an answer whose server had the last word -, and the slot goes behind what became of the connection.</summary>
+        /// <param name="slot">The slot's limit.</param>
+        internal void TakeSlot(ConnectionLimit slot)
+        {
+            if (Interlocked.CompareExchange(ref _slot, slot, null) is not null)
+                Leave(slot);
+        }
+
+        /// <summary>The wait is over, and the slot goes: with the request that is about to be posted for this connection, or, where none was, back to the row.</summary>
+        /// <returns>Its limit; null: there is none, or the answer has it still.</returns>
+        internal ConnectionLimit? GiveSlot() => Interlocked.Exchange(ref _slot, s_over) is { } slot && slot != s_over ? slot : null;
+
+        /// <summary>Leaves the slot, behind the worker's unpin where there was one.</summary>
+        /// <param name="slot">The slot's limit.</param>
+        private void Leave(ConnectionLimit slot)
+        {
+            if (_isUnpinned)
+                Pool.Engine.LeaveBehind(Pool, Number, slot);
+            else
+                slot.Leave();
         }
 
         /// <summary>The pool.</summary>
@@ -1665,7 +1965,9 @@ internal sealed partial class WorkersEngine : IClientEngine
         /// <param name="close">Whether it closes.</param>
         private void LetGo(bool close)
         {
-            Pool.Engine.Unpin(Number, close);
+            _isUnpinned = Pool.Engine.Unpin(Number, close);
+            if (GiveSlot() is { } slot)
+                Leave(slot);
             Pool.LetGo();
         }
     }

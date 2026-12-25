@@ -142,13 +142,14 @@ if (http3 && kind == "sockets" && !(OperatingSystem.IsLinux() && QuicConnection.
 // leaves its message alone (.NET's handler has no such rule: it is set as for 1). HTTPCLIENT_BENCH_CREDENTIALS=1: a user and a password for any server, sent ahead once a place asked for them
 // (PreAuthenticate); =asked: not sent ahead, so that each request is refused first. HTTPCLIENT_BENCH_PROXY=<uri>: every request through that proxy; without it neither handler asks the system for one;
 // =default: nothing is set, so both ask the system's for each request, as they do for a program that says nothing of proxies.
-// Redirects are followed and cookies kept by both handlers' defaults.
+// Redirects are followed and cookies kept by both handlers' defaults. HTTPCLIENT_BENCH_CONNECTIONS=N: at most N connections to the server (MaxConnectionsPerServer, MaxConnectionsPerOrigin); without it no limit, as both have by default.
 var decompressByDefault = Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_DECOMPRESS") == "default";
 var decompress = decompressByDefault || Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_DECOMPRESS") == "1";
 var ahead = Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_CREDENTIALS") == "1";
 var credentials = ahead || Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_CREDENTIALS") == "asked" ? new NetworkCredential("bench", "a password of some length") : null;
 var systemsProxy = Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_PROXY") == "default";
 var proxy = !systemsProxy && Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_PROXY") is { Length: > 0 } p ? new WebProxy(p) : null;
+var connections = int.TryParse(Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_CONNECTIONS"), out var most) && most > 0 ? most : int.MaxValue;
 
 long requests = 0, octets = 0, failures = 0;
 using var stop = new CancellationTokenSource();
@@ -220,9 +221,10 @@ switch (kind)
         Console.Error.WriteLine($"httpclient-bench: no kind named {kind}");
         return 2;
 }
-// (C5) What HTTPCLIENT_BENCH_DECOMPRESS, _CREDENTIALS and _PROXY ask for, on .NET's handler and on ours: the same settings, whatever either has by default.
+// (C5) What HTTPCLIENT_BENCH_DECOMPRESS, _CREDENTIALS, _PROXY and _CONNECTIONS ask for, on .NET's handler and on ours: the same settings, whatever either has by default.
 SocketsHttpHandler Above(SocketsHttpHandler handler)
 {
+    handler.MaxConnectionsPerServer = connections;
     handler.AutomaticDecompression = decompress ? DecompressionMethods.All : DecompressionMethods.None;
     (handler.Credentials, handler.PreAuthenticate) = (credentials, ahead);
     if (!systemsProxy)
@@ -231,6 +233,7 @@ SocketsHttpHandler Above(SocketsHttpHandler handler)
 }
 HttpAsmClientOptions AboveOurs(HttpAsmClientOptions options)
 {
+    options.MaxConnectionsPerOrigin = connections;
     if (!decompressByDefault)
         options.Decompression = decompress ? DecompressionMethods.All : DecompressionMethods.None;
     (options.Credentials, options.PreAuthenticate) = (credentials, ahead);

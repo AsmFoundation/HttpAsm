@@ -29,7 +29,7 @@ The proxy's address says it:
 | The proxy | An `http` request | An `https` request |
 |---|---|---|
 | `http://`, `https://` | The proxy reads it and sends it on | Goes through a tunnel (CONNECT), with the server's own TLS inside it |
-| `socks5://`, `socks4a://` | Goes through a tunnel | The same |
+| `socks5://` (`socks5h://`), `socks4a://` | Goes through a tunnel | The same |
 | `socks4://` | Goes through a tunnel, to an IPv4 address | The same |
 
 - **An `https://` proxy is spoken to over TLS,** and its certificate is judged as a server's is: by the system's roots or by

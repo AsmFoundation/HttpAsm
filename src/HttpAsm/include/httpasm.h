@@ -10339,7 +10339,10 @@ typedef enum httpasm_upstream_flags {
                                            handler stops offering h2 to it); (C4d) a raced member's
                                            (H3 beside TLS) go to every worker by themselves from
                                            then on, each within its share of max_connections, until
-                                           the member speaks HTTP/2 or HTTP/3; and max_connections
+                                           the member speaks HTTP/2 or HTTP/3 - (C5) where that share
+                                           is 64 or more: with less they stay on the one worker, for
+                                           a request waits for a connection of its worker's own,
+                                           though another one's idles; and max_connections
                                            counts on that one worker, the member's every connection.
                                            httpasm_exchange_send stays on its exchange's worker */
     HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS = 16, /* (C4a) .NET's EnableMultipleHttp3Connections: an

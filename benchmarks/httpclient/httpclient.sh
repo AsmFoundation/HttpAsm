@@ -85,6 +85,9 @@
 # adds: nothing should. In the clear an http:// proxy reads every request; the scenario forward is that with httpasm-serve as the proxy.
 # PROXY=default (C5, 2026-12-25): neither handler is told anything of proxies, so both ask the system's for each request, as they do for a
 # program that says nothing. Without PROXY both are told that there is none. (With http_proxy and its like unset all go directly, either way.)
+# CONNECTIONS=N (C5, 2026-12-25): a program that allows N connections to its server (MaxConnectionsPerServer, MaxConnectionsPerOrigin), in every scenario; without it neither handler has
+# a limit. crowd is made for it: GET /bytes/128 with 256 in flight; and crowd-64k: GET /bytes/65536 with 128. Give the client as many CPUs as WORKERS says (CLIENT_CPU): a low limit has one
+# worker carry them all.
 # DECOMPRESS (C5, 2026-12-24; default 1): how HttpAsmHandler is told to undo content codings where a scenario has them (gzip, br, small-asked and the
 # rest: scenario_args): 1, by its setting, as SocketsHttpHandler is told; default, by leaving that setting alone, which undoes them too, by the rule the
 # handler has while nobody set anything. SocketsHttpHandler undoes nothing unasked, so it is set in both.
@@ -166,6 +169,9 @@ if [ "$h2" = on ] || [ "$h3" = on ]; then
   done
 fi
 export HTTPCLIENT_BENCH_WORKERS="$workers"
+connections="${CONNECTIONS:-}"
+case "$connections" in *[!0-9]*|0) echo "httpclient.sh: CONNECTIONS is a count of 1 or more, not $connections" >&2; exit 2 ;; esac
+export HTTPCLIENT_BENCH_CONNECTIONS="$connections"
 # (C4g) How a client is kept on its CPUs: taskset, or, over HTTP/3 where the host lets it, a scope's CPU set (the header)
 keep=(taskset -c "$client_cpu")
 kept="taskset"
@@ -291,6 +297,8 @@ scenario_args() {
     large) echo "/bytes/1048576 4 1048576" ;;
     serial) echo "/bytes/128 1 128" ;;
     slow) echo "/later/50 256 5" ;;             # httpasm-serve's /later/MS answers "later" MS ms after the request
+    crowd) echo "/bytes/128 256 128" ;;         # (C5) more requests at once than a program allows connections (CONNECTIONS)
+    crowd-64k) echo "/bytes/65536 128 65536" ;;
     # One 1 MiB answer among seven of 128 octets, each loop cycling through the eight from its own place: a buffer
     # that grows for the large answer and is kept, or given back and grown again, shows its cost here.
     mixed) echo "/bytes/1048576,/bytes/128,/bytes/128,/bytes/128,/bytes/128,/bytes/128,/bytes/128,/bytes/128 8 128" ;;
@@ -411,6 +419,7 @@ done
   [ "$h3" = on ] && echo "- over HTTP/3 alone (H3=on): version 3.0 under RequestVersionExact for every kind, https to httpasm-serve's P-256 leaf over QUIC (1,024 packets in flight a connection), every kind trusting the bench's root alone; sockets over $msquic; the workers kinds with $workers worker(s)"
   [ "$tls" = on ] && [ "$h3" = off ] && echo "- over TLS (TLS=on): https to httpasm-serve's P-256 leaf, $([ "$h2" = on ] && echo h2 || echo http/1.1) over ALPN, every kind trusting the bench's root alone"
   [ "$h2" = on ] && echo "- over HTTP/2 alone (H2=on): version 2.0 under RequestVersionExact for every kind ($([ "$tls" = on ] && echo "ALPN's h2" || echo "prior knowledge in the clear")); the workers kinds with $workers worker(s) - workers one HTTP/2 connection per origin (its default), workers-perworker one per worker"
+  [ -n "$connections" ] && echo "- at most $connections connection(s) to the server at once (CONNECTIONS); the workers kinds with $workers worker(s)"
   if [ "${PROXY:-}" = default ]; then echo "- both handlers ask the system for a proxy at each request; http_proxy: ${http_proxy:-none}"
   elif [ -n "${PROXY:-}" ]; then echo "- every request through a proxy, ${PROXY%%:*}://${PROXY_NAME:+ ($PROXY_NAME)}"; fi
   echo "- tree: $repo ($measured); $(lscpu | awk -F: '/Model name/ {gsub(/^ +/, "", $2); print $2}'), kernel $(uname -r)"

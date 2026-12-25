@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net.Security;
 using System.Runtime.InteropServices;
 using static HttpAsm.Tests.UpstreamRaceTests;
 
@@ -37,6 +38,9 @@ public sealed unsafe class UpstreamRaceWorkersTests
         return calls.Select(c => c.Thread).Distinct().Count();
     }
 
+    /// <summary>The least max_connections by which four workers share an upstream's requests: 64 for each (race.asm, HA_SPREAD_LEAST).</summary>
+    private const uint ForAll = 4 * 64;
+
     /// <summary>
     /// An upstream kept on one worker: TCP's server speaks HTTP/2, and that worker carries every request; it speaks HTTP/1.1, and all
     /// four do from its first answer on. Without the flag they do in any case.
@@ -60,7 +64,7 @@ public sealed unsafe class UpstreamRaceWorkersTests
             using var engine = new H2Engine(workers: 4);
             Assert.Equal(version, Get(engine, upstream).Version);
             Assert.Equal(workers, Workers(engine, upstream, version, version == 11 ? released : null));
-        }, o => one ? o with { Flags = o.Flags | UpstreamAbi.OneWorker } : o);
+        }, o => one ? o with { Flags = o.Flags | UpstreamAbi.OneWorker, MaxConnections = ForAll } : o);
     }
 
     /// <summary>
@@ -82,22 +86,26 @@ public sealed unsafe class UpstreamRaceWorkersTests
             Assert.All(calls, c => Assert.Equal((0, 11), (c.Error, c.Version)));
             Assert.Equal(1, tcp.Connections);
             Assert.Single(calls.Select(c => c.Thread).Distinct());
-        }, o => one ? o with { Flags = o.Flags | UpstreamAbi.OneWorker } : o);
+        }, o => one ? o with { Flags = o.Flags | UpstreamAbi.OneWorker, MaxConnections = ForAll } : o);
     }
 
     /// <summary>
-    /// max_connections counts on the one worker, whole, while it carries everything; spread, each worker has its share of it, one at
-    /// least: 8 connections of 8 allowed serve 24 requests at once, and 4 of the 2 allowed, one a worker. An upstream that was never kept on
+    /// max_connections counts on the one worker, whole, while it carries everything, and it goes on doing so where a share of it would be below 64 connections for each of the four: 24 requests at once have the 8 or the 2 connections that were allowed, (C5) and not one a worker
+    /// where there are fewer. From 64 each on all four carry them, each within its share. An upstream that was never kept on
     /// one worker allows each of them the whole: 24 connections, of the 32 its four workers may have.
     /// </summary>
     /// <param name="most">max_connections.</param>
     /// <param name="one">HTTPASM_UPSTREAM_ONE_WORKER.</param>
     /// <param name="open">The connections open at once.</param>
+    /// <param name="workers">The workers that have them.</param>
     [Theory]
-    [InlineData(8u, true, 8)]
-    [InlineData(2u, true, 4)]
-    [InlineData(8u, false, 24)]
-    public void SharesTheLimitWhenItSpreads(uint most, bool one, int open)
+    [InlineData(1u, true, 1, 1)]
+    [InlineData(2u, true, 2, 1)]
+    [InlineData(8u, true, 8, 1)]
+    [InlineData(ForAll - 1, true, 24, 1)]
+    [InlineData(ForAll, true, 24, 4)]
+    [InlineData(8u, false, 24, 4)]
+    public void SharesTheLimitWhenItSpreads(uint most, bool one, int open, int workers)
     {
         Platform.RequireLinuxX64();
         using var released = new ManualResetEventSlim();
@@ -116,7 +124,46 @@ public sealed unsafe class UpstreamRaceWorkersTests
                 call.Wait();
                 Assert.Equal((0, 11), (call.Error, call.Version));
             }
+
+            Assert.Equal(workers, calls.Select(call => call.Thread).Distinct().Count());
         }, o => o with { Flags = o.Flags | (one ? UpstreamAbi.OneWorker : 0), MaxConnections = most });
+    }
+
+    /// <summary>(C5) A share is a share: spread over two workers, 2 * 65 connections allowed are 65 for each, and 160 requests at once have 130.</summary>
+    [Fact]
+    public void GivesEachWorkerItsShareAndNoMore()
+    {
+        Platform.RequireLinuxX64();
+        using var released = new ManualResetEventSlim();
+        using var pki = new TlsTestPki();
+        // (.NET's TLS, a thread for each connection that waits: the scripted origins' own looks for work every millisecond)
+        using var tcp = new TlsOrigin(pki.Server, connection =>
+        {
+            while (TlsOrigin.ReadHead(connection.Stream) is { } head)
+            {
+                if (head.StartsWith("GET /held ", StringComparison.Ordinal))
+                {
+                    released.Wait(20_000);
+                }
+
+                connection.Stream.Write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8);
+            }
+        }, alpn: [SslApplicationProtocol.Http11]);
+        Race(tcp.Port, upstream =>
+        {
+            using var engine = new H2Engine(workers: 2);
+            Assert.Equal(11, Get(engine, upstream).Version);
+            H2Call[] calls = [.. Enumerable.Range(0, 160).Select(_ => engine.Send(upstream, "GET", "/held"))];
+            Until(() => tcp.Connections >= 130, "every connection it may have");
+            Pause.AtLeast(150);
+            Assert.Equal(130, tcp.Connections);
+            released.Set();
+            Assert.All(calls, call =>
+            {
+                call.Wait();
+                Assert.Equal((0, 11), (call.Error, call.Version));
+            });
+        }, o => o with { Flags = o.Flags | UpstreamAbi.OneWorker, MaxConnections = 2 * 65 });
     }
 
     /// <summary>
@@ -152,7 +199,7 @@ public sealed unsafe class UpstreamRaceWorkersTests
                 first = null;
                 Assert.Equal(version, Get(engine, upstream).Version);       // refused: the first member rests
                 Assert.Equal(workers, Workers(engine, upstream, version, version == 11 ? released : null));
-            }, o => o with { Members = members, MemberCount = 2, Flags = UpstreamAbi.OneWorker, FailDurationMs = 60_000 });
+            }, o => o with { Members = members, MemberCount = 2, Flags = UpstreamAbi.OneWorker, FailDurationMs = 60_000, MaxConnections = ForAll });
         }
         finally
         {
@@ -207,12 +254,12 @@ public sealed unsafe class UpstreamRaceWorkersTests
                 // Over TLS an HTTP/1.1 connection dialled just before the change is used until its lifetime is over, by the worker that has it: the count waits for the last one's end.
                 Pause.AtLeast(version == 20 ? 350 : 50);
                 Assert.Equal(1, Workers(engine, upstream, version));
-            }, o => o with { Flags = o.Flags | UpstreamAbi.OneWorker, ConnectTimeoutMs = 9_000, LifetimeMs = version == 20 ? 300u : 0u }, udp: udp as RawH3Origin);
+            }, o => o with { Flags = o.Flags | UpstreamAbi.OneWorker, ConnectTimeoutMs = 9_000, LifetimeMs = version == 20 ? 300u : 0u, MaxConnections = ForAll }, udp: udp as RawH3Origin);
         }
     }
 
-    /// <summary>... and that worker holds the whole of max_connections again, not the share it had while they were spread: eight requests at
-    /// once over eight connections of one stream each.</summary>
+    /// <summary>... and that worker holds the whole of max_connections again, not the share it had while they were spread, 64 of 256: seventy requests at
+    /// once over seventy connections of one stream each.</summary>
     [Fact]
     public void HoldsTheWholeLimitOnceItCameBack()
     {
@@ -250,7 +297,7 @@ public sealed unsafe class UpstreamRaceWorkersTests
             Volatile.Write(ref streams, 1);
             Until(() => Get(engine, upstream).Version == 20, "HTTP/2");
             var calls = new List<H2Call>();
-            for (int i = 1; i <= 8; i++)
+            for (int i = 1; i <= 70; i++)
             {
                 calls.Add(engine.Send(upstream, "GET", "/held"));
                 Until(() => Volatile.Read(ref held) == i, $"{i} requests held at once");
@@ -263,7 +310,7 @@ public sealed unsafe class UpstreamRaceWorkersTests
                 Assert.Equal((0, 20), (call.Error, call.Version));
             });
             Assert.Single(calls.Select(call => call.Thread).Distinct());
-        }, o => o with { Flags = o.Flags | UpstreamAbi.OneWorker | UpstreamAbi.MultipleHttp2Connections, MaxConnections = 8 });
+        }, o => o with { Flags = o.Flags | UpstreamAbi.OneWorker | UpstreamAbi.MultipleHttp2Connections, MaxConnections = ForAll });
     }
 
     /// <summary>

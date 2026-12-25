@@ -33,7 +33,14 @@ public sealed class HttpAsmClientOptions
     /// <remarks>Footgun: an HTTP/1.1 connection carries one request at a time, so a low limit queues requests behind
     /// slow answers - the wait counts against the caller's timeout, not against <see cref="ConnectTimeout"/>. Behind an
     /// HTTP proxy all http origins share the connections to it, and this is the limit of them together, as in .NET's handler; tunnels
-    /// (https origins, SOCKS) count for each origin.</remarks>
+    /// (https origins, SOCKS) count for each origin. Requests that allow other versions of HTTP (<see cref="HttpRequestMessage.Version"/> and its policy) go over other connections, for
+    /// a connection offers its server what its requests allow: a program that mixes them has the limit for each kind, where .NET's handler counts all that speak HTTP/1.1 together.
+    /// <para>
+    /// (C5) Requests over HTTP/1.1 wait for a connection of any of the <see cref="Workers"/>, go in the order they came, and do not ask their contents for an octet before they have one, as with .NET's handler. A request that leaves the protocol to its server (2.0 or 3.0 under
+    /// <see cref="HttpVersionPolicy.RequestVersionOrLower"/>, over TLS) is another matter: while the limit gives each worker fewer than 64 connections, one worker carries that origin, for nobody knows before the first answer whether each request takes a connection. Where
+    /// the server chooses HTTP/1.1, that worker's one thread is the ceiling: 40,000 small answers a second on a processor of 2013 (December 2026), where .NET's handler has 130,000 over 20 connections.
+    /// </para>
+    /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set below 1.</exception>
     public int MaxConnectionsPerOrigin
     {
@@ -75,9 +82,8 @@ public sealed class HttpAsmClientOptions
     /// else to the next in turn. So requests one after the other keep to one connection, and as many at once as
     /// connections idle open none, as with .NET's handler, however many workers there are. (C3e) An origin spoken to in
     /// HTTP/2 or HTTP/3 is carried by one worker, over one connection.</para>
-    /// <para><see cref="MaxConnectionsPerOrigin"/> is shared equally among the workers (each counts its own
-    /// connections to an origin), at least one each: a limit below the worker count still lets each worker one
-    /// connection. The one worker of an HTTP/2 or HTTP/3 origin holds the whole limit for it.</para>
+    /// <para><see cref="MaxConnectionsPerOrigin"/> is the origin's, however many workers there are: (C5) HTTP/1.1's requests go to all of them within it, and the one worker
+    /// of an HTTP/2 or HTTP/3 origin holds it whole. With <see cref="Http2ConnectionPerWorker"/> each worker has an equal share of it.</para>
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set below 0 or past 1,024.</exception>
     public int Workers
@@ -372,7 +378,8 @@ public sealed class HttpAsmClientOptions
     /// one worker carries all of an origin's HTTP/2 requests - its thread is their ceiling -, and past the server's
     /// stream limit requests wait for a stream unless <see cref="EnableMultipleHttp2Connections"/> opens more
     /// connections on that worker (within <see cref="MaxConnectionsPerOrigin"/> whole); with this option each worker
-    /// keeps its own connections, within its share of <see cref="MaxConnectionsPerOrigin"/>. HTTP/1.1 origins are not
+    /// keeps its own connections, within its share of <see cref="MaxConnectionsPerOrigin"/>. (C5) A limit without a connection for each worker leaves the default as it is, and so does one with fewer than 64 for each where the
+    /// request allows HTTP/1.1 as well (<see cref="HttpVersionPolicy.RequestVersionOrLower"/>), whose connections it has to count. HTTP/1.1 origins are not
     /// affected either way, nor an origin whose server chose HTTP/1.1 when offered h2: from its first such answer on, its
     /// requests go as HTTP/1.1, spread over the workers, as .NET's handler stops offering h2 to it. HTTP/3's requests
     /// follow it too, over a connection an origin or a connection a worker. The blocking engine speaks HTTP/1.1 alone and
@@ -510,7 +517,7 @@ public sealed class HttpAsmClientOptions
     /// <remarks>
     /// <para>
     /// It is asked for each request, a redirect's too, where that one leads (<see cref="IWebProxy.IsBypassed"/>, then <see cref="IWebProxy.GetProxy"/>); the
-    /// address it names says how the proxy is spoken to: http, https, socks4, socks4a or socks5. The proxy looks the server's name up, not this
+    /// address it names says how the proxy is spoken to: http, https, socks4, socks4a, socks5 or socks5h, curl's name for the same. The proxy looks the server's name up, not this
     /// machine, except for socks4, which knows addresses alone. HTTP/3 goes through no proxy.
     /// </para>
     /// <para>

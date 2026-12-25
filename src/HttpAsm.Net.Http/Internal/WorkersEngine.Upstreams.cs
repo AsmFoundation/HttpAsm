@@ -26,6 +26,9 @@ internal sealed partial class WorkersEngine
         /// <summary>The library's upstream; 0 until it is made. Footgun: only for as long as one holds the pool.</summary>
         internal nint Upstream { get; set; }
 
+        /// <summary>The program's limit on its connections, which the engine keeps for HTTP/1.1; null: there is none, or the library counts, for streams.</summary>
+        internal ConnectionLimit? Limit { get; set; }
+
         /// <summary>TLS's options for the origin's host (<see cref="TlsClient.HostOptions"/>); 0 in the clear.</summary>
         internal nint HostOptions { get; set; }
 
