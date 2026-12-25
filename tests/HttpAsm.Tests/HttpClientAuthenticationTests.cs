@@ -1245,6 +1245,44 @@ public sealed partial class HttpClientAuthenticationTests
         }
     }
 
+    /// <summary>
+    /// A message that a redirect has changed names the last place from then on, and a program that sends messages itself (<see cref="HttpMessageInvoker"/>) may send it again as it is: straight to where a server pointed. Credentials that name no place stay away from there the
+    /// second time too, and whatever else that place answers is gone on with as ever.
+    /// </summary>
+    /// <param name="which">Whose handler.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.DotNet)]
+    [InlineData(SideBySideHandler.Workers)]
+    [InlineData(SideBySideHandler.Blocking)]
+    public async Task WithholdsFromAMessageThatIsSentAgain(SideBySideHandler which)
+    {
+        Platform.RequireLinuxX64();
+        int asked = 0;
+        using var there = new ScriptedUpstream(_ => Interlocked.Increment(ref asked) switch
+        {
+            1 => Refused("WWW-Authenticate: Basic realm=\"r\"\r\n"),
+            2 => UpstreamReply.Raw("HTTP/1.1 302 Found\r\nLocation: /on\r\nContent-Length: 0\r\n\r\n"),
+            _ => UpstreamReply.Ok("there"),
+        });
+        using var here = new ScriptedUpstream(_ => UpstreamReply.Raw($"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{there.Port}/\r\nContent-Length: 0\r\n\r\n"));
+        using var client = new HttpMessageInvoker(which == SideBySideHandler.DotNet
+            ? new SocketsHttpHandler { Credentials = Right() }
+            : new HttpAsmHandler(new HttpAsmClientOptions { Credentials = Right(), Engine = which == SideBySideHandler.Workers ? HttpAsmClientEngine.Workers : HttpAsmClientEngine.Blocking }));
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{here.Port}/");
+        using (HttpResponseMessage first = await client.SendAsync(request, Ends))
+        {
+            Assert.Equal(HttpStatusCode.Unauthorized, first.StatusCode);
+        }
+
+        Assert.Equal(there.Port, request.RequestUri!.Port);
+        using HttpResponseMessage second = await client.SendAsync(request, Ends);
+        Assert.Equal("there", await second.Content.ReadAsStringAsync(Ends));
+        Assert.Equal(["/", "/", "/on"], there.Requests.Select(r => r.Target));
+        Assert.All(there.Requests, r => Assert.Null(r.Header("Authorization")));
+        Assert.Single(here.Requests);
+    }
+
     // ---- the connection under it
 
     /// <summary>A challenge over several lines, as old servers fold a long one: read as one value, for the folds are spaces to whoever reads an answer (RFC 9112 5.2; HttpClientHandlerTest's folded fields, this one among them).</summary>

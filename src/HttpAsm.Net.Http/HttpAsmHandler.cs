@@ -235,9 +235,9 @@ public sealed class HttpAsmHandler : HttpMessageHandler
             if ((_options.Decompression & DecompressionHandler.Known) != 0)
                 stages = codings = new DecompressionHandler(_options.Decompression, _options.DecompressionIsSet, stages);
 
-            // -- and where no credentials stand between, one stage for both, which costs a request that needs neither one look
-            if (_options.Credentials is null && (redirects is not null || codings is not null))
-                stages = new AnswerStage(connection, redirects, codings);
+            // -- and one stage for both, which costs a request that needs neither one look, in the credentials' stage or in the connection's
+            if (redirects is not null || codings is not null)
+                stages = new AnswerStage((IAnswerSource?)_authentication ?? connection, redirects, codings);
 
             Volatile.Write(ref _stages, stages);
             return stages;
