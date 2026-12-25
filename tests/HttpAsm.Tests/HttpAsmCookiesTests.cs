@@ -136,7 +136,7 @@ public sealed class HttpAsmCookiesTests
     [InlineData("a", "s3cret", "a.example", null, "Path is null")]
     [InlineData("a", "s3cret", "a.example", "", "is '': a path begins with \"/\"")]
     [InlineData("a", "s3cret", "a.example", "x", "The Path of cookie 'a' is 'x': a path begins with \"/\"")]
-    [InlineData("a", "s3cret", "a.example", "/x;y", "Path holds U+003B at index 2")]
+    [InlineData("a", "s3cret", "a.example", "/x\ny", "Path holds U+000A at index 2")]
     [InlineData("a", "s3cret", "", "/", "no Domain")]
     [InlineData("a", "s3cret", null, "/", "no Domain")]
     [InlineData("a", "s3cret", ".a.example", "/", "begins with a \".\": leave it out. What makes a cookie go to the hosts below its Domain too is HostOnly = false.")]
@@ -446,6 +446,28 @@ public sealed class HttpAsmCookiesTests
         // A file from somebody else's hand, with the least there is to say.
         HttpAsmCookies least = [.. JsonSerializer.Deserialize<HttpAsmCookie[]>("""[{"Name":"a","Value":"1","Domain":"a.example"}]""")!];
         Assert.Equal("a=1", least.GetCookieHeader("http://a.example/x"));
+    }
+
+    /// <summary>
+    /// The lines that the class gives a program hold for whatever a server sent: what is saved loads again, and taking away what a request would carry logs out. A site with parameters in its paths
+    /// ("/app;v=1/login") gives a session that names no Path one with a ";" in it.
+    /// </summary>
+    [Fact]
+    public void SavesAndRemovesWhateverAServerSent()
+    {
+        Platform.RequireLinuxX64();
+        var cookies = new HttpAsmCookies();
+        cookies.SetCookie("https://shop.example/app;v=1/login", "sid=1; Secure; HttpOnly");
+        Assert.Equal("/app;v=1", Assert.Single(cookies).Path);
+        HttpAsmCookies loaded = [.. JsonSerializer.Deserialize<HttpAsmCookie[]>(JsonSerializer.Serialize(cookies))!];
+        Assert.Equal(cookies, loaded);
+        Assert.Equal("sid=1", loaded.GetCookieHeader("https://shop.example/app;v=1/basket"));
+        foreach (HttpAsmCookie cookie in cookies.GetCookies("https://shop.example/app;v=1/basket"))
+        {
+            Assert.True(cookies.Remove(cookie));
+        }
+
+        Assert.Equal("", cookies.GetCookieHeader("https://shop.example/app;v=1/basket"));
     }
 
     /// <summary>

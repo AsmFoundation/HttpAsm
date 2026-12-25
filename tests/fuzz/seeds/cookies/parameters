@@ -1,0 +1,11 @@
+1
+sA00a|1|a.example|/x;y/z
+lA00
+a000
+dA00a||a.example|/x;y/z
+a000
+sA00b;c|1|a.example|/
+sA00b|1;2|a.example|/
+sA00b|1|a;example|/
+sA00b|1|a.example|/xy
+a000

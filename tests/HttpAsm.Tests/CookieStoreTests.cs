@@ -854,7 +854,33 @@ public sealed class CookieStoreTests
         Assert.Equal(4, pair.List(null, 6000).Count);
     }
 
-    /// <summary>A cookie that could not go out in a field and come back the same is none: every octet in every place, spaces at the ends, a ";", a "=" in the name, a
+    /// <summary>
+    /// Whatever answers made a store keep, its list fills another store with, and names for remove. So for a path with a ";" in it, which no Path attribute can say but a request's own can have ("/app;v=1/login", a servlet container's
+    /// "/app;jsessionid=1/"): the cookies of such a site that name no Path have it for theirs (5.1.4), sessions above all.
+    /// </summary>
+    /// <param name="target">The request's target.</param>
+    [Theory]
+    [InlineData("/app;v=1/login")]
+    [InlineData("/app;jsessionid=1/")]
+    [InlineData("/;/x")]
+    [InlineData("/a;b;c/d=e,f/g?h;i/j")]
+    [Requirement("RFC6265-5.1.4-p1")]
+    public void KnowsAgainWhateverAnswersBrought(string target)
+    {
+        Platform.RequireLinuxX64();
+        using Pair pair = new(), other = new();
+        Assert.Equal(SetCookieAnswer.Kept, pair.Receive($"https://a.example{target}", "sid=1"));
+        KeptCookie kept = Assert.Single(pair.List());
+        Assert.Equal(CookieModel.DefaultPath(target), kept.Path);
+        Assert.Contains(';', kept.Path);
+        Assert.Equal(SetCookieAnswer.Kept, other.Set(kept));
+        Assert.Equal(pair.List(), other.List());
+        Assert.Equal("sid=1", other.Write($"https://a.example{target}"));
+        Assert.True(pair.Remove(kept.Name, kept.Domain, kept.Path));
+        Assert.Equal("", pair.Write($"https://a.example{target}"));
+    }
+
+    /// <summary>A cookie that could not go out in a field and come back the same is none: every octet in every place, spaces at the ends, a ";" but in the path, a "=" in the name, a
     /// path that does not begin with "/", a domain of no name; and a flag nobody defined.</summary>
     [Fact]
     public void RefusesACookieThatCouldNotBeSent()
@@ -872,7 +898,7 @@ public sealed class CookieStoreTests
                 bool end = at is 0 or 4;
                 Assert.Equal(control || c is ';' or '=' || (space && end), store.Set(good with { Name = "name".Insert(at, $"{c}") }) == invalid);
                 Assert.Equal(control || c == ';' || (space && end), store.Set(good with { Value = "valu".Insert(at, $"{c}") }) == invalid);
-                Assert.Equal(control || c == ';' || (at == 0 && c != '/') || (space && end), store.Set(good with { Path = "/pat".Insert(at, $"{c}") }) == invalid);
+                Assert.Equal(control || (at == 0 && c != '/') || (space && end), store.Set(good with { Path = "/pat".Insert(at, $"{c}") }) == invalid);
                 Assert.Equal(control || c is ';' or ' ' || (space && end), store.Set(good with { Domain = "a.ex".Insert(at, $"{c}") }) == invalid);
             }
         }

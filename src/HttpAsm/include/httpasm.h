@@ -10084,9 +10084,10 @@ int64_t httpasm_cookies_write(httpasm_cookies *cookies, const httpasm_cookie_req
  * domain is needed (a "." before it is dropped, one label makes it HTTPASM_COOKIE_HOST_ONLY); path NULL is "/";
  * expires counts with HTTPASM_COOKIE_PERSISTENT; created and accessed 0 are now, and any other value stands, so that
  * what httpasm_cookies_list told fills another store alike. Returns HTTPASM_SET_COOKIE_KEPT, _EXPIRED or _TOO_LONG;
- * -EINVAL for what could not go out in a field and come back the same - no name, a "=" in it, a ";" or a control
- * character anywhere, whitespace at an end of a text, a path that does not begin with "/", no domain or one past 255
- * octets -, for an unknown flag, or when reserved is not zero; -ENOMEM. */
+ * -EINVAL for what could not go out in a field and come back the same - no name, a "=" in it, a ";" anywhere but in
+ * the path, a control character, whitespace at an end of a text, a path that does not begin with "/", no domain or one
+ * past 255 octets -, for an unknown flag, or when reserved is not zero; -ENOMEM. (A path has a ";" where the request's
+ * had one, "/app;v=1/login", and the cookie came without a Path.) */
 int httpasm_cookies_set(httpasm_cookies *cookies, const httpasm_cookie *cookie, int64_t now);
 
 /* The cookie with this name, domain (a "." before it dropped, in any case) and path (NULL: "/") goes; nothing else in

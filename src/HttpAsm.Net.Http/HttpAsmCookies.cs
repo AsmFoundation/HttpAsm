@@ -60,8 +60,14 @@ public sealed class HttpAsmCookies : IEnumerable<HttpAsmCookie>
     /// <summary>What a name or an IPv4 address in a URI is made of (<see cref="Uri"/> takes no other octet there): a Domain of these alone is one that a request's host can be.</summary>
     private static readonly SearchValues<char> s_nameCharacters = SearchValues.Create("-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz");
 
-    /// <summary>What no part of a cookie may hold: it would end the cookie, or the field.</summary>
-    private static readonly SearchValues<char> s_never = SearchValues.Create([.. Enumerable.Range(0, 0x20).Where(c => c != '\t').Select(c => (char)c), '\x7F', ';']);
+    /// <summary>What no part of a cookie may hold: control characters, which no field takes.</summary>
+    private static readonly char[] s_controls = [.. Enumerable.Range(0, 0x20).Where(c => c != '\t').Select(c => (char)c), '\x7F'];
+
+    /// <summary>What no path may hold. It may hold a ";": a request's can ("/app;v=1/login"), and a cookie that came without a Path is for what lies beside that request.</summary>
+    private static readonly SearchValues<char> s_neverInAPath = SearchValues.Create(s_controls);
+
+    /// <summary>What no name and no value may hold: it would end the cookie, or the field.</summary>
+    private static readonly SearchValues<char> s_never = SearchValues.Create([.. s_controls, ';']);
 
     /// <summary>The library's store; null until the first cookie, and never null again.</summary>
     private Store? _store;
@@ -490,7 +496,7 @@ public sealed class HttpAsmCookies : IEnumerable<HttpAsmCookie>
 
         foreach ((string what, string text) in ((string, string)[])[("Name", cookie.Name), ("Value", cookie.Value), ("Path", cookie.Path)])
         {
-            int at = text.AsSpan().IndexOfAny(s_never);
+            int at = text.AsSpan().IndexOfAny(what == "Path" ? s_neverInAPath : s_never);
             if (at >= 0)
             {
                 return string.Create(CultureInfo.InvariantCulture, $"The cookie's {what} holds U+{(int)text[at]:X4} at index {at}, where a Cookie field would end the cookie or itself. {Encode}");
