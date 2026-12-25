@@ -396,14 +396,18 @@ public sealed class HttpClientTrailerTests
     public async Task ComeWithTheMessagesEndAndNotTheCodings(int version, string coding, bool byTheStream, bool dotnet)
     {
         byte[] coded = CodedContent.Code(coding, CodedContent.Text(1000));
+        // (Each handler's turn has a gate of its own. .NET's handler may have the whole content, and the turn be over, before the server's thread has come to the gate: with one for all of them the next turn walked through what was
+        // opened for that thread, and its content ended at once. CI, 2026-12-25.)
         var end = new Gate();
         await ForEachAsync(version, wire =>
         {
+            Gate mine = Volatile.Read(ref end);
             wire.Send([.. wire.Head([("content-encoding", coding)]), .. wire.Content(coded)]);
-            end.Pass();
+            mine.Pass();
             wire.End([], [("x-sound", "1")]);
         }, async (which, client, origin) =>
         {
+            Volatile.Write(ref end, new Gate());
             Task<string> reading = ReadAsync(client, origin, new Version(version / 10, version % 10), byTheStream ? Reading.Stream : Reading.Buffered, () => { });
             bool waits = which != SideBySideHandler.DotNet || dotnet;
             if (waits)
