@@ -82,6 +82,56 @@ public sealed class HttpClientConversationTests
         Assert.Equal(0, await answer.ReadAsync(Memory<byte>.Empty, Ends).AsTask().WaitAsync(TimeSpan.FromSeconds(10), Ends));
     }
 
+    /// <summary>
+    /// The token of a send is over once the program has the answer: whoever cancels it then - or the timeout it had for the answer's head, which runs out while the two still talk - ends neither the content nor the answer. Until 2026-12-25 it
+    /// ended the content.
+    /// </summary>
+    /// <param name="version">The version.</param>
+    /// <param name="ours">Our handler, or .NET's.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Ways))]
+    public async Task GoOnThoughTheSendIsCancelledLate(int version, bool ours)
+    {
+        await using Origin origin = await Origin.StartAsync(version, ours);
+        using var invoker = new HttpMessageInvoker(origin.Handler(ours));
+        using var sent = new CancellationTokenSource();
+        var said = new Spoken(listens: true);
+        using HttpResponseMessage response = await invoker.SendAsync(origin.Post("/echo", said), sent.Token);
+        await sent.CancelAsync();
+        await using Stream answer = await response.Content.ReadAsStreamAsync(Ends);
+        Assert.Equal("welcome", await HearAsync(answer, 7));
+        await said.SayAsync("still here"u8.ToArray());
+        Assert.Equal("still here", await HearAsync(answer, 10));
+        said.End();
+        Assert.Equal("bye", await new StreamReader(answer).ReadToEndAsync(Ends));
+        await said.Outcome.WaitAsync(TimeSpan.FromSeconds(10), Ends);
+    }
+
+    /// <summary>A content that waits for something of its own - its source, a message to come - hears by the token it was given that its request is over, answered to its end or given up. It would write into nothing next, and until then nobody else would
+    /// tell it: until 2026-12-25 ours let it wait.</summary>
+    /// <param name="version">The version.</param>
+    /// <param name="ours">Our handler, or .NET's.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Ways))]
+    public async Task TellAContentThatWaitsThatItsRequestIsOver(int version, bool ours)
+    {
+        await using Origin origin = await Origin.StartAsync(version, ours);
+        using HttpClient client = origin.Client(ours);
+        foreach (bool whole in (bool[])[true, false])
+        {
+            var waiting = new Waiting();
+            using (HttpResponseMessage response = await client.SendAsync(origin.Post(whole ? "/enough" : "/wait", waiting), HttpCompletionOption.ResponseHeadersRead, Ends))
+            {
+                await using Stream answer = await response.Content.ReadAsStreamAsync(Ends);
+                Assert.Equal(whole ? "enough" : "welcome", whole ? await new StreamReader(answer).ReadToEndAsync(Ends) : await HearAsync(answer, 7));
+            }
+
+            await waiting.Told.WaitAsync(TimeSpan.FromSeconds(10), Ends);
+        }
+    }
+
     /// <summary>A server that has heard enough answers whole and ends, with the content still open: the answer is as good as any, what is said after it goes nowhere and says so, and the connection carries the next request.</summary>
     /// <param name="version">The version.</param>
     /// <param name="ours">Our handler, or .NET's.</param>
@@ -98,7 +148,7 @@ public sealed class HttpClientConversationTests
             Assert.Equal("enough", await response.Content.ReadAsStringAsync(Ends));
         }
 
-        await AssertNobodyListensAsync(said);
+        await AssertNobodyListensAsync(said, ours);
         var next = new Spoken();
         using HttpResponseMessage another = await client.SendAsync(origin.Post("/enough", next), Ends);
         Assert.Equal("enough", await another.Content.ReadAsStringAsync(Ends));
@@ -185,7 +235,7 @@ public sealed class HttpClientConversationTests
             await origin.GivenUp.WaitAsync(TimeSpan.FromSeconds(10), Ends);
         }
 
-        await AssertNobodyListensAsync(said);
+        await AssertNobodyListensAsync(said, ours);
         await origin.GivenUp.WaitAsync(TimeSpan.FromSeconds(10), Ends);
         using HttpResponseMessage another = await client.SendAsync(origin.Post("/enough", new ByteArrayContent([1])), Ends);
         Assert.Equal("enough", await another.Content.ReadAsStringAsync(Ends));
@@ -299,10 +349,12 @@ public sealed class HttpClientConversationTests
         return Encoding.ASCII.GetString(octets);
     }
 
-    /// <summary>Says something into a request that is over until it is told so: at once, or as soon as the handler knows.</summary>
+    /// <summary>Says something into a request that is over until it is told so: at once, or as soon as the handler knows. By ours with the exception of .NET's streams that were disposed, whatever ended the request: a content's own task that writes on may
+    /// count on it. (.NET's handler has that one, a cancel's or an I/O failure's, as it happens.)</summary>
     /// <param name="said">The request's content.</param>
+    /// <param name="ours">Our handler, or .NET's.</param>
     /// <returns>When it was told.</returns>
-    private static async Task AssertNobodyListensAsync(Spoken said)
+    private static async Task AssertNobodyListensAsync(Spoken said, bool ours)
     {
         for (int i = 0; ; i++)
         {
@@ -314,6 +366,7 @@ public sealed class HttpClientConversationTests
             }
             catch (Exception e) when (e is IOException or OperationCanceledException or ObjectDisposedException)
             {
+                Assert.True(!ours || e.GetType() == typeof(ObjectDisposedException), e.ToString());
                 break;
             }
         }
@@ -369,7 +422,8 @@ public sealed class HttpClientConversationTests
     }
 
     /// <summary>A content that a test says as it goes: it flushes, so that the server hears of the request, and then stays open until the test ends it.</summary>
-    private sealed class Spoken : HttpContent
+    /// <param name="listens">Whether it ends by the token that it was given, too.</param>
+    private sealed class Spoken(bool listens = false) : HttpContent
     {
         /// <summary>The request's stream, once the handler gave it.</summary>
         private readonly TaskCompletionSource<Stream> began = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -400,23 +454,76 @@ public sealed class HttpClientConversationTests
         /// <param name="failure">By this.</param>
         public void Fail(Exception failure) => over.TrySetException(failure);
 
+        /// <summary>Never called: a handler has a token to give.</summary>
+        /// <param name="stream">Unused.</param>
+        /// <param name="context">Unused.</param>
+        /// <returns>Never.</returns>
+        /// <exception cref="NotSupportedException">Always.</exception>
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) => throw new NotSupportedException("without a token");
+
         /// <summary>Hands the request's stream to the test, and waits for its last word.</summary>
         /// <param name="stream">The handler's stream.</param>
         /// <param name="context">Unused.</param>
+        /// <param name="cancellationToken">Ends the wait, of a content that listens.</param>
         /// <returns>When the test ended it.</returns>
-        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
         {
             try
             {
                 await stream.FlushAsync(Ends);
                 began.TrySetResult(stream);
-                await over.Task;
+                await over.Task.WaitAsync(listens ? cancellationToken : CancellationToken.None);
             }
             finally
             {
                 outcome.TrySetResult();
             }
         }
+
+        /// <summary>Nobody knows its length.</summary>
+        /// <param name="length">0.</param>
+        /// <returns>False.</returns>
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+
+    /// <summary>A content that lets the server hear of its request and then waits for something that never comes, with the token it was given.</summary>
+    private sealed class Waiting : HttpContent
+    {
+        /// <summary>Completed once the token was cancelled.</summary>
+        private readonly TaskCompletionSource told = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Completed once the content heard that it waits for nothing.</summary>
+        public Task Told => told.Task;
+
+        /// <summary>Waits.</summary>
+        /// <param name="stream">The handler's stream.</param>
+        /// <param name="context">Unused.</param>
+        /// <param name="cancellationToken">What it hears by.</param>
+        /// <returns>The wait.</returns>
+        /// <exception cref="OperationCanceledException">It heard.</exception>
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
+        {
+            await stream.FlushAsync(cancellationToken);
+            try
+            {
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+            }
+            finally
+            {
+                told.TrySetResult();
+            }
+        }
+
+        /// <summary>Never called: a handler has a token to give.</summary>
+        /// <param name="stream">Unused.</param>
+        /// <param name="context">Unused.</param>
+        /// <returns>Never.</returns>
+        /// <exception cref="NotSupportedException">Always.</exception>
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) => throw new NotSupportedException("without a token");
 
         /// <summary>Nobody knows its length.</summary>
         /// <param name="length">0.</param>
@@ -514,6 +621,11 @@ public sealed class HttpClientConversationTests
         /// <param name="ours">Ours, or .NET's.</param>
         /// <returns>The client, for the caller to dispose.</returns>
         public HttpClient Client(bool ours) => SideBySide.Client(ours ? SideBySideHandler.Workers : SideBySideHandler.DotNet, root: pki?.Root);
+
+        /// <summary>One of the handlers alone.</summary>
+        /// <param name="ours">Ours, or .NET's.</param>
+        /// <returns>The handler, for the caller to dispose.</returns>
+        public HttpMessageHandler Handler(bool ours) => SideBySide.Handler(ours ? SideBySideHandler.Workers : SideBySideHandler.DotNet, root: pki?.Root);
 
         /// <summary>A request to it, in its version alone.</summary>
         /// <param name="path">What it is to do.</param>

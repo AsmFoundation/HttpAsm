@@ -192,6 +192,226 @@ public sealed class HttpClientUploadTests
     }
 
     /// <summary>
+    /// (C5) What a content has written goes to the server though the content waits for more and never flushes, and its request's head goes though it has written nothing yet: a recording that is sent while it is made, an upload that a program
+    /// passes on as it comes, each a <see cref="StreamContent"/>, which has no way to say that nothing more is there for now. The source waits twice, each time until the server has all that was read before. Until 2026-12-25 ours kept up to 1 MiB
+    /// back, and the head with it, until the content was through. (.NET's handler, whose rows wait once, keeps back what fits its buffer: 4 KiB over HTTP/1.1, 32 KiB over HTTP/2.)
+    /// </summary>
+    /// <param name="version">The version: 11, 20 or 30.</param>
+    /// <param name="which">Whose handler.</param>
+    /// <param name="first">How many octets the source gives before it waits; 5,000 more, and ours has it wait again.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(11, SideBySideHandler.DotNet, 10_000)]
+    [InlineData(11, SideBySideHandler.Workers, 0)]
+    [InlineData(11, SideBySideHandler.Workers, 10_000)]
+    [InlineData(20, SideBySideHandler.DotNet, 40_000)]
+    [InlineData(20, SideBySideHandler.Workers, 0)]
+    [InlineData(20, SideBySideHandler.Workers, 10_000)]
+    [InlineData(30, SideBySideHandler.Workers, 0)]
+    [InlineData(30, SideBySideHandler.Workers, 10_000)]
+    public async Task SendsWhatAContentThatWaitsHasWritten(int version, SideBySideHandler which, int first)
+    {
+        Platform.RequireLinuxX64();
+        byte[] octets = Pattern(first + 10_000);
+        using var pki = new TlsTestPki();
+        using var came = new SemaphoreSlim(0);
+        using var http1 = new RawUpstream((socket, _) =>
+        {
+            var (_, input) = RawUpstream.ReadHead(socket);
+            byte[] buffer = new byte[65536];
+            foreach (int wanted in (int[])[first, first + 5_000])
+            {
+                while (input.Count < wanted)
+                {
+                    int n = socket.Receive(buffer);
+                    if (n == 0)
+                    {
+                        return;
+                    }
+
+                    input.AddRange(buffer.AsSpan(0, n));
+                }
+
+                came.Release();
+            }
+
+            string got = Digest(StreamOrigin.ReadChunked(socket, input, buffer, []) ?? []);
+            socket.Send(Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {got.Length}\r\n\r\n{got}"));
+            RawUpstream.WaitForClose(socket);
+        });
+        var script = new StreamScript(version, new StreamSettings(), _ => new StreamPlan(200) { Content = Encoding.ASCII.GetBytes(Digest(octets)) });
+        using ScriptedStreamOrigin? streams = version == 11 ? null : new ScriptedStreamOrigin(script, version == 30 ? HttpClientHttp3Tests.CredentialOf(pki) : null);
+        using HttpClient client = SideBySide.Client(which, root: version == 30 ? pki.Root : null);
+        using var over = new CancellationTokenSource();
+        Task looking = Task.Run(async () =>
+        {
+            for (int wanted = first; streams is not null && wanted <= first + 5_000 && !over.IsCancellationRequested;)
+            {
+                bool there;
+                lock (script.Gate)
+                {
+                    there = script.Requests() is [var request, ..] && request.Content.Count >= wanted;
+                }
+
+                if (there)
+                {
+                    came.Release();
+                    wanted += 5_000;
+                }
+
+                await Task.Delay(5, CancellationToken.None);
+            }
+        }, TestContext.Current.CancellationToken);
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, version switch { 11 => $"http://127.0.0.1:{http1.Port}/", 20 => $"http://127.0.0.1:{streams!.Port}/", _ => $"https://localhost:{streams!.Port}/" })
+            {
+                Version = new Version(version / 10, version % 10), VersionPolicy = HttpVersionPolicy.RequestVersionExact, Content = new StreamContent(new Halting(octets, first, twice: which != SideBySideHandler.DotNet, came)),
+            };
+            using HttpResponseMessage response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+            Assert.Equal(Digest(octets), await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+            Assert.All(script.Requests(), sent => Assert.Equal(Digest(octets), Digest([.. sent.Content])));
+        }
+        finally
+        {
+            await over.CancelAsync();
+            await looking;
+        }
+    }
+
+    /// <summary>A stream that gives its first octets, 5,000 more at a word, and the others at another.</summary>
+    /// <param name="octets">Its octets.</param>
+    /// <param name="first">How many it gives before it waits.</param>
+    /// <param name="twice">Whether it waits a second time; else all the others come at the first word.</param>
+    /// <param name="word">The words; none in 10 s: the read fails.</param>
+    private sealed class Halting(byte[] octets, int first, bool twice, SemaphoreSlim word) : MemoryStream(octets)
+    {
+        /// <summary>Where it waits next; -1: nowhere.</summary>
+        private int halt = first;
+
+        /// <summary>Where it waits behind that; -1: nowhere.</summary>
+        private int then = twice ? first + 5_000 : -1;
+
+        /// <summary>False, so that a content made of it does not know its length, as one that is still being made does not.</summary>
+        public override bool CanSeek => false;
+
+        /// <summary>Reads what there is, and waits at the place where it halts.</summary>
+        /// <param name="buffer">Where the octets go.</param>
+        /// <param name="cancellationToken">Ends the wait.</param>
+        /// <returns>How many.</returns>
+        /// <exception cref="TimeoutException">No word came: the server has not got what was read so far.</exception>
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (Position == halt)
+            {
+                if (!await word.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken))
+                {
+                    throw new TimeoutException($"the server has not heard of the first {halt} octets, or of the request");
+                }
+
+                (halt, then) = (then, -1);
+            }
+
+            return Read(buffer.Span[..(int)Math.Min(buffer.Length, halt < 0 ? Length : halt - Position)]);
+        }
+
+        /// <summary>Copies what it gives as it gives it, for a <see cref="MemoryStream"/> copies itself in one.</summary>
+        /// <param name="destination">Where it goes.</param>
+        /// <param name="bufferSize">How much is read at once.</param>
+        /// <param name="cancellationToken">Ends the copy.</param>
+        /// <returns>When its end was read.</returns>
+        /// <exception cref="TimeoutException">No word came.</exception>
+        public override async Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
+        {
+            byte[] piece = new byte[bufferSize];
+            int read;
+            while ((read = await ReadAsync(piece, cancellationToken)) > 0)
+            {
+                await destination.WriteAsync(piece.AsMemory(0, read), cancellationToken);
+            }
+        }
+    }
+
+    /// <summary>
+    /// (C5) A content that waits for something of its own hears by the token it was given that its request is over: no server is there, or the program gave the request up. Nobody else tells it before it writes again, which it may never do. (Over
+    /// HTTP/2 and HTTP/3, by an answer too: <see cref="HttpClientConversationTests.TellAContentThatWaitsThatItsRequestIsOver"/>. Over HTTP/1.1 nobody looks for one before the content's end.)
+    /// </summary>
+    /// <param name="how">How the request ends: "refused", "cancelled", or "at once": cancelled before anything was sent.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("refused")]
+    [InlineData("cancelled")]
+    [InlineData("at once")]
+    public async Task TellsAContentThatWaitsThatItsRequestIsOver(string how)
+    {
+        Platform.RequireLinuxX64();
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        using var origin = new RawUpstream((socket, _) =>
+        {
+            RawUpstream.ReadHead(socket);
+            stop.Cancel();
+            RawUpstream.WaitForClose(socket);
+        });
+        using HttpClient client = SideBySide.Client(SideBySideHandler.Workers);
+        var content = new ListeningContent();
+        int port = how == "refused" ? OriginPorts.Free() : origin.Port;     // (one that nobody listens at)
+        Task<HttpResponseMessage> sending = client.PostAsync($"http://127.0.0.1:{port}/", content, stop.Token);
+        if (how == "at once")
+        {
+            await stop.CancelAsync();
+        }
+
+        Exception failure = await Assert.ThrowsAnyAsync<Exception>(() => sending);
+        Assert.True(how == "refused" ? failure is HttpRequestException : failure is OperationCanceledException, failure.ToString());
+        await content.Told.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+    }
+
+    /// <summary>A content that writes an octet and then waits for something that never comes, with the token it was given.</summary>
+    private sealed class ListeningContent : HttpContent
+    {
+        /// <summary>Completed once the token was cancelled.</summary>
+        private readonly TaskCompletionSource told = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Completed once the content heard that it waits for nothing.</summary>
+        public Task Told => told.Task;
+
+        /// <summary>Writes, and waits.</summary>
+        /// <param name="stream">The handler's stream.</param>
+        /// <param name="context">Unused.</param>
+        /// <param name="cancellationToken">What it hears by.</param>
+        /// <returns>The wait.</returns>
+        /// <exception cref="OperationCanceledException">It heard.</exception>
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
+        {
+            await stream.WriteAsync(new byte[1], cancellationToken);
+            try
+            {
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+            }
+            finally
+            {
+                told.TrySetResult();
+            }
+        }
+
+        /// <summary>Never called: a handler has a token to give.</summary>
+        /// <param name="stream">Unused.</param>
+        /// <param name="context">Unused.</param>
+        /// <returns>Never.</returns>
+        /// <exception cref="NotSupportedException">Always.</exception>
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) => throw new NotSupportedException("without a token");
+
+        /// <summary>Nobody knows its length.</summary>
+        /// <param name="length">0.</param>
+        /// <returns>False.</returns>
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+
+    /// <summary>
     /// (C5) A content that completes its serialization and goes on writing all the same, from a task of its own that nobody waited for, is refused with .NET's exception, whatever it writes and however large, and its request is what it was before.
     /// Until 2026-12-25 the workers' engine lent such a write to a worker behind the content's last piece, though it had let go of the request's handle, by which the worker gives a piece back; and the blocking engine, where the octets found no room,
     /// gave the array that it was sending from back to the pool.
@@ -543,7 +763,8 @@ public sealed class HttpClientUploadTests
     /// <summary>
     /// (C2, the lazy post) A content that ends inside its first piece goes as one request with its body lent whole,
     /// framed by the length it wrote - Content-Length even for a content that declared none: a body that never streamed
-    /// needs no chunked framing - one hand-off to the worker, as a kept content's.
+    /// needs no chunked framing - one hand-off to the worker, as a kept content's. (C5: a content that waits on its way, as this one does for .NET's pool with
+    /// each read, has <see cref="UploadBody.Patience"/> ms for that, which a machine with much to do may miss: once of fifty times it does not.)
     /// </summary>
     [Fact]
     public async Task SendsASmallBodyWholeEvenWithoutALength()
@@ -553,15 +774,22 @@ public sealed class HttpClientUploadTests
             UpstreamReply.Ok($"{r.Header("Content-Length")}|{r.Header("Transfer-Encoding")}|{Digest(r.Body)}"));
         using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1 }));
         byte[] body = Pattern(1000);
-        using var response = await client.PostAsync($"http://127.0.0.1:{upstream.Port}/sink",
-            new StreamContent(new TrickleStream(body, 97)), TestContext.Current.CancellationToken);
-        Assert.Equal($"1000||{Digest(body)}", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        string got = "";
+        for (int i = 0; i < 50 && !got.StartsWith("1000|", StringComparison.Ordinal); i++)
+        {
+            using var response = await client.PostAsync($"http://127.0.0.1:{upstream.Port}/sink",
+                new StreamContent(new TrickleStream(body, 97)), TestContext.Current.CancellationToken);
+            got = await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
+            Assert.EndsWith(Digest(body), got, StringComparison.Ordinal);
+        }
+
+        Assert.Equal($"1000||{Digest(body)}", got);
     }
 
     /// <summary>
     /// (C2, the lazy post) Before its first piece fills nothing is posted: a content that fails there fails its request
     /// with its own exception, and a request canceled there ends at once - the upstream sees neither, not even a
-    /// connection.
+    /// connection. (C5: one that waits longer than <see cref="UploadBody.Patience"/> ms has its head and what it wrote sent.)
     /// </summary>
     [Fact]
     public async Task EndsARequestBeforeItsPost()
@@ -573,12 +801,16 @@ public sealed class HttpClientUploadTests
         await Assert.ThrowsAsync<InvalidDataException>(() =>
             client.PostAsync(uri, new FailingContent(Pattern(1000)), TestContext.Current.CancellationToken));
         var waiting = new GatedContent(Pattern(1000), 500, flush: false);
-        using var cancel = new CancellationTokenSource(300);
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.PostAsync(uri, waiting, cancel.Token));
+        using var cancel = new CancellationTokenSource();
+        long began = Environment.TickCount64;
+        Task<HttpResponseMessage> sending = client.PostAsync(uri, waiting, cancel.Token);
+        await cancel.CancelAsync();
+        bool intime = Environment.TickCount64 - began < UploadBody.Patience - 1;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => sending);
         waiting.Go();                                                       // (its writes are refused now)
         Pause.AtLeast(100);
         Assert.Empty(upstream.Requests);
-        Assert.Equal(0, upstream.Connections);
+        Assert.True(!intime || upstream.Connections == 0, "a connection was made for a request that was given up before it was posted");       // (a machine that stood still meanwhile proves nothing)
     }
 
     /// <summary>
@@ -640,7 +872,7 @@ public sealed class HttpClientUploadTests
     /// (C2, large writes lent as they are) A request canceled while its content's one 32 MiB write is lent - the
     /// upstream reads its head and none of its body until the cancel was seen, so the socket's buffers fill and the
     /// worker holds the write's memory - ends with a cancellation, and the write itself then ends refused (an
-    /// IOException), not sent: the worker gave the memory back with the upload's end. The connection is closed.
+    /// ObjectDisposedException), not sent: the worker gave the memory back with the upload's end. The connection is closed.
     /// </summary>
     [Fact]
     public async Task CancelsAnUploadWhileItsWriteIsLent()
@@ -663,7 +895,7 @@ public sealed class HttpClientUploadTests
             client.PostAsync($"http://127.0.0.1:{upstream.Port}/up", content, cancel.Token));
         Exception? outcome = await content.Outcome.WaitAsync(TimeSpan.FromSeconds(20), TestContext.Current.CancellationToken);
         canceled.Set();
-        Assert.IsAssignableFrom<IOException>(outcome);
+        Assert.IsType<ObjectDisposedException>(outcome);
         Assert.True(closed.Wait(20_000, TestContext.Current.CancellationToken), "the upload's connection stayed open");
     }
 

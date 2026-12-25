@@ -536,7 +536,7 @@ internal sealed partial class WorkersEngine : IClientEngine
         var upload = new UploadBody(this, pending, origin, declared, declared != 0 && request.Headers.ExpectContinue == true);
         pending.Upload = upload;
         pending.AddHandleReference();               // the upload's: released once its writer ended and its pieces came back
-        var writing = upload.WriteAllAsync(content, cancellationToken);
+        var writing = upload.WriteAllAsync(content);
         try
         {
             using (cancellationToken.UnsafeRegister(static state => ((Pending)state!).Cancel(), pending))
@@ -1569,8 +1569,14 @@ internal sealed partial class WorkersEngine : IClientEngine
         /// uploads) An upload not posted yet has no request in a worker: it ends here, its task canceled.</summary>
         internal void Cancel()
         {
-            if (Upload is { } upload && upload.CancelUnposted(Token))
+            if (Upload is { } upload)
+            {
+                var unposted = upload.CancelUnposted(Token);
+                if (!unposted)
+                    Engine.Cancel(Context);
+                upload.Stop();                                              // (C5: last, for it runs what the program registered with the content's token)
                 return;
+            }
             Engine.Cancel(Context);
         }
     }

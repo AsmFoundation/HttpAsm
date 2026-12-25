@@ -212,6 +212,14 @@ other differences: [Content codings](httpclient-moving.md#content-codings).
   socket completes once the kernel took it. The body is framed by the content's length, or chunked when it
   declares none. A content that ends inside its first piece, and the whole declared body written at once, go in
   one post, as a kept content does.
+- **A content that waits** - for a recording to go on, for the next part of what it passes on - has what it wrote sent 20 ms after the
+  first octet of it, and its request's head as long after it began to wait, though it never flushes; a flush sends both at once.
+  (.NET's handler keeps up to 4 KiB over HTTP/1.1 and 32 KiB over HTTP/2 until a flush.)
+- **A content that waits hears that its request is over** - refused, given up, or answered to its end over HTTP/2 or HTTP/3 - by the
+  token that its `SerializeToStreamAsync` was given; a write after that throws `ObjectDisposedException`. The send's own token
+  ends the content only until the answer is there.
+  - Footgun: over HTTP/1.1 nobody looks for the answer before the content's end, as with .NET's handler. A server that answers early,
+    or closes, is heard with the content's next write.
 - **A content that writes more or fewer octets than it declared** fails its request with an
   `HttpRequestException`, as .NET's handler fails it. What a content throws comes out of the request as it does there: an
   `IOException` and an `InvalidOperationException` inside an `HttpRequestException`, any other as it was thrown.
