@@ -425,8 +425,8 @@ public sealed unsafe class UpstreamTrailerTests
 public sealed class UpstreamTrailerMemoryTests
 {
     /// <summary>
-    /// Rounds of streams that end in every way that has trailers with it - read to the end by a reader who is there, by one who comes late, drained once ended, cancelled once ended, refused for their trailers - leave the heap as it was: 4 KiB
-    /// of trailers each, a hundred a round, so one way that keeps them shows as 400 KiB in every round.
+    /// Rounds of streams that end in every way that has trailers with it - read to the end by a reader who is there, by one who comes late, drained once ended, cancelled once ended, refused for their trailers - leave the heap as it was: 16,000
+    /// octets of trailers each, twenty of a way in a round, so one way that keeps them shows as 320,000 in every round (<see cref="HeapRounds"/>).
     /// </summary>
     /// <param name="version">The answers' version.</param>
     [Theory]
@@ -434,7 +434,7 @@ public sealed class UpstreamTrailerMemoryTests
     [InlineData(30)]
     public void KeepNothingOfTheTrailersWhicheverWayTheyWent(int version)
     {
-        string value = new('v', 4_000);
+        string value = new('v', 16_000);
         using var sent = new SemaphoreSlim(0);
         TrailerWire.Over(version, wire =>
         {
@@ -443,9 +443,9 @@ public sealed class UpstreamTrailerMemoryTests
             sent.Release();
         }, (streams, upstream) =>
         {
-            void Round(int count)
+            void Round()
             {
-                for (int i = 0; i < count; i++)
+                for (int i = 0; i < 20; i++)
                 {
                     foreach (string way in new[] { "/read", "/late", "/drained", "/cancelled", "/refused" })
                     {
@@ -488,16 +488,7 @@ public sealed class UpstreamTrailerMemoryTests
                 }
             }
 
-            Round(20);
-            long smallest = long.MaxValue;
-            for (int i = 0; i < 5; i++)
-            {
-                ulong before = Native.HeapInUse();
-                Round(20);
-                smallest = Math.Min(smallest, (long)Native.HeapInUse() - (long)before);
-            }
-
-            Assert.True(smallest < 32_768, $"the heap grew by {smallest} octets at least in each round of 100 answers");
+            HeapRounds.AssertNoGrowth(100_000, Round);
         });
     }
 }
