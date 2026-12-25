@@ -14,7 +14,7 @@ namespace HttpAsm.Net.Http.Stages;
 /// dials by itself and for several requests at once: <see cref="AnswerTunnelAsync"/>.
 /// </para>
 /// </remarks>
-internal sealed class ProxyAuthentication
+internal sealed class ProxyAuthentication : IDisposable
 {
     /// <summary>What the proxy took last, for every request and every CONNECT after it: whatever goes through a proxy is one space.</summary>
     private readonly PreAuthCredentialCache _kept;
@@ -31,6 +31,10 @@ internal sealed class ProxyAuthentication
         _kept = new PreAuthCredentialCache(credentials, proxy);
         _tunnels = new TunnelAuthentication(proxy, credentials, _kept);
     }
+
+    /// <summary>The handler is disposed: what the proxy took is wiped now rather than whenever the garbage collector finds it, for a Digest session is as good as the password. A request or a dial that is still on its way holds its own until it
+    /// is over, and nothing is kept after this.</summary>
+    public void Dispose() => _kept.Dispose();
 
     /// <summary>The proxy's URI.</summary>
     internal Uri Proxy { get; }

@@ -14,7 +14,7 @@
  * whose value on_tunnel brings, from inside the call; an answer nobody waits for (a wrong number), and one the stop finds on
  * its way; SOCKS 5's password and SOCKS 4's user id; requests to a proxy that reads them, with the options' credentials and with one of
  * their own, answered, streamed, uploaded, refused for a field no request may have, given up for want of memory at each of their allocations,
- * cancelled while their answer was awaited, and posted when the worker had ended; and an upstream whose create refused an origin after it had
+ * cancelled while their answer was awaited, and posted when the worker had ended, as were answers for on_tunnel; and an upstream whose create refused an origin after it had
  * copied everything.
  *
  * Then a request's own Authorization, over HTTP/1.1, HTTP/2 and HTTP/3, in the clear and over TLS: in requests answered, wide enough to be cut into frames
@@ -800,20 +800,28 @@ static void forward(int own)
     finish(upstream);
 }
 
-/* The chain of ended_worker: its upstream and its request, and what the last three posts answered. */
+/* The chain of ended_worker: its upstream and its request, and what the last answer for on_tunnel and the last three posts were answered. */
 static struct {
     httpasm_upstream *upstream;
     httpasm_request request;
-    int whole, streamed, uploaded;
+    int whole, streamed, uploaded, authorized;
 } chain;
 
+/* QUESTION: a number as on_tunnel gets them (driver.inc's UANSWER_WORKER): a count, above 24 bits that say which worker asked: the first, a server's only one. No
+ * dial of ended_worker's waits for it. */
+#define QUESTION ((uint64_t)1 << 24)
+
 /* chained: done() of a request that posts the next one from inside it, until the worker ended and takes no more: the two other ways to post meet the closed
- * stack then too. context: the outcome that ended_worker waits for. */
+ * stack then too. Before each, an answer for on_tunnel with the secret in it: the worker finds nobody who waits for it, or it lies on the stack with the next request when the
+ * worker ends (a done() for that end runs while the stack is still open), or the stack is closed and it is refused. context: the outcome that ended_worker waits for. */
 static void chained(void *context, httpasm_exchange *exchange, const httpasm_client_response *response, int error)
 {
     (void)exchange;
     (void)response;
     static struct outcome nobodys = OUTCOME;
+    uint8_t *value = revealed("Basic ");
+    chain.authorized = httpasm_upstream_tunnel_authorize(client, QUESTION, value, 6 + SECRET);
+    hidden(value, "Basic ");
     chain.whole = httpasm_upstream_post(client, chain.upstream, &chain.request, NULL, 0, chained, context);
     if (chain.whole == 0)
         return;
@@ -828,7 +836,7 @@ static void chained(void *context, httpasm_exchange *exchange, const httpasm_cli
 }
 
 /* ended_worker: requests that no worker takes any more, for the server is stopping and its worker ended: each kind of post has serialized its head by then, the
- * credentials in it, and is refused with -ECANCELED. unused: every case has one argument. */
+ * credentials in it, and is refused with -ECANCELED; and so is an answer for on_tunnel, copied by then. unused: every case has one argument. */
 static void ended_worker(int unused)
 {
     (void)unused;
@@ -853,6 +861,8 @@ static void ended_worker(int unused)
         ended(&o);
         if (chain.whole != -ECANCELED || chain.streamed != -ECANCELED || chain.uploaded != -ECANCELED)
             fail("a post to a worker that ended was not refused", chain.whole != -ECANCELED ? chain.whole : chain.streamed != -ECANCELED ? chain.streamed : chain.uploaded);
+        if (chain.authorized != -ECANCELED)
+            fail("an answer for on_tunnel to a worker that ended was not refused", chain.authorized);
     }
     pp_stop();
     finish(upstream);

@@ -4,6 +4,7 @@ using System.Net.Http;
 using System.Reflection;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Text.RegularExpressions;
 using HttpAsm.Net.Http;
 
 namespace HttpAsm.Tests;
@@ -130,8 +131,9 @@ internal static class SideBySide
         }
 
         UpstreamRequest[] requests = [.. upstream.Requests];
-        string port = $":{upstream.Port.ToString(CultureInfo.InvariantCulture)}";
-        string Portless(string text) => text.Replace(port, ":PORT", StringComparison.Ordinal);
+        // As a port alone: the whole number, and no JSON member's value. ({"id":338938 met a server on port 33893 once in 1,500 random scenarios, and one handler's text of the three read "id":PORT8.)
+        var port = new Regex($"(?<!\"):{upstream.Port.ToString(CultureInfo.InvariantCulture)}(?![0-9])", RegexOptions.CultureInvariant);
+        string Portless(string text) => port.Replace(text, ":PORT");
         return new SideBySideRun(requests, Portless(string.Join("\n", requests.Select(Describe))), Portless(got));
     }
 
@@ -270,6 +272,22 @@ public sealed class HttpClientSideBySideTests
         Assert.Contains("  x-mine: one", run.Server, StringComparison.Ordinal);
         Assert.Contains("  host: 127.0.0.1:PORT", run.Server, StringComparison.Ordinal);
         Assert.StartsWith(answer[..12], run.Program, StringComparison.Ordinal);
+    }
+
+    /// <summary>The server's port reads PORT wherever something names the server, and a number in a content that is the same, or begins as it does, stays what it is.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task HidesThePortAlone()
+    {
+        Platform.RequireLinuxX64();
+        SideBySideRun run = await SideBySide.RunAsync(SideBySideHandler.DotNet, () => request =>
+        {
+            string host = request.Header("Host")!, port = host[(host.IndexOf(':', StringComparison.Ordinal) + 1)..];
+            return UpstreamReply.Ok($"{{\"id\":{port}8,\"n\":{port},\"at\":\"http://{host}/a\",\"far\":\"http://{host}0/\"}}");
+        }, (client, origin) => client.GetStringAsync(new Uri(origin, "/?at=:" + origin.Port), TestContext.Current.CancellationToken));
+        string port = Assert.Single(run.Requests).Header("Host")!["127.0.0.1:".Length..];
+        Assert.Equal($"{{\"id\":{port}8,\"n\":{port},\"at\":\"http://127.0.0.1:PORT/a\",\"far\":\"http://127.0.0.1:{port}0/\"}}", run.Program);
+        Assert.StartsWith("GET /?at=:PORT HTTP/1.1\n", run.Server, StringComparison.Ordinal);
     }
 
     /// <summary>A program's exception is its text, and the same for the three; a server that remembers begins anew for each; and settings made on .NET's handler reach ours.</summary>

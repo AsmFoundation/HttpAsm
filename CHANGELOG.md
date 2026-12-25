@@ -10,7 +10,7 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
-### Added: redirects, cookies, credentials and content codings in the `HttpClient` handler (2026-12-25)
+### Added: redirects, cookies, credentials, proxies and content codings in the `HttpClient` handler (2026-12-25)
 
 `HttpAsmHandler` does above the connection what an application expects of .NET's handler. Each part began as .NET's own code (dotnet/runtime v10.0.16, MIT: `THIRD-PARTY-NOTICES.txt`); what computes in it is the
 library's now, and tests run .NET's handler beside this one. Where the two differ it is on purpose, and [the guide](docs/guide/httpclient.md) says where, and why.
@@ -23,9 +23,12 @@ library's now, and tests run .NET's handler beside this one. Where the two diffe
   `JsonSerializer`. `Cookies = null` keeps none.
 - **A server that asks who is there is answered** (`Credentials`, `PreAuthenticate`): Basic, Digest with MD5, SHA-256 and SHA-512/256, NTLM and Negotiate. With `PreAuthenticate` a Digest session goes on, where .NET's
   handler is refused before every request. No credentials show in the program's request, and no octet of a password stays in memory while an answer is waited for.
+- **Proxies are gone through:** the one that the machine's settings name (`http_proxy` and its like), or `Proxy`, in HTTP, HTTPS, SOCKS 4, 4a or 5. An HTTP proxy reads `http` requests and passes them on; every other
+  one goes through a tunnel, over HTTP/2 too. A proxy that asks who is there is answered (`IWebProxy.Credentials`, `DefaultProxyCredentials`). HTTP/3 goes through none, and neither does `HttpAsmClientEngine.Blocking`,
+  which refuses a request that has one before it.
 - `SocketsHttpHandlerOptions` has the same settings under .NET's names and with .NET's defaults, for an application that moves over: `new HttpAsmHandler(new SocketsHttpHandlerOptions { AllowAutoRedirect = false })`.
-- **An application that moves up** sees three defaults change with this: redirects are followed, cookies are kept, and compressed answers come decoded. `MaxRedirects = 0`, `Cookies = null` and
-  `Decompression = DecompressionMethods.None` are what was. Not released yet.
+- **An application that moves up** sees four defaults change with this: redirects are followed, cookies are kept, compressed answers come decoded, and the machine's proxy is gone through. `MaxRedirects = 0`,
+  `Cookies = null`, `Decompression = DecompressionMethods.None` and `Proxy = null` are what was. Not released yet.
 
 ### Added: what computes them, in the library's C ABI (2026-12-25)
 
@@ -53,7 +56,7 @@ closes with it; the server may have the request all the same.
 With `HttpAsmClientEngine.Blocking` a request that had begun ended with its answer or not at all: neither its token nor `HttpClient.Timeout` reached it, and a server that never answered
 held the request, a thread of the pool and one of the origin's connections. Both end it at once now, wherever it waits. Not released yet.
 
-### Fixed: where `HttpAsmHandler` differed from .NET's handler without a reason (2026-12-24)
+### Fixed: where `HttpAsmHandler` differed from .NET's handler without a reason (2026-12-25)
 
 - A request whose token was cancelled before it was sent is not sent. The workers engine had sent it, and only the wait for its answer ended.
 - An answer without a Content-Length shows none. One of our own making had stood beside the server's `Transfer-Encoding: chunked`.
@@ -62,6 +65,9 @@ held the request, a thread of the pool and one of the origin's connections. Both
 - A copy of a content to a stream of the program's writes what came as it comes. It had gathered a megabyte first, so an event stream passed on stood still.
 - A `User-Agent` of several products, as .NET's typed `UserAgent` property holds it, goes out with spaces between them. It had gone out with commas, "a/1, (b), c/2".
 - A host name longer than any name is fails its request with an `HttpRequestException`. The resolver's `ArgumentOutOfRangeException` had come out.
+- A content of no octets goes with its length, whatever the method (an empty `StringContent` with a DELETE), and a request without content says `Content-Length: 0` where HTTP itself does not define its method
+  (`PROPFIND`, `QUERY`, one of the program's own): a server that wants a length answers 411 to one without. It had been said of POST, PUT and PATCH alone. In the C ABI a caller says so with
+  `HTTPASM_REQUEST_CONTENT_LENGTH` in the request's flags, to `httpasm_client_send` and to the upstream's posts.
 - What a request's content throws while it writes itself comes out as it was thrown, but for an `IOException` and an `InvalidOperationException`, which stand inside an `HttpRequestException`. The workers engine had put
   everything into one, so a program's own exception was not caught where it had been. Not released yet.
 
