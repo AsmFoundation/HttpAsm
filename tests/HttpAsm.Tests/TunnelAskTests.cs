@@ -18,7 +18,7 @@ public sealed class TunnelAskTests
     private const int Einval = -22, Ecanceled = -125;
 
     /// <summary>Linux's errno's behind HTTPASM_ERROR_PROXY.</summary>
-    private const int Eacces = 13, Econnrefused = 111, Etimedout = 110;
+    private const int Eacces = 13, Econnreset = 104, Econnrefused = 111, Etimedout = 110;
 
     /// <summary>What a 200 to CONNECT looks like.</summary>
     private const string Opens = "HTTP/1.1 200 Connection established\r\n\r\n";
@@ -167,15 +167,18 @@ public sealed class TunnelAskTests
     }
 
     /// <summary>Nobody has a value: a callback that returns 0, and one whose answer is NULL, leave the first CONNECT as the options have it - with
-    /// their value, or without any -, and a refusal standing, whatever its status.</summary>
+    /// their value, or without any -, and a refusal standing, whatever its status. So does one that says both, a value and that none comes: what
+    /// it returned counts, and the value finds nobody.</summary>
     /// <param name="value">The options' value, or null.</param>
-    /// <param name="answers">Whether the callback returns 1 and answers NULL, or returns 0.</param>
+    /// <param name="how">What the callback does: "0" returns 0; "NULL" answers NULL and returns 1; "both" answers with a value and returns 0.</param>
     [Theory]
-    [InlineData(null, false)]
-    [InlineData(null, true)]
-    [InlineData("Options value", false)]
-    [InlineData("Options value", true)]
-    public void GoesOnWithoutAnAnswer(string? value, bool answers)
+    [InlineData(null, "0")]
+    [InlineData(null, "NULL")]
+    [InlineData(null, "both")]
+    [InlineData("Options value", "0")]
+    [InlineData("Options value", "NULL")]
+    [InlineData("Options value", "both")]
+    public void GoesOnWithoutAnAnswer(string? value, string how)
     {
         Platform.RequireLinuxX64();
         foreach (int status in new[] { 407, 403 })
@@ -185,7 +188,11 @@ public sealed class TunnelAskTests
             using var upstream = new TunnelUpstream
             {
                 Proxies = [proxy.Port], Authorization = value, Member = UpstreamAbi.MemberH2c,
-                OnTunnel = ask => answers && TunnelUpstream.Authorize(engine.Server, ask.Tunnel, null) == 0 ? 1 : 0,
+                OnTunnel = ask =>
+                {
+                    Assert.Equal(0, how == "0" ? 0 : TunnelUpstream.Authorize(engine.Server, ask.Tunnel, how == "NULL" ? null : "For nobody"));
+                    return how == "NULL" ? 1 : 0;
+                },
             }.Open();
             H2Call call = engine.Send(upstream.Pointer, "GET", "/");
             call.Wait();
@@ -1054,6 +1061,43 @@ public sealed class TunnelAskTests
         Assert.Equal("Now", ValueOf(proxy.Heads.Last()));
         proxy.AssertNoFailures();
         origin.AssertNoFailures();
+    }
+
+    /// <summary>An answer that a proxy began and did not end is its failure, after a wait for on_tunnel's answer as well: this CONNECT it had
+    /// heard, so it is not said again over a new connection, as one is that met a connection closed meanwhile.</summary>
+    /// <param name="spoken">What the dial is for.</param>
+    /// <param name="reset">A reset rather than a FIN.</param>
+    [Theory]
+    [InlineData(Spoken.Http1, false)]
+    [InlineData(Spoken.Http1, true)]
+    [InlineData(Spoken.Http2, false)]
+    [InlineData(Spoken.Http2, true)]
+    public void TellsAnAnswerCutAfterTheWait(Spoken spoken, bool reset)
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new EchoOrigin(spoken);
+        using var proxy = new ScriptedProxy(hop =>
+        {
+            hop.ReadHead();
+            hop.Send("HTTP/1.1 200 O");
+            Pause.AtLeast(50);                                                          // (long enough for the client to have read that)
+            if (reset)
+            {
+                hop.Reset();
+            }
+        });
+        using var engine = new H2Engine();
+        using var upstream = new TunnelUpstream
+        {
+            Proxies = [proxy.Port], Member = origin.Member, OnTunnel = ask => TunnelUpstream.Authorize(engine.Server, ask.Tunnel, "Heard") == 0 ? 1 : 0,
+        }.Open();
+        H2Call call = engine.Send(upstream.Pointer, "GET", "/");
+        call.Wait();
+        Assert.Equal(-(TunnelAbi.Error + Econnreset), call.Error);
+        Assert.Equal((1, "Heard"), (proxy.Connections, ValueOf(Assert.Single(proxy.Heads))));
+        Assert.Single(upstream.Asks);
+        Assert.Empty(upstream.Failures);
+        proxy.AssertNoFailures();
     }
 
     /// <summary>A thread's CPU time so far.</summary>

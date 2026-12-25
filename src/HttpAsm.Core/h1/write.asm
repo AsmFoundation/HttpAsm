@@ -935,6 +935,7 @@ httpasm_h1_write_request:
     cmp     al, '*'
     jne     .put_target
 .absolute_uri:
+    ; (No room for one of the two shows again behind them, at the version or at Host, which need more: these checks end the writing sooner.)
     lea     rsi, [rel s_http_uri]
     mov     edx, s_http_uri_len
     call    wr_put
