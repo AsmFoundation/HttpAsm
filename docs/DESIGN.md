@@ -13137,7 +13137,8 @@ path for Basic, as with .NET's handler, the longest that its domain names for Di
 every change of place, for as long as anybody read it.
 
 *A CONNECT* is dialled by the engine, on its own thread and for several requests at once, so the same rules stand there taken apart (`TunnelAuthentication`): asked before each CONNECT, told when a dial is over, with a dial's state kept by its last question's
-number in between. Either end may come first: an answer still being computed for a dial that is over finds that out and puts everything away.
+number in between. Either end may come first: an answer still being computed for a dial that is over finds that out and puts everything away. A refusal that has nothing to do with who asks, a 502 for an origin that the proxy cannot reach, is told as a
+question too, though nothing is said to it: at first it was not, so the end named a question nobody had heard of, and each such dial stayed for as long as the handler (`KeepsNothingOfADialThatIsRefusedForGood`).
 
 *Weighed:*
 
