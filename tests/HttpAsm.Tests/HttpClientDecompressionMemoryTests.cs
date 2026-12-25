@@ -362,11 +362,11 @@ public sealed class HttpClientDecompressionMemoryTests
             }
         }
 
-        async Task Disturb(int worker)
+        async Task Disturb(int worker, int times = 200)
         {
             var random = new Random(worker);
             byte[] buffer = new byte[20_000];
-            for (int i = 0; i < 200; i++)
+            for (int i = 0; i < times; i++)
             {
                 int page = random.Next(pages.Length), at = 0;
                 HttpResponseMessage response = await client.GetAsync(url + page, HttpCompletionOption.ResponseHeadersRead, ct);
@@ -409,9 +409,7 @@ public sealed class HttpClientDecompressionMemoryTests
 
         await Task.WhenAll([.. Enumerable.Range(0, 4).Select(i => Read(i)), .. Enumerable.Range(10, 4).Select(i => Disturb(i))]);
         Assert.InRange(disposedInTime, 10, 800);                                            // (else the disposals came too late to disturb anybody)
-        ulong before = Native.HeapInUse();
-        await Task.WhenAll(Enumerable.Range(20, 4).Select(i => Disturb(i)));
-        long grown = (long)Native.HeapInUse() - (long)before;
-        Assert.True(grown < Environment.ProcessorCount * (long)ContentDecoder.MostKept, $"{grown} octets more after 800 contents that were disposed under their readers");
+        // (Four hundred a round. A decoder is 129,536 octets at the least, so a round that left eight of them behind would show. What is kept for the next contents, a block a processor, comes and goes with the collections.)
+        await HeapRounds.AssertNoGrowthAsync(1_000_000, () => Task.WhenAll(Enumerable.Range(20, 4).Select(i => Disturb(i, 100))));
     }
 }

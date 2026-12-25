@@ -585,8 +585,9 @@ public sealed class HttpClientStreamingTests
 
                     Assert.True(read == data.Length, $"the end after {read} of {data.Length} octets");
                 }
-                catch (ObjectDisposedException)
+                catch (Exception e) when (e is ObjectDisposedException or HttpIOException { InnerException: ObjectDisposedException })
                 {
+                    // (a read that began behind the disposal, or one that was under way)
                     Interlocked.Increment(ref disposedInTime);
                 }
 

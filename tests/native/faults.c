@@ -4016,9 +4016,12 @@ static int tls_h2_member_steps(uint16_t port, const httpasm_tls13_client_options
 /* tls_adopt_steps: (C3d step 4) a TLS member offering h2 and http/1.1 (tls_both_config) at the HTTPS server's port: its
  * first connection started under tls_server_h1_config (select_h1_once: faults_tls_select), so http/1.1 is chosen - the
  * connection dialled for the member's HTTP/2 list leaves it, the member marked HTTP/1.1 on its worker (ha_uh2_downgrade)
- * - and / (Connection: close) answered over HTTP/1.1; then / again, dialled the HTTP/1.1 way for the marked member, and
+ * - and / (Connection: close) answered over HTTP/1.1; and / again, which waited for the same dial: it is dialled the HTTP/1.1
+ * way for the marked member, and
  * the server, under its own configuration again, chooses h2: the connection adopted as HTTP/2 (ha_uh2_adopt: its block
- * made then, the request its queue's first) and opened (ha_uh2_tls_open). select_h1_once is cleared at the end whatever
+ * made then, the request its queue's first) and opened (ha_uh2_tls_open). (C5) Both are posted before either is waited for: with its last
+ * connection a worker lets go of the member's pool, the mark in it, and a second request that came behind the first one's end met a member
+ * that offers both again; adopted was what came sooner than that, one run in many. select_h1_once is cleared at the end whatever
  * came (a dial a failure kept from the server leaves it set). Returns 0, or 17 when an API refused or a request failed. */
 static int tls_adopt_steps(uint16_t port, const httpasm_tls13_client_options *options)
 {
@@ -4029,8 +4032,15 @@ static int tls_adopt_steps(uint16_t port, const httpasm_tls13_client_options *op
     atomic_store(&select_h1_once, 1);
     httpasm_request close_get = request_of("GET", "/", HTTPASM_REQUEST_CLOSE);
     httpasm_request get = request_of("GET", "/", 0);
-    int result = post_expect(client, upstream, &close_get, NULL, 0, 0, 200, 2) == 0
-                 && post_expect(client, upstream, &get, NULL, 0, 0, 200, 2) == 0 ? 0 : 17;
+    struct post_outcome first = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0 };
+    struct post_outcome second = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0 };
+    int result = 17;
+    if (post_begin(client, upstream, &close_get, &first) == 0) {
+        int posted = post_begin(client, upstream, &get, &second);
+        /* (each is waited for, however the other ended: its outcome is on this stack) */
+        int one = post_finish(&first, 200, 2), other = posted == 0 ? post_finish(&second, 200, 2) : 16;
+        result = one == 0 && other == 0 ? 0 : 17;
+    }
     atomic_store(&select_h1_once, 0);
     httpasm_server_stop(client);
     httpasm_server_destroy(client);
