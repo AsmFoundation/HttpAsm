@@ -107,6 +107,7 @@ ha_pool_find:
 .alone:
     mov     [rbx + worker.pools], r13
     ; Its slot. More pools than slots: twice the slots first - and where there is no memory for them, longer chains, which are no error.
+    ; (Mutation testing: a table that never grows shows in time alone, a chain of 2,000 pools behind each of the eight slots at 16,000 servers.)
     inc     dword [rbx + worker.pool_count]
     mov     eax, 1
     mov     ecx, 64
@@ -146,6 +147,7 @@ pools_grow:
     jz      .out
     mov     rdi, [rbx + worker.pool_slots]  ; the old ones, to be freed
     mov     [rbx + worker.pool_slots], rax
+    ; (Mutation testing: without this the pools stay in the first half, and each further one has the table made anew: time alone, too.)
     dec     dword [rbx + worker.pool_shift]
     mov     r8, [rbx + worker.pools]
 .each:
@@ -304,6 +306,7 @@ ha_pools_turn:
     test    r12, r12
     jz      .out
     mov     r13, [r12 + upool.next_due]     ; (first: the pool may go. Its mark stays while it is looked at: what happens to it in here is seen below)
+    ; (Mutation testing: tried at every turn, whatever its moment, a request finds no more than it does then: time alone.)
     mov     rax, [r12 + upool.retry_at]
     test    rax, rax
     jz      .owner

@@ -870,6 +870,64 @@ public sealed unsafe class UpstreamIdleTests
     }
 
     /// <summary>
+    /// A request goes for the one connection that idles, from inside a callback, and in the same turn of its worker that connection's time is over: the pool, empty now, stays for the request that is on its way to it. Another one made for it would
+    /// know nothing of the claim, and the worker would say for good that one connection more idles there than does. So of two requests that come at once later on, one takes the idle connection, and the other its turn, at the other worker.
+    /// And where the request that it was kept for gets no connection, it goes behind that.
+    /// </summary>
+    /// <param name="fails">Whether the request's own dial fails at once: the policy sends it to the other member, whose address nobody can connect to.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void KeepsThePoolThatARequestIsOnItsWayTo(bool fails)
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new Origin();
+        using var engine = new StreamEngine(2);
+        UpstreamMember* members = stackalloc UpstreamMember[2];
+        members[0] = new UpstreamMember { Address = HttpAsmAddress.Loopback(origin.Port) };
+        members[1] = new UpstreamMember { Address = HttpAsmAddress.FromIpv4(0xFFFFFFFF, 80) };      // the broadcast address: connect(2) itself says no
+        nint nowhere = TestProxy.Upstream(ScriptedUpstream.ClosedPort(), o => o with { Flags = UpstreamAbi.FailFast });
+        nint slow = TestProxy.Upstream(origin.Port, o => o with { ResponseTimeoutMs = 500 });
+        nint up = TestProxy.Upstream(origin.Port, o => Patient(o) with
+        {
+            KeepaliveMs = 1_000, Members = members, MemberCount = fails ? 2u : 1u, Policy = UpstreamAbi.RoundRobin, Flags = UpstreamAbi.FailFast,
+        });
+        try
+        {
+            StreamCall first = engine.Message(up, Held("/10")).Finish();
+            Skip(engine, 1);
+            StreamCall? claims = null;
+            StreamCall late = engine.Message(slow, Held("/held/late") with { OnEnd = _ => Volatile.Write(ref claims, engine.Message(up, Held("/20"))) });
+            origin.Over("/held/late");
+            Skip(engine, 1);
+            engine.OnWorker(nowhere, () => Pause.AtLeast(1_300)).Finish();          // the first worker's turn: held until both times are over, the request's first
+            Assert.Equal(-110, late.Finish().HeadError);                            // ETIMEDOUT
+            StreamCall came = Volatile.Read(ref claims)!.Finish();
+            Assert.Equal(fails ? -1 : 200, came.Status);
+            Assert.Equal(first.Threads, came.Threads);
+            Assert.Equal(fails ? 2 : 3, origin.Connections);
+            if (fails)
+            {
+                UpstreamPinTests.Until(() => Native.UpstreamInUse(up) == 0, "the pool stays that was kept for a request which got no connection");
+                return;
+            }
+
+            StreamCall[] two = [engine.Message(up, Held("/held/a")), engine.Message(up, Held("/held/b"))];
+            Assert.Equal((3, 4), (origin.Over("/held/a"), origin.Over("/held/b")));
+            origin.Release("/held/a");
+            origin.Release("/held/b");
+            Assert.Equal(first.Threads, two[0].Finish().Threads);
+            Assert.NotEqual(first.Threads, two[1].Finish().Threads);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+            Native.UpstreamDestroy(slow);
+            Native.UpstreamDestroy(nowhere);
+        }
+    }
+
+    /// <summary>
     /// After whatever happened the counts are what idles: requests by eight threads at once, of every kind, cancelled at any moment, the origin closing idle connections and
     /// busy ones, and then, all quiet, as many requests at once as connections are open: none dials.
     /// </summary>

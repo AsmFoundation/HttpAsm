@@ -17,7 +17,7 @@ public sealed class UpstreamPoolTests
     /// <summary>
     /// An origin whose connections cost no thread each, for the tests that have hundreds: it answers each request with the number of the connection it came over, and closes one when the test, or a target of /close, says so.
     /// </summary>
-    private sealed class ManyConnections : IDisposable
+    internal sealed class ManyConnections : IDisposable
     {
         /// <summary>The listener.</summary>
         private readonly Socket listener = new(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
@@ -42,6 +42,9 @@ public sealed class UpstreamPoolTests
 
         /// <summary>How many connections came so far.</summary>
         internal int Count => Volatile.Read(ref count);
+
+        /// <summary>How many are open: neither side ended them.</summary>
+        internal int Open => open.Count;
 
         /// <summary>What a request for /later waits for before it is answered.</summary>
         internal Task Later { get; set; } = Task.CompletedTask;
@@ -150,7 +153,7 @@ public sealed class UpstreamPoolTests
     /// <param name="upstream">The upstream.</param>
     /// <param name="target">The target.</param>
     /// <returns>The number of the connection that carried it.</returns>
-    private static int Ask(StreamEngine engine, nint upstream, string target = "/")
+    internal static int Ask(StreamEngine engine, nint upstream, string target = "/")
     {
         StreamCall call = engine.Message(upstream, new PinMessage { Flags = 0, Target = target }).Finish();
         Assert.Equal((0, 200), call.Outcome);
@@ -184,7 +187,7 @@ public sealed class UpstreamPoolTests
     /// <param name="port">The origin's port.</param>
     /// <param name="keepaliveMs">How long.</param>
     /// <returns>It.</returns>
-    private static nint Upstream(int port, uint keepaliveMs = 600_000) => TestProxy.Upstream(port, o => o with { KeepaliveMs = keepaliveMs, Flags = UpstreamAbi.FailFast, MaxConnections = 1_000 });
+    internal static nint Upstream(int port, uint keepaliveMs = 600_000) => TestProxy.Upstream(port, o => o with { KeepaliveMs = keepaliveMs, Flags = UpstreamAbi.FailFast, MaxConnections = 1_000 });
 
     /// <summary>However an upstream's last connection ends, nothing of it stays in use behind that; while one is open, or a request is on its way, something does.</summary>
     /// <param name="end">How it ends.</param>
@@ -257,7 +260,7 @@ public sealed class UpstreamPoolTests
 
     /// <summary>
     /// Many upstreams on one worker, each with a connection of its own: every one of them is found again, in any order, by its connection - when there are as many as the worker has slots, one more, many times as many -, and so are
-    /// those that are left when a third lost its owner and another third its connections.
+    /// those that are left when a third lost its owner and another third its connections. And all of it once more behind the last one's end, when the worker has its first few slots again.
     /// </summary>
     /// <param name="count">How many.</param>
     [Theory]
@@ -270,48 +273,170 @@ public sealed class UpstreamPoolTests
         Platform.RequireLinuxX64();
         using var origin = new ManyConnections();
         using var engine = new StreamEngine(1);
-        nint[] upstreams = [.. Enumerable.Range(0, count).Select(_ => Upstream(origin.Port))];
-        int[] over = [.. upstreams.Select(upstream => Ask(engine, upstream))];
-        Assert.Equal(count, over.Distinct().Count());
-        var random = new Random(count);
-        int[] order = [.. Enumerable.Range(0, count)];
-        random.Shuffle(order);
-        foreach (int i in order)
+        nint last = Upstream(origin.Port);
+        for (int time = 0; time < 2; time++)
         {
-            Assert.Equal(over[i], Ask(engine, upstreams[i]));
+            int before = origin.Count;
+            nint[] upstreams = [.. Enumerable.Range(0, count).Select(_ => Upstream(origin.Port))];
+            int[] over = [.. upstreams.Select(upstream => Ask(engine, upstream))];
+            Assert.Equal(count, over.Distinct().Count());
+            var random = new Random(count);
+            int[] order = [.. Enumerable.Range(0, count)];
+            random.Shuffle(order);
+            foreach (int i in order)
+            {
+                Assert.Equal(over[i], Ask(engine, upstreams[i]));
+            }
+
+            int[] gone = [.. order.Where(i => i % 3 == 0)], ended = [.. order.Where(i => i % 3 == 1)], left = [.. order.Where(i => i % 3 == 2)];
+            foreach (int i in gone)
+            {
+                Native.UpstreamDestroy(upstreams[i]);
+            }
+
+            foreach (int i in ended)
+            {
+                origin.Close(over[i]);
+            }
+
+            // (a worker hears of an owner's leave at its next turn: a request makes one)
+            Assert.Equal(over[left[0]], Ask(engine, upstreams[left[0]]));
+            UpstreamPinTests.Until(() => gone.Concat(ended).All(i => !origin.IsOpen(over[i])), "a connection that nobody can ask for any more is open");
+            UpstreamPinTests.Until(() => ended.All(i => Native.UpstreamInUse(upstreams[i]) == 0), "a pool without a connection stays");
+            Assert.Equal(before + count, origin.Count);
+            foreach (int i in left)
+            {
+                Assert.Equal(1, Native.UpstreamInUse(upstreams[i]));
+                Assert.Equal(over[i], Ask(engine, upstreams[i]));
+            }
+
+            foreach (int i in ended)
+            {
+                Assert.True(Ask(engine, upstreams[i]) > before + count);
+            }
+
+            foreach (int i in ended.Concat(left))
+            {
+                Native.UpstreamDestroy(upstreams[i]);
+            }
+
+            // (that turn again; and then the worker has not one pool)
+            Ask(engine, last, "/close");
+            UpstreamPinTests.Until(() => origin.Open == 0 && Native.UpstreamInUse(last) == 0, "a connection of nobody's is open");
         }
 
-        int[] gone = [.. order.Where(i => i % 3 == 0)], ended = [.. order.Where(i => i % 3 == 1)], left = [.. order.Where(i => i % 3 == 2)];
-        foreach (int i in gone)
-        {
-            Native.UpstreamDestroy(upstreams[i]);
-        }
+        Native.UpstreamDestroy(last);
+    }
 
-        foreach (int i in ended)
+    /// <summary>A stop whose grace is over cuts what is still under way: its connections close as the worker ends, and what that marked goes with their pools. Started again, the worker knows nothing of them.</summary>
+    [Fact]
+    public void BeginsAnewWhereAStopCutItsRequests()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new ManyConnections();
+        using var engine = new StreamEngine(1);
+        nint[] upstreams = [.. Enumerable.Range(0, 3).Select(_ => Upstream(origin.Port))];
+        StreamCall[] calls = [.. upstreams.Select(upstream => engine.Message(upstream, new PinMessage { Flags = 0, Target = "/never" }))];
+        UpstreamPinTests.Until(() => origin.Count == upstreams.Length, "a request has no connection");
+        Native.ServerStop(engine.Server);                                   // (five seconds: that long they may still end)
+        Assert.All(calls, call => Assert.Equal(-125, call.Finish().HeadError));     // ECANCELED
+        Assert.All(upstreams, upstream => Assert.Equal(0, Native.UpstreamInUse(upstream)));
+        Assert.Equal(0, Native.ServerStart(engine.Server));
+        foreach (nint upstream in upstreams)
         {
-            origin.Close(over[i]);
+            Assert.True(Ask(engine, upstream) > upstreams.Length);
+            Native.UpstreamDestroy(upstream);
         }
+    }
 
-        // (a worker hears of an owner's leave at its next turn: a request makes one)
-        Assert.Equal(over[left[0]], Ask(engine, upstreams[left[0]]));
-        UpstreamPinTests.Until(() => gone.Concat(ended).All(i => !origin.IsOpen(over[i])), "a connection that nobody can ask for any more is open");
-        UpstreamPinTests.Until(() => ended.All(i => Native.UpstreamInUse(upstreams[i]) == 0), "a pool without a connection stays");
-        Assert.Equal(count, origin.Count);
-        foreach (int i in left)
+    /// <summary>Behind a limit that is reached, the next request goes as soon as the connection before it ended, however that did: here by a failure, forty times one after the other.</summary>
+    /// <param name="how">What the server does with each request.</param>
+    [Theory]
+    [InlineData("answers and closes")]
+    [InlineData("hangs up")]
+    [InlineData("resets")]
+    [InlineData("says what is no HTTP")]
+    [InlineData("breaks its answer off")]
+    [InlineData("says nothing")]
+    public void SendsTheNextOnceAConnectionFailed(string how)
+    {
+        Platform.RequireLinuxX64();
+        const int many = 40;
+        using var origin = new RawUpstream((socket, _) =>
         {
-            Assert.Equal(1, Native.UpstreamInUse(upstreams[i]));
-            Assert.Equal(over[i], Ask(engine, upstreams[i]));
-        }
+            RawUpstream.ReadHead(socket);
+            switch (how)
+            {
+                case "answers and closes":
+                    socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8);
+                    break;
+                case "resets":
+                    socket.LingerState = new LingerOption(true, 0);
+                    return;
+                case "says what is no HTTP":
+                    socket.Send("What do you want?\r\n\r\n"u8);
+                    break;
+                case "breaks its answer off":
+                    socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n12"u8);
+                    break;
+                case "says nothing":
+                    RawUpstream.WaitForClose(socket);
+                    return;
+            }
 
-        foreach (int i in ended)
+            socket.Shutdown(SocketShutdown.Send);
+            RawUpstream.WaitForClose(socket);
+        });
+        using var engine = new StreamEngine(1);
+        nint upstream = TestProxy.Upstream(origin.Port, o => o with { MaxConnections = 1, ResponseTimeoutMs = how == "says nothing" ? 30_000u : 60_000u, Flags = UpstreamAbi.FailFast });
+        try
         {
-            Assert.True(Ask(engine, upstreams[i]) > count);
-        }
+            long began = Environment.TickCount64;
+            StreamCall[] calls = [.. Enumerable.Range(0, many).Select(_ => engine.Message(upstream, new PinMessage { Flags = 0 }))];
+            if (how == "says nothing")
+            {
+                // (given up one after the other, each once it is there: a cancel ends a connection, too)
+                for (int i = 0; i < many; i++)
+                {
+                    int came = i + 1;
+                    UpstreamPinTests.Until(() => origin.Connections == came, "the next request never came");
+                    calls[i].Cancel();
+                }
+            }
 
-        foreach (int i in ended.Concat(left))
-        {
-            Native.UpstreamDestroy(upstreams[i]);
+            Assert.All(calls, call => Assert.Equal(how == "answers and closes", call.Finish().HeadError == 0));
+            Assert.Equal(many, origin.Connections);
+            Assert.InRange(Environment.TickCount64 - began, 0, 2_500);      // (by the pool's tick alone, one every quarter of a second, it is ten seconds)
         }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// What a worker waits for is the earliest moment of all its pools that have one, whatever else is looked at beside: here a pool whose upstream's owner let go of it while a request is still under way, which has no moment of its own. A request that waits for a
+    /// server which refuses its connections hears of that when its time is over.
+    /// </summary>
+    [Fact]
+    public void TriesAgainBesideAPoolThatHasNoMoment()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new ManyConnections();
+        using var engine = new StreamEngine(1);
+        var later = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        origin.Later = later.Task;
+        nint left = Upstream(origin.Port), closed = TestProxy.Upstream(ScriptedUpstream.ClosedPort(), o => o with { TryDurationMs = 1_000 });
+        StreamCall underWay = engine.Message(left, new PinMessage { Flags = 0, Target = "/later" });
+        UpstreamPinTests.Until(() => origin.Count == 1, "the request has no connection");
+        Native.UpstreamDestroy(left);
+        long began = Environment.TickCount64;
+        StreamCall waits = engine.Message(closed, new PinMessage { Flags = 0 });
+        Assert.Equal(DialError.Of(-111), waits.Finish().HeadError);         // ECONNREFUSED
+        Assert.InRange(Environment.TickCount64 - began, 900, 5_000);
+        later.SetResult();
+        Assert.Equal((0, 200), underWay.Finish().Outcome);
+        Native.UpstreamDestroy(closed);
     }
 
     /// <summary>

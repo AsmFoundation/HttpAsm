@@ -809,7 +809,7 @@ ha_race_spread:
     mov     rcx, [rdx + upool.upstream]
     test    dword [rcx + upstream.flags], HTTPASM_UPSTREAM_ONE_WORKER
     jz      .out                            ; on all of them already, or never asked for one
-    mov     eax, [rcx + upstream.one_worker]
+    mov     eax, [rcx + upstream.one_worker]        ; (mutation testing: .max_conns is the same here, but where another worker writes its share just now)
     mov     r8, [rdx + upool.worker]
     mov     r8, [r8 + worker.server]
     xor     edx, edx
