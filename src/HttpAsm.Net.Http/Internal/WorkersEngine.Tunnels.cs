@@ -194,7 +194,12 @@ internal sealed partial class WorkersEngine
     {
         ref var head = ref refusal->Head;
         if (head.Status != 407)
+        {
+            // Nobody has anything to say to it, but whoever keeps something for the dial has to hear of the question all the same: the library has given it a number, and the dial's end names it by that one alone. It
+            // computes nothing and asks nobody, so it may be told here, on the worker. (Until 2026-12-25 it was not, and each dial that was refused so - 502, an origin that the proxy cannot reach - stayed for good.)
+            _ = way.Proxy.Answers!(new TunnelQuestion(way.Target, tunnel, head.Connection, head.Status, [], false, []), _unasked.Token).IsCompleted;
             return 0;
+        }
         var room = stackalloc byte[Native.EndPointMost];
         var endPoint = new ReadOnlySpan<byte>(room, Native.UpstreamEndPoint(refusal, room)).ToArray();
         var question = new TunnelQuestion(way.Target, tunnel, head.Connection, head.Status, Values(ref head, "Proxy-Authenticate"u8), (head.Flags & Native.HeadKeepAlive) != 0, endPoint);

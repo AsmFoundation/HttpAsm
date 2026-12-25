@@ -82,7 +82,7 @@ The state today, from the gates' own inputs:
 | 2: TLS 1.3 and cryptography | 31 (5 without rows) | 1,289 | 845 | 444 | 0 |
 | 3: TLS 1.2 and certificates | 36 (5 without rows) | 1,695 | 834 | 861 | 0 |
 | 4: QUIC and HTTP/3 | 20 | 1,414 | 1,002 | 412 | 0 |
-| 5: the .NET interfaces | 10 (3 without rows) | 169 | 84 | 85 | 0 |
+| 5: the .NET interfaces | 10 (3 without rows) | 169 | 85 | 84 | 0 |
 | Not taken yet (HTTP caching) | 1 | 108 | 0 | 0 | 108 |
 
 Milestone 4's gate passes: its rows were read in four parts, every departure they showed fixed and

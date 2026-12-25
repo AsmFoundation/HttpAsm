@@ -12732,6 +12732,92 @@ C0 to C4 had left than in what C5 brought, and most of it was the library saying
   had written. `RequestBody.ThrowFailure` is the one place for it now.
 - **What stays different on purpose:** a new connection that its server closes without a word is asked once and not four times; a reset is a `ResponseEnded` as a close is, where .NET says `Unknown`.
 
+**C5, content codings** (2026-12-24 and 25, branch `c5-codecs`: bd8a37e1, 28f32910, debf577b, 831109f4, 8f5dc923, e8435353, 4288b821, 208f281f and what follows them). Stage 1, the library's side: one decoder for gzip, deflate,
+br and zstd that takes a body piece by piece (`compress/coding.asm` with a file for each format beside it, `crc32.asm`; `httpasm_decoder_*`, `httpasm_crc32` and `httpasm_coding` in `httpasm.h`'s section "Content codings"). What
+it does for a reader is on the page `docs/architecture/codecs/content-codings.md`; here is why it is so, what was measured, and what went wrong on the way.
+
+- **A second family beside M2's decoders, not a change of them.** Those have the whole input and give the whole output, which is their window; they refuse a Brotli stream that needs more than 56 KiB of tables, since a
+  certificate's never does; and TLS relies on each of their answers. A decoder that may stop anywhere shares no loop with that. Shared is what is data or a checksum: Brotli's dictionary, transforms and distance
+  tables, Adler-32, XXH64 (which got a form that goes on from piece to piece).
+- **The caller gives the memory, and is asked for more.** The core allocates nothing. For br and zstd the alternatives were a block of the most there can be, 23 MB for a page that needs 100 KB, or a callback that
+  allocates: that would call from assembly into a handler's managed code in the middle of a block, and leave open who owns what when it fails. An answer (`HTTPASM_DECODER_ROOM`) keeps the decision, the memory and its
+  limit with the caller. So `httpasm_decoder_wanted` is also where a stranger's body meets a bound. What is asked for is what the content needs: br asks at a meta-block's header for its length or for the whole
+  window, whichever is less, and at least for twice what there is; zstd for four times as much each time.
+- **A kept block is never asked to grow by the body it grew for.** A handler keeps blocks, and asking for each body anew would undo that. It took three mends: br's decoder begun in a large block parts it as asking would
+  have (tables first, up to 256 KiB, then the window), and moves its window up inside the block when the tables run out after all; zstd's parts the block anew at every frame's header, when nothing in it is needed
+  any more. The fuzzers decode every body that grew a second time in its block and refuse an asking.
+- **A fault is told last.** Every octet before it is given out first, whatever the cut, so what a caller has read when the error comes does not depend on how the network cut the body. A thing that the input ends inside
+  is taken again whole: a symbol with all its extra bits (48 bits for DEFLATE, 54 for a block switch of br), or nothing of it. Its bits wait in the bit buffer, whole octets go back to the caller. So the octets used are
+  exact at the end, and a gzip member or a zstd frame behind another one begins at its first octet.
+- **A window of its own, always.** zlib-ng decodes into the caller's room and copies the last 32 KiB of it aside at each return: with rooms of 16 KiB that costs it 15 to 30%. Here the window is the decoder's: a
+  loop always has 384 octets past the place it is to stop at, so it looks at the output once a symbol, and what goes to the caller is copied once, in the same pass as gzip's checksum. The exception pays: a caller's room
+  of 32 KiB and more is decoded into directly while the last 32 KiB of the member lie there too, 5 to 8% faster on whole contents. A window of 96 KiB instead of 64 was 1 to 3.5% faster for 42% more memory: not taken.
+- **DEFLATE's entries say everything:** the bits a symbol takes with its extra bits, so that one shift takes both, where the extra bits begin, the least length or distance. The first table is read by 11 bits (10 was as
+  fast, 12 slower). A second-level entry of a distance is always a distance, so nothing asks. The next entry is looked up before the refill, which then runs beside the lookup.
+- **Literals are joined to what follows them, but only in a block that goes on.** In a page most literals stand alone before a match, and whether the next symbol is a literal or a length is what a processor guesses
+  wrong most often. An entry whose two codes fit into the 11 bits holds a literal and a second one, or a literal and a length: react-dom's mispredictions fell from 98 to 78 a KB. Making such a table has its
+  price, so a block gets one only after 6,144 octets of its input; after 3,072 and 4,096 were both slower over the corpus. Literals with codes of 1 and 2 bits stay as they are: their entries would be most of the table.
+- **br's two loops ask nothing they can look up.** A command's entry has both lengths' least values, all their extra bits and the place of its distance's code; a distance's entry has which of the last four it is added
+  to, with a place that holds 0 for those that are added to none; a literal's entry has what it gives to the contexts of the next two. The commands' first table is as fast with 8, 9 or 10 bits; for a lone
+  literal code 10 bits beat 8 by 1 to 4%, for several 8 is best, as they share the nearest cache. The literals' tables are kept as addresses, not offsets, the only addresses in a decoder's memory (6% on npm-react): that is
+  why a decoder may not be carried by `memcpy`.
+- **A literal's context is a sum where the RFC has an "or".** Adding needs one instruction where joining needs two, and gives the same for ASCII. From 0x80 on it can pass 64: so there are 80 places, and the last 16 repeat those
+  that the "or" means. `specs/brotli.cs` proves all 65,536 pairs.
+- **How much memory br's tables can take was proven, not guessed.** 768 codes of the worst kind: a bound that let every second table be of the largest size said 8 MiB. Codes come in the order of their lengths, so the tables in which
+  two lengths meet are of 4, 8, ... entries, each size once: 6 MiB are enough (`CDB_TABLE_MOST`'s comment has the proof, the assembler checks the sum, and a test's stream makes the decoder ask for all of it).
+- **zstd decodes a block as one,** from the caller's input where all of it lies there with 32 octets behind it, else gathered. A block that stops halfway would need all of its state kept, for a gain that only a cut inside a
+  block of 128 KiB could show. Of a broken block nothing is given out, as the reference does it.
+- **zstd's limits are RFC 9659's:** a window over 8 MiB is refused, not followed, since a sender must not use one and a receiver need not hold one. An offset past Window_Size is refused as well (RFC 8878 3.1.1.4), which
+  the reference takes as long as its buffer happens to reach so far.
+- **gzip and deflate behave as .NET's do where the RFCs are silent,** found by reading release/10.0 and trying it: what follows the last member and begins no other is left and is no fault; "deflate" is raw when its
+  first octet's low four bits are not 8. Not taken over: .NET's streams end quietly at a body cut short, and its handler undoes only the last of several codings. The decoder says that a body is not whole, and the
+  handler decides ("C5, content codings in the handler").
+- **The CRC-32 folds by PCLMULQDQ (v2), 64 octets a step, and copies in the same pass;** tables of eight below 64 octets and at v1. A version with VPCLMULQDQ was not built: the fold is eight
+  multiplications for 64 octets, one a cycle since Broadwell, of the 1.6 to 4 cycles an octet that a page takes; twice as fast would not show.
+- **The CPU erratum of jumps on 32-octet boundaries** (Intel, Skylake to Comet Lake) cost DEFLATE's loop 8% on the Cascade Lake, 2.38 against 2.21 cycles an octet: `CD_BRANCH n` pads before a hot jump by what the boundary
+  asks for, one instruction that does nothing.
+
+Turned down, measured: a copy by `rep movsb` for stored data (0.208 cycles an octet at 16 KiB against 0.171 by AVX2, 0.182 against 0.152 at 64 KiB; aligned no better); runs of 32 and 256 KiB between two handings-over in br
+(as fast as 64); copies of 32 octets instead of 64 at once; the code lengths of a DEFLATE header read without a branch on "is this a repeat" (0 to 1% on sets of small bodies, within what the same build differs
+from itself).
+
+**What an octet can cost was measured, too.** A body is a stranger's. That a few octets may stand for millions is its reader's to bound, who counts what comes. But a body can also ask for much work and give next to nothing, and that no
+reader sees. So the decoder was given legal ones of that kind (a scratch harness in C, beside zlib-ng 2.2.5, Brotli 1.1.1 and zstd 1.5.7, on the lab): DEFLATE blocks of nothing but a header, empty gzip members and zstd frames, br
+literals each of which begins another block, and br context maps whose 16,384 values all name the end of the list they are moved to the front of. The last ones took 3.7 seconds a megabyte, six times what Google's decoder needs,
+because the list moved an octet at a time. It moves sixteen at a time now, the last of them into a slack before the list: 0.72 seconds beside Google's 0.84 in the same run. Beginning another block of literals fills 80 addresses.
+That went from 363 cycles to 221, eight addresses to a round, and ordinary bodies have a part of it: at quality 11 JSON changes blocks every 113 (twitter.json) or 250 literals (npm-react.json), and took 7% and 5.6% fewer cycles. Of
+the empty bodies we know, none costs more than those maps.
+
+**What the tests and the fuzzers found in this code,** each held now by a test or a seed that fails without the mend:
+
+- A zstd decoder carried to another block after its window had gone round left octets behind. The laps of its ring end where the next block may not fit, at another place each time, and the move took the last lap's end for the end of
+  both. No error, other content, and only a checksum would have told. It came up after 122,460 inputs of the fuzzer, whose random pieces carry the decoder now and then; `CarriesAWindowThatWentRound` carries it before every call.
+- A decoder begun in a block larger than it asked for said it could be carried into the least one, and would have written past that one's end.
+- A body cut short inside an entry of two joined symbols gave one octet less than zlib, though the literal was all there.
+- A test that failed once in three runs was itself wrong: it carried br's decoder into the least block it could live in, and its content was other octets in every run, so that its codes took more memory in some. What a test draws
+  comes from a fixed seed.
+
+**Where the references part from the RFCs, or from what we ask of them,** the fuzzers' judges know it, by the frame's own fields and never by "both failed". Streaming, libzstd passes over a compressed block of no octets, which it
+refuses with the whole frame before it; its fast loops take literals whose bitstream has bits left (the fuzzers build it without those loops); it takes an offset past Window_Size as long as its buffer reaches so far; it tells a wrong
+content size late, and reads a size of all ones as none. Google's Brotli keeps back what it had not handed on when it met a fault, and asks for more input while content waits for room.
+
+*Its proof.* 83 test cases (`ContentCodingTests`, `Crc32Tests`): what zlib, Google's Brotli and libzstd write at every kind of setting, whole, at every cut and into every room, each piece and each room ending at an inaccessible page;
+bodies made bit by bit that no encoder writes (`DeflateCraft`, `BrotliCraft`, `ZstdCraft`); each rule of the formats broken alone. Three fuzzers, `coding_deflate`, `coding_brotli` and `coding_zstd`, hold the decoder to those libraries as
+streaming decoders, and to itself: in pieces of any size, carried to another block and to another CPU tier between two of them. `tests/native/tiers` holds each tier to the others, on the processor and under SDE as a Sapphire Rapids,
+`tests/native/registers` what a call may change. 271 mutants: 256 caught - 211 at once, 40 by tests written or sharpened for them, 5 by the fuzzers' kept inputs -, 4 retired with instructions that did nothing, 11 that change nothing, each
+said beside its code. Registry: RFC9659-3-1#1, RFC9110-8.4.1.1-1 and RFC9110-8.4.1.3-1; the formats' own RFCs hold no keyword, and so no row. Nothing here is secret: a body's octets are its caller's, and how long they take depends on them,
+as in every decoder.
+
+**Traps.**
+
+- NASM: a `%assign cdz_size` inside a macro takes the place of the structure's `cdz_size` from there on, and nothing warns: every size reckoned after it was wrong. A macro's own names begin with the macro's name.
+- A `%rep` over a symbol of another file assembles, and the coverage build cannot read it: `tests/coverage/instrument.cs` preprocesses each file alone.
+- **A broken body mostly breaks a second rule right behind the first,** and then a test that asks for "an error" passes with the first check left out: of the 52 mutants that lived at first, some twenty were such checks. A body for one rule has a twin
+  that is the same without the fault, the reference takes the twin and refuses the body, and so do we (`Refuses...ByEachRuleAlone`).
+- A small body decoded again and again is learnt by heart by the branch predictor, and a change may look worse there that is better on bodies met once. Small bodies are measured in sets of 64.
+- The lab gives a process's cycle counters to root alone. While the others work, two copies of one library differed by up to 10% in their least time and by up to 6% in cycles, in instructions not at all.
+- .NET does not run under Intel's SDE. So on the lab the loops with BMI2 and AVX2 are held by `tests/native/tiers` and by the fuzzers' replays under it; on CI's processors by the test classes, too.
+
 **C5, content codings in the handler** (2026-12-24 and 25, branch `c5-h-codecs`: 1bb147d6 and what follows it). How a body is decoded is the library's part's section; this one is what the handler does with the decoder, and the
 guide's "Content codings" what a program sees of it.
 
@@ -13253,7 +13339,8 @@ last answer kept, and why the last sending failed. A redirect's next hop gets a 
   program read them. A handler without credentials passes null and pays for nothing.
 - **What a hop holds is not a value but what makes one** (`AuthorizationValue`): Basic's is the program's credentials object, Digest's a session with the request's method and target, NTLM's a message. It writes itself into the head at each sending, and the head's buffer is wiped
   once the library has read it: so the password is in the clear for the length of one call, where a value kept in the hop was for as long as the server took to answer. And in memory that is never moved: the garbage collector had left dozens of copies of Basic's value
-  behind (`HttpClientCredentialsMemoryTests` searches the whole process for every form of a password; its first run is why this is so). A Digest session is native memory, counted by its holders, wiped by the last.
+  behind (`HttpClientCredentialsMemoryTests` searches the whole process for every form of a password; its first run is why this is so). The search looks for the last half of each form, for that is what a freed chunk and a stack's old frame keep. A Digest session is native memory, counted
+  by its holders, wiped by the last.
 - **A kept connection is an object** (`KeptConnection`), whichever engine made it: for the workers the library's number, for the blocking engine a client that is not given back to its pool. It names the origin it was made for, since an origin's later requests may
   be routed elsewhere. It is used once: taken by the sending that names it, or given back, or closed. Closed is what it is wherever the server may be waiting for something that will not come, or did not prove who it is; the next request there would be a stranger in the middle
   of a conversation, or would take that server's word for granted.
@@ -13275,7 +13362,8 @@ path for Basic, as with .NET's handler, the longest that its domain names for Di
 every change of place, for as long as anybody read it.
 
 *A CONNECT* is dialled by the engine, on its own thread and for several requests at once, so the same rules stand there taken apart (`TunnelAuthentication`): asked before each CONNECT, told when a dial is over, with a dial's state kept by its last question's
-number in between. Either end may come first: an answer still being computed for a dial that is over finds that out and puts everything away.
+number in between. Either end may come first: an answer still being computed for a dial that is over finds that out and puts everything away. A refusal that has nothing to do with who asks, a 502 for an origin that the proxy cannot reach, is told as a
+question too, though nothing is said to it: at first it was not, so the end named a question nobody had heard of, and each such dial stayed for as long as the handler (`KeepsNothingOfADialThatIsRefusedForGood`).
 
 *Weighed:*
 
@@ -13321,6 +13409,8 @@ number in between. Either end may come first: an answer still being computed for
 - **.NET 10's own SPNEGO** (`System.Net.Security.UseManagedNtlm`) comes to NTLM only without gss-ntlmssp - with it, a user whom Kerberos does not know ends it with `UnknownCredentials` -, and to Kerberos only with it: without, NTLM is all it offers, though a ticket is there.
 - **.NET 10's NTLM keeps the array it returned** as its first message and hashes it into the last (the MIC): whoever wipes that array breaks the conversation. And it reads past the end of a token that is cut short.
 - **mod_auth_gssapi 1.6.4 with gss-ntlmssp** leaves the MIC out of SPNEGO's last word, which GSS-API's own client then refuses, whoever's handler carries it.
+- **ICU counts a composed text by composing it.** `GetNormalizedLength`, asked how long a password will be in Unicode's form C, writes the whole of it into memory of ICU's own, which is freed as it is. No fault of ICU's, which knows nothing of passwords; but ours asked. With room for four times the
+  text, more than form D ever takes, it works in place (`SecretText`).
 
 *Proof.* .NET's own cases (v10.0.16: `HttpClientHandlerTest.Authentication.cs`, `NtAuthTests*.cs`, `.BasicAuth.cs`, and what `SocketsHttpHandlerTest.cs`, `PostScenarioTest.cs` and `RemoteServer.cs` ask of credentials) were gone through one by one and became cases of these tests, but for those that
 take Windows or somebody's server on the internet. The judges are written from the documents and share nothing with either handler: `CredentialCheck` and `DigestGuard` (RFC 7616: each count of a nonce once, an old nonce told from an unknown one), `NtlmGuard` ([MS-NLMP]: the proof, the
@@ -13417,7 +13507,9 @@ make one, through a type that .NET keeps to itself.
 - **Where a request goes is chosen once for each place** (`RequestHop.Place`), however often credentials send it there: a connection that waits for the next message of NTLM's or Negotiate's is found on its own way alone, and an `IWebProxy` asked again may say something
   else. .NET's asks once for a place, too.
 - **A 407 comes in two places.** A proxy that reads the request answers it with one, and `ProxyAuthentication.SendAsync` sends it again, inside the loop that answers a server's 401: both write what they have to say on the request's hop, each in a field of its own. One that is
-  asked for a tunnel refuses the CONNECT, which no request ever sees, and `on_tunnel` asks. What the proxy took is kept for both together, by the proxy's address.
+  asked for a tunnel refuses the CONNECT, which no request ever sees, and `on_tunnel` asks. What the proxy took is kept for both together, by the proxy's address. It is as good as the password, so it goes with the handler: `Dispose` wipes it (until 8b7561f8 a Digest session with a proxy outlived its handler;
+  `LeavesNoPasswordBehind` looks for the octets in the whole process' memory). A SOCKS proxy's user and password are in the library's upstream, which says them at each connection: they are there for the handler's life, and are wiped as it is freed. (.NET's strings of a
+  password, the program's own `NetworkCredential` first, nobody can wipe.)
 - **The engine** (`WorkersEngine.Tunnels.cs`) makes one upstream for each way. A proxy with credentials gets `on_tunnel`, whose context is the engine by a weak handle: nothing of a proxy keeps a handler alive that its program forgot. A dial's first question is answered inside the
   call where the answer is there at once; a refusal's is copied and asked on .NET's pool, without the flow of whoever sent the last request, for a program's credentials may take their time. The end of a dial that asked goes to whoever answered it (`ProxyAuthentication.TunnelOver`),
   on the worker: it lets go of what was kept for the dial, and may refuse an open tunnel whose proxy did not prove itself. A judge that throws has refused it. Answers are given until the last worker has ended, not until the handler is disposed: a request on its way may finish
@@ -13438,6 +13530,21 @@ OpenSSH 10.0p2's `ssh -D` in SOCKS 4, 4a and 5; behind them nginx 1.26.3 and htt
 - **tinyproxy closes with a refusal, and does not read on:** the reset may overtake the 407. .NET's other three failures are of requests that tinyproxy reads: an answer that ended too soon, twice, and a content whose connection broke.
 - **Squid's own NTLM helper, `ntlm_fake_auth`,** sends a challenge whose target name lies outside of the message. Ours takes that for no challenge and hands the 407 on; .NET's own NTLM throws `ArgumentOutOfRangeException` out of the request.
 
+**What it costs,** counted (`httpclient.sh` with COUNT=on: the client's own instructions a request, one core of the lab's Xeon E5-2690 v2, HTTP/1.1, the code of 9c105067; `benchmarks/results/2026-12-25-0406-httpclient.md`):
+
+| A request | .NET's handler | Ours | Ours before the proxies |
+|---|---:|---:|---:|
+| without a proxy | 17,137 | 19,597 | 18,710 |
+| that an HTTP proxy reads | 18,090 | 20,471 | |
+| over https, in a tunnel that is kept | 39,630 | 23,405 | |
+| over https, with a connection of its own, directly | 10,045,000 | 3,977,000 | 3,947,000 |
+| the same, by CONNECT through squid | 8,507,000 | 3,951,000 | |
+| the same, through microsocks in SOCKS 5 | 9,508,000 | 3,955,000 | |
+
+- **A request that needs no proxy paid 890 for the question,** most of it one more asynchronous method between the stage and the address's lookup.
+- **A tunnel costs nothing that shows beside the TLS handshake behind it:** what a CONNECT adds is one write and one read. .NET's handler takes 2.2 to 2.5 times as many instructions for a connection, whatever leads there.
+- By the clock of that busy machine ours took less of the CPU in every round: 1.1 to 1.7 times less for a request that a proxy reads, 2.5 to 2.8 in a kept tunnel, 2.2 to 2.9 for a connection through one.
+
 What a program catches, held to .NET's handler case by case (`HttpClientProxyTests`, `HttpClientSocksTests`, `HttpClientProxyAuthenticationTests`):
 
 | What failed | `HttpRequestError` | Inside |
@@ -13449,6 +13556,7 @@ What a program catches, held to .NET's handler case by case (`HttpClientProxyTes
 | the proxy's name; the proxy not there | `NameResolutionError`; `ConnectionError` | `SocketException` |
 | the proxy's TLS | `SecureConnectionError` | `AuthenticationException` |
 | CONNECT not answered, or in no HTTP | `ResponseEnded`; `InvalidResponse` | `HttpIOException` |
+| no way was open within `ConnectTimeout`, which holds for the whole of it | none: a `TaskCanceledException` | `TimeoutException` |
 | what goes on in the open tunnel | as without a proxy; the message names the way | |
 
 **Where it departs from .NET's handler,** each with the test that holds both to their text:

@@ -105,11 +105,25 @@ and every request that carried one, wherever it ended. Whether a value may be a 
 once. [Two checks](../../proof/constant-time.md) hold this: valgrind follows the secrets through whole dials, and `tests/native/leftovers` looks for them in
 all the memory the process has once an upstream is gone.
 
-## What it costs without a proxy
+## What it costs
 
-Every dial and every post looks once whether there is a proxy, and a TLS connection once at each read and write. Counted in instructions on 2026-12-24, before
-and after: a request on an open HTTP/1.1 connection 3,346 and 3,357, over TLS 6,640 and 6,666; an HTTP/2 one 8,107 and 8,131, over TLS 11,111 and 11,139; a dial 4,774
-and 4,789.
+Counted on 2026-12-25 in the client's own instructions a request, on a Xeon E5-2690 v2 (`benchmarks/upstream/cost.sh`):
+
+| A request on an open connection | without a proxy | through one |
+|---|---:|---:|
+| HTTP/1.1, a proxy that reads the requests | 2,965 | 3,040 |
+| HTTP/1.1, a tunnel | 2,965 | 2,955 |
+| HTTP/1.1 over TLS, a tunnel | 6,076 | 6,079 |
+| The same, and TLS to the proxy too | 6,076 | 9,304 |
+| HTTP/2 over TLS, 32 at once, a tunnel | 6,399 | 6,399 |
+
+**An open tunnel costs a request nothing:** the connection is what a connection to the origin is. TLS to the proxy costs what a TLS layer costs, for everything
+is sealed and opened twice. A dial takes 4,672 instructions without a proxy, 5,966 with a CONNECT and 7,494 with SOCKS 5's three messages; over TLS, whose handshake is
+three million, neither shows. What a caller feels of a tunnel is its way: one wait for the proxy with CONNECT, one with SOCKS 4, two with SOCKS 5 and three where
+it asks for a user name.
+
+**Who has no proxy** pays 7 to 39 instructions a request, at most eight in a thousand: each post and each dial looks once whether there is one, and a TLS connection
+at each read and write.
 
 ## Not built
 

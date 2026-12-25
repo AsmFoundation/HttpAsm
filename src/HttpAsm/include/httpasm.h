@@ -6348,7 +6348,8 @@ int httpasm_decoder_init(httpasm_decoder *d, size_t room, uint32_t coding);
 
 /* Decodes what io->in has into the room at io->out, as far as both go, moves both on and answers why
  * it stopped (HTTPASM_DECODER_*), or -HTTPASM_ERROR_CODING_* for a broken body: then every octet
- * before the fault was given out, however the input was cut, and every later call answers so again.
+ * before the fault was given out (of zstd, every block before the broken one), however the input was
+ * cut, and every later call answers so again.
  * What is taken:
  *   gzip     members back to back, each with its optional fields, the header's CRC-16 and the
  *            content's CRC-32 and length checked. Octets behind a member that do not begin another
@@ -10392,7 +10393,7 @@ typedef int (*httpasm_upstream_tunnel_fn)(void *context, httpasm_upstream *upstr
  * name too, but for the two TLS ones, which are kept as they are and must outlive the upstream. Zero what a kind does
  * not have: create refuses it (-EINVAL), as it refuses an origin, a field or a value that no request may have.
  * What a request hears when the way fails has HTTPASM_ERROR_PROXY in it (its block above has every code in words): nothing of it
- * went to the origin. connect_timeout_ms covers the whole way, from the connect to the end of the origin's TLS
+ * was sent on that way. connect_timeout_ms covers the whole way, from the connect to the end of the origin's TLS
  * handshake. A proxy that is not reached, or closes, or is silent, is a failed dial (HTTPASM_UPSTREAM_FAIL_FAST, or
  * the member rests); one that refuses fails the requests that wait for the tunnel, for another connection would
  * hear the same.

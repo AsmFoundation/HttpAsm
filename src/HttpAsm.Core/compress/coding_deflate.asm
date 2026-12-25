@@ -300,7 +300,8 @@ section .text align=64
 
 ; CDF_REFILL: (BMI2) 56 bits or more counted in rbx, from the 8 octets at r14: one load, whatever is left
 ; (Fabian Giesen's "Reading bits in far too many ways", its branchless refill, and libdeflate's). r8d = 56.
-; Clobbers rdx.
+; Clobbers rdx. (With 48 in r8d it would count two octets less at times, and decode the same: r14 moves on by
+; what is counted, whatever that is, and a symbol takes 48 bits at the most.)
 %macro CDF_REFILL 0
     shlx    rdx, [r14], rbp
     or      rbx, rdx
