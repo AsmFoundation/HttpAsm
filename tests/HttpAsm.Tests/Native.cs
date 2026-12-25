@@ -3659,6 +3659,14 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_drain")]
     internal static partial int UpstreamDrain(nint server, nint stream, nuint max, uint timeoutMs);
 
+    /// <summary>const httpasm_field *httpasm_upstream_trailers(stream, uint32_t *count) (C5): the trailer fields behind a streamed body, inside on_body's
+    /// call with status 1; nowhere else is the stream still there to ask.</summary>
+    /// <param name="stream">The stream head() gave; 0: none.</param>
+    /// <param name="count">How many come back, or null.</param>
+    /// <returns>The records, valid until on_body returns; null: none.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_trailers")]
+    internal static partial HttpField* UpstreamTrailers(nint stream, uint* count);
+
     /// <summary>int httpasm_upstream_post_upload(server, upstream, request, length, flags, head, on_body, on_sent, context,
     /// stream) (C2: the owner's pick of 2026-12-18, "The rest of C2"): a post whose body follows it in pieces
     /// (<see cref="UpstreamSend"/>), framed by its length or chunked (<see cref="UploadAbi.LengthUnknown"/>); *stream

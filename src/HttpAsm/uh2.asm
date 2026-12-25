@@ -3145,8 +3145,8 @@ uh2_gather:
 ;   - after the final head, trailers (httpasm_h2_trailers), which must end the stream (8.1: else malformed, -EPROTO);
 ;     then the answer is whole.
 ;   (C3a step 2) A final head that does not end its stream: a streamed post's goes to head() now (uh2_stream_head: its
-;   body streams, not bounded by max_response), and its trailers are checked but not delivered - their END_STREAM is
-;   the body's end, to its reader (uh2_deliver) -; an answer held whole whose body may pass its stream's window (no
+;   body streams, not bounded by max_response), and its trailers' END_STREAM is the body's end, to its reader (uh2_deliver),
+;   who may ask for them then ((C5) httpasm_upstream_trailers) -; an answer held whole whose body may pass its stream's window (no
 ;   content-length, or a longer one) gets it raised to UH2_WHOLE_WINDOW in one WINDOW_UPDATE.
 ;   (C3b) A stream holding its content for the server's 100 (UH2S_EXPECT): a 100 releases it (uh2_continue), a final
 ;   head first refuses it (uh2_refuse: the content never goes), other interim answers leave it held.
@@ -3312,19 +3312,17 @@ uh2_section:
     call    httpasm_h2_trailers
     test    eax, eax
     jnz     .malformed_block
-    test    dword [r13 + usend.stream], UST_HEAD
-    jnz     .stream_trailers                ; (step 2) a streamed body's
     mov     [r13 + usend.h2_trailers], r14
     mov     [r13 + usend.h2_trailer_count], r15d
+    test    dword [r13 + usend.stream], UST_HEAD
+    jnz     .stream_trailers                ; (step 2) a streamed body's
     mov     rdi, r13
     call    uh2_answer
     jmp     .out
 .stream_trailers:
-    ; (step 2) A streamed body's trailers are checked and not delivered (httpasm.h: as a chunked body's when it
-    ; streams); their END_STREAM is the body's end, to its reader with no octets (uh2_deliver: the content-length's
-    ; check first).
-    mov     rdi, r14
-    call    free wrt ..plt
+    ; (step 2) A streamed body's: their END_STREAM is the body's end, to its reader with no octets (uh2_deliver: the
+    ; content-length's check first). (C5) The section stays with the stream until its reader heard that end, however
+    ; late it comes for it, and goes with the stream's state whichever way that ends (uh2_release).
     mov     rdi, r13
     xor     esi, esi
     xor     edx, edx

@@ -2114,9 +2114,8 @@ public sealed unsafe class UpstreamH2Tests
     }
 
     /// <summary>
-    /// (C3a step 2) A streamed body's trailers end it: checked, not delivered (as a chunked body's when it streams), their
-    /// END_STREAM the body's end - status 1 with the octets held to a pulled read, or (pushed, paused when they came, with
-    /// nothing held) on its own at the resume.
+    /// (C3a step 2) A streamed body's trailers end it, their END_STREAM the body's end - status 1 with the octets held to a pulled read, or (pushed, paused when they came, with
+    /// nothing held) on its own at the resume -, and (C5) are told with that.
     /// </summary>
     /// <param name="pull">Pulled reads, or pushed chunks.</param>
     [Theory]
@@ -2157,6 +2156,7 @@ public sealed unsafe class UpstreamH2Tests
             Assert.Equal(1, call.WaitEnd());
             Assert.Equal(body, call.Body);
             Assert.Equal(pull ? [(1000, 1)] : [(1000, 0), (0, 1)], call.Calls.Select(c => (c.Length, c.Status)));
+            Assert.Equal(["x-digest: abc"], call.Trailers);
             origin.AssertNoFailures();
         }
         finally

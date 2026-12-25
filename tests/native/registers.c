@@ -32,6 +32,7 @@
  * refusals, a request to a proxy that reads it, posted, on_tunnel's answer, and the release. Pinned connections' own (pin_calls): both unpins, and what
  * binds a token to a connection and to a certificate. The blocking client in two steps
  * (client_calls): made, opened in vain, cancelled, closed; and opened to a server whose answer to its TLS hello is no TLS.
+ * (M5's client, C5) The fields behind a streamed body (trailer_calls), asked for where they may be: inside on_body's last call, on the worker's own stack.
  *
  * Usage: registers
  * Exit status: 0 when every call kept every register; 1 with the failing calls listed.
@@ -774,6 +775,143 @@ static int client_calls(void)
     return failed;
 }
 
+/* trailing: one streamed answer with fields behind it, as its three sides share it: the origin's thread, the worker (head(), on_body) and whoever waits. */
+struct trailing {
+    int listener;
+    int failed;                                 /* the origin: its connection or a send failed */
+    httpasm_upstream_stream *stream;            /* head()'s, valid until on_body's last call returned */
+    int status;                                 /* on_body's last, or head()'s error */
+    int64_t fields, uncounted, none;            /* what the calls in there answered: with a count, without, for no stream */
+    uint64_t changed;                           /* the registers they did not keep, all of them together */
+    uint32_t count, nobodys;
+    uint8_t room[64];                           /* the body's */
+    sem_t head, done;
+};
+
+/* trailing_origin: the origin's thread: one connection taken, an answer's head sent, and once head() has that - so that the rest is a body on its way, whose
+ * reader asks for what came behind it - one chunk and two fields behind the last. The connection stays open: the caller closes it. Returns it, cast. */
+static void *trailing_origin(void *context)
+{
+    static const char head[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", rest[] = "4\r\nbody\r\n0\r\ngrpc-status: 0\r\nx-second: 2\r\n\r\n";
+    struct trailing *t = context;
+    char request[1024];
+    int s = accept(t->listener, NULL, NULL);
+    if (recv(s, request, sizeof request, 0) <= 0 || send(s, head, sizeof head - 1, MSG_NOSIGNAL) != (ssize_t)sizeof head - 1)
+        t->failed = 1;
+    while (sem_wait(&t->head) != 0)
+        ;
+    if (send(s, rest, sizeof rest - 1, MSG_NOSIGNAL) != (ssize_t)sizeof rest - 1)
+        t->failed = 1;
+    return (void *)(intptr_t)s;
+}
+
+/* trailing_head: head(): the stream for the read that follows, or an error for whoever waits. */
+static void trailing_head(void *context, httpasm_upstream_stream *stream, const httpasm_client_response *response, int error)
+{
+    struct trailing *t = context;
+    (void)response;
+    t->stream = stream;
+    t->status = error;
+    if (stream == NULL)
+        sem_post(&t->done);
+    sem_post(&t->head);                         /* for the origin's thread */
+    sem_post(&t->head);                         /* for trailer_calls */
+}
+
+/* trailing_body: on_body, on the worker: the body's end is where the fields may be asked for. Each call leaves its registers' bits in changed: judged by
+ * trailer_calls, for a check here would print from the worker. */
+static int trailing_body(void *context, const uint8_t *octets, size_t length, int status)
+{
+    struct trailing *t = context;
+    (void)octets;
+    (void)length;
+    if (status == 0)
+        return 0;
+    uint64_t changed = 0;
+    const uint64_t counted[KEPT_ARGS] = { (uint64_t)t->stream, (uint64_t)&t->count }, uncounted[KEPT_ARGS] = { (uint64_t)t->stream }, nobodys[KEPT_ARGS] = { 0, (uint64_t)&t->nobodys };
+    t->fields = kept_call((const void *)httpasm_upstream_trailers, counted, &changed);
+    t->changed |= changed;
+    t->uncounted = kept_call((const void *)httpasm_upstream_trailers, uncounted, &changed);
+    t->changed |= changed;
+    t->nobodys = 7;
+    t->none = kept_call((const void *)httpasm_upstream_trailers, nobodys, &changed);
+    t->changed |= changed;
+    t->status = status;
+    sem_post(&t->done);
+    return 0;
+}
+
+/* trailer_calls: (M5's client, C5) httpasm_upstream_trailers under kept_call at the end of a streamed answer: two fields, the same without a count, and none of
+ * no stream. Returns the failures. */
+static int trailer_calls(void)
+{
+    static struct trailing t;
+    struct sockaddr_in at = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t length = sizeof at;
+    httpasm_upstream_member member;
+    httpasm_upstream_options options;
+    httpasm_server_options server_options;
+    httpasm_request request;
+    pthread_t origin;
+    int error = 0;
+    memset(&member, 0, sizeof member);
+    memset(&options, 0, sizeof options);
+    memset(&server_options, 0, sizeof server_options);
+    memset(&request, 0, sizeof request);
+    sem_init(&t.head, 0, 0);
+    sem_init(&t.done, 0, 0);
+    t.listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (bind(t.listener, (struct sockaddr *)&at, sizeof at) != 0 || listen(t.listener, 1) != 0 || getsockname(t.listener, (struct sockaddr *)&at, &length) != 0
+        || pthread_create(&origin, NULL, trailing_origin, &t) != 0) {
+        printf("registers: FAILED: the trailers' origin did not start\n");
+        return 1;
+    }
+    member.address.family = AF_INET;
+    member.address.port = ntohs(at.sin_port);
+    member.address.address[0] = 127;
+    member.address.address[3] = 1;
+    options.members = &member;
+    options.member_count = 1;
+    options.flags = HTTPASM_UPSTREAM_FAIL_FAST;
+    server_options.flags = HTTPASM_SERVER_NO_LISTEN;
+    server_options.workers = 1;
+    request.method = (const uint8_t *)"GET";
+    request.method_length = 3;
+    request.target = (const uint8_t *)"/";
+    request.target_length = 1;
+    request.authority = (const uint8_t *)"127.0.0.1";
+    request.authority_length = 9;
+    httpasm_server *server = httpasm_server_create(&server_options, &error);
+    httpasm_upstream *upstream = httpasm_upstream_create(&options, &error);
+    if (server == NULL || upstream == NULL || httpasm_server_start(server) != 0) {
+        printf("registers: FAILED: the trailers' client did not start (%d)\n", error);
+        return 1;                               /* (the origin's thread goes with the process) */
+    }
+    int posted = httpasm_upstream_post_streamed(server, upstream, &request, NULL, 0, HTTPASM_UPSTREAM_STREAM_PULL, trailing_head, trailing_body, &t);
+    while (posted == 0 && sem_wait(&t.head) != 0)
+        ;
+    if (posted != 0) {                          /* (nobody connects, and no head() comes: the origin's thread goes on by this, and ends) */
+        shutdown(t.listener, SHUT_RDWR);
+        sem_post(&t.head);
+    }
+    if (posted == 0 && t.stream != NULL)
+        posted = httpasm_upstream_read(server, t.stream, t.room, sizeof t.room, HTTPASM_UPSTREAM_READ_FILL);
+    while (posted == 0 && sem_wait(&t.done) != 0)
+        ;
+    void *connection = NULL;
+    pthread_join(origin, &connection);
+    httpasm_server_stop(server);
+    httpasm_server_destroy(server);
+    httpasm_upstream_destroy(upstream);
+    close((int)(intptr_t)connection);
+    close(t.listener);
+    if (posted == 0 && !t.failed && t.status == 1 && t.fields != 0 && t.count == 2 && t.uncounted == t.fields && t.none == 0 && t.nobodys == 0 && t.changed == 0)
+        return 0;
+    printf("registers: FAILED: httpasm_upstream_trailers: posted %d, status %d, %u fields at %llx, uncounted %llx, of no stream %u at %llx, changed bits 0x%llx\n", posted, t.status, t.count,
+           (unsigned long long)t.fields, (unsigned long long)t.uncounted, t.nobodys, (unsigned long long)t.none, (unsigned long long)t.changed);
+    return 1;
+}
+
 int main(void)
 {
     static char uri[1024];
@@ -831,6 +969,7 @@ int main(void)
     failures += coding_calls();
     failures += tunnel_calls();
     failures += client_calls();
+    failures += trailer_calls();
 
     printf("registers: %s\n", failures == 0 ? "every call kept rbx, rbp, r12-r15, rsp and DF" : "FAILED");
     return failures == 0 ? 0 : 1;

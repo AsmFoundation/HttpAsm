@@ -688,10 +688,13 @@ align 32
 
 ; -----------------------------------------------------------------------------
 ; HA_REQUEST_TRAILERS name
-;   Assembles int name(httpasm_field *fields, uint32_t count): checks a request's trailer section (a second HEADERS
-;   block or frame, which ended the stream): no pseudo-field (RFC9113-8.1-2.4, RFC9114-4.3-3#3), names lower-case
-;   tokens, values valid (RFC 9113 8.2.1, RFC 9114 4.2). Flags each record HTTPASM_FIELD_FLAG_TRAILER and sets its id
-;   from its name. Returns 0, or -HTTPASM_ERROR_H2_PSEUDO, -FIELD_NAME, -FIELD_VALUE (malformed).
+;   Assembles int name(httpasm_field *fields, uint32_t count): checks a trailer section (a second HEADERS block or
+;   frame, which ended the stream), a request's or a response's: no pseudo-field (RFC9113-8.1-2.4, RFC9114-4.3-3#3), names
+;   lower-case tokens, values valid (RFC 9113 8.2.1, RFC 9114 4.2), and (M5's client, C5) no connection-specific field, TE only
+;   as "trailers": "any message containing" one is malformed (RFC9113-8.2.2-1#2, RFC9114-4.2-3#2), and a message's
+;   trailers are part of it - an HTTP/1.1 hop that writes them behind its last chunk would take them for its own. Flags each
+;   record HTTPASM_FIELD_FLAG_TRAILER and sets its id from its name. Returns 0, or -HTTPASM_ERROR_H2_PSEUDO, -FIELD_NAME,
+;   -FIELD_VALUE, -H2_CONNECTION_FIELD (malformed).
 ;   name  the function's global symbol (httpasm_h2_trailers, httpasm_h3_trailers).
 ;   Needs HA_REQUEST_RULES expanded before it in the same object.
 ; -----------------------------------------------------------------------------
@@ -724,9 +727,31 @@ align 16
     mov     esi, [r12 + httpasm_field.value_length]
     call    rq_value
     jnz     .bad_value
+    movzx   eax, word [r12 + httpasm_field.id]
+    cmp     eax, HA_FIELD_CONNECTION
+    je      .bad_connection
+    cmp     eax, HA_FIELD_KEEP_ALIVE
+    je      .bad_connection
+    cmp     eax, HA_FIELD_PROXY_CONNECTION
+    je      .bad_connection
+    cmp     eax, HA_FIELD_TRANSFER_ENCODING
+    je      .bad_connection
+    cmp     eax, HA_FIELD_UPGRADE
+    je      .bad_connection
+    cmp     eax, HA_FIELD_TE
+    je      .te
+.next:
     add     r12, httpasm_field_size
     dec     r13d
     jmp     .field
+.te:
+    lea     rdx, [rel s_trailers]
+    mov     cl, 8
+    call    rq_value_is
+    je      .next
+.bad_connection:
+    mov     eax, -HTTPASM_ERROR_H2_CONNECTION_FIELD
+    jmp     .out
 .ok:
     xor     eax, eax
     jmp     .out

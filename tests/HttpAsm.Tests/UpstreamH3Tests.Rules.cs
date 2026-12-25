@@ -108,7 +108,7 @@ public sealed unsafe partial class UpstreamH3Tests
     /// <summary>
     /// An answer cut anywhere: every octet in a datagram of its own - an interim 103, the final head, a frame of a reserved
     /// type, content in two DATA frames with an empty one between, trailers, the FIN alone -, taken whole and streamed: the
-    /// fields, the body and (whole) the trailers as sent, the interim head and the unknown frame dropped (RFC 9114 4.1, 9).
+    /// fields, the body and the trailers as sent, the interim head and the unknown frame dropped (RFC 9114 4.1, 9).
     /// </summary>
     /// <param name="stream">The answer streamed, or taken whole.</param>
     [Theory]
@@ -146,7 +146,8 @@ public sealed unsafe partial class UpstreamH3Tests
                 Assert.Equal((0, 200), (call.HeadError, call.Status));
                 Assert.Equal(1, call.ReadToEnd(100));
                 Assert.Equal([1, 2, 3, 4, 5], call.Body);
-                Assert.Empty(call.Failures);
+                Assert.Equal(1, call.WaitEnd());
+                Assert.Equal(["x-trailer: t"], call.Trailers);
                 return;
             }
 
