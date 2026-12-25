@@ -121,18 +121,18 @@ public sealed class HttpAsmClientOptions
     /// (C1) How long a connection may wait in the pool between requests before it is closed; default one minute, as
     /// .NET's <c>SocketsHttpHandler.PooledConnectionIdleTimeout</c>. <see cref="TimeSpan.Zero"/>: no connection is
     /// kept for another request (each request asks the server to close, <c>Connection: close</c>);
-    /// <see cref="Timeout.InfiniteTimeSpan"/>: kept until the server closes it or the handler is disposed.
+    /// <see cref="Timeout.InfiniteTimeSpan"/>, or anything past <see cref="int.MaxValue"/> milliseconds (24 days; <see cref="TimeSpan.MaxValue"/> is how programs write "never"): kept until the server closes it or the handler is disposed.
     /// </summary>
     /// <remarks>A connection the server closed while it idled is found closed before a request is sent on it (the
     /// request then goes on a new one), so a timeout longer than the server's own keep-alive costs a dial, never a
     /// request. (C4d) An HTTP/3 connection idles no longer than QUIC's idle timeout allows, the shorter of the server's and
     /// ours - which is this option's and a second, 30 seconds at least and ten minutes at most.</remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set to a negative span other than
-    /// <see cref="Timeout.InfiniteTimeSpan"/>, or past <see cref="int.MaxValue"/> milliseconds.</exception>
+    /// <see cref="Timeout.InfiniteTimeSpan"/>.</exception>
     public TimeSpan IdleTimeout
     {
         get => _idleTimeout;
-        set => _idleTimeout = Window(value);
+        set => _idleTimeout = PoolWindow(value);
     }
 
     private TimeSpan _idleTimeout = TimeSpan.FromMinutes(1);
@@ -140,16 +140,16 @@ public sealed class HttpAsmClientOptions
     /// <summary>
     /// (C1) How long a connection may be used from its dial: an older one is closed once its request is answered,
     /// never reused; default <see cref="Timeout.InfiniteTimeSpan"/>, as .NET's
-    /// <c>SocketsHttpHandler.PooledConnectionLifetime</c>. Set it to spread a long-lived client's requests over the
+    /// <c>SocketsHttpHandler.PooledConnectionLifetime</c>, and what anything past <see cref="int.MaxValue"/> milliseconds means too. Set it to spread a long-lived client's requests over the
     /// instances behind one address (a load balancer's), which a kept connection would otherwise never leave.
     /// <see cref="TimeSpan.Zero"/>: no connection is reused.
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">Set to a negative span other than
-    /// <see cref="Timeout.InfiniteTimeSpan"/>, or past <see cref="int.MaxValue"/> milliseconds.</exception>
+    /// <see cref="Timeout.InfiniteTimeSpan"/>.</exception>
     public TimeSpan ConnectionLifetime
     {
         get => _connectionLifetime;
-        set => _connectionLifetime = Window(value);
+        set => _connectionLifetime = PoolWindow(value);
     }
 
     private TimeSpan _connectionLifetime = Timeout.InfiniteTimeSpan;
@@ -283,7 +283,7 @@ public sealed class HttpAsmClientOptions
     /// <summary>
     /// (C3c) How long an HTTP/2 connection may stay silent - nothing at all read from it - before the workers engine
     /// sends a PING to learn whether it still lives; default <see cref="Timeout.InfiniteTimeSpan"/>, no pings, as
-    /// .NET's <c>SocketsHttpHandler.KeepAlivePingDelay</c>. A ping whose ACK does not come within
+    /// .NET's <c>SocketsHttpHandler.KeepAlivePingDelay</c>, and what anything past <see cref="int.MaxValue"/> milliseconds means too. A ping whose ACK does not come within
     /// <see cref="KeepAlivePingTimeout"/> breaks the connection, and <see cref="KeepAlivePingPolicy"/> says whether an
     /// idle connection pings too.
     /// </summary>
@@ -293,7 +293,7 @@ public sealed class HttpAsmClientOptions
     /// the server restarts the delay. HTTP/1.1 connections never ping.
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set below one second other than
-    /// <see cref="Timeout.InfiniteTimeSpan"/>, or past <see cref="int.MaxValue"/> milliseconds.</exception>
+    /// <see cref="Timeout.InfiniteTimeSpan"/>.</exception>
     public TimeSpan KeepAlivePingDelay
     {
         get => _keepAlivePingDelay;
@@ -305,7 +305,7 @@ public sealed class HttpAsmClientOptions
     /// <summary>
     /// (C3c) How long the workers engine waits for a keep-alive ping's ACK (<see cref="KeepAlivePingDelay"/>) before it
     /// takes the connection for broken; default 20 s, as .NET's <c>SocketsHttpHandler.KeepAlivePingTimeout</c>.
-    /// <see cref="Timeout.InfiniteTimeSpan"/>: about 49 days, the most the library's window holds - in practice the ACK
+    /// <see cref="Timeout.InfiniteTimeSpan"/>, or anything past <see cref="int.MaxValue"/> milliseconds: about 49 days, the most the library's window holds - in practice the ACK
     /// is awaited without end, and no other ping goes meanwhile.
     /// </summary>
     /// <remarks>
@@ -318,7 +318,7 @@ public sealed class HttpAsmClientOptions
     /// ended before the ACK still breaks when it does not come.
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set below one second other than
-    /// <see cref="Timeout.InfiniteTimeSpan"/>, or past <see cref="int.MaxValue"/> milliseconds.</exception>
+    /// <see cref="Timeout.InfiniteTimeSpan"/>.</exception>
     public TimeSpan KeepAlivePingTimeout
     {
         get => _keepAlivePingTimeout;
@@ -539,15 +539,32 @@ public sealed class HttpAsmClientOptions
     public ICredentials? DefaultProxyCredentials { get; set; }
 
     /// <summary>(C3c) A keep-alive ping's window checked as .NET's handler checks its own - at least one second, or
-    /// infinite - and within what the library's millisecond fields hold.</summary>
+    /// infinite. (C5: one that is longer than the library's millisecond fields hold is <see cref="IsEndless"/>; it was refused until 2026-12-25.)</summary>
     /// <param name="value">The span.</param>
     /// <returns><paramref name="value"/>.</returns>
-    /// <exception cref="ArgumentOutOfRangeException">Below one second other than infinite, or past
-    /// <see cref="int.MaxValue"/> milliseconds.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Below one second other than infinite.</exception>
     private static TimeSpan PingWindow(TimeSpan value) =>
-        value == Timeout.InfiniteTimeSpan || (value >= TimeSpan.FromSeconds(1) && value.TotalMilliseconds <= int.MaxValue)
+        value == Timeout.InfiniteTimeSpan || value >= TimeSpan.FromSeconds(1)
             ? value
             : throw new ArgumentOutOfRangeException(nameof(value), value, "at least one second, or Timeout.InfiniteTimeSpan");
+
+    /// <summary>(C1) One of the pool's two windows checked as .NET's handler checks them: zero, infinite, or any positive span. (C5: one that is longer than the library's millisecond fields hold is <see cref="IsEndless"/>; it was refused until
+    /// 2026-12-25.)</summary>
+    /// <param name="value">The span.</param>
+    /// <returns><paramref name="value"/>.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">Negative other than infinite.</exception>
+    private static TimeSpan PoolWindow(TimeSpan value) =>
+        value == Timeout.InfiniteTimeSpan || value >= TimeSpan.Zero
+            ? value
+            : throw new ArgumentOutOfRangeException(nameof(value), value, "zero, positive, or Timeout.InfiniteTimeSpan");
+
+    /// <summary>
+    /// (C5) Whether a window has no end that anybody would live to see: it is infinite, or longer than <see cref="int.MaxValue"/> milliseconds, 24 days, which is as far as .NET counts a wait and half of what the library's fields hold.
+    /// <see cref="TimeSpan.MaxValue"/> is how many programs write "never"; .NET's handler takes it for the pool's windows and the pings' (its other three it bounds as <see cref="Window"/> does), and so an engine reads it as infinite there.
+    /// </summary>
+    /// <param name="window">The option's value.</param>
+    /// <returns>True: the engine uses what the library's field has for "none".</returns>
+    internal static bool IsEndless(TimeSpan window) => window == Timeout.InfiniteTimeSpan || window.TotalMilliseconds > int.MaxValue;
 
     /// <summary>(C1) A window option's value checked: zero, infinite, or a positive span the library's millisecond
     /// fields hold.</summary>

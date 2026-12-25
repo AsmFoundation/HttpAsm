@@ -94,6 +94,11 @@ held the request, a thread of the pool and one of the origin's connections. Both
 - A content of no octets goes with its length, whatever the method (an empty `StringContent` with a DELETE), and a request without content says `Content-Length: 0` where HTTP itself does not define its method
   (`PROPFIND`, `QUERY`, one of the program's own): a server that wants a length answers 411 to one without. It had been said of POST, PUT and PATCH alone. In the C ABI a caller says so with
   `HTTPASM_REQUEST_CONTENT_LENGTH` in the request's flags, to `httpasm_client_send` and to the upstream's posts.
+- A method that HTTP knows goes out in capital letters, however a program wrote it: `new HttpMethod("post")` had gone out as `post`, which a server answers with 405 or 501. A Digest answer signs what goes out.
+- A request of a version that is none of HTTP's is a `NotSupportedException` before anything else is looked at (it had gone out as the next version below), and `TransferEncodingChunked` without a content is an
+  `HttpRequestException` (it had gone out without the field).
+- `IdleTimeout`, `ConnectionLifetime`, `KeepAlivePingDelay` and `KeepAlivePingTimeout` take spans of any length, and one of more than 24 days has no end: `TimeSpan.MaxValue`, which programs write for "never", had been
+  refused.
 - What a request's content throws while it writes itself comes out as it was thrown, but for an `IOException` and an `InvalidOperationException`, which stand inside an `HttpRequestException`. The workers engine had put
   everything into one, so a program's own exception was not caught where it had been. Not released yet.
 

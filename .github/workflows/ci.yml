@@ -379,6 +379,16 @@ jobs:
           HTTPASM_MANAGED_NTLM: "1"
         run: bash tests/interop/proxies/run.sh
 
+      - name: The cases' logs, when one failed
+        # A failing case prints the first few hundred octets of what it said; its file has the rest, and the machine is gone in a minute
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: interop-logs
+          path: ~/.cache/httpasm/interop/logs
+          if-no-files-found: ignore
+          retention-days: 3
+
   # The coverage gate, in two: every test against the marked build, each part's marks on a machine of its own, and the
   # job that judges them together.
   coverage:

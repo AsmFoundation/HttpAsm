@@ -9,14 +9,17 @@ This file is the single plan: the decisions, the architecture and the milestones
 decisions are made. Evidence (measurements, test reports) lives next to the code that produced
 it.
 
-**Status (2026-12-11):** in development. M1 is complete, and so are phase H (M1's code hardened
+**Status (2026-12-25):** in development. M1 is complete, and so are phase H (M1's code hardened
 and accelerated), M2 (crypto and TLS 1.3: the engine both ways, HTTPS on both backends, and
 its proof - the registry gate, RFC 8448's traces, BoGo, tlsfuzzer, interop, the fuzzing
 campaign, the benchmarks against OpenSSL, nginx and h2o), M3 (TLS 1.2 and certificates) and M4
 (QUIC, HTTP/3, QPACK and server push, and its proof - the registry gate, h3spec, the QUIC interop
 runner in both roles, browsers and curl over HTTP/3, the fuzzing campaign, the benchmarks against
-nginx, h2o, quiche, ngtcp2, OpenSSL and msquic; section 7). By the owner's order the work pauses
-after M4, as it did after M3. The ASP.NET Core server that
+nginx, h2o, quiche, ngtcp2, OpenSSL and msquic; section 7). M5, the .NET interfaces, is under way
+since 2026-12-12, the client first (the owner: "All of M5 here, client first"): `HttpAsmHandler`, the
+handler under .NET's `HttpClient`, speaks HTTP/1.1, HTTP/2 and HTTP/3 (C0 to C4, 2026-12-24) and does what
+lies above the wire - redirects, cookies, credentials, content codings, proxies (C5, on `main` since
+2026-12-25, its proofs being finished); C6, parity with .NET's own handler, is next. The ASP.NET Core server that
 replaces Kestrel (`HttpAsm.AspNetCore.Kestrel`, M5's server) has its P0 done (section 7, "M5's
 server, pulled forward"): built for whole bodies, measured on one core (Inlined and
 SinglethreadDecoupled's rings 2.7-3.2x cheaper than Kestrel on HTTP/1.1), the owner's pick kept.
@@ -27,7 +30,8 @@ Working on Linux x64:
   QUIC on request, on NICs with zero-copy), handlers that answer at once or later from any
   thread, server push on HTTP/2 and HTTP/3;
 - the client: one blocking HTTP/1.1 connection, or one HTTP/3 connection over QUIC with many
-  requests at once, sessions and 0-RTT;
+  requests at once, sessions and 0-RTT; and (M5) the upstream client, asynchronous inside the workers:
+  pools of HTTP/1.1, HTTP/2 and HTTP/3 connections, contents and answers in pieces, through proxies too;
 - TLS 1.3 (M2) on our own cryptography: the engine as server and client (sans-I/O: the
   caller's memory, random source and clock), HTTPS in the server on both backends and in the
   client, resumption and 0-RTT, post-handshake authentication, ECH, certificate compression,

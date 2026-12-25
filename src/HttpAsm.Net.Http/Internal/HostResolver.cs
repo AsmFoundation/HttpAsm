@@ -37,8 +37,8 @@ internal sealed class HostResolver(Func<string, CancellationToken, Task<IPAddres
     /// <summary>The clock.</summary>
     private readonly Func<long> _clock = clock ?? (static () => Environment.TickCount64);
 
-    /// <summary>Each name's address and when it stops being used (the clock's milliseconds).</summary>
-    private readonly ConcurrentDictionary<string, (IPAddress Address, long Until)> _names = new(StringComparer.Ordinal);
+    /// <summary>Each name's address and when it stops being used.</summary>
+    private readonly ConcurrentDictionary<string, KeptAddress> _names = new(StringComparer.Ordinal);
 
     /// <summary>A name's first IPv4 address, or its first IPv6 one when it has no IPv4 address: the kept one while it
     /// lasts, else a new lookup's (then kept).</summary>
@@ -47,11 +47,20 @@ internal sealed class HostResolver(Func<string, CancellationToken, Task<IPAddres
     /// <returns>The address.</returns>
     /// <exception cref="HttpRequestException">The name did not resolve, or resolved to no IPv4 or IPv6 address, or is longer than any name is.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
-    internal async ValueTask<IPAddress> ResolveAsync(string name, CancellationToken cancellationToken)
+    internal async ValueTask<IPAddress> ResolveAsync(string name, CancellationToken cancellationToken) =>
+        (await KeptAsync(name, cancellationToken).ConfigureAwait(false)).Address;
+
+    /// <summary>(C5) The same for a caller that makes something of the address and keeps that: as long as <see cref="Holds"/> says so of what this returns, a lookup would bring the same.</summary>
+    /// <param name="name">The host name (a URI's IdnHost: A-labels).</param>
+    /// <param name="cancellationToken">Cancels a lookup.</param>
+    /// <returns>The address, with the time it is kept for.</returns>
+    /// <exception cref="HttpRequestException">As <see cref="ResolveAsync"/>.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    internal async ValueTask<KeptAddress> KeptAsync(string name, CancellationToken cancellationToken)
     {
         var now = _clock();
-        if (_names.TryGetValue(name, out var kept) && now < kept.Until)
-            return kept.Address;
+        if (_names.TryGetValue(name, out var kept) && kept.Holds(now))
+            return kept;
         IPAddress[] addresses;
         try
         {
@@ -71,12 +80,47 @@ internal sealed class HostResolver(Func<string, CancellationToken, Task<IPAddres
         var address = addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork)
                       ?? addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetworkV6)
                       ?? throw new HttpRequestException(HttpRequestError.NameResolutionError, $"The name '{name}' resolved to no IPv4 or IPv6 address.");
-        _names[name] = (address, now + (long)Lifetime.TotalMilliseconds);
-        return address;
+        var found = new KeptAddress(address, now + (long)Lifetime.TotalMilliseconds);
+        // (Of two lookups at once the last one's answer is kept: what was made of the other's is over with it.)
+        _names.AddOrUpdate(name, found, (_, before) =>
+        {
+            before.End();
+            return found;
+        });
+        return found;
     }
+
+    /// <summary>(C5) Whether an address is still the one that requests go to: its minute is not over, and nobody forgot it.</summary>
+    /// <param name="kept">What <see cref="KeptAsync"/> returned.</param>
+    /// <returns>False: look the name up again.</returns>
+    internal bool Holds(KeptAddress kept) => kept.Holds(_clock());
 
     /// <summary>Forgets a name's address after a request to it failed: the next request looks it up again (a server
     /// that moved, a name whose address changed) instead of failing for the rest of the minute.</summary>
     /// <param name="name">The host name.</param>
-    internal void Forget(string name) => _names.TryRemove(name, out _);
+    internal void Forget(string name)
+    {
+        if (_names.TryRemove(name, out var kept))
+            kept.End();
+    }
+}
+
+/// <summary>(C5) An address that a name resolved to, and until when it is used.</summary>
+/// <param name="address">It.</param>
+/// <param name="until">When it stops being used, by the clock of its <see cref="HostResolver"/>, in milliseconds.</param>
+internal sealed class KeptAddress(IPAddress address, long until)
+{
+    /// <summary>When it stops being used; the beginning of time once it was forgotten.</summary>
+    private long _until = until;
+
+    /// <summary>The address.</summary>
+    internal IPAddress Address { get; } = address;
+
+    /// <summary>Whether it is used still.</summary>
+    /// <param name="now">The time, by the same clock.</param>
+    /// <returns>False once its time is over, or once it was forgotten (<see cref="End"/>).</returns>
+    internal bool Holds(long now) => now < Volatile.Read(ref _until);
+
+    /// <summary>Ends its time now, for everybody who has it: a request to it failed, or another lookup brought another one.</summary>
+    internal void End() => Volatile.Write(ref _until, long.MinValue);
 }
