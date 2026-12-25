@@ -586,6 +586,18 @@ public sealed class HttpClientStormTests : IDisposable
                     break;
                 }
 
+                if (random.Next(8) == 0)
+                {
+                    // Octet by octet, a flush behind each: some of them leave, and some stay for the next one that comes back.
+                    for (int left = Math.Min(octets.Length - at, random.Next(1, 300)); left > 0; left--)
+                    {
+                        await stream.WriteAsync(octets.AsMemory(at++, 1), Ends);
+                        await stream.FlushAsync(Ends);
+                    }
+
+                    continue;
+                }
+
                 int size = Math.Min(octets.Length - at, random.Next(1, 70_000));
                 if (random.Next(2) == 0)
                 {

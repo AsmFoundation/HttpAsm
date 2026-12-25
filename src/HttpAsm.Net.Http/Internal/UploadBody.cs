@@ -37,6 +37,11 @@ namespace HttpAsm.Net.Http.Internal;
 /// they may still: what fits its buffer, 4 KiB over HTTP/1.1 and 32 KiB over HTTP/2, stays there until a flush.) A content that runs through without waiting, or in less than that time, goes in as few hand-offs as before. Until 2026-12-25 what a content trickled out left a megabyte at a time.
 /// </para>
 /// <para>
+/// (C5) A flush hands over what was written so far, and never waits for the worker: with <see cref="FlushesOut"/> pieces out, what it would send stays in the piece being filled, takes along what is written next, and leaves as soon as one of those is back, behind which
+/// it would have had to wait in any case. So a content that flushes every few octets goes in as many hand-offs as the worker has turns for it, and its writer runs through. Until 2026-12-26 each flush was a hand-off of its own, and with the fifth the writer waited for the
+/// worker to come round: on a busy machine for its turn on a processor, for every four octets of one of .NET's own stress program's contents.
+/// </para>
+/// <para>
 /// Threads: the content writes from its own (one writer at a time, as for any stream, and (C5) held to it: <see cref="OneWriter"/>); the worker gives pieces back on
 /// its thread (<see cref="Returned"/>) and ends the upload with the request's final status (<see cref="End"/>). The gate
 /// serializes the sends with that end - no piece is sent after the upload's final status, the library's rule - and a
@@ -92,6 +97,9 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// <summary>The most pieces an upload has out at once, the one being filled among them: 4 MiB.</summary>
     internal const int Window = 4;
 
+    /// <summary>(C5) With so many pieces out a flush lends no other: the window's last place is that of the piece being filled, without which the writer would have to wait with its next octet.</summary>
+    internal const int FlushesOut = Window - 1;
+
     /// <summary>(C5) How long octets wait for others that go with them, or for the content's flush, and how long a head waits for the first of them, ms: more than a disk takes, so what is read from a file still goes as one, and less than anybody
     /// notices who talks.</summary>
     internal const int Patience = 20;
@@ -116,7 +124,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// native, and a cancel may come at any time.</summary>
     private readonly CancellationTokenSource _stop = new();
 
-    /// <summary>(C5) Sends what waited for <see cref="Patience"/> ms (<see cref="Late"/>); null for a content that never came back before it was through. Set once, by whoever called the content.</summary>
+    /// <summary>(C5) Sends what waited for <see cref="Patience"/> ms (<see cref="FlushBeside"/>); null for a content that never came back before it was through. Set once, by whoever called the content.</summary>
     private Timer? _late;
 
     /// <summary>The piece being filled, or null (the writer's alone).</summary>
@@ -127,6 +135,9 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
 
     /// <summary>Pieces lent and not back (under the gate).</summary>
     private int _out;
+
+    /// <summary>(C5) What was flushed stays in the piece being filled, for <see cref="FlushesOut"/> were out (under the gate): the next one that comes back sees to it (<see cref="Returned"/>). So whenever this is set, one is out.</summary>
+    private bool _stays;
 
     /// <summary>The upload's failure - a piece's status, or the request's end - or 0 while it is on its way.</summary>
     private int _status;
@@ -256,15 +267,16 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
         using (ExecutionContext.SuppressFlow())
             return Create();
 
-        Timer Create() => new(static upload => ((UploadBody)upload!).Late(), this, Patience, Timeout.Infinite);
+        Timer Create() => new(static upload => ((UploadBody)upload!).FlushBeside(), this, Patience, Timeout.Infinite);
     }
 
     /// <summary>(C5) The send was cancelled: the content's serialization with it, and whatever it waits for. On the caller's thread, as the token's own callbacks run.</summary>
     /// <exception cref="AggregateException">A callback of the program's own, registered with the content's token, threw.</exception>
     internal void Stop() => _stop.Cancel();
 
-    /// <summary>(C5) <see cref="Patience"/> is over: what the content wrote goes, or the head by itself, as if the content had flushed. On .NET's pool; whatever a write does meanwhile, it does this too as it leaves.</summary>
-    private void Late()
+    /// <summary>(C5) A flush by somebody other than the content, as if that had flushed: by the timer, on .NET's pool, once <see cref="Patience"/> is over, for what the content wrote or for the head by itself; by the worker, for what a flush left to the next piece that
+    /// came back. Whoever is at the stream meanwhile does it as it leaves, so it waits for nobody.</summary>
+    private void FlushBeside()
     {
         try
         {
@@ -295,15 +307,26 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     private void LeaveWrite()
     {
         while (_writer.LeaveWrite())
+            FlushOwed();
+    }
+
+    /// <summary>(C5) Whoever flushed leaves, and does the flush that somebody asked for meanwhile.</summary>
+    private void LeaveFlush()
+    {
+        while (_writer.LeaveFlush())
+            FlushOwed();
+    }
+
+    /// <summary>(C5) The flush that somebody else asked for, by whoever is at the stream.</summary>
+    private void FlushOwed()
+    {
+        try
         {
-            try
-            {
-                FlushHeld();
-            }
-            catch (Exception e) when (TellsOfAnEnd(e))
-            {
-                // The write itself went well, and whoever asked for the flush is gone: the next write hears that the request ended.
-            }
+            FlushHeld();
+        }
+        catch (Exception e) when (TellsOfAnEnd(e))
+        {
+            // What the caller itself did went well, and whoever asked for the flush is gone: the next write hears that the request ended.
         }
     }
 
@@ -604,8 +627,8 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
 
     /// <summary>A flush sends what was written: the piece being filled is lent now, partial (an interactive content's
-    /// octets leave when it says so, not when a piece fills) - the upload posted first when it was not. (C5) Before the first octet it sends the request's head by itself, as with .NET's handler: who flushes with nothing to say yet wants the server to hear of the
-    /// request, for it may speak first. gRPC's clients open every stream of messages so. (C5) Beside a write - a timer's flush - it is the writer who does it, as it leaves (<see cref="OneWriter"/>).</summary>
+    /// octets leave when it says so, not when a piece fills) - the upload posted first when it was not - or (C5), with <see cref="FlushesOut"/> pieces out, as soon as one of them is back. (C5) Before the first octet it sends the request's head by itself, as with .NET's handler: who flushes with nothing to say yet wants the server to hear of the
+    /// request, for it may speak first. gRPC's clients open every stream of messages so. (C5) Beside a write - a timer's flush, a worker's - it is the writer who does it, as it leaves (<see cref="OneWriter"/>).</summary>
     /// <exception cref="OperationCanceledException">The request ended, by a cancel or its answer's end (<see cref="Over"/>).</exception>
     /// <exception cref="IOException">The request ended, by a failure.</exception>
     public override void Flush()
@@ -618,18 +641,22 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
         }
         finally
         {
-            _writer.LeaveFlush();
+            LeaveFlush();
         }
     }
 
-    /// <summary>The flush itself, by whoever is at the stream: <see cref="Flush"/>, or a writer who leaves (<see cref="LeaveWrite"/>).</summary>
+    /// <summary>The flush itself, by whoever is at the stream: <see cref="Flush"/>, or whoever owes one as it leaves (<see cref="FlushOwed"/>).</summary>
     /// <exception cref="OperationCanceledException">The request ended, by a cancel or its answer's end (<see cref="Over"/>).</exception>
     /// <exception cref="IOException">The request ended, by a failure.</exception>
     private void FlushHeld()
     {
         if (_current is { Filled: > 0 })
         {
-            Lend(last: false);
+            bool stays;
+            lock (_gate)
+                stays = _stays = _out >= FlushesOut;                        // (C5: under the gate that Returned takes too: either this sees the place that a piece makes as it comes back, or that sees that something stayed)
+            if (!stays)
+                Lend(last: false);
             return;
         }
         int refused;
@@ -753,6 +780,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
         int refused;
         lock (_gate)
         {
+            _stays = false;                                                 // (C5: whatever stayed in this one goes now; what is written after it nobody has flushed)
             if (_ended || _status < 0 || _writerDone)
             {
                 refused = _status < 0 ? _status : Ecanceled;
@@ -789,14 +817,14 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     }
 
     /// <summary>on_sent, on the worker: a lent piece came back - to the pool, its slot freed (a waiting writer goes on) -
-    /// and a failure's status kept; the handle's reference goes with the last piece once the writer ended. Never
+    /// and a failure's status kept; (C5) what a flush left for want of a place goes in this one's; the handle's reference goes with the last piece once the writer ended. Never
     /// throws.</summary>
     /// <param name="native">The native piece given back.</param>
     /// <param name="status">0 sent, below 0 the upload's end without it.</param>
     internal unsafe void Returned(HttpAsmUploadPiece* native, int status)
     {
         UploadPiece? piece = null;
-        bool settle;
+        bool settle, goes;
         lock (_gate)
         {
             for (var i = 0; i < Window; i++)
@@ -813,6 +841,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
                 _status = status;
             WentBack |= status >= 0;
             settle = SettlesLocked();
+            goes = _stays && _out < FlushesOut && _status == 0 && !_ended;  // (over, it goes nowhere, and an exception would say so on this thread: the content's next write hears it)
         }
         if (piece is not null)
         {
@@ -825,6 +854,8 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
             engine.ReturnPiece(piece);
             _room.Release();
         }
+        if (goes)
+            FlushBeside();
         if (settle)
             owner.ReleaseHandle();
     }

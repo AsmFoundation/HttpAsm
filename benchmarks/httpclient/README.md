@@ -55,6 +55,7 @@ the owner's pick that day.
 | `mixed` (not by default) | `GET /bytes/1048576`, then seven `GET /bytes/128`, cycled | 8 | One large answer among small ones: whether a body buffer kept for the large answer, or given back and grown again, costs the small ones anything (C1's buffer study). |
 | `upload` (not by default) | `POST /sink` with 1 MiB | 4 | The request's side alone: httpasm-serve counts the octets and answers the count, which the bench checks; the cost is per uploaded octet (`HTTPCLIENT_BENCH_UPLOAD`). |
 | `small-upload` (not by default) | `POST /sink` with 1 KiB | 32 | An API's typical request body: where copying it costs little, whether sending it otherwise costs more; the cost is per request. |
+| `flushes`, `flushes-1` (not by default) | `POST /sink` with 1,000,000 octets in messages of 100, or 10,000 in messages of one, a flush behind each | 4 | What a message costs that is to be heard at once, as in a stream of gRPC's: per octet, so 100 times that for a message of 100. |
 | `upload-4k`, `upload-16k`, `upload-64k` (not by default) | `POST /sink` with 4, 16 or 64 KiB | 16 | The sizes between: where lending a body starts to cost less than copying it; the cost is per request. |
 
 Each kind's figures come with where its CPU went (`getrusage` around the window): how busy the one CPU was, the
