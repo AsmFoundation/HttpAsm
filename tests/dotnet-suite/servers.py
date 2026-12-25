@@ -8,11 +8,12 @@ These servers were written with one client in mind and rely on what it happens t
     Http3LoopbackConnection.cs  takes a client's SETTINGS for wrong when there is more than one setting in it. HttpAsm's has a second one, of the identifiers that are reserved so that a server learns to ignore what it does
                                 not know (RFC 9114, 7.2.4.1). The copy ignores those.
     Http2LoopbackConnection.cs  reads a request's fields without a table of the connection's own: a field that the client put into the table and names by its number (RFC 7541, 2.3.2) is out of its bounds. The copy has the table.
+    QPackTestDecoder.cs         reads a request's strings over HTTP/3 only where they are not in Huffman's code (RFC 9204, 4.1.2). The copy decodes them, with the decoder that the HTTP/2 server has.
     Http2LoopbackConnection.cs, Http3LoopbackStream.cs
                                 send an answer's field names as a test wrote them, "Set-Cookie". Over HTTP/2 and HTTP/3 a name has no upper-case letters, and an answer that has some is malformed (RFC 9113, 8.2.1; RFC 9114, 4.2):
                                 HttpAsm's client refuses it, .NET's takes it. The copies send lower case.
 
-The copies are what both handlers are tested with, so .NET's own goes through the same changes. Every text that is changed has to be in its file exactly as often as said here: a newer .NET that moved it stops the build and does not
+The copies are what both handlers are tested with, so .NET's own goes through the same changes. Three of its tests do not pass any more, and are compared with nothing: they look for an upper-case letter in a field's name over HTTP/2 or HTTP/3. Every text that is changed has to be in its file exactly as often as said here: a newer .NET that moved it stops the build and does not
 pass by unnoticed."""
 import os
 import sys
@@ -25,7 +26,37 @@ CHANGES = {
     'Http3LoopbackStream.cs': [
         ('QPackTestEncoder.EncodeHeader(buffer.AsSpan(bytesWritten), header.Name, header.Value,', 'QPackTestEncoder.EncodeHeader(buffer.AsSpan(bytesWritten), header.Name.ToLowerInvariant(), header.Value,', 1),
     ],
+    'QPackTestDecoder.cs': [
+        ('''            if (huffman)
+            {
+                throw new Exception("Huffman coding not yet supported.");
+            }
+
+            (int varIntLength, int stringLength) = DecodeInteger(buffer, prefixMask);
+''', '''            (int varIntLength, int stringLength) = DecodeInteger(buffer, prefixMask);
+            if (huffman)
+            {
+                // The shortest code has five bits, so twice the octets are room enough.
+                byte[] decoded = new byte[stringLength * 2];
+                int decodedLength = HuffmanDecoder.Decode(buffer.Slice(varIntLength, stringLength), decoded);
+                return (varIntLength + stringLength, Encoding.ASCII.GetString(decoded, 0, decodedLength));
+            }
+
+''', 1),
+    ],
     'Http2LoopbackConnection.cs': [
+        # A head that a test takes as a frame, without a look at its fields: they are read all the same, for the table.
+        ('''                Assert.Equal(FrameFlags.EndStream, frame.Flags & FrameFlags.EndStream);
+            }
+            return (HeadersFrame)frame;
+''', '''                Assert.Equal(FrameFlags.EndStream, frame.Flags & FrameFlags.EndStream);
+            }
+            for (int i = 0; i < ((HeadersFrame)frame).Data.Length;)
+            {
+                i += DecodeHeader(((HeadersFrame)frame).Data.Span.Slice(i)).bytesConsumed;
+            }
+            return (HeadersFrame)frame;
+''', 1),
         ('HPackEncoder.EncodeHeader(headerData.Name, headerData.Value,', 'HPackEncoder.EncodeHeader(headerData.Name.ToLowerInvariant(), headerData.Value,', 1),
         ('''        private static HttpHeaderData GetHeaderForIndex(int index)
         {

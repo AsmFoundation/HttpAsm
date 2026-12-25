@@ -41,6 +41,26 @@ library's now, and tests run .NET's handler beside this one. Where the two diffe
   bind a token to its TLS connection (RFC 5929).
 - **Upstreams behind a proxy:** an HTTP one, in the clear or over TLS, by CONNECT or in absolute-form, and SOCKS 4, 4a and 5; `httpasm_upstream_tunnel_authorize` answers a proxy that asks who is there. Not released yet.
 
+### Added: an answer's trailer fields, and gRPC over `HttpAsmHandler` (2026-12-25)
+
+- **`HttpResponseMessage.TrailingHeaders` holds the fields behind an answer's body** once a program has read the body to its end, over HTTP/1.1, HTTP/2 and HTTP/3. They had been left out. In the C ABI
+  `httpasm_upstream_trailers` tells them of a streamed body, inside `on_body`'s call with status 1; an answer that comes whole has them in its response, as before.
+- **gRPC's client for .NET** (`Grpc.Net.Client`) works over the handler, with calls that stream both ways: it says in the trailers, and nowhere else, whether a call succeeded.
+- **`TE: trailers` goes out** in a request, over HTTP/1.1 with the `TE` option in `Connection` that belongs to it (`httpasm_h1_write_request`, and every client over it). It had been refused. Any other `TE` asks for a transfer
+  coding that no reader here takes: the writer refuses it, and the handler leaves it out. Not released yet.
+
+### Fixed: a request's content and its answer waited for each other (2026-12-25)
+
+- **A content goes on beside its answer.** Over HTTP/2 and HTTP/3 a server may answer while it still reads. An answer's head had ended the request's content, so a server that sends back what it reads waited for the rest of it for
+  good. `SendAsync` completes at the head, as with .NET's handler, and .NET's own kinds of content are sent first, for a program disposes them once it has the answer.
+- **A flush sends the request's head,** though nothing is written yet: who flushes then wants the server to speak first. It had sent nothing, and both sides waited. Not released yet.
+
+### Changed: a trailer section that speaks of the connection is refused (2026-12-25)
+
+Over HTTP/2 and HTTP/3 a message with a connection-specific field (`Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`, `Upgrade`, a `TE` that is not `trailers`) is malformed wherever the field stands (RFC 9113
+8.2.2, RFC 9114 4.2). Behind the body it had been let in. `httpasm_h2_trailers` and `httpasm_h3_trailers` answer `-HTTPASM_ERROR_H2_CONNECTION_FIELD` now: the server answers such a request as any malformed one, and an answer with
+such a trailer fails. .NET's handler takes them. Not released yet.
+
 ### Added: a blocking client that another thread can stop (2026-12-24)
 
 A call of the blocking client over TCP ended when its server answered, closed, or let the client's own time limits pass; nothing else could end it. `httpasm_client_cancel`, called from any

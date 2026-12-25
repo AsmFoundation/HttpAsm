@@ -24,7 +24,7 @@
  * piece goes on. An answer that is not whole when its piece ended, and does not end within MESSAGE_MS, is ended by the origin's FIN.
  */
 #define _GNU_SOURCE                     /* accept4, strcasestr */
-#include "fuzz.h"
+#include "streamed.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -75,6 +75,7 @@ static struct call {
     _Atomic int released;                       /* that connection may be anybody's again: set before it is given back */
     _Atomic int closed;                         /* it may be nobody's: set before it is closed */
     _Atomic int came;                           /* how often it came to the origin */
+    httpasm_upstream_stream *stream;            /* a streamed answer's body on its way: the worker's alone */
 } calls[IDS];
 static sem_t event;                             /* a call ended, or the caller has no more to send */
 
@@ -321,15 +322,17 @@ static void head(void *context, httpasm_upstream_stream *stream, const httpasm_c
 {
     if (response != NULL)
         hears_head(context, response);
+    ((struct call *)context)->stream = stream;
     if (stream == NULL)
         ends(context, error);
 }
 
-/* body: a streamed answer's: its last call ends the request. */
+/* body: a streamed answer's: its last call ends the request, with the trailers that a chunked one may have, whose texts lie in the connection's input. */
 static int body(void *context, const uint8_t *octets, size_t length, int status)
 {
     (void)octets;
     (void)length;
+    take_trailers(((const struct call *)context)->stream, status, NULL);
     if (status != 0)
         ends(context, status == 1 ? 0 : status);
     return 0;

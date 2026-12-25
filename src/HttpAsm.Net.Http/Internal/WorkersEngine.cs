@@ -441,6 +441,13 @@ internal sealed partial class WorkersEngine : IClientEngine
         return await PostAsync(request, origin, hop, body.Memory, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>(C5) Whether a content is sent to its end before the program has the answer, though the server answered sooner: .NET's own kinds are, by its handler too (their HttpContent.AllowDuplex, which nobody else can read, is false). A program
+    /// disposes the file under a StreamContent once it has its answer, and a content that broke then would take the answer with it.</summary>
+    /// <param name="content">The content.</param>
+    /// <returns>True for those kinds and what derives from them; false for a content of a program's own, which may be written while the answer is read. Footgun, .NET's as well: a server that sends back a stream while it reads one, more than a window of it,
+    /// waits for its reader, whom a content of the first sort keeps waiting for the server.</returns>
+    private static bool IsSentFirst(HttpContent content) => content is ByteArrayContent or StreamContent or MultipartContent or ReadOnlyMemoryContent;
+
     /// <summary>
     /// (C2: the owner's pick of 2026-12-18, "The rest of C2": streamed uploads) Sends a request whose content streams
     /// as it writes itself: the content's own serialization writes into an <see cref="UploadBody"/>, which posts the
@@ -464,10 +471,11 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// <remarks>
     /// The request's GC handle has three references here: the send's (until its task completed and its token's
     /// registration is gone), the upload's (until its writer ended and every piece it lent came back: on_sent names
-    /// the context until then), and a streamed answer's (until its final status). The writer is never awaited after
-    /// the answer: a content stuck in its own code cannot hold the response back - its failure is observed, and its
-    /// later writes refused, once the request ended. (C5) Only the same content sent once more, as a redirect or a challenge
-    /// asks, waits for it: <see cref="s_writing"/>.
+    /// the context until then), and a streamed answer's (until its final status). A content of a program's own is never awaited after
+    /// the answer: stuck in its own code it cannot hold the response back - its failure is observed, and its
+    /// later writes refused, once the request ended - which, (C5) where the answer streams, is that body's end: over HTTP/2 and
+    /// HTTP/3 the content goes on beside it until then. .NET's own kinds are sent first (<see cref="IsSentFirst"/>), and the same
+    /// content sent once more, as a redirect or a challenge asks, waits for its last sending: <see cref="s_writing"/>.
     /// </remarks>
     private async Task<HttpResponseMessage> SendUploadAsync(HttpRequestMessage request, Origin origin, RequestHop? hop, HttpContent content,
         CancellationToken cancellationToken)
@@ -496,7 +504,21 @@ internal sealed partial class WorkersEngine : IClientEngine
         try
         {
             using (cancellationToken.UnsafeRegister(static state => ((Pending)state!).Cancel(), pending))
-                return await pending.Completion!.Task.ConfigureAwait(false);
+            {
+                var response = await pending.Completion!.Task.ConfigureAwait(false);
+                // (C5) A server over HTTP/2 or HTTP/3 may have answered while it still reads (an answer that came whole ended the content). Whoever wrote a content for that has the answer now.
+                if (!writing.IsCompleted && response.Content is StreamedContent && IsSentFirst(content))
+                {
+                    await writing.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                    if (upload.ContentFailure is not null || cancellationToken.IsCancellationRequested)
+                    {
+                        response.Dispose();
+                        Errors.ThrowIfCancelled(cancellationToken);
+                        await writing.ConfigureAwait(false);            // (the content's failure, which is told below)
+                    }
+                }
+                return response;
+            }
         }
         catch (Exception) when (upload.ContentFailure is { } failure && !cancellationToken.IsCancellationRequested)
         {
@@ -1250,8 +1272,9 @@ internal sealed partial class WorkersEngine : IClientEngine
                 if (pending.Hop is not null)
                     Keep(pending, pending.Hop, response);
             }
-            // (C2's uploads) The upload ends here: its last piece left (an answer), or it failed - no piece goes after.
-            pending.Upload?.End(stream == 0 ? error : 0);
+            // (C2's uploads) The upload ends here: its last piece left (an answer), or it failed - no piece goes after. (C5) But over HTTP/2 and HTTP/3 a server may answer while it still reads: beside an answer that streams
+            // the content goes on, until that body's final status (StreamedBody.Ended).
+            pending.Upload?.End(stream == 0 ? error : 0, goesOn: stream != 0);
             if (stream == 0)
             {
                 Answer(pending, response, error);
@@ -1262,7 +1285,10 @@ internal sealed partial class WorkersEngine : IClientEngine
             StreamedBody body = new PullBody(pending.Engine, stream, pending, length);
             pending.AddHandleReference();
             pending.Body = body;
-            pending.Completion?.TrySetResult(ResponseBuilder.Build(pending.Request, &response->Head, new StreamedContent(body), pending.Engine._cookies));
+            var content = new StreamedContent(body);
+            var answer = ResponseBuilder.Build(pending.Request, &response->Head, content, pending.Engine._cookies);
+            content.BelongsTo(answer);
+            pending.Completion?.TrySetResult(answer);
         }
         catch (Exception e)
         {
@@ -1369,7 +1395,10 @@ internal sealed partial class WorkersEngine : IClientEngine
             return;
         }
         var content = ResponseBuilder.Content(new ReadOnlySpan<byte>(response->Body, checked((int)response->BodyLength)));
-        pending.Completion?.TrySetResult(ResponseBuilder.Build(pending.Request, &response->Head, content, pending.Engine._cookies));
+        var answer = ResponseBuilder.Build(pending.Request, &response->Head, content, pending.Engine._cookies);
+        if (response->TrailerCount != 0)
+            Trailers.Add(answer, response->Trailers, response->TrailerCount);
+        pending.Completion?.TrySetResult(answer);
     }
 
     /// <summary>

@@ -20,6 +20,9 @@ ExpectContinueTrue_NoContent_StillSendsHeader	departure	a request without conten
 ResponseUnknownVersion1X_Success	departure	a server's HTTP/1.7 is HTTP/1.1 to the program (RFC 9110, 2.5)
 GetAsync_ReceiveInvalidSetCookieHeader_ValidCookiesAdded	departure	a cookie whose Expires cannot be read is kept for the session (RFC 6265, 5.2.1)
 RetryUntilLimitExceeded|GetAsyncOnNewConnection_RetryOnConnectionClosed	departure	a request goes again once, and only where its connection had answered another one before: a new connection that closes without a word is the answer
+SendMoreThanStreamLimitRequestsConcurrently_LastWaits	departure	a content writes its first octets while its request still waits for a connection or a stream
+Http2Connection_Should_(Not_)?Wrap_HttpContent	departure	a content that fails before it wrote anything ends its request before anything is dialled, and the test's server waits for a connection
+LargeUriAndHeaders_Works	departure	a field's name of ten million octets goes over HTTP/1.1 alone
 DisposeTargetStream_ThrowsObjectDisposedException	departure	a content may dispose the stream it writes to, as a StreamWriter around it does: the request goes on
 (ContentLength|SingleChunk|MultiChunk)ResponseStreamConformanceTests\.ArgumentValidation|ReadAsStreamAsync_(Empty|Handler).*WellBehavedResponseStream	departure	a content that came whole with its head is a stream over memory, which can seek, as the one of a buffered answer does with .NET's
 SocksProxyTest_.*\.TestExceptionalAsync	inside	the text of .NET's own SOCKS exceptions, word for word
