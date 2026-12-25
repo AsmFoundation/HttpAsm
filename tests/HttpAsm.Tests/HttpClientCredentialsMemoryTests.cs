@@ -43,6 +43,12 @@ public sealed class HttpClientCredentialsMemoryTests
         /// <summary>Each form's name, and where it lies in the block.</summary>
         private readonly List<(string Name, int At, int Length)> all = [];
 
+        /// <summary>What is looked for of a form: its last half, and 16 octets at least. Whoever freed the memory it lies in, or came back to the stack's part, wrote over its beginning, malloc over the first 16 or 32 octets of a chunk: for the whole form nobody would find
+        /// anything there, though all but a few characters of the password are.</summary>
+        /// <param name="length">The form's octets.</param>
+        /// <returns>How many of its last octets.</returns>
+        private static int Part(int length) => Math.Max(Math.Min(length, 16), length / 2);
+
         /// <summary>Octets of the forms' room in use.</summary>
         private int used;
 
@@ -177,12 +183,12 @@ public sealed class HttpClientCredentialsMemoryTests
             return parts;
         }
 
-        /// <summary>Looks for every form.</summary>
-        /// <returns>What was found: the form's name, and the kind of memory with the place in it. No part of a form.</returns>
+        /// <summary>Looks for every form, by its last half (<see cref="Part"/>).</summary>
+        /// <returns>What was found: the form's name, and the kind of memory with the place in it.</returns>
         public string[] Search()
         {
             var found = new List<string>();
-            int longest = all.Max(form => form.Length);
+            int longest = all.Max(form => Part(form.Length));
             using SafeFileHandle memory = File.OpenHandle("/proc/self/mem", FileMode.Open, FileAccess.Read, FileShare.ReadWrite),
                 pages = File.OpenHandle("/proc/self/pagemap", FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
             foreach (string line in File.ReadAllLines("/proc/self/maps"))
@@ -211,7 +217,7 @@ public sealed class HttpClientCredentialsMemoryTests
 
                         foreach ((string name, int start, int length) in all)
                         {
-                            var form = new ReadOnlySpan<byte>(block + start, length);
+                            var form = new ReadOnlySpan<byte>(block + start + length - Part(length), Part(length));
                             for (int from = 0, next; (next = new ReadOnlySpan<byte>(block + Room + from, read - from).IndexOf(form)) >= 0; from += next + 1)
                             {
                                 long place = at + from + next;
@@ -352,7 +358,7 @@ public sealed class HttpClientCredentialsMemoryTests
         public void Dispose() => listener.Dispose();
     }
 
-    /// <summary>The search that the next test believes: it finds each form in an array of .NET's, and none where there is none, before and after.</summary>
+    /// <summary>The search that the next test believes: it finds each form in an array of .NET's, a form whose beginning was written over too, and none where there is none, before and after.</summary>
     [Fact]
     public void FindsEachFormWhereItLies()
     {
@@ -368,6 +374,14 @@ public sealed class HttpClientCredentialsMemoryTests
 
         string[] found = forms.Search();
         Assert.All(names, name => Assert.Contains(found, place => place.StartsWith(name + " at ", StringComparison.Ordinal)));
+        // as malloc leaves a chunk that somebody freed (all but the hash, whose 16 octets are all there is of it)
+        for (int form = 0; form < names.Length; form++)
+        {
+            planted.AsSpan((256 * form) + 64, 16).Fill(0xA5);
+        }
+
+        found = forms.Search();
+        Assert.All(names.Where(name => name != "its hash"), name => Assert.Contains(found, place => place.StartsWith(name + " at ", StringComparison.Ordinal)));
         CryptographicOperations.ZeroMemory(planted);
         Assert.Equal([], forms.Search());
     }
@@ -573,8 +587,15 @@ public sealed class HttpClientCredentialsMemoryTests
     /// <param name="kept">With PreAuthenticate.</param>
     /// <returns>The test.</returns>
     /// <remarks>
+    /// <para>
     /// The median of fifteen rounds is the handler's. The rest is .NET's runtime, whose compiler takes the heap by the megabyte in the first rounds and gives it back as it likes, whichever handler runs. (Until 2026-12-25 the smallest of five rounds
     /// was judged, after two: on CI the compiler was at work in all five; and one large gift back would have hidden any leak.)
+    /// </para>
+    /// <para>
+    /// The heap is read once a round, at its end, and what a round added is the difference to the last one's end. Read before a round and again after it, it had grown by 23,000 octets each time on a busy machine, and by 100,000 under a tool that slows
+    /// malloc down, though after 4,500 conversations it stood where it had begun: the server here has a thread for each connection, and what the runtime keeps of a hundred that have ended it frees a moment after the round. The reading behind the round came before that
+    /// moment, the next one's first behind it.
+    /// </para>
     /// </remarks>
     [Theory]
     [InlineData(SideBySideHandler.Workers, "Digest", false)]
@@ -631,11 +652,13 @@ public sealed class HttpClientCredentialsMemoryTests
         for (int times = 0; times < 3 && usual >= Most; times++)
         {
             long[] grown = new long[15];
+            await Round();
+            long last = (long)Native.HeapInUse();
             for (int i = 0; i < grown.Length; i++)
             {
-                ulong before = Native.HeapInUse();
                 await Round();
-                grown[i] = (long)Native.HeapInUse() - (long)before;
+                long now = (long)Native.HeapInUse();
+                (grown[i], last) = (now - last, now);
             }
 
             Array.Sort(grown);
