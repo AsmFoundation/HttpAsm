@@ -322,6 +322,12 @@ jobs:
         # fails the run. (The tests and the fuzzers fetch theirs themselves; until 2026-12-24 the tests ran first, on the same machine.)
         run: bash tests/tools.sh
 
+      - name: OpenSSL 3.5.9, built here when no cache holds it (tests/interop/openssl/build.sh)
+        # Seven of the peers stand on it. A cache belongs to the branch that made it, or to main for every branch: the first run on main
+        # behind a change of tools.sh finds none, and this job, which had only looked for what the tests' machine had built, failed there
+        # with "OpenSSL 3.5.9 is not built" (2026-12-25, a commit that had passed on its own branch)
+        run: bash tests/interop/openssl/build.sh
+
       - name: Interop peers - the system's (GnuTLS, nginx, h2o, nghttp and nghttpd; ninja for BoringSSL's bssl; NSS's certutil for the browsers' HTTP/3; msquic for .NET's)
         # (installing nginx and h2o starts their services on ports 80 and 443; the cases run their
         # own instances on free ports; (M4 step 8) nghttp2-client's nghttp takes HTTP/2 pushes;
