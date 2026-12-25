@@ -16,6 +16,9 @@ using var client = new HttpClient(new HttpAsmHandler(options));
 | `null` | to its server directly, whatever they say |
 | An `IWebProxy` of your own | where it says; it is asked for every request, `IsBypassed`, then `GetProxy` |
 
+`SocketsHttpHandlerOptions` has .NET's two settings for it. There `UseProxy = false` goes directly, and a `Proxy` that is null means the
+machine's.
+
 Only the `Workers` engine, the default, goes through proxies. `Blocking` refuses a request that has one before it
 (`NotSupportedException`): it does not go around it.
 
@@ -41,13 +44,14 @@ The proxy's address says it:
 
 ## A proxy that asks
 
-The credentials are the proxy's own (`IWebProxy.Credentials`), or `DefaultProxyCredentials` where it has none. They are asked for with
-every request, so a new password is used from the next one on.
+The credentials are the proxy's own (`IWebProxy.Credentials`), or `DefaultProxyCredentials` where it has none. Which of the two is settled
+at the handler's first request. Footgun: another object put into the proxy's `Credentials` later is not seen, as with .NET's handler. A
+password that has to change while the handler runs belongs in a `CredentialCache`, whose entry can be taken out and put in anew.
 
-- **A SOCKS 5 proxy** is told the name and the password if it wants them, a SOCKS 4 one the name.
+- **A SOCKS 5 proxy** is told the name and the password if it wants them, a SOCKS 4 one the name. They are looked up with every request.
 - **An HTTP proxy that wants to know who asks (407)** is answered with Negotiate, NTLM, Digest or Basic, the strongest of those it
   offers that there are credentials for. They are looked up by the proxy's address, never by the server's. What it took once goes
-  with every later request and every later tunnel.
+  with every later request and every later tunnel, until the proxy refuses it, or the `CredentialCache` has it no more.
 - **A second refusal stands:** it is the answer of a request that the proxy reads, and the end of a tunnel.
 - **A request that the proxy reads is sent again with its content.** One whose content can be read only once fails there, unless the
   proxy took the credentials before, or the request has `ExpectContinue`. Set that for a content of more than 64 KiB too, where it may

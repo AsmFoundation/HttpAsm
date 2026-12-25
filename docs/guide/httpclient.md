@@ -87,8 +87,8 @@ A redirect is followed as .NET's handler follows it, up to 50 of them one after 
 - **Content goes again** (307, 308) from the same `HttpContent`. Footgun: one that can be read only once - a `StreamContent` over a
   network stream - fails the request there. Call `LoadIntoBufferAsync` on it first where a server may redirect it.
 
-Footgun: a field of your own goes wherever a redirect leads. An `X-Api-Key` in `DefaultRequestHeaders` is sent to whatever host a
-server names.
+Footgun: a field of your own goes wherever a redirect leads, and so does the content after 307 and 308. An `X-Api-Key` in
+`DefaultRequestHeaders` is sent to whatever host a server names.
 
 `MaxRedirects` sets the limit, and 0 follows none. Footgun: a server chooses where a redirect leads. A program that fetches addresses
 other people give it can be led to one inside its own network; there, follow each yourself once you have judged it:
@@ -279,7 +279,7 @@ using var client = new HttpClient(new HttpAsmHandler())
 ```
 
 `HttpResponseMessage.Version` is the answer's own: 3.0, 2.0, 1.1 or 1.0, whatever the request asked for. A request of version 1.0
-goes as one of 1.1 does, and any version that is not among these four is refused.
+goes as one of 1.1, and one of any other version than these four is refused.
 
 - **Over TLS** the server chooses between the protocols offered over TCP (ALPN): `h2` and `http/1.1` where HTTP/1.1 is allowed
   too, `h2` alone where it is not - and a server that cannot speak HTTP/2 then fails the request.
@@ -422,8 +422,8 @@ The handler copies the options when it is built: changing them afterwards change
   request takes the next connection, a POST too. A server that closes just as the request comes is another matter: it may
   have acted on it, so an idempotent request (not a streamed upload) goes again and any other fails with `ResponseEnded`.
   An `IdleTimeout` below the server's own avoids that moment.
-- **`IdleTimeout` or `ConnectionLifetime` at zero** reuses nothing: every request asks the server to close. Without an end they
-  are at `Timeout.InfiniteTimeSpan`, and at anything past 24 days (`TimeSpan.MaxValue`) too, as the two windows of the pings are.
+- **`IdleTimeout` or `ConnectionLifetime` at zero** reuses nothing: every request asks the server to close. `Timeout.InfiniteTimeSpan`
+  sets either no end, and so does anything past 24 days, `TimeSpan.MaxValue` say. The two windows of the pings read them alike.
 - **`MaxResponseDrainSize` or `ResponseDrainTimeout` at zero** drains nothing: a response disposed before its end
   closes its connection (over HTTP/2 and HTTP/3, its stream alone, as it does with any limit).
 - **Host names** are resolved once a minute rather than for every request, and one address of a name is used: its first IPv4 one, or its
@@ -437,16 +437,19 @@ exception's message names the library's own code.
 | What happened | What is thrown | .NET's own exception inside |
 |---|---|---|
 | The request names no absolute URI | `InvalidOperationException` | - |
-| It asks for a version or a scheme that is none of HTTP's, or for `TransferEncodingChunked` in HTTP/1.0 | `NotSupportedException` | - |
+| It asks for a version or a scheme that is none of HTTP's, or for `TransferEncodingChunked` in HTTP/1.0; or it needs HTTP/2, HTTP/3 or a proxy, and the engine is `Blocking` | `NotSupportedException` | - |
 | It sets `TransferEncodingChunked` and has no content | `HttpRequestException`: `Unknown` | `InvalidOperationException` |
+| It cannot be sent: a character past US-ASCII or a control character in a field, `Upgrade`, `Proxy-Connection`, CONNECT | `HttpRequestException`: `Unknown` | - |
+| HTTP/3 alone may carry it, and it goes over `http` or through a proxy | `HttpRequestException`: `VersionNegotiationError` | - |
 | The name does not resolve | `HttpRequestException`: `NameResolutionError` | `SocketException` |
 | Nothing listens there, no route leads there | `HttpRequestException`: `ConnectionError` | `SocketException` |
 | `ConnectTimeout` passed | `TaskCanceledException` | `TimeoutException` |
 | A proxy opened no tunnel ([Proxies](httpclient-proxies.md#when-the-way-fails)) | `HttpRequestException`: `ProxyTunnelError`, an HTTP proxy's status in `StatusCode` | `IOException` of a SOCKS one, else - |
 | The TLS handshake failed: the certificate, the alert, a server that closed in it | `HttpRequestException`: `SecureConnectionError` | `AuthenticationException` |
+| The server closed its connection in the middle of NTLM or Negotiate, or did not prove who it is itself | `HttpRequestException`: `UserAuthenticationError` | - |
 | The connection ended before the answer did | `HttpRequestException`: `ResponseEnded` | `HttpIOException` |
-| What came is no HTTP | `HttpRequestException`: `InvalidResponse` | `HttpIOException` |
-| A head of more than 64 KiB, or that much of interim answers (1xx) | `HttpRequestException`: `ConfigurationLimitExceeded` | - |
+| What came is no HTTP, or has [a form that is refused](httpclient-moving.md#messages) | `HttpRequestException`: `InvalidResponse` | `HttpIOException` |
+| A head of more than 64 KiB or 128 fields, or 64 KiB of interim answers (1xx) | `HttpRequestException`: `ConfigurationLimitExceeded` | - |
 | The server said four times that it did not take the request; or it left a keep-alive ping unanswered | `HttpRequestException`: `HttpProtocolError` | `HttpIOException` |
 
 A response's stream throws the `HttpIOException` itself, with the same kind.

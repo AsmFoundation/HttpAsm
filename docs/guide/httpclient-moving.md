@@ -17,7 +17,7 @@ HttpMessageHandler handler = HttpAsmHandler.IsSupported
 - **`IsSupported` is for the machines where HttpAsm does not run,** a developer's Windows or Mac say: only Linux x64 has it, and anywhere
   else the first request throws `PlatformNotSupportedException`.
 - **`SocketsHttpHandlerOptions` has .NET's names and .NET's defaults,** so the settings copy line for line. `HttpClientHandler` has the
-  same names for the settings that both have.
+  same names for the settings that both have; its `UseDefaultCredentials = true` is `Credentials = CredentialCache.DefaultCredentials`.
 - **A setting that HttpAsm does not have is not there:** a program that uses it does not compile, rather than run without it.
 - **`ToHttpAsmClientOptions()`** gives the same settings as `HttpAsmClientOptions`, which has what HttpAsm alone has: `Tls`, `Workers`,
   early data ([The options](httpclient.md#the-options)).
@@ -34,37 +34,46 @@ Going back is the same line again. Only a program with a store of cookies of its
    ([HTTPS](httpclient.md#https)).
 4. **How many handlers does it make, and with how many threads?** Each handler has worker threads of its own, one for each CPU the
    process may use. Give a client that sends little fewer `Workers`.
-5. **Does a name of a server's have several addresses?** Only one is asked at a time ([Connections](#connections)).
+5. **Does a name of a server's have several addresses?** Only one of them is asked. Where another one is to take over when it dies, the name
+   has to change, or a balancer stand before them.
+6. **What if it has a fault?** It is native code inside your process, and what goes wrong there may end the process, where managed code would
+   throw. What stands against that is on the pages under [Proof](../proof/index.md).
 
 ## What is not there yet
 
 | In your program | Over `HttpAsmHandler` |
 |---|---|
-| Client certificates, a certificate callback, a choice of TLS versions or suites (`SslOptions`) | No such setting. TLS 1.3 and 1.2 are spoken, and `Tls.TrustedRoots` trusts a root of your own |
+| Client certificates, a certificate callback, a choice of TLS versions or suites (`SslOptions`; `HttpClientHandler`'s `ClientCertificates`, `ServerCertificateCustomValidationCallback`, `SslProtocols`) | No such setting. TLS 1.3 and 1.2 are spoken, and `Tls.TrustedRoots` trusts a root of your own |
 | `ConnectCallback`, `PlaintextStreamFilter`: a Unix socket, a connection of your own | No such setting |
-| Metrics (`http.client.request.duration` and the others of the meter `System.Net.Http`, `MeterFactory`) and traces (the activity `System.Net.Http.HttpRequestOut`, `ActivityHeadersPropagator`) | None are made, and no `traceparent` goes to the server: a trace ends at this client. A `DelegatingHandler` in front of the handler can do both |
+| Metrics (`http.client.request.duration` and the others of the meter `System.Net.Http`, `MeterFactory`) and traces (the activity `System.Net.Http.HttpRequestOut`, `ActivityHeadersPropagator`) | None are made, and no `traceparent` goes to the server: a trace ends at this client, and OpenTelemetry's instrumentation of `HttpClient`, which reads these, shows nothing. A `DelegatingHandler` in front of the handler can do both |
+| The event source `System.Net.Http`, which `dotnet-trace` and `dotnet-counters` read | `HttpClient`'s own events and counters go on: requests that began, ended and failed. Those of connections, of heads and of the queue are missing |
 | `ClientWebSocket` over the handler, and any other request with `Upgrade` | Is refused, and nothing is sent |
 | CONNECT as a request of your own | Is refused likewise |
+| A server's name with several addresses, of which one may be dead | The first IPv4 address alone is asked, or the first IPv6 one where there is no other, and the request fails where that one does not answer. .NET's handler tries each. The address is kept for a minute, and looked up again after a failure |
+| TLS sessions, resumed over TCP | Each new connection makes a whole handshake. HTTP/3's connections resume |
 | `MaxResponseHeadersLength` | A head may have 64 KiB, .NET's default, and 128 fields |
-| `InitialHttp2StreamWindowSize` | No such setting: the window grows while a server waits for it |
+| `InitialHttp2StreamWindowSize`; of .NET 11 `InitialHttp2MaxConcurrentStreams` and `ShouldEvictConnection` | No such settings. A window grows while a server waits for it |
+| A request whose head is larger than an HTTP/2 or HTTP/3 server says it takes | Is sent all the same, and the server judges it. .NET's handler fails it here |
 | `RequestHeaderEncodingSelector`, `ResponseHeaderEncodingSelector` | Without them .NET's handler sends ASCII and reads Latin-1, and so does this one |
 | A request of version 1.0 | Goes as one of 1.1 |
 | Options of your own in `Connection` | Are left out, the fields that they name go; `close` is obeyed. A `Proxy-Connection` field is refused |
 | `TransferEncodingChunked = true` on a content that knows its length | Goes with its `Content-Length` |
+| The `TransportContext` that a content of your own is asked to write with | Is null, for the content may be written before there is a connection |
 | grpc-dotnet's client-side load balancing, a channel's `State` and `ConnectAsync` | Refused by grpc-dotnet, which allows them over .NET's handler alone. Calls and streams work ([Response bodies](httpclient.md#response-bodies)) |
 
 ## Where the two differ
 
-Each on purpose. "The other way" says how a program gets what it had.
+Each on purpose; where no reason stands beside one, it is that more works this way. "The other way" says how a program gets what it had.
 
 ### Connections
 
 | | `SocketsHttpHandler` (.NET 10) | `HttpAsmHandler`, and why | The other way |
 |---|---|---|---|
-| A name with several addresses | Each is tried until one answers | One is asked: the first IPv4 address, or the first IPv6 one where there is no other. It is kept for a minute, and looked up again after a failure | - |
 | A server that closes the connection in place of an answer | A request without content goes again, a POST too, up to three times more. One with content fails (`ResponseEnded`) | One whose method can be repeated (GET, HEAD, PUT, DELETE, OPTIONS, TRACE) goes again where the connection had carried an answer before, unless its content streams. Any other fails: the server may have done what it asks for | Send it again |
 | Whether a server has HTTP/3, for a request that may use it | Is known once an answer says so (`Alt-Svc`) | Is found out by the first request, which tries QUIC beside TCP | Version 2.0 or 1.1 with `RequestVersionOrLower` |
 | `Expect: 100-continue` on a request without content | Is sent | Is not: there is nothing to wait with | - |
+| `HttpClient.Send`, the synchronous one, for HTTP/2 or HTTP/3 | `NotSupportedException` | Is sent, as any other | - |
+| .NET's own switches: `System.Net.SocketsHttpHandler.Http3Support` and the others, the `DOTNET_SYSTEM_NET_HTTP_*` variables | Are obeyed | Are not read | The request's version and policy |
 
 ### Messages
 
@@ -127,7 +136,9 @@ A server's cookies are read otherwise in places, by the RFC or as browsers read 
 | The paths that get Basic's unasked | Begin with the same letters: what `/some/page` took goes to `/something/else` and to `/SOME/` too | Lie in or below the folder, as RFC 7617 has it: the neighbour may be somebody else's | - |
 | What you took out of the `CredentialCache` | Is sent until a server refuses it | Is sent no more | - |
 | Several Digest challenges in one answer | The first is answered | The strongest is | - |
+| Digest with SHA-512/256 | The 401 is the response | Is answered | - |
 | A Digest challenge that nobody can answer, before a Basic one | The 401 is the response | Basic is answered | - |
+| A challenge that the grammar does not allow: a value without its quotes, a comma that is missing | The 401 is the response | Is answered, as browsers do | - |
 | A name with a colon, by Basic | Is sent, and the server reads another name | Is not: the 401 is the response | No colon |
 | Names and passwords where the server asks for UTF-8 | Go as they were typed | Go in Unicode's form C (RFC 7617): é is one letter, whatever keyboard made it | - |
 | Digest over the content (`auth-int`) | Covers the content read as text, which is wrong for anything else | Covers the octets that are sent | - |
