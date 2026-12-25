@@ -169,7 +169,7 @@ bursts keeps as many as its largest burst had requests.
   taken for dead, and its waiting requests go to a new one.
 - **A connection stays until the last content is with its server.** A server may answer before it has read a request's content, and what was taken of it goes on over HTTP/2
   and HTTP/3. The keep-alive begins behind that, and neither a GOAWAY nor the end of `lifetime_ms` closes the connection before. A server that takes nothing more is left after five
-  seconds, or after `keepalive_ms` where that is longer.
+  seconds, or after `keepalive_ms` where that is longer. One that is gone is left at once: over HTTP/2 its connection ends with it, over HTTP/3 its port refuses two probes in a row.
 - **An HTTP/2 connection closes in stages where the end of a content may be on its way.** Closed at once, the kernel would answer the server's next `WINDOW_UPDATE`
   with a reset and drop what it still had to send. So the FIN goes behind the content, what comes is discarded, and the connection is gone once the server has closed.
 - **A reader that waits holds back its own stream:** a streamed body's window is granted back as its reader takes octets,

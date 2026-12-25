@@ -1,0 +1,151 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+
+namespace HttpAsm.Tests;
+
+/// <summary>
+/// (M5's client, C5) A server's UDP port that is nobody's for some milliseconds whenever a test asks. It stands between one client and the server and passes their datagrams on. Asked to vanish, it passes the server's next one to the client, closes
+/// its socket right behind that, and has the same port again a little later: what the client answers meanwhile the kernel refuses (ICMP), as if the server's process were gone.
+/// </summary>
+/// <remarks>Footgun: the port may be taken by somebody else while it is nobody's. It is asked for again for two seconds then, and <see cref="AssertNoFailure"/> says so when that was not enough.</remarks>
+internal sealed class VanishingPort : IDisposable
+{
+    /// <summary>The socket that is connected to the server.</summary>
+    private readonly Socket far = new(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp) { ReceiveBufferSize = 1 << 22 };
+
+    /// <summary>The thread that passes the datagrams on; every socket is its own.</summary>
+    private readonly Thread thread;
+
+    /// <summary>The socket at the port, another one after each gap.</summary>
+    private Socket near;
+
+    /// <summary>The gap that was asked for and not made yet, in ms, and how many were made.</summary>
+    private int asked, gaps;
+
+    /// <summary>The longest of them, in ticks of <see cref="Stopwatch"/>.</summary>
+    private long longest;
+
+    /// <summary>What ended the thread, where anything did.</summary>
+    private volatile Exception? failure;
+
+    /// <summary>The thread is to end.</summary>
+    private volatile bool over;
+
+    /// <summary>Takes a port and begins to pass on.</summary>
+    /// <param name="server">The server's own port, on the loopback address.</param>
+    /// <exception cref="SocketException">No port is free.</exception>
+    public VanishingPort(int server)
+    {
+        far.Connect(IPAddress.Loopback, server);
+        near = Bound(0);
+        Port = ((IPEndPoint)near.LocalEndPoint!).Port;
+        thread = new Thread(Run) { IsBackground = true, Name = "vanishing-port" };
+        thread.Start();
+    }
+
+    /// <summary>The port, for the client.</summary>
+    public int Port { get; }
+
+    /// <summary>How many gaps there were.</summary>
+    public int Gaps => Volatile.Read(ref gaps);
+
+    /// <summary>How long the longest of them was: a busy machine may make one longer than was asked for.</summary>
+    public double LongestMs => Volatile.Read(ref longest) * 1000.0 / Stopwatch.Frequency;
+
+    /// <summary>The port vanishes right behind the server's next datagram.</summary>
+    /// <param name="milliseconds">For how long. Three are more than a client takes to answer a datagram, and less than any probe timeout of QUIC's, which allows for a peer's delay of 25 ms.</param>
+    public void Vanish(int milliseconds) => Volatile.Write(ref asked, milliseconds);
+
+    /// <summary>Tells what ended the thread, if anything did.</summary>
+    /// <exception cref="InvalidOperationException">A socket failed; the cause is inside.</exception>
+    public void AssertNoFailure()
+    {
+        if (failure is { } cause)
+        {
+            throw new InvalidOperationException("the port between the client and its server failed", cause);
+        }
+    }
+
+    /// <summary>Ends it: both sockets close.</summary>
+    public void Dispose()
+    {
+        over = true;
+        thread.Join();
+        near.Dispose();
+        far.Dispose();
+    }
+
+    /// <summary>A socket at a port of the loopback address.</summary>
+    /// <param name="port">The port; 0: any.</param>
+    /// <returns>The socket.</returns>
+    /// <exception cref="SocketException">The port is somebody's, and was for two seconds.</exception>
+    private static Socket Bound(int port)
+    {
+        for (var clock = Stopwatch.StartNew(); ; Thread.Sleep(1))
+        {
+            var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp) { ReceiveBufferSize = 1 << 22 };
+            try
+            {
+                socket.Bind(new IPEndPoint(IPAddress.Loopback, port));
+                return socket;
+            }
+            catch (SocketException) when (clock.ElapsedMilliseconds < 2_000)
+            {
+                socket.Dispose();
+            }
+            catch (SocketException)
+            {
+                socket.Dispose();
+                throw;
+            }
+        }
+    }
+
+    /// <summary>The thread: whatever comes on either side goes to the other, until <see cref="Dispose"/>.</summary>
+    private void Run()
+    {
+        byte[] datagram = new byte[65_536];
+        EndPoint client = new IPEndPoint(IPAddress.Any, 0);
+        try
+        {
+            while (!over)
+            {
+                List<Socket> ready = [near, far];
+                Socket.Select(ready, null, null, 1_000);
+                if (ready.Contains(near))
+                {
+                    int come = near.ReceiveFrom(datagram, ref client);
+                    far.Send(datagram.AsSpan(0, come));
+                }
+
+                if (ready.Contains(far))
+                {
+                    int come = far.Receive(datagram);
+                    near.SendTo(datagram.AsSpan(0, come), client);
+                    if (Interlocked.Exchange(ref asked, 0) is > 0 and var milliseconds)
+                    {
+                        Leave(milliseconds);
+                    }
+                }
+            }
+        }
+        catch (SocketException e)
+        {
+            failure = e;
+        }
+    }
+
+    /// <summary>The port is nobody's for as long, or as much longer as the machine makes it.</summary>
+    /// <param name="milliseconds">How long.</param>
+    /// <exception cref="SocketException">Somebody else took it meanwhile.</exception>
+    private void Leave(int milliseconds)
+    {
+        long begun = Stopwatch.GetTimestamp();
+        near.Dispose();
+        Thread.Sleep(milliseconds);
+        near = Bound(Port);
+        Volatile.Write(ref longest, Math.Max(longest, Stopwatch.GetTimestamp() - begun));
+        Interlocked.Increment(ref gaps);
+    }
+}

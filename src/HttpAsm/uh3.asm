@@ -88,6 +88,8 @@ UH3_SEND_ROOM       equ 65535           ; a burst's room: UDP's largest payload,
 UH3_CLOCK_BURST     equ 8192            ; the clock is read again after a burst past this: sealing and sending it took long
                                         ; enough to lengthen the next one's round-trip samples
 UH3_READS           equ 64              ; reads of the socket in a row before the turn's end sends what is owed for them
+UH3_REFUSED_FOR     equ 20              ; (C5) ms: a datagram refused this long after the first is another probe's: QUIC's timeouts are further apart, for
+                                        ; each allows for the peer's delay of 25 ms (RFC 9002 6.2.1), and the datagrams of one burst are not
 UH3_KEEP            equ 1048576         ; content an ended answer leaves unacknowledged, kept for its acknowledgment at most:
                                         ; more is cancelled (uh2.asm's UH2_OUTPUT_HIGH, what HTTP/2's output may hold)
 UH3_SECTION         equ 131072          ; a HEADERS frame's section at most: twice our SETTINGS_MAX_FIELD_SECTION_SIZE, far
@@ -1033,7 +1035,7 @@ uh3_send:
     mov     dword [r13 + uqw.gso_off], 1
     jmp     .next
 .refused:
-    or      dword [r12 + uh2.flags], UH2F_REFUSED
+    call    uh3_refused
     jmp     .next
 .cut:
     mov     eax, ecx
@@ -1061,6 +1063,30 @@ uh3_send:
     pop     r15
     pop     r14
     pop     rbp
+    ret
+
+; -----------------------------------------------------------------------------
+; uh3_refused: the kernel told an ICMP refusal of a datagram: nobody has the server's port. The handshake is judged by that (UH2F_REFUSED). (C5) Behind
+;   it one refusal proves nothing, for a path may refuse a datagram and carry the next, and a burst brings many at once. Another one UH3_REFUSED_FOR
+;   ms later, with nothing heard between (uh3_read forgets the first then), is QUIC's next probe that met the same: the server is gone (UH2F_GONE).
+;   In: rbx = conn, r12 = its block. A leaf: clobbers rax, rcx.
+; -----------------------------------------------------------------------------
+align 16
+uh3_refused:
+    or      dword [r12 + uh2.flags], UH2F_REFUSED
+    mov     rax, [rbx + conn.worker]
+    mov     rax, [rax + worker.now_ms]
+    mov     rcx, [r12 + uh3.refused_ms]
+    test    rcx, rcx
+    jz      .first
+    sub     rax, rcx
+    cmp     rax, UH3_REFUSED_FOR
+    jb      .out
+    or      dword [r12 + uh2.flags], UH2F_GONE
+.out:
+    ret
+.first:
+    mov     [r12 + uh3.refused_ms], rax
     ret
 
 ; =============================================================================
@@ -1136,8 +1162,9 @@ uh3_turn:
 ;   messages, then each datagram to QUIC (httpasm_quic_receive: opened in place) and its events handled (uh3_events) before
 ;   the next. Anything that came proves the server there: the silence a ping counts starts again, and a ping awaited is
 ;   answered.
-;   An ICMP refusal during the handshake ends the dial (-ECONNREFUSED); after it, it proves nothing the connection's own
-;   timers would not. Another socket error ends the connection: it stays readable, and reading on would spin.
+;   An ICMP refusal during the handshake ends the dial (-ECONNREFUSED); after it, it proves nothing to a request that the
+;   connection's own timers would not, (C5) but the rest of a content is waited for no longer once QUIC's next probe met the same
+;   (uh3_refused). Another socket error ends the connection: it stays readable, and reading on would spin.
 ;   In: rbx, r12, r13; called with rsp 16-aligned. Out: eax = 0, or 1 (closed). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 RD_IOV      equ 0       ; struct iovec: the receive room
@@ -1217,7 +1244,8 @@ uh3_read:
     mov     rax, [rbx + conn.worker]
     mov     rax, [rax + worker.now_ms]
     mov     [r12 + uh2.heard_ms], rax
-    and     dword [r12 + uh2.flags], ~UH2F_PING
+    mov     qword [r12 + uh3.refused_ms], 0
+    and     dword [r12 + uh2.flags], ~(UH2F_PING | UH2F_GONE)
     call    uh3_clock
 .datagram:
     mov     edx, [rsp + RD_SIZE]
@@ -1252,6 +1280,7 @@ uh3_read:
     xor     eax, eax
     jmp     .out
 .refused:
+    call    uh3_refused
     cmp     dword [rbx + conn.state], US_H2
     je      .recv                           ; (told once: the next read finds the datagrams, or none)
     mov     eax, -ECONNREFUSED

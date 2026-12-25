@@ -322,6 +322,7 @@ public sealed unsafe class UpstreamLingerTests
     {
         Platform.RequireLinuxX64();
         byte[] heard = [];
+        using var over = new ManualResetEventSlim();
         using var filling = new Filling(tls, o => o with { KeepaliveMs = 30_000 }, true, (take, send, left) =>
         {
             Pause.AtLeast(150);                                     // (the client has read the answer by then, and what it had sent still fills both sockets)
@@ -329,10 +330,12 @@ public sealed unsafe class UpstreamLingerTests
         }, peer =>
         {
             heard = peer.Next().Body;                               // (it throws where the connection ends in the middle of the content)
+            over.Set();
             peer.WaitForClose();
         }, end: sealedWhole ? 10_900 : 1_000, narrow: sealedWhole); // (10,922 octets are a record, a frame's head among them)
         filling.Send();
         Assert.InRange(filling.Gone(), 0, 15_000);
+        Assert.True(SpinWait.SpinUntil(() => over.IsSet || filling.Origin.Failed, 10_000), "the server never read the content's end");      // (over TLS its other thread closes, and this one may still be at the content then)
         filling.Origin.AssertNoFailures();
         Assert.Equal(UpstreamH2Tests.Digest(filling.Content), UpstreamH2Tests.Digest(heard));
     }

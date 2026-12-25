@@ -187,7 +187,7 @@ server. One that takes nothing more of it is left after five seconds.
 
 What lay in the socket by then was lost as well, up to 4 MiB: the kernel answers what comes for a closed socket with a reset and drops what it still has to send, and a server says `WINDOW_UPDATE` while it reads. Such a connection closes in stages now: the
 library's side first, the rest once the server has closed its own. So a content whose answer came first also arrives where the program disposes the handler, releases the upstream or stops the server right behind that answer; the disposal and the stop wait
-for it, five seconds at the most. Not released yet.
+for it, five seconds at the most, and not for a server that is gone. Not released yet.
 
 ### Fixed: answers, contents and connections that the `HttpClient` handler lost (2026-12-25)
 

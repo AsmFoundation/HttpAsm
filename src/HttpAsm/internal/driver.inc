@@ -1997,7 +1997,7 @@ UH2F_H3             equ 8192    ; (C4a) HTTP/3 over QUIC: the block is a struc u
 UH2F_PING_IDLE      equ 16384   ; (C4a: from upstream.flags) its pings go on while no stream is open:
                                 ; HTTPASM_UPSTREAM_PING_ALWAYS with a ping_delay_ms of the caller's
 UH2F_REFUSED        equ 32768   ; (C4a) HTTP/3: the kernel reported an ICMP refusal while a datagram was sent - judged at the
-                                ; turn's end while the handshake runs (nothing listens there), ignored after it
+                                ; turn's end while the handshake runs (nothing listens there), ignored after it but for UH2F_GONE
 UH2F_RACE           equ 65536   ; (C4c) a raced member's, over QUIC or TCP. Its dial's timer, its opening and its failure are
                                 ; race.asm's first, and its answers may say where the member's HTTP/3 is (altsvc.asm)
 UH2F_LATE           equ 131072  ; (C4c) HTTP/3 shaking hands in the background: TCP serves, no request waits for it (its
@@ -2015,6 +2015,8 @@ UH2F_LOWER          equ 8388608 ; (C5) its GOAWAY's code was HTTP_1_1_REQUIRED: 
                                 ; connection of HTTP/2 would hear the same: it ends -HTTPASM_ERROR_HTTP11_REQUIRED
 UH2F_PARTED         equ 16777216 ; (C5) it closes in stages (uh2_parts): our FIN went behind the last content, what comes is discarded, and it
                                 ; closes once its server has
+UH2F_GONE           equ 33554432 ; (C5) HTTP/3: the server is gone: its port refused what was sent, and again a probe later, and nothing was heard since
+                                ; (uh3_refused). The rest of a content waits for it no longer (uh2_lingers); a request still does, for its own window
 
 ; -----------------------------------------------------------------------------
 ; (M5's client, C4a) HTTP/3 in the upstream client (uh3.asm; docs/DESIGN.md section 7, "C4a's design"): a connection to a
@@ -2058,6 +2060,7 @@ struc uh3
                                 ; SETTINGS must name one no lower (RFC 9114 7.2.4.2); -1: nothing to hold it to. Set at a dial that
                                 ; may send early data, else as the handshake ends; nothing reads it between
     .giver:             resq 1  ; (C4e) its number among those that gave its member something to keep (ukept.givers); 0: it gave nothing
+    .refused_ms:        resq 1  ; (C5) worker time: the first refusal of a datagram since the last one that was heard; 0: none (uh3_refused)
 endstruc
 ; An HTTP/3 stream's state (usend.h3_stream), a block of the connection's: its response's reader, and the octets of its
 ; request QUIC reads until they are acknowledged - which may outlive the request (uh3.lingering).

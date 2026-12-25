@@ -13821,6 +13821,10 @@ C5 changed in the two clients, and looked for what no test asked. Each finding i
     last content ended. All other connections close as they did, for one comparison, or one system call where a request of theirs had a content.
   - *When it stops waiting:* nothing tells that the server's kernel has all, so a look every 250 ms does. The window is the one above, begun anew while less is on its way than at the last look. With everything there the server still has that long to read
     it and close, for a reset then would end many a server's reading too; a worker that stops does not wait for that. A stop does wait for the content itself, within its grace, and so does the handler's disposal.
+  - *A server that is gone* (`uh3_refused`). Over TCP its end is the connection's. Over HTTP/3 nothing says so but ICMP, which the kernel tells a connected socket as ECONNREFUSED, and which the engine passed over behind the handshake: a path may
+    refuse one datagram and carry the next. So a client that stopped after its server had ended waited out its five seconds for a port that was nobody's. The fault program found it, whose scenario ends so: each of its runs took five seconds more, and
+    its last part 4,816 s where it had taken 430. A refusal counts now with another one 20 ms later at the least and nothing heard between: QUIC's next probe that met the same. The rest of a content is given up by it, and no request: that has a
+    window of its own.
   - *What is not mended by it:* a content that its caller is still writing when the answer ends is cut short with RST_STREAM(CANCEL) over HTTP/2, and reset over HTTP/3. .NET's handler goes on with it until the server says that it wants no more.
   - *Shown by* `UpstreamLingerTests`, `HttpClientDisposeTests.DeliversAContentThatWasAnsweredEarly` and three of `UpstreamH3Tests`' own.
 

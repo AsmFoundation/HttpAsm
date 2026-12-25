@@ -941,6 +941,128 @@ public sealed unsafe partial class UpstreamH3Tests
     }
 
     /// <summary>
+    /// (M5's client, C5) A server that is gone is not waited for. Once its port refused two probes of QUIC's in a row - ICMP, which the kernel tells whoever is connected there - the rest of a content holds nobody: neither a client that stops,
+    /// nor a connection past its keep-alive. This server answers at the request's head and hears nothing from then on, so some of the content is always on its way; then its process ends. (Until 2026-12-25 either waited five seconds, as
+    /// for a server that is there and takes nothing: <see cref="LeavesAServerThatNeverTakesTheRest"/>.)
+    /// </summary>
+    /// <param name="stops">The client stops; else it goes on, and the connection closes by itself.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LeavesAServerThatIsGone(bool stops)
+    {
+        Platform.RequireLinuxX64();
+        bool deaf = false;
+        var origin = new RawH3Origin((peer, request) =>
+        {
+            peer.Answer(request.Stream, "early"u8.ToArray());
+            Volatile.Write(ref deaf, true);
+        }, early: true);
+        using var client = new H3UpstreamConfig();
+        nint upstream = client.Upstream(origin.Port, o => o with { KeepaliveMs = 200 });
+        try
+        {
+            using var streams = new StreamEngine(1);
+            try
+            {
+                origin.Lose = (fromClient, _) => fromClient && Volatile.Read(ref deaf);
+                StreamCall call = streams.PostBody(upstream, "POST", "/up", UpstreamH2Tests.Pattern(100_000), borrowed: false, 0);
+                call.WaitHead();
+                Assert.Equal((0, "early"), (call.HeadError, TextOf(call)));
+                Assert.Equal(1, (int)Native.UpstreamInUse(upstream));
+            }
+            finally
+            {
+                origin.Dispose();
+            }
+
+            var clock = Stopwatch.StartNew();
+            if (stops)
+            {
+                streams.Dispose();
+            }
+            else
+            {
+                Until(() => Native.UpstreamInUse(upstream) == 0, "the connection's end");
+            }
+
+            Assert.InRange(clock.ElapsedMilliseconds, 0, 3_000);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) One refusal proves nothing, behind an answer as well: a server whose port is nobody's for some milliseconds, again and again while the rest of a content comes, has all of it in the end, over the one connection. The
+    /// connection's lifetime is over by then, so that nothing keeps it but the content. And a server that was gone for long enough and is heard again is waited for again: the client stops with the rest of the content on its way.
+    /// </summary>
+    /// <param name="gone">The second: the port is nobody's once, for several of QUIC's probes, and the connection has no lifetime.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OutlastsAPortThatIsNobodysForAMoment(bool gone)
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = UpstreamH2Tests.Pattern(200_000);
+        using RawH3Origin origin = Tight((_, _) => { }, 16_384);
+        using var port = new VanishingPort(origin.Port);
+        using var client = new H3UpstreamConfig();
+        nint upstream = client.Upstream(port.Port, o => o with { KeepaliveMs = 30_000, LifetimeMs = gone ? 0u : 100 });
+        try
+        {
+            using var streams = new StreamEngine(1);
+            Thread? stops = null;
+            StreamCall call = streams.PostBody(upstream, "POST", "/up", body, borrowed: false, 0);
+            Until(() => origin.Peers().Count == 1 && origin.Peers()[0].Raw(0).Length >= 16_000, "the first window");
+            origin.Do(peer => peer.Answer(0, "early"u8.ToArray()));
+            call.WaitHead();
+            Assert.Equal((0, "early"), (call.HeadError, TextOf(call)));
+            Pause.AtLeast(150);                                             // (its lifetime is over)
+
+            // A window more, and the client answers with a burst, which meets a port that is nobody's: every other one of them, or the second alone and what QUIC sends again after it.
+            H3Peer server = origin.Peers()[0];
+            var clock = Stopwatch.StartNew();
+            for (int consumed = 0, windows = 0; !server.Ended(0) && clock.ElapsedMilliseconds < 20_000;)
+            {
+                int come = server.Raw(0).Length;
+                if (come > consumed)
+                {
+                    windows++;
+                    if (gone ? windows == 2 : windows % 2 == 0)
+                    {
+                        port.Vanish(gone ? 400 : 3);
+                    }
+                    else if (gone && windows == 5)
+                    {
+                        stops = new Thread(streams.Dispose) { IsBackground = true };
+                        stops.Start();
+                    }
+
+                    origin.Do(peer => _ = peer.Connection.Consumed(0, (ulong)(come - consumed)));
+                    consumed = come;
+                }
+
+                Pause.AtLeast(40);
+            }
+
+            Assert.Equal(gone, stops is not null);
+            Assert.True(stops?.Join(10_000) ?? true, "the stop never ended");
+            port.AssertNoFailure();
+            Assert.True(port.Gaps >= (gone ? 1 : 3), $"the port was nobody's {port.Gaps} times: nothing was tried");
+            Assert.True(server.Ended(0), $"the server never had the whole request ({server.Raw(0).Length} octets of it) though its port was away for {port.LongestMs} ms at the most: {origin.Describe()}");
+            Assert.Equal(UpstreamH2Tests.Digest(body), UpstreamH2Tests.Digest(server.Request(0).Body));
+            Assert.Single(origin.Peers());
+            origin.AssertNoFailure();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
     /// A request the server says it did not process (H3_REQUEST_REJECTED, RFC 9114 4.1.1) goes again, an upload only while
     /// none of its pieces went back: then on a new stream, whole, from its first piece. The rejection stops both directions,
     /// in either order: a STOP_SENDING with that code read first gives no piece back. Once a piece went back the body cannot

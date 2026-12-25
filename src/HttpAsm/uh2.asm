@@ -1095,7 +1095,8 @@ uh2_settle:
 ; uh2_lingers: (C5) whether a content is on its way still on a connection that has no stream open: its answer came first, and a client goes on
 ;   sending what its server did not stop (RFC 9114 4.1; RFC 9113 8.1 has the server ask for the end). An HTTP/2 stream is over once its last
 ;   frame lies in the output, up to UH2_OUTPUT_HIGH octets before the socket has it, or in a record sealed for a full one: whoever closes the
-;   connection then cuts a request short that both sides hold for sent. HTTP/3's goes until its last octet is acknowledged (uh3.lingering).
+;   connection then cuts a request short that both sides hold for sent. HTTP/3's goes until its last octet is acknowledged (uh3.lingering), but
+;   not to a server that is gone (UH2F_GONE): its connection went with it, and whoever stops or closes would wait for nothing.
 ;   (HTTP/2's look is whether anything waits for the socket, a PING's ACK among it: the window that this gives begins anew only as octets leave.)
 ;   In: rbx = conn, r12 = uh2. Out: ZF clear: it is. A leaf: clobbers rcx.
 ; -----------------------------------------------------------------------------
@@ -1111,6 +1112,11 @@ uh2_lingers:
     ret
 .h3:
     cmp     qword [r12 + uh3.lingering], 0
+    je      .none
+    mov     ecx, [r12 + uh2.flags]
+    not     ecx
+    test    ecx, UH2F_GONE                  ; (ZF set: it is gone)
+.none:
     ret
 
 ; -----------------------------------------------------------------------------
