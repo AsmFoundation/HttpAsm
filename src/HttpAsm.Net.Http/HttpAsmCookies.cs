@@ -84,7 +84,8 @@ public sealed class HttpAsmCookies : IEnumerable<HttpAsmCookie>
     private readonly int _capacity = 3000;
 
     /// <summary>As many are kept of one domain; past it that domain's goes that was not used for longest. 180 by default, as browsers have it.</summary>
-    /// <remarks>Without a limit of its own one site could push out every other's.</remarks>
+    /// <remarks>Without it one server's cookies could push out every other's. Footgun: a domain and each name below it are counted apart, so a server with many names, <c>a.b.c.example</c> and the domains above it, still can, as with .NET's
+    /// CookieContainer. A program that keeps sessions and asks strangers' servers too uses two stores.</remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set below 1.</exception>
     public int PerDomainCapacity
     {

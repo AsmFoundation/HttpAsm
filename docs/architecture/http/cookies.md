@@ -68,6 +68,10 @@ and a library has none.
 RFC 6265 6.1 asks for 3,000, 50 and 4,096 at least. Expired cookies go before any other, the first time a call
 names a time past their expiry.
 
+**Footgun:** a domain and each name below it are counted apart. A server whose name has twenty labels may set 180 cookies for each
+domain above it, and so push out what other servers set; .NET's `CookieContainer` has the same weakness. A program that keeps
+sessions and asks strangers' servers too uses two stores.
+
 ## Readers take no lock
 
 Every request asks for its cookies, from any thread, and they change rarely. So a reader waits for nobody:
