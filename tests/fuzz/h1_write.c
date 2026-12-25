@@ -23,7 +23,8 @@
  *   - a request head reads back (httpasm_h1_parse_request) with the caller's method, target,
  *     Host (first) and fields in order, and the framing, close and Expect the flags asked for;
  *     (M5's client, C5) asked for whole (HTTPASM_REQUEST_ABSOLUTE), the target "http://", the authority and
- *     the caller's origin-form, "*" the authority alone;
+ *     the caller's origin-form, "*" the authority alone; and one with a TE holds "trailers" in it, whatever its
+ *     letters' case, and a Connection field that names TE, which no other request has;
  *   - chunks and the last chunk with trailers decode back (httpasm_h1_chunked_decode,
  *     httpasm_h1_parse_trailers) to the same data and trailers, consuming exactly the output.
  */
@@ -345,6 +346,24 @@ static void fuzz_request(reader *r)
         FUZZ_CHECK((back.flags & HTTPASM_REQUEST_CONTENT_LENGTH) && back.content_length == q.content_length, "the length read back differs");
     FUZZ_CHECK(((back.flags & HTTPASM_REQUEST_CLOSE) != 0) == ((q.flags & HTTPASM_REQUEST_CLOSE) != 0), "close asked 0x%x, read 0x%x", q.flags,
                back.flags);
+    /* (M5's client, C5) TE and the option it needs (RFC 9110 10.1.4), which stand or fall together. */
+    int te = 0;
+    const httpasm_field *connection = NULL;
+    for (uint32_t i = 0; i < q.field_count; i++)
+        if (is_name(&given[i], "te")) {
+            httpasm_field value = { .name = given[i].value, .name_length = given[i].value_length };
+            FUZZ_CHECK(is_name(&value, "trailers"), "a TE of %u octets went out", value.name_length);
+            te = 1;
+        }
+    for (uint32_t i = 0; i < back.field_count; i++)
+        if (is_name(&read[i], "connection"))
+            connection = &read[i];
+    const char *options = q.flags & HTTPASM_REQUEST_CLOSE ? (te ? "close, TE" : "close") : te ? "TE" : NULL;
+    FUZZ_CHECK(options == NULL ? connection == NULL
+                               : connection != NULL && connection->value_length == strlen(options)
+                                     && memcmp(connection->value, options, strlen(options)) == 0,
+               "TE %d, close 0x%x: another Connection field", te, q.flags);
+    FUZZ_CHECK(((back.flags & HTTPASM_REQUEST_TE_TRAILERS) != 0) == te, "TE given %d, read 0x%x", te, back.flags);
     int content = chunked || ((q.flags & HTTPASM_REQUEST_CONTENT_LENGTH) && q.content_length > 0);
     FUZZ_CHECK(((back.flags & HTTPASM_REQUEST_EXPECT_CONTINUE) != 0) == (content && (q.flags & HTTPASM_REQUEST_EXPECT_CONTINUE)),
                "Expect: asked 0x%x with content %d, read 0x%x", q.flags, content, back.flags);

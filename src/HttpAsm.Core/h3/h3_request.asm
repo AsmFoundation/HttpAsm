@@ -23,7 +23,7 @@ HA_REQUEST_RULES                            ; the strings and helpers, this obje
 HA_REQUEST_VIEW httpasm_h3_request, 30
 
 ; int httpasm_h3_trailers(httpasm_field *fields, uint32_t count): HA_REQUEST_TRAILERS - no pseudo-field in a trailer
-; section (RFC9114-4.3-3#3), names and values as in the header section.
+; section (RFC9114-4.3-3#3), no connection-specific field (RFC9114-4.2-3#2), names and values as in the header section.
 HA_REQUEST_TRAILERS httpasm_h3_trailers
 
 ; (M4 step 9) int httpasm_h3_response(httpasm_field *fields, uint32_t count, httpasm_response_head *head): a

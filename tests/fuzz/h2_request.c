@@ -26,8 +26,9 @@
  *         HTTP/1.1 head, parse (httpasm_h1_parse_request), so a request could not be played
  *         against an HTTP/1.1 hop by passing here and failing there;
  *   - the same result and the same request at every tier;
- * and of httpasm_h2_trailers: 0 or -H2_PSEUDO / -FIELD_NAME / -FIELD_VALUE; when 0, no
- * pseudo-field, lower-case token names, valid values, every record flagged TRAILER.
+ * and of httpasm_h2_trailers: 0 or -H2_PSEUDO / -FIELD_NAME / -FIELD_VALUE / -H2_CONNECTION_FIELD;
+ * when 0, no pseudo-field, lower-case token names, valid values, no connection-specific field, TE
+ * only "trailers", every record flagged TRAILER.
  */
 #include "fuzz.h"
 
@@ -259,11 +260,20 @@ static void check_request(const httpasm_field *fields, uint32_t count, const htt
                "HTTP/1.1 refuses :path %.*s with Host %.*s", (int)path->value_length, (const char *)path->value, (int)hlen, (const char *)h);
 }
 
+/* connection_specific: whether a field speaks of one connection alone (RFC 9113 8.2.2) - TE too, but as "trailers". */
+static int connection_specific(const httpasm_field *f)
+{
+    uint32_t id = known_id(f->name, f->name_length);
+    return id == HTTPASM_FIELD_CONNECTION || id == HTTPASM_FIELD_KEEP_ALIVE || id == HTTPASM_FIELD_PROXY_CONNECTION || id == HTTPASM_FIELD_TRANSFER_ENCODING
+           || id == HTTPASM_FIELD_UPGRADE || (id == HTTPASM_FIELD_TE && !is_folded(f->value, f->value_length, "trailers"));
+}
+
 /* check_trailers: httpasm_h2_trailers' result over fields[0..count). */
 static void check_trailers(int r, const httpasm_field *fields, uint32_t count)
 {
     if (r != 0) {
-        FUZZ_CHECK(r == -HTTPASM_ERROR_H2_PSEUDO || r == -HTTPASM_ERROR_FIELD_NAME || r == -HTTPASM_ERROR_FIELD_VALUE, "trailers: result %d", r);
+        FUZZ_CHECK(r == -HTTPASM_ERROR_H2_PSEUDO || r == -HTTPASM_ERROR_FIELD_NAME || r == -HTTPASM_ERROR_FIELD_VALUE || r == -HTTPASM_ERROR_H2_CONNECTION_FIELD,
+                   "trailers: result %d", r);
         return;
     }
     for (uint32_t i = 0; i < count; i++) {
@@ -272,6 +282,7 @@ static void check_trailers(int r, const httpasm_field *fields, uint32_t count)
         FUZZ_CHECK(valid_value(f->value, f->value_length), "trailers: accepted field %u's value", i);
         FUZZ_CHECK(f->flags & HTTPASM_FIELD_FLAG_TRAILER, "trailers: field %u not flagged", i);
         FUZZ_CHECK(f->id == known_id(f->name, f->name_length), "trailers: field %u's id %u", i, f->id);
+        FUZZ_CHECK(!connection_specific(f), "trailers: accepted %.*s", (int)f->name_length, (const char *)f->name);
     }
 }
 

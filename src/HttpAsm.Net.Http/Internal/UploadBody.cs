@@ -26,16 +26,21 @@ namespace HttpAsm.Net.Http.Internal;
 /// <para>
 /// The post is lazy (worker1, 2026-12-18: a 1 KiB body streamed cost about a quarter more than the same body lent
 /// whole - the post and the piece two hand-offs to the worker, where the whole body's is one): the request is posted
-/// as an upload (httpasm_upstream_post_upload) only when the body must stream - its first piece full, or a flush
-/// with octets - and a content that ends inside its first piece goes as one post with that piece lent whole
+/// as an upload (httpasm_upstream_post_upload) only when the body must stream - its first piece full, or a flush,
+/// (C5) with octets or before the first one - and a content that ends inside its first piece goes as one post with that piece lent whole
 /// (httpasm_upstream_post_streamed, LENT: framed by the length written, held until head()), C1's path for small
 /// bodies. Until the post there is no request in a worker: a cancel or a failure then ends the request here.
 /// </para>
 /// <para>
 /// Threads: the content writes from its own (one writer at a time, as for any stream); the worker gives pieces back on
-/// its thread (<see cref="Returned"/>) and ends the upload with the request's head() (<see cref="End"/>). The gate
+/// its thread (<see cref="Returned"/>) and ends the upload with the request's final status (<see cref="End"/>). The gate
 /// serializes the sends with that end - no piece is sent after the upload's final status, the library's rule - and a
 /// write after it fails (<see cref="UploadEndedException"/>).
+/// </para>
+/// <para>
+/// (C5) That final status is head()'s where the request failed or its answer came whole, and that of the answer's body where that streams: over HTTP/2 and HTTP/3 a server may answer while it still reads, and
+/// the content goes on beside the answer until the answer ends - gRPC's calls that both sides talk in, and any server that sends back what it reads. Until 2026-12-25 the head ended every upload, and such a server waited for
+/// the rest of a content for good. (Over HTTP/1.1 the library reads no answer before the last piece left.)
 /// </para>
 /// <para>
 /// The request's GC handle, on_sent's context, keeps a reference for the upload until its writer ended and every piece
@@ -105,7 +110,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// <summary>The upload's failure - a piece's status, or the request's end - or 0 while it is on its way.</summary>
     private int _status;
 
-    /// <summary>head() came: nothing more is sent (under the gate).</summary>
+    /// <summary>The request's final status came - head()'s, or that of an answer's body which streams -: nothing more is sent (under the gate).</summary>
     private bool _ended;
 
     /// <summary>The writer ended (under the gate).</summary>
@@ -423,12 +428,25 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
 
     /// <summary>A flush sends what was written: the piece being filled is lent now, partial (an interactive content's
-    /// octets leave when it says so, not when a piece fills) - the upload posted first when it was not.</summary>
+    /// octets leave when it says so, not when a piece fills) - the upload posted first when it was not. (C5) Before the first octet it sends the request's head by itself, as with .NET's handler: who flushes with nothing to say yet wants the server to hear of the
+    /// request, for it may speak first. gRPC's clients open every stream of messages so.</summary>
     /// <exception cref="UploadEndedException">The request ended.</exception>
     public override void Flush()
     {
         if (_current is { Filled: > 0 })
+        {
             Lend(last: false);
+            return;
+        }
+        int refused;
+        lock (_gate)
+        {
+            if (_posted && _status == 0)
+                return;                                                 // (its server has heard of it, and there is nothing to send)
+            refused = _status < 0 ? _status : PostUploadLocked();
+        }
+        if (refused != 0)
+            throw new UploadEndedException(refused);
     }
 
     /// <summary>A flush (<see cref="Flush"/>): it never waits.</summary>
@@ -603,18 +621,20 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
             owner.ReleaseHandle();
     }
 
-    /// <summary>The request's head() came (OnHead): its answer - the last piece left - or its failure. Nothing is sent
-    /// after it; a writer still writing (a failure) is refused at its next piece. A body posted whole is the caller's
-    /// again: a small one's piece goes back to the pool, a first write posted whole (<see cref="LendWholeAsync"/>)
+    /// <summary>The request's head() came (OnHead), its answer or its failure, or (C5) the final status of an answer's body. Nothing is sent
+    /// after the end; a writer still writing is refused at its next piece. A body posted whole is the caller's
+    /// again with the head: a small one's piece goes back to the pool, a first write posted whole (<see cref="LendWholeAsync"/>)
     /// returns; (Expect) a content not serialized yet never will be.</summary>
-    /// <param name="status">0 for an answer, else head()'s error.</param>
-    internal void End(int status)
+    /// <param name="status">0 for an answer, else the failure.</param>
+    /// <param name="goesOn">(C5) The answer's body streams, so this is not the end yet: the content may go on beside it until that body's own end, which comes here too.</param>
+    internal void End(int status, bool goesOn = false)
     {
         UploadPiece? whole;
         TaskCompletionSource<int>? wholeWrite;
         lock (_gate)
         {
-            _ended = true;
+            if (!goesOn)
+                _ended = true;
             if (status < 0 && _status == 0)
                 _status = status;
             whole = _whole;

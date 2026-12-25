@@ -821,6 +821,8 @@ extern httpasm_upstream_resume      ; int (server, stream): (C2) a pushed body p
 extern httpasm_upstream_read        ; int (server, stream, buffer, capacity, flags): (C2) a pulled body's next octets
 extern httpasm_upstream_drain       ; int (server, stream, max, timeout_ms): (C2) a body given up: the rest dropped,
                                     ; its connection kept when that is cheap
+extern httpasm_upstream_trailers    ; const httpasm_field * (stream, uint32_t *count): (C5) the fields behind a streamed body, inside
+                                    ; on_body's call with status 1; 0: none
 extern httpasm_upstream_post_upload ; int (server, upstream, request, length, flags, head, on_body, on_sent, context,
                                     ;  stream): (C2) a post whose body follows in pieces; (C3b) to an HTTP/2 member
                                     ;  a stream, its pieces copied into DATA frames and back once in them
