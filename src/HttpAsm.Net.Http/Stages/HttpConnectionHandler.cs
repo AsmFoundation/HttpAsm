@@ -106,8 +106,8 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
     /// (<see cref="KindOf"/>) or (C5) through a proxy; or the name did not resolve (or resolved to no IPv4 or IPv6 address), the
     /// system's trust anchors did not load (an
     /// https request), or the engine's exchange failed - a TLS failure with its alert named, (C5) a failure on the way through a proxy with the proxy
-    /// (<see cref="ProxyErrors"/>). (C1) A failure forgets the
-    /// host's kept address, so the next request looks the name up again.</exception>
+    /// (<see cref="ProxyErrors"/>). (C1) A failure ends the time of the
+    /// host's kept address, so the next request looks the name up again - (C5) that has to connect, where this one had reached the server (<see cref="Mistrust"/>).</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     private async Task<HttpResponseMessage> SendCoreAsync(HttpRequestMessage request, RequestHop? hop, AnswerStage? above, bool async, CancellationToken cancellationToken)
     {
@@ -137,10 +137,10 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
             }
             catch (Exception e) when (e is HttpRequestException or TaskCanceledException { InnerException: TimeoutException })
             {
-                Forget(uri, origin.Way);                                    // (a connect whose time passed is a failed one, whatever .NET calls it)
-                throw;
+                Mistrust(uri, origin.Way, isReached: e is HttpRequestException { HttpRequestError: not (HttpRequestError.ConnectionError or HttpRequestError.SecureConnectionError) });
+                throw;                                                      // (a connect whose time passed is a failed one, whatever .NET calls it)
             }
-            // (C5) Behind the catch: what a redirect's next hop meets is another place's failure, and forgets no address of this one.
+            // (C5) Behind the catch: what a redirect's next hop meets is another place's failure, and says nothing against an address of this one.
             return above is null || !above.Concerns(response) ? response : await above.GoOnAsync(request, response, async, cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -197,18 +197,31 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
         }
     }
 
-    /// <summary>(C1) Forgets the addresses that a failed request was sent by: they may be the cause (a server that moved), so the next request looks its
+    /// <summary>(C1) A request failed, and the addresses that it was sent by may be the cause (a server that moved): their time is over, so the next request looks its
     /// names up again.</summary>
     /// <param name="uri">The request's URI.</param>
     /// <param name="way">(C5) Its way through a proxy, or null.</param>
-    private void Forget(Uri uri, ProxyWay? way)
+    /// <param name="isReached">(C5) Whether it had a connection there, and failed behind that: then whoever finds one open goes on over it, and who has to connect asks first (<see cref="HostResolver.Doubt"/>). Else everybody asks (<see cref="HostResolver.Forget"/>).
+    /// A proxy that opened no tunnel was reached; where it failed at an address that this side had told it (SOCKS 4), the next tunnel is a connect, and asks.</param>
+    private void Mistrust(Uri uri, ProxyWay? way, bool isReached)
     {
         // The URI's name, the one looked up (a Host header's names the server, not where it is) - but not behind a proxy, which looks it up itself, except
         // for one of SOCKS 4, which can only be told an address.
         if (way is null or { Kind: Native.ProxySocks4 } && uri.HostNameType is not (UriHostNameType.IPv4 or UriHostNameType.IPv6))
-            names.Forget(uri.IdnHost);
+            MistrustName(uri.IdnHost, isReached);
         if (way is { Proxy.HostIsAddress: false })
-            names.Forget(way.Proxy.Host);
+            MistrustName(way.Proxy.Host, isReached);
+    }
+
+    /// <summary>(C5) The same of one name.</summary>
+    /// <param name="name">The name.</param>
+    /// <param name="isReached">Whether the request had a connection there.</param>
+    private void MistrustName(string name, bool isReached)
+    {
+        if (isReached)
+            names.Doubt(name);
+        else
+            names.Forget(name);
     }
 
     /// <summary>

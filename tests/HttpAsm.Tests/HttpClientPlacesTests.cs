@@ -581,6 +581,149 @@ public sealed class HttpClientPlacesTests
     }
 
     /// <summary>
+    /// One of two connections ends with an answer that no client can read, and the name server says nothing by then: the next requests go over the other one, and wait for no name, over each handler. (Until 2026-12-25 ours forgot a name's address with every request that failed, and whoever came
+    /// next waited for the name server, for 1.8 seconds where that was out.)
+    /// </summary>
+    /// <param name="which">.NET's handler, or one of our engines.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.DotNet)]
+    [InlineData(SideBySideHandler.Workers)]
+    [InlineData(SideBySideHandler.Blocking)]
+    public async Task GoesOnBesideARequestThatFailed(SideBySideHandler which)
+    {
+        Platform.RequireLinuxX64();
+        using var both = new Barrier(2);
+        using var server = new RawUpstream((socket, _) =>
+        {
+            while (RawUpstream.TryReadHead(socket, out string head, out List<byte> _rest))
+            {
+                if (head.StartsWith("GET /broken ", StringComparison.Ordinal))
+                {
+                    socket.Send("NONSENSE\r\n\r\n"u8.ToArray());
+                    break;
+                }
+
+                if (head.StartsWith("GET /both ", StringComparison.Ordinal))
+                {
+                    both.SignalAndWait(TimeSpan.FromSeconds(20), Token);    // (so that two connections are open)
+                }
+
+                socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8.ToArray());
+            }
+        });
+        Task<IPAddress[]> says = Task.FromResult<IPAddress[]>([IPAddress.Loopback]);
+        var names = new HostResolver((_, _) => Volatile.Read(ref says), () => 0) { Patience = Timeout.InfiniteTimeSpan };
+        HttpAsmClientOptions options = new HttpAsmClientOptions { Workers = 1 }.Clone();
+        using IClientEngine engine = which == SideBySideHandler.Blocking ? new BlockingEngine(options, names) : new WorkersEngine(options, names);
+        using var stage = new HttpConnectionHandler(engine, names, proxy: null, proxyCredentials: null);
+        using var dotNet = new HttpMessageInvoker(new SocketsHttpHandler
+        {
+            UseProxy = false,
+            ConnectCallback = async (context, token) =>
+            {
+                IPAddress address = (await Volatile.Read(ref says).WaitAsync(token))[0];
+                var socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
+                await socket.ConnectAsync(address, context.DnsEndPoint.Port, token);
+                return new NetworkStream(socket, ownsSocket: true);
+            },
+        });
+
+        async Task<string> AskAsync(string path)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"http://a.example:{server.Port}{path}");
+            Task<HttpResponseMessage> sending = which == SideBySideHandler.DotNet ? dotNet.SendAsync(request, Token) : stage.SendAsync(request, async: true, Token).AsTask();
+            using HttpResponseMessage answer = await sending.WaitAsync(TimeSpan.FromSeconds(20), Token);
+            return await answer.Content.ReadAsStringAsync(Token);
+        }
+
+        Assert.All(await Task.WhenAll(AskAsync("/both"), AskAsync("/both")), answer => Assert.Equal("ok", answer));
+        Volatile.Write(ref says, new TaskCompletionSource<IPAddress[]>().Task);
+        HttpRequestException broken = await Assert.ThrowsAsync<HttpRequestException>(() => AskAsync("/broken"));
+        Assert.Equal(HttpRequestError.InvalidResponse, broken.HttpRequestError);
+        for (int i = 0; i < 3; i++)
+        {
+            Assert.Equal("ok", await AskAsync("/"));
+        }
+
+        Assert.Equal(2, server.Connections);
+    }
+
+    /// <summary>
+    /// A request that failed ends its name's minute. Where it had reached the server, or the proxy, the next one goes on over what is open there, whatever the name server takes, and the one behind the lookup goes where the name leads now. Where nobody could connect, everybody waits for the lookup; and so does,
+    /// behind either, who has to connect.
+    /// </summary>
+    /// <param name="failure">How it fails; null: the time of its connect passed.</param>
+    /// <param name="reached">Whether that says that it had a connection.</param>
+    /// <param name="scheme">The proxy's scheme; "" for none.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(HttpRequestError.ResponseEnded, true, "")]
+    [InlineData(HttpRequestError.InvalidResponse, true, "")]
+    [InlineData(HttpRequestError.HttpProtocolError, true, "")]
+    [InlineData(HttpRequestError.ConfigurationLimitExceeded, true, "")]
+    [InlineData(HttpRequestError.Unknown, true, "")]
+    [InlineData(HttpRequestError.ConnectionError, false, "")]
+    [InlineData(HttpRequestError.SecureConnectionError, false, "")]
+    [InlineData(null, false, "")]
+    [InlineData(HttpRequestError.ProxyTunnelError, true, "http")]
+    [InlineData(HttpRequestError.ConnectionError, false, "http")]
+    [InlineData(HttpRequestError.ProxyTunnelError, true, "socks4")]
+    [InlineData(HttpRequestError.ConnectionError, false, "socks4")]
+    public async Task AsksForANameAgainBehindAFailure(HttpRequestError? failure, bool reached, string scheme)
+    {
+        TimeSpan soon = TimeSpan.FromSeconds(20);
+        byte moved = 0;
+        Task speaks = Task.CompletedTask;
+        var names = new HostResolver(async (name, _) =>
+        {
+            await Volatile.Read(ref speaks);
+            return [new IPAddress([10, moved, 0, (byte)name.Length])];
+        }, () => 0) { Patience = Timeout.InfiniteTimeSpan };
+        bool fails = false;
+        Exception Failed() => failure is { } kind ? new HttpRequestException(kind, "it failed") : new TaskCanceledException("it took too long", new TimeoutException());
+        using var engine = new ToldEngine(request => fails ? throw Failed() : new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = request });
+        using var stage = new HttpConnectionHandler(engine, names, scheme.Length == 0 ? null : new WebProxy(new Uri($"{scheme}://proxy.example:1080")), proxyCredentials: null);
+        string uri = scheme == "http" ? "https://a.example/" : "http://a.example/";     // (what goes through a tunnel of the proxy's)
+        foreach (bool open in (bool[])[true, false])
+        {
+            await SendAsync(stage, uri);
+            Origin first = engine.Last;
+            var silence = new TaskCompletionSource();
+            Volatile.Write(ref speaks, silence.Task);
+            moved++;
+            fails = true;
+            Assert.NotNull(await Record.ExceptionAsync(() => SendAsync(stage, uri)));
+            fails = false;
+            Assert.Equal(first, engine.Last);
+
+            engine.IsOpenWhereItWas = open;
+            Task next = SendAsync(stage, uri);
+            if (reached && open)
+            {
+                await next.WaitAsync(soon, Token);
+                Assert.Equal(first, engine.Last);
+            }
+            else
+            {
+                await Task.Delay(50, Token);
+                Assert.False(next.IsCompleted);
+            }
+
+            silence.SetResult();
+            await next.WaitAsync(soon, Token);
+            while (names.IsLookingUp("a.example") || names.IsLookingUp("proxy.example"))
+            {
+                await Task.Delay(1, Token);
+            }
+
+            await SendAsync(stage, uri).WaitAsync(soon, Token);
+            Assert.Equal(new IPAddress([10, moved, .. first.Address.GetAddressBytes()[2..]]), engine.Last.Address);
+            Assert.Equal(scheme == "socks4" ? $"10.{moved}.0.9" : first.Way?.Host, engine.Last.Way?.Host);
+        }
+    }
+
+    /// <summary>
     /// The time that a program gives its connects holds for the lookup of a name too, which is where the way to a server begins: where a name server says nothing, the request ends when it passed, with the exception of every connect whose time passed. (Until 2026-12-25
     /// the system's resolver alone said when, after ten seconds and more.)
     /// </summary>
@@ -617,7 +760,7 @@ public sealed class HttpClientPlacesTests
     }
 
     /// <summary>
-    /// A request that failed forgets its name's address, and with it every place that was made of it - its other ports, its other protocols -, and no other name's. An address literal has nothing to look up.
+    /// A request that could not connect forgets its name's address, and with it every place that was made of it - its other ports, its other protocols -, and no other name's. An address literal has nothing to look up.
     /// </summary>
     /// <returns>The test.</returns>
     [Fact]

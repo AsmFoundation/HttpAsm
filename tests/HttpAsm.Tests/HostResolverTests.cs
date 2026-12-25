@@ -143,6 +143,11 @@ public sealed class HostResolverTests
             kept = await names.KeptAsync("a.test", token).AsTask().WaitAsync(Soon, token);
             Assert.Equal((before, true), (kept.Address, names.Holds(kept)));
             Assert.Same(kept, await names.KeptAsync("a.test", token).AsTask().WaitAsync(Soon, token));
+            while (Volatile.Read(ref calls) == 1)
+            {
+                await Task.Delay(1, token);                                 // (the lookup runs on the pool, and a millisecond's patience may be over before it began)
+            }
+
             Assert.Equal(silent ? 2 : 1 + minute, Volatile.Read(ref calls)); // (no second lookup beside one that still waits for its answer)
         }
 
@@ -430,6 +435,65 @@ public sealed class HostResolverTests
         Assert.NotSame(first, second);
         Assert.Equal((false, true), (names.Holds(first), names.Holds(second)));
         Assert.Same(second, await names.KeptAsync("a.test", token));
+    }
+
+    /// <summary>
+    /// (C5) A request that reached a server and failed ends the minute of its name's address, and nothing else: whoever finds connections open there goes on with it, one lookup beside, and who has to connect waits for what that brings - the same address, which is the same object for another minute, or
+    /// another one. No other name's is touched, and an address that nobody could connect to is not brought back.
+    /// </summary>
+    [Fact]
+    public async Task EndsTheMinuteOfAnAddressWhereARequestFailed()
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        IPAddress before = IPAddress.Parse("10.0.0.1"), after = IPAddress.Parse("10.0.0.2");
+        long now = 0;
+        int calls = 0;
+        TaskCompletionSource<IPAddress[]> answer = new();
+        Task<IPAddress[]> says = Task.FromResult<IPAddress[]>([before]);
+        var names = new HostResolver((_, _) =>
+        {
+            Interlocked.Increment(ref calls);
+            return Volatile.Read(ref says);
+        }, () => Volatile.Read(ref now)) { Patience = Timeout.InfiniteTimeSpan };
+        KeptAddress kept = await names.KeptAsync("a.test", token);
+        names.Doubt("c.test");                                              // (which nobody asked for)
+
+        foreach (IPAddress next in (IPAddress[])[before, after])
+        {
+            KeptAddress other = await names.KeptAsync($"{next}.test", token);
+            Volatile.Write(ref says, answer.Task);
+            int asked = Volatile.Read(ref calls);
+            Interlocked.Add(ref now, 10_000);
+            names.Doubt("a.test");
+            Assert.Equal((false, true), (names.Holds(kept), names.Holds(other)));
+            Assert.Same(kept, names.Known("a.test"));
+            Task<KeptAddress> connects = names.KeptAsync("a.test", token).AsTask();
+            names.GoOn("a.test", kept);
+            Assert.True(names.Holds(kept));                                 // (for those who go on, until the lookup is over)
+            await Task.Delay(20, token);
+            Assert.False(connects.IsCompleted);
+
+            answer.SetResult([next]);
+            KeptAddress found = await connects.WaitAsync(Soon, token);
+            Assert.Equal((next, next.Equals(before), asked + 1), (found.Address, ReferenceEquals(kept, found), Volatile.Read(ref calls)));
+            Interlocked.Add(ref now, 49_999);
+            Assert.True(names.Holds(found));                                // (its minute began with the lookup)
+            answer = new TaskCompletionSource<IPAddress[]>();
+            if (next.Equals(after))
+            {
+                kept = found;
+            }
+        }
+
+        // Once its minute is over a doubt takes nothing and gives nothing; and what was forgotten stays so.
+        Interlocked.Add(ref now, 10_001);
+        names.Doubt("a.test");
+        Assert.False(names.Holds(kept));
+        Assert.Same(kept, names.Known("a.test"));
+        names.Forget("a.test");
+        names.Doubt("a.test");
+        Assert.Null(names.Known("a.test"));
+        Assert.Equal((false, true), (names.Holds(kept), kept.IsForgotten));
     }
 
     /// <summary>The first IPv4 address is taken (an IPv6 one before it skipped); (2026-12-18, one address type
