@@ -40,11 +40,22 @@ HA_CC_TARGET    equ 0x80    ; an octet a request-target may hold as is (RFC 3986
 HA_CC_VALUE     equ HA_CC_VCHAR | HA_CC_OBS | HA_CC_WS
 
 ; -----------------------------------------------------------------------------
+; Bits of the 256-byte table ha_uri_class (semantics/tables.asm): the octets a loop over a URI
+; reference has to look at (semantics/resolve.asm); every other one it passes over or copies.
+; -----------------------------------------------------------------------------
+HA_UC_COPY      equ 0x01    ; not to be copied unseen: what no URI holds as it is, "#", and "%",
+                            ; which must begin an escape
+HA_UC_AUTHORITY equ 0x02    ; ends an authority - "/", "?", "#", and "\" in an http URI -, or, "@",
+                            ; the user before its host
+HA_UC_PATH      equ 0x04    ; ends a path - "?", "#" -, or may make a dot segment: ".", "%", "\"
+
+; -----------------------------------------------------------------------------
 ; Internal data (semantics/tables.asm). The file that defines them sets HA_DEFINING_TABLES
 ; first: NASM refuses a symbol declared extern and then defined in the same object.
 ; -----------------------------------------------------------------------------
 %ifndef HA_DEFINING_TABLES
 extern ha_char_class        ; 256 bytes of HA_CC_* bits, indexed by octet value
+extern ha_uri_class         ; 256 bytes of HA_UC_* bits, indexed by octet value
 extern ha_hex_value         ; 256 bytes: an octet's HEXDIG value (0-15), 0xFF when not a HEXDIG
 extern ha_x16_1f            ; 16 bytes of 0x1F: the highest CTL below SP, for pminub
 extern ha_x16_09            ; 16 bytes of 0x09: HTAB, the one CTL a field value may hold

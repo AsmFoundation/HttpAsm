@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
@@ -348,6 +349,101 @@ public sealed class HttpClientRedirectTests
         }
 
         http2?.AssertNoFailures();
+    }
+
+    /// <summary>
+    /// A content whose own code does not return holds back its second sending and nothing more: the request ends at the caller's word all the same, with the exception of .NET's handler and its next hop never
+    /// sent; and once that code has returned, the same content goes again. (Asked of the handler itself, for HttpClient puts an exception of its own around most.)
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task EndsAtTheCallersWordWhileItsContentIsStillWritten()
+    {
+        Platform.RequireLinuxX64();
+        var asked = new ConcurrentQueue<string>();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            while (peer.ReadFrame() is { } frame)
+            {
+                if (frame.Type == H2Peer.Headers)
+                {
+                    string path = peer.Path(frame.Stream);
+                    asked.Enqueue(path);
+                    if (path == "/from")
+                    {
+                        peer.Respond(frame.Stream, 307, [], ("location", "/to"));
+                    }
+                    else
+                    {
+                        peer.Respond(frame.Stream, 200, "there"u8.ToArray());
+                    }
+                }
+            }
+        });
+        using var client = new HttpMessageInvoker(new HttpAsmHandler());
+        using var content = new StuckContent();
+        HttpRequestMessage Put() => new(HttpMethod.Put, $"http://127.0.0.1:{origin.Port}/from") { Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionExact, Content = content };
+
+        using var word = new CancellationTokenSource();
+        Task<HttpResponseMessage> sending = client.SendAsync(Put(), word.Token);
+        await content.Stuck.WaitAsync(TimeSpan.FromSeconds(30), Token);
+        await Task.Delay(100, Token);                               // (by now the redirect is read, and its next hop waits for the content)
+        Assert.False(sending.IsCompleted);
+        word.Cancel();
+        Exception? end = await Record.ExceptionAsync(() => sending);
+        Assert.Equal((typeof(TaskCanceledException), word.Token), (end?.GetType(), (end as OperationCanceledException)?.CancellationToken));
+        Assert.Equal(["/from"], asked);
+
+        content.Release();
+        using HttpResponseMessage response = await client.SendAsync(Put(), Token);
+        Assert.Equal((HttpStatusCode.OK, "there"), (response.StatusCode, await response.Content.ReadAsStringAsync(Token)));
+        Assert.Equal(["/from", "/from", "/to"], asked);
+        origin.AssertNoFailures();
+    }
+
+    /// <summary>A content of 2 MiB (more than the engine keeps to itself before it sends a request) whose code stays where it is once it has written them, until it is let go; from then on it returns.</summary>
+    private sealed class StuckContent : HttpContent
+    {
+        /// <summary>Set once the code has written what it writes.</summary>
+        private readonly TaskCompletionSource stuck = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Set once the code may return.</summary>
+        private readonly TaskCompletionSource released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Completes once the code has written what it writes.</summary>
+        public Task Stuck => stuck.Task;
+
+        /// <summary>Lets the code return, now and whenever it is called again.</summary>
+        public void Release() => released.TrySetResult();
+
+        /// <summary>Writes, and stays.</summary>
+        /// <param name="stream">Where to.</param>
+        /// <param name="context">Unused.</param>
+        /// <returns>A task that completes once the code is let go.</returns>
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            try
+            {
+                await stream.WriteAsync(new byte[2 << 20]);
+            }
+            catch (Exception)
+            {
+                // The answer came first and ended the upload. This code has more to do, as a program's may.
+            }
+
+            stuck.TrySetResult();
+            await released.Task;
+        }
+
+        /// <summary>Tells no length.</summary>
+        /// <param name="length">0.</param>
+        /// <returns>False.</returns>
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
     }
 
     /// <summary>A stream that takes its time, and counts the reads and seeks that came while another read was under way.</summary>

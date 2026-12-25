@@ -6,7 +6,7 @@ namespace HttpAsm.Tests;
 /// <summary>
 /// (M5's client, C5) The cookie store (src/HttpAsm/cookies.asm): RFC 6265's storage model (5.3) and its Cookie header (5.4), and what httpasm.h
 /// adds to them. Each rule is held to explicit values and to <see cref="CookieModel.Store"/>, the RFC's steps over a list in C#, which is
-/// given every call beside it; then random sequences of calls to both; then the 222 cases of the RFC's own author; then many threads at
+/// given every call beside it; then random sequences of calls to both; then the 217 cases of the RFC's own author; then many threads at
 /// once, whose every answer must be one state of the store.
 /// </summary>
 public sealed class CookieStoreTests

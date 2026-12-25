@@ -19,16 +19,53 @@
 ;   - whitespace around the reference is no part of it (appendix C).
 ; A scheme goes out in lower case (3.1: "should only produce lowercase scheme names"); nothing else is normalized.
 ;
-; URIs are public: nothing here is constant time. Not a hot path (once a redirect): scalar code, no tiers.
+; Two passes over each text, one that finds its parts and one that writes them. Their loops stop only at what ha_uri_class marks for
+; them; where a text is long, a query most often - a sign-in's Location has hundreds of octets of it -, they go sixteen octets at
+; a time with SSE2, every tier's baseline. URIs are public: nothing here is constant time.
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
 %include "semantics/resolve.inc"
 
 section .rodata
+; URI_LOOK's constants.
+align 16
+uri_x01:        times 16 db 0x01
+uri_x21:        times 16 db 0x21
+uri_x23:        times 16 db '#'
+uri_x25:        times 16 db '%'
+uri_x60:        times 16 db '`'
+uri_x62:        times 16 db 0x62
+uri_x7a:        times 16 db 'z'
+uri_x7e:        times 16 db 0x7E
 hexadecimal:    db "0123456789ABCDEF"           ; an escape's digits go out in upper case (RFC 3986 2.1)
 
 section .text
+
+; URI_LOOK: eax = a bit for each of xmm0's sixteen octets that HA_UC_COPY marks, the lowest its first - and for "~", which a copy
+; that looks at it leaves as it is. Clobbers xmm1, xmm2.
+%macro URI_LOOK 0
+    movdqa  xmm1, [rel uri_x21]
+    pcmpgtb xmm1, xmm0                      ; controls and the space; and, as the compare is signed, all past 0x7F
+    movdqa  xmm2, xmm0
+    por     xmm2, [rel uri_x62]
+    pcmpeqb xmm2, [rel uri_x7e]             ; < > \ ^ | (~)
+    por     xmm1, xmm2
+    movdqa  xmm2, xmm0
+    por     xmm2, [rel uri_x01]
+    pcmpeqb xmm2, [rel uri_x23]             ; " #
+    por     xmm1, xmm2
+    movdqa  xmm2, xmm0
+    pcmpeqb xmm2, [rel uri_x25]             ; %
+    por     xmm1, xmm2
+    movdqa  xmm2, xmm0
+    pcmpeqb xmm2, [rel uri_x60]             ; `
+    por     xmm1, xmm2
+    movdqa  xmm2, xmm0
+    pcmpgtb xmm2, [rel uri_x7a]             ; { | } (~) DEL
+    por     xmm1, xmm2
+    pmovmskb eax, xmm1
+%endmacro
 
 ; -----------------------------------------------------------------------------
 ; int64_t httpasm_uri_resolve(uint8_t *out, size_t capacity, const uint8_t *base, size_t base_length,
@@ -36,8 +73,15 @@ section .text
 ;   reference[0..reference_length) resolved against base[0..base_length) into out (httpasm.h). Returns the result's octets; -1
 ;   when the reference has no scheme and the base none either (nothing to resolve against), or a text passes 4 GiB; -2 when
 ;   the room is less than HTTPASM_URI_ROOM of the two lengths, whatever the result would have needed.
-;   In: rdi, rsi, rdx, rcx, r8, r9. Clobbers the caller-saved registers. Reads the two texts only.
+;   In: rdi, rsi, rdx, rcx, r8, r9. Clobbers the caller-saved registers. Reads the two texts only; writes in the room, past the
+;   result as well.
 ; -----------------------------------------------------------------------------
+UO_BASE     equ 0                           ; struc uri_parts: the base's
+UO_WRITTEN  equ UO_BASE + uri_parts_size    ; struc uri_written: what the result is made of, which this caller does not hear
+UO_OUT      equ UO_WRITTEN + uri_written_size
+UO_TEXT     equ UO_OUT + 8                  ; the reference
+UO_OCTETS   equ UO_TEXT + 8
+UO_FRAME    equ UO_OCTETS + 8               ; (nothing called here needs rsp aligned)
 global httpasm_uri_resolve:function (httpasm_uri_resolve.end - httpasm_uri_resolve)
 align 16
 httpasm_uri_resolve:
@@ -49,15 +93,23 @@ httpasm_uri_resolve:
     lea     rax, [rax + rax * 2 + URI_ROOM_BASE]
     cmp     rsi, rax
     jb      .no_room
-    sub     rsp, uri_written_size + 8
-    mov     rsi, rdx
-    mov     rdx, rcx
-    mov     rcx, r8
-    mov     r8, r9
-    mov     r9, rsp                         ; the parts it is made of, which this caller does not hear
+    sub     rsp, UO_FRAME
+    mov     [rsp + UO_OUT], rdi
+    mov     [rsp + UO_TEXT], r8
+    mov     [rsp + UO_OCTETS], r9
+    mov     rdi, rdx
+    mov     rsi, rcx
+    lea     rdx, [rsp + UO_BASE]
+    xor     ecx, ecx
+    call    ha_uri_split
+    mov     rdi, [rsp + UO_OUT]
+    lea     rsi, [rsp + UO_BASE]
+    mov     rcx, [rsp + UO_TEXT]
+    mov     r8, [rsp + UO_OCTETS]
+    lea     r9, [rsp + UO_WRITTEN]
     xor     eax, eax
     call    ha_uri_resolve
-    add     rsp, uri_written_size + 8
+    add     rsp, UO_FRAME
     ret
 .no_uri:
     mov     rax, -1
@@ -69,9 +121,10 @@ httpasm_uri_resolve:
 
 ; -----------------------------------------------------------------------------
 ; ha_uri_split: where a URI reference's parts lie (RFC 3986 appendix B's expression, read left to right), whitespace at its ends
-;   left out. Only delimiters are looked for: what stands between them is judged by who writes it or connects to it.
+;   left out. Only delimiters are looked for: what stands between them is judged by who writes it or connects to it. One pass: a part
+;   is over at the first octet that can end it, and none of these can stand in a part before.
 ;   In: rdi = the text, rsi = its octets, rdx = struc uri_parts, ecx = .http for a reference without a scheme (its base's).
-;   Out: the record. Clobbers rax, rcx, rdi, r8-r11.
+;   Out: the record. Clobbers rax, rcx, rdi, r8-r11, xmm0, xmm1.
 ; -----------------------------------------------------------------------------
 global ha_uri_split:function hidden (ha_uri_split.end - ha_uri_split)
 align 16
@@ -98,41 +151,13 @@ ha_uri_split:
     mov     [rdx + uri_parts.scheme], rax
     mov     [rdx + uri_parts.http], rcx
     mov     [rdx + uri_parts.authority], rax
+    mov     [rdx + uri_parts.dots], rax
     mov     [rdx + uri_parts.query], rax
     mov     [rdx + uri_parts.fragment], rax
-    ; The fragment first: whatever else it holds, the first "#" ends all the other parts. Then the query, behind the first "?".
-    mov     r10, rdi
-.hash:
-    cmp     r10, r8
-    jae     .no_fragment
-    cmp     byte [r10], '#'
-    je      .fragment
-    inc     r10
-    jmp     .hash
-.fragment:
-    lea     rax, [r10 + 1]
-    mov     [rdx + uri_parts.fragment], rax
-    mov     [rdx + uri_parts.fragment_end], r8
-    mov     r8, r10
-.no_fragment:
-    mov     r10, rdi
-.question:
-    cmp     r10, r8
-    jae     .no_query
-    cmp     byte [r10], '?'
-    je      .query
-    inc     r10
-    jmp     .question
-.query:
-    lea     rax, [r10 + 1]
-    mov     [rdx + uri_parts.query], rax
-    mov     [rdx + uri_parts.query_end], r8
-    mov     r8, r10
-.no_query:
-    mov     [rdx + uri_parts.path_end], r8
+    lea     r11, [rel ha_uri_class]
     ; scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ), and the ":" that makes it one: "1a:b" and ":x" are paths.
     cmp     rdi, r8
-    jae     .hierarchy
+    jae     .path
     movzx   eax, byte [rdi]
     test    byte [r9 + rax], HA_CC_ALPHA
     jz      .hierarchy
@@ -140,19 +165,22 @@ ha_uri_split:
 .scheme:
     inc     r10
     cmp     r10, r8
-    jae     .hierarchy
+    jae     .no_scheme
     movzx   eax, byte [r10]
-    cmp     al, ':'
-    je      .scheme_end
     test    byte [r9 + rax], HA_CC_ALPHA | HA_CC_DIGIT
     jnz     .scheme
+    cmp     al, ':'
+    je      .scheme_end
     cmp     al, '+'
     je      .scheme
     cmp     al, '-'
     je      .scheme
     cmp     al, '.'
     je      .scheme
-    jmp     .hierarchy
+.no_scheme:
+    ; A path, then, whose first octets are known: none of them ends it, and none begins a dot segment, since its first is a letter.
+    mov     [rdx + uri_parts.path], rdi
+    jmp     .path_octet
 .scheme_end:
     mov     rax, r10
     sub     rax, rdi
@@ -161,17 +189,17 @@ ha_uri_split:
     xor     ecx, ecx
     cmp     rax, 4
     jb      .known
-    mov     r11d, [rdi]
-    or      r11d, 0x20202020
-    cmp     r11d, 'http'
+    mov     r9d, [rdi]
+    or      r9d, 0x20202020
+    cmp     r9d, 'http'
     jne     .known
     cmp     rax, 4
     je      .http
     cmp     rax, 5
     jne     .known
-    movzx   r11d, byte [rdi + 4]
-    or      r11d, 0x20
-    cmp     r11d, 's'
+    movzx   r9d, byte [rdi + 4]
+    or      r9d, 0x20
+    cmp     r9d, 's'
     jne     .known
 .http:
     mov     ecx, 1
@@ -189,33 +217,126 @@ ha_uri_split:
     HA_URI_SLASH eax, rcx, .path
     add     rdi, 2
     mov     [rdx + uri_parts.authority], rdi
+    mov     [rdx + uri_parts.host], rdi
 .authority:
     cmp     rdi, r8
     jae     .authority_end
     movzx   eax, byte [rdi]
-    HA_URI_SLASH eax, rcx, .authority_next
+    inc     rdi
+    test    byte [r11 + rax], HA_UC_AUTHORITY
+    jz      .authority
+    cmp     al, '@'
+    je      .user
+    cmp     al, '\'
+    jne     .authority_over
+    test    rcx, rcx
+    jz      .authority                      ; (a "/" in an http URI alone)
+.authority_over:
+    dec     rdi
 .authority_end:
     mov     [rdx + uri_parts.authority_end], rdi
 .path:
     mov     [rdx + uri_parts.path], rdi
-    ret
-.authority_next:
-    inc     rdi
+    mov     r10, rdi
+.path_octet:
+    cmp     r10, r8
+    jae     .path_end
+    movzx   eax, byte [r10]
+    inc     r10
+    test    byte [r11 + rax], HA_UC_PATH
+    jz      .path_octet
+    cmp     al, '?'
+    je      .query
+    cmp     al, '#'
+    je      .fragment
+    cmp     al, '\'
+    je      .backslash
+    ; "." or "%": a dot segment may begin with it, where a segment begins (behind a "\" one is known to be possible already)
+    lea     rax, [r10 - 1]
+    cmp     rax, [rdx + uri_parts.path]
+    je      .dots
+    cmp     byte [r10 - 2], '/'
+    jne     .path_octet
+.dots:
+    mov     qword [rdx + uri_parts.dots], 1
+    jmp     .path_octet
+.user:
+    mov     [rdx + uri_parts.host], rdi
     jmp     .authority
+.backslash:
+    test    rcx, rcx
+    jnz     .dots
+    jmp     .path_octet
+.path_end:
+    mov     [rdx + uri_parts.path_end], r8
+    ret
+.query:
+    lea     rax, [r10 - 1]
+    mov     [rdx + uri_parts.path_end], rax
+    mov     [rdx + uri_parts.query], r10
+    ; Nothing but a "#" ends a query: sixteen octets at a time, the text's last ones over some that were looked at before
+    movdqa  xmm1, [rel uri_x23]
+.sixteen:
+    lea     rax, [r10 + 16]
+    cmp     rax, r8
+    ja      .last
+    movdqu  xmm0, [r10]
+    pcmpeqb xmm0, xmm1
+    pmovmskb ecx, xmm0
+    test    ecx, ecx
+    jnz     .hash
+    mov     r10, rax
+    jmp     .sixteen
+.last:
+    lea     rax, [r8 - 16]
+    cmp     rax, [rdx + uri_parts.text]
+    jb      .query_octet                    ; (a text shorter than that)
+    mov     rcx, r10
+    sub     rcx, rax                        ; so many of them were looked at, 1 to 16
+    movdqu  xmm0, [rax]
+    pcmpeqb xmm0, xmm1
+    pmovmskb eax, xmm0
+    shr     eax, cl
+    mov     ecx, eax
+    jnz     .hash                           ; (shr's flags: cl is not 0)
+.query_end:
+    mov     [rdx + uri_parts.query_end], r8
+    ret
+.query_octet:
+    cmp     r10, r8
+    jae     .query_end
+    cmp     byte [r10], '#'
+    je      .query_hash
+    inc     r10
+    jmp     .query_octet
+.hash:
+    bsf     ecx, ecx
+    add     r10, rcx
+.query_hash:
+    mov     [rdx + uri_parts.query_end], r10
+    inc     r10
+    jmp     .fragment_here
+.fragment:
+    lea     rax, [r10 - 1]
+    mov     [rdx + uri_parts.path_end], rax
+.fragment_here:
+    ; whatever else it holds
+    mov     [rdx + uri_parts.fragment], r10
+    mov     [rdx + uri_parts.fragment_end], r8
+    ret
 .end:
 
 ; -----------------------------------------------------------------------------
 ; ha_uri_resolve: httpasm_uri_resolve's work, for a caller that wants to know what the result is made of.
-;   In: rdi = out, with room for HTTPASM_URI_ROOM octets, rsi = the base, rdx = its octets, rcx = the reference, r8 = its octets
-;   (each under 4 GiB), r9 = struc uri_written, eax = URI_FRAGMENT and URI_NO_USERINFO, or 0. The room overlaps neither text.
-;   Out: rax = the result's octets and the record, or -1 (no scheme in either). Clobbers the caller-saved registers.
+;   In: rdi = out, with room for HTTPASM_URI_ROOM octets, rsi = the base's struc uri_parts (ha_uri_split), rcx = the reference, r8 = its
+;   octets (each text under 4 GiB), r9 = struc uri_written, eax = URI_FRAGMENT and URI_NO_USERINFO, or 0. The room overlaps neither
+;   text. Out: rax = the result's octets and the record, or -1 (no scheme in either). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
-UR_BASE     equ 0                           ; struc uri_parts, each
-UR_REF      equ UR_BASE + uri_parts_size
-UR_TEXT     equ UR_REF + uri_parts_size     ; the reference as it was given, over the base's split
-UR_OCTETS   equ UR_TEXT + 8
-UR_FLAGS    equ UR_OCTETS + 8
-UR_FRAME    equ UR_FLAGS + 8                ; (8 mod 16 or not: nothing called here needs rsp aligned)
+UR_REF      equ 0                           ; struc uri_parts: the reference's
+UR_BASE     equ UR_REF + uri_parts_size     ; -> struc uri_parts: the base's
+UR_FLAGS    equ UR_BASE + 8
+UR_QUERY_END equ UR_FLAGS + 8               ; where T.query ends in its text
+UR_FRAME    equ UR_QUERY_END + 8            ; (8 mod 16 or not: nothing called here needs rsp aligned)
 global ha_uri_resolve:function hidden (ha_uri_resolve.end - ha_uri_resolve)
 align 16
 ha_uri_resolve:
@@ -228,25 +349,20 @@ ha_uri_resolve:
     sub     rsp, UR_FRAME
     mov     rbx, rdi                        ; the result's first octet
     mov     rbp, r9
-    mov     [rsp + UR_TEXT], rcx
-    mov     [rsp + UR_OCTETS], r8
+    mov     [rsp + UR_BASE], rsi
     mov     [rsp + UR_FLAGS], rax
-    lea     r14, [rel ha_char_class]
+    lea     r14, [rel ha_uri_class]
     lea     r15, [rel ha_hex_value]
-    mov     rdi, rsi
-    mov     rsi, rdx
-    lea     rdx, [rsp + UR_BASE]
-    xor     ecx, ecx
-    call    ha_uri_split
-    mov     rdi, [rsp + UR_TEXT]
-    mov     rsi, [rsp + UR_OCTETS]
+    mov     rdi, rcx
+    mov     rcx, [rsi + uri_parts.http]
+    mov     rsi, r8
     lea     rdx, [rsp + UR_REF]
-    mov     rcx, [rsp + UR_BASE + uri_parts.http]
     call    ha_uri_split
     mov     rdi, rbx
     ; ---- T.scheme and where T.authority comes from: r12 the text with the scheme, r13 the one with the authority
     lea     r12, [rsp + UR_REF]
     mov     r13, r12
+    mov     rdx, [rsp + UR_BASE]
     mov     rcx, [r12 + uri_parts.scheme]
     test    rcx, rcx
     jz      .relative
@@ -254,13 +370,13 @@ ha_uri_resolve:
     ; same). "http" and "https" differ in their length, so that two of http's with schemes of one length have the same one.
     cmp     qword [r12 + uri_parts.http], 0
     je      .scheme
-    cmp     qword [rsp + UR_BASE + uri_parts.http], 0
+    cmp     qword [rdx + uri_parts.http], 0
     je      .scheme
-    cmp     rcx, [rsp + UR_BASE + uri_parts.scheme]
+    cmp     rcx, [rdx + uri_parts.scheme]
     jne     .scheme
     mov     qword [r12 + uri_parts.scheme], 0
 .relative:
-    lea     r12, [rsp + UR_BASE]
+    mov     r12, rdx
     cmp     qword [r12 + uri_parts.scheme], 0
     je      .no_scheme
     cmp     qword [r13 + uri_parts.authority], 0
@@ -281,28 +397,25 @@ ha_uri_resolve:
     inc     rdi
     ; ---- "//" and the authority, when the text it comes from has one
     xor     eax, eax
+    mov     [rbp + uri_written.of_base], rax
+    mov     [rbp + uri_written.user], rax
     mov     rsi, [r13 + uri_parts.authority]
     test    rsi, rsi
     jz      .authority_done
     mov     word [rdi], '//'
     add     rdi, 2
     mov     r10, [r13 + uri_parts.authority_end]
-    ; A redirect takes the base's host and port, never its user: "MUST NOT generate the userinfo subcomponent" (RFC 9110 4.2.4).
-    ; The last "@" ends it: an earlier one, which should have been encoded, is the user's (as httpasm_uri_equal reads it).
-    lea     rcx, [rsp + UR_BASE]
-    cmp     r13, rcx
+    mov     rcx, [r13 + uri_parts.host]
+    cmp     r13, rdx
     jne     .authority
+    ; A redirect takes the base's host and port, never its user: "MUST NOT generate the userinfo subcomponent" (RFC 9110 4.2.4).
+    mov     qword [rbp + uri_written.of_base], 1
     test    dword [rsp + UR_FLAGS], URI_NO_USERINFO
-    jz      .authority
-    mov     rcx, rsi
-.user:
-    cmp     rcx, r10
-    jae     .authority
-    cmp     byte [rcx], '@'
-    lea     rcx, [rcx + 1]
-    cmove   rsi, rcx
-    jmp     .user
+    cmovnz  rsi, rcx
 .authority:
+    cmp     rsi, rcx
+    setne   al
+    mov     [rbp + uri_written.user], rax
     mov     rax, rdi
     sub     rax, rbx
     mov     [rbp + uri_written.authority], rax
@@ -322,7 +435,7 @@ ha_uri_resolve:
     mov     rdx, [r12 + uri_parts.path_end]
     mov     r13, [r12 + uri_parts.query]    ; T.query: the reference's (its end beside it), or 0
     mov     rax, [r12 + uri_parts.query_end]
-    mov     [rsp + UR_TEXT], rax
+    mov     [rsp + UR_QUERY_END], rax
     xor     r11d, r11d                      ; dot segments go
     cmp     qword [r12 + uri_parts.scheme], 0
     jne     .segments
@@ -335,7 +448,7 @@ ha_uri_resolve:
     jmp     .segments
 .same_document:
     ; An empty path is the base's, taken as it is (5.2.2), and so is the query when the reference has none.
-    lea     r12, [rsp + UR_BASE]
+    mov     r12, [rsp + UR_BASE]
     mov     rsi, [r12 + uri_parts.path]
     mov     rdx, [r12 + uri_parts.path_end]
     mov     r11d, 1
@@ -343,11 +456,11 @@ ha_uri_resolve:
     jnz     .segments
     mov     r13, [r12 + uri_parts.query]
     mov     rax, [r12 + uri_parts.query_end]
-    mov     [rsp + UR_TEXT], rax
+    mov     [rsp + UR_QUERY_END], rax
     jmp     .segments
 .merge:
     ; 5.2.3: all of the base's path but its last segment, then the reference's - or "/" and that, under an authority without a path.
-    lea     r12, [rsp + UR_BASE]
+    mov     r12, [rsp + UR_BASE]
     mov     rsi, [r12 + uri_parts.path]
     mov     rdx, [r12 + uri_parts.path_end]
     cmp     rsi, rdx
@@ -360,7 +473,7 @@ ha_uri_resolve:
 .last_slash:
     movzx   eax, byte [rdx - 1]
     HA_URI_SLASH eax, qword [r12 + uri_parts.http], .not_yet
-    call    uri_segments                    ; (it ends in a "/": the reference's first segment follows)
+    call    uri_path                        ; (it ends in a "/": the reference's first segment follows)
     jmp     .merged
 .not_yet:
     dec     rdx
@@ -371,7 +484,7 @@ ha_uri_resolve:
     mov     rsi, [r12 + uri_parts.path]
     mov     rdx, [r12 + uri_parts.path_end]
 .segments:
-    call    uri_segments
+    call    uri_path
     ; Without an authority a path that begins with "//" would be read back as one (3.3 forbids it): "/." goes before it, a segment
     ; that says nothing, as the browsers write such a URI.
     cmp     qword [rbp + uri_written.authority], 0
@@ -398,7 +511,7 @@ ha_uri_resolve:
     mov     byte [rdi], '?'
     inc     rdi
     mov     rsi, r13
-    mov     r10, [rsp + UR_TEXT]
+    mov     r10, [rsp + UR_QUERY_END]
     mov     r8d, 256
     mov     r13, rdi
     call    uri_copy
@@ -412,7 +525,7 @@ ha_uri_resolve:
     jnz     .fragment
     test    dword [rsp + UR_FLAGS], URI_FRAGMENT
     jz      .fragment_done
-    lea     r12, [rsp + UR_BASE]
+    mov     r12, [rsp + UR_BASE]
     mov     rsi, [r12 + uri_parts.fragment]
     test    rsi, rsi
     jz      .fragment_done
@@ -447,24 +560,52 @@ ha_uri_resolve:
 ; -----------------------------------------------------------------------------
 ; uri_copy: [rsi, r10) to rdi, what no URI holds percent-encoded. An octet that stands goes as it is: unreserved, sub-delims, the
 ;   gen-delims - whether they delimit there or not -, and the one in r8d (256: none). "%" and two HEXDIG go as they are too, in
-;   the case they came in.
-;   In: r14 = ha_char_class, r15 = ha_hex_value. Out: rdi past what was written, rsi = r10. Clobbers rax, rcx.
+;   the case they came in. Sixteen octets are written at a time, whatever is among them, and what is wrong is written over: the room
+;   has three octets for each that is still to come.
+;   In: r14 = ha_uri_class, r15 = ha_hex_value. Out: rdi past what was written, rsi = r10. Clobbers rax, rcx, xmm0-xmm2.
 ; -----------------------------------------------------------------------------
 align 16
 uri_copy:
+.sixteen:
+    lea     rcx, [rsi + 16]
+    cmp     rcx, r10
+    ja      .octet
+    movdqu  xmm0, [rsi]
+    movdqu  [rdi], xmm0
+    URI_LOOK
+    test    eax, eax
+    jnz     .among
+    mov     rsi, rcx
+    add     rdi, 16
+    jmp     .sixteen
+.among:
+    bsf     eax, eax
+    add     rsi, rax
+    add     rdi, rax
+    movzx   eax, byte [rsi]
+    inc     rsi
+    cmp     al, '~'                         ; (URI_LOOK's one mistake)
+    je      .plain
+    jmp     .look
 .octet:
     cmp     rsi, r10
     jae     .out
     movzx   eax, byte [rsi]
     inc     rsi
-    test    byte [r14 + rax], HA_CC_TARGET
-    jz      .other
+    mov     [rdi], al
+    inc     rdi
+    test    byte [r14 + rax], HA_UC_COPY
+    jz      .octet
+    dec     rdi
+.look:
     cmp     al, '%'
     je      .percent
+    cmp     eax, r8d
+    jne     .encode
 .plain:
     mov     [rdi], al
     inc     rdi
-    jmp     .octet
+    jmp     .sixteen
 .percent:
     lea     rcx, [rsi + 2]
     cmp     rcx, r10
@@ -474,11 +615,13 @@ uri_copy:
     je      .encode
     movzx   ecx, byte [rsi + 1]
     cmp     byte [r15 + rcx], 0xFF
-    jne     .plain                          ; (its digits are the next two octets, plain ones)
-    jmp     .encode
-.other:
-    cmp     eax, r8d
-    je      .plain
+    je      .encode
+    mov     cx, [rsi]
+    mov     [rdi], al
+    mov     [rdi + 1], cx
+    add     rsi, 2
+    add     rdi, 3
+    jmp     .sixteen
 .encode:
     mov     byte [rdi], '%'
     mov     ecx, eax
@@ -492,9 +635,22 @@ uri_copy:
     mov     [rdi + 2], al
     pop     rdx
     add     rdi, 3
-    jmp     .octet
+    jmp     .sixteen
 .out:
     ret
+
+; -----------------------------------------------------------------------------
+; uri_path: a path or its beginning, [rsi, rdx), added to the one that starts at r9 and ends at rdi: as uri_segments has it, below, or
+;   copied whole where that comes to the same, as in most URIs (uri_parts.dots says so).
+;   In, out and clobbered: as uri_segments.
+; -----------------------------------------------------------------------------
+align 16
+uri_path:
+    cmp     qword [r12 + uri_parts.dots], 0
+    jne     uri_segments
+    mov     r10, rdx
+    mov     r8d, 256
+    jmp     uri_copy
 
 ; -----------------------------------------------------------------------------
 ; uri_segments: the segments of [rsi, rdx) added to the path that starts at r9 and ends at rdi, its dot segments removed on the
@@ -502,7 +658,7 @@ uri_copy:
 ;   begins (or is empty, before a path's first one), so that "." is a segment not written, and ".." takes back the one before it.
 ;   For 5.2.4's own corners that comes to the same: "/.." leaves "/"; "../g" and "./g" at a path's start leave "g" (its step
 ;   2A), "." and ".." alone nothing (2D); and "a/../g" leaves "/g", since the removed "a" has no "/" before it (2C).
-;   In: r12 = struc uri_parts (its .http), r14, r15 as uri_copy. Out: rdi. Clobbers rax, rcx, rsi, r8, r10.
+;   In: r12 = struc uri_parts (its .http), r14, r15 as uri_copy. Out: rdi. Clobbers rax, rcx, rsi, r8, r10, xmm0-xmm2.
 ; -----------------------------------------------------------------------------
 align 16
 uri_segments:

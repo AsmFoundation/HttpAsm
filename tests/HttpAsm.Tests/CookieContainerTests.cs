@@ -1,5 +1,7 @@
+using System.Globalization;
 using System.Net;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace HttpAsm.Tests;
 
@@ -37,11 +39,12 @@ public sealed class CookieContainerTests
         { "... in an attribute as well", "http://a.example/ a=1; Max-Age=50,399", "http://a.example/", "a=1", "a=1; 399=" },
         { "a quoted string holds a \";\"", "http://a.example/ a=\"1;2\"", "http://a.example/", "a=\"1", "a=\"1;2\"" },
         { "... and ends a value", "http://a.example/ a=\"1\" 2", "http://a.example/", "a=\"1\" 2", "a=\"1\"" },
+        { "... and takes the cookie with it where a \";\" comes and no second quote", "http://a.example/ a=\"1 ;", "http://a.example/", "a=\"1", "" },
         { "a name that begins with \"$\" is none", "http://a.example/ $a=1", "http://a.example/", "$a=1", "" },
         { "... or with a quote", "http://a.example/ \"a=1", "http://a.example/", "\"a=1", "" },
         { "the first attribute of a name counts, not the last", "http://a.example/ a=1; Path=/x; Path=/", "http://a.example/", "a=1", "" },
         { "Secure with a value is none", "https://a.example/ a=1; Secure=yes", "http://a.example/", "", "a=1" },
-        { "RFC 2965's Version, sent back with what goes with it", "http://a.example/ a=1; Version=1; Path=/", "http://a.example/", "a=1", "$Version=1; a=1; $Path=/" },
+        { "RFC 2965's Version, sent back with what goes with it", "http://a.example/ a=1; Version=1; Path=/; Domain=a.example", "http://a.example/", "a=1", "$Version=1; a=1; $Path=/; $Domain=a.example" },
         { "... and its Port, which keeps the cookie to that port", "http://a.example/ a=1; Port=\"80\"", "http://a.example/", "a=1", "$Version=1; a=1; $Port=\"80\"" },
         { "... so that another port of the host does not get it", "http://a.example/ a=1; Port=\"80\"", "http://a.example:81/", "a=1", "" },
         { "a control character stays", "http://a.example/ a=1\u00012", "http://a.example/", "", "a=1\u00012" },
@@ -94,6 +97,41 @@ public sealed class CookieContainerTests
         Assert.True(ours == store.Write(asked, now), $"{what}: ours is \"{store.Write(asked, now)}\"");
         Assert.True(theirs == container.GetCookieHeader(new Uri(next)), $"{what}: the container's is \"{container.GetCookieHeader(new Uri(next))}\"");
     }
+
+    /// <summary>
+    /// The cases that RFC 6265's author wrote, asked of the container: it answers 56 of the 217 otherwise than the RFC, the number that the pages tell; the store none
+    /// (<see cref="CookieStoreTests.PassesTheAuthorsSuite"/>). A .NET that mends one, or breaks one, fails this test: the pages change with it then.
+    /// </summary>
+    [Fact]
+    public void AnswersTheAuthorsCasesOtherwise()
+    {
+        Platform.RequireLinuxX64();
+        List<HttpState.Case> cases = HttpState.Cases();
+        var others = new List<string>();
+        foreach (HttpState.Case one in cases)
+        {
+            var container = new CookieContainer();
+            foreach (string value in one.SetCookies)
+            {
+                Receive(container, $"http://home.example.org:8888/cookie-parser?{one.Name}", StillToCome(value));
+            }
+
+            string next = one.Location ?? $"/cookie-parser-result?{one.Name}";
+            if (container.GetCookieHeader(new Uri(next.StartsWith('/') ? $"http://home.example.org:8888{next}" : next)) != StillToCome(one.Cookie))
+            {
+                others.Add(one.Name);
+            }
+        }
+
+        Assert.True((others.Count, cases.Count) == (56, 217), $"{others.Count} of {cases.Count}: {string.Join(' ', others)}");
+    }
+
+    /// <summary>A text of the suite's with the years moved on that were still to come when it was written, in 2011: the container reads the machine's clock, and no test can give it another. By 28 years, after which a date
+    /// falls on the day of the week it fell on before; the suite's earliest, of 2019, stays to come until 2047.</summary>
+    /// <param name="text">The text.</param>
+    /// <returns>The same, 2012 to 2099 written as 2040 to 2127.</returns>
+    private static string StillToCome(string text) =>
+        Regex.Replace(text, "\\b20(?:1[2-9]|[2-9][0-9])\\b", year => (int.Parse(year.Value, CultureInfo.InvariantCulture) + 28).ToString(CultureInfo.InvariantCulture));
 
     /// <summary>The container keeps 300 cookies and 20 of a domain, where RFC 6265 asks for 3,000 and 50 (6.1): a store of ours with its limits keeps the same ones.</summary>
     [Fact]
