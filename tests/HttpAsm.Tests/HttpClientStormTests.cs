@@ -520,8 +520,8 @@ public sealed class HttpClientStormTests : IDisposable
                 OperationCanceledException => giveUp.IsCancellationRequested,
                 InvalidDataException => shape == "fails",
                 ObjectDisposedException => reading is 6 or 7,
-                HttpRequestException or HttpIOException => story.Fate is Fate.Broken or Fate.Refused or Fate.Early || (story.Fate == Fate.Held && reading is 6 or 7) || (reading is 6 or 7 && e.InnerException is ObjectDisposedException)
-                    || giveUp.IsCancellationRequested || shape == "fails",
+                HttpRequestException or HttpIOException => story.Fate is Fate.Broken or Fate.Refused or Fate.Early || (story.Fate == Fate.Held && reading is 6 or 7) || giveUp.IsCancellationRequested || shape == "fails"
+                    || (reading is 6 or 7 && (e.InnerException is ObjectDisposedException || e.InnerException?.InnerException is ObjectDisposedException)),     // (a read under way; a copy, whose failure HttpContent wraps once more)
                 _ => false,
             };
             return fits ? null : $"{way}: {e}";

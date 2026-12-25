@@ -29,6 +29,12 @@ public sealed class HttpClientErrorCodeTests
     /// <summary>The cancellation of the test itself.</summary>
     private static CancellationToken Ends => TestContext.Current.CancellationToken;
 
+    /// <summary>Whether a scripted HTTP/3 server has to listen on ::1 for a handler to find it at "localhost", the name in its certificate. .NET's QUIC dials the first address that a name has and no other, and that is ::1 on a machine whose
+    /// hosts file has both; ours is answered at 127.0.0.1 there.</summary>
+    /// <param name="which">Whose handler asks it.</param>
+    /// <returns>The constructor's ipv6.</returns>
+    private static bool OnIPv6(SideBySideHandler which) => which == SideBySideHandler.DotNet && Dns.GetHostAddresses("localhost")[0].AddressFamily == AddressFamily.InterNetworkV6;
+
     /// <summary>What a program hears of a failure.</summary>
     /// <param name="Type">The type of the exception that tells what happened: the inner one of a failed request, or the one that a read threw.</param>
     /// <param name="Error">The kind of failure.</param>
@@ -216,6 +222,8 @@ public sealed class HttpClientErrorCodeTests
     /// <param name="begun">Runs once the program has read the five octets that came, and before it reads on to where the answer ends.</param>
     /// <param name="who">Whose handler it is, for a failure's text.</param>
     /// <returns>What the program hears.</returns>
+    /// <remarks>A read that fails throws an <see cref="IOException"/>, but for one case: where .NET's handler closed the connection itself, for a rule of HTTP/3's that the server broke, its read throws the
+    /// <see cref="HttpRequestException"/> of a request that failed, with the same exception inside. A loop that reads has no catch for it, so ours keeps to the rule.</remarks>
     private static async Task<Heard> AskAsync(HttpClient client, Uri uri, Version version, At at, Action begun, string who)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, uri) { Version = version, VersionPolicy = HttpVersionPolicy.RequestVersionExact };
@@ -228,12 +236,14 @@ public sealed class HttpClientErrorCodeTests
         await using Stream stream = await response.Content.ReadAsStreamAsync(Ends);
         await stream.ReadExactlyAsync(new byte[5], Ends);
         begun();
-        return Heard.From(await Assert.ThrowsAnyAsync<IOException>(async () =>
+        Exception failure = await Assert.ThrowsAnyAsync<Exception>(async () =>
         {
             while (await stream.ReadAsync(new byte[10_000], Ends) > 0)
             {
             }
-        }), who);
+        });
+        Assert.True(failure is IOException || (failure is HttpRequestException && who == nameof(SideBySideHandler.DotNet) && version == HttpVersion.Version30), $"{who}: {failure}");
+        return Heard.From(failure, who);
     }
 
     /// <summary>A server that wants no connection says so in the place of its preface, or is none that speaks HTTP/2: a GOAWAY's code is told, and any other beginning is PROTOCOL_ERROR.</summary>
@@ -278,6 +288,7 @@ public sealed class HttpClientErrorCodeTests
 
     /// <summary>
     /// The same over HTTP/3, whose codes are other numbers. One that the library's error has no room for is told as the largest that has (0x7FFF): RFC 9114 has none that large, and a server that invents one gets no answer by it.
+    /// DATA before the head ends the connection (RFC 9114 4.1: "MUST be treated as a connection error of type H3_FRAME_UNEXPECTED"); for .NET's handler it is an answer that is none, and has no code.
     /// </summary>
     /// <param name="how">What the server does.</param>
     /// <param name="code">The code that a program hears.</param>
@@ -303,6 +314,12 @@ public sealed class HttpClientErrorCodeTests
             if (QuicConnection.IsSupported && code != 0x7FFF)
             {
                 Heard theirs = await OverHttp3Async(SideBySideHandler.DotNet, how, at);
+                if (how == "DATA before the head")
+                {
+                    Assert.Equal((at, nameof(HttpIOException), HttpRequestError.InvalidResponse, null), (at, theirs.Type, theirs.Error, theirs.Code));
+                    continue;
+                }
+
                 Assert.Equal((at, ours.Type, ours.Error, ours.Code), (at, theirs.Type, theirs.Error, theirs.Code));
                 Assert.True(ours.Says.EndsWith(theirs.Says, StringComparison.Ordinal), $"{at}: .NET's handler says \"{theirs.Says}\", ours \"{ours.Says}\"");
             }
@@ -352,7 +369,7 @@ public sealed class HttpClientErrorCodeTests
             {
                 End(peer, request.Stream);
             }
-        }, settings: RawH3Origin.NoSettings, credential: HttpClientHttp3Tests.CredentialOf(pki));
+        }, settings: RawH3Origin.NoSettings, ipv6: OnIPv6(which), credential: HttpClientHttp3Tests.CredentialOf(pki));
         using HttpClient client = SideBySide.Client(which, root: pki.Root);
         Heard heard = await AskAsync(client, new Uri($"https://localhost:{origin.Port}/"), HttpVersion.Version30, at, () => origin.Do(peer => End(peer, 0)), which.ToString());
         origin.AssertNoFailure();
@@ -366,17 +383,16 @@ public sealed class HttpClientErrorCodeTests
     {
         Platform.RequireLinuxX64();
         using var pki = new TlsTestPki();
-        using var origin = new RawH3Origin((peer, request) => peer.Connection.ResetStream(request.Stream, 0x110), settings: RawH3Origin.NoSettings, credential: HttpClientHttp3Tests.CredentialOf(pki));
         foreach (SideBySideHandler which in QuicConnection.IsSupported ? new[] { SideBySideHandler.DotNet, SideBySideHandler.Workers } : [SideBySideHandler.Workers])
         {
+            using var origin = new RawH3Origin((peer, request) => peer.Connection.ResetStream(request.Stream, 0x110), settings: RawH3Origin.NoSettings, ipv6: OnIPv6(which), credential: HttpClientHttp3Tests.CredentialOf(pki));
             using HttpClient client = SideBySide.Client(which, root: pki.Root);
             using var request = new HttpRequestMessage(HttpMethod.Get, $"https://localhost:{origin.Port}/") { Version = HttpVersion.Version30, VersionPolicy = HttpVersionPolicy.RequestVersionExact };
             var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.SendAsync(request, Ends));
             Assert.True(failure.HttpRequestError == HttpRequestError.VersionNegotiationError, $"{which}: {failure}");
             Assert.True(which == SideBySideHandler.DotNet || failure.InnerException is HttpProtocolException { ErrorCode: 0x110 }, $"{which}: {failure}");
+            origin.AssertNoFailure();
         }
-
-        origin.AssertNoFailure();
     }
 
     /// <summary>
@@ -520,7 +536,7 @@ public sealed class HttpClientErrorCodeTests
         using var pki = new TlsTestPki();
         foreach (SideBySideHandler which in QuicConnection.IsSupported ? new[] { SideBySideHandler.DotNet, SideBySideHandler.Workers } : [SideBySideHandler.Workers])
         {
-            using var origin = new RawH3Origin((peer, request) => peer.Answer(request.Stream, "ok"u8.ToArray()), RawH3Origin.NoSettings, credential: HttpClientHttp3Tests.CredentialOf(pki)) { RefusesWith = 0x2 };
+            using var origin = new RawH3Origin((peer, request) => peer.Answer(request.Stream, "ok"u8.ToArray()), RawH3Origin.NoSettings, ipv6: OnIPv6(which), credential: HttpClientHttp3Tests.CredentialOf(pki)) { RefusesWith = 0x2 };
             using HttpClient client = SideBySide.Client(which, root: pki.Root);
             client.DefaultRequestVersion = HttpVersion.Version30;
             client.DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact;
@@ -582,11 +598,11 @@ public sealed class HttpClientErrorCodeTests
 
             peer.WaitForClose();
         }) : null;
-        using RawH3Origin? h3 = major == 3 ? new RawH3Origin((peer, request) =>
-            peer.Write(request.Stream, [.. peer.Head(request.Stream, (":status", "200"), ("content-length", "100")), .. H3Peer.Data("begun"u8.ToArray())], fin: false),
-            settings: RawH3Origin.NoSettings, credential: HttpClientHttp3Tests.CredentialOf(pki)) : null;
         foreach (SideBySideHandler which in major < 3 || QuicConnection.IsSupported ? new[] { SideBySideHandler.DotNet, SideBySideHandler.Workers } : [SideBySideHandler.Workers])
         {
+            using RawH3Origin? h3 = major == 3 ? new RawH3Origin((peer, request) =>
+                peer.Write(request.Stream, [.. peer.Head(request.Stream, (":status", "200"), ("content-length", "100")), .. H3Peer.Data("begun"u8.ToArray())], fin: false),
+                settings: RawH3Origin.NoSettings, ipv6: OnIPv6(which), credential: HttpClientHttp3Tests.CredentialOf(pki)) : null;
             using HttpClient client = SideBySide.Client(which, root: major == 3 ? pki.Root : null);
             using var request = new HttpRequestMessage(HttpMethod.Get, major == 3 ? $"https://localhost:{h3!.Port}/" : $"http://127.0.0.1:{h1?.Port ?? h2!.Port}/")
             {
@@ -618,10 +634,11 @@ public sealed class HttpClientErrorCodeTests
                 Assert.True((which == SideBySideHandler.DotNet && major == 3) || ended is TaskCanceledException, $"{which}: {ended}");
                 Assert.Equal((which, token.Token), (which, ended.CancellationToken));
             }
+
+            h3?.AssertNoFailure();
         }
 
         h2?.AssertNoFailures();
-        h3?.AssertNoFailure();
     }
 
     /// <summary>Over HTTP/2 a read that is cancelled ends nothing but itself with .NET's handler: the next one reads on. With ours it ends the content, as it does with either handler over the other two versions, so no program that is to run

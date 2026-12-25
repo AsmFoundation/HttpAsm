@@ -1448,7 +1448,8 @@ static void narrow(int fd)
 }
 
 /* own_moved: an HTTP/2 output of which a part left while the rest waits moves to its room's beginning when more must fit. What it moved away from is behind its end then, where
- * nothing may ever be written again. A hundred requests, 6 MB, while the server reads nothing; it reads 2 of them; fifty more, for which the room behind the first hundred is too small; then the
+ * nothing may ever be written again. A hundred requests, 6 MB, while the server reads nothing (its SETTINGS name no limit: until they come a connection carries a hundred requests and no
+ * more); it reads 2 of them; fifty more, for which the room behind the first hundred is too small; then the
  * server reads the rest. The requests are cancelled, their connection lives on, its output empty: nothing of them may be there. way: every case has one argument. */
 static void own_moved(int way)
 {
@@ -1463,8 +1464,11 @@ static void own_moved(int way)
     size_t room = 0, all = 0;
     for (int i = 0; i < posts; i++) {
         if (i == 1) {
+            static const uint8_t settings[] = { 0, 0, 0, 0x04, 0, 0, 0, 0, 0 };
             fd = accept(listener, NULL, NULL);
             narrow(fd);
+            if (write(fd, settings, sizeof settings) != (ssize_t)sizeof settings)
+                fail("the server's SETTINGS did not go", errno);
         } else if (i == 100) {
             usleep(100000);                     /* (the worker has them all) */
             room = atomic_load(&grown);

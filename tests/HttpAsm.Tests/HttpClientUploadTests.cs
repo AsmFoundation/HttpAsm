@@ -194,7 +194,8 @@ public sealed class HttpClientUploadTests
     /// <summary>
     /// (C5) What a content has written goes to the server though the content waits for more and never flushes, and its request's head goes though it has written nothing yet: a recording that is sent while it is made, an upload that a program
     /// passes on as it comes, each a <see cref="StreamContent"/>, which has no way to say that nothing more is there for now. The source waits twice, each time until the server has all that was read before. Until 2026-12-25 ours kept up to 1 MiB
-    /// back, and the head with it, until the content was through. (.NET's handler, whose rows wait once, keeps back what fits its buffer: 4 KiB over HTTP/1.1, 32 KiB over HTTP/2.)
+    /// back, and the head with it, until the content was through. (.NET's handler, whose rows wait once, keeps back what fits its buffer: 4 KiB over HTTP/1.1, 32 KiB over HTTP/2, where the rest goes with the next frame that will not wait, its
+    /// acknowledgment of the server's SETTINGS perhaps. Where those had come first nothing took it along (CI, 2026-12-25), so its row there asks for what does not fit.)
     /// </summary>
     /// <param name="version">The version: 11, 20 or 30.</param>
     /// <param name="which">Whose handler.</param>
@@ -245,7 +246,7 @@ public sealed class HttpClientUploadTests
         using var over = new CancellationTokenSource();
         Task looking = Task.Run(async () =>
         {
-            for (int wanted = first; streams is not null && wanted <= first + 5_000 && !over.IsCancellationRequested;)
+            for (int wanted = which == SideBySideHandler.DotNet ? first - 32_768 : first; streams is not null && wanted <= first + 5_000 && !over.IsCancellationRequested;)
             {
                 bool there;
                 lock (script.Gate)

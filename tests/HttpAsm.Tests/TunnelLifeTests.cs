@@ -16,7 +16,7 @@ namespace HttpAsm.Tests;
 public sealed class TunnelLifeTests
 {
     /// <summary>Linux's errno's, less their sign.</summary>
-    private const int Eacces = 13, Econnrefused = 111, Econnreset = 104, Ecanceled = 125, Eproto = 71;
+    private const int Eacces = 13, Econnrefused = 111, Econnreset = 104, Ecanceled = 125;
 
     /// <summary>What a 200 to CONNECT looks like.</summary>
     private const string Opens = "HTTP/1.1 200 Connection established\r\n\r\n";
@@ -193,12 +193,11 @@ public sealed class TunnelLifeTests
 
     /// <summary>An origin that speaks no HTTP/2, though its member does, and speaks first: what lies behind the grant is no SETTINGS frame, and ends the connection with a GOAWAY.
     /// The proxy did its part, so the request hears of a broken protocol as it would without one.</summary>
-    /// <param name="http1">What it says: an answer of HTTP/1.1's, whose first octets make a frame of 4.7 million octets; or a PING, a frame of HTTP/2's before its time.</param>
-    /// <param name="code">The code of the GOAWAY.</param>
+    /// <param name="http1">What it says: an answer of HTTP/1.1's, whose first octets would make a frame of 4.7 million octets; or a PING, a frame of HTTP/2's before its time.</param>
     [Theory]
-    [InlineData(true, H2Peer.FrameSizeError)]
-    [InlineData(false, H2Peer.ProtocolError)]
-    public void RefusesWhatIsNoHttp2BehindTheGrant(bool http1, uint code)
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RefusesWhatIsNoHttp2BehindTheGrant(bool http1)
     {
         Platform.RequireLinuxX64();
         byte[] behind = http1 ? "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"u8.ToArray() : H2Peer.Frame(H2Peer.Ping, 0, 0, new byte[8]);
@@ -215,9 +214,9 @@ public sealed class TunnelLifeTests
         using var engine = new H2Engine();
         H2Call call = engine.Send(upstream.Pointer, "GET", "/");
         call.Wait();
-        Assert.Equal(-Eproto, call.Error);
+        Assert.Equal(CodeError.Broken(H2Peer.ProtocolError), call.Error);
         Assert.True(SpinWait.SpinUntil(() => !codes.IsEmpty, TunnelAbi.Patience), "no GOAWAY came");
-        Assert.Equal([code], codes);
+        Assert.Equal([H2Peer.ProtocolError], codes);
         proxy.AssertNoFailures();
     }
 

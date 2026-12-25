@@ -396,8 +396,9 @@ public sealed class HttpClientDecompressionMemoryTests
 
                     Assert.Equal(pages[page].Content.Length, at);
                 }
-                catch (ObjectDisposedException)
+                catch (Exception e) when (e is ObjectDisposedException or HttpIOException { InnerException: ObjectDisposedException })
                 {
+                    // (a read that began behind the disposal, or one that was under way)
                     Interlocked.Increment(ref disposedInTime);
                 }
 
