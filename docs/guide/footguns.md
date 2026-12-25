@@ -59,6 +59,14 @@
 - **`httpasm_trust_store_load_system` reads the files on every call:** load once.
 - **`httpasm_trust_store_free` frees only a store the library loaded.**
 
+## Content codings
+
+- **A body cut short is no error to `httpasm_decoder_decode`,** which cannot know that nothing more will come. Only
+  `HTTPASM_DECODER_DONE` says that a body ended well.
+- **A few octets can stand for millions.** The decoder never holds more than its block of memory; how much of a body to read is
+  the caller's to bound.
+- **`httpasm_decoder_move` carries a decoder to another block, never `memcpy`:** it holds addresses of its own tables.
+
 ## Memory
 
 - **Deep frames:** RSA signing (about 48 KiB), loading a private key (90 KiB), a PKCS #12 file (125 KiB), Brotli

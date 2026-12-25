@@ -34,6 +34,7 @@ Some fuzzers hold HttpAsm to an implementation written apart from it, input by i
 | `h2_client` | nghttp2 1.71.0's HPACK decoder and a frame reader written in the harness: every answer the upstream client accepts over HTTP/2 read again from the octets the server sent |
 | `qpack_nghttp3` | nghttp3 1.19.0's QPACK |
 | `zlib`, `brotli`, `zstd` | zlib 1.3.1, Brotli's and Zstandard's reference libraries: every stream decoded by both |
+| `coding_deflate`, `coding_brotli`, `coding_zstd` | The same three libraries as streaming decoders: every body ends as in its reference - whole, cut short or broken, by the same kind of fault - after the same octets; and in pieces of any size, carried to another block of memory and to another CPU tier between two of them, as it did whole |
 | `redirect` | uriparser 1.0.3, wherever both texts are URI references by RFC 3986's grammar; and, for every input, RFC 3986 5.2 and the rules of a redirect written out in the harness |
 | `cookie`, `cookies` | RFC 6265's algorithms written out in C beside the harnesses: the grammar, and a store that is a list, given every call that the real one is given |
 | `challenge`, `credentials` | A reader of the fields and Digest's formulas, written a second time in the harness: every challenge, parameter, text and verdict the same |
@@ -55,7 +56,7 @@ Some fuzzers hold HttpAsm to an implementation written apart from it, input by i
 | TLS | `tls_record`, `tls_messages`, `tls_server`, `tls_client`, `tls_session`, `tls_post`, `tls_quic`, `tls12_record`, `tls12_post`, `ech`, `delegated`, `hpke`, `certcomp`, `server_tls`, `client_tls` |
 | Proxies | `socks`, `tunnel` |
 | Certificates | `asn1`, `pem`, `key`, `x509`, `x509ext`, `x500`, `certsig`, `path`, `chain`, `identity`, `crl`, `crl_load`, `revocation`, `ocsp`, `ocsp_path`, `online`, `fetch`, `uri`, `store`, `transparency`, `pkcs7`, `pkcs12` |
-| Codecs | `zlib`, `brotli`, `zstd` |
+| Codecs | `zlib`, `brotli`, `zstd`; `coding_deflate`, `coding_brotli`, `coding_zstd` (the content codings' decoder: gzip and deflate, br, zstd) |
 | Whole programs | `server` (the server over HTTP/1.1 and HTTP/2), `client` |
 
 The QUIC server and client fuzzers drive the whole program against a hostile peer built on HttpAsm's own
