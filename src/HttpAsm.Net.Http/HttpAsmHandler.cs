@@ -216,12 +216,18 @@ public sealed class HttpAsmHandler : HttpMessageHandler
                 stages = _authentication = new AuthenticationHandler(connection, credentials, _options.PreAuthenticate);
 
             // -- redirects: around the credentials
+            RedirectHandler? redirects = null;
             if (_options.MaxRedirects > 0)
-                stages = new RedirectHandler(_options.MaxRedirects, stages, disableAuthOnRedirect: _options.Credentials is not (null or CredentialCache));
+                stages = redirects = new RedirectHandler(_options.MaxRedirects, stages, disableAuthOnRedirect: _options.Credentials is not (null or CredentialCache));
 
             // -- content codings: outermost, so that what a redirect or a challenge carried is never decoded
+            DecompressionHandler? codings = null;
             if ((_options.Decompression & DecompressionHandler.Known) != 0)
-                stages = new DecompressionHandler(_options.Decompression, _options.DecompressionIsSet, stages);
+                stages = codings = new DecompressionHandler(_options.Decompression, _options.DecompressionIsSet, stages);
+
+            // -- and where no credentials stand between, one stage for both, which costs a request that needs neither one look
+            if (_options.Credentials is null && (redirects is not null || codings is not null))
+                stages = new AnswerStage(connection, redirects, codings);
 
             Volatile.Write(ref _stages, stages);
             return stages;

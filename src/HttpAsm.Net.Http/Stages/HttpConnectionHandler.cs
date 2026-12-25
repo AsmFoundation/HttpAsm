@@ -40,7 +40,18 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
     /// <remarks><paramref name="async"/> changes nothing yet: the engines are asynchronous at heart (the blocking one too: its
     /// exchange runs on the pool), and a synchronous caller waits for that.</remarks>
     internal override ValueTask<HttpResponseMessage> SendAsync(HttpRequestMessage request, bool async, CancellationToken cancellationToken) =>
-        new(SendCoreAsync(request, null, async, cancellationToken));
+        new(SendCoreAsync(request, null, null, async, cancellationToken));
+
+    /// <summary>The same for a handler without credentials: the stages above this one are asked about the answer here, where it is in hand, and not each by an await of its own.</summary>
+    /// <param name="request">The request.</param>
+    /// <param name="above">Whom to ask, and who goes on with an answer that concerns it.</param>
+    /// <param name="async">As <see cref="SendAsync(HttpRequestMessage, bool, CancellationToken)"/> takes it.</param>
+    /// <param name="cancellationToken">Cancels it.</param>
+    /// <returns>The response.</returns>
+    /// <exception cref="HttpRequestException">As <see cref="SendCoreAsync"/>.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    internal ValueTask<HttpResponseMessage> SendAsync(HttpRequestMessage request, AnswerStage above, bool async, CancellationToken cancellationToken) =>
+        new(SendCoreAsync(request, null, above, async, cancellationToken));
 
     /// <summary>The same for a request that may be challenged and sent again: its credentials' stage (<see cref="AuthenticationHandler"/>) calls this one, for each sending.</summary>
     /// <param name="request">The request.</param>
@@ -51,12 +62,13 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
     /// <exception cref="HttpRequestException">As <see cref="SendCoreAsync"/>.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     internal ValueTask<HttpResponseMessage> SendAsync(HttpRequestMessage request, RequestHop hop, bool async, CancellationToken cancellationToken) =>
-        new(SendCoreAsync(request, hop, async, cancellationToken));
+        new(SendCoreAsync(request, hop, null, async, cancellationToken));
 
     /// <summary>Finds a request's protocol, its proxy and its origin and hands it to the engine: one exchange, whatever stage asked for it - or (C5) more
     /// than one, where a proxy that reads the request wants to know who asks.</summary>
     /// <param name="request">The request.</param>
     /// <param name="hop">What answers a challenge, or null: a request that no credentials stand behind, but perhaps the proxy's.</param>
+    /// <param name="above">Who looks at the answer before the caller gets it, or null.</param>
     /// <param name="async">False for a caller that blocks its own thread until the answer.</param>
     /// <param name="cancellationToken">Cancels it.</param>
     /// <returns>The response.</returns>
@@ -71,7 +83,7 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
     /// (<see cref="ProxyErrors"/>). (C1) A failure forgets the
     /// host's kept address, so the next request looks the name up again.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
-    private async Task<HttpResponseMessage> SendCoreAsync(HttpRequestMessage request, RequestHop? hop, bool async, CancellationToken cancellationToken)
+    private async Task<HttpResponseMessage> SendCoreAsync(HttpRequestMessage request, RequestHop? hop, AnswerStage? above, bool async, CancellationToken cancellationToken)
     {
         // Absolute, and of a scheme the handler speaks: HttpAsmHandler judged the caller's URI, and a redirect names no other.
         var uri = request.RequestUri!;
@@ -89,11 +101,12 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
         // Asked for every sending, and not for the caller's first one alone (HttpAsmHandler): a redirect's next hop, the request that goes again with its credentials, one whose host's name took a while. The
         // workers' engine posts a request at once and hears of its cancel behind that: the server would carry out what nobody waits for.
         Errors.ThrowIfCancelled(cancellationToken);
+        HttpResponseMessage response;
         try
         {
             // (C5) A proxy that reads the request may answer 407, and is then told who asks: that is its credentials' matter, which send the request again
             // over the same way. (One await for both, so that a request without a proxy carries nothing of the other.)
-            return await (origin.Way is { IsTunnel: false, Proxy.Authentication: { } authentication }
+            response = await (origin.Way is { IsTunnel: false, Proxy.Authentication: { } authentication }
                 ? KnownToProxyAsync(authentication, request, hop, origin, async, cancellationToken)
                 : engine.SendAsync(request, origin, hop, cancellationToken)).ConfigureAwait(false);
         }
@@ -102,6 +115,8 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
             Forget(uri, origin.Way);                                        // (a connect whose time passed is a failed one, whatever .NET calls it)
             throw;
         }
+        // (C5) Behind the catch: what a redirect's next hop meets is another place's failure, and forgets no address of this one.
+        return above is null || !above.Concerns(response) ? response : await above.GoOnAsync(request, response, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>(C5) Sends a request through a proxy that reads it and has credentials: as often as the proxy asks who is there, and they have an answer.</summary>

@@ -149,21 +149,37 @@ internal sealed class DecompressionHandler : HttpMessageHandlerStage
     /// <remarks>Where a program chose the codings, its own message is changed, as .NET's handler changes it: its Accept-Encoding names them afterwards.</remarks>
     internal override async ValueTask<HttpResponseMessage> SendAsync(HttpRequestMessage request, bool async, CancellationToken cancellationToken)
     {
+        Ask(request);
+        HttpResponseMessage response = await _innerHandler.SendAsync(request, async, cancellationToken).ConfigureAwait(false);
+        Undo(request, response);
+        return response;
+    }
+
+    /// <summary>What the stage does before a request goes out: where a program chose the codings, its message asks for them. (Where nobody did, the head does: <see cref="RequestScratch.Encode"/>.)</summary>
+    /// <param name="request">The request; its Accept-Encoding is changed then.</param>
+    internal void Ask(HttpRequestMessage request)
+    {
         if (_chosen)
         {
             Ask(request.Headers);
         }
+    }
 
-        HttpResponseMessage response = await _innerHandler.SendAsync(request, async, cancellationToken).ConfigureAwait(false);
-
-        // One look for the answer that came as it is.
+    /// <summary>What the stage does with an answer: its content is decoded from now on, where that is this stage's to do. One look for the answer that came as it is.</summary>
+    /// <param name="request">The request as the caller sent it.</param>
+    /// <param name="response">The answer that the caller gets, its content changed.</param>
+    internal void Undo(HttpRequestMessage request, HttpResponseMessage response)
+    {
         if (response.Content.Headers.NonValidated.TryGetValues(ContentEncodingName, out HeaderStringValues contentEncodings) && IsDecoded(request, response))
         {
             Undo(response, contentEncodings);
         }
-
-        return response;
     }
+
+    /// <summary>Whether an answer names a coding of its content.</summary>
+    /// <param name="response">The answer.</param>
+    /// <returns>True where it has the field, whatever that says.</returns>
+    internal static bool IsCoded(HttpResponseMessage response) => response.Content.Headers.NonValidated.Contains(ContentEncodingName);
 
     /// <summary>.NET's rule for a request: every coding of the option that it does not name is added to its Accept-Encoding, behind what it names.</summary>
     /// <param name="headers">The request's own headers, changed.</param>

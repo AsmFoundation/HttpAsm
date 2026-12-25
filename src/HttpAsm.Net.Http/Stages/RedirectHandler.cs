@@ -73,7 +73,19 @@ internal sealed class RedirectHandler : HttpMessageHandlerStage
     internal override async ValueTask<HttpResponseMessage> SendAsync(HttpRequestMessage request, bool async, CancellationToken cancellationToken)
     {
         HttpResponseMessage response = await _innerHandler.SendAsync(request, async, cancellationToken).ConfigureAwait(false);
+        return MayLeadOn(response.StatusCode) ? await FollowAsync(request, response, async, cancellationToken).ConfigureAwait(false) : response;
+    }
 
+    /// <summary>Goes where an answer leads, and on from there: the stage's work, begun with an answer that somebody else waited for (<see cref="AnswerStage"/>).</summary>
+    /// <param name="request">The request that was answered; changed as <see cref="SendAsync"/> says.</param>
+    /// <param name="response">Its answer; disposed once another one takes its place.</param>
+    /// <param name="async">As <see cref="SendAsync"/> takes it.</param>
+    /// <param name="cancellationToken">Cancels a later hop.</param>
+    /// <returns>The first answer that leads nowhere, or that is not followed.</returns>
+    /// <exception cref="HttpRequestException">A later hop failed; the answer that led there is gone.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    internal async ValueTask<HttpResponseMessage> FollowAsync(HttpRequestMessage request, HttpResponseMessage response, bool async, CancellationToken cancellationToken)
+    {
         uint redirectCount = 0;
         Uri? redirectUri;
         while ((redirectUri = GetUriForRedirect(request, response, redirectCount, out RedirectNextFlags next)) != null)
@@ -104,6 +116,12 @@ internal sealed class RedirectHandler : HttpMessageHandlerStage
         return response;
     }
 
+    /// <summary>Whether answers of a status may lead on: the six of RFC 9110 15.4 that .NET's handler follows. What becomes of one is <see cref="GetUriForRedirect"/>'s to say.</summary>
+    /// <param name="status">The status.</param>
+    /// <returns>True for 300, 301, 302, 303, 307 and 308.</returns>
+    internal static bool MayLeadOn(HttpStatusCode status) => status is HttpStatusCode.MultipleChoices or HttpStatusCode.Moved or HttpStatusCode.Found or HttpStatusCode.SeeOther
+        or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect;
+
     /// <summary>Where an answer sends its request next. Most answers cost it one look at their status.</summary>
     /// <param name="request">The request that was answered, as it was sent.</param>
     /// <param name="response">Its answer.</param>
@@ -113,18 +131,9 @@ internal sealed class RedirectHandler : HttpMessageHandlerStage
     private unsafe Uri? GetUriForRedirect(HttpRequestMessage request, HttpResponseMessage response, uint redirectCount, out RedirectNextFlags next)
     {
         next = 0;
-        switch (response.StatusCode)
+        if (!MayLeadOn(response.StatusCode))
         {
-            case HttpStatusCode.Moved:
-            case HttpStatusCode.Found:
-            case HttpStatusCode.SeeOther:
-            case HttpStatusCode.TemporaryRedirect:
-            case HttpStatusCode.MultipleChoices:
-            case HttpStatusCode.PermanentRedirect:
-                break;
-
-            default:
-                return null;
+            return null;
         }
 
         if (!response.Headers.NonValidated.TryGetValues("Location", out HeaderStringValues locations))
