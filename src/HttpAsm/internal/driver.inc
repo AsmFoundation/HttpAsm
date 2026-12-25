@@ -1796,7 +1796,8 @@ struc usend
     ; connection and waits detached, on its worker's list (worker.up_detached), with what it holds and its end (.h2_end).
     .h2_next:           resq 1  ; the connection's queue or open list; (step 2) detached, its worker's list
     .h2_prev:           resq 1  ; (step 2) detached: the worker's list backwards (0: the first), so any record leaves
-                                ; it at once
+                                ; it at once; (C5) on the open list the same
+    .h2_chain:          resq 1  ; (C5) open: the next stream of its bucket (uh2.table), or 0
     .h2_conn:           resq 1  ; the connection it is on, or 0 (detached too)
     .h2_head:           resq 1  ; the final head's kept section (its records, then their strings: uh2_keep), or 0
     .h2_trailers:       resq 1  ; the trailers' kept section, or 0; (C5) a streamed body's too, until its end was told
@@ -1864,12 +1865,22 @@ UH2S_READY_BIT      equ 10
 UH2S_READY          equ 1 << UH2S_READY_BIT ; (C4h) open, and the plain read taken holds octets of this turn: answered as it ends (uh2_ready; counted in
                                 ; uh2.ready)
 UH2S_EARLY          equ 512     ; (C4e) it went in early data (0-RTT): a 425 (Too Early) is not its answer, it goes again
+; (C5) The buckets of a connection's table of open streams (uh2.table): a power of two. A client's ids go up by 2 over HTTP/2, and usend.h2_id by 4 over HTTP/3: no two of 256 open ones, or of 128, that
+; came one after the other share a bucket, which is as many as servers allow for the most part.
+UH2_BUCKETS         equ 256
+
+; UH2_BUCKET register: a stream's id (usend.h2_id) becomes its bucket's index.
+%macro UH2_BUCKET 1
+    shr     %1, 1
+    and     %1, UH2_BUCKETS - 1
+%endmacro
+
 ; (C3a) The connection's block of an HTTP/2 upstream connection (upx.h2: one calloc, with HPACK's two tables, the
 ; request head's records and the decoder's strings behind the structure; freed with the connection's memory by
 ; ha_conn_free, so a routine that closed the connection may still read it until the batch ends).
 struc uh2
     .conn:              resq 1  ; the connection
-    .streams:           resq 1  ; the streams open (HEADERS sent, no answer yet), oldest first (usend.h2_next)
+    .streams:           resq 1  ; the streams open (HEADERS sent, no answer yet), oldest first (usend.h2_next, .h2_prev; the youngest: .streams_tail)
     .queue:             resq 1  ; requests waiting for a stream - the dial, the server's MAX_CONCURRENT_STREAMS -,
     .queue_tail:        resq 1  ; oldest first
     .send_window:       resq 1  ; signed: the connection's window for our DATA
@@ -1956,6 +1967,9 @@ struc uh2
                                 ; then (uh2_lingers); 0: none was. Once it closes in stages (UH2F_PARTED): what was on its way at the last look that found it changed
     .content_end:       resq 1  ; (C5) where the last request's content that was framed whole ends, in octets of output since the connection opened
                                 ; (uh2_parts); 0: no request of it had one. Not HTTP/3's
+    .streams_tail:      resq 1  ; (C5) the youngest open stream, behind which the next one goes; 0: none is open
+    .table:             resq UH2_BUCKETS ; (C5) the open streams once more, by their ids (UH2_BUCKET), each bucket's through usend.h2_chain, the youngest
+                                ; first: a frame finds the one it names among thousands without a walk over the others (uh2_find)
 endstruc
 ; Sizes of both multiplexed protocols (C4a: here from uh2.asm)
 UH2_LIST_SIZE       equ 65536       ; our SETTINGS_MAX_HEADER_LIST_SIZE: .NET's MaxResponseHeadersLength, 64 KiB
@@ -2015,6 +2029,8 @@ UH2F_LOWER          equ 8388608 ; (C5) its GOAWAY's code was HTTP_1_1_REQUIRED: 
                                 ; connection of HTTP/2 would hear the same: it ends -HTTPASM_ERROR_HTTP11_REQUIRED
 UH2F_PARTED         equ 16777216 ; (C5) it closes in stages (uh2_parts): our FIN went behind the last content, what comes is discarded, and it
                                 ; closes once its server has
+UH2F_CONTENT        equ 67108864 ; (C5) a stream may be open whose content is not all sent: uh2_pump goes through them once a turn. Without it there is none, however
+                                ; many are open
 UH2F_GONE           equ 33554432 ; (C5) HTTP/3: the server is gone: its port refused what was sent, and again a probe later, and nothing was heard since
                                 ; (uh3_refused). The rest of a content waits for it no longer (uh2_lingers); a request still does, for its own window
 

@@ -401,6 +401,50 @@ public sealed unsafe partial class UpstreamH3Tests
     }
 
     /// <summary>
+    /// (M5's client, C5) Two hundred and fifty streams open on one connection, nearly as many as ours has room for, answered in an order drawn by lot: each request has its own answer. (An event finds its stream in a table whose buckets two share
+    /// here.)
+    /// </summary>
+    [Fact]
+    public void FindsEachStreamAmongHundreds()
+    {
+        Platform.RequireLinuxX64();
+        const int Count = 250;
+        var asked = new List<(ulong Stream, string Path)>();
+        using var origin = new RawH3Origin((peer, request) =>
+        {
+            if (request.Path == "/known")
+            {
+                peer.Answer(request.Stream, []);
+                return;
+            }
+
+            asked.Add((request.Stream, request.Path));
+            if (asked.Count == Count)
+            {
+                (ulong Stream, string Path)[] drawn = [.. asked];
+                new Random(1113).Shuffle(drawn);
+                foreach ((ulong stream, string path) in drawn)
+                {
+                    peer.Answer(stream, Encoding.ASCII.GetBytes(path));
+                }
+            }
+        }, parameters: p => p with { InitialMaxStreamsBidi = 2 * Count }, streams: 2 * Count + 8);
+        Against(origin, upstream =>
+        {
+            using var engine = new H2Engine();
+            engine.Send(upstream, "GET", "/known").Wait();                  // (so that all the others find one connection open)
+            H2Call[] calls = [.. Enumerable.Range(0, Count).Select(i => engine.Send(upstream, "GET", $"/{i}"))];
+            for (int i = 0; i < Count; i++)
+            {
+                calls[i].Wait();
+                Assert.Equal((0, $"/{i}"), (calls[i].Error, calls[i].BodyText));
+            }
+
+            Assert.Single(origin.Peers());
+        });
+    }
+
+    /// <summary>
     /// A datagram that says more than one read has room to tell - a hundred answers of a head each, some nine octets, where a
     /// read tells 64 events - is told to its end: the rest comes with the turn's timers, at once, and every request is answered.
     /// </summary>

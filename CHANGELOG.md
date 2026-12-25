@@ -144,7 +144,10 @@ worker was answered, those to other servers among them, and none heard its timeo
 connection that waited for its next request. A connection has sixteen reads a turn now, and the others go on in between. `HttpAsmHandler` and the reverse proxy, both over this client, had it too.
 
 One `SETTINGS` frame may name the window of a stream 2,730 times, and each of them was carried to every request that was open on the connection: with a thousand of these a megabyte of such frames had the worker take some 175 million steps. A frame
-goes through the open requests once now. Not released yet.
+goes through the open requests once now.
+
+Every frame that names a stream was carried to it through a list of all that were open: 11 ns for the first of them, 130 for the last of a hundred, some 4,000 for the last of a thousand, at 13 octets of the server's a time. A connection has a table of them
+now, and a frame takes 10 to 14 ns whichever stream it names, with a thousand open as with one. A small request among a hundred costs 200 instructions less for it. Not released yet.
 
 ### Fixed: what grpc-dotnet's own tests found in the `HttpClient` handler (2026-12-25)
 

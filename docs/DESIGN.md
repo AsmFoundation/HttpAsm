@@ -13949,6 +13949,15 @@ C5 changed in the two clients, and looked for what no test asked. Each finding i
     at a time is closed.
   - *What it costs:* 4 instructions a request of 2,998 over HTTP/1.1, 14 of 6,116 over TLS, none over HTTP/2 (`benchmarks/upstream/cost.sh count`).
   - *What it leaves:* such a server still has its share of the worker's time, as one with a large answer has.
+- **A frame that looks for its stream.** The open streams of a connection stood in one list, oldest first, and whoever had an id walked it (`uh2_find`; its comment promised a measurement that nobody had made). On two of GitHub's runners a WINDOW_UPDATE of 13 octets
+  took the worker 11 ns for the first stream, 130 for the last of a hundred, 3.0 to 4.5 us for the last of a thousand and 18 us for the last of four thousand. Two more walks went with it: each new stream went to the list's end link by link, and after every turn
+  `uh2_pump` asked each open stream whether it had content to send, though most requests have none. Now a connection has a table of 256 buckets beside its list (`uh2.table`), the list has its other end and links both ways, and the pump goes through it
+  only while some stream has content to send (`UH2F_CONTENT`). The same frame takes 10 to 14 ns up to a thousand open streams, and 20 to 70 for the oldest of four thousand, which has fifteen others before it in its bucket.
+  - *Why 256 buckets that never grow:* a client's ids go up by two (over HTTP/3 by four), so 256 streams that came one after another have a bucket each (over HTTP/3 two share one). Servers allow a hundred to 250, and ours opens no more than 256 on an HTTP/3
+    connection. The table is 2 KiB of the block that a connection has anyway, some 95 KiB with its two field tables and the decoder's room.
+  - *What it costs* (instructions a request, `benchmarks/upstream/cost.sh count`): over HTTP/2 6,537 before and 6,584 now for one at a time, 5,843 and 5,809 with 32 in flight, 5,996 and 5,792 with a hundred; over HTTP/3 16,710 and 16,749, 9,328 and 9,181,
+    9,352 and 9,178. HTTP/1.1 pays 27 of 3,086 for a request's record that is a link longer.
+  - *What the tests hold:* three thousand streams that end by lot, half of them before as many others begin; and that a frame for a stream costs less than twenty times one that names none, whichever it names, with two thousand open.
 - **A server that says when it leaves is believed.** Node and Apache close an idle connection after five seconds and say so with each answer (`Keep-Alive: timeout=5`); a request that came in the sixth met the close, and a POST
   failed for it. The upstream's connection remembers what its server said last (`upx.idle_seconds`) and idles a second less, or for `keepalive_ms` where that is sooner. .NET's client keeps the same second.
 - **A place that nobody gives back** (ff1698f0, by the random scenarios of requests that share a connection, over a line that loses 2 % each way). A QUIC stream whose last octets were owed again stood in its send list when the late
