@@ -10681,8 +10681,8 @@ int httpasm_exchange_send(httpasm_exchange *exchange, httpasm_upstream *upstream
 /* (M5's client, phase C0) Posts a request to one of a server's workers from any thread - usually a server that never
  * listens (HTTPASM_SERVER_NO_LISTEN), whose workers exist for this: an asynchronous client engine. The request is
  * framed and copied here as httpasm_exchange_send frames it (the caller's request and body may go when this returns),
- * handed to the next worker in turn (each keeps its own connections to every upstream) - or, (C3c) under
- * HTTPASM_UPSTREAM_ONE_WORKER, to the upstream's own worker -, which wakes only if it
+ * handed to a worker (each keeps its own connections to every upstream) - (C5) one where a connection to this upstream
+ * idles, or the next in turn; (C3c) under HTTPASM_UPSTREAM_ONE_WORKER the upstream's own -, which wakes only if it
  * sleeps, sends it over its pooled connections and calls done(context, NULL, response, error) on itself - the
  * exchange argument NULL, the response's pointers valid until done returns; never before this returns, never on the
  * caller's thread. The upstream gains a reference for the post: the caller may release it at once. done is called
@@ -10690,8 +10690,15 @@ int httpasm_exchange_send(httpasm_exchange *exchange, httpasm_upstream *upstream
  * ends the rest - and any posted while it runs, which the worker takes and ends - with -ECANCELED in done; a post that
  * races a stop either lands before the worker's end (and hears -ECANCELED in done) or is refused here. Returns 0;
  * -EINVAL (a NULL argument, a body pointer missing for a length); -ECANCELED (the server is not running - never
- * started, or stopped - or the worker in turn already ended: nothing posted, done never called); -(HTTPASM_ERROR_RULE + a rule) (the
+ * started, or stopped - or that worker already ended: nothing posted, done never called); -(HTTPASM_ERROR_RULE + a rule) (the
  * writer refused the request: nothing posted, done never called); -ENOMEM.
+ * (M5's client, C5) Each post goes for an idle HTTP/1.1 connection of its own, whichever worker has it, while there is
+ * one: so one request after the other keeps to one connection, however many workers the server has, and as many at once
+ * as connections idle open none. A connection idles from the moment its answer's end is told: a post from inside done(),
+ * or from inside a streamed body's last on_body, finds it. That is a hint and no promise: where the server closed the
+ * connection meanwhile the request dials, as it would have in its turn. One that is pinned, and one that requests of
+ * its worker wait for (max_connections), is nobody's to go for. Footgun: servers that share an upstream go for each
+ * other's connections too, and dial beside them; give each an upstream of its own.
  * (C2: the owner's pick of 2026-12-18, "The rest of C2") HTTPASM_REQUEST_EXPECT_CONTINUE in the request's flags -
  * kept as HTTPASM_REQUEST_CLOSE is, and (C5) _CONTENT_LENGTH, no other but _PIN - with content (a length above 0; for an upload, unknown or above
  * 0): the head leaves alone, with Expect: 100-continue, and the body follows once the server's 100 (Continue) came

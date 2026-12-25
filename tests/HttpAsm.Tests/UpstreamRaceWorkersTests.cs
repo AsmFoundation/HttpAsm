@@ -19,11 +19,21 @@ public sealed unsafe class UpstreamRaceWorkersTests
     /// <param name="engine">The engine.</param>
     /// <param name="upstream">The upstream.</param>
     /// <param name="version">The version every answer must have come over.</param>
+    /// <param name="released">What the origin's answers to /held wait for: the requests are then on their way at once, as they have to be over HTTP/1.1 to go to several
+    /// workers - one alone goes where a connection idles (C5). Null: forty, one after the other.</param>
     /// <returns>How many.</returns>
-    private static int Workers(H2Engine engine, nint upstream, int version)
+    private static int Workers(H2Engine engine, nint upstream, int version, ManualResetEventSlim? released = null)
     {
-        H2Call[] calls = [.. Enumerable.Range(0, 40).Select(i => Get(engine, upstream, $"/{i}"))];
-        Assert.All(calls, c => Assert.Equal((0, version), (c.Error, c.Version)));
+        released?.Reset();
+        H2Call[] calls = released is null
+            ? [.. Enumerable.Range(0, 40).Select(i => Get(engine, upstream, $"/{i}"))]
+            : [.. Enumerable.Range(0, 8).Select(_ => engine.Send(upstream, "GET", "/held"))];
+        released?.Set();
+        Assert.All(calls, c =>
+        {
+            c.Wait();
+            Assert.Equal((0, version), (c.Error, c.Version));
+        });
         return calls.Select(c => c.Thread).Distinct().Count();
     }
 
@@ -43,12 +53,35 @@ public sealed unsafe class UpstreamRaceWorkersTests
     public void GoesToEveryWorkerWhereTcpSpeaksHttp11(string protocol, int version, bool one, int workers)
     {
         Platform.RequireLinuxX64();
-        using RawH2Origin tcp = Tcp(protocol);
+        using var released = new ManualResetEventSlim();
+        using RawH2Origin tcp = Numbered(_ => protocol, released);
         Race(tcp.Port, upstream =>
         {
             using var engine = new H2Engine(workers: 4);
             Assert.Equal(version, Get(engine, upstream).Version);
-            Assert.Equal(workers, Workers(engine, upstream, version));
+            Assert.Equal(workers, Workers(engine, upstream, version, version == 11 ? released : null));
+        }, o => one ? o with { Flags = o.Flags | UpstreamAbi.OneWorker } : o);
+    }
+
+    /// <summary>
+    /// (C5) ... but one request after the other keeps to the connection that the race left: the worker that has it told of it, though the posts that look for
+    /// it went to that worker alone when it was dialled.
+    /// </summary>
+    /// <param name="one">HTTPASM_UPSTREAM_ONE_WORKER.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void KeepsToTheRacesConnectionForOneAtATime(bool one)
+    {
+        Platform.RequireLinuxX64();
+        using RawH2Origin tcp = Tcp("http/1.1");
+        Race(tcp.Port, upstream =>
+        {
+            using var engine = new H2Engine(workers: 4);
+            H2Call[] calls = [.. Enumerable.Range(0, 10).Select(i => Get(engine, upstream, $"/{i}"))];
+            Assert.All(calls, c => Assert.Equal((0, 11), (c.Error, c.Version)));
+            Assert.Equal(1, tcp.Connections);
+            Assert.Single(calls.Select(c => c.Thread).Distinct());
         }, o => one ? o with { Flags = o.Flags | UpstreamAbi.OneWorker } : o);
     }
 
@@ -101,8 +134,9 @@ public sealed unsafe class UpstreamRaceWorkersTests
     public void LeavesItsWorkersToRacedMembers(string raced, string other, int version, int workers)
     {
         Platform.RequireLinuxX64();
-        using RawH2Origin second = Tcp(other);
-        RawH2Origin? first = Tcp(raced);
+        using var released = new ManualResetEventSlim();
+        using RawH2Origin second = Numbered(_ => other, released);
+        RawH2Origin? first = Numbered(_ => raced, released);
         var members = (UpstreamMember*)NativeMemory.AllocZeroed(2, (nuint)sizeof(UpstreamMember));
         try
         {
@@ -113,11 +147,11 @@ public sealed unsafe class UpstreamRaceWorkersTests
                 using var engine = new H2Engine(workers: 4);
                 int before = raced == "h2" ? 20 : 11;
                 Assert.Equal(before, Get(engine, upstream).Version);
-                Assert.Equal(workers, Workers(engine, upstream, before));
+                Assert.Equal(workers, Workers(engine, upstream, before, before == 11 ? released : null));
                 first.Dispose();
                 first = null;
                 Assert.Equal(version, Get(engine, upstream).Version);       // refused: the first member rests
-                Assert.Equal(workers, Workers(engine, upstream, version));
+                Assert.Equal(workers, Workers(engine, upstream, version, version == 11 ? released : null));
             }, o => o with { Members = members, MemberCount = 2, Flags = UpstreamAbi.OneWorker, FailDurationMs = 60_000 });
         }
         finally
@@ -139,8 +173,9 @@ public sealed unsafe class UpstreamRaceWorkersTests
     {
         Platform.RequireLinuxX64();
         int streams = 0;
+        using var released = new ManualResetEventSlim();
         (RawH2Origin tcp, IDisposable udp) = OnePort<RawH2Origin, IDisposable>(
-            () => Numbered(_ => Volatile.Read(ref streams) == 1 && version == 20 ? "h2" : "http/1.1"), t => t.Port,
+            () => Numbered(_ => Volatile.Read(ref streams) == 1 && version == 20 ? "h2" : "http/1.1", released), t => t.Port,
             port => version == 30 ? Udp(port) : new MemoryStream());
         using (tcp)
         using (udp)
@@ -154,7 +189,7 @@ public sealed unsafe class UpstreamRaceWorkersTests
             {
                 using var engine = new H2Engine(workers: 4);
                 Assert.Equal(11, Get(engine, upstream).Version);
-                Assert.Equal(4, Workers(engine, upstream, 11));
+                Assert.Equal(4, Workers(engine, upstream, 11, released));
                 Volatile.Write(ref streams, 1);
                 if (udp is RawH3Origin wakes)
                 {
