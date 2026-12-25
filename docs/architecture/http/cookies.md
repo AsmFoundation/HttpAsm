@@ -113,8 +113,10 @@ wrote, the container answers 56 otherwise. The ones that matter:
 | The first of two attributes counts | The last |
 | The first of Expires and Max-Age counts | Max-Age |
 | An Expires or Max-Age it cannot read refuses the cookie | It is ignored |
+| `Version` and `Port` are RFC 2965's: they change what is sent back, and to which ports | Attributes like any that is unknown |
 | Names are the same whatever their case | They differ |
 | Cookies go out domain by domain | Longer paths first, then older ones, over all domains |
 | Http sets, and replaces, Secure cookies | It does neither (beyond the RFC) |
+| A control character stays in a value | The cookie is refused (beyond the RFC) |
 
-The tests hold every row of this table, and more, against the container that runs.
+The tests hold that number and every row of this table, and more, against the container that runs.
