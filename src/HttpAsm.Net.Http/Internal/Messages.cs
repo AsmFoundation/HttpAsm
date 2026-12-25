@@ -429,7 +429,22 @@ internal sealed class RequestScratch
                 AppendCookies(cookies, uri!, separator);
             first = false;
         }
-        _fields[FieldCount++] = (n, nl, start, _used - start);
+        (start, var length) = Bare(start);
+        _fields[FieldCount++] = (n, nl, start, length);
+    }
+
+    /// <summary>(C5) The value that <see cref="Text"/> ends with, without the blanks around it. They are no part of it (RFC 9110 5.5): whoever reads a field drops them, and the library refuses the whole request for one, where .NET's handler
+    /// sends it. The program knows nothing of them: they come with a key that was read from a file, a list whose last value is empty, cookies with "; " behind each.</summary>
+    /// <param name="start">Where the value begins.</param>
+    /// <returns>Where it begins without them, and its octets then: none for one that is made of blanks.</returns>
+    private (int Offset, int Length) Bare(int start)
+    {
+        var end = _used;
+        while (start < end && Text[start] is (byte)' ' or (byte)'\t')
+            start++;
+        while (end > start && Text[end - 1] is (byte)' ' or (byte)'\t')
+            end--;
+        return (start, end - start);
     }
 
     /// <summary>(C5) The Cookie field of a request that has none of its own; no field where no cookie is for it.</summary>
