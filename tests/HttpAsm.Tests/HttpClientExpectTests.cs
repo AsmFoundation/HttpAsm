@@ -150,6 +150,58 @@ public sealed class HttpClientExpectTests
         Assert.True(after >= 200 && after < 10_000, $"the body came {after} ms after the head, the window 250 ms");
     }
 
+    /// <summary>
+    /// (C5) A content that says it is empty has nothing to wait with: its request goes at once and without an expectation, which RFC 9110 10.1.1 does not have where no content follows, and the content is serialized all the same, for it may do more than
+    /// write. Until 2026-12-25 such a request waited for the word of a server that had not been asked for one, until its program gave it up: an empty file as a StreamContent, or a content of the program's own. (An empty StringContent went whole,
+    /// as every content that is at hand.)
+    /// </summary>
+    /// <param name="version">The version: 11, 20 or 30.</param>
+    /// <param name="own">A content of the program's own that writes itself; else an empty stream.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(11, false)]
+    [InlineData(11, true)]
+    [InlineData(20, false)]
+    [InlineData(20, true)]
+    [InlineData(30, false)]
+    [InlineData(30, true)]
+    public async Task WaitsForNoWordWithAnEmptyContent(int version, bool own)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        string? expectation = "nobody asked", length = null;
+        using var one = version != 11 ? null : new RawUpstream((socket, _) =>
+        {
+            var (head, _) = RawUpstream.ReadHead(socket);
+            string? Field(string name) => head.Split("\r\n").FirstOrDefault(line => line.StartsWith(name + ":", StringComparison.OrdinalIgnoreCase))?[(name.Length + 1)..].Trim();
+            (length, expectation) = (Field("Content-Length"), Field("Expect"));
+            socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8);
+            RawUpstream.WaitForClose(socket);
+        });
+        var script = new StreamScript(version, new StreamSettings(), request =>
+        {
+            (length, expectation) = (request.Field("content-length"), request.Field("expect"));
+            return new StreamPlan(200) { Content = "ok"u8.ToArray() };
+        });
+        using var two = version == 11 ? null : new ScriptedStreamOrigin(script, version == 30 ? HttpClientHttp3Tests.CredentialOf(pki) : null);
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions
+        {
+            Workers = 1, Expect100ContinueTimeout = TimeSpan.FromSeconds(30), Tls = new HttpAsmTlsOptions { TrustedRoots = [pki.Root] },
+        }));
+        var watched = new WatchedContent([], declared: true);
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{(version == 30 ? "https://localhost" : "http://127.0.0.1")}:{one?.Port ?? two!.Port}/up")
+        {
+            Version = new Version(version / 10, version % 10), VersionPolicy = HttpVersionPolicy.RequestVersionExact, Content = own ? watched : new StreamContent(new MemoryStream()),
+        };
+        request.Headers.ExpectContinue = true;
+
+        using HttpResponseMessage response = await client.SendAsync(request, TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(15), TestContext.Current.CancellationToken);
+
+        Assert.Equal("ok", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(("0", null), (length, expectation));
+        Assert.Equal(own, watched.Started);
+    }
+
     /// <summary>The blocking engine sends no expectation: the head carries no Expect field and the body comes with it,
     /// before any word from the server.</summary>
     [Fact]

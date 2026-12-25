@@ -417,8 +417,7 @@ public sealed partial class HttpClientStreamScenarioTests : IDisposable
             }
 
             int length = Pick(random, 0, 1, 20, 300, 5_000, 70_000);
-            // Until ours no longer waits for ever where an empty content of a known length expects a 100 (2026-12-25): the second condition goes with that.
-            if (content is not (Kind.None or Kind.Failing) && !(content == Kind.Pieces && length == 0))
+            if (content is not (Kind.None or Kind.Failing))
             {
                 Sometimes(6, "Expect", "100-continue");
             }

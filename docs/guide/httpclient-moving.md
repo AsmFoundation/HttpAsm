@@ -99,7 +99,7 @@ Each on purpose; where no reason stands beside one, it is that more works this w
 | A server that closes the connection in place of an answer | A request without content goes again, a POST too, up to three times more. One with content fails (`ResponseEnded`) | One whose method can be repeated (GET, HEAD, PUT, DELETE, OPTIONS, TRACE) goes again where the connection had carried an answer before, unless its content streams. Any other fails: the server may have done what it asks for | Send it again |
 | An answer in HTTP/1.0 without `Connection: keep-alive` | Its connection is used again | Its connection is closed, as HTTP/1.0 has it (RFC 9112 9.3) | The server says it |
 | Whether a server has HTTP/3, for a request that may use it | Is known once an answer says so (`Alt-Svc`) | Is found out by the first request, which tries QUIC beside TCP | Version 2.0 or 1.1 with `RequestVersionOrLower` |
-| `Expect: 100-continue` on a request without content | Is sent | Is not: there is nothing to wait with | - |
+| `Expect: 100-continue` on a request without content, or with an empty one | Is sent | Is not: there is nothing to wait with | - |
 | `HttpClient.Send`, the synchronous one, for HTTP/2 or HTTP/3 | `NotSupportedException` | Is sent, as any other | - |
 | .NET's own switches: `System.Net.SocketsHttpHandler.Http3Support` and the others, the `DOTNET_SYSTEM_NET_HTTP_*` variables | Are obeyed | Are not read | The request's version and policy |
 

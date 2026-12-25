@@ -516,8 +516,10 @@ internal sealed partial class WorkersEngine : IClientEngine
         pending.Handle = handle;
         pending.Context = GCHandle.ToIntPtr(handle);
         // (C2: Expect: 100-continue) An expecting request's upload posts at once and serializes its content only after
-        // the library's word (UploadBody.MayWriteAsync), as .NET's handler serializes it only after the 100.
-        var upload = new UploadBody(this, pending, origin, declared, request.Headers.ExpectContinue == true);
+        // the library's word (UploadBody.MayWriteAsync), as .NET's handler serializes it only after the 100. (C5) Not one whose
+        // content says that it is empty: the library writes no expectation there (RFC 9110 10.1.1 has none without content), so
+        // its word would never come.
+        var upload = new UploadBody(this, pending, origin, declared, declared != 0 && request.Headers.ExpectContinue == true);
         pending.Upload = upload;
         pending.AddHandleReference();               // the upload's: released once its writer ended and its pieces came back
         var writing = upload.WriteAllAsync(content, cancellationToken);
