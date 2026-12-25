@@ -102,7 +102,7 @@ struc cdz
     .last:          resd 1      ; Last_Block
     .have:          resd 1      ; the octets of a compressed block that are gathered
     .scratch_size:  resd 1      ; the scratch memory's octets,
-    .want_scratch:  resd 1      ;  and when more was asked for (0: never)
+    .want_scratch:  resd 1      ;  and when this frame asked for more (0: it did not)
     .huffman_log:   resd 1      ; the Huffman table's longest code; 0: the frame had none yet
     .repeatable:    resd 1      ; 1 once a block of the frame had sequences: Repeat_Mode has something to repeat
     .logs:          resd 3      ; the sequence tables' accuracy logs
@@ -894,6 +894,11 @@ ha_coding_zstd:
     mov     [r13 + cd.window], rax
     mov     [r13 + cd.window_size], rdx
 .header_parted:
+    ; what an earlier frame asked for is given, or was not needed after all. A move from here on keeps to this parting: with that
+    ; frame's scratch memory, more than this one's, the window would have less than it has here, and what it holds no place
+    mov     dword [r13 + cdz.want_scratch], 0
+    mov     rax, [r13 + cd.room]
+    mov     [r13 + cd.wanted], rax
     mov     rax, [r13 + cd.window_size]
     cmp     rax, rcx
     cmova   rax, rcx

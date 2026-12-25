@@ -1021,6 +1021,76 @@ public sealed unsafe class ContentCodingTests
     }
 
     /// <summary>
+    /// A frame of smaller blocks than the one before has less of the memory to gather them in, and more window. A decoder that is carried
+    /// elsewhere late in such a frame, into no more than it says it needs, takes this frame's parts along: with as much to gather in as the
+    /// frame before had asked for, the window would end before what it holds does. So it is whether the caller gave what was asked for, or
+    /// called again as it was, with all of the block by then, which does without.
+    /// </summary>
+    [Fact]
+    public void CarriesAFrameThatGathersLessThanTheOneBefore()
+    {
+        Platform.RequireLinuxX64();
+        const int Asked = 350_912;                                          // the least window, and what gathers a block of 128 KiB
+        const int Last = 2_000;                                             // the last block's octets, which come after the move
+        var random = new Random(8_880);
+        byte[] Some(int length)
+        {
+            byte[] octets = new byte[length];
+            random.NextBytes(octets);
+            return octets;
+        }
+
+        static byte[] Blocks(byte[] content, int size) => [.. content.Chunk(size).SelectMany((block, i) => ZstdCraft.Raw(block, last: (i + 1) * size >= content.Length))];
+
+        // begun in so many octets: what stands before, a frame whose one block comes in two pieces and is asked for, and the frame behind it
+        void Late(long size, bool given, byte[] before, byte[] asking, byte[] behind, byte[] expected)
+        {
+            byte[] body = [.. before, .. asking, .. behind];
+            byte[] content = new byte[expected.Length];
+            using var begun = new CodingRoom(size);
+            using var larger = new CodingRoom(Asked);
+            using var other = new CodingRoom(Asked);
+            fixed (byte* octets = body, output = content)
+            {
+                byte* d = begun.End - size;
+                Assert.Equal(0, Native.DecoderInit(d, (nuint)size, Coding.Zstd));
+                var io = new DecoderIo { In = octets, InLeft = (nuint)(before.Length + 1_000), Out = output, OutLeft = (nuint)content.Length };
+                Assert.Equal(Coding.Room, Native.DecoderDecode(d, &io));
+                Assert.Equal((nuint)Asked, Native.DecoderWanted(d));
+                if (given)
+                {
+                    size = Asked;
+                    Assert.Equal(0, Native.DecoderMove(larger.End - size, (nuint)size, d));
+                    d = larger.End - size;
+                }
+
+                io.InLeft = (nuint)(octets + body.Length - io.In) - Last;
+                Assert.Equal(Coding.Input, Native.DecoderDecode(d, &io));
+                Assert.Equal((nuint)size, Native.DecoderWanted(d));
+                byte* moved = other.End - size;
+                Assert.Equal(0, Native.DecoderMove(moved, (nuint)size, d));
+                io.InLeft = Last;
+                Assert.Equal(Coding.Done, Native.DecoderDecode(moved, &io));
+            }
+
+            Assert.Equal(expected, content);
+        }
+
+        // blocks of 64 KiB, three of which fill the window they get
+        byte[] first = Some(49_990);
+        byte[] second = Some((3 * 65_536) + Last);
+        Late(129_536, given: true, [], [.. Header(49_990, 17), .. Compressed([.. RawLiterals(first), 0])], [.. Header(null, 16), .. Blocks(second, 65_536)], [.. first, .. second]);
+
+        // a frame of 32 KiB blocks parts the memory first, and leaves the next one the least window there is; the last one's blocks, of 28 KiB at the
+        // most, leave it 74,240 octets
+        byte[] little = Some(10);
+        byte[] large = Some(65_900);
+        byte[] behind = Some((3 * 24_000) + Last);
+        Late(154_304, given: false, [.. Header(null, 15), .. ZstdCraft.Raw(little)], [.. Header(65_900, 17), .. Compressed([.. RawLiterals(large), 0])],
+             [.. Header(null, 14, mantissa: 6), .. Blocks(behind, 24_000)], [.. little, .. large, .. behind]);
+    }
+
+    /// <summary>
     /// A window has eighths (3.1.1.1.2: Window_Size is the power of two and Mantissa eighths of it more): for each of the eight a copy from as far
     /// back as that is taken, and one from an octet farther refused, which libzstd takes as long as its buffer happens to reach so far.
     /// </summary>

@@ -12793,6 +12793,9 @@ the empty bodies we know, none costs more than those maps.
 - A zstd decoder carried to another block after its window had gone round left octets behind. The laps of its ring end where the next block may not fit, at another place each time, and the move took the last lap's end for the end of
   both. No error, other content, and only a checksum would have told. It came up after 122,460 inputs of the fuzzer, whose random pieces carry the decoder now and then; `CarriesAWindowThatWentRound` carries it before every call.
 - A decoder begun in a block larger than it asked for said it could be carried into the least one, and would have written past that one's end.
+- A zstd decoder that had been given more memory to gather a block in parted it anew for the next frame, as it should, but its move still gave each part what the earlier frame had asked for. Behind a frame of 128 KiB blocks, in the middle of
+  one with a window of 64 KiB, `httpasm_decoder_move` into as many octets as `httpasm_decoder_wanted` said wrote up to 130 KB past them. A reader who had written none of the code found it; the fuzzers carry a decoder at any time, and had not
+  come upon two such frames. The handler moves a decoder only where it asks, and never met it. `CarriesAFrameThatGathersLessThanTheOneBefore` makes the two frames.
 - A body cut short inside an entry of two joined symbols gave one octet less than zlib, though the literal was all there.
 - A test that failed once in three runs was itself wrong: it carried br's decoder into the least block it could live in, and its content was other octets in every run, so that its codes took more memory in some. What a test draws
   comes from a fixed seed.
