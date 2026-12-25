@@ -12828,6 +12828,145 @@ been stopped by somebody else: `Stream.Null` hears a token itself, and the body'
 - A connection whose dropped rest is still being sent cannot carry the next request. A test that wants that connection again waits with a pause that grows, not with one that is long enough on a quiet machine.
 - A mutant that frees native memory early ends the test process, with a signal and no test's name.
 
+**C5, redirects and cookies** (2026-12-24, branch `c5-redirects`: 38dd9036, 96edbab5 and what follows them). Stage 1, what needs no handler: a Location resolved and judged (`semantics/resolve.asm`, `redirect.asm`), the
+grammar of cookies (`cookie.asm`), and a cookie store that threads share (`src/HttpAsm/cookies.asm`); 17 functions of the C ABI in `httpasm.h`'s sections "Redirects" and "Cookies". What they do for a reader is on the
+pages `docs/architecture/http/redirects.md` and `cookies.md`; here is why it is so, what it costs, and what went wrong on the way. Decided by running .NET 10.0.16's handler, `Uri` and `CookieContainer`, and by reading
+.NET's sources (release/10.0), Chromium's `redirect_util.cc`, `http_response_headers.cc`, `canonical_cookie.cc` and `cookie_monster.cc`, Firefox's `nsHttpChannel.cpp` and `CookieCommons.cpp`, curl's and Go's clients, and
+the draft that is to follow RFC 6265 (draft-ietf-httpbis-rfc6265bis-22, 2025-12-01; no RFC yet).
+
+*Where a Location leads.* `httpasm_uri_resolve` is RFC 3986 5.2, into a room of three times the two texts' octets and four: one pass over each text finds its parts, another writes them. The RFC's examples decide what a
+reference means. What no grammar allows is read, never refused, each reading chosen between .NET, the browsers and the RFC:
+
+- **An octet no URI holds is percent-encoded by itself.** Browsers do so, and the server gets back the octets it sent. .NET reads a field as Latin-1 text and writes a `Uri`'s characters in UTF-8, so an `E9` becomes
+  `%C3%A9`: a resource that a Latin-1 server does not have. UTF-8 in a Location comes out the same everywhere.
+- **A `%` that starts no escape becomes `%25`,** as RFC 3986 2.4 has it and .NET's `Uri` does. Browsers send it as it is, which no request-target may hold.
+- **Reserved characters stay** (`[`, `]`, a second `#`): RFC 3986 2.2 says that an encoded one names another resource.
+- **`\` before the query of an http or https URI is `/`,** as browsers read it. .NET reads it so in a path, but takes `/\host/x` for a path of the same host and does not follow `\\host\x`. A browser goes to that host for both,
+  and a program must not believe that it stays where it was.
+- **`http:g` on an http base is `g`** (5.2.2's lenient parser, 5.4.2's last example), for http and https alone: the browsers and .NET agree.
+- **`%2e` is a dot where dot segments are looked for** (6.2.2.2): a server decodes it, and a `..` hidden so would name another place to it than to us. Any other escape that need not be one stays as the server wrote it
+  (`%41`), where .NET's `Uri` decodes it.
+- **`/.` goes before a path of `//` without an authority** (3.3 forbids that path), as browsers write it; the RFC's own recomposition would make an authority of it.
+- **A host that hides a delimiter, a space or a control behind percent-encodings names no place** (`a.example%2F.b.example`, `%00`, `a%3A80`). Whoever decodes it before looking it up goes elsewhere than it says. No browser
+  goes there.
+
+Browsers share their cases for URLs, the Web Platform Tests: of the 470 that can be a Location, 158 lead to the same URI here and there, 158 nowhere, 109 differ in how the host is written (IDNA, and an address in another
+form, both the handler's to settle), and 45 are refused here and followed there, each by a rule below. The counts are exact in `RedirectTests.GoesWhereTheBrowsersGo`, so that a case that changes sides is seen.
+
+*What follows a 3xx* (`httpasm_redirect_next`), and where we part from .NET's handler, each case run against it:
+
+- **Six statuses, .NET's:** 300, 301, 302, 303, 307, 308. Chromium and Firefox show a 300 to the user; .NET follows it, and a program that changes to us must not notice. The method becomes GET after 303, but for GET and
+  HEAD, and for a POST after 300 to 302; otherwise it stays, so that RFC 10008's QUERY keeps its method and its content.
+- **Another scheme than http and https is not followed.** .NET's handler refuses only https to http: for `ftp://h/x` it sends HTTP to port 21, for `mailto:x@y` to `y` port 25, and for a scheme without an authority it
+  throws `UriFormatException`.
+- **A user before the Location's host is refused** (RFC 9110 4.2.4: "treat its presence as an error"); .NET follows and leaves it out. One in the request's own URI is not taken along.
+- **Fields.** Authorization and Proxy-Authorization never go along, as .NET has it: whoever holds the credentials adds them where they are due. Host, Cookie, Referer and Origin do not go to another origin: RFC 9110 15.4
+  names Host as an origin's own and the others, with Authorization, as a resource's. .NET sends all four; Chromium writes `Origin: null` there, for else a page that a hostile server sends on would pass for one's own. A field of
+  the program's own goes along anywhere (a footgun, said in the header): only the program knows what it means.
+- **Content that cannot go again:** the 3xx is the caller's (`_SPENT`) when the caller has said that the content goes once (`_CONTENT_ONCE`). .NET's handler throws `HttpRequestException` there, and so does ours, which
+  says nothing of the kind.
+- **A refusal says why, by name,** and for a downgrade, spent content and the limit the next request is told all the same, so that a program may decide otherwise. The limit is .NET's 50.
+- **A host with percent-encodings is followed, with a flag** (`HTTPASM_NEXT_ENCODED_HOST`): `http://bücher.example/` arrives as octets that no URI holds, and IDNA is the caller's.
+
+*The grammar of cookies* is RFC 6265's 5.1 and 5.2 as they stand, with erratum 4148 (verified: the tails of a date's tokens are optional; as printed, "06" is no day). From the draft: a value with a control character is
+refused, since a cookie goes back out in a field. Not from the draft: a cookie without a name (a value without `=`) is ignored, as RFC 6265 and its author's tests have it, where the draft sends `Cookie: value`, which .NET
+never did either; and no lifetime is cut to 400 days, a browser's rule for its user's privacy, where a program's store ends with the program. Times are ms since 1970, the caller's.
+
+*The store.* A request asks for its cookies every time, from any thread, and a cookie changes rarely. So:
+
+- **Readers take no lock.** A version is odd while a writer changes what readers walk; a reader notes it, reads, and looks again (a sequence lock). x86 orders loads with loads and stores with stores, so no fence. It is safe in
+  unmanaged memory because a block never changes its kind or its size before the store goes: whatever stale pointer a reader follows leads to a cookie's or a domain's block, and it believes a length only once the version
+  stood still. After 64 tries it waits for the writers' lock. An empty store answers by one load.
+- **Domains lie in a hash table keyed with 16 random octets** (a server names its own domains, and must not choose who shares a bucket), each with its cookies in the order they are sent in. A request merges the lists of its
+  host and of the domains above it, by path length, creation and number. All cookies are on a ring by creation besides, for the list and for what goes at a limit. What has expired is swept by the first call that names
+  a time past the earliest expiry (5.3: "MUST evict all expired cookies").
+- **A new value goes into the old one's block when it fits,** which is what most Set-Cookie fields are: no pointer changes (250 ns against 301 on one thread of a Platinum 8269CY, 2026-12-24).
+- **The rivals** were the same store with its readers under the writers' spinlock, and under a `pthread_rwlock_t` (`benchmarks/cookies/rivals.py`; the table below). With one thread the three are alike, but for the rwlock's own two writes (182, 184 and 198 ns for ten cookies). One of four
+  threads needs 191 by the version; 863 under the spinlock, where one reads at a time; and 443 under the rwlock, which lets them in together and has each of them write to its line twice. While a
+  fourth thread receives without a pause, the three others need 430, 777 and 5,374 (in one round 24,874): whoever waits for the rwlock goes to sleep.
+- **The lock is the store's own** (`ck_lock`): whoever waits looks at it by loads, tries only when it is free, and gives its CPU away after 64 looks. `ha_known_lock` tries again and again, and each try takes the line
+  from the holder, who needs it to let go. Over 12 processes, two copies of each build in every round, on four threads of the Platinum: 9% less a call with two threads receiving without a pause, 15% with four. A cache
+  line for the lock alone showed nothing and was not taken.
+
+*Beyond RFC 6265,* each for a site's safety:
+
+- **What came over http neither sets a Secure cookie, nor stands in for one, nor pushes one out.** The first two are the draft's 5.7 (steps 13 and 16), Chromium's and Firefox's rules. The third follows from them: whoever is
+  on the way can send as many cookies as a store takes. The new cookie is the one that is not kept then, which 5.3's step 1 allows, so its order of eviction holds.
+- **`__Secure-` and `__Host-`,** in any case, since a server that reads names without regard to case would believe `__SECURE-`. `__Host-` wants `Path=/` written.
+- **Public suffixes:** a Domain of one label is one, and the caller is asked about every other, on the thread that receives and with no lock held. No list ships: built in, it is old before the program is. .NET 10 refuses one
+  label too, and has nothing for the others.
+- **SameSite is told, not judged:** a library does not know which site is being visited.
+- **Limits:** 3,000 cookies and 4,096 octets are RFC 6265 6.1's least; 180 of a domain is Chromium's and Firefox's; .NET keeps 300 and 20. What is too long is not kept at all, never cut.
+- **A cookie is its name, domain and path,** as RFC 6265 has it. The draft adds the host-only-flag, which lets a host keep two cookies that a server cannot tell apart.
+
+*Where .NET's `CookieContainer` departs from RFC 6265.* Of the 217 cases that the RFC's author wrote it answers 56 otherwise, the store none. `CookieContainerTests` holds that number and each line here against the .NET
+that runs:
+
+1. It keeps 20 cookies of a domain and 300 in all (6.1: 50 and 3,000 at least).
+2. A comma ends a cookie where no quote is open: `a=1, b=2` is two cookies, and `Max-Age=50,399` sets a second one named `399`. It reads several joined values so, and one value wrongly.
+3. A quoted value may hold a `;`, and what follows its closing quote is dropped. With a `;` and no closing quote the cookie is lost (`a="1 ;`).
+4. A value without `=` is a cookie with an empty value (`foo` comes back as `foo=`). A name that begins with `$` or a quote refuses the cookie.
+5. The first of two attributes counts, not the last; of Expires and Max-Age, whichever comes first.
+6. An Expires it cannot read (asctime's form is one), a Max-Age that is no number or past 2,147,483,647, an empty Domain: the cookie is refused, where the RFC ignores the attribute. A year from 50 to 69 is in the 1900s.
+7. `Secure=x` is not Secure: the cookie goes over http.
+8. A Path that does not begin with `/` is taken as it is, and no request ever meets it. A Domain in quotes is read without them.
+9. Names are the same whatever their case.
+10. The host's own cookies go out first, then its parents'; the RFC has the longest path first over all of them, then the oldest.
+11. RFC 2965 lives on: `Version` turns `$Version`, `$Path` and `$Domain` on in what is sent back, and a quoted `Port` keeps the cookie to those ports.
+12. A control character stays in the value.
+13. Beyond the RFC: http sets and replaces Secure cookies, and the two prefixes promise nothing.
+
+*What it costs.* `benchmarks/cookies/cookies.sh` on the lab (VM 830 on worker1, 16 vCPUs of a Xeon E5-2690 v2, nothing else running), .NET 10.0.16, both sides called from C#: 21 paired rounds of 40 ms, medians, and in brackets the
+least and the most of the rounds' ratios. The run: `benchmarks/results/2026-12-25-0533-cookies.md`.
+
+| Scenario | 1 thread: HttpAsm, ns | .NET, ns | .NET's over HttpAsm's (range) | 4 threads: HttpAsm, ns | .NET, ns | .NET's over HttpAsm's (range) | .NET allocates |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `write, empty` | 2.4 | 3.5 | 1.44 (1.42 to 1.45) | 2.5 | 3.7 | 1.47 (1.27 to 1.92) | 0 |
+| `write, none of 100` | 74 | 239 | 3.21 (3.01 to 4.78) | 77 | 1,198 | 15.42 (13.58 to 16.11) | 152 |
+| `write, 1` | 90 | 588 | 6.52 (6.11 to 6.70) | 94 | 2,281 | 24.18 (19.86 to 25.87) | 384 |
+| `write, 10` | 182 | 2,141 | 11.72 (11.52 to 13.25) | 191 | 4,612 | 24.02 (20.71 to 36.58) | 3096 |
+| `write, 100` | 1,140 | 12,815 | 11.26 (10.90 to 13.14) | 1,188 | 26,435 | 22.01 (21.21 to 23.78) | 21872 |
+| `write, 10, received` | - | - | - | 430 | 4,578 | 10.39 (8.64 to 17.23) | 3096 |
+| `receive, 0` | 590 | 3,138 | 5.31 (5.14 to 5.42) | 2,586 | 4,919 | 1.91 (1.81 to 2.32) | 2328 |
+| `receive, 1` | 317 | 1,320 | 4.14 (4.02 to 4.25) | 1,289 | 2,571 | 1.99 (1.91 to 2.77) | 704 |
+| `receive, 10` | 316 | 1,283 | 4.05 (3.97 to 4.14) | 1,163 | 2,644 | 2.29 (2.12 to 2.62) | 704 |
+| `receive, 100` | 328 | 1,366 | 4.17 (4.00 to 4.24) | 1,255 | 2,784 | 2.21 (2.16 to 2.25) | 704 |
+| `redirect, path` | 203 | 641 | 3.14 (3.09 to 3.84) | 210 | 743 | 3.53 (3.37 to 6.04) | 504 |
+| `redirect, relative` | 259 | 920 | 3.54 (3.34 to 3.86) | 258 | 1,030 | 3.99 (3.88 to 4.32) | 640 |
+| `redirect, absolute` | 254 | 703 | 2.77 (2.73 to 2.81) | 262 | 784 | 2.99 (2.95 to 3.09) | 312 |
+| `redirect, fragment` | 210 | 1,601 | 7.61 (7.39 to 7.68) | 212 | 1,800 | 8.52 (7.96 to 8.68) | 1272 |
+| `redirect, long` | 469 | 7,285 | 15.55 (15.19 to 16.23) | 470 | 7,713 | 16.41 (16.07 to 16.79) | 1704 |
+
+`receive, 0` is two Set-Cookie values, the others one. .NET's heap gets the octets of the last column for each operation, ours nothing. A store that threads only read costs each of four what it costs one; writers go one at a time,
+so a new value costs one of four threads some four times what it costs one alone.
+
+- **How it is proven.** RFC 3986's and RFC 6265's own examples, the 217 cases of RFC 6265's author and the browsers' 470; 586 tests on epoll and io_uring, among them 200,000 random calls against a store that is a list, and .NET's handler, `Uri` and
+  `CookieContainer` run beside; three fuzzers, each held to an implementation written apart from it (`docs/proof/fuzzing.md`): 74.5 million inputs, two faults, both within the first minutes; every block and edge of the five files but one
+  that cannot be taken (`tests/coverage/unreachable.tsv`); every allocation refused once, with the store as it was before (`tests/native/faults.c`); 521 mutants, 513 caught, the other eight retired with the code they mutated or
+  explained beside it (`docs/proof/mutation.md`).
+- **The moments between two threads, each brought about.** Where the version is looked at too seldom, a crowd of threads finds it by chance: of twelve such mutants the thread test caught nine, then ten, not the same ones, and
+  never the one that mixes the lengths of two cookies that had one block after the other. So `tests/native/cookies.c` lets a reader stand before each of its instructions and a writer before each of its own (an `int3` over
+  the instruction, in the process's copy of the code), in fifteen scenarios, the store's memory ending at inaccessible pages: 4,013,211 orders in three minutes, nothing found; every seventh runs with the native
+  checks. It catches 22 of the 25 mutants of these places by itself, each on every run. The other three change no answer; one of them has a reader try for ever where the writers never pause, which a test
+  shows that leaves the version odd (`CookieStoreTests.AnswersThoughTheStoreNeverStandsStill`).
+- **Traps.**
+  - A percent-encoded host keeps the case of its digits in the next URI, so comparing it with a request's in lower case called one origin two: what a request keeps for its own origin (Referer, Origin) would have stayed behind
+    on the way to the same server. The fuzzer found it in its first minutes.
+  - `or al, 0x20` folds a letter, and makes a `-` of a CR: `Content\rType` passed for `Content-Type`. Found by the fuzzer, too.
+  - uriparser 1.0.3 puts `/.` before a path whose first segment is empty even under an authority, and drops the `/` that 5.2.4 leaves where dot segments empty a path without a leading one. Both are left out of the comparison,
+    and `tests/fuzz/redirect.c` says so.
+  - A host of nothing but dots has 254 domains above it: a list on the stack was sized for labels of one letter.
+  - Max-Age was first held to the seconds between 1970 and the last date. A clock before 1970 reaches further.
+  - Four threads that write to one store differ by a third from one process to the next, with where the store lies: a change to its lock needs many processes, and two copies of each build in them to see the noise.
+  - NASM leaves a whole file without coverage marks for an `%if` over an `equ`; the assembly-time checks here are `times -(condition) db 0`. And a comment that ends in a `\` joins the next line to itself: a table lost the
+    statement behind `; ? # . % \` so, without a warning.
+  - **The first figures flattered us.** The benchmark's request had a fragment, for which .NET parses the URI twice: 465 ns against 1,500. Asked as most requests ask, without one, .NET's `Uri` took no longer than the code
+    here, which went octet by octet some twenty times over a URI of fifty. Now it finds the parts in one pass, takes them on to the resolver, looks only at octets that a table marks, and copies sixteen at a time: a
+    third of the time it took (51ba623f).
+  - Stopping a thread at each instruction by the trap flag took 5.8 microseconds a step on the lab (a signal under KVM), 2 ms a pair of calls; an `int3` at the two places alone took 80 microseconds.
+- **What .NET's `Uri` and these functions make of each other,** for whoever calls them from C#: `Uri.IdnHost` has no brackets round an IPv6 address, `Uri.Host` has; `Uri.AbsoluteUri` is not all ASCII (`http://bücher.example/` keeps
+  its `ü`), so a request's URI is written from its parts; and `Uri` parses no host with percent-encodings, so one marked `HTTPASM_NEXT_ENCODED_HOST` is decoded first. The handler does so (its own section).
+
 **C5, redirects and cookies in the handler** (2026-12-24, branch `c5-h-redirects`: 14c34059, 7d5e7a3a and what follows them). What the library decides - whether and where an answer leads, what the next request is, which cookies are for
 which request - is its own part's section; this one is what the handler does with it.
 
@@ -12887,7 +13026,7 @@ The second was built. `System.Net.Cookie` would have saved two types and cost th
 - **The blocking engine could not end a request that had begun,** whether by a token or by `HttpClient.Timeout`: a server that said nothing held the first run of these tests for twenty minutes. The library's client has got a cancel for it since (d3d496ef).
 
 *.NET's own cases* (v10.0.16: `HttpClientHandlerTest.AutoRedirect.cs`, `.Cookies.cs`, what `RemoteServer.cs`, `IdnaProtocolTests.cs` and `SocketsHttpHandlerTest.cs` ask of redirects and cookies) were gone through one by one, and became cases of these tests. Left out: metrics and
-diagnostics (C6), and a redirect through a proxy (with the proxies' part).
+diagnostics (C6). A redirect that leads from behind a proxy elsewhere is the proxies' part's: `HttpClientProxyAuthenticationTests.TellsNoServerBehindARedirect`.
 
 *What it costs* is counted, not timed: seven others used the lab's machine all the while, so `httpclient.sh` learned to count the client's own instructions over its timed window (`COUNT=on`). One core, HTTP/1.1 in the clear, 32 requests in flight, on a Xeon E5-2690 v2
 (`benchmarks/results/2026-12-25-0003-httpclient.md`; from round to round within one or two in a hundred, the blocking engine's within six):
@@ -13251,5 +13390,86 @@ int httpasm_upstream_tunnel_authorize(httpasm_server *server, uint64_t tunnel, c
   by the origin's first answer through the tunnel. `:scheme` goes by the member, not by there being a layer. The value, the user and the password are wiped with every block that held them, a FORWARD request's octets
   among them, and no branch, address or system call depends on one.
 - **Without a proxy** a dial and a post meet one compare each, and a TLS connection one at each read and write of its socket: measured before and after.
-- **Found on the way.** Our parser refuses a 2xx to CONNECT whose Content-Length it cannot read ("x", "5, 6"), where RFC 9112 6.3 has a client ignore the field: to be put right here. .NET's handler (release/10.0) opens a
+- **Found on the way.** Our parser had refused a 2xx to CONNECT whose Content-Length it cannot read ("x", "5, 6"), where RFC 9112 6.3 has a client ignore the field: it ignores it now. .NET's handler (release/10.0) opens a
   tunnel for a 200 alone, and sends no HTTP/2 in the clear through an HTTP proxy (VersionNegotiationError).
+
+**C5, proxies in the handler** (2026-12-24, branch `c5-h-proxies`). The section above gives a caller of the C ABI tunnels; the handler chooses for each request which way it goes, as .NET's does, and says what became of it in .NET's words. .NET's
+`HttpConnectionPoolManager` was there for two things and is gone: its choice of a proxy is `HttpConnectionHandler.ProxyOf`, what it keeps connections apart by is `Origin`. Its lists of proxies to be tried one after another are left out: only Windows' and macOS' settings
+make one, through a type that .NET keeps to itself.
+
+- **Which proxy.** `HttpAsmClientOptions.Proxy`, or, where the program set none, the process' `HttpClient.DefaultProxy`; read once, at the handler's first request, and the credentials with it: the proxy's own, else `DefaultProxyCredentials`, for a proxy that the program set
+  as well (.NET's line; our option's text had said "for the system's"). Then for each place a request is sent to, a redirect's too: `IsBypassed`, then `GetProxy`. What either throws counts as "no proxy": .NET's rule, and a footgun that the guide names. A `ProxyServer` is made
+  once for each address and lives as long as the handler.
+- **Which way.** A `ProxyWay` in the `Origin` says it, and is part of what connections are kept apart by:
+
+| The server | The proxy | The library's kind | Who shares its connections |
+|---|---|---|---|
+| http, HTTP/1.1 | http, https | FORWARD: the proxy reads the request, whose target is the whole URI | every such request that goes through this proxy, whatever server it names (`Origin.Pool`) |
+| http, HTTP/2 alone | http, https | CONNECT, then HTTP/2 by prior knowledge | this server's of this protocol |
+| https | http, https | CONNECT, then the server's own TLS, whose ALPN chooses | this server's, by protocol and by the name its certificate must carry |
+| either | socks5, socks4a | SOCKS5, SOCKS4A: the proxy is told the name | this server's and this user's |
+| either | socks4 | SOCKS4: the proxy is told an IPv4 address, looked up here | the same |
+
+- **HTTP/3 goes through no proxy** (it runs over UDP). A request that may go lower goes as one that asked for HTTP/2; nothing is raced, and no Alt-Svc is listened to. One that may not is refused as by .NET's (`VersionNegotiationError`), before the proxy is asked for anything.
+- **Names.** Only the proxy's own is looked up here; the server's is the proxy's to resolve, but for SOCKS 4. A request that failed makes the next one look up the proxy's name again.
+- **A program's own Host header** names the server to the server - in its field, in its TLS handshake, in its certificate - and never to the proxy: the request-line and CONNECT say where the URI leads. (The library alone takes a request-line's host from the authority, so
+  `RequestScratch.Encode` writes the whole URI itself in that one case.)
+- **Where a request goes is chosen once for each place** (`RequestHop.Place`), however often credentials send it there: a connection that waits for the next message of NTLM's or Negotiate's is found on its own way alone, and an `IWebProxy` asked again may say something
+  else. .NET's asks once for a place, too.
+- **A 407 comes in two places.** A proxy that reads the request answers it with one, and `ProxyAuthentication.SendAsync` sends it again, inside the loop that answers a server's 401: both write what they have to say on the request's hop, each in a field of its own. One that is
+  asked for a tunnel refuses the CONNECT, which no request ever sees, and `on_tunnel` asks. What the proxy took is kept for both together, by the proxy's address.
+- **The engine** (`WorkersEngine.Tunnels.cs`) makes one upstream for each way. A proxy with credentials gets `on_tunnel`, whose context is the engine by a weak handle: nothing of a proxy keeps a handler alive that its program forgot. A dial's first question is answered inside the
+  call where the answer is there at once; a refusal's is copied and asked on .NET's pool, without the flow of whoever sent the last request, for a program's credentials may take their time. The end of a dial that asked goes to whoever answered it (`ProxyAuthentication.TunnelOver`),
+  on the worker: it lets go of what was kept for the dial, and may refuse an open tunnel whose proxy did not prove itself. A judge that throws has refused it. Answers are given until the last worker has ended, not until the handler is disposed: a request on its way may finish
+  within the stop's grace, and its dial waits for that answer. A value that no field may have is refused by the library, and the dial is told that there is none. Every value is wiped once the library has it.
+- **The blocking engine** goes through no proxy. It refuses the request in words that name the proxy, the server and both ways out, and sends nothing: to go to the server directly is what the program, or its machine's settings, ruled out.
+
+**.NET's own tests of its proxies** (its `HttpClientHandlerTest.Proxy.cs`, `HttpClientHandlerTest.DefaultProxyCredentials.cs`, `SocksProxyTest.cs`, and what `SocketsHttpHandlerTest.cs` and `HttpConnectionKeyTest.cs` have of them), gone through name by name: each has its
+like in the classes below, where both handlers are held to it. Left out are `WinHttpHandler`'s (`Proxy_SslProxyUnsupported_Throws`), Windows' lists of proxies (`MultiProxy_PAC_Failover_Succeeds`), `WebRequest.DefaultWebProxy`'s, and `HttpEnvironmentProxyTest`: the class
+that reads the environment is .NET's own and chooses for both handlers, so one run through each is enough (`FindsTheSystemsProxyInTheEnvironment`). Its activities and metrics are C6's.
+
+**Against other people's proxies** (`tests/interop/proxies/run.sh`, on the lab, 2026-12-25): squid 6.13 (in the clear and over TLS, open, and asking in Basic, Digest, NTLM and Negotiate, the last two judged by Samba 4.22.11), tinyproxy 1.11.2, microsocks 1.0.5 and
+OpenSSH 10.0p2's `ssh -D` in SOCKS 4, 4a and 5; behind them nginx 1.26.3 and httpasm-serve. Files compared octet by octet, 640 requests at 32 at once, contents of up to 3 MB given back, over HTTP/1.1 and HTTP/2, in the clear and over TLS, and refusals by their names:
+182 of 182 cases with our handler, 150 of 155 with .NET's. With GSS-API's NTLM (gss-ntlmssp 1.2.0) in the place of .NET's own: 96 of 96 of squid's, .NET's 73 of 75. What it showed:
+
+- **Squid reads 65,535 octets of a content that it refuses, and no more,** though its 407 says that the connection stays; it never answers the next request there (seen with a raw socket: 65,000 octets do, 70,000 do not). So a larger content in the first request through such a
+  proxy ends with the request's own timeout, over either handler. A request whose content waits for the proxy's word (Expect: 100-continue) gets through, for the next one takes another connection; the guide says so. NTLM and Negotiate have to stay on theirs: there only a
+  connection that was let in before carries a large content. (curl sends NTLM's first message without the content; .NET's handler does not, nor does ours.) .NET's handler, which keeps nothing of a proxy's, meets this with each large content: two of its failures.
+- **tinyproxy closes with a refusal, and does not read on:** the reset may overtake the 407. .NET's other three failures are of requests that tinyproxy reads: an answer that ended too soon, twice, and a content whose connection broke.
+- **Squid's own NTLM helper, `ntlm_fake_auth`,** sends a challenge whose target name lies outside of the message. Ours takes that for no challenge and hands the 407 on; .NET's own NTLM throws `ArgumentOutOfRangeException` out of the request.
+
+What a program catches, held to .NET's handler case by case (`HttpClientProxyTests`, `HttpClientSocksTests`, `HttpClientProxyAuthenticationTests`):
+
+| What failed | `HttpRequestError` | Inside |
+|---|---|---|
+| CONNECT refused | `ProxyTunnelError`, the proxy's status as the exception's | - |
+| SOCKS refused, spoke no SOCKS, or closed; what it cannot be told | `ProxyTunnelError` | `IOException` |
+| what the program's credentials threw for a tunnel | none: their own exception, as it is | |
+| the tunnel opened, and the proxy did not prove that it knows the credentials | `UserAuthenticationError`, status 401 (.NET says so of a proxy too) | - |
+| the proxy's name; the proxy not there | `NameResolutionError`; `ConnectionError` | `SocketException` |
+| the proxy's TLS | `SecureConnectionError` | `AuthenticationException` |
+| CONNECT not answered, or in no HTTP | `ResponseEnded`; `InvalidResponse` | `HttpIOException` |
+| what goes on in the open tunnel | as without a proxy; the message names the way | |
+
+**Where it departs from .NET's handler,** each with the test that holds both to their text:
+
+| .NET 10's | Ours | Why |
+|---|---|---|
+| HTTP/2 in the clear through an HTTP proxy fails (`VersionNegotiationError`) | goes through a tunnel (`CarriesHttp2InTheClearThroughATunnel`) | the proxy reads HTTP/1.1 alone, and a tunnel carries anything: gRPC's other clients do the same |
+| a 200 opens a tunnel | any 2xx does (`TakesAnAnswerThatOpensTheTunnel`) | RFC 9110 9.3.6 |
+| CONNECT's User-Agent is the last request's, whoever's that was | the first one's to that server (`TellsTheProxyTheProgramsUserAgent`) | the library writes a CONNECT once for all its tunnels to a server |
+| a SOCKS proxy's credentials are asked for at each connection, and a changed user's requests go over the old one's | with every request, and users' connections are kept apart (`KeepsUsersApart`) | a connection opened as one user must not carry another's request |
+| a SOCKS address without a port fails (`ArgumentOutOfRangeException`) | means 1080 (`ReadsAMissingPortAsSocksOwn`) | SOCKS' registered port, as curl and Go read it |
+| credentials without name and password are offered as a user of no letters | are none (`TakesEmptyCredentialsForNone`) | RFC 1929 has no empty name, and `CredentialCache.DefaultCredentials` are such ones here |
+| connects first, then finds that the proxy cannot be told the name, the address or the user | does not connect (`FailsWhereNoTunnelOpens`) | the answer is known before |
+| a reset in CONNECT's place is `Unknown` | `ResponseEnded`, as a close is (`TellsWhatAProxyDidInsteadOfAnswering`) | the library tells a close and a reset alike, and both say that no answer came |
+| a CONNECT that the proxy closed on is sent sixteen times | once (the same) | a new connection's close is the proxy's word on the request |
+| an https proxy hears nothing of the protocol it is asked in | hears http/1.1 by ALPN (`SaysWhatItAsksAProxyIn`) | a proxy that speaks HTTP/2 too must know (RFC 7301) |
+| goes on with a dial for five seconds after its only request was cancelled | ends it at once (`EndsARequestThatWaitsBehindAProxy`) | nobody waits for it |
+| is refused by a proxy that wants credentials at each request it reads and at each tunnel | once for the handler's life (`SendsUnaskedWhatTheProxyTook`, `SharesItBetweenRequestsAndTunnels`) | whatever goes through a proxy is one space (RFC 7617 2.2) |
+| names "/" as Digest's uri in a CONNECT | names the CONNECT's own target (`LetsTheUserThrough`) | RFC 7616 3.4.6; curl does |
+| writes what it tells a proxy into the program's request, and sends it once more with what it tells the server | each sending has its own, and the program's request stays as it was (`AnswersTheProxyAndTheServer`, `PutsItsCredentialsInThePlaceOfTheProgramsField`) | a proxy that counts refuses the copy, and in the middle of a server's NTLM that ends the request |
+| looks a server's name up for NTLM though the proxy alone may know it: `SocketException` | takes the name as it stands then (`NamesAServerThatTheProxyAloneKnows`) | behind a proxy that is the rule and not a fault |
+| leaves what NTLM tells an https proxy unbound | binds it to the proxy's certificate (`BindsItsMessagesToTheProxysCertificate`) | as what it tells a server (RFC 5929) |
+| asks the program's credentials twice for one answer | once (`AsksForCredentialsByTheProxysAddress`) | they may ask a person |
+| a tunnel's request given up while the program's credentials think waits for them | ends at once (`IsGivenUpWhileTheCredentialsThink`) | the dial asks them, not the request |

@@ -96,7 +96,7 @@ public sealed class SocketsHttpHandlerOptions
     /// <remarks>Footgun of having both classes: in <see cref="HttpAsmClientOptions"/> null means no proxy.</remarks>
     public IWebProxy? Proxy { get; set; }
 
-    /// <summary><see cref="HttpAsmClientOptions.DefaultProxyCredentials"/>: for the system's proxy alone.</summary>
+    /// <summary><see cref="HttpAsmClientOptions.DefaultProxyCredentials"/>: for a proxy that has none of its own.</summary>
     public ICredentials? DefaultProxyCredentials
     {
         get => _options.DefaultProxyCredentials;

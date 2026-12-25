@@ -87,17 +87,36 @@ A domain's cookies are kept in the order they are sent in (longer paths first, t
 in a hash table keyed with random octets, because servers choose the names. A request merges the lists of its
 host and of the domains above it, so it looks at nothing that is not for its host.
 
-The alternatives were built and measured. With 10 cookies for the request, on one thread and on four:
+The alternatives were built and measured. The Cookie field of a request with 10 cookies takes a thread so many ns
+(medians, 2026-12-25, a Xeon E5-2690 v2):
 
-| Readers | 1 thread | 4 threads, each |
-|---|---:|---:|
-| Version number (kept) | 166 ns | 166 ns |
-| Under the writers' spinlock | 156 ns | 1,330 ns |
-| Under a `pthread_rwlock_t` | 209 ns | 950 ns |
-| .NET's `CookieContainer` | 2,230 ns | 11,700 ns |
+| Readers | Alone | One of four | One of three, while a fourth receives |
+|---|---:|---:|---:|
+| Version number (kept) | 182 | 191 | 430 |
+| Under the writers' spinlock | 184 | 863 | 777 |
+| Under a `pthread_rwlock_t` | 198 | 443 | 5,374 |
+| .NET's `CookieContainer` | 2,141 | 4,612 | 4,578 |
 
 A new value for a cookie that is there, which is what most Set-Cookie fields are, goes into the old one's block
-when it fits: 250 ns on one thread, against 1,300 for .NET's.
+when it fits, and no pointer changes.
+
+## What it costs
+
+Beside .NET's `CookieContainer`, both called from C# on the same machine, in ns for a thread:
+
+| | HttpAsm, alone | .NET, alone | HttpAsm, one of four | .NET, one of four |
+|---|---:|---:|---:|---:|
+| A request, the store empty | 2.4 | 3.5 | 2.5 | 3.7 |
+| A request, 100 cookies there and none for it | 74 | 239 | 77 | 1,198 |
+| A request with 1 cookie | 90 | 588 | 94 | 2,281 |
+| A request with 10 | 182 | 2,141 | 191 | 4,612 |
+| A request with 100 | 1,140 | 12,815 | 1,188 | 26,435 |
+| A host's first cookie, set and taken back | 590 | 3,138 | 2,586 | 4,919 |
+| A new value for a host's only cookie | 317 | 1,320 | 1,289 | 2,571 |
+| A new value for one of its 10 | 316 | 1,283 | 1,163 | 2,644 |
+| A new value for one of its 100 | 328 | 1,366 | 1,255 | 2,784 |
+
+The container leaves 384 to 21,872 octets on .NET's heap for a request with cookies, HttpAsm nothing.
 
 ## Beside CookieContainer
 
