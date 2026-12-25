@@ -430,7 +430,10 @@ typedef struct httpasm_upstream_options {
                                            tries it meanwhile, on any worker; default 30000 */
     uint32_t try_duration_ms;           /* while no member can take a request, it is tried again
                                            every 250 ms for this long, then fails with
-                                           -ECONNREFUSED; default 5000 */
+                                           -ECONNREFUSED; default 5000. (M5's client, C5) One that a
+                                           connection failed under goes again, where it may, for as
+                                           long from its first attempt on: the time it waited for a
+                                           connection or a stream before that does not count */
     uint32_t max_connections;           /* per member and worker, idle ones included: past it,
                                            requests wait for one (and fail with -ETIMEDOUT after
                                            response_timeout_ms); default 64 */
@@ -731,7 +734,7 @@ int httpasm_upstream_tunnel_authorize(httpasm_server *server, uint64_t tunnel, c
  *                  more than the server takes (httpasm_upstream_field_limit says how much that is): nothing was sent, and
  *                  the connection serves the others
  *   -EAGAIN        (M5's client, C5) every server it went to over HTTP/2 or HTTP/3 said that it had not processed it, the
- *                  first and three more, or until try_duration_ms passed - or the first alone, for an upload whose content its
+ *                  first and three more, however long each took to say so - or the first alone, for an upload whose content its
  *                  caller has (httpasm_upstream_post_upload): it may safely be sent again, whatever its method
  *   -HTTPASM_ERROR_HTTP11_REQUIRED (M5's client, C5) the server wants the request over HTTP/1.1
  *   -ENOTCONN, -EBUSY (C5) the pinned connection the request named is gone, or its answer is not

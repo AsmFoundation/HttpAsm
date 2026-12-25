@@ -103,7 +103,8 @@ largest burst had (16 at once over four workers had left 41).
 ### Changed: a request waits for a name only where it opens a connection (2026-12-25)
 
 A name is still looked up once a minute, now beside the requests, and the next one follows a server that moved. A request had waited for the name server once a minute, a quarter of a second at the most. A name whose answer has its addresses in another
-order each time keeps to one of them while connections are open there, for `ConnectionLifetime` at the most: it had cost a new connection a minute. A name that is gone ends no connection. Not released yet.
+order each time keeps to one of them while connections are open there, for `ConnectionLifetime` at the most: it had cost a new connection a minute. A name that is gone ends no connection. And a request that fails over a connection
+has nobody else wait: each failure had sent all the others to the name server first, for 1.8 seconds where that was out. Not released yet.
 
 ### Changed: a request that needs nothing of what was added costs less than before it (2026-12-25)
 
