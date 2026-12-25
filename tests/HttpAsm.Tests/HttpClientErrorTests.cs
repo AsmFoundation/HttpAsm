@@ -50,6 +50,30 @@ public sealed class HttpClientErrorTests
     }
 
     /// <summary>
+    /// An answer whose head says that it is larger than any array fails at once, with nothing of it read, over each of the three handlers. Whoever buffers it says so: HttpClient for the two that hand a content over as it comes, and for the blocking engine its
+    /// library, which reads an answer whole before anybody sees it. (Until 2026-12-25 that one had no bound: it read on, into native memory, for as long as the server sent.)
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task RefusesAnAnswerThatNoArrayHolds()
+    {
+        Platform.RequireLinuxX64();
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            using var origin = new RawUpstream((socket, _) =>
+            {
+                while (RawUpstream.TryReadHead(socket, out string _head, out List<byte> _rest))
+                {
+                    socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 2147483648\r\n\r\nits beginning"u8.ToArray());
+                }
+            });
+            using HttpClient client = SideBySide.Client(which);
+            var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetAsync($"http://127.0.0.1:{origin.Port}/", TestContext.Current.CancellationToken));
+            Assert.Equal((which, HttpRequestError.ConfigurationLimitExceeded), (which, failure.HttpRequestError));
+        }
+    }
+
+    /// <summary>
     /// A server closes connections that idled for too long by its own clock, and says nothing: Apache after five seconds, as it is installed. The pool holds several then whose ends nobody has met, and a
     /// request passes over them all - one that may not be repeated too, for nothing of it was sent over any. (Until 2026-12-25 the blocking engine failed a POST at the first such connection, and a GET at
     /// the second.)

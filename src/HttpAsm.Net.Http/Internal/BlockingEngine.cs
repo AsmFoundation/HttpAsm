@@ -657,9 +657,12 @@ internal sealed class BlockingEngine : IClientEngine
             if (_origin.Tls)
                 _engine.TlsSetup().OptionsFor(_origin.Host, _origin.HostIsAddress);
             var client = Native.ClientCreate();
-            return client != 0
-                ? new Lease(client, client, false, now)
-                : throw Errors.Failure(-12, $"HttpAsm's client could not connect to {_origin.Authority}");
+            if (client == 0)
+                throw Errors.Failure(-12, $"HttpAsm's client could not connect to {_origin.Authority}");
+            // (C5) An answer is read whole here, into the library's memory first: one that no array of .NET's can hold ends as soon as it is known for one, where it would else grow for as long as its server sends. (HttpClient's own bound,
+            // MaxResponseContentBufferSize, is as large by default, and sees an answer only once it is here.)
+            Native.ClientLimit(client, (nuint)Array.MaxLength, 0);
+            return new Lease(client, client, false, now);
         }
 
         /// <summary>(C5) A new client's connection - (C1) over TLS for an https origin: the connect, then the whole handshake, inside the connect timeout.</summary>
