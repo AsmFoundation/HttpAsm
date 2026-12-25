@@ -12703,7 +12703,7 @@ that sets `Decompression` itself gets .NET's rule, where a request's own `Accept
 **What a part is done with:** its rules of the registry proven or deferred for a true reason; every block and edge run or listed; its parsers fuzzed, against another implementation wherever one exists; its
 secrets under the constant-time check; mutants caught; tests that run .NET's own handler as the reference wherever the two should agree; its cost against .NET's; and its pages.
 
-**C5, what the parts share** (2026-12-24 and 25, by the session that leads them: 1ad27700, d3d496ef, 4ba10765 and the two after them). Each part takes over a handler of .NET's, so the proof is .NET's own:
+**C5, what the parts share** (2026-12-24 and 25, by the session that leads them: 1ad27700, d3d496ef, 4ba10765, c0a7a9f4, c4af9c7e, a64799e5 and c2213d35). Each part takes over a handler of .NET's, so the proof is .NET's own:
 `HttpClientSideBySide.cs` in the tests runs one program against one scripted server under three handlers - .NET's, ours over its workers, ours over the blocking client - and compares what the server read and what the
 program got: fields in their order, content, the exception by its type and kind. Where ours means to differ, the test says so and holds .NET's side as well, so that a .NET which changes is seen. It found more in what
 C0 to C4 had left than in what C5 brought, and most of it was the library saying too little:
@@ -12724,6 +12724,12 @@ C0 to C4 had left than in what C5 brought, and most of it was the library saying
 - **What a server may do for ever.** "I did not process it" allows a repeat whatever the method, and was repeated as fast as the server answered: 9,956 times in three seconds over one connection. Three times more now,
   .NET's number (`MaxConnectionFailureRetries`), with a count of its own, for the members that could not be reached are no refusals. Interim answers were read for as long as they came, 200 MB in 2.8 s: 64 KiB together
   before one final answer now, one head's own limit, in every protocol and both clients.
+- **Every sending asks the token.** Only the handler's entrance had. A redirect's next hop, a request that goes again with its credentials and one whose name took a while to look up are each a request of their own to the
+  engine, and the workers' engine posts it at once and hears of its cancel behind that: a POST given up while its 401 came was posted again, and the server carried out what nobody waited for. `HttpConnectionHandler`, which
+  every sending passes, asks now, behind the lookup, so that no stage has to think of it.
+- **What a content throws** while it writes itself is the program's own, which it may catch around its request. .NET's handler puts an I/O failure and an invalid operation inside an `HttpRequestException` and lets everything
+  else out as it was thrown. The workers' engine had done so with a content that ends inside its first piece, and had put whatever came later into one: the same content's exception came out in two ways, by how much it
+  had written. `RequestBody.ThrowFailure` is the one place for it now.
 - **What stays different on purpose:** a new connection that its server closes without a word is asked once and not four times; a reset is a `ResponseEnded` as a close is, where .NET says `Unknown`.
 
 **C5, redirects and cookies in the handler** (2026-12-24, branch `c5-h-redirects`: 14c34059, 7d5e7a3a and what follows them). What the library decides - whether and where an answer leads, what the next request is, which cookies are for

@@ -755,7 +755,8 @@ public sealed class ClientTests
     }
 
     /// <summary>
-    /// (M5's client, C5) The bound is the sends' too: a server that reads nothing for more than twice the connect's time has all of a request larger than the sockets hold once the client has none.
+    /// (M5's client, C5) The bound is the sends' too: a server that reads nothing for seven times the connect's time has all of a request larger than the sockets hold once the client has none. (Not for twice
+    /// that time: a send whose bound passes still returns what the socket had taken, and goes on, so the first two or three of them end well.)
     /// </summary>
     [Fact]
     public void SendsAsLongAsItIsTold()
@@ -764,7 +765,7 @@ public sealed class ClientTests
         const int octets = 32 << 20;
         using var origin = new RawUpstream((socket, _) =>
         {
-            Pause.AtLeast(500);
+            Pause.AtLeast(1500);
             (string _, List<byte> rest) = RawUpstream.ReadHead(socket);
             byte[] buffer = new byte[1 << 20];
             for (int came = rest.Count; came < octets;)
