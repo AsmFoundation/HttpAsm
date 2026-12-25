@@ -13080,6 +13080,7 @@ At a redirect the answer goes first, what is left of its content read and droppe
 | `Expect: 100-continue` where a POST became a GET | stays | goes with the content | RFC 9110 10.1.1 forbids it without content |
 | a letter in Latin-1, "/caf\xE9" | asks for "/caf%C3%A9" | asks for "/caf%E9" | the server knows its own name for the place; browsers send it so |
 | a host with percent-encodings, `http://b%C3%BCcher.example/to` | hands the 3xx back | goes there | RFC 3986 3.2.2 |
+| a host that `Uri` parses and has no name for: IDNA makes a "/" of a letter of it (U+FF0F), or nothing of all of them, or needs more than 63 octets for a label | `UriFormatException`, or a failed lookup, at the next hop | hands the 3xx back | it names no place, and the answer that said so is still there |
 | a link-local address with its zone, while the redirect stays there | loses the zone with the request's fragment, or where the server names itself | keeps it | without it there is no way there |
 | a user in the program's own URI | stays in `RequestUri` | goes | nobody is sent it, and `RequestUri` ends in logs |
 
