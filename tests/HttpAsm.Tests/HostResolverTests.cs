@@ -72,6 +72,34 @@ public sealed class HostResolverTests
         Assert.Equal(3, lookup.Calls);
     }
 
+    /// <summary>
+    /// (C5) Of two lookups of a name at once the later answer is kept, and what was made of the other one's is over with it: whoever kept that asks again (<see cref="HostResolver.Holds"/>), so that no two addresses of one name are in use for the
+    /// rest of a minute. An address that was forgotten is over for everybody who has it, and one that was looked up since is not.
+    /// </summary>
+    [Fact]
+    public async Task KeepsTheLaterOfTwoLookupsAlone()
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        var answers = new Queue<TaskCompletionSource<IPAddress[]>>([new(), new()]);
+        TaskCompletionSource<IPAddress[]>[] both = [.. answers];
+        var names = new HostResolver((_, _) => answers.Dequeue().Task, () => 0);
+        ValueTask<KeptAddress> one = names.KeptAsync("a.test", token), two = names.KeptAsync("a.test", token);
+
+        both[0].SetResult([IPAddress.Parse("10.0.0.1")]);
+        KeptAddress first = await one;
+        Assert.True(names.Holds(first));
+        both[1].SetResult([IPAddress.Parse("10.0.0.2")]);
+        KeptAddress second = await two;
+        Assert.Equal((IPAddress.Parse("10.0.0.1"), IPAddress.Parse("10.0.0.2")), (first.Address, second.Address));
+        Assert.Equal((false, true), (names.Holds(first), names.Holds(second)));
+        Assert.Same(second, await names.KeptAsync("a.test", token));
+
+        names.Forget("b.test");
+        Assert.True(names.Holds(second));
+        names.Forget("a.test");
+        Assert.False(names.Holds(second));
+    }
+
     /// <summary>The first IPv4 address is taken (an IPv6 one before it skipped); (2026-12-18, one address type
     /// everywhere: refused before, naming IPv4) a name with IPv6 addresses only takes its first one, kept as any; an
     /// answer with neither family, and a lookup that fails, are HttpRequestExceptions naming the name - and nothing is

@@ -36,7 +36,8 @@ cost; `redirect` is sent on once, `cookie` sends one cookie, `private` sends cre
 `unasked` is `small` with credentials that nobody asks for.
 Both handlers are set alike for each (`HTTPCLIENT_BENCH_DECOMPRESS`, `_CREDENTIALS`, `_PROXY`), whatever either does by default. The texts are made at the start (python3, gzip, brotli
 and zstd), or come from a folder made before (`FILES`). .NET 10 has no Zstandard: leave `sockets` out there. `DECOMPRESS=default` leaves `HttpAsmHandler`'s own setting for codings alone
-instead of setting it: they are undone then too, by the rule it has while nobody set anything.
+instead of setting it: they are undone then too, by the rule it has while nobody set anything. `PROXY=default` leaves the proxy to both handlers, which ask the system's for each request
+then; with both set, `small-asked` is what a request costs a program that set nothing at all.
 
 C0's reports of 2026-12-14 also have `netsockets`, a third engine (.NET's sockets doing the I/O, HttpAsm's HTTP/1.1
 writer and parser framing each buffer), which cost more than `SocketsHttpHandler` in every scenario and was removed by
