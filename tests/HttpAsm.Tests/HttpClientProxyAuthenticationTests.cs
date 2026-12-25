@@ -422,6 +422,30 @@ public sealed class HttpClientProxyAuthenticationTests
         through.AssertNoFailures();
     }
 
+    /// <summary>A request that its program gives up while it is asked for the proxy's password does not go again: a server would carry out an order that nobody waits for.</summary>
+    /// <param name="which">Whose handler.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.DotNet)]
+    [InlineData(SideBySideHandler.Workers)]
+    public async Task SendsNothingMoreForARequestGivenUpMeanwhile(SideBySideHandler which)
+    {
+        Platform.RequireLinuxX64();
+        ProxyCases.Guard guard = ProxyCases.Asks("Basic");
+        using ScriptedProxy through = ProxyCases.Guarded(guard.Answer);
+        using var given = new CancellationTokenSource();
+        var credentials = new AskedCredentials((_, _) =>
+        {
+            given.Cancel();
+            return guard.Right;
+        });
+        using HttpClient client = ProxyCases.Client(which, ProxyCases.At(through, credentials: credentials));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.PostAsync("http://origin.test/", new StringContent("an order"), given.Token));
+        await Task.Delay(200, Ends);                                        // (a second one would be there by now)
+        Assert.Equal("", ProxyCases.Field(Assert.Single(through.Heads), "Proxy-Authorization"));
+        through.AssertNoFailures();
+    }
+
     /// <summary>The contents of a request that a proxy refuses first, each in another way of the engine's, with and without a tunnel.</summary>
     public static TheoryData<SideBySideHandler, string> Contents => HttpClientProxyTests.Each("kept", "seekable", "read once");
 

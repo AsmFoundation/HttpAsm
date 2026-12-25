@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 using System.Text;
 using HttpAsm.Net.Http;
 
@@ -332,6 +333,118 @@ public sealed class HttpClientProxyLifeTests
         }
 
         Assert.True(left <= sockets, $"{left} sockets after 500 dials more, {sockets} after the first hundred");
+    }
+
+    /// <summary>
+    /// Nothing that is made of a proxy's password lies anywhere in the process once a request was answered, one that the proxy read or one through a tunnel: the garbage collector moves all it can while each waits, and what it moved stays behind where it
+    /// lay. What is kept on purpose - a Digest session, for the next request and the next tunnel, and a SOCKS user's password, which the library tells the proxy at each dial - goes with its handler.
+    /// </summary>
+    /// <param name="scheme">What the proxy asks for: "Basic", "Digest", or "SOCKS", a user name and a password.</param>
+    /// <param name="tunnel">Whether the requests go through tunnels, a new one each.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("Basic", false)]
+    [InlineData("Basic", true)]
+    [InlineData("Digest", false)]
+    [InlineData("Digest", true)]
+    [InlineData("SOCKS", true)]
+    public async Task LeavesNoPasswordBehind(string scheme, bool tunnel)
+    {
+        Platform.RequireLinuxX64();
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string user = $"user{Random.Shared.Next()}", password = Convert.ToHexString(RandomNumberGenerator.GetBytes(20));
+        using var forms = new HttpClientCredentialsMemoryTests.Forms(user, password, "r");
+        byte[] refusal = Encoding.ASCII.GetBytes($"HTTP/1.1 407 Who?\r\nProxy-Authenticate: {(scheme == "Basic" ? "Basic realm=\"r\"" : "Digest realm=\"r\", nonce=\"n\", qop=\"auth\"")}\r\nContent-Length: 0\r\n\r\n");
+        // (the proxy keeps nothing of what it reads: its room is never moved, and wiped after each look)
+        byte[] room = GC.AllocateArray<byte>(4096, pinned: true);
+        using var through = new PlainProxy(socket =>
+        {
+            try
+            {
+                if (scheme == "SOCKS")
+                {
+                    PlainProxy.Take(socket, room, 4);
+                    socket.Send([5, 2]);
+                    PlainProxy.Take(socket, room, 1 + 1 + user.Length + 1 + password.Length);
+                    CryptographicOperations.ZeroMemory(room);
+                    Thread.Sleep(15);
+                    socket.Send([1, 0]);
+                    PlainProxy.Take(socket, room, 4 + 1 + 11 + 2);                              // 5 1 0 3, "origin.test", the port
+                    socket.Send([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+                    PlainProxy.Take(socket, room);
+                    socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nin"u8);
+                    return;
+                }
+
+                while (true)
+                {
+                    bool knows = room.AsSpan(0, PlainProxy.Take(socket, room)).IndexOf("\r\nProxy-Authorization: "u8) >= 0;
+                    CryptographicOperations.ZeroMemory(room);
+                    if (knows)
+                    {
+                        break;
+                    }
+
+                    socket.Send(refusal);
+                }
+
+                Thread.Sleep(15);
+                if (!tunnel)
+                {
+                    socket.Send("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nin"u8);
+                    return;
+                }
+
+                // (the server behind the tunnel is one of HTTP/2 in the clear, as KeepsNothingOfADial has it)
+                socket.Send("HTTP/1.1 200 OK\r\n\r\n"u8);
+                PlainProxy.TakeHttp2Request(socket, room);
+                socket.Send([0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 1, 5, 0, 0, 0, 1, 0x89]);
+                socket.Shutdown(SocketShutdown.Send);
+                while (socket.Receive(room) > 0)
+                {
+                    // until the client closes
+                }
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(room);
+            }
+        });
+        bool socks = scheme == "SOCKS";
+        using (HttpClient client = ProxyCases.Client(SideBySideHandler.Workers, ProxyCases.At(through.Port, socks ? "socks5" : "http", new NetworkCredential(user, password))))
+        {
+            for (int i = 0; i < 24; i++)
+            {
+                Task<string> sending = ProxyCases.AskAsync(client, "http://origin.test/", socks || !tunnel ? "1.1" : "2.0", HttpVersionPolicy.RequestVersionExact);
+                while (!sending.IsCompleted)
+                {
+                    // (holes between what lives, so that moving it is worth the collector's while)
+                    for (int hole = 0; hole < 2_000; hole++)
+                    {
+                        _ = new byte[100];
+                    }
+
+                    GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+                    await Task.Delay(1, ct);
+                }
+
+                Assert.Equal(socks || !tunnel ? "1.1 200 in" : "2.0 204 ", await sending);
+            }
+
+            string[] found = forms.Search();
+            if (scheme == "Basic")
+            {
+                Assert.Equal([], found);
+            }
+            else
+            {
+                // (one of them, where it is kept)
+                Assert.All(found, place => Assert.StartsWith(socks ? "the password at " : "its hash", place, StringComparison.Ordinal));
+                Assert.NotEmpty(found);
+            }
+        }
+
+        Assert.Equal([], forms.Search());
     }
 
     /// <summary>Sends one request through a proxy with credentials, with a client and a handler that nobody holds once it is on its way.</summary>

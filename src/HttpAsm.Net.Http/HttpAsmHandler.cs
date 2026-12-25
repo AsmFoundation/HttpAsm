@@ -61,6 +61,9 @@ public sealed class HttpAsmHandler : HttpMessageHandler
     /// <summary>(C5) The credentials' stage, which keeps what is as good as a password; null without credentials.</summary>
     private AuthenticationHandler? _authentication;
 
+    /// <summary>(C5) The connection's stage, which keeps the same of its proxies; null until the first request.</summary>
+    private HttpConnectionHandler? _connection;
+
     /// <summary>Guards the engine's creation and <see cref="_disposed"/>.</summary>
     private readonly Lock _gate = new();
 
@@ -206,7 +209,7 @@ public sealed class HttpAsmHandler : HttpMessageHandler
             };
             _engine = engine;
             // Innermost first; .NET's order (HttpMessageHandlerStage's remarks). Each part of C5 puts its stage in its place here.
-            var connection = new HttpConnectionHandler(engine, _names, proxy, proxyCredentials);
+            var connection = _connection = new HttpConnectionHandler(engine, _names, proxy, proxyCredentials);
             HttpMessageHandlerStage stages = connection;
             // -- credentials: around the connection, so that each hop of a redirect is challenged and answered on its own
             if (_options.Credentials is { } credentials)
@@ -233,15 +236,18 @@ public sealed class HttpAsmHandler : HttpMessageHandler
         {
             IClientEngine? engine;
             AuthenticationHandler? authentication;
+            HttpConnectionHandler? connection;
             lock (_gate)
             {
                 if (_disposed)
                     return;
                 _disposed = true;
-                (engine, authentication) = (_engine, _authentication);
+                (engine, authentication, connection) = (_engine, _authentication, _connection);
             }
+            // The engine first: the last requests end with it, and nothing is taken by a server or a proxy any more.
             engine?.Dispose();
             authentication?.Dispose();
+            connection?.Dispose();
         }
         base.Dispose(disposing);
     }

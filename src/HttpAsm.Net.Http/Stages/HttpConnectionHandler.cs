@@ -22,11 +22,19 @@ namespace HttpAsm.Net.Http.Stages;
 /// <param name="proxyCredentials">(C5) What answers a proxy that asks who is there; null for nothing.</param>
 /// <remarks>.NET's stage of this name hands a request to its pool manager, which chooses the proxy and the pool; here the pools are the engine's, in
 /// assembly, and the choice and what the connections are kept apart by (<see cref="Origin"/>) are made here.</remarks>
-internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver names, IWebProxy? proxy, ICredentials? proxyCredentials) : HttpMessageHandlerStage
+internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver names, IWebProxy? proxy, ICredentials? proxyCredentials) : HttpMessageHandlerStage, IDisposable
 {
     /// <summary>(C5) Every proxy that was named so far, made at its first request and kept for as long as the handler lives: connections are kept apart by
     /// the object. .NET's handler compares the URIs, which finds the same ones equal.</summary>
     private readonly ConcurrentDictionary<Uri, ProxyServer> _proxies = new();
+
+    /// <summary>(C5) The handler is disposed: what its proxies took before is wiped (<see cref="ProxyAuthentication.Dispose"/>). Call it behind the engine's own disposal, after which no request can name a proxy that this would miss, and no
+    /// proxy can take anything more. The engine is not this stage's to dispose.</summary>
+    public void Dispose()
+    {
+        foreach (var known in _proxies.Values)
+            known.Authentication?.Dispose();
+    }
 
     /// <inheritdoc/>
     /// <remarks><paramref name="async"/> changes nothing yet: the engines are asynchronous at heart (the blocking one too: its

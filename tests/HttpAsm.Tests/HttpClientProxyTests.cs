@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
@@ -5,6 +6,8 @@ using System.Net.Security;
 using System.Security.Cryptography;
 using System.Text;
 using HttpAsm.Net.Http;
+using HttpAsm.Net.Http.Internal;
+using HttpAsm.Net.Http.Stages;
 
 namespace HttpAsm.Tests;
 
@@ -1127,6 +1130,42 @@ public sealed class HttpClientProxyTests
         Assert.Contains("connection refused (ECONNREFUSED)", closed.Message, StringComparison.Ordinal);
         Assert.Contains("through the proxy http://127.0.0.1:", closed.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("secret", closed.ToString(), StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A name is looked up once, and again after a request that failed, whether its way was refused or its time passed: the name of what is dialled, the server's or the proxy's. The server's own is looked up behind no proxy but one of SOCKS 4.
+    /// </summary>
+    /// <param name="scheme">The proxy's scheme; "" for none.</param>
+    /// <param name="silent">Whether the dial meets a listener that says nothing until the time for it has passed; else nobody listens.</param>
+    /// <param name="looked">The names that each request looks up, in their order.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("", false, "origin.test")]
+    [InlineData("", true, "origin.test")]
+    [InlineData("http", false, "proxy.test")]
+    [InlineData("http", true, "proxy.test")]
+    [InlineData("socks5", false, "proxy.test")]
+    [InlineData("socks4", true, "proxy.test origin.test")]
+    public async Task LooksANameUpAgainAfterAFailure(string scheme, bool silent, string looked)
+    {
+        Platform.RequireLinuxX64();
+        using var listener = new ScriptedProxy(hop => hop.ReadToEnd());
+        int port = silent ? listener.Port : ScriptedUpstream.ClosedPort();
+        var names = new ConcurrentQueue<string>();
+        var resolver = new HostResolver((name, _) =>
+        {
+            names.Enqueue(name);
+            return Task.FromResult<IPAddress[]>([IPAddress.Loopback]);
+        });
+        using var engine = new WorkersEngine(new HttpAsmClientOptions { Workers = 1, ConnectTimeout = silent ? TimeSpan.FromMilliseconds(200) : TimeSpan.FromSeconds(20) }.Clone(), resolver);
+        using var stage = new HttpConnectionHandler(engine, resolver, scheme.Length == 0 ? null : ProxyCases.At(port, scheme, host: "proxy.test"), null);
+        for (int time = 1; time <= 3; time++)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"https://origin.test:{port}/");
+            Exception failed = await Assert.ThrowsAnyAsync<Exception>(() => stage.SendAsync(request, async: true, TestContext.Current.CancellationToken).AsTask());
+            Assert.Equal(silent ? typeof(TaskCanceledException) : typeof(HttpRequestException), failed.GetType());
+            Assert.Equal(string.Join(' ', Enumerable.Repeat(looked, time)), string.Join(' ', names));
+        }
     }
 
     /// <summary>

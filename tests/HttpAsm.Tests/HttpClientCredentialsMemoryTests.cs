@@ -25,7 +25,7 @@ public sealed class HttpClientCredentialsMemoryTests
     /// The forms in which a password could lie around once the handler had it, and the search for them through all the memory that the process can write. The forms are made in one block of native memory and never leave it, so that
     /// the search does not find itself; that block it passes over.
     /// </summary>
-    private sealed unsafe class Forms : IDisposable
+    internal sealed unsafe class Forms : IDisposable
     {
         /// <summary>The octets read at a time, and the room for the forms before them.</summary>
         private const int Piece = 1 << 20, Room = 4096;
