@@ -320,6 +320,8 @@ internal sealed class BlockingEngine : IClientEngine
                 // A large body into a pooled array its content gives back once read (ResponseBuilder.Content).
                 var copy = ResponseBuilder.Content(new ReadOnlySpan<byte>(answer.Body, checked((int)answer.BodyLength)));
                 var response = ResponseBuilder.Build(request, &answer.Head, copy, pool.Cookies);
+                if (answer.TrailerCount != 0)
+                    Trailers.Add(response, answer.Trailers, answer.TrailerCount);
                 // (C1) A request that asked to close (no reuse) leaves its client closed whatever the answer said: the
                 // library closes the socket after it, and a client kept would answer the next request -ENOTCONN.
                 // (C5) Nor is one kept, for anybody, whose token was cancelled: the callback may have come behind the answer, and a cancelled client is so for good - the next request's would fail by it.

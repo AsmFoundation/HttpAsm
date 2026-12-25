@@ -80,6 +80,9 @@ Read from the code: every routine whose entry chooses a version, with the versio
 | PEM | `httpasm_pem_read`, `httpasm_pem_write` (Base64) | v2 |
 | Authentication | `httpasm_basic_write` (Base64) | v2 |
 | zlib | Adler-32 | v3, v2 |
+| gzip | `httpasm_crc32`, and the check that is made while octets are copied to the caller | PCLMULQDQ |
+| Content codings | the loops that read symbols, for gzip and deflate, br and zstd (`httpasm_decoder_decode`) | v3 (BMI2) |
+| Content codings | copies of 512 octets and more: stored data, and what goes to the caller | v3 (AVX2) |
 | AES | `httpasm_aes_init`, the block functions, AES-CBC both ways | AES-NI |
 | AES-GCM | `httpasm_aes_gcm_seal` and `_open` | VAES with VPCLMULQDQ in YMM (v3); AES-NI with PCLMULQDQ |
 | AES-GCM | the key setup; QUIC's length-oblivious tag check and its counter mode | PCLMULQDQ or VPCLMULQDQ; AES-NI or VAES |
@@ -96,7 +99,7 @@ Read from the code: every routine whose entry chooses a version, with the versio
 | RC2 (PKCS #12's legacy files) | CBC decryption | v2 |
 
 AVX-512 is used by one routine, the field-value scan. Routines without tiers - the QUIC and HTTP/2 frame
-codecs, the decompressors, the ASN.1 reader among them - run their one version at every level.
+codecs, certificate compression's decoders, the ASN.1 reader among them - run their one version at every level.
 
 ## How every tier is proven
 

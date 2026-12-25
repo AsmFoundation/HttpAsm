@@ -77,8 +77,9 @@ ha_coding_copy:
     movdqu  [rcx + 16], xmm1
     ret
 .wide:
-    ; the first 64 octets and the last 64 as they lie, all others from the first whole cache line of the place on. The last
-    ; are read before anything is written, as the places may overlap
+    ; the first 64 octets and the last 64 as they lie, all others from the first whole cache line of the place on (32 octets
+    ; would do for the stores; a whole line spares every other one a second line). The last are read before anything is written,
+    ; as the places may overlap: today's callers have none so near to each other that it would show
     vmovdqu ymm0, [rsi + rdx - 64]
     vmovdqu ymm1, [rsi + rdx - 32]
     lea     rcx, [rdi + rdx - 64]

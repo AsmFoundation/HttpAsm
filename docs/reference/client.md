@@ -115,9 +115,9 @@ int httpasm_client_cancel(httpasm_client *client);
 ### `httpasm_client_send`
 
 ```c
-/* Sends a request (method, target, authority as Host, fields; flags HTTPASM_REQUEST_CLOSE or
- * _EXPECT_CONTINUE; the framing is the client's: Content-Length when there is a body or the
- * method defines one) and reads the final response whole: 1xx skipped, the body by its framing
+/* Sends a request (method, target, authority as Host, fields; flags HTTPASM_REQUEST_CLOSE,
+ * _EXPECT_CONTINUE or _CONTENT_LENGTH; the framing is the client's: Content-Length when there is a body, or
+ * the method defines one, or that last flag says so) and reads the final response whole: 1xx skipped, the body by its framing
  * (chunked decoded, trailers apart, or until the close). 0; -(HTTPASM_ERROR_RULE + the rule's
  * HTTPASM_ERROR_*) for a request the writer refuses (nothing sent) or an invalid response
  * (connection closed; a trailer section's rule too, and the limits of HTTPASM_CLIENT_FIELDS:

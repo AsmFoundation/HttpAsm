@@ -151,7 +151,7 @@ typedef struct httpasm_request {
 #define HTTPASM_ERROR_TE_NOT_CHUNKED        21  /* chunked missing, repeated, or not final */
 #define HTTPASM_ERROR_TE_UNKNOWN            22  /* a coding not implemented yet: 501 */
 #define HTTPASM_ERROR_EXPECT                23  /* an expectation other than 100-continue: 417 */
-#define HTTPASM_ERROR_FRAMING_FIELD         24  /* a writer was given a field it owns */
+#define HTTPASM_ERROR_FRAMING_FIELD         24  /* a writer was given a field it owns, or a TE but a request's "trailers" */
 #define HTTPASM_ERROR_STATUS                25  /* a status outside 100-599, or a bad status-line */
 #define HTTPASM_ERROR_CHUNK                 26  /* malformed chunked framing */
 #define HTTPASM_ERROR_AUTHORITY             27  /* an authority with octets Host may not hold */
@@ -6348,7 +6348,8 @@ int httpasm_decoder_init(httpasm_decoder *d, size_t room, uint32_t coding);
 
 /* Decodes what io->in has into the room at io->out, as far as both go, moves both on and answers why
  * it stopped (HTTPASM_DECODER_*), or -HTTPASM_ERROR_CODING_* for a broken body: then every octet
- * before the fault was given out, however the input was cut, and every later call answers so again.
+ * before the fault was given out (of zstd, every block before the broken one), however the input was
+ * cut, and every later call answers so again.
  * What is taken:
  *   gzip     members back to back, each with its optional fields, the header's CRC-16 and the
  *            content's CRC-32 and length checked. Octets behind a member that do not begin another
@@ -6777,7 +6778,11 @@ int64_t httpasm_h1_write_response(uint8_t *out, size_t cap, httpasm_response *re
  * Always HTTP/1.1. Returns the length, 0 if cap is too small, or -HTTPASM_ERROR_* (a
  * content_length past 2^63 - 1: -HTTPASM_ERROR_CONTENT_LENGTH, as for responses). (M5's client, C5) For an
  * HTTP proxy, HTTPASM_REQUEST_ABSOLUTE writes the target as an http URI, Host all the same (RFC 9112 3.2.2);
- * an authority that names no host is then -HTTPASM_ERROR_AUTHORITY. */
+ * an authority that names no host is then -HTTPASM_ERROR_AUTHORITY.
+ * (C5) A TE field goes as "trailers" alone, which tells the server that trailer fields are welcome (gRPC's servers want it), with
+ * the connection option it needs ("Connection: TE", or "close, TE": RFC 9110 10.1.4); requests over HTTP/2 and HTTP/3, which have no
+ * Connection field, carry TE alone. Any other value is -HTTPASM_ERROR_FRAMING_FIELD: it would offer a transfer coding, and nothing
+ * here reads one but chunked. */
 int64_t httpasm_h1_write_request(uint8_t *out, size_t cap, const httpasm_request *request);
 
 /* One chunk (len >= 1): hex size CRLF data CRLF. Returns the length, 0 if cap is too small, or
@@ -7153,8 +7158,10 @@ size_t httpasm_h3_write_settings(uint8_t *out, size_t cap, const httpasm_h3_sett
  * (a stream error PROTOCOL_ERROR), except -HTTPASM_ERROR_EXPECT (answer 417). */
 int httpasm_h2_request(httpasm_field *fields, uint32_t count, httpasm_request *request);
 
-/* Checks a request's trailer section: no pseudo-field, valid names and values. Flags each
- * record HTTPASM_FIELD_FLAG_TRAILER. 0, or -HTTPASM_ERROR_H2_PSEUDO / -FIELD_NAME / -FIELD_VALUE. */
+/* Checks a trailer section, a request's or a response's: no pseudo-field, valid names and values, and (M5's client, C5) no
+ * connection-specific field, TE only "trailers", as in the head (RFC 9113 8.2.2: "any message containing" one). Flags each
+ * record HTTPASM_FIELD_FLAG_TRAILER. 0, or -HTTPASM_ERROR_H2_PSEUDO / -FIELD_NAME / -FIELD_VALUE /
+ * -H2_CONNECTION_FIELD. */
 int httpasm_h2_trailers(httpasm_field *fields, uint32_t count);
 
 /* (M4 step 7b) HTTP/3's request view (RFC 9114 4.2-4.4): httpasm_h2_request's rules - one source,
@@ -7165,7 +7172,7 @@ int httpasm_h2_trailers(httpasm_field *fields, uint32_t count);
  * -HTTPASM_ERROR_EXPECT makes the request malformed: H3_MESSAGE_ERROR on its stream (4.1.2). */
 int httpasm_h3_request(httpasm_field *fields, uint32_t count, httpasm_request *request);
 
-/* HTTP/3's trailer section (RFC 9114 4.3: no pseudo-field), as httpasm_h2_trailers checks it. */
+/* HTTP/3's trailer section (RFC 9114 4.2, 4.3), as httpasm_h2_trailers checks it. */
 int httpasm_h3_trailers(httpasm_field *fields, uint32_t count);
 
 /* (M4 step 9) Checks a response's decoded header list - what a client takes from a server (RFC 9113 8.2, 8.3, 8.3.2;
@@ -10386,7 +10393,7 @@ typedef int (*httpasm_upstream_tunnel_fn)(void *context, httpasm_upstream *upstr
  * name too, but for the two TLS ones, which are kept as they are and must outlive the upstream. Zero what a kind does
  * not have: create refuses it (-EINVAL), as it refuses an origin, a field or a value that no request may have.
  * What a request hears when the way fails has HTTPASM_ERROR_PROXY in it (its block above has every code in words): nothing of it
- * went to the origin. connect_timeout_ms covers the whole way, from the connect to the end of the origin's TLS
+ * was sent on that way. connect_timeout_ms covers the whole way, from the connect to the end of the origin's TLS
  * handshake. A proxy that is not reached, or closes, or is silent, is a failed dial (HTTPASM_UPSTREAM_FAIL_FAST, or
  * the member rests); one that refuses fails the requests that wait for the tunnel, for another connection would
  * hear the same.
@@ -10746,9 +10753,22 @@ typedef void (*httpasm_upstream_head)(void *context, httpasm_upstream_stream *st
  * decodes the body, each time with what is there; a nonzero return pauses the connection's reads until
  * httpasm_upstream_resume (the return of a call with status != 0 is not read). Pulled: called once for each
  * httpasm_upstream_read, octets that read's buffer and length what was put in it - and once with no read waiting
- * (octets NULL) for a cancel's or a stop's final status. A chunked body's trailer fields are not delivered when it
- * streams. */
+ * (octets NULL) for a cancel's or a stop's final status. (C5) Trailer fields that came behind the body are told in the
+ * call with status 1, to whoever asks there: httpasm_upstream_trailers. */
 typedef int (*httpasm_upstream_body)(void *context, const uint8_t *octets, size_t length, int status);
+
+/* (M5's client, C5) The trailer fields behind a streamed body: those of HTTP/1.1's last chunk, or HTTP/2's and HTTP/3's
+ * HEADERS behind the DATA. gRPC says there, and nowhere else, whether a call succeeded (grpc-status). For on_body's
+ * call with status 1: *count records, each flagged HTTPASM_FIELD_FLAG_TRAILER, valid with everything they point at until
+ * that call returns; NULL and 0 where none came - and before the body's end, for a body that failed and for a NULL stream too. count
+ * may be NULL. (An answer that head() gets whole has them in its response.) A section that breaks its version's rules
+ * fails the body, -(HTTPASM_ERROR_RULE + the rule), and tells none. After a drain (httpasm_upstream_drain) they are there
+ * where the worker read that far.
+ * Footgun: that call is the only place: the stream's record is freed once it returned, and a question from another
+ * thread, or later, reads freed memory. Copy what is kept.
+ * Footgun: a trailer is no field of the head that came late. Whoever adds them to the head's lets a server change what was decided by
+ * those - a length, a cache's rule, a cookie -: RFC 9110 6.5.1 allows it only for a field whose definition does. */
+const httpasm_field *httpasm_upstream_trailers(const httpasm_upstream_stream *stream, uint32_t *count);
 
 #define HTTPASM_UPSTREAM_STREAM_PULL  1u   /* (C2) pulled reads: nothing is read past the head until a read lends its
                                               buffer (httpasm_upstream_read); without it, pushed chunks */

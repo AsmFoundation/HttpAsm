@@ -38,6 +38,9 @@ internal abstract class StreamedBody : IValueTaskSource<int>
     /// <summary>-ECANCELED: a cancel's or a stop's final status.</summary>
     protected const int Ecanceled = -125;
 
+    /// <summary>(C5) -ENOMEM: no memory for what came behind the body.</summary>
+    protected const int Enomem = -12;
+
     /// <summary>The engine: its server, and the guard every native call passes (a call never races its disposal).</summary>
     protected readonly WorkersEngine Engine;
 
@@ -61,6 +64,10 @@ internal abstract class StreamedBody : IValueTaskSource<int>
     /// <summary>The content or its stream was disposed: the body is cancelled if it has not ended, and what still
     /// comes is dropped.</summary>
     protected bool Abandoned;
+
+    /// <summary>(C5) The fields that came behind the body, from the worker, which told its end, to the reader who hears of it and puts them into the message (<see cref="BodyHold.Tell"/>); null where none came, and
+    /// for a body that ended with nobody reading. Written before the read it belongs to is answered, taken by whoever reads.</summary>
+    internal KeyValuePair<string, string>[]? Behind;
 
     /// <summary>A body for a stream head() gave.</summary>
     /// <param name="engine">The engine that posted the request.</param>
@@ -163,9 +170,14 @@ internal abstract class StreamedBody : IValueTaskSource<int>
         return drained.Task;
     }
 
-    /// <summary>(C5) The body's final status came, and was recorded under <see cref="Gate"/>: who waits for a drain hears it. Called outside the gate, on the worker.</summary>
+    /// <summary>(C5) The body's final status came, and was recorded under <see cref="Gate"/>: the request's content, where it was still on its way beside this answer (HTTP/2 and HTTP/3), goes nowhere any more
+    /// (<see cref="UploadBody.End"/>), and who waits for a drain hears it. Called outside the gate, on the worker, before its callback returns: no piece may be sent once it did.</summary>
     /// <param name="status">It: 1, or below 0.</param>
-    protected void Ended(int status) => _drained?.TrySetResult(status == 1);
+    protected void Ended(int status)
+    {
+        Owner.Upload?.End(status == 1 ? 0 : status);
+        _drained?.TrySetResult(status == 1);
+    }
 
     /// <summary>A read of the body is lent to the worker and not answered yet - read under <see cref="Gate"/>, where
     /// reads are lent and answered.</summary>
@@ -249,6 +261,10 @@ internal sealed class BodyHold(StreamedBody body)
     /// <summary>The body: pass this object to its every read and copy.</summary>
     internal StreamedBody Body => body;
 
+    /// <summary>(C5) The message whose content the body is: what came behind the body goes into it. Known on this side alone: a message that the body knew would be held by the worker, through the body, and nobody could
+    /// collect a forgotten one. Null only until the message is made, which is before anybody reads.</summary>
+    internal HttpResponseMessage? Message { get; set; }
+
     /// <summary>The caller is done: the body is given up now (<see cref="StreamedBody.Abandon"/>), and the collector has nothing left to do for it. Idempotent.</summary>
     internal void GiveUp()
     {
@@ -258,6 +274,17 @@ internal sealed class BodyHold(StreamedBody body)
 
     /// <summary>The body was read to its end: nothing is left to give back, disposed or not.</summary>
     internal void Ended() => GC.SuppressFinalize(this);
+
+    /// <summary>(C5) The program has the last of the body: what came behind it goes into the message, on the reader's own thread and before the read returns that brought the end. So a program finds it there however it
+    /// read, and never sees its message change under it. No sooner: an answer given up half read has none, as with .NET's handler. Idempotent.</summary>
+    internal void Tell()
+    {
+        if (body.Behind is not { } fields)
+            return;
+        body.Behind = null;
+        if (Message is { } message)
+            Trailers.AddTo(message, fields);
+    }
 
     /// <summary>Nobody can read the body any more, and nobody disposed it.</summary>
     ~BodyHold() => body.Abandon();
@@ -315,6 +342,20 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
     /// <inheritdoc/>
     internal override unsafe int Deliver(byte* octets, nuint length, int status)
     {
+        // (C5) What came behind the body stands until this call returns, and its reader comes later. It may be what says whether all went well (gRPC's grpc-status): where there is no memory for it the body fails, for
+        // an end without it would say that nothing came - and an exception out of here would leave the reader waiting for good.
+        KeyValuePair<string, string>[]? behind = null;
+        if (status == 1)
+        {
+            try
+            {
+                behind = Trailers.Behind(Stream);
+            }
+            catch (OutOfMemoryException)
+            {
+                status = Enomem;
+            }
+        }
         bool answer;
         lock (Gate)
         {
@@ -323,7 +364,10 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
             answer = _reading;
             _reading = false;
             if (answer)
+            {
                 _status = status;
+                Behind = behind;
+            }
             if (status != 0)
                 FinalStatus = status;
         }
@@ -346,7 +390,7 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
             return ValueTask.FromCanceled<int>(token);
         // Octets read ahead answer first, with no call at all.
         if (_aheadEnd > _aheadStart)
-            return new(TakeAhead(buffer.Span));
+            return new(TakeAhead(buffer.Span, hold));
         if (buffer.Length < WorkersEngine.AheadSize)
             return ReadAhead(buffer, hold, token);
         return Lend(buffer, hold, token);
@@ -367,15 +411,16 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
         // Emptied before the refill: a refill that throws (a failure, a cancellation) must leave nothing to read
         // again - its old bounds would re-serve the previous fill's octets.
         _aheadStart = _aheadEnd = 0;
-        _aheadEnd = await Lend(_ahead, hold, token).ConfigureAwait(false);
-        return TakeAhead(buffer.Span);
+        _aheadEnd = await Lend(_ahead, hold, token, own: true).ConfigureAwait(false);
+        return TakeAhead(buffer.Span, hold);
     }
 
     /// <summary>Copies read-ahead octets into a read's buffer; the buffer goes back to the engine once the body ended
-    /// and nothing is left in it.</summary>
+    /// and nothing is left in it, and (C5) what came behind the body goes into its message then.</summary>
     /// <param name="destination">The read's buffer.</param>
+    /// <param name="hold">The caller's hold, which knows the message.</param>
     /// <returns>The octets copied (0 only at the end).</returns>
-    private int TakeAhead(Span<byte> destination)
+    private int TakeAhead(Span<byte> destination, BodyHold hold)
     {
         var n = Math.Min(destination.Length, _aheadEnd - _aheadStart);
         _ahead.AsSpan(_aheadStart, n).CopyTo(destination);
@@ -384,6 +429,7 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
         {
             _ahead = null;
             Engine.ReturnAhead(done);
+            hold.Tell();
         }
         return n;
     }
@@ -393,12 +439,13 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
     /// <param name="hold">The caller's hold, kept until the answer (<see cref="Answer"/>).</param>
     /// <param name="token">The read's token.</param>
     /// <param name="flags">The read's flags: <see cref="Native.ReadFill"/> for a fill read, else 0.</param>
+    /// <param name="own">(C5) The buffer is the body's own - octets read ahead, or on their way to a copy's target -: the program does not have them yet, and whoever hands the last of them on tells what came behind.</param>
     /// <returns>The octets the worker put in it; 0 at the end.</returns>
     /// <exception cref="HttpIOException">The body failed.</exception>
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
     /// <exception cref="ObjectDisposedException">The body was disposed meanwhile.</exception>
     /// <exception cref="InvalidOperationException">Another read is on its way.</exception>
-    private unsafe ValueTask<int> Lend(Memory<byte> buffer, BodyHold hold, CancellationToken token, uint flags = 0)
+    private unsafe ValueTask<int> Lend(Memory<byte> buffer, BodyHold hold, CancellationToken token, uint flags = 0, bool own = false)
     {
         var pin = buffer.Pin();
         short version;
@@ -423,19 +470,20 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
             pin.Dispose();
             return ValueTask.FromException<int>(Refused(refused));
         }
-        return Answer(version, hold, token);
+        return Answer(version, hold, own, token);
     }
 
     /// <summary>Waits for a lent read's answer (the buffer unpinned once it came), then settles it.</summary>
     /// <param name="version">The source's version for this read.</param>
     /// <param name="hold">The caller's hold: this method's state has it while the read waits, and the worker, through the body, has that.</param>
+    /// <param name="own">(C5) The buffer is the body's own (<see cref="Lend"/>).</param>
     /// <param name="token">The read's token (watched while it waits).</param>
     /// <returns>The octets.</returns>
     /// <exception cref="HttpIOException">The body failed.</exception>
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
     /// <exception cref="ObjectDisposedException">The body was disposed meanwhile.</exception>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<int> Answer(short version, BodyHold hold, CancellationToken token)
+    private async ValueTask<int> Answer(short version, BodyHold hold, bool own, CancellationToken token)
     {
         int length;
         try
@@ -448,16 +496,21 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
             _pin.Dispose();
         }
         length = Settle(length, token);
-        Release(hold);
+        Release(hold, own);
         return length;
     }
 
     /// <summary>(C4h) A read is over with its hold, and no sooner: until here nothing may give the body up. One that came to the body's end leaves the collector nothing to do.</summary>
     /// <param name="hold">The caller's hold.</param>
-    private void Release(BodyHold hold)
+    /// <param name="own">(C5) The octets went into a buffer of the body's own, not to the program, which hears of what came behind them once it has them.</param>
+    private void Release(BodyHold hold, bool own)
     {
         if (_ended)
+        {
             hold.Ended();
+            if (!own)
+                hold.Tell();
+        }
         GC.KeepAlive(hold);
     }
 
@@ -467,25 +520,26 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
         if (buffer.IsEmpty)
             return 0;
         if (_aheadEnd > _aheadStart)
-            return TakeAhead(buffer);
+            return TakeAhead(buffer, hold);
         if (buffer.Length < WorkersEngine.AheadSize)
         {
             _ahead ??= Engine.RentAhead();
             _aheadStart = _aheadEnd = 0;                                     // emptied first, as ReadAhead's refill
-            _aheadEnd = LendBlocking(_ahead, hold);
-            return TakeAhead(buffer);
+            _aheadEnd = LendBlocking(_ahead, hold, own: true);
+            return TakeAhead(buffer, hold);
         }
-        return LendBlocking(buffer, hold);
+        return LendBlocking(buffer, hold, own: false);
     }
 
     /// <summary>Lends a buffer to the worker and blocks the calling thread until its answer.</summary>
     /// <param name="buffer">The buffer: the reader's, or the read-ahead one.</param>
     /// <param name="hold">The caller's hold, kept until the answer.</param>
+    /// <param name="own">(C5) It is the read-ahead one (<see cref="Lend"/>).</param>
     /// <returns>The octets the worker put in it; 0 at the end.</returns>
     /// <exception cref="HttpIOException">The body failed.</exception>
     /// <exception cref="ObjectDisposedException">The body was disposed.</exception>
     /// <exception cref="InvalidOperationException">Another read is on its way.</exception>
-    private unsafe int LendBlocking(Span<byte> buffer, BodyHold hold)
+    private unsafe int LendBlocking(Span<byte> buffer, BodyHold hold, bool own)
     {
         fixed (byte* p = buffer)
         {
@@ -507,7 +561,7 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
             // The buffer stays pinned by the fixed statement while the thread blocks for the answer.
             var length = new ValueTask<int>(this, version).AsTask().GetAwaiter().GetResult();
             length = Settle(length, default);
-            Release(hold);
+            Release(hold, own);
             return length;
         }
     }
@@ -543,6 +597,7 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
         if (_ended)
         {
             hold.Ended();
+            hold.Tell();
             return;                                                     // all of it was read ahead: no buffer to rent
         }
         // (A stream of a program's own may be made of MemoryStream: the type itself, then, not what derives from it.)
@@ -555,9 +610,10 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
             int n;
             // The worker holds the buffer until its read is answered, and never after - the pool gets it back only once the
             // last read was answered.
-            while ((n = await Lend(buffer.AsMemory(0, size), hold, token, buffers ? Native.ReadFill : 0).ConfigureAwait(false)) > 0)
+            while ((n = await Lend(buffer.AsMemory(0, size), hold, token, buffers ? Native.ReadFill : 0, own: true).ConfigureAwait(false)) > 0)
                 await destination.WriteAsync(buffer.AsMemory(0, n), token).ConfigureAwait(false);
             hold.Ended();
+            hold.Tell();
         }
         finally
         {
@@ -615,6 +671,11 @@ internal sealed class StreamedContent(StreamedBody body) : HttpContent
 
     /// <summary>1 once the body was handed out.</summary>
     private int _taken;
+
+    /// <summary>(C5) Tells whose content this is, before anybody reads it: what came behind the body goes into that message once the program has the last of the body (<see cref="BodyHold.Tell"/>), whatever decoding
+    /// content a stage put around this one meanwhile.</summary>
+    /// <param name="message">The message.</param>
+    internal void BelongsTo(HttpResponseMessage message) => _hold.Message = message;
 
     /// <summary>(C5) Gives up a body that nobody read, as a disposal does, and tells when its connection is free of it (<see cref="StreamedBody.DrainAsync"/>): for a stage that sends the next message over that very connection.</summary>
     /// <returns>True once it was read to its end; false where its connection was closed instead.</returns>

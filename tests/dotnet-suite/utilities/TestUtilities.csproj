@@ -1,0 +1,46 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    .NET's TestUtilities (its Common/tests/TestUtilities), which its tests ask about the platform they run on: compiled out of the same clone, as an assembly of its own, for it declares the class Interop as the
+    tests do. The list is that of .NET's project of this name.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Runtime Condition="'$(Runtime)' == ''">$(MSBuildThisFileDirectory)../../../refs/dotnet/</Runtime>
+    <CommonPath>$(Runtime)src/libraries/Common/src/</CommonPath>
+    <Here>$(Runtime)src/libraries/Common/tests/TestUtilities/</Here>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>preview</LangVersion>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <WarningLevel>0</WarningLevel>
+    <EnableNETAnalyzers>false</EnableNETAnalyzers>
+    <RunAnalyzers>false</RunAnalyzers>
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+    <NuGetAudit>false</NuGetAudit>
+    <RestoreAdditionalProjectSources>https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet-eng/nuget/v3/index.json</RestoreAdditionalProjectSources>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="xunit.core" Version="2.9.3" ExcludeAssets="build" />
+    <PackageReference Include="Microsoft.DotNet.XUnitAssert" Version="2.9.3-beta.26561.107" />
+    <PackageReference Include="Microsoft.DotNet.XUnitExtensions" Version="10.0.0-beta.26561.107" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="$(Here)System/AdminHelpers.cs;$(Here)System/AssertExtensions.cs;$(Here)System/IO/StreamExtensions.cs;$(Here)System/IO/PathGenerator.cs;$(Here)System/RetryHelper.cs" />
+    <Compile Include="$(Here)System/Buffers/BoundedMemory.cs;$(Here)System/Buffers/BoundedMemory.Creation.cs;$(Here)System/Buffers/BoundedMemory.Unix.cs;$(Here)System/Buffers/BoundedMemory.Windows.cs" />
+    <Compile Include="$(Here)System/Buffers/BoundedMemory.Default.cs;$(Here)System/Buffers/PoisonPagePlacement.cs;$(Here)System/Runtime/InteropServices/SafeBufferUtil.cs" />
+    <Compile Include="$(Here)System/IO/FileCleanupTestBase.cs;$(Here)System/LineEndingsHelper.cs;$(Here)System/TestEnvironment.cs;$(Here)System/ThreadCultureChange.cs;$(Here)System/AssemblyPathHelper.cs" />
+    <Compile Include="$(Here)System/PlatformDetection.cs;$(Here)System/PlatformDetection.Unix.cs;$(Here)System/PlatformDetection.Windows.cs;$(Here)System/WindowsIdentityFixture.cs" />
+    <Compile Include="$(Here)Interop/Interop.Libraries.cs;$(Here)RandomTestCaseOrderer.cs;$(Here)RandomTestCollectionOrderer.cs;$(Here)TestEventListener.cs" />
+    <Compile Include="$(CommonPath)System/Text/ValueStringBuilder.cs;$(CommonPath)System/IO/PathInternal.Windows.cs;$(CommonPath)Microsoft/Win32/SafeHandles/SafeTokenHandle.cs" />
+    <Compile Include="$(CommonPath)Interop/Windows/Kernel32/Interop.CreateFile.cs;$(CommonPath)Interop/Windows/Kernel32/Interop.FileOperations.cs;$(CommonPath)Interop/Windows/Kernel32/Interop.GetCurrentProcess.cs" />
+    <Compile Include="$(CommonPath)Interop/Windows/Kernel32/Interop.GetFinalPathNameByHandle.cs;$(CommonPath)Interop/Windows/Kernel32/Interop.SECURITY_ATTRIBUTES.cs;$(CommonPath)Interop/Windows/Kernel32/Interop.CloseHandle.cs" />
+    <Compile Include="$(CommonPath)Interop/Windows/NtDll/Interop.RtlGetVersion.cs;$(CommonPath)Interop/Windows/Advapi32/Interop.OpenProcessToken.cs;$(CommonPath)Interop/Windows/Interop.Libraries.cs" />
+    <Compile Include="$(CommonPath)Interop/Windows/Advapi32/Interop.TOKEN_INFORMATION_CLASS.cs;$(CommonPath)Interop/Windows/Advapi32/Interop.GetTokenInformation_void.cs" />
+    <Compile Include="$(CommonPath)Interop/Windows/Advapi32/Interop.TOKEN_ELEVATION.cs;$(CommonPath)Interop/Windows/Interop.BOOL.cs" />
+    <Compile Include="$(CommonPath)Interop/Unix/System.Security.Cryptography.Native/Interop.Initialization.cs;$(CommonPath)Interop/Unix/System.Security.Cryptography.Native/Interop.OpenSslAvailable.cs" />
+    <Compile Include="$(CommonPath)Interop/Unix/System.Security.Cryptography.Native/Interop.OpenSslVersion.cs;$(CommonPath)Interop/Unix/System.Security.Cryptography.Native/Interop.OpenSslGetProtocolSupport.cs" />
+    <Compile Include="$(CommonPath)Interop/Unix/System.Native/Interop.GetEUid.cs;$(CommonPath)Interop/Android/Interop.Libraries.cs" />
+    <Compile Include="$(CommonPath)Interop/Android/System.Security.Cryptography.Native.Android/Interop.Ssl.ProtocolSupport.cs" />
+  </ItemGroup>
+</Project>

@@ -71,7 +71,10 @@ typedef struct httpasm_request {
 
 ```c
 #define HTTPASM_REQUEST_KEEP_ALIVE      0x0001  /* the connection persists after the response */
-#define HTTPASM_REQUEST_CONTENT_LENGTH  0x0002  /* content_length is the body's length */
+#define HTTPASM_REQUEST_CONTENT_LENGTH  0x0002  /* content_length is the body's length. (M5's client, C5) In a request that is sent -
+                                                   httpasm_client_send's, a post's - it says that there is content,
+                                                   if of no octets: "Content-Length: 0" goes with it whatever the method.
+                                                   The length itself is the call's own argument */
 #define HTTPASM_REQUEST_CHUNKED         0x0004  /* the body is chunked */
 #define HTTPASM_REQUEST_EXPECT_CONTINUE 0x0008  /* Expect: 100-continue (HTTP/1.1 and later) */
 #define HTTPASM_REQUEST_HOST            0x0010  /* a Host field was present */

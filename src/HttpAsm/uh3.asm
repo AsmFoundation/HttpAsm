@@ -3351,7 +3351,7 @@ uh3_data:
 ;     On a raced member's connection its Alt-Svc is heard (ha_alt_heard), and a 421 goes again over TCP (ha_alt_misdirected). (C4e) A
 ;     425 (Too Early) to a request that went in early data is no answer: it goes again, now that the handshake is done (RFC 8470 5.2) -
 ;     but an intermediary's that carries Early-Data, whose client is to hear it;
-;   - after the final head, trailers (httpasm_h3_trailers): kept for an answer held whole, checked alone for a streamed one.
+;   - after the final head, trailers (httpasm_h3_trailers), kept until the answer's end was told.
 ;   Where the final head leaves the answer: ended with it, whole now; a streamed post's whose rest of this event is its whole
 ;   body and the end - one DATA frame to the FIN, within its content-length, the request's own content all given -, lent
 ;   where it lies and answered whole in one callback (C3e's rule: uh2_whole_ahead); any other streamed post's head() hears it
@@ -3525,17 +3525,12 @@ uh3_section:
     mov     rdx, [rsp + SE_USEND]
     mov     rcx, [rdx + usend.h3_stream]
     or      dword [rcx + uh3s.flags], UH3S_TRAILERS
-    test    dword [rdx + usend.stream], UST_HEAD
-    jnz     .streamed_trailers
+    ; An answer held whole has them in its response; (C5) a streamed one's reader asks for them at its body's end, which may
+    ; come later than they do (httpasm_upstream_trailers): the stream's until then, and freed with its state (uh2_release).
     mov     rax, [rsp + SE_BLOCK]
     mov     [rdx + usend.h2_trailers], rax
     mov     eax, [rsp + SE_COUNT]
     mov     [rdx + usend.h2_trailer_count], eax
-    jmp     .trailers_taken
-.streamed_trailers:
-    mov     rdi, [rsp + SE_BLOCK]
-    call    free wrt ..plt                  ; checked, not delivered (httpasm.h: as a chunked body's when it streams)
-.trailers_taken:
     cmp     dword [rsp + SE_END], 0
     je      .goes_on
     mov     rdi, [rsp + SE_USEND]
