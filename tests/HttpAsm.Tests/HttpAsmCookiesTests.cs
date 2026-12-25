@@ -286,8 +286,9 @@ public sealed class HttpAsmCookiesTests
         Assert.Contains("(a single label, or IsPublicSuffix said so)", refusal.Message, StringComparison.Ordinal);
         Assert.Equal("the list is broken", Assert.Throws<InvalidDataException>(() => cookies.SetCookie("https://x.bad.example/", "d=1; Domain=bad.example")).Message);
         cookies.SetCookie("https://www.a.co.uk/", "e=1; Domain=a.co.uk");                        // (what one call threw is not the next one's)
+        Assert.Throws<CookieException>(() => cookies.SetCookie("https://www.a.co.uk./", "c=1; Domain=co.uk."));     // (an absolute name, as no list writes it)
         cookies.Add(new HttpAsmCookie("f", "1", "co.uk") { HostOnly = false });                  // (the program's own cookies are its own word)
-        Assert.Equal(["a.co.uk beside 0", "co.uk beside 2", "bad.example beside 2", "a.co.uk beside 2"], asked);
+        Assert.Equal(["a.co.uk beside 0", "co.uk beside 2", "bad.example beside 2", "a.co.uk beside 2", "co.uk beside 3"], asked);
         Assert.Equal(["a", "b", "e", "f"], cookies.Select(cookie => cookie.Name));
     }
 

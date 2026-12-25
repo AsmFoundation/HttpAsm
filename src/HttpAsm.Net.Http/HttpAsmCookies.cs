@@ -118,7 +118,7 @@ public sealed class HttpAsmCookies : IEnumerable<HttpAsmCookie>
     /// browsers use is at publicsuffix.org); .NET's CookieContainer asks nobody either.
     /// </para>
     /// <para>
-    /// Asked about a Set-Cookie's Domain that covers its server's host and has two labels or more: in lower case, an IDN as its A-labels. It is asked on the thread that reads the answer,
+    /// Asked about a Set-Cookie's Domain that covers its server's host and has two labels or more: in lower case, an IDN as its A-labels, an absolute name ("co.uk.") without its trailing ".". It is asked on the thread that reads the answer,
     /// which other requests wait for: answer from memory. Where it throws, the cookie is not kept; <see cref="SetCookie(Uri, string)"/> throws the exception on, a handler has nobody to tell.
     /// </para>
     /// </remarks>

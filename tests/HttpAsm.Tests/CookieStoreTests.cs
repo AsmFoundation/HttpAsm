@@ -246,6 +246,31 @@ public sealed class CookieStoreTests
     }
 
     /// <summary>
+    /// A host may be an absolute name ("a.co.example."), and a domain above it is one then, too. The caller's list writes no such name, so it is asked without the trailing ".": asked about "co.example." it would say no, and any server under it that is
+    /// reached by its absolute name - a redirect of its own is enough - would set a cookie for all the others.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC6265-5.3-p2")]
+    public void AsksAboutAnAbsoluteSuffixWithoutItsDot()
+    {
+        Platform.RequireLinuxX64();
+        var asked = new List<string>();
+        using var pair = new Pair(isSuffix: d =>
+        {
+            asked.Add(d);
+            return d == "co.example";
+        });
+        Assert.Equal(SetCookieAnswer.PublicSuffix, pair.Receive("http://a.co.example./", "a=b; Domain=co.example."));
+        Assert.Equal("", pair.Write("http://b.co.example./"));
+        Assert.Equal(SetCookieAnswer.Kept, pair.Receive("http://b.a.co.example./", "a=b; Domain=.A.CO.Example."));
+        Assert.Equal(("a=b", ""), (pair.Write("http://c.a.co.example./"), pair.Write("http://c.a.co.example/")));
+        // the host that is the suffix itself keeps its cookie, for itself alone
+        Assert.Equal(SetCookieAnswer.Kept, pair.Receive("http://co.example./", "c=d; Domain=co.example."));
+        Assert.Equal(("c=d", ""), (pair.Write("http://co.example./"), pair.Write("http://b.co.example./")));
+        Assert.Equal(["a.co.example", "co.example"], asked.Distinct().Order(StringComparer.Ordinal));
+    }
+
+    /// <summary>
     /// Where a cookie is sent by its path (5.1.4, 5.4's step 1): the one it names, else the default-path of the request that brought it; the same path,
     /// one below it, and never one that only begins alike; a request's query is no part of its path.
     /// </summary>

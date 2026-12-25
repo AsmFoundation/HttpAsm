@@ -37,7 +37,8 @@ must cover the host it came from. Nothing is above an address, in whatever form 
   to itself.
 - **Other public suffixes are the caller's to name.** A site under `co.uk` must not set a cookie for all of
   `co.uk`. No list of such domains comes with the library, because one built in is old before the program is;
-  a callback (`public_suffix`) asks the caller about every Domain of two labels or more.
+  a callback (`public_suffix`) asks the caller about every Domain of two labels or more. An absolute name's
+  trailing dot is left out: a Domain of `co.uk.` from `a.co.uk.` is asked about as `co.uk`.
 
 **Footgun:** without that callback, a server at `a.co.uk` can set a cookie that `b.co.uk` is sent.
 

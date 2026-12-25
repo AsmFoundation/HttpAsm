@@ -1023,9 +1023,14 @@ httpasm_cookies_receive:
     call    ha_host_is_address
     test    eax, eax
     jnz     .domain_done
+    ; An absolute name's trailing "." is left out, as in an identity's: "a.co.uk." is below "co.uk.", which no list has, so it would say no.
     mov     rdi, [rbx + ck.context]
     lea     rsi, [rbp + cp.domain]
     mov     edx, [rbp + cp.length]
+    xor     eax, eax
+    cmp     byte [rsi + rdx - 1], '.'
+    sete    al
+    sub     rdx, rax                        ; (two labels: more than the "." is left)
     call    [rbx + ck.public_suffix]
     test    eax, eax
     jz      .domain_done

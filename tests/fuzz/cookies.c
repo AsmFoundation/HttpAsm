@@ -5,7 +5,8 @@
  *   octet 0   the call: "r" receives the rest of the line as a Set-Cookie value; "w" writes a request's Cookie value; "l" lists a request's
  *             cookies, "a" all; "s" sets and "d" removes the cookie that the rest names as name|value|domain|path|flags|expiry;
  *             "c" clears, "e" ends the session; anything else receives
- *   octet 1   the request's host, 2 its scheme and target, 3 how far the clock moves before the call (a little back, too)
+ *   octet 1   the request's host (0xD0 to 0xDF: as an absolute name, a "." behind it), 2 its scheme and target, 3 how far the clock moves before the call (a
+ *             little back, too)
  * After every call it requires the store's answer to be the model's, and all it keeps: the same cookies, with the same times, in the same order.
  * What it writes ends at an inaccessible page, and a room one octet too small is told so. (Everything is freed: LeakSanitizer looks.)
  */
@@ -142,7 +143,7 @@ static int receive(model *m, const request *r, piece value)
             return HTTPASM_SET_COOKIE_DOMAIN;
         if (!suffix && !cm_address(r->host)) {
             piece low = own(domain, 1);
-            suffix = is_suffix(&asked, low.p, low.n);
+            suffix = is_suffix(&asked, low.p, low.n - (low.p[low.n - 1] == '.'));
             free((void *)(uintptr_t)low.p);
         }
         if (suffix) {
@@ -314,7 +315,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             continue;
         uint8_t what = line.p[0];
         now += steps[line.p[3] % 8];
-        request r = { text(hosts[line.p[1] % 16]), text(targets[line.p[2] / 2 % 8]), line.p[2] & 1, now };
+        const char *host = hosts[line.p[1] % 16];
+        char absolute[32];
+        if (line.p[1] >> 4 == 0xD) {
+            snprintf(absolute, sizeof absolute, "%s.", host);
+            host = absolute;
+        }
+        request r = { text(host), text(targets[line.p[2] / 2 % 8]), line.p[2] & 1, now };
         line.p += 4;
         line.n -= 4;
         httpasm_cookie_request c = asked(&r);

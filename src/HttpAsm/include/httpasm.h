@@ -10023,8 +10023,9 @@ typedef struct httpasm_cookie_request {
 
 /* Whether everybody can register names under a domain ("co.uk"), so that a cookie for all of it would reach
  * strangers: nonzero. Asked by httpasm_cookies_receive about a Domain attribute that covers the request's host and
- * has two labels or more, in lower case; never about an address. Called on the thread that receives, with no lock
- * held: it may be slow, and use the store. */
+ * has two labels or more, in lower case, an absolute name's trailing "." left out (at "a.co.uk." a Domain of "co.uk."
+ * is asked about as "co.uk"); never about an address. Called on the thread that receives, with no lock held: it may
+ * be slow, and use the store. */
 typedef int (*httpasm_public_suffix_fn)(void *context, const uint8_t *domain, size_t length);
 
 /* httpasm_cookies_create's options (32 octets; struct id 113). Zero fields take their defaults. */

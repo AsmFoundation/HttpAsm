@@ -340,7 +340,8 @@ internal static partial class CookieModel
                     return SetCookieAnswer.Domain;
                 }
 
-                if (oneLabel || (isSuffix is not null && !IsAddress(host) && isSuffix(domain)))
+                // (no list of suffixes writes an absolute name's trailing ".")
+                if (oneLabel || (isSuffix is not null && !IsAddress(host) && isSuffix(domain.EndsWith('.') ? domain[..^1] : domain)))
                 {
                     if (domain != host)
                     {
