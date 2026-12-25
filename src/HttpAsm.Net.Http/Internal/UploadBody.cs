@@ -59,7 +59,8 @@ namespace HttpAsm.Net.Http.Internal;
 /// <param name="declared">The content's declared length, or null (chunked, when it streams).</param>
 /// <param name="expect">(C2: Expect: 100-continue) The request expects 100 (Continue): posted at once, its content
 /// serialized only after the library's word (<see cref="MayWriteAsync"/>).</param>
-internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending owner, Origin origin, long? declared, bool expect = false)
+/// <param name="chunked">(C5) The program asked for chunks, and <paramref name="declared"/> is null: the body streams, however short it is, for a body that is posted whole names its length.</param>
+internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending owner, Origin origin, long? declared, bool expect = false, bool chunked = false)
     : Stream
 {
     /// <summary>
@@ -872,7 +873,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     }
 
     /// <summary>(The lazy post) At the content's end: a body never posted - it ended inside its first piece - goes as
-    /// one post with that piece lent whole (or no body), held until head(). A refusal ends the request here.</summary>
+    /// one post with that piece lent whole (or no body), held until head(). (C5) Not one that is to go in chunks. A refusal ends the request here.</summary>
     /// <returns>True when posted whole (or the request ended with the post's refusal); false when the upload streams:
     /// its last piece is the caller's to lend.</returns>
     /// <exception cref="ObjectDisposedException">The request ended before (a cancel, a failure).</exception>
@@ -886,6 +887,8 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
                     throw Over(_status < 0 ? _status : Ecanceled);
                 return false;
             }
+            if (chunked)
+                return false;                                               // (its last piece posts it, as an upload)
             _posted = true;
             _whole = _current;
             _current = null;

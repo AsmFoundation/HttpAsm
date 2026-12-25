@@ -219,7 +219,7 @@ internal sealed class RequestScratch
             // caller's: HTTPASM_ERROR_FRAMING_FIELD). Connection's "close" - HttpRequestHeaders.ConnectionClose - becomes
             // the writer's own close (HTTPASM_REQUEST_CLOSE, see CloseRequested); its other tokens name hop-by-hop
             // fields this client does not send, or an upgrade it does not make yet. Transfer-Encoding - chunked, from
-            // TransferEncodingChunked - goes: the writer frames a body by its length where it is told one, and in chunks where it is not. Until
+            // TransferEncodingChunked - goes: the writer frames a body by its length where it is told one, and in chunks where it is not (C5: as where the program asks for them, WorkersEngine.AsksForChunks). Until
             // 2026-12-16 both were passed on, and the writer refused every such request.
             if (string.Equals(header.Key, "Connection", StringComparison.OrdinalIgnoreCase))
             {

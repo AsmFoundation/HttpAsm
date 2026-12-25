@@ -424,13 +424,20 @@ internal sealed partial class WorkersEngine : IClientEngine
         // httpasm_upstream_post_borrowed), whatever its size: C1's write side measured a lent body level with a copied
         // one from 1 to 16 KiB and ahead from 64 KiB (1.25x at 64 KiB, 2x at 1 MiB), so no size is copied. (C2: the
         // owner's pick of 2026-12-18, "The rest of C2") Any other content streams as it writes itself (an upload:
-        // SendUploadAsync). A request without content posts as before, with no extra async level.
+        // SendUploadAsync). A request without content posts as before, with no extra async level. (C5) What is lent whole
+        // names its length: a request that asks for chunks is an upload, whatever its content is.
         return request.Content is { } content
-            ? RequestBody.Keeps(content)
+            ? RequestBody.Keeps(content) && !AsksForChunks(request)
                 ? SendWithBodyAsync(request, origin, kept, hop, content, cancellationToken)
                 : SendUploadAsync(request, origin, kept, hop, content, cancellationToken)
             : PostAsync(request, origin, kept, hop, null, cancellationToken);
     }
+
+    /// <summary>(C5) Whether a program asks for a content in chunks, whatever the content knows of its length (<see cref="System.Net.Http.Headers.HttpRequestHeaders.TransferEncodingChunked"/>): the length goes nowhere then, over any protocol, and is not held against
+    /// what the content writes. .NET's handler does the same.</summary>
+    /// <param name="request">The request.</param>
+    /// <returns>True where it does.</returns>
+    private static bool AsksForChunks(HttpRequestMessage request) => request.Headers.TransferEncodingChunked == true;
 
     /// <summary>
     /// (C3e) The origin a request goes to: an <see cref="ProtocolKind.Either"/> origin whose server chose HTTP/1.1
@@ -524,7 +531,8 @@ internal sealed partial class WorkersEngine : IClientEngine
             await last.WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             Errors.ThrowIfCancelled(cancellationToken);
         }
-        var declared = content.Headers.ContentLength;
+        var chunked = AsksForChunks(request);
+        var declared = chunked ? null : content.Headers.ContentLength;
         var pending = new Pending(this, request, origin, pool, hop, cancellationToken);
         var handle = GCHandle.Alloc(pending);
         pending.Handle = handle;
@@ -533,7 +541,7 @@ internal sealed partial class WorkersEngine : IClientEngine
         // the library's word (UploadBody.MayWriteAsync), as .NET's handler serializes it only after the 100. (C5) Not one whose
         // content says that it is empty: the library writes no expectation there (RFC 9110 10.1.1 has none without content), so
         // its word would never come.
-        var upload = new UploadBody(this, pending, origin, declared, declared != 0 && request.Headers.ExpectContinue == true);
+        var upload = new UploadBody(this, pending, origin, declared, declared != 0 && request.Headers.ExpectContinue == true, chunked);
         pending.Upload = upload;
         pending.AddHandleReference();               // the upload's: released once its writer ended and its pieces came back
         var writing = upload.WriteAllAsync(content);

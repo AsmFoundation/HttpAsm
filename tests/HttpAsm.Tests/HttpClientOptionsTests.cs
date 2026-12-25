@@ -332,39 +332,63 @@ public sealed class HttpClientOptionsTests
     }
 
     /// <summary>
-    /// A request whose headers ask for chunked framing (HttpRequestHeaders.TransferEncodingChunked) with a body whose
-    /// length its content knows (a MemoryStream's): framed by that length - Content-Length, no Transfer-Encoding, the
-    /// library owning the field - streamed by the workers engine (C2), read whole by the blocking one, and answered.
+    /// (C5) A request whose headers ask for chunked framing (HttpRequestHeaders.TransferEncodingChunked) with a content that knows its length goes in chunks and without that length, as .NET's handler sends it, whether the content
+    /// would be lent whole or streams, has octets or none, and expects a 100 or not. The blocking engine, which reads every content whole, frames it by its length. Until 2026-12-25 the workers' engine did so too.
     /// </summary>
-    /// <param name="engine">The engine.</param>
+    /// <param name="which">Whose handler.</param>
+    /// <param name="framing">Transfer-Encoding, then whether there is a Content-Length, as the server reads them.</param>
+    /// <returns>The test.</returns>
     [Theory]
-    [InlineData(HttpAsmClientEngine.Workers)]
-    [InlineData(HttpAsmClientEngine.Blocking)]
-    public async Task FramesAChunkedRequestByItsLength(HttpAsmClientEngine engine)
+    [InlineData(SideBySideHandler.DotNet, "chunked, without a length")]
+    [InlineData(SideBySideHandler.Workers, "chunked, without a length")]
+    [InlineData(SideBySideHandler.Blocking, "with its length")]
+    public async Task SendsInChunksWhatItsProgramAsksFor(SideBySideHandler which, string framing)
     {
         Platform.RequireLinuxX64();
-        string? seen = null;
-        using var upstream = new RawUpstream((socket, _) =>
+        using var upstream = new ScriptedUpstream(request =>
+            UpstreamReply.Ok($"{request.Header("Transfer-Encoding")}, {(request.Header("Content-Length") is null ? "without a length" : "with its length")}".TrimStart(',', ' ') + $" {request.Body.Length}"));
+        using HttpClient client = SideBySide.Client(which, settings => settings.Expect100ContinueTimeout = TimeSpan.FromMilliseconds(20));
+        foreach (int length in (int[])[0, 1, 1_000, 200_000, 3_000_000])
         {
-            var (head, rest) = RawUpstream.ReadHead(socket);
-            seen = head;
-            RawUpstream.Drain(socket, rest, RawUpstream.ContentLength(head));
-            socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8.ToArray());
-            RawUpstream.WaitForClose(socket);
-        });
-        using var client = Client(engine, _ => { });
-        using var request = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{upstream.Port}/chunked")
+            foreach (HttpContent content in (HttpContent[])[new ByteArrayContent(new byte[length]), new StreamContent(new MemoryStream(new byte[length])), new StringContent(new string('a', length))])
+            {
+                foreach (bool expects in (bool[])[false, true])
+                {
+                    using var request = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{upstream.Port}/") { Content = content };
+                    request.Headers.TransferEncodingChunked = true;
+                    request.Headers.ExpectContinue = expects && length > 0;
+                    using HttpResponseMessage response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+                    Assert.Equal($"{framing} {length}", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+                    request.Content = null;
+                }
+
+                content.Dispose();
+            }
+        }
+    }
+
+    /// <summary>(C5) The same over HTTP/2 and HTTP/3, which have no chunks: the length is told to nobody.</summary>
+    /// <param name="version">The version, exactly.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("2.0")]
+    [InlineData("3.0")]
+    public async Task TellsNoLengthWhereItsProgramAsksForChunks(string version)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        using var origin = new HttpClientHttp3Tests.Http3Origin(pki, exchange => _ = exchange.Respond(200, $"{exchange.Body.Length}: " + string.Join(' ', exchange.Fields.Select(field => field.Name.ToLowerInvariant()).Where(name => name is not "host").Order())));
+        using HttpClient client = SideBySide.Client(SideBySideHandler.Workers, root: pki.Root);
+        foreach (bool asks in (bool[])[true, false])
         {
-            Content = new StreamContent(new MemoryStream(new byte[1000])),
-        };
-        request.Headers.TransferEncodingChunked = true;
-
-        using (var response = await client.SendAsync(request, TestContext.Current.CancellationToken))
-            Assert.Equal("ok", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
-
-        Assert.NotNull(seen);
-        Assert.Contains("Content-Length: 1000", seen);
-        Assert.DoesNotContain("Transfer-Encoding", seen, StringComparison.OrdinalIgnoreCase);
+            using var request = new HttpRequestMessage(HttpMethod.Post, $"https://localhost:{origin.Port}/")
+            {
+                Version = Version.Parse(version), VersionPolicy = HttpVersionPolicy.RequestVersionExact, Content = new ByteArrayContent(new byte[1000]),
+            };
+            request.Headers.TransferEncodingChunked = asks;
+            using HttpResponseMessage response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+            Assert.Equal(asks ? "1000: " : "1000: content-length", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        }
     }
 
     /// <summary>The workers engine on io_uring: a request answered, the connection kept for the next.</summary>
