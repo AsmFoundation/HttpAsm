@@ -96,6 +96,28 @@ The first run left some 400 tests without a reason. What a program would have me
 | Cancels a request whose content knows no token, over the blocking engine | Waited until the content was done | The content's next write ends it |
 | Has a password for a server that offers `Basic` beside `Negotiate`, as IIS does | Opened a second connection for the answer, now and then | The answer goes over the connection of the refusal |
 
+## .NET's stress program
+
+A test asks what somebody thought of. `HttpStress`, which .NET's team leaves running against its handler, asks by lot: fifteen kinds of request - contents that come an octet at a time, answers cut off, trailers, both sides talking at once -
+to Kestrel in the same process, each answer looked at, and any request given up at any moment. `tests/dotnet-suite/stress.sh` runs it over both handlers.
+
+2026-12-26, ten minutes for each, 32 requests at a time, one in ten given up at a moment of its own. Each ran on another of GitHub's machines, all with four processors, so the counts say how much was asked and not how fast a handler is:
+
+| | HTTP/1.1 | HTTP/2 | HTTP/3 |
+|---|---:|---:|---:|
+| Requests over .NET's own handler | 147,661 | 258,417 | 69,887 |
+| Requests over `HttpAsmHandler` | 478,350 | 1,600,864 | 802,669 |
+| Failed, of either | 0 | 0 | 0 |
+
+With four workers `HttpAsmHandler` sent 2,107,888 over HTTP/2, and none failed either.
+
+It had found two faults before that:
+
+- **An answer whose content was gone.** A cancel that came in the moment in which the answer's head was handed over had the content given up, and the program got the answer all the same: 52 of 195,992 requests, one in some 260 of those that were cancelled.
+- **A content that waited for its handler.** Two of the kinds flush every octet that they write, and with every fifth flush the writer waited until the handler's worker had its turn on a processor. No answer was wrong, but a request in a hundred took
+  more than four seconds. Now a flush leaves the last of an upload's four places alone, and whoever writes goes on. In the runs above the slowest request in a hundred took 0.16 s over HTTP/1.1, 0.03 s over HTTP/2 and 0.15 s over HTTP/3; 0.38, 1.1 and 4.3 s over .NET's
+  handler, on other machines.
+
 ## gRPC's own tests
 
 gRPC asks more of a handler than any other program does: a content that goes on beside its answer, an outcome that comes in a trailer, a cancel

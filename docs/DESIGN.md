@@ -12738,6 +12738,9 @@ C0 to C4 had left than in what C5 brought, and most of it was the library saying
 - **What a content throws** while it writes itself is the program's own, which it may catch around its request. .NET's handler puts an I/O failure and an invalid operation inside an `HttpRequestException` and lets everything
   else out as it was thrown. The workers' engine had done so with a content that ends inside its first piece, and had put whatever came later into one: the same content's exception came out in two ways, by how much it
   had written. `RequestBody.ThrowFailure` is the one place for it now.
+- **Cases that nobody thought of.** Whoever writes a feature writes its tests, so nobody asks what happens where two features meet. `HttpClientScenarioTests` makes a case from a number: a handler's settings, a program's requests, and a
+  server that answers each by what it asks for and by how often that was asked. .NET's handler and ours run it, and what the server read and what the program got have to be the same. 139 of its first 400 cases differed, after every part's own
+  tests had passed: an answer's trailers never came to the program, an empty content went without its length, and what may go unasked was asked of a program's `CredentialCache` by another way than the challenge had asked it.
 - **What stays different on purpose:** a new connection that its server closes without a word is asked once and not four times; a reset is a `ResponseEnded` as a close is, where .NET says `Unknown`.
 
 **C5, what a request pays that needs none of it** (2026-12-25, branch `c5-h-redirects`: a421492f and 91561467). Each part had counted its own stage and found it small: an `await` more, a look at a status. But a handler that nobody set anything of, as most are, has all of them, and its requests took 27% more than at
@@ -14071,7 +14074,7 @@ control: a test that .NET's passes and ours does not is a fault, or has its reas
 
 *Left for C6, by what these tests want:* 148 a `101`, 48 `MaxResponseHeadersLength`, 37 `PlaintextStreamFilter`, 24 `ConnectCallback` itself, 57 what goes with a certificate, 14 CONNECT, 10 version 1.0; and 11 that are ours to mend: a content that writes synchronously alone, under `HttpClient.Send`, and what becomes of an upload whose answer ended first.
 
-*Other projects looked at,* and what for: grpc-dotnet's functional tests run likewise since the same day (below); .NET's `HttpStress` is worth running, Kestrel's interop tests after it; YARP's, SignalR's and `ClientWebSocket`'s want the `101` first. `Microsoft.Extensions.Http`, `Http.Resilience` and Azure's clients test what lies above a
+*Other projects looked at,* and what for: grpc-dotnet's functional tests run likewise since the same day (below), and .NET's `HttpStress` since the next one (at this section's end); Kestrel's interop tests are worth it after them; YARP's, SignalR's and `ClientWebSocket`'s want the `101` first. `Microsoft.Extensions.Http`, `Http.Resilience` and Azure's clients test what lies above a
 handler.
 
 *grpc-dotnet's functional tests* (`tests/grpc-suite`; 450 at v2.85.0, one of them skipped by grpc-dotnet) start services on Kestrel and call them through grpc-dotnet's own client. The shims are the same, put in place by an alias (`Aliases.cs`), since these tests stand in another namespace. Over HTTP/2 .NET's
@@ -14125,3 +14128,48 @@ of a hang: nine requests of 1,500 waited for more than fifteen seconds, all of o
 
 *Looked at and left, for C6:* over HTTP/1.1 nobody listens for an answer, or for the server's close, while a content is still written, with .NET's handler or this one (RFC 9112 9.5 would have a client do it: `RFC9112-9.5-5`). An answer that ends
 whole before the content does ends the upload over HTTP/2 and HTTP/3, where .NET's handler goes on with a program's own content.
+
+**C5, .NET's stress program** (2026-12-25 and 26). `HttpStress` is what .NET's team leaves running against its handler: fifteen kinds of request, drawn by lot, to Kestrel in the same process, each answer looked at, and any request given up at any moment. Its client's half runs over
+ours by the shims of .NET's tests (`tests/dotnet-suite/stress.sh`). It found two things that neither those tests nor ours had asked.
+
+- **A cancel as late as the head.** The worker hears an answer's head and completes the request's task; the caller's thread goes on from there a moment later, gives the token's registration back, and hands the answer on. A cancel between the two went to the worker, which gave the
+  answer's content up: `SendAsync` returned a success, and the first read of it failed with `ECANCELED`. So ended 52 of 195,992 requests, one in some 260 of those that were cancelled, over every version, and none of 121,052 over .NET's handler. Whoever gives the registration back looks at the
+  token behind that now; where it was cancelled the request says so, and the answer is disposed (`WorkersEngine.UnlessCancelled`), unless it came whole, which no cancel takes away. The test cancels inside `HttpAsmCookies.IsPublicSuffix`, which the worker asks while it reads the head: that moment
+  every time, and no luck. Five mutants, all caught.
+- **A flush that waited for the worker.** Each flush handed its octets over as a piece of their own. An upload has four, so the fifth waited until the worker had come round. Two of the fifteen kinds flush every octet of 20,000 at the most, and with 32 requests on four processors the
+  worker's turn on one is milliseconds away: half of all requests took less than 8 ms, and one in a hundred more than four seconds. Now a flush leaves the window's last place alone. With three pieces out, what it would send stays in the piece being filled; what is written next joins it; and
+  the first piece that comes back takes it along, for the worker sends it itself. It would have had to wait behind that one in any case, so nothing leaves later than it could.
+
+*How many pieces a flush may have out* was the one thing to choose. A message and its flush, in microseconds of processor, Kestrel's part among them, on a Xeon 6975P-C and on an EPYC 9V74, all of them by turns in one process (runs of 2026-12-26 on GitHub's runners):
+
+| | .NET's handler | 4, as it was | **3** | 2 | 1 |
+|---|---:|---:|---:|---:|---:|
+| HTTP/1.1, 1 octet | 10.6, 29.4 | 14.8, 31.8 | 0.32, 0.26 | 0.36, 0.25 | 0.36, 0.25 |
+| 16 requests at once | 15.9, 37.1 | 18.5, 44.0 | 0.16, 0.16 | 0.46, 0.33 | 0.43, 0.33 |
+| 10,000 octets | 18.0, 90.4 | 32.1, 42.3 | 20.2, 35.1 | 19.4, 34.5 | 19.1, 33.9 |
+| HTTP/2, 1 octet | 20.6, 38.5 | 21.0, 30.2 | 0.44, 0.33 | 0.47, 0.32 | 0.46, 0.33 |
+| 16 requests at once | 6.1, 5.6 | 20.3, 30.0 | 0.18, 0.16 | 0.43, 0.33 | 0.43, 0.33 |
+| 10,000 octets | 31.8, 51.0 | 30.6, 50.4 | 23.5, 35.6 | 23.9, 35.4 | 23.0, 35.1 |
+| 100 octets, and their echo before the next | 121, 129 | 117, 149 | 116, 151 | 117, 150 | 117, 151 |
+| HTTP/3, 1 octet | 71.3, 98.3 | 13.4, 22.1 | 0.31, 0.34 | 0.47, 0.35 | 0.51, 0.34 |
+| 10,000 octets | 95.7, 139.7 | 57.9, 88.1 | 29.4, 36.0 | 29.7, 36.7 | 29.1, 38.3 |
+
+Three is the best of them or level with it, and has the best reason: over HTTP/3 a piece of more than 8 KiB comes back with its acknowledgment, a round trip later, and with one piece out each message would have waited for the one before it. A conversation, whose every message waits for its
+answer, never has two out and costs what it did.
+
+*What it took* is a word for a flush beside another one (`OneWriter`). The worker may give a place back in the moment in which the content's own flush has looked for one and is not out yet; passed over, that place would have gone unused, and the octets had lain there. Whoever is in does the
+second one too, as a writer always has for a timer's. Of thirteen mutants ten were caught, two of them by a test that they asked for (`KeepWhatNobodyFlushed`: a piece that comes back takes along what was flushed, never what was only written); one went with a line that did nothing; and two change
+nothing that a program could tell, of which one is the column "1".
+
+**Whose memory that was** (2026-12-26). Two readers had seen the tests' process grow with rounds of lies over HTTP/3, to 968 MiB, and could not say for whom. `mallinfo2` says 6 to 13 MB in use after each of 35 rounds, whatever the process holds. With a count put before `malloc`, at the highest moment, some 470 MB,
+all but a fiftieth lay in blocks of 1.5 MiB that the tests' scripted HTTP/3 servers had asked for, one for each connection, and gave back as they went; glibc keeps them for the next. No function of the library's held a two-hundredth of it.
+
+**C5, what an upload holds** (2026-12-26). A fresh reader had asked what a hundred uploads to a server that reads nothing for a while do to a container of 512 MB: each held its window, four pieces of 1 MiB in the pinned heap. Reading that code again showed the other half: an upload that had outgrown its
+first piece of 64 KiB took large ones for good, so a content that passes on what a slow client sends had 1 MiB for each few octets, for the 20 ms in which they wait for more; and beyond the sixteen that the engine keeps each was a new array.
+
+- *Which size a piece has goes by the one before it:* large behind one that left with more in it than a small one holds, small behind any other. A small one that fills still grows by a copy of 64 KiB, so a content that comes to pace again pays that once.
+- *How many large ones there are* is counted for the process, for its memory is one: an eighth of what the collector may use (`GCMemoryInfo.TotalAvailableMemoryBytes`: a container's limit is in it), at least one window, at most 256. An upload that finds none goes on in small ones, 256 KiB for its whole
+  window. Turned down were two pieces for HTTP/1.1 and HTTP/2 in the place of four, which halves the harm and does not bound it, and pieces that grow with how fast they come back: the kernel takes the first megabytes of any upload at once, so when a slow server shows, all four are out.
+- *What it costs* does not show: five loads over HTTP/1.1 and over HTTP/2, the handler before and after in the same rounds, and all ten pairs lie within each other's (`benchmarks/results/2026-12-26-0116-httpclient.md`).
+- *The tests* run in processes of their own: fifty contents of 16 MiB to a server that waits, in a heap of 128 MiB; a hundred that trickle, counting the large pieces while they do; and twenty uploads one after another, which must do with one window's worth of pieces.
+  The last one a mutant asked for. Of eight, seven are caught, and one changes the cost alone: it begins every piece as a small one.
