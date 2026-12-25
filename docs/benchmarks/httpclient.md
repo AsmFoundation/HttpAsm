@@ -22,6 +22,10 @@ is a fresh array for each request, whose pages the garbage collector gives back 
 pool that finds no work yields the CPU again and again before it sleeps, 14 to 590 times a MiB of a streamed answer. A third is the machine under a virtual one, which moves
 its memory and its CPUs about as it likes: a round of 2026-12-24's counts only where that machine was quiet too.
 
+Each run is of its day's code: the runs of 2026-12-23 are of commit e16d156a, those of 2026-12-24 of a0a273b6. Redirects, cookies, credentials, content
+codings and proxies came after all of them. A request that needs none of these costs no more for them: it runs 15,909 of the client's own
+instructions at 91561467, and ran 16,947 before the first of them (280b7e55), counted on 2026-12-25 with small answers over HTTP/1.1.
+
 ## HTTP/3
 
 **2026-12-24.** Every request HTTP/3 alone - version 3.0 under `RequestVersionExact` - over TLS 1.3 to the server's P-256
