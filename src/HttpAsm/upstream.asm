@@ -5883,7 +5883,7 @@ up_parse:
     ; checks the rule when it is assembled), so room is always left.
     mov     dword [rsp + UP_LIMITS + httpasm_h1_limits.max_head], 0
     mov     dword [rsp + UP_LIMITS + httpasm_h1_limits.max_target], 0
-    mov     dword [rsp + UP_LIMITS + httpasm_h1_limits.reserved], 0
+    mov     dword [rsp + UP_LIMITS + httpasm_h1_limits.flags], HTTPASM_H1_JOIN_FOLDS
     mov     eax, HTTPASM_CLIENT_FIELDS
     sub     eax, [rbx + UPX + upx.response + httpasm_client_response.head + httpasm_response_head.field_count]
     mov     [rsp + UP_LIMITS + httpasm_h1_limits.max_fields], eax

@@ -17,7 +17,7 @@
  *   - (M5's client, C5) a 2xx to CONNECT ignores its framing fields whatever they hold: the same octets with those fields'
  *     names made unknown ones give the same result, the same error, the same flags and the same fields but for their ids;
  *   - (C5) a folded field counts by its whole value, a framing field too: the same octets with every fold made spaces before
- *     the parser sees them give the same outcome, to the last octet of the buffer (RFC 9112 5.2);
+ *     the parser sees them give the same outcome, to the last octet of the buffer (RFC 9112 5.2), but for the rule that a refusal names;
  *   - (C5) what Keep-Alive says, read here by a reader of its own (keep_alive below): how long the server waits, with the
  *     keep-alive flag and never without it, and no such flag where nothing follows;
  *   - resumption: the response arriving in two to five reads (cut where the input's hash
@@ -269,7 +269,9 @@ static void check_unfolded(const parse *p, const uint8_t *response, size_t n, ui
     if (memcmp(buf, response, n) == 0)
         return;                                 /* no fold in it */
     parse_once(&other, buf, n, n, method, 0);
-    FUZZ_CHECK(same_parse(p, &other, n), "%lld (error %u), unfolded %lld (error %u)", (long long)p->result, p->head.error, (long long)other.result, other.head.error);
+    /* Refused, the two may name different rules: a name that its line's end cuts lacks its colon, and unfolded it has blanks before that. */
+    FUZZ_CHECK(p->result < 0 ? other.result == p->result : same_parse(p, &other, n),
+               "%lld (error %u), unfolded %lld (error %u)", (long long)p->result, p->head.error, (long long)other.result, other.head.error);
 }
 
 /* LLVMFuzzerTestOneInput: libFuzzer's entry, once per input. Always returns 0. */

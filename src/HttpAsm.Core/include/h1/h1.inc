@@ -10,6 +10,7 @@
 ;                   never merged into the header section (RFC 9110 6.5.1)
 ;   HA_H1_TUNNEL    none: (M5's client, C5) a 2xx to CONNECT, whose framing fields a client
 ;                   ignores whatever they hold (RFC 9112 6.3 item 2); a response otherwise
+;   HA_H1_ANSWER_TRAILER  none, as HA_H1_TRAILER: (M5's client, C5) the trailer section of a response
 ; A line that starts with whitespace is refused in the odd modes, and joined to the one before it
 ; in the even ones, a response's (RFC 9112 5.2).
 ; What a mode met is left in .seen for the caller to judge once every line is read. Some rules
@@ -22,6 +23,7 @@ HA_H1_REQUEST   equ 1
 HA_H1_RESPONSE  equ 2
 HA_H1_TRAILER   equ 3
 HA_H1_TUNNEL    equ 4
+HA_H1_ANSWER_TRAILER equ 6
 
 ; h1ctx.seen: what the field lines held
 HA_SEEN_HOST            equ 0x0001

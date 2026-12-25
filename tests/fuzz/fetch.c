@@ -172,7 +172,7 @@ static int expected(uint8_t *buf, size_t n, httpasm_response_head *h, httpasm_fi
     *body_length = produced;
     static httpasm_field trailers[HTTPASM_CLIENT_FIELDS];
     uint32_t count = 0;
-    httpasm_h1_limits trailer_limits = { .max_fields = HTTPASM_CLIENT_FIELDS - h->field_count };
+    httpasm_h1_limits trailer_limits = { .max_fields = HTTPASM_CLIENT_FIELDS - h->field_count, .flags = HTTPASM_H1_JOIN_FOLDS };
     size_t scan = 0;
     return httpasm_h1_parse_trailers(buf + at + used, n - at - (size_t)used, &scan, &trailer_limits, trailers, &count) > 0;
 }

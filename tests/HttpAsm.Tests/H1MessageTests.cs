@@ -519,25 +519,31 @@ public sealed class H1MessageTests
     {
         Platform.RequireLinuxX64();
         string line = $"Keep-Alive: {value}\r\n";
-        ParsedResponse r = H1Messages.ParseResponse($"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n{line}\r\n");
-        Assert.Equal((keeps ? Abi.HeadContentLength | Abi.HeadKeepAlive : Abi.HeadContentLength, seconds), (r.Flags, r.IdleSeconds));
+        Assert.Equal((keeps ? Abi.HeadContentLength | Abi.HeadKeepAlive : Abi.HeadContentLength, seconds), Hear($"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n{line}\r\n"));
 
         // HTTP/1.0 keeps a connection only where it says so; an end that is said, or that ends the body, leaves nothing to wait for; a tunnel's fields are nobody's; and a request's Keep-Alive is no word of a server's.
-        r = H1Messages.ParseResponse($"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\n{line}Content-Length: 0\r\n\r\n");
-        Assert.Equal((keeps ? Abi.HeadContentLength | Abi.HeadKeepAlive : Abi.HeadContentLength, seconds), (r.Flags, r.IdleSeconds));
+        Assert.Equal((keeps ? Abi.HeadContentLength | Abi.HeadKeepAlive : Abi.HeadContentLength, seconds), Hear($"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\n{line}Content-Length: 0\r\n\r\n"));
         foreach ((string head, string method, uint flags) in new[]
         {
             ("HTTP/1.0 200 OK\r\nContent-Length: 0\r\n", "GET", Abi.HeadContentLength), ("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n", "GET", Abi.HeadContentLength),
             ("HTTP/1.1 200 OK\r\n", "GET", Abi.HeadUntilClose), ("HTTP/1.1 200 OK\r\n", "CONNECT", Abi.HeadTunnel | Abi.HeadNoBody),
         })
         {
-            r = H1Messages.ParseResponse($"{head}{line}\r\n", Abi.Methods[method]);
-            Assert.Equal((flags, 0), (r.Flags, r.IdleSeconds));
+            Assert.Equal((flags, 0), Hear($"{head}{line}\r\n", Abi.Methods[method]));
         }
 
         // Over several lines the least counts, and a 0 wherever it stands.
-        r = H1Messages.ParseResponse($"HTTP/1.1 204 No Content\r\nkeep-alive: timeout=2\r\nX: y\r\n{line}\r\n");
-        Assert.Equal((keeps ? Abi.HeadNoBody | Abi.HeadKeepAlive : Abi.HeadNoBody, !keeps ? 0 : seconds == 1 ? 1 : 2), (r.Flags, r.IdleSeconds));
+        Assert.Equal((keeps ? Abi.HeadNoBody | Abi.HeadKeepAlive : Abi.HeadNoBody, !keeps ? 0 : seconds == 1 ? 1 : 2), Hear($"HTTP/1.1 204 No Content\r\nkeep-alive: timeout=2\r\nX: y\r\n{line}\r\n"));
+
+        // Read whole at first sight, and as a head whose first octet had come before: the parser's two flows, each with a copy of the rule.
+        static (uint Flags, int Seconds) Hear(string head, int method = 1)
+        {
+            ParsedResponse first = H1Messages.ParseResponse(head, method, out _);
+            nuint from = 1;
+            ParsedResponse later = H1Messages.ParseResponseFrom(head, ref from, method);
+            Assert.Equal(((long)head.Length, first.Flags, first.IdleSeconds), (later.Result, later.Flags, later.IdleSeconds));
+            return (first.Flags, first.IdleSeconds);
+        }
     }
 
     /// <summary>
@@ -832,6 +838,29 @@ public sealed class H1MessageTests
         Assert.Equal("abc", fields[0].Value);
         Assert.Equal(-400, H1Messages.ParseTrailers("X-A: 1\r\n folded\r\n\r\n", out _, out _));
         Assert.Equal(-400, H1Messages.ParseTrailers("X-A: 1\n\r\n", out _, out _));
+    }
+
+    /// <summary>
+    /// (M5's client, C5) A trailer field over several lines: an answer's is joined before anything reads it, as one of its head is (RFC 9112 5.2), and a framing field's name means nothing there. In a request's
+    /// section it is refused. Whitespace before the first field continues none: refused in both.
+    /// </summary>
+    /// <param name="section">The section.</param>
+    /// <param name="first">Its first field's value, or null: refused in an answer too.</param>
+    /// <param name="fields">How many fields it has.</param>
+    [Theory]
+    [InlineData("X-A: 1\r\n folded\r\nX-B: 2\r\n\r\n", "1   folded", 2)]
+    [InlineData("X-A:\r\n \r\n\t1 \r\n\r\n", "1", 1)]
+    [InlineData("Content-Length: 1\r\n ,2\r\nConnection: close\r\n\r\n", "1   ,2", 2)]
+    [InlineData(" X-A: 1\r\n\r\n", null, 0)]
+    [InlineData("X-A: 1\r\n \u0001\r\n\r\n", null, 0)]
+    [Requirement("RFC9112-5.2-4", "RFC9112-5.2-6")]
+    public void JoinsAnAnswersFoldedTrailers(string section, string? first, int fields)
+    {
+        Platform.RequireLinuxX64();
+        long answers = H1Messages.ParseTrailers(section, new H1Limits { MaxFields = 16, Flags = Abi.JoinFolds }, out uint count, out List<ParsedField> read);
+        Assert.Equal((first is null ? -400L : section.Length, first), (answers, first is null ? null : read[0].Value));
+        Assert.True(first is null || (count == fields && read.All(f => f.Flags == Abi.FieldTrailer)));
+        Assert.Equal(-400, H1Messages.ParseTrailers(section, out _, out _));
     }
 
     /// <summary>Chunks the writer makes, the decoder reads back; trailers it refuses are not written.</summary>

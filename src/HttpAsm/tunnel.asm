@@ -1363,7 +1363,7 @@ tunnel_drain:
     ; .trailers), so the limit is never 0, which would be the default one.
     xor     eax, eax
     mov     [rsp + TD_LIMITS], rax          ; (.max_head, .max_target: the defaults)
-    mov     [rsp + TD_LIMITS + 8], rax
+    mov     dword [rsp + TD_LIMITS + httpasm_h1_limits.flags], HTTPASM_H1_JOIN_FOLDS
     mov     r8d, [r12 + utunnel.response + httpasm_client_response.head + httpasm_response_head.field_count]
     mov     eax, HTTPASM_CLIENT_FIELDS
     sub     eax, r8d

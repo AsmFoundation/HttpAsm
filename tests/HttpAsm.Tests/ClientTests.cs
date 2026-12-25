@@ -682,7 +682,7 @@ public sealed class ClientTests
     /// What a canned server sends: an interim 100 is skipped for the final answer; a chunked body
     /// is decoded with its trailers kept apart; an HTTP/1.0 answer without a length ends at the
     /// close (and ends the connection); an obs-folded field is joined with a space, a framing field
-    /// before it frames anything; and sizes that a server pads with blanks are read (M5's client, C5).
+    /// before it frames anything, and one among the trailers; and sizes that a server pads with blanks are read (M5's client, C5).
     /// </summary>
     [Fact]
     [Requirement("RFC9110-15.2-3#1", "RFC9112-7.1-4", "RFC9112-7.1.2-3#2", "RFC9112-5.2-6", "RFC9110-15.2-3#2", "RFC9110-10.1.1-11.3#1",
@@ -696,7 +696,7 @@ public sealed class ClientTests
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;x=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Sum: 42\r\n\r\n",
             "HTTP/1.1 200 OK\r\nX-Folded: a\r\n  b\r\nContent-Length: 0\r\n\r\n",
             "HTTP/1.1 200 OK\r\nContent-Length:\r\n\t6\r\n\r\nfolded",
-            "HTTP/1.1 200 OK\r\nTransfer-Encoding:\r\n chunked\r\n\r\n5   \r\nhello\r\n1 \t\r\n!\r\n0   \r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding:\r\n chunked\r\n\r\n5   \r\nhello\r\n1 \t\r\n!\r\n0   \r\nX-Sum: 4\r\n 2\r\n\r\n",
             "HTTP/1.1 299 \r\nContent-Length: 3\r\n\r\n299",
             "HTTP/1.1 600 Beyond\r\nContent-Length: 3\r\n\r\n600",
             "HTTP/1.1 099 Below\r\nContent-Length: 3\r\n\r\n099",
@@ -715,7 +715,8 @@ public sealed class ClientTests
         Assert.Null(chunked.Field("X-Sum"));
         Assert.Equal("a    b", client.Send("GET", "/").Field("X-Folded"));    // CR LF become SP SP (RFC 9112 5.2)
         Assert.Equal("folded", client.Send("GET", "/").Text);
-        Assert.Equal("hello!", client.Send("GET", "/").Text);
+        ClientResult padded = client.Send("GET", "/");
+        Assert.Equal(("hello!", "4   2"), (padded.Text, Assert.Single(padded.Trailers).Value));  // (a trailer field over two lines, too)
         // Codes the client does not know are taken by their class (299: a 2xx), and invalid ones
         // (600, 099) as final answers framed like a 5xx's; the reason phrase changes nothing.
         ClientResult unknown = client.Send("GET", "/");
@@ -886,7 +887,7 @@ public sealed class ClientTests
     [InlineData(255, "", 0)]
     [InlineData(256, "", -(ErrorRule.Base + (int)ParseError.TooManyFields))]
     [InlineData(1, "Bad Name: x\r\n", -(ErrorRule.Base + (int)ParseError.WhitespaceBeforeColon))]
-    [InlineData(1, "X-Folded: a\r\n b\r\n", -(ErrorRule.Base + (int)ParseError.ObsFold))]
+    [InlineData(0, " X-Folded: a\r\n", -(ErrorRule.Base + (int)ParseError.ObsFold))]   // (behind a field's line it is joined: ReadsEveryFraming)
     [InlineData(1, "X-Bare: a\n", -(ErrorRule.Base + (int)ParseError.BareLf))]
     [InlineData(1, "X-Cr: a\rb\r\n", -(ErrorRule.Base + (int)ParseError.FieldValue))]   // once -12: ENOMEM's number too
     public void BoundsTrailersByTheClientsRecords(int trailers, string extra, int result)

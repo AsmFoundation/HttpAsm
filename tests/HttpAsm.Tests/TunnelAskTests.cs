@@ -411,7 +411,7 @@ public sealed class TunnelAskTests
     [InlineData("HTTP/1.1 407 No\r\nContent-Length: 5\r\n\r\nagain", true)]
     [InlineData("HTTP/1.1 407 No\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nagain\r\n0\r\n\r\n", true)]
     [InlineData("HTTP/1.1 407 No\r\nTransfer-Encoding: chunked\r\n\r\n5;x=y\r\nagain\r\n2\r\n!!\r\n0\r\nT: 1\r\nU: 2\r\n\r\n", true)]
-    [InlineData("HTTP/1.1 407 No\r\nTransfer-Encoding: chunked\r\n\r\n5  \r\nagain\r\n0  \r\n\r\n", true)]
+    [InlineData("HTTP/1.1 407 No\r\nTransfer-Encoding: chunked\r\n\r\n5  \r\nagain\r\n0  \r\nT: 1\r\n 2\r\n\r\n", true)]
     [InlineData("HTTP/1.0 407 No\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nno", true)]
     [InlineData("HTTP/1.1 304 Odd\r\nContent-Length: 7\r\n\r\n", true)]
     [InlineData("HTTP/1.1 407 No\r\nContent-Length: *65536*\r\n\r\n", true)]

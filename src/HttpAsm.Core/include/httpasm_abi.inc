@@ -269,8 +269,10 @@ struc httpasm_h1_limits
     .max_head:      resd 1      ; octets of the whole head; default 65536 (431 beyond)
     .max_target:    resd 1      ; octets of the request-target; default 8192 (414 beyond)
     .max_fields:    resd 1      ; field lines; the fields array must hold this many; default 128
-    .reserved:      resd 1
+    .flags:         resd 1      ; httpasm_h1_parse_trailers': HTTPASM_H1_JOIN_FOLDS, or 0 (M5's client, C5); nothing else reads it
 endstruc
+
+HTTPASM_H1_JOIN_FOLDS           equ 1       ; .flags: a trailer section is an answer's: its folded lines are joined (httpasm.h says why)
 
 HA_H1_DEFAULT_MAX_HEAD          equ 65536
 HA_H1_DEFAULT_MAX_TARGET        equ 8192

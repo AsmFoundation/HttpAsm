@@ -277,7 +277,7 @@ public sealed unsafe class UpstreamTests
     }
 
     /// <summary>
-    /// (M5's client, C5) What old servers send is read: chunk sizes padded with blanks, and framing fields over two lines, which count by both (RFC 9112 5.2).
+    /// (M5's client, C5) What old servers send is read: chunk sizes padded with blanks, a trailer field over two lines, and framing fields over two, which count by both (RFC 9112 5.2).
     /// The connection goes on behind each.
     /// </summary>
     [Fact]
@@ -286,7 +286,7 @@ public sealed unsafe class UpstreamTests
     {
         Platform.RequireLinuxX64();
         using var upstream = new ScriptedUpstream(r => UpstreamReply.Raw(r.Target == "/padded"
-            ? "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5   \r\nhello\r\n1 \t\r\n!\r\n0   \r\n\r\n"
+            ? "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5   \r\nhello\r\n1 \t\r\n!\r\n0   \r\nX-Sum: 4\r\n\t2\r\n\r\n"
             : "HTTP/1.1 200 OK\r\nContent-Length:\r\n 6\r\nConnection: x,\r\n\tkeep-alive\r\n\r\nfolded"));
         using var forwarder = new Forwarder([upstream.Port]);
         using var server = new TestServer(forwarder.Handle, workers: 1);

@@ -1396,7 +1396,7 @@ httpasm_client_send:
     mov     qword [rsp + S_SCAN], 0
     mov     dword [rsp + S_LIMITS + httpasm_h1_limits.max_head], 0
     mov     dword [rsp + S_LIMITS + httpasm_h1_limits.max_target], 0
-    mov     dword [rsp + S_LIMITS + httpasm_h1_limits.reserved], 0
+    mov     dword [rsp + S_LIMITS + httpasm_h1_limits.flags], HTTPASM_H1_JOIN_FOLDS
     mov     dword [rsp + S_NO_ROOM], 0
     mov     eax, HA_CLIENT_FIELDS
     sub     eax, [r15 + httpasm_client_response.head + httpasm_response_head.field_count]

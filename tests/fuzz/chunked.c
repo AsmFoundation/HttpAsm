@@ -8,7 +8,8 @@
  *   - agreement with an oracle written from the decoder's documented grammar (oracle() below):
  *     the same verdict (malformed, incomplete in the same state, or at the trailer section after
  *     the same number of octets), the same data octets, the same total and remaining counts;
- *     (M5's client, C5) read strictly, as a request is, and with HTTPASM_CHUNKED_PADDED, as an answer is;
+ *     (M5's client, C5) read strictly, as a request is, and with HTTPASM_CHUNKED_PADDED, as an answer is, whose trailer
+ *     section joins its folds (HTTPASM_H1_JOIN_FOLDS): the outcome of the same section unfolded by somebody else (unfold);
  *   - streaming: the body arriving in two to five reads (cut where the input's hash says),
  *     each decoded as it comes, gives the one-shot result: the same verdict, data, octets
  *     consumed and final state;
@@ -225,13 +226,37 @@ typedef struct trailers {
 } trailers;
 
 /* parse_trailers: parses buf[0..len) from a fresh scan_from (or the one in t->scan when resume
- * is nonzero), into a zeroed outcome. */
-static void parse_trailers(trailers *t, uint8_t *buf, size_t len, int resume)
+ * is nonzero), into a zeroed outcome; joined: as an answer's section (HTTPASM_H1_JOIN_FOLDS), else as a request's. */
+static void parse_trailers(trailers *t, uint8_t *buf, size_t len, int resume, int joined)
 {
+    static const httpasm_h1_limits answers = { .flags = HTTPASM_H1_JOIN_FOLDS };
     size_t scan = resume ? t->scan : 0;
     memset(t, 0, sizeof *t);
     t->scan = scan;
-    t->result = httpasm_h1_parse_trailers(buf, len, &t->scan, NULL, t->fields, &t->count);
+    t->result = httpasm_h1_parse_trailers(buf, len, &t->scan, joined ? &answers : NULL, t->fields, &t->count);
+}
+
+/* unfold: every CRLF before a SP or an HTAB in the trailer section p[0..n) made SP SP, but one that ends the section's first, empty line. Returns whether there was one. */
+static int unfold(uint8_t *p, size_t n)
+{
+    size_t line = 0, at = 0;
+    int folds = 0;
+    while (at + 1 < n) {
+        if (p[at] != '\r' || p[at + 1] != '\n') {
+            at++;
+            continue;
+        }
+        if (at == line)
+            break;                              /* the empty line: the section's end */
+        if (at + 2 < n && (p[at + 2] == ' ' || p[at + 2] == '\t')) {
+            p[at] = p[at + 1] = ' ';            /* (the field's line goes on: line stays) */
+            folds = 1;
+        } else {
+            line = at + 2;
+        }
+        at += 2;
+    }
+    return folds;
 }
 
 /* check_trailers: the invariants of one trailer parse over buf[0..size). */
@@ -308,16 +333,26 @@ static void judge(const uint8_t *data, size_t size, uint32_t flags)
             continue;
         const uint8_t *section = data + whole.consumed;
         size_t n = size - whole.consumed;
+        const int joined = flags != 0;          /* (an answer's body has an answer's trailers) */
         uint8_t *buf = fuzz_place(section, n);
-        parse_trailers(&tnow, buf, n, 0);
+        parse_trailers(&tnow, buf, n, 0, joined);
         check_trailers(&tnow, buf, n);
+        if (joined) {
+            /* The same section with its folds unmade by somebody else, read as strictly as a request's: the same outcome. */
+            buf = fuzz_place(section, n);
+            if (unfold(buf, n)) {
+                parse_trailers(&tsplit, buf, n, 0, 0);
+                FUZZ_CHECK(same_trailers(&tnow, &tsplit), "trailers with folds: %lld, unfolded: %lld", (long long)tnow.result, (long long)tsplit.result);
+            }
+            buf = fuzz_place(section, n);
+        }
         size_t tcuts[4], tcount = fuzz_cuts(hash >> 7, n, tcuts, 4);
         if (tcount != 0) {
-            parse_trailers(&tsplit, buf, tcuts[0], 0);
+            parse_trailers(&tsplit, buf, tcuts[0], 0, joined);
             for (size_t k = 1; tsplit.result == 0 && k < tcount; k++)
-                parse_trailers(&tsplit, buf, tcuts[k], 1);
+                parse_trailers(&tsplit, buf, tcuts[k], 1, joined);
             if (tsplit.result == 0)
-                parse_trailers(&tsplit, buf, n, 1);
+                parse_trailers(&tsplit, buf, n, 1, joined);
             check_trailers(&tsplit, buf, n);
             FUZZ_CHECK(same_trailers(&tnow, &tsplit), "trailers in %zu reads: %lld, whole: %lld", tcount + 1,
                        (long long)tsplit.result, (long long)tnow.result);

@@ -106,8 +106,8 @@ internal struct H1Limits
     /// <summary>Field lines.</summary>
     public uint MaxFields;
 
-    /// <summary>Unused.</summary>
-    public uint Reserved;
+    /// <summary>A trailer section's: <see cref="Abi.JoinFolds"/>, or 0.</summary>
+    public uint Flags;
 }
 
 /// <summary>httpasm_response (httpasm.h): what a server answers, 48 octets; Flags is in and out.</summary>
@@ -1116,6 +1116,9 @@ internal static class Abi
 
     /// <summary>HTTPASM_CHUNKED_PADDED: whitespace may end a chunk-size's line.</summary>
     public const uint ChunkedPadded = 1;
+
+    /// <summary>HTTPASM_H1_JOIN_FOLDS: a trailer section is an answer's, whose folded lines are joined.</summary>
+    public const uint JoinFolds = 1;
 
     /// <summary>HTTPASM_CHUNKED_ERROR.</summary>
     public const uint ChunkedError = 7;

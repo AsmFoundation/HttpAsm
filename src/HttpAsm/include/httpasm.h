@@ -387,8 +387,14 @@ typedef struct httpasm_h1_limits {
     uint32_t max_head;          /* the head's octets; default 65536 (431 beyond) */
     uint32_t max_target;        /* the request-target's octets; default 8192 (414 beyond) */
     uint32_t max_fields;        /* field lines; the fields array holds this many; default 128 */
-    uint32_t reserved;
+    uint32_t flags;             /* httpasm_h1_parse_trailers': HTTPASM_H1_JOIN_FOLDS, or 0 (M5's client, C5: was
+                                   reserved); nothing else reads it */
 } httpasm_h1_limits;
+
+#define HTTPASM_H1_JOIN_FOLDS   1   /* the trailer section is an answer's: a field over several lines is joined
+                                       in buf, two spaces for each line's end, as RFC 9112 5.2 has a client do.
+                                       Without it one is refused, as it has to be from a client: servers and the
+                                       proxies before them have read such lines differently */
 
 /* Where httpasm_hpack_decode puts a header block's fields (48 octets). Names and values from
  * HPACK's static table point at the library's constant text; all others are copied into space,
@@ -6756,7 +6762,8 @@ int64_t httpasm_h1_chunked_decode(httpasm_h1_chunked *state, uint8_t *in, size_t
 
 /* The trailer section after the last chunk (its fields flagged HTTPASM_FIELD_FLAG_TRAILER, never
  * merged into the header section). Returns its length (2 when empty), 0 incomplete (scan_from as
- * for a head), -400 or -431. *count receives the number of fields. */
+ * for a head), -400 or -431. *count receives the number of fields. limits->flags says whose it is
+ * (HTTPASM_H1_JOIN_FOLDS: an answer's). */
 int64_t httpasm_h1_parse_trailers(uint8_t *buf, size_t len, size_t *scan_from,
                                   const httpasm_h1_limits *limits, httpasm_field *fields,
                                   uint32_t *count);

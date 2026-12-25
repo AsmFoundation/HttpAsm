@@ -1385,7 +1385,7 @@ ha_conn_process:
     mov     eax, [r13 + server.limits + httpasm_h1_limits.max_head]
     mov     [rsp + 16 + httpasm_h1_limits.max_head], eax
     mov     dword [rsp + 16 + httpasm_h1_limits.max_target], 0
-    mov     dword [rsp + 16 + httpasm_h1_limits.reserved], 0
+    mov     dword [rsp + 16 + httpasm_h1_limits.flags], 0
     mov     eax, [r13 + server.limits + httpasm_h1_limits.max_fields]
     test    eax, eax
     jnz     .capacity
