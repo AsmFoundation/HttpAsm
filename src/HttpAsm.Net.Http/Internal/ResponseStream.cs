@@ -600,8 +600,10 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
             hold.Tell();
             return;                                                     // all of it was read ahead: no buffer to rent
         }
-        // (A stream of a program's own may be made of MemoryStream: the type itself, then, not what derives from it.)
-        var buffers = destination.GetType() == typeof(MemoryStream) || destination.GetType().Assembly == typeof(HttpClient).Assembly;
+        // (A stream of a program's own may be made of MemoryStream: the type itself, then, not what derives from it. HttpClient's buffers are HttpContent's own classes. Whatever else in that assembly can be written to is a request of .NET's
+        // handler, on its way to another server, and there an event stream that is passed on waited for its megabyte until 2026-12-25.)
+        var type = destination.GetType();
+        var buffers = type == typeof(MemoryStream) || type.DeclaringType == typeof(HttpContent);
         var most = buffers ? FillPiece : WorkersEngine.AheadSize;
         var size = (int)Math.Clamp(_length ?? most, 1, most);
         var buffer = ArrayPool<byte>.Shared.Rent(size);

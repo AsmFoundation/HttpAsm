@@ -700,4 +700,57 @@ public sealed class HttpClientCopyTests
             Assert.True("first.\nsecond.\n"u8.SequenceEqual(taker.Taken), $"{which}");
         }
     }
+
+    /// <summary>The same where the program passes the answer on to another server, as the content of a request over .NET's handler: that one's streams are of the assembly that HttpClient's buffers are of, and hand on what they are given. (More comes at a time
+    /// here, and not the last of it is waited for: over HTTP/1.1 that handler keeps what is less than its own buffer of 4 KB until more comes, whoever reads the answer.)</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task HandsOnWhatCameToARequestOfDotNetsHandler()
+    {
+        Platform.RequireLinuxX64();
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] octets = UpstreamH2Tests.Pattern(100_000);
+        const int Kept = 8_192;
+        foreach (SideBySideHandler which in new[] { SideBySideHandler.DotNet, SideBySideHandler.Workers })
+        {
+            using var came = new SemaphoreSlim(0);
+            using var origin = new RawUpstream((socket, _) =>
+            {
+                RawUpstream.ReadHead(socket);
+                socket.Send([.. Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{octets.Length:x}\r\n"), .. octets, .. "\r\n"u8]);
+                if (!came.Wait(TimeSpan.FromSeconds(10)))
+                {
+                    return;                                                 // the other server has nothing yet: the connection closes, and the request there fails
+                }
+
+                socket.Send("4\r\nlast\r\n0\r\n\r\n"u8);
+                RawUpstream.WaitForClose(socket);
+            });
+            using var next = new RawUpstream((socket, _) =>
+            {
+                var (_, input) = RawUpstream.ReadHead(socket);
+                byte[] buffer = new byte[65536];
+                while (input.Count < octets.Length - Kept)
+                {
+                    int n = socket.Receive(buffer);
+                    if (n == 0)
+                    {
+                        return;
+                    }
+
+                    input.AddRange(buffer.AsSpan(0, n));
+                }
+
+                came.Release();
+                string got = $"{StreamOrigin.ReadChunked(socket, input, buffer, [])?.Length}";
+                socket.Send(Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {got.Length}\r\n\r\n{got}"));
+                RawUpstream.WaitForClose(socket);
+            });
+            using HttpClient from = SideBySide.Client(which), to = SideBySide.Client(SideBySideHandler.DotNet);
+            using HttpResponseMessage response = await from.GetAsync($"http://127.0.0.1:{origin.Port}/events", HttpCompletionOption.ResponseHeadersRead, ct);
+            using var content = new StreamContent(await response.Content.ReadAsStreamAsync(ct));
+            using HttpResponseMessage answer = await to.PostAsync($"http://127.0.0.1:{next.Port}/", content, ct);
+            Assert.Equal((which, "100004"), (which, await answer.Content.ReadAsStringAsync(ct)));
+        }
+    }
 }
