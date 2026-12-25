@@ -187,6 +187,11 @@ typedef struct httpasm_request {
                                                    to decode, the stream's error
                                                    QPACK_DECOMPRESSION_FAILED (RFC 9204 7.4) -
                                                    the table untouched */
+/* (M5's client, C5) A request that was not sent. */
+#define HTTPASM_ERROR_PEER_FIELD_LIMIT      43  /* its fields come to more than its server said that it
+                                                   takes (HTTP/2's SETTINGS_MAX_HEADER_LIST_SIZE,
+                                                   HTTP/3's SETTINGS_MAX_FIELD_SECTION_SIZE; an
+                                                   upstream's: httpasm_upstream_field_limit) */
 /* (M5's client, C5) HTTP authentication: why no answer to a challenge was made, or what a server
  * failed to prove. */
 #define HTTPASM_ERROR_AUTH_CHALLENGE        60  /* no Digest challenge that can be answered: another

@@ -1371,6 +1371,15 @@ uh3_events:
 .settled:
     ; (C4e) The server's SETTINGS came (once: the reader refuses a second): the sessions it gave before them go by them.
     and     dword [r12 + uh3.side + h3c.flags], ~HC_SETTLED     ; (mutation testing: heard again, they would say the same, under a lock)
+    ; (C5) And whoever asks for the limit hears it (httpasm_upstream_field_limit). The member's next connection goes by it in early data alone,
+    ; with its session: without that a server's settings begin at their defaults (RFC 9114 7.2.4.2), where HTTP/2 leaves it open (uh2_create).
+    call    ha_uh2_limit_at
+    mov     rcx, [r12 + uh3.side + h3c.peer_field_limit]
+    not     rcx                             ; (no limit: 0)
+    cmp     [rax], rcx                      ; (the workers share the line)
+    je      .remembered
+    mov     [rax], rcx
+.remembered:
     mov     rdi, rbx
     call    ha_kept_limit
     ; It may have taken early data that went by a limit it had told with the session. It may raise that, not lower it, nor leave it out:
@@ -2037,12 +2046,12 @@ uh3_give:
 ;   both heads are one write, but for a content that waits for the server's 100 (usend.hold), which its frame's head waits
 ;   with (uh3s.data_head).
 ;   A list past the server's SETTINGS_MAX_FIELD_SECTION_SIZE is not sent (RFC 9114 4.2.2: a client that knows the limit
-;   should not) - the request fails with HEAD_TOO_LARGE, as one past our own room.
+;   should not) - the request fails with PEER_FIELD_LIMIT. (C5: it was HEAD_TOO_LARGE, which says of an answer that it is too large.)
 ;   (C5) A request's credentials stay in the section until the server acknowledged it, for QUIC sends it again from there:
 ;   the block says how far they reach (uh3s.secret), and they are wiped as it is given back.
 ;   In: rbx = conn, r12 = its block, rdi = usend, esi = the list's records, r8d = H2_FLAG_END_STREAM (no content) or 0;
 ;   called with rsp 16-aligned.
-;   Out: eax = 0 (usend.h2_id and .h3_stream set), or nothing sent: -ENOMEM, -(HTTPASM_ERROR_RULE + HEAD_TOO_LARGE), or
+;   Out: eax = 0 (usend.h2_id and .h3_stream set), or nothing sent: -ENOMEM, -(HTTPASM_ERROR_RULE + PEER_FIELD_LIMIT), or
 ;   -ECONNRESET - QUIC opened no stream though it said one may (ha_uh3_room): the connection is closing, its end not told
 ;   yet. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -2177,7 +2186,7 @@ ha_uh3_headers:
     pop     rbp
     ret
 .too_large:
-    mov     eax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_HEAD_TOO_LARGE)
+    mov     eax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_PEER_FIELD_LIMIT)
     cmp     qword [r12 + uh3.promised], -1
     je      .out
     mov     eax, -EAGAIN                    ; (C4e) the limit is a remembered one: the server's SETTINGS, on their way, may raise it

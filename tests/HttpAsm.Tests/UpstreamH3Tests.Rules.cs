@@ -594,8 +594,9 @@ public sealed unsafe partial class UpstreamH3Tests
 
     /// <summary>
     /// The server's SETTINGS_MAX_FIELD_SECTION_SIZE (RFC 9114 4.2.2): a head past it is not sent - the request fails with
-    /// HEAD_TOO_LARGE, nothing reaching the origin -, one within it goes; and a head of 20 KB, past a pool block's room,
-    /// travels whole when the server sets no limit.
+    /// PEER_FIELD_LIMIT, nothing reaching the origin -, one within it goes; and a head of 20 KB, past a pool block's room,
+    /// travels whole when the server sets no limit. (C5) The next connection begins without one (7.2.4.2), so the same head goes before its
+    /// own SETTINGS come. httpasm_upstream_field_limit tells what a server said last: nothing, once those named none.
     /// </summary>
     [Fact]
     [Requirement("RFC9114-4.2.2-2")]
@@ -610,12 +611,30 @@ public sealed unsafe partial class UpstreamH3Tests
             Assert.Equal(0, Get(engine, upstream).Error);                       // the SETTINGS came with its answer at the latest
             H2Call big = engine.Send(upstream, "GET", "/big", fields: [("x-big", new string('b', 1000))]);
             big.Wait();
-            Assert.Equal(-(Rule + (int)ParseError.HeadTooLarge), big.Error);
+            Assert.Equal(-(Rule + (int)ParseError.PeerFieldLimit), big.Error);
             H2Call fits = engine.Send(upstream, "GET", "/fits", fields: [("x-big", new string('b', 700))]);
             fits.Wait();
             Assert.Equal((0, "700"), (fits.Error, fits.BodyText));
             Assert.DoesNotContain(origin.Peers()[0].Requests, r => r.Path == "/big");
+            Assert.Equal(1000UL, Native.UpstreamFieldLimit(upstream, 0));
+            origin.Do(peer =>
+            {
+                origin.Settings = null;                                         // (the second connection's are told below)
+                peer.Connection.Close(H3Codes.NoError, application: true);
+            });
+            Assert.True(SpinWait.SpinUntil(() => Native.UpstreamInUse(upstream) == 0, 10_000), "the connection was kept");
+            Assert.Equal((0, "1000"), Sized(engine, upstream, 1000));           // over the second connection, whose server says nothing yet
+            Assert.Equal(1000UL, Native.UpstreamFieldLimit(upstream, 0));
+            origin.Do(peer => peer.Tell(RawH3Origin.NoSettings), 2);
+            Assert.True(SpinWait.SpinUntil(() => Native.UpstreamFieldLimit(upstream, 0) == ulong.MaxValue, 10_000), "the SETTINGS were not heard");
         });
+        static (int Error, string Body) Sized(H2Engine engine, nint upstream, int octets)
+        {
+            H2Call call = engine.Send(upstream, "GET", "/sized", fields: [("x-big", new string('b', octets))]);
+            call.Wait();
+            return (call.Error, call.BodyText);
+        }
+
         using var open = new RawH3Origin((peer, request) => peer.Answer(request.Stream, Encoding.ASCII.GetBytes($"{request.Field("x-big")?.Length}")));
         Against(open, upstream =>
         {
@@ -786,7 +805,7 @@ public sealed unsafe partial class UpstreamH3Tests
     }
 
     /// <summary>A server that allows no stream at first is not asked for one over another connection: its requests wait, though the
-    /// flag is there.</summary>
+    /// flag is there, those that came during its handshake and, (C5) for which each had dialled one more, those that come behind it.</summary>
     [Fact]
     public void DialsNoOtherWhereNoStreamIsAllowed()
     {
@@ -795,8 +814,9 @@ public sealed unsafe partial class UpstreamH3Tests
         Against(origin, upstream =>
         {
             using var engine = new H2Engine();
-            H2Call[] calls = [.. Enumerable.Range(0, 3).Select(i => engine.Send(upstream, "GET", $"/{i}"))];
+            H2Call first = engine.Send(upstream, "GET", "/0");
             Until(() => origin.Peers() is [{ Control: not null }, ..], "the handshake");
+            H2Call[] calls = [first, .. Enumerable.Range(1, 2).Select(i => engine.Send(upstream, "GET", $"/{i}"))];
             Pause.AtLeast(150);
             Assert.Single(origin.Peers());
             foreach (H2Call call in calls)

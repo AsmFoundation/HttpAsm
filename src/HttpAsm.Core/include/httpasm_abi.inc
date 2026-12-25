@@ -141,6 +141,8 @@ HTTPASM_ERROR_QPACK_DECODER_STREAM  equ 40  ; a decoder instruction refused: QPA
 HTTPASM_ERROR_QPACK_LIMIT           equ 41  ; init: a capacity or blocked count past the maximum, or memory too small; an undrained queue
 HTTPASM_ERROR_QPACK_TOO_LARGE       equ 42  ; a field section holds an integer past 62 bits, or is 2 GiB or more: a stream error
                                             ; QPACK_DECOMPRESSION_FAILED (RFC 9204 7.4), the table intact
+; (M5's client, C5) A request that was not sent, for its server had said that it takes none so large.
+HTTPASM_ERROR_PEER_FIELD_LIMIT      equ 43  ; its fields come to more than SETTINGS_MAX_HEADER_LIST_SIZE, over HTTP/3 _MAX_FIELD_SECTION_SIZE
 ; (M5's client, C5) HTTP authentication: why no answer was made, or what a server failed to prove.
 HTTPASM_ERROR_AUTH_CHALLENGE        equ 60  ; no Digest challenge that can be answered
 HTTPASM_ERROR_AUTH_USER             equ 61  ; a user name with a colon or a control character

@@ -80,7 +80,6 @@ Going back is the same line again. Only a program with a store of cookies of its
 | A request of version 1.0 | Goes as one of 1.1 |
 | A content of your own that still writes when its answer has ended, over HTTP/2 or HTTP/3 | Ends with the answer: its token is cancelled, and its next write throws `ObjectDisposedException`. .NET's handler sends it to its end |
 | `TransferEncodingChunked = true` on a content that knows its length | Goes in chunks, but for the `Blocking` engine, which sends its `Content-Length` |
-| A request whose head is larger than an HTTP/2 server says it takes | Is sent all the same. A server may close the connection for it, as Kestrel does, and then every request on it fails. .NET's handler fails that one request alone, as this one does over HTTP/3 |
 | `RequestHeaderEncodingSelector`, `ResponseHeaderEncodingSelector` | Without them .NET's handler sends ASCII and reads Latin-1, and so does this one |
 | `MaxResponseHeadersLength` | A head may have 64 KiB, .NET's default, and 128 fields, over HTTP/2 and HTTP/3 255 |
 | A request over HTTP/2 or HTTP/3 with more than 250 fields, or with more than 64 KiB of names alone | Fails (`ConfigurationLimitExceeded`), and nothing is sent. Over HTTP/1.1 it goes |

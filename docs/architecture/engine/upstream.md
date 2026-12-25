@@ -84,6 +84,12 @@ and whose it was, one number added to the other:
 The codes that say what a caller may do have errors of their own, below: that nothing was done, and that the request is wanted over
 HTTP/1.1.
 
+**A server's limit for a request's fields is kept** (HTTP/2's SETTINGS_MAX_HEADER_LIST_SIZE, HTTP/3's SETTINGS_MAX_FIELD_SECTION_SIZE).
+One past it fails alone, with `HTTPASM_ERROR_PEER_FIELD_LIMIT` and nothing sent, for a server that holds to its limit may end the
+connection, and every other request on it. The first requests on a connection leave before its server has said anything: over HTTP/2
+they go by what the member's last connection heard, over HTTP/3 those in early data by what came with their session.
+`httpasm_upstream_field_limit` tells the number.
+
 Three bounds hold against a server that never comes to an answer:
 
 - **Its word that it did not take a request counts three times.** The fourth ends the request with `-EAGAIN`: it may

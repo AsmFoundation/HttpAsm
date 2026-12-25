@@ -13706,6 +13706,22 @@ HTTP/3, whose limit is in the handshake.
 has a budget against such clients; its client had none. It ends the connection now (ENHANCE_YOUR_CALM) once a thousand were written behind one that cannot leave. The first form counted those written since the output was last empty, and was wrong: a
 long upload keeps the output from ever being empty, and gRPC's servers ping at each round trip of one to find their window, so an upload of minutes would have ended as a flood. `CountsNoAcknowledgmentThatLeft` holds that.
 
+*A request that is larger than its server takes.* `SETTINGS_MAX_HEADER_LIST_SIZE` is advisory (RFC 9113 10.5.1), and the library noted it and passed it over. A server that holds to it may end the connection for a request past it: `scout` saw a
+slow neighbour's request end with the large one. Now such a request fails alone, before an octet of it goes, as over HTTP/3 since C4 and with .NET's handler.
+
+- **An error of its own** (`HTTPASM_ERROR_PEER_FIELD_LIMIT`), over HTTP/3 as well: `HEAD_TOO_LARGE` is what `done()` hears of an answer, and nobody could tell the two apart. The number that a program's owner needs is asked for
+  (`httpasm_upstream_field_limit`), for it has up to 62 bits.
+- **It is kept for the member's next HTTP/2 connection,** one for all workers: the first requests leave before a server's SETTINGS are there. .NET's pool keeps it too, and for good; here a server that names none any more ends it with its
+  first SETTINGS. HTTP/3's begins with the defaults, as RFC 9114 7.2.4.2 has it for a connection without early data, and goes by a remembered limit in early data alone, by the session's (C4e). The first form remembered it for both, as .NET's
+  handler does, and two of C4e's tests refused it: a request that the server would have taken failed for the word of a connection that was gone.
+- *Weighed:* a request past a limit that is only remembered, held back until the server's own word comes. It would be right where a server has raised its limit since, and that is known a moment later anyway; it costs a request that
+  waits in a state of its own.
+- *What it costs:* one compare a request; where a server names a limit, a walk over the request's fields.
+
+*A server that allows no stream yet* - HTTP/3's may say so in its handshake - would answer a second connection likewise, so what waits for it waits (C4d). That was asked of what waited as the connection opened, and not of what came behind:
+each such request dialled one more, up to the limit. And it was asked by whether a stream was open, so a server that served some and then took no more was taken for one of these, and whoever waited there was left to its timeout. The
+question is whether it ever gave one (`uh2.next_id`).
+
 *A body disposed under its read* is an `IOException` in the handler, as with .NET's over every protocol, and was an `ObjectDisposedException`: whoever reads in a loop and disposes elsewhere to stop it has a catch for the first.
 
 *What .NET's handler does otherwise,* found by the random scenarios; none of it is taken over, and the guide has the ones that a program can notice:

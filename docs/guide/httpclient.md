@@ -491,6 +491,7 @@ exception's message names the library's own code.
 | The server closed its connection in the middle of NTLM or Negotiate, or did not prove who it is itself | `HttpRequestException`: `UserAuthenticationError` | - |
 | The connection ended before the answer did | `HttpRequestException`: `ResponseEnded` | `HttpIOException` |
 | What came is no HTTP, or has [a form that is refused](httpclient-moving.md#messages) | `HttpRequestException`: `InvalidResponse` | `HttpIOException` |
+| The request's header fields come to more than an HTTP/2 or HTTP/3 server says that it takes. Nothing was sent, and the message has the number | `HttpRequestException` | - |
 | A head of more than 64 KiB or 128 fields (255 over HTTP/2 and HTTP/3), or 64 KiB of interim answers (1xx) | `HttpRequestException`: `ConfigurationLimitExceeded` | - |
 | Over HTTP/2 or HTTP/3 the server broke the request off, or ended the connection, by an error code; or it broke a rule itself | `HttpRequestException`: `HttpProtocolError` | `HttpProtocolException`, the code in its `ErrorCode` |
 | The server said four times that it did not take the request | `HttpRequestException`: `HttpProtocolError` | `HttpProtocolException`: `REFUSED_STREAM` (7) or `H3_REQUEST_REJECTED` (0x10b) |

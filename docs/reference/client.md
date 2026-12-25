@@ -147,7 +147,7 @@ int httpasm_client_cancel(httpasm_client *client);
  * (httpasm_h3_response), DATA within its content-length (none for HEAD, 204, 304), trailers kept
  * apart (response->trailers). The request is held to HTTP/1.1's writer's field rules, to
  * HTTP/3's request rules (httpasm_h3_request: an https request needs an authority) and to the
- * server's SETTINGS_MAX_FIELD_SECTION_SIZE (HTTPASM_ERROR_HEAD_TOO_LARGE): refused,
+ * server's SETTINGS_MAX_FIELD_SECTION_SIZE (HTTPASM_ERROR_PEER_FIELD_LIMIT): refused,
  * -(HTTPASM_ERROR_RULE + rule), nothing sent. A malformed response - its head's rule, DATA past or
  * short of content-length or where none may come (HTTPASM_ERROR_CONTENT_LENGTH), a section past
  * 64 KiB (the interim ones' together too), 128 fields or QPACK's integers - fails the request alone,

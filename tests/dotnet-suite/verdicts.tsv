@@ -9,7 +9,6 @@ InitialHttp2StreamWindowSize	later	InitialHttp2StreamWindowSize
 InitialHttp2MaxConcurrentStreams_Limits	later	InitialHttp2MaxConcurrentStreams
 MaxResponseHeadersLength_Http.*_ThrowsException	later	MaxResponseHeadersLength, whose value the exception names
 PostAsync_ManyDifferentRequestHeaders_SentCorrectly	later	a request's own options in Connection
-ServerAdvertisedMaxHeaderListSize_IsHonoredByClient	later	a request whose head is larger than the server's SETTINGS_MAX_HEADER_LIST_SIZE is not held back
 PostScenarioTest\.Post(RewindableContentUsingAuth_NoPreAuthenticate|NonRewindableContentUsingAuth_PreAuthenticate)_Success	later	TransferEncodingChunked = true on a content that knows its length, which goes with its Content-Length	Expected: True Actual: +False
 InvalidCharactersInResponseHeader_ReplacedWithSpaces|SendAsync_ResponseHeaderWithDangerous	departure	an answer with CR, LF or NUL inside a field's value is refused; .NET's handler puts spaces in their place (RFC 9110, 5.5, allows both)
 SendAsync_RequestWithLatin1HeaderValue_Succeeds	departure	a control character in a request's field or cookie is refused (RFC 9110, 5.5); .NET's handler sends all but CR, LF and NUL

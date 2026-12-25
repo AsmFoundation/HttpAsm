@@ -197,6 +197,14 @@ ha_uh2_take:
     jz      .attach
     test    eax, UH2F_LATE
     jnz     .next                           ; (C4c) HTTP/3 in the background: no request waits for it
+    ; (C5) A server that allows no stream at all yet, as one of HTTP/3's may say in its handshake, would answer another connection likewise:
+    ; what comes waits here until it allows some, as what came during the dial does (uh2_spread). One that gave streams and has none left is
+    ; full like any other.
+    cmp     dword [rbp + uh2.max_streams], 0
+    jne     .is_full
+    cmp     dword [rbp + uh2.next_id], 1
+    je      .attach
+.is_full:
     test    r12, r12
     jz      .shorter
     mov     rcx, [r12 + UPX + upx.h2]
@@ -534,7 +542,10 @@ uh2_create:
     mov     dword [r12 + uh2.max_streams], 0xFFFFFFFF   ; no limit until the server sets one (6.5.2)
     mov     dword [r12 + uh2.peer_window], H2_DEFAULT_WINDOW
     mov     dword [r12 + uh2.peer_frame], H2_MIN_FRAME_SIZE
-    mov     dword [r12 + uh2.peer_list], 0xFFFFFFFF
+    call    ha_uh2_limit_at                 ; (C5) the first requests leave before this server's own word: the last one's holds for them
+    mov     rax, [rax]
+    not     rax
+    mov     [r12 + uh2.peer_list], eax      ; (nothing said: all ones, no limit)
     mov     qword [r12 + uh2.send_window], H2_DEFAULT_WINDOW
     mov     qword [r12 + uh2.recv_window], H2_DEFAULT_WINDOW
     call    uh2_settings_taken              ; (C4a) the keep-alive and the ping, the upstream's
@@ -569,6 +580,26 @@ uh2_create:
     pop     r12
     pop     rbx
     ret
+
+; -----------------------------------------------------------------------------
+; ha_uh2_limit_at: (C5) where the upstream keeps what a connection's member said of the size of a request's fields, in the protocol that the
+;   connection speaks (upstream.field_limits).
+;   In: rbx = conn (its pool and member set), r12 = its block (uh2.flags' UH2F_H3 set). Out: rax = the place. A leaf: clobbers rcx, rdx.
+; -----------------------------------------------------------------------------
+global ha_uh2_limit_at:function hidden (ha_uh2_limit_at.end - ha_uh2_limit_at)
+align 16
+ha_uh2_limit_at:
+    mov     rdx, [rbx + UPX + upx.pool]
+    mov     rdx, [rdx + upool.upstream]
+    mov     rdx, [rdx + upstream.field_limits]
+    mov     ecx, [rbx + UPX + upx.member]
+    xor     eax, eax
+    test    dword [r12 + uh2.flags], UH2F_H3
+    setnz   al
+    lea     rax, [rax + rcx * 2]            ; two a member: HTTP/2's, HTTP/3's
+    lea     rax, [rdx + rax * 8]
+    ret
+.end:
 
 ; -----------------------------------------------------------------------------
 ; uh2_settings_taken: (C4a) a new connection takes the upstream's keep-alive and ping into its block (uh2.keep_ms,
@@ -1103,8 +1134,13 @@ uh2_spread:
     jz      .over                           ; every one is a stream
     test    dword [r12 + uh2.flags], UH2F_SETTINGS_SEEN | UH2F_H3
     jz      .over
-    cmp     dword [r12 + uh2.active], 0
+    ; (C5: asked by whether it ever gave a stream, not by whether one is open. A server that served some and then takes no more - its limit
+    ; lowered to 0, or over HTTP/3 never raised again - left whoever waited here without another connection until their windows passed.)
+    cmp     dword [r12 + uh2.max_streams], 0
+    jne     .gives
+    cmp     dword [r12 + uh2.next_id], 1
     je      .out
+.gives:
     mov     r14, [rbx + UPX + upx.pool]
     mov     rdi, r14
     mov     esi, [rbx + UPX + upx.member]
@@ -2010,8 +2046,10 @@ uh2_pseudo:
 ;   back (each moves 9 octets further per piece before it), so no octet is overwritten before it moved.
 ;   (C5) A request's credentials are in the block as they are, never indexed (RFC 7541 7.1.3): the output is marked up to the block's end
 ;   (uh2.secret), to be wiped there once it left.
+;   (C5) A list past the server's SETTINGS_MAX_HEADER_LIST_SIZE is not sent. The setting is advisory (RFC 9113 10.5.1), and until 2026-12-25 it was
+;   passed over: a server that holds to it may end the connection for such a request, and every other request on it ended with it.
 ;   In: rbx = conn, r12 = uh2, rdi = usend, esi = the list's records, r8d = H2_FLAG_END_STREAM or 0.
-;   Out: eax = 0, or -ENOMEM (nothing written, no id taken). Clobbers the caller-saved registers. Keeps rbx, rbp,
+;   Out: eax = 0, or with nothing written and no id taken: -ENOMEM, -(HTTPASM_ERROR_RULE + PEER_FIELD_LIMIT). Clobbers the caller-saved registers. Keeps rbx, rbp,
 ;   r12-r15.
 ; -----------------------------------------------------------------------------
 HO_COUNT    equ 0       ; the list's records
@@ -2021,8 +2059,24 @@ HO_FRAME    equ 24      ; four pushes + 24: aligned for the calls
 align 16
 uh2_headers_out:
     test    dword [r12 + uh2.flags], UH2F_H3
-    jnz     ha_uh3_headers                  ; (C4a: a tail call, the same contract; it may refuse a head past the server's
-                                            ; limit too)
+    jnz     ha_uh3_headers                  ; (C4a: a tail call, the same contract)
+    mov     r9d, [r12 + uh2.peer_list]
+    cmp     r9d, -1
+    je      .within
+    mov     rdx, [rbx + conn.fields]
+    mov     ecx, esi
+    xor     eax, eax
+.field:
+    mov     r10d, [rdx + httpasm_field.name_length]
+    add     rax, r10
+    mov     r10d, [rdx + httpasm_field.value_length]
+    lea     rax, [rax + r10 + 32]           ; as the setting counts (6.5.2)
+    add     rdx, httpasm_field_size
+    dec     ecx
+    jnz     .field                          ; (never empty: :method is always there)
+    cmp     rax, r9
+    ja      .past_limit
+.within:
     push    rbp
     push    r13
     push    r14
@@ -2156,6 +2210,9 @@ uh2_headers_out:
     pop     r14
     pop     r13
     pop     rbp
+    ret
+.past_limit:
+    mov     eax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_PEER_FIELD_LIMIT)
     ret
 
 ; -----------------------------------------------------------------------------
@@ -3818,8 +3875,8 @@ uh2_rst:
 ;   our encoder's table from its next block on; ENABLE_PUSH other than 0 is a PROTOCOL_ERROR from a server;
 ;   MAX_CONCURRENT_STREAMS limits the streams we open; INITIAL_WINDOW_SIZE moves every open stream's send window by the
 ;   change (6.9.2: below 0 allowed; past 2^31 - 1, like the value itself, FLOW_CONTROL_ERROR); MAX_FRAME_SIZE outside
-;   2^14 .. 2^24 - 1 is a PROTOCOL_ERROR, else our frames' largest payload; MAX_HEADER_LIST_SIZE is recorded; others
-;   are ignored. (C5) The first ends the time in which a hundred streams are all: with no word of streams in it there is no limit, and what
+;   2^14 .. 2^24 - 1 is a PROTOCOL_ERROR, else our frames' largest payload; MAX_HEADER_LIST_SIZE bounds a request's fields
+;   (uh2_headers_out), here and at the beginning of the member's next connection; others are ignored. (C5) The first ends the time in which a hundred streams are all: with no word of streams in it there is no limit, and what
 ;   it leaves waiting is spread (UH2F_SPREADS). Then the ACK (6.5.3; one too many: uh2_count_ack). The pump at the turn's end uses what opened.
 ; -----------------------------------------------------------------------------
 align 16
@@ -3839,6 +3896,7 @@ uh2_settings:
     jnz     .setting
     or      dword [r12 + uh2.flags], UH2F_SETTINGS_SEEN | UH2F_SPREADS
     mov     dword [r12 + uh2.max_streams], 0xFFFFFFFF
+    mov     dword [r12 + uh2.peer_list], 0xFFFFFFFF ; (an earlier connection's word ends here)
 .setting:
     cmp     r14d, 6
     jb      .applied
@@ -3897,6 +3955,17 @@ uh2_settings:
     mov     [r12 + uh2.peer_frame], edx
     jmp     .setting
 .applied:
+    ; (C5) What it says of the size of a request's fields the next connection begins with. (Compared first: the workers share the line.)
+    call    ha_uh2_limit_at
+    mov     ecx, [r12 + uh2.peer_list]
+    xor     edx, edx
+    cmp     ecx, -1
+    not     rcx                             ; (no flag changes)
+    cmove   rcx, rdx                        ; no limit: 0
+    cmp     [rax], rcx
+    je      .remembered
+    mov     [rax], rcx
+.remembered:
     call    uh2_count_ack
     test    eax, eax
     jnz     .calm

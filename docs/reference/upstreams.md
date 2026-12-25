@@ -2,7 +2,7 @@
 
 Upstreams (phase G): an asynchronous HTTP client inside the server's own workers, over HTTP/1.1, HTTP/2 and HTTP/3 as each member speaks it, in the clear or over TLS, straight or through a proxy. A handler sends its exchange's request to an upstream (httpasm\_exchange\_send) and returns; the worker that read the request drives the upstream connection in its own loop and, when the answer is whole, calls the caller's done() on that same worker, where httpasm\_exchange\_respond answers the exchange at once: no other thread, no post, no wake. Any other thread posts its request (httpasm\_upstream\_post and what follows it), and a worker sends it the same way. Connections to each member are kept alive and reused per worker; a member whose dial fails rests, and requests go to the others. Linux, like the server.
 
-**In this section:** [`httpasm_upstream`](#httpasm_upstream) · [`httpasm_upstream_policy`](#httpasm_upstream_policy) · [`httpasm_upstream_member_flags`](#httpasm_upstream_member_flags) · [`httpasm_upstream_flags`](#httpasm_upstream_flags) · [`httpasm_upstream_member`](#httpasm_upstream_member) · [`httpasm_upstream_alternative_fn`](#httpasm_upstream_alternative_fn) · [`httpasm_upstream_proxy_kind`](#httpasm_upstream_proxy_kind) · [`httpasm_upstream_tunnel_fn`](#httpasm_upstream_tunnel_fn) · [`httpasm_upstream_proxy`](#httpasm_upstream_proxy) · [`httpasm_upstream_options`](#httpasm_upstream_options) · [`httpasm_upstream_create`](#httpasm_upstream_create) · [`httpasm_upstream_destroy`](#httpasm_upstream_destroy) · [`httpasm_upstream_in_use`](#httpasm_upstream_in_use) · [`httpasm_upstream_retire`](#httpasm_upstream_retire) · [`httpasm_upstream_alternative`](#httpasm_upstream_alternative) · [`httpasm_upstream_network_changed`](#httpasm_upstream_network_changed) · [`httpasm_upstream_unpin`](#httpasm_upstream_unpin) · [`httpasm_upstream_unpin_close`](#httpasm_upstream_unpin_close) · [`httpasm_upstream_end_point`](#httpasm_upstream_end_point) · [`httpasm_upstream_tunnel_authorize`](#httpasm_upstream_tunnel_authorize) · [`httpasm_upstream_done`](#httpasm_upstream_done) · [`httpasm_exchange_send`](#httpasm_exchange_send) · [`httpasm_upstream_post`](#httpasm_upstream_post) · [`httpasm_upstream_post_borrowed`](#httpasm_upstream_post_borrowed) · [`httpasm_upstream_cancel`](#httpasm_upstream_cancel) · [`httpasm_upstream_stream`](#httpasm_upstream_stream) · [`httpasm_upstream_head`](#httpasm_upstream_head) · [`httpasm_upstream_body`](#httpasm_upstream_body) · [`httpasm_upstream_trailers`](#httpasm_upstream_trailers) · [`httpasm_upstream_post_streamed`](#httpasm_upstream_post_streamed) · [`httpasm_upstream_resume`](#httpasm_upstream_resume) · [`httpasm_upstream_read`](#httpasm_upstream_read) · [`httpasm_upstream_drain`](#httpasm_upstream_drain) · [`httpasm_upstream_piece`](#httpasm_upstream_piece) · [`httpasm_upstream_sent`](#httpasm_upstream_sent) · [`httpasm_upstream_post_upload`](#httpasm_upstream_post_upload) · [`httpasm_upstream_send`](#httpasm_upstream_send)
+**In this section:** [`httpasm_upstream`](#httpasm_upstream) · [`httpasm_upstream_policy`](#httpasm_upstream_policy) · [`httpasm_upstream_member_flags`](#httpasm_upstream_member_flags) · [`httpasm_upstream_flags`](#httpasm_upstream_flags) · [`httpasm_upstream_member`](#httpasm_upstream_member) · [`httpasm_upstream_alternative_fn`](#httpasm_upstream_alternative_fn) · [`httpasm_upstream_proxy_kind`](#httpasm_upstream_proxy_kind) · [`httpasm_upstream_tunnel_fn`](#httpasm_upstream_tunnel_fn) · [`httpasm_upstream_proxy`](#httpasm_upstream_proxy) · [`httpasm_upstream_options`](#httpasm_upstream_options) · [`httpasm_upstream_create`](#httpasm_upstream_create) · [`httpasm_upstream_destroy`](#httpasm_upstream_destroy) · [`httpasm_upstream_in_use`](#httpasm_upstream_in_use) · [`httpasm_upstream_retire`](#httpasm_upstream_retire) · [`httpasm_upstream_field_limit`](#httpasm_upstream_field_limit) · [`httpasm_upstream_alternative`](#httpasm_upstream_alternative) · [`httpasm_upstream_network_changed`](#httpasm_upstream_network_changed) · [`httpasm_upstream_unpin`](#httpasm_upstream_unpin) · [`httpasm_upstream_unpin_close`](#httpasm_upstream_unpin_close) · [`httpasm_upstream_end_point`](#httpasm_upstream_end_point) · [`httpasm_upstream_tunnel_authorize`](#httpasm_upstream_tunnel_authorize) · [`httpasm_upstream_done`](#httpasm_upstream_done) · [`httpasm_exchange_send`](#httpasm_exchange_send) · [`httpasm_upstream_post`](#httpasm_upstream_post) · [`httpasm_upstream_post_borrowed`](#httpasm_upstream_post_borrowed) · [`httpasm_upstream_cancel`](#httpasm_upstream_cancel) · [`httpasm_upstream_stream`](#httpasm_upstream_stream) · [`httpasm_upstream_head`](#httpasm_upstream_head) · [`httpasm_upstream_body`](#httpasm_upstream_body) · [`httpasm_upstream_trailers`](#httpasm_upstream_trailers) · [`httpasm_upstream_post_streamed`](#httpasm_upstream_post_streamed) · [`httpasm_upstream_resume`](#httpasm_upstream_resume) · [`httpasm_upstream_read`](#httpasm_upstream_read) · [`httpasm_upstream_drain`](#httpasm_upstream_drain) · [`httpasm_upstream_piece`](#httpasm_upstream_piece) · [`httpasm_upstream_sent`](#httpasm_upstream_sent) · [`httpasm_upstream_post_upload`](#httpasm_upstream_post_upload) · [`httpasm_upstream_send`](#httpasm_upstream_send)
 
 > [!NOTE]
 > The declarations and their comments below are `httpasm.h`'s own. A label such as `(M4 step 6a)` names the
@@ -561,6 +561,21 @@ int httpasm_upstream_in_use(const httpasm_upstream *upstream);
 int httpasm_upstream_retire(httpasm_server *server, httpasm_upstream *upstream);
 ```
 
+<a id="httpasm_upstream_field_limit"></a>
+
+### `httpasm_upstream_field_limit`
+
+```c
+/* (M5's client, C5) How large a request's head a member's server takes, as the last connection to it heard: HTTP/2's
+ * SETTINGS_MAX_HEADER_LIST_SIZE or HTTP/3's SETTINGS_MAX_FIELD_SECTION_SIZE, of a member that speaks both the smaller one, in the octets
+ * that the two protocols count: each field's name and value and 32 more, the pseudo-fields' too. UINT64_MAX: no server said so yet,
+ * or the last one named no limit; so for NULL, and for a member that the upstream does not have. A request past it ends with
+ * -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_PEER_FIELD_LIMIT), and this is the number to tell whoever wrote it. Over HTTP/2 the first
+ * requests on a new connection go by it too, for they leave before that server's own word comes; over HTTP/3 those in early data do, by
+ * what came with their session (RFC 9114 7.2.4.2). From any thread, while the caller holds its reference. */
+uint64_t httpasm_upstream_field_limit(const httpasm_upstream *upstream, uint32_t member);
+```
+
 <a id="httpasm_upstream_alternative"></a>
 
 ### `httpasm_upstream_alternative`
@@ -709,6 +724,9 @@ int httpasm_upstream_tunnel_authorize(httpasm_server *server, uint64_t tunnel, c
  *   -(HTTPASM_ERROR_PROXY + ...)  (M5's client, C5) the way through a proxy failed: the request may go another way
  *   -(HTTPASM_ERROR_RULE + a rule's HTTPASM_ERROR_*)  an invalid answer (its framing, its head, an interim 101, more
  *                  than 64 KiB of 1xx before it: HTTPASM_ERROR_HEAD_TOO_LARGE)
+ *   -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_PEER_FIELD_LIMIT)  (M5's client, C5) over HTTP/2 or HTTP/3: the request's fields come to
+ *                  more than the server takes (httpasm_upstream_field_limit says how much that is): nothing was sent, and
+ *                  the connection serves the others
  *   -EAGAIN        (M5's client, C5) every server it went to over HTTP/2 or HTTP/3 said that it had not processed it, the
  *                  first and three more, or until try_duration_ms passed: it may safely be sent again, whatever its method
  *   -HTTPASM_ERROR_HTTP11_REQUIRED (M5's client, C5) the server wants the request over HTTP/1.1

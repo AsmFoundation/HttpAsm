@@ -1,7 +1,7 @@
 # Reference
 
 The C ABI of `libhttpasm.so`, section by section, as `httpasm.h` declares it: every function, structure and callback
-with its contract - what it takes, what it returns, what it refuses, its footguns - in the header's own words. 562 functions and 160 types in 65 sections.
+with its contract - what it takes, what it returns, what it refuses, its footguns - in the header's own words. 563 functions and 160 types in 65 sections.
 
 > [!NOTE]
 > **Not released yet.** The ABI's version is 0 (`httpasm_abi_version`), and nothing is promised before the first
@@ -51,7 +51,7 @@ with its contract - what it takes, what it returns, what it refuses, its footgun
 | [The server](server.md) | 19 functions, 6 types |
 | [The client](client.md) | 14 functions, 2 types |
 | [SOCKS](socks.md) | 2 functions, 1 type |
-| [Upstreams](upstreams.md) | 21 functions, 16 types |
+| [Upstreams](upstreams.md) | 22 functions, 16 types |
 | [The proxy](proxy.md) | 5 functions, 5 types |
 
 ## QUIC

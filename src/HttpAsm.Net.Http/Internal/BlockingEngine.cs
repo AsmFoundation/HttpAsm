@@ -865,6 +865,16 @@ internal static class Errors
         return new HttpRequestException(kind, text, CauseOf(kind, code, text, carried));
     }
 
+    /// <summary>
+    /// (C5) What a program catches for a request that was not sent because its header fields come to more than its server says that it takes (HTTP/2's SETTINGS_MAX_HEADER_LIST_SIZE, HTTP/3's SETTINGS_MAX_FIELD_SECTION_SIZE). It is
+    /// the request's fault and nobody else's, so it has no kind, as with .NET's handler, and the message has the number: whoever wrote the request has to know how much is too much.
+    /// </summary>
+    /// <param name="where">Where the request went.</param>
+    /// <param name="limit">The server's limit; <see cref="ulong.MaxValue"/> where another connection's server has meanwhile said that it has none.</param>
+    /// <returns>The exception, not thrown yet.</returns>
+    internal static HttpRequestException TooLargeFor(string where, ulong limit) =>
+        new($"HttpAsm's client engine refused the request {where}: its header fields are too large together. This server takes {(limit == ulong.MaxValue ? "fewer" : limit)} octets, each field's name and value and 32 more counted for it.");
+
     /// <summary>What .NET's handler has inside the exception of a request that failed so: a program that looks there for the socket's word, or for TLS's, finds it over either handler.</summary>
     /// <param name="kind">The kind of failure.</param>
     /// <param name="code">The library's negative code, the way through a proxy taken off it.</param>

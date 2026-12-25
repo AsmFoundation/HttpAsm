@@ -190,6 +190,11 @@ typedef struct httpasm_request {
                                                    to decode, the stream's error
                                                    QPACK_DECOMPRESSION_FAILED (RFC 9204 7.4) -
                                                    the table untouched */
+/* (M5's client, C5) A request that was not sent. */
+#define HTTPASM_ERROR_PEER_FIELD_LIMIT      43  /* its fields come to more than its server said that it
+                                                   takes (HTTP/2's SETTINGS_MAX_HEADER_LIST_SIZE,
+                                                   HTTP/3's SETTINGS_MAX_FIELD_SECTION_SIZE; an
+                                                   upstream's: httpasm_upstream_field_limit) */
 /* (M5's client, C5) HTTP authentication: why no answer to a challenge was made, or what a server
  * failed to prove. */
 #define HTTPASM_ERROR_AUTH_CHALLENGE        60  /* no Digest challenge that can be answered: another
@@ -9217,7 +9222,7 @@ int httpasm_client_cancel(httpasm_client *client);
  * (httpasm_h3_response), DATA within its content-length (none for HEAD, 204, 304), trailers kept
  * apart (response->trailers). The request is held to HTTP/1.1's writer's field rules, to
  * HTTP/3's request rules (httpasm_h3_request: an https request needs an authority) and to the
- * server's SETTINGS_MAX_FIELD_SECTION_SIZE (HTTPASM_ERROR_HEAD_TOO_LARGE): refused,
+ * server's SETTINGS_MAX_FIELD_SECTION_SIZE (HTTPASM_ERROR_PEER_FIELD_LIMIT): refused,
  * -(HTTPASM_ERROR_RULE + rule), nothing sent. A malformed response - its head's rule, DATA past or
  * short of content-length or where none may come (HTTPASM_ERROR_CONTENT_LENGTH), a section past
  * 64 KiB (the interim ones' together too), 128 fields or QPACK's integers - fails the request alone,
@@ -10624,6 +10629,15 @@ int httpasm_upstream_in_use(const httpasm_upstream *upstream);
  * 0, or -EINVAL for a NULL upstream. */
 int httpasm_upstream_retire(httpasm_server *server, httpasm_upstream *upstream);
 
+/* (M5's client, C5) How large a request's head a member's server takes, as the last connection to it heard: HTTP/2's
+ * SETTINGS_MAX_HEADER_LIST_SIZE or HTTP/3's SETTINGS_MAX_FIELD_SECTION_SIZE, of a member that speaks both the smaller one, in the octets
+ * that the two protocols count: each field's name and value and 32 more, the pseudo-fields' too. UINT64_MAX: no server said so yet,
+ * or the last one named no limit; so for NULL, and for a member that the upstream does not have. A request past it ends with
+ * -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_PEER_FIELD_LIMIT), and this is the number to tell whoever wrote it. Over HTTP/2 the first
+ * requests on a new connection go by it too, for they leave before that server's own word comes; over HTTP/3 those in early data do, by
+ * what came with their session (RFC 9114 7.2.4.2). From any thread, while the caller holds its reference. */
+uint64_t httpasm_upstream_field_limit(const httpasm_upstream *upstream, uint32_t member);
+
 /* (M5's client, C4c) Where a raced member's HTTP/3 is (RFC 7838), said by the caller: at address, for the
  * alternative's max_age (30 days at most), in place of the member's own address - what an answer's
  * Alt-Svc says by itself of the origin's own host - none named, or tls_options' identity, its server_name where that
@@ -10729,6 +10743,9 @@ int httpasm_upstream_tunnel_authorize(httpasm_server *server, uint64_t tunnel, c
  *   -(HTTPASM_ERROR_PROXY + ...)  (M5's client, C5) the way through a proxy failed: the request may go another way
  *   -(HTTPASM_ERROR_RULE + a rule's HTTPASM_ERROR_*)  an invalid answer (its framing, its head, an interim 101, more
  *                  than 64 KiB of 1xx before it: HTTPASM_ERROR_HEAD_TOO_LARGE)
+ *   -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_PEER_FIELD_LIMIT)  (M5's client, C5) over HTTP/2 or HTTP/3: the request's fields come to
+ *                  more than the server takes (httpasm_upstream_field_limit says how much that is): nothing was sent, and
+ *                  the connection serves the others
  *   -EAGAIN        (M5's client, C5) every server it went to over HTTP/2 or HTTP/3 said that it had not processed it, the
  *                  first and three more, or until try_duration_ms passed: it may safely be sent again, whatever its method
  *   -HTTPASM_ERROR_HTTP11_REQUIRED (M5's client, C5) the server wants the request over HTTP/1.1

@@ -1532,7 +1532,11 @@ struc upstream
                                 ; request came to a worker of a server that has several. Freed with the upstream
     .retired:           resd 1  ; (C5) 1: no connection of it is kept any more (httpasm_upstream_retire; pools.asm)
     .retired_pad:       resd 1
+    .field_limits:      resq 1  ; (C5) uint64_t[member_count][2], behind .down_until's in one block: how large a request's fields each member's
+                                ; server takes, by its last word over HTTP/2 and over HTTP/3, as the number's complement; 0: it named no
+                                ; limit. Any worker's to write and read, with plain 8-octet stores and loads (ha_uh2_limit_at)
 endstruc
+UP_LIMITS           equ 16      ; a member's octets there
 ; (C5) Of each worker, how many of an upstream's connections idle there that no post has gone for yet (idle.asm): an octet each, for a post looks at
 ; sixteen at once. Whole cache lines of their own: many threads write them, and beside them lies nothing that they only read.
 struc uidle
@@ -1914,7 +1918,8 @@ struc uh2
                                 ; connection's opening until its first SETTINGS)
     .peer_window:       resd 1  ; its SETTINGS_INITIAL_WINDOW_SIZE: a new stream's send window
     .peer_frame:        resd 1  ; its SETTINGS_MAX_FRAME_SIZE: our frames' largest payload
-    .peer_list:         resd 1  ; its SETTINGS_MAX_HEADER_LIST_SIZE (advisory: recorded)
+    .peer_list:         resd 1  ; its SETTINGS_MAX_HEADER_LIST_SIZE: no request's fields past it are sent (uh2_headers_out). (C5) Until its
+                                ; first SETTINGS what the last connection's server said (upstream.field_limits); -1: no limit
     .block_stream:      resd 1  ; the stream whose field block is being gathered (0: none)
     .block_flags:       resd 1  ; that block's HEADERS flags (END_STREAM)
     ; (C4a) What the upstream's settings say for this connection, so uh2_timer need not ask its protocol: HTTP/2's are
@@ -2414,6 +2419,7 @@ extern ha_idle_tell         ; (rdi = pool): its connections changed, or its requ
 ; uh2.asm's entries (HTTP/2 to an H2C member)
 extern ha_uh2_take          ; (rdi = pool, esi = member, rdx = usend) -> eax 0, or -errno with edx as ha_up_open's
 extern ha_uh2_connected     ; (rdi = conn): its dial ended well: the preface, the queued streams
+extern ha_uh2_limit_at      ; (rbx = conn, r12 = block) -> rax: (C5) where upstream.field_limits has its member's, in its protocol; a leaf
 extern ha_uh2_event         ; (rdi = conn, esi = events): US_H2's readiness
 extern ha_uh2_expire        ; (rdi = conn): its timer came (off the heap already)
 extern ha_uh2_fail          ; (rdi = conn, esi = error, edx = kind UF_*): up_fail's work for it

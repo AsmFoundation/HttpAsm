@@ -1415,6 +1415,9 @@ public enum ParseError
 
     /// <summary>QPACK: an integer past 62 bits, or a section of 2 GiB or more - one stream's error, the table intact.</summary>
     QpackTooLarge = 42,
+
+    /// <summary>(M5's client, C5) A request that was not sent: its fields come to more than its server said that it takes.</summary>
+    PeerFieldLimit = 43,
 }
 
 /// <summary>

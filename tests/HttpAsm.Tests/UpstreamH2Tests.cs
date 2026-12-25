@@ -3947,7 +3947,7 @@ public sealed unsafe class UpstreamH2Tests
     /// <summary>
     /// SETTINGS change what follows them (RFC 9113 6.5.2): HEADER_TABLE_SIZE 0 empties the encoder's table from its
     /// next block on (which then starts with the size update the origin's decoder reads), MAX_FRAME_SIZE 20,000 cuts a
-    /// large head at 20,000, ENABLE_PUSH 0 and MAX_HEADER_LIST_SIZE are taken and an unknown setting ignored.
+    /// large head at 20,000, ENABLE_PUSH 0 and a MAX_HEADER_LIST_SIZE that has room for it are taken and an unknown setting ignored.
     /// </summary>
     [Fact]
     public void AppliesTheServersSettings()
@@ -3961,7 +3961,7 @@ public sealed unsafe class UpstreamH2Tests
             peer.Handshake();
             H2Request warm = peer.Next();
             peer.Respond(warm.Stream, 200, "warm"u8.ToArray());
-            peer.SendSettings((1, 0), (2, 0), (5, 20000), (6, 1000), (0x55, 7));
+            peer.SendSettings((1, 0), (2, 0), (5, 20000), (6, 50_000), (0x55, 7));
             H2Frame ack = peer.ExpectFrame(H2Peer.Settings);
             Assert.Equal(H2Peer.Ack, ack.Flags);
             acknowledged.Set();
@@ -4861,6 +4861,140 @@ public sealed unsafe class UpstreamH2Tests
             call.Wait();
             Assert.Equal("started", call.BodyText);
             Assert.True(held, "the request went while the server allowed no stream");
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) A server that says how large a request's fields may be together (SETTINGS_MAX_HEADER_LIST_SIZE, 1,000 here) is sent none that are larger: that request fails alone with PEER_FIELD_LIMIT, nothing of it sent, and the answer
+    /// that another waits for over the same connection comes. One of just that size goes: a field's name and value count and 32 more, the pseudo-fields' too (RFC 9113 6.5.2). What a server said holds for the first requests on the next
+    /// connection as well, which leave before its own word; that one names no limit, and then the same request goes. httpasm_upstream_field_limit tells what holds.
+    /// </summary>
+    [Fact]
+    public void KeepsToTheServersFieldLimit()
+    {
+        Platform.RequireLinuxX64();
+        const int limit = 1000;
+        using var second = new ManualResetEventSlim();
+        using var said = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, index) =>
+        {
+            void Answer(H2Request request) => peer.Respond(request.Stream, 200, Encoding.ASCII.GetBytes($"{request.Fields.Sum(f => f.Name.Length + f.Value.Length + 32)}"));
+            if (index == 1)
+            {
+                peer.Handshake((6, limit));
+                Answer(peer.Next());
+                H2Request held = peer.Next();
+                Answer(peer.Next());                                        // (the one that is too large would come here)
+                Answer(held);
+                return;                                                     // and the connection ends
+            }
+
+            peer.ReadPreface();                                             // (no frame yet: H2Peer acknowledges the client's SETTINGS as it reads them, and that is no server's first word)
+            second.Set();
+            Assert.True(said.Wait(10_000), "the test never let the settings go");
+            peer.SendSettings();
+            Answer(peer.Next());
+            Answer(peer.Next());
+            peer.WaitForClose();
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port);
+        (int Error, string Body) Send(int octets)
+        {
+            H2Call call = engine.Send(upstream, "GET", "/", fields: octets < 0 ? [] : [("x-big", new string('b', octets))]);
+            call.Wait();
+            return (call.Error, call.BodyText);
+        }
+
+        try
+        {
+            Assert.Equal(ulong.MaxValue, Native.UpstreamFieldLimit(upstream, 0));
+            (int error, string bare) = Send(-1);                            // (its answer comes behind the server's SETTINGS)
+            Assert.Equal(0, error);
+            int room = limit - int.Parse(bare) - "x-big".Length - 32;
+            Assert.Equal((ulong)limit, Native.UpstreamFieldLimit(upstream, 0));
+            Assert.Equal(ulong.MaxValue, Native.UpstreamFieldLimit(upstream, 1));
+            H2Call held = engine.Send(upstream, "GET", "/");
+            Assert.Equal(ErrorRule.Of(ParseError.PeerFieldLimit), Send(room + 1).Error);
+            Assert.Equal((0, $"{limit}"), Send(room));
+            held.Wait();
+            Assert.Equal((0, bare), (held.Error, held.BodyText));
+            Assert.True(SpinWait.SpinUntil(() => Native.UpstreamInUse(upstream) == 0, 10_000), "the connection was kept");
+
+            H2Call early = engine.Send(upstream, "GET", "/");
+            Assert.True(second.Wait(10_000, TestContext.Current.CancellationToken), "no second connection was made");
+            Assert.Equal(ErrorRule.Of(ParseError.PeerFieldLimit), Send(room + 1).Error);    // its server has said nothing yet
+            said.Set();
+            early.Wait();
+            Assert.Equal((0, bare), (early.Error, early.BodyText));
+            Assert.Equal(ulong.MaxValue, Native.UpstreamFieldLimit(upstream, 0));
+            Assert.Equal((0, $"{limit + 1}"), Send(room + 1));
+            Assert.Equal(2, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) A server that served a request and then takes no more (SETTINGS_MAX_CONCURRENT_STREAMS 0) holds nobody: what waits behind it, for the member has the two connections that it may have,
+    /// goes over a new one as soon as the other closes. (Until 2026-12-25 it waited there until its window passed, for the first had no stream open and was taken for a server that allows none yet.)
+    /// </summary>
+    [Fact]
+    public void LeavesAServerThatTakesNoMore()
+    {
+        Platform.RequireLinuxX64();
+        using var closed = new ManualResetEventSlim();
+        using var waits = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, index) =>
+        {
+            peer.Handshake((3, 1));
+            H2Request request = peer.Next();
+            if (index == 2)
+            {
+                Assert.True(waits.Wait(10_000), "the third request was not sent");
+            }
+
+            peer.Respond(request.Stream, 200, Encoding.ASCII.GetBytes($"{index} {request.Pseudo(":path")}"));
+            if (index == 1)
+            {
+                peer.SendSettings((3, 0));
+                Assert.Equal(H2Peer.Ack, peer.ExpectFrame(H2Peer.Settings).Flags);
+                closed.Set();
+            }
+
+            if (index != 2)
+            {
+                peer.WaitForClose();                            // (the second one's end is this server's)
+            }
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, o => o with { Flags = o.Flags | UpstreamAbi.MultipleHttp2Connections, MaxConnections = 2 });
+        try
+        {
+            H2Call first = engine.Send(upstream, "GET", "/first");
+            first.Wait();
+            Assert.Equal("1 /first", first.BodyText);
+            Assert.True(closed.Wait(10_000, TestContext.Current.CancellationToken), "the settings were not acknowledged");
+            H2Call second = engine.Send(upstream, "GET", "/second");
+            Assert.True(SpinWait.SpinUntil(() => origin.Connections == 2, 10_000), "no second connection was made");
+            Pause.AtLeast(100);                                 // (its one stream is the second request's by now)
+            H2Call third = engine.Send(upstream, "GET", "/third");
+            Pause.AtLeast(100);
+            waits.Set();
+            foreach ((H2Call call, string body) in new[] { (second, "2 /second"), (third, "3 /third") })
+            {
+                call.Wait();
+                Assert.Equal((0, body), (call.Error, call.BodyText));
+            }
+
             origin.AssertNoFailures();
         }
         finally

@@ -2751,7 +2751,7 @@ qc_open:
     sub     eax, HTTPASM_ERROR_RULE         ; httpasm_h3_request's -rule: -(HTTPASM_ERROR_RULE + rule)
     jmp     .unsent
 .too_large:
-    mov     eax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_HEAD_TOO_LARGE)
+    mov     eax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_PEER_FIELD_LIMIT)
 .unsent:
     mov     rcx, [rsp + OP_RESPONSE]
     mov     [rcx + httpasm_client_response.result], eax

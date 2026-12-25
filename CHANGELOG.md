@@ -120,7 +120,19 @@ connection that waited for its next request. A connection has sixteen reads a tu
 ### Fixed: a new HTTP/2 connection was asked for more than its server allows (2026-12-25)
 
 A server says how many requests it takes at a time in its first frame, and until that came every request went out at once. Of 201 requests at the same moment to a server that takes a hundred on a connection, the second connection got 101; nobody opened
-the third, and the request that was refused waited in vain, or failed, where it was an upload that cannot go twice. A hundred go at first, as with .NET's handler, and the others where the server's word lets them. Not released yet.
+the third, and the request that was refused waited in vain, or failed, where it was an upload that cannot go twice. A hundred go at first, as with .NET's handler, and the others where the server's word lets them.
+
+Two more with `HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS` and `_HTTP3_`: an HTTP/3 server that allowed no request yet was dialled once more for each that came; and a request that waited behind a server which took no more of them stayed there until its
+time passed, though another connection could have been made for it. Not released yet.
+
+### Fixed: one request that was too large for its server ended the others on its connection (2026-12-25)
+
+An HTTP/2 server may say how large a request's fields may be together (`SETTINGS_MAX_HEADER_LIST_SIZE`; Kestrel does, 32 KiB), and may end the connection for one past that, with every other request on it. The library sent it all the same. Such a request
+fails alone now, and nothing of it is sent.
+
+- **In the C ABI** it is `-(HTTPASM_ERROR_RULE + HTTPASM_ERROR_PEER_FIELD_LIMIT)`, over HTTP/3 too, where it was `HTTPASM_ERROR_HEAD_TOO_LARGE`, the error of an answer that is too large; `httpasm_upstream_field_limit` tells the server's limit.
+- **In `HttpAsmHandler`** it is an `HttpRequestException` whose message has the number, as with .NET's handler.
+- Over HTTP/2 what a server said holds for the first requests on its next connection as well, which leave before its own word comes. Not released yet.
 
 ### Fixed: an HTTP/2 server that reads nothing filled its client's memory (2026-12-25)
 

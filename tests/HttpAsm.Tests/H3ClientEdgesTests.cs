@@ -122,7 +122,7 @@ public sealed class H3ClientEdgesTests
         }
 
         (string, string)[] many = [.. Enumerable.Range(0, 4100).Select(_ => ("a", "1"))];
-        Assert.Equal(-(Rule + 13), client.Send("GET", "/", "", 0, many).Result);       // HEAD_TOO_LARGE, unsent
+        Assert.Equal(ErrorRule.Of(ParseError.PeerFieldLimit), client.Send("GET", "/", "", 0, many).Result);        // unsent
         Assert.Equal(0, client.Send("GET", "/").Result);
     }
 

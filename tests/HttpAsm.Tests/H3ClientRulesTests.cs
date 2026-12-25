@@ -355,7 +355,7 @@ public sealed class H3ClientRulesTests
         AssertOk(client);
         server.Await(e => e.Kind == QuicApi.EventStopSending && e.A == reserved && e.B == H3Codes.StreamCreationError,
             "the reserved stream's STOP_SENDING");
-        Assert.Equal(-(Rule + 13), client.Send("GET", "/", "", 0, ("x-big", new string('v', 300))).Result);
+        Assert.Equal(ErrorRule.Of(ParseError.PeerFieldLimit), client.Send("GET", "/", "", 0, ("x-big", new string('v', 300))).Result);
         AssertOk(client);
     }
 

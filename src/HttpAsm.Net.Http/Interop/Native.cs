@@ -693,6 +693,9 @@ internal static unsafe partial class Native
     /// <summary>HTTPASM_ERROR_TOO_MANY_FIELDS: likewise, for one with too many fields.</summary>
     internal const int ErrorTooManyFields = 14;
 
+    /// <summary>HTTPASM_ERROR_PEER_FIELD_LIMIT: a request that was not sent, for its fields come to more than its server said that it takes (<see cref="UpstreamFieldLimit"/>).</summary>
+    internal const int ErrorPeerFieldLimit = 43;
+
     /// <summary>HTTPASM_SERVER_URING: every worker on its own io_uring (epoll when the kernel refuses).</summary>
     internal const ushort ServerUring = 0x0001;
 
@@ -842,6 +845,13 @@ internal static unsafe partial class Native
     /// <returns>1 or 0; a 0 holds until something is posted to it.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_in_use")]
     internal static partial int UpstreamInUse(nint upstream);
+
+    /// <summary>(C5) How large a request's fields a member's server takes, as its last connection heard: each one's name and value and 32 octets more.</summary>
+    /// <param name="upstream">The upstream, not destroyed.</param>
+    /// <param name="member">Which member.</param>
+    /// <returns>The octets; <see cref="ulong.MaxValue"/> where none said so.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_field_limit")]
+    internal static partial ulong UpstreamFieldLimit(nint upstream, uint member);
 
     /// <summary>(C5) From now on no connection of an upstream is kept: those that idle close, each other one once its requests are over; requests go on, and more may be posted, each over a new connection. There is no way back.</summary>
     /// <param name="server">The server, whose workers are woken to do it now; 0: each does it at its next turn, whenever that comes.</param>

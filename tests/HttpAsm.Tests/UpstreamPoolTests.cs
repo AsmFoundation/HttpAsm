@@ -593,6 +593,13 @@ public sealed class UpstreamPoolTests
 /// <summary>(M5's client, C5) What the C ABI has for an upstream's pools.</summary>
 internal static unsafe partial class Native
 {
+    /// <summary>httpasm_upstream_field_limit: how large a request's head a member's server takes, as its last connection heard.</summary>
+    /// <param name="upstream">The upstream, or 0.</param>
+    /// <param name="member">Which member.</param>
+    /// <returns>The limit; <see cref="ulong.MaxValue"/>: none is known.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_field_limit")]
+    internal static partial ulong UpstreamFieldLimit(nint upstream, uint member);
+
     /// <summary>httpasm_upstream_retire: no connection of an upstream is kept from now on.</summary>
     /// <param name="server">The server whose workers are woken, or 0.</param>
     /// <param name="upstream">The upstream, or 0.</param>

@@ -1340,6 +1340,8 @@ internal sealed partial class WorkersEngine : IClientEngine
                 pending.Completion?.TrySetCanceled(pending.Token);
             else if (ProxyErrors.Is(error))
                 pending.Completion?.TrySetException(ProxyErrors.Failure(error, pending.Origin.Way, timed));
+            else if (-error == Errors.Rule + Native.ErrorPeerFieldLimit)
+                pending.Completion?.TrySetException(Errors.TooLargeFor(WhereTo(pending.Origin), Native.UpstreamFieldLimit(pending.Pool.Upstream, 0)));
             else
                 pending.Completion?.TrySetException(Errors.Failure(error, $"HttpAsm's client engine failed the request {WhereTo(pending.Origin)}", timed, pending.Origin.Kind));
             return;

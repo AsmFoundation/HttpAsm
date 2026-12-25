@@ -278,11 +278,13 @@ httpasm_upstream_create:
     dec     ecx
     jnz     .unused
     mov     edi, r14d
-    mov     esi, 8
+    mov     esi, 8 + UP_LIMITS
     call    calloc wrt ..plt
     mov     [r13 + upstream.down_until], rax
     test    rax, rax
     jz      .fail
+    lea     rax, [rax + r14 * 8]
+    mov     [r13 + upstream.field_limits], rax  ; (C5)
 
     ; The settings: each zero one takes its default.
     mov     [r13 + upstream.member_count], r14d
@@ -573,6 +575,32 @@ httpasm_upstream_retire:
 .out:
     ret
 .end:
+
+; -----------------------------------------------------------------------------
+; uint64_t httpasm_upstream_field_limit(const httpasm_upstream *upstream, uint32_t member)
+;   (C5) How large a request's fields a member's server takes (httpasm.h). In: rdi = upstream or 0, esi = member. Out: rax = the limit, -1:
+;   none known. Clobbers rcx, rdx, rsi.
+; -----------------------------------------------------------------------------
+global httpasm_upstream_field_limit:function (httpasm_upstream_field_limit.end - httpasm_upstream_field_limit)
+align 16
+httpasm_upstream_field_limit:
+    mov     rax, -1
+    test    rdi, rdi
+    jz      .out
+    cmp     esi, [rdi + upstream.member_count]
+    jae     .out
+    mov     rdx, [rdi + upstream.field_limits]
+    mov     esi, esi                        ; (zero-extended)
+    shl     rsi, 4                          ; UP_LIMITS
+    mov     rax, [rdx + rsi]
+    mov     rcx, [rdx + rsi + 8]
+    cmp     rax, rcx
+    cmovb   rax, rcx                        ; complements: the larger is the smaller limit's
+    not     rax
+.out:
+    ret
+.end:
+    times -(UP_LIMITS != 16) db 0           ; (an assembly-time check: emits nothing)
 
 ; -----------------------------------------------------------------------------
 ; ha_up_wipe: (C5) octets that held a secret, zeroed before their memory goes back.
