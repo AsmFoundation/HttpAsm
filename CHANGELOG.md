@@ -326,7 +326,8 @@ inside the TLS handshake as well as one that closed under a request. A dial's er
 
 - **A request that no server processes ends.** Over HTTP/2 and HTTP/3 a server may say that it did not process a request (REFUSED_STREAM, a GOAWAY, H3_REQUEST_REJECTED), and the
   asynchronous client sends it again. One that said nothing else was asked thousands of times a second until `try_duration_ms` was over. Now the request goes again three times, as with .NET's
-  handler, and then ends with `-EAGAIN`: it may safely be sent again. `HttpAsmHandler` tells `HttpProtocolError`, the reverse proxy answers 503.
+  handler, and then ends with `-EAGAIN`: it may safely be sent again. `HttpAsmHandler` tells `HttpProtocolError`, the reverse proxy answers 503. One that had gone
+  again because its connection broke under it, as a `GET` may, ends with `-ECONNRESET` instead: the first server may have done what it asked for.
 - **Interim answers (1xx) have a bound:** 64 KiB together before one final answer, a head's own limit, in the blocking and the asynchronous client, over HTTP/1.1, HTTP/2 and HTTP/3. Past it
   the request fails with `HTTPASM_ERROR_HEAD_TOO_LARGE`. A server that sent nothing else had been read at full speed for as long as the request had time. Not released yet.
 

@@ -3188,7 +3188,8 @@ up_write:
 ; -----------------------------------------------------------------------------
 ; may_repeat: whether a request that may have left can go again on another connection: its
 ; connection was reused (a kept-alive one closing under it is the usual cause) and its method is
-; idempotent (RFC 9110 9.2.2: GET, HEAD, PUT, DELETE, OPTIONS, TRACE), as RFC 9112 9.3.1 allows.
+; idempotent (RFC 9110 9.2.2: GET, HEAD, PUT, DELETE, OPTIONS, TRACE), as RFC 9112 9.3.1 allows. (C5) One that can is marked
+; (UST_BROKE): its next server may speak HTTP/2 or HTTP/3 and refuse it, and this one may have done what it asks for.
 ;   In: rdi = conn (with a request). Out: eax = 1 or 0. Clobbers rcx.
 ; -----------------------------------------------------------------------------
 align 16
@@ -3206,6 +3207,9 @@ may_repeat:
     mov     eax, (1 << HTTPASM_METHOD_GET) | (1 << HTTPASM_METHOD_HEAD) | (1 << HTTPASM_METHOD_PUT) | (1 << HTTPASM_METHOD_DELETE) | (1 << HTTPASM_METHOD_OPTIONS) | (1 << HTTPASM_METHOD_TRACE)
     shr     eax, cl
     and     eax, 1
+    jz      .out
+    mov     rcx, [rdi + UPX + upx.send]
+    lock or dword [rcx + usend.stream], UST_BROKE
 .out:
     ret
 

@@ -2184,6 +2184,8 @@ UST_SECRET          equ 262144  ; (C5) a secret is in its head (.bytes, .head): 
 UST_PIN             equ 524288  ; (C5) HTTPASM_REQUEST_PIN: a session challenge, or a server's last word, that answers it pins its connection (pinned.asm)
 UST_PIN_SHIFT       equ 9       ; from the request's flag
 UST_CLAIMED         equ 1048576 ; (C5) its post took a connection off its worker's count of those that idle (ha_idle_claim), and comes for it
+UST_BROKE           equ 2097152 ; (C5) it went again because its connection broke under it, as its method allows: that server may have done what it
+                                ; asks for, so whoever refuses it after that says too little for -EAGAIN (uh2_unserved)
     times -(HTTPASM_REQUEST_PIN << UST_PIN_SHIFT != UST_PIN) db 0   ; (an assembly-time check: emits nothing)
 ; HA_FREE_OCTETS record: (C5) a request's octets (usend.bytes) go, wiped before where a secret is among them - every free of theirs is this
 ; one, so that no way a request can end leaves one behind. The register given must be one a call keeps. .bytes stays as it was: whoever

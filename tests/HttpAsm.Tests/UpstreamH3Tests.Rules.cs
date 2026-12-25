@@ -1232,6 +1232,38 @@ public sealed unsafe partial class UpstreamH3Tests
     }
 
     /// <summary>
+    /// (M5's client, C5) -EAGAIN promises that no server did anything with a request, and the one whose connection ended under it may have: rejected by every connection after that it ends with -ECONNRESET, as over HTTP/2.
+    /// (The fuzzer h3_client found it told -EAGAIN.)
+    /// </summary>
+    [Fact]
+    public void PromisesNothingForAServerThatLeft()
+    {
+        Platform.RequireLinuxX64();
+        int asked = 0;
+        using var origin = new RawH3Origin((peer, request) =>
+        {
+            if (request.Path == "/first")
+            {
+                peer.Answer(request.Stream, "served"u8.ToArray());
+            }
+            else if (++asked == 1)
+            {
+                peer.Connection.Close(H3Codes.NoError, application: true);
+            }
+            else
+            {
+                peer.Connection.ResetStream(request.Stream, H3Codes.RequestRejected);
+            }
+        });
+        Against(origin, upstream =>
+        {
+            using var engine = new H2Engine();
+            Assert.Equal("served", Get(engine, upstream, "/first").BodyText);
+            Assert.Equal((Econnreset, 5), (Get(engine, upstream, "/again").Error, asked));
+        });
+    }
+
+    /// <summary>
     /// (M5's client, C5) The interim answers before one final answer have one section's bound together, 64 KiB as SETTINGS_MAX_FIELD_SECTION_SIZE counts them (RFC 9114 4.2.2): eight of 8 KiB
     /// pass, for every request anew; with one octet more the request ends (HEAD_TOO_LARGE), its stream given up, and the connection serves the next.
     /// </summary>

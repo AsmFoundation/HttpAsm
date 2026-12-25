@@ -4685,6 +4685,8 @@ uh2_fail_request:
 ;   that refused every stream was asked 9,956 times in three seconds over one connection, one that sent GOAWAY(0) to every
 ;   connection got 1,411 of them. And usend.attempts would not do: it counts the members that could not be reached as well, and
 ;   of a group of servers the one that lives may be the tenth.
+;   One that a server may have processed all the same, its connection having broken before (UST_BROKE), ends with -ECONNRESET instead: what the
+;   others say does not cover that one. (The fuzzer h3_client found it told -EAGAIN.)
 ;   In: rdi = pool, rsi = usend. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_uh2_unserved:function hidden
@@ -4692,6 +4694,9 @@ align 16
 ha_uh2_unserved:
 uh2_unserved:
     mov     edx, -EAGAIN
+    mov     ecx, -ECONNRESET
+    test    dword [rsi + usend.stream], UST_BROKE
+    cmovnz  edx, ecx
     mov     rax, [rdi + upool.worker]
     mov     rax, [rax + worker.now_ms]
     mov     [rsi + usend.started], rax
@@ -4980,6 +4985,7 @@ ha_uh2_fail:
     call    uh2_repeatable
     test    eax, eax
     jz      .open_fails
+    lock or dword [rdi + usend.stream], UST_BROKE   ; (C5) this server may have done what it asks for
     mov     rsi, rdi
     mov     rdi, r14
     mov     edx, ebp

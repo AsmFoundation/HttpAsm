@@ -626,6 +626,112 @@ public sealed unsafe class UpstreamH2Tests
     }
 
     /// <summary>
+    /// (M5's client, C5) -EAGAIN promises that no server did anything with a request. One whose connection broke under it goes again, where its method may, but what that server had done with it by then
+    /// nobody knows: refused by every other it ends with -ECONNRESET, whether one had refused it before that or none. (The fuzzer h3_client found it told -EAGAIN.)
+    /// </summary>
+    /// <param name="refusedBefore">The server refuses it once before the connection breaks under it.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PromisesNothingForAServerThatLeft(bool refusedBefore)
+    {
+        Platform.RequireLinuxX64();
+        int asked = 0;
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            while (peer.ReadRequest() is { } request)
+            {
+                if (request.Pseudo(":path") == "/first")
+                {
+                    peer.Respond(request.Stream, 200, "served"u8.ToArray());
+                    continue;
+                }
+
+                if (++asked == (refusedBefore ? 2 : 1))
+                {
+                    return;                                 // (the connection closes, and says nothing of the request)
+                }
+
+                peer.SendU32(H2Peer.RstStream, request.Stream, H2Peer.RefusedStream);
+            }
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            H2Call first = engine.Send(upstream, "GET", "/first");
+            first.Wait();
+            Assert.Equal("served", first.BodyText);
+            H2Call again = engine.Send(upstream, "GET", "/again");
+            again.Wait();
+            Assert.Equal((Econnreset, 5), (again.Error, asked));
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) The same where the connection that broke spoke HTTP/1.1. Of a group of two, asked in turn, the server of HTTP/1.1 answers one request, takes the next and is gone for good; the one of HTTP/2 refuses that
+    /// four times.
+    /// </summary>
+    [Fact]
+    public void PromisesNothingForAServerOfHttp1ThatLeft()
+    {
+        Platform.RequireLinuxX64();
+        int refused = 0;
+        using var refuses = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            while (peer.ReadRequest() is { } request)
+            {
+                refused += request.Pseudo(":path") == "/again" ? 1 : 0;
+                peer.SendU32(H2Peer.RstStream, request.Stream, H2Peer.RefusedStream);
+            }
+        });
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        bool taken = false;
+        var leaves = new Thread(() =>
+        {
+            using Socket socket = listener.AcceptSocket();
+            listener.Stop();                                // (whoever dials again is refused)
+            _ = RawUpstream.ReadHead(socket);
+            socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nserved"u8);
+            taken = RawUpstream.TryReadHead(socket, out string head, out _) && head.StartsWith("GET /again ", StringComparison.Ordinal);
+        });
+        leaves.Start();
+        var group = stackalloc UpstreamMember[2];
+        group[0] = new UpstreamMember { Address = HttpAsmAddress.Loopback(port) };
+        group[1] = new UpstreamMember { Address = HttpAsmAddress.Loopback(refuses.Port), Flags = UpstreamAbi.MemberH2c };
+        var options = new UpstreamOptions { Members = group, MemberCount = 2, Policy = UpstreamAbi.RoundRobin };
+        int error = 0;
+        nint upstream = Native.UpstreamCreate(&options, &error);
+        Assert.NotEqual(0, upstream);
+        try
+        {
+            using var engine = new H2Engine();
+            H2Call first = engine.Send(upstream, "GET", "/first");
+            first.Wait();
+            Assert.Equal((0, "served"), (first.Error, first.BodyText));
+            H2Call again = engine.Send(upstream, "GET", "/again");
+            again.Wait();
+            Assert.Equal((Econnreset, 4), (again.Error, refused));
+            leaves.Join();
+            Assert.True(taken);
+            refuses.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
     /// (M5's client, C5) The three times more are of what servers said, not of the servers that were not there: a request that found four members of its group dead is refused by the fifth
     /// three times, and answered at the fourth.
     /// </summary>
