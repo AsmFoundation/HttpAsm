@@ -117,8 +117,11 @@ public sealed class HttpClientProxyHttp2Tests
                         got = got.Replace("HTTP/1.0", "HTTP/1.1", StringComparison.Ordinal);        // (.NET's says 1.0 in its request-line, ours 1.1)
                     }
 
-                    Assert.True(due == got, $"{which}, HTTP/{version} {policy}, {(server == both ? "HTTP/2 and 1.1" : "1.1 alone")}: due {due}, got {got}");
-                    Assert.Equal(due == Version ? 0 : 1, through.Connections);
+                    string asked = $"{which}, HTTP/{version} {policy}, {(server == both ? "HTTP/2 and 1.1" : "1.1 alone")}";
+                    Assert.True(due == got, $"{asked}: due {due}, got {got}");
+                    // One connection serves the request, whatever the server chose on it. On a busy machine .NET's handler dials a second one at times when it has to go down to HTTP/1.1 (in 1 of 120 runs on the lab, and once in CI).
+                    int connections = through.Connections, most = which == SideBySideHandler.DotNet && got == One ? 2 : 1;
+                    Assert.True(due == Version ? connections == 0 : connections >= 1 && connections <= most, $"{asked}: {connections} connections to the proxy");
                     through.AssertNoFailures();
                 }
             }

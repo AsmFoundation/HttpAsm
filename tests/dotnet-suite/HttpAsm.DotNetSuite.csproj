@@ -104,12 +104,12 @@
     <Compile Include="$(CommonTestPath)System/Net/Security/FakeNegotiateServer.cs" />
   </ItemGroup>
 
-  <!-- Three files of .NET's test servers, compiled from a copy in which they understand a client that is not .NET's own (servers.py says what is changed and why). -->
+  <!-- Four files of .NET's test servers, compiled from a copy in which they understand a client that is not .NET's own (servers.py says what is changed and why). -->
   <PropertyGroup>
     <ServersPath>$(MSBuildThisFileDirectory)obj/$(HandlerUnderTest)/servers/</ServersPath>
   </PropertyGroup>
   <ItemGroup>
-    <ChangedServer Include="Http2LoopbackConnection.cs;Http3LoopbackConnection.cs;Http3LoopbackStream.cs" />
+    <ChangedServer Include="Http2LoopbackConnection.cs;Http3LoopbackConnection.cs;Http3LoopbackStream.cs;QPackTestDecoder.cs" />
   </ItemGroup>
   <Target Name="ChangeServers" BeforeTargets="CoreCompile" Inputs="servers.py;@(ChangedServer->'$(CommonTestPath)System/Net/Http/%(Identity)')" Outputs="@(ChangedServer->'$(ServersPath)%(Identity)')">
     <Exec Command="python3 -X utf8 servers.py &quot;$(CommonTestPath)System/Net/Http/&quot; &quot;$(ServersPath)&quot;" WorkingDirectory="$(MSBuildThisFileDirectory)" />
