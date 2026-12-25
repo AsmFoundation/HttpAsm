@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
@@ -120,6 +121,7 @@ public sealed class HttpClientRedirectTests
         Assert.Equal(["shop.example", "own=1", "https://a.example/page", "https://a.example", "s3cret"],
             (string?[])[second.Header("Host"), second.Header("Cookie"), second.Header("Referer"), second.Header("Origin"), second.Header("X-Api-Key")]);
         Assert.Equal([null, null], (string?[])[second.Header("Authorization"), second.Header("Proxy-Authorization")]);
+        Assert.Equal("long", second.Header(LongName));
         Assert.Equal(status == 307 ? "text/plain; charset=utf-8" : null, second.Header("Content-Type"));
     }
 
@@ -149,6 +151,46 @@ public sealed class HttpClientRedirectTests
         Assert.Equal("a=1", Encoding.ASCII.GetString(second.Body));
     }
 
+    /// <summary>
+    /// A server that names itself leads to the same origin in whatever form it writes its host: an IDN's own letters, in UTF-8 or percent-encoded, where the request said its A-labels; an address in a longer form or an older one. What belongs to
+    /// that origin goes along then, the session that the program set by hand above all. Another scheme, port or name is another origin still.
+    /// </summary>
+    /// <param name="from">The program's URI.</param>
+    /// <param name="location">The Location, each character an octet.</param>
+    /// <param name="same">Whether that is the request's own origin.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("http://bücher.example/from", "http://b\xC3\xBC\x63her.example/to", true)]
+    [InlineData("http://bücher.example/from", "http://B\xC3\x9C\x43HER.example:80/to", true)]
+    [InlineData("http://bücher.example/from", "//b%C3%BCcher.example/to", true)]
+    [InlineData("http://bücher.example/from", "http://xn--bcher-kva.example/to", true)]
+    [InlineData("https://xn--bcher-kva.example:444/from", "https://b\xC3\xBC\x63her.example:444/to", true)]
+    [InlineData("http://127.0.0.1:81/from", "http://127.1:81/to", true)]
+    [InlineData("http://[2001:db8::1]/from", "http://[2001:DB8:0:0:0:0:0:1]/to", true)]
+    [InlineData("http://bücher.example/from", "http://b\xC3\xBC\x63her.example:81/to", false)]
+    [InlineData("http://bücher.example/from", "https://b\xC3\xBC\x63her.example/to", false)]
+    [InlineData("http://bücher.example/from", "http://b\xC3\xA4\x63her.example/to", false)]
+    [InlineData("http://bucher.example/from", "http://b\xC3\xBC\x63her.example/to", false)]
+    [InlineData("http://127.0.0.1/from", "http://127.2/to", false)]
+    [Requirement("RFC9110-15.4-5")]
+    public async Task KnowsAnOriginByAnyOfItsNames(string from, string location, bool same)
+    {
+        Platform.RequireLinuxX64();
+        var inner = new ScriptedStage(uri => uri.AbsolutePath == "/from" ? (302, Told(location)) : (200, null));
+        using HttpRequestMessage request = Laden(new Uri(from));
+        using HttpResponseMessage answer = await new RedirectHandler(50, inner, disableAuthOnRedirect: false).SendAsync(request, async: true, Token);
+        Assert.Equal((HttpStatusCode.OK, "/to"), (answer.StatusCode, request.RequestUri!.AbsolutePath));
+        foreach (string name in (string[])["Host", "Cookie", "Referer", "Origin"])
+        {
+            Assert.Equal((name, same), (name, request.Headers.NonValidated.Contains(name)));
+        }
+
+        Assert.True(request.Headers.NonValidated.Contains("X-Api-Key") && !request.Headers.NonValidated.Contains("Authorization"));
+    }
+
+    /// <summary>A field name of 100 letters, longer than any known one.</summary>
+    private static readonly string LongName = "X-" + new string('N', 98);
+
     /// <summary>A POST with a field of each kind.</summary>
     /// <param name="uri">Where it goes.</param>
     /// <returns>The request.</returns>
@@ -162,6 +204,7 @@ public sealed class HttpClientRedirectTests
         request.Headers.Add("Cookie", "own=1");
         request.Headers.Add("Origin", "https://a.example");
         request.Headers.Add("X-Api-Key", "s3cret");
+        request.Headers.Add(LongName, "long");
         request.Headers.Add("Accept", ["text/html", "*/*"]);
         request.Headers.Add("If-None-Match", "\"tag\"");
         request.Content.Headers.Add("Content-Language", "en");
@@ -741,6 +784,37 @@ public sealed class HttpClientRedirectTests
             uri is null ? null : $"{uri.Scheme}://{(uri.HostNameType == UriHostNameType.IPv6 ? uri.Host : uri.IdnHost)}{(uri.IsDefaultPort ? "" : $":{uri.Port}")}{uri.PathAndQuery}";
     }
 
+    /// <summary>
+    /// A host that has no name is no place to go to, so the redirect is the caller's, its content too, whichever octets the server wrote it in: where IDNA makes a "/" or an "@" of a letter, or nothing of all of
+    /// them, and where a label is too long for one. .NET's Uri parses such a host and throws once it is asked for its name, which is at the next hop: its handler fails there with what no caller of a client expects,
+    /// the redirect's answer already gone. (A percent-encoded one its Uri does not take, so that it hands that answer back too.)
+    /// </summary>
+    /// <param name="host">The host in its own letters: a "/" and an "@" as wide as CJK letters, a soft hyphen, and 60 letters that as an A-label would be more than 63.</param>
+    /// <param name="theirs">What .NET's handler throws for one in UTF-8.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("a\uFF0Fb.example", typeof(UriFormatException))]
+    [InlineData("a\uFF20b.example", typeof(UriFormatException))]
+    [InlineData("\u00AD", typeof(UriFormatException))]
+    [InlineData("üüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüü.example", typeof(HttpRequestException))]
+    public async Task HandsBackAHostThatHasNoName(string host, Type theirs)
+    {
+        Platform.RequireLinuxX64();
+        string raw = $"http://{Encoding.Latin1.GetString(Encoding.UTF8.GetBytes(host))}/to", encoded = $"http://{Uri.EscapeDataString(host)}/to";
+        await Assert.ThrowsAsync(theirs, () => TheirNextAsync("http://first.example/from", raw));
+        Assert.Null(await TheirNextAsync("http://first.example/from", encoded));
+        foreach (string location in (string[])[raw, encoded])
+        {
+            foreach (SideBySideHandler which in (SideBySideHandler[])[SideBySideHandler.Workers, SideBySideHandler.Blocking])
+            {
+                SideBySideRun run = await SideBySide.RunAsync(which, () => request => request.Target == "/from" ? Moved(302, location, content: "over there") : There(request), SideBySide.Get("/from"));
+                Assert.StartsWith("HTTP/1.1 302 ", run.Program, StringComparison.Ordinal);
+                Assert.EndsWith("its content: \"over there\"", run.Program, StringComparison.Ordinal);
+                Assert.Single(run.Requests);
+            }
+        }
+    }
+
     /// <summary>Where .NET's handler goes from a 302. It can be told where to connect: whatever host it asks for, it reaches a server of this test's. (Ours cannot, so its stage runs over one that answers from
     /// here, <see cref="ScriptedStage"/>.)</summary>
     /// <param name="from">The program's URI; its path is "/from".</param>
@@ -843,6 +917,37 @@ public sealed class HttpClientRedirectTests
         Assert.Equal($"/to?{query}", run.Requests[1].Target);
     }
 
+    /// <summary>
+    /// The room that a long redirect takes from the pool goes back there: a server whose Locations are long costs no garbage. (Over a stage from a script nothing leaves the test's thread, and to one thread the
+    /// pool gives the array that it gave back last, unless a collection came between: so once in a hundred tries is enough.)
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task GivesALongRedirectsRoomBack()
+    {
+        Platform.RequireLinuxX64();
+        string location = "/to?" + new string('x', 10_000);                         // (some 30,000 octets of room, for each may become three)
+        var stages = new RedirectHandler(50, new ScriptedStage(uri => uri.AbsolutePath == "/from" ? (302, location) : (200, null)), disableAuthOnRedirect: false);
+        bool cameBack = false;
+        for (int i = 0; i < 100 && !cameBack; i++)
+        {
+            byte[] room = ArrayPool<byte>.Shared.Rent(32_768);
+            room[0] = 0;
+            ArrayPool<byte>.Shared.Return(room);
+            ValueTask<HttpResponseMessage> sending = stages.SendAsync(new HttpRequestMessage(HttpMethod.Get, "http://a.example/from"), async: true, Token);
+            Assert.True(sending.IsCompletedSuccessfully);
+            byte[] next = ArrayPool<byte>.Shared.Rent(32_768);
+            ArrayPool<byte>.Shared.Return(next);
+
+            // (the request's URI, and the next one behind it: this is the array that was used)
+            cameBack = room.AsSpan().StartsWith("http://a.example/fromhttp://a.example/to?xxx"u8) && ReferenceEquals(room, next);
+            using HttpResponseMessage answer = await sending;
+            Assert.Equal(HttpStatusCode.OK, answer.StatusCode);
+        }
+
+        Assert.True(cameBack, "the array that a redirect used was never there again");
+    }
+
     // ------------------------------------------------------------------------------------------------- when not
 
     /// <summary>Answers that lead nowhere are the caller's as they came: a redirect without a Location, or with an empty one; and any other status, whatever its Location says.</summary>
@@ -876,8 +981,11 @@ public sealed class HttpClientRedirectTests
         Platform.RequireLinuxX64();
         foreach (SideBySideHandler which in SideBySide.Every)
         {
-            SideBySideRun run = await SideBySide.RunAsync(which, () => request => request.Target == "/from" ? Moved(302, "/to\xC3\xA9", "Location: /other\xE9\r\n") : There(request), SideBySide.Get("/from"));
-            Assert.Equal((which, "/to%C3%A9"), (which, run.Requests.ElementAtOrDefault(1)?.Target));
+            foreach ((string first, string next) in ((string, string)[])[("/to\xC3\xA9", "/to%C3%A9"), ("/to", "/to")])
+            {
+                SideBySideRun run = await SideBySide.RunAsync(which, () => request => request.Target == "/from" ? Moved(302, first, "Location: /other\xE9\r\n") : There(request), SideBySide.Get("/from"));
+                Assert.Equal((which, next), (which, run.Requests.ElementAtOrDefault(1)?.Target));
+            }
         }
     }
 
@@ -1022,22 +1130,27 @@ public sealed class HttpClientRedirectTests
         });
         Assert.Equal(["/from"], run.Requests.Select(request => request.Target));
 
-        // The same over an engine from a script, where the moment between the two is certain.
-        using var between = new CancellationTokenSource();
-        using var engine = new ScriptedEngine(_ =>
+        // The same over an engine from a script, where the moment between the two is certain: through the stage as it is with credentials under it, and as it is without.
+        foreach (bool alone in (bool[])[true, false])
         {
-            between.Cancel();
-            return (302, "/to");
-        });
-        using var connection = new HttpConnectionHandler(engine, new HostResolver(), proxy: null, proxyCredentials: null);
-        var stages = new RedirectHandler(50, connection, disableAuthOnRedirect: false);
-        await Assert.ThrowsAsync<TaskCanceledException>(async () => await stages.SendAsync(new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.1/from"), async: true, between.Token));
-        Assert.Single(engine.Asked);
+            using var between = new CancellationTokenSource();
+            using var engine = new ScriptedEngine(_ =>
+            {
+                between.Cancel();
+                return (302, "/to");
+            });
+            using var connection = new HttpConnectionHandler(engine, new HostResolver(), proxy: null, proxyCredentials: null);
+            var redirects = new RedirectHandler(50, connection, disableAuthOnRedirect: false);
+            HttpMessageHandlerStage stages = alone ? redirects : new AnswerStage(connection, redirects, new DecompressionHandler(DecompressionMethods.All, chosen: false, redirects));
+            await Assert.ThrowsAsync<TaskCanceledException>(async () => await stages.SendAsync(new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.1/from"), async: true, between.Token));
+            Assert.Single(engine.Asked);
+        }
     }
 
     /// <summary>An engine that answers from a script, for what the stages do between two exchanges.</summary>
     /// <param name="answer">Says for a URI the status, and the Location or null.</param>
-    private sealed class ScriptedEngine(Func<Uri, (int Status, string? Location)> answer) : IClientEngine
+    /// <param name="content">The answers' content; null for none.</param>
+    private sealed class ScriptedEngine(Func<Uri, (int Status, string? Location)> answer, HttpContent? content = null) : IClientEngine
     {
         /// <summary>What answers.</summary>
         private readonly ScriptedStage stage = new(answer);
@@ -1057,8 +1170,12 @@ public sealed class HttpClientRedirectTests
         /// <param name="hop">Unused.</param>
         /// <param name="cancellationToken">Unused.</param>
         /// <returns>The answer.</returns>
-        public Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, RequestHop? hop, CancellationToken cancellationToken) =>
-            stage.SendAsync(request, async: true, cancellationToken).AsTask();
+        public async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, RequestHop? hop, CancellationToken cancellationToken)
+        {
+            HttpResponseMessage response = await stage.SendAsync(request, async: true, cancellationToken);
+            response.Content = content ?? response.Content;
+            return response;
+        }
 
         /// <summary>It holds nothing.</summary>
         public void Dispose()
@@ -1130,6 +1247,76 @@ public sealed class HttpClientRedirectTests
             SideBySide.Get("/from"), settings => settings.AutomaticDecompression = DecompressionMethods.GZip);
         Assert.Contains("its content: \"there, in full\"", run.Program, StringComparison.Ordinal);
         Assert.Equal(["gzip", "gzip"], run.Requests.Select(request => request.Header("Accept-Encoding")));
+    }
+
+    /// <summary>
+    /// An answer may be a redirect and coded at once: where the program gets it, its content is decoded as any answer's is - behind the last redirect that may be followed, without a Location, where none is followed -, and the one before it was
+    /// not. By .NET's rule, where a program chose the codings, and by ours, where nobody did.
+    /// </summary>
+    /// <param name="most">The setting; 0: none is followed.</param>
+    /// <param name="target">Where the first request goes.</param>
+    /// <param name="requests">What the server is asked for.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(1, "/from", "/from /again")]
+    [InlineData(50, "/nowhere", "/nowhere")]
+    [InlineData(0, "/from", "/from")]
+    public async Task DecodesARedirectThatIsTheCallers(int most, string target, string requests)
+    {
+        Platform.RequireLinuxX64();
+        UpstreamReply Coded(UpstreamRequest request)
+        {
+            byte[] coded = CodedContent.Code("gzip", Encoding.ASCII.GetBytes($"moved, says {request.Target}"));
+            string location = request.Target switch { "/from" => "Location: /again\r\n", "/again" => "Location: /to\r\n", _ => "" };
+            return new UpstreamReply([.. Encoding.ASCII.GetBytes($"HTTP/1.1 302 Found\r\n{location}Content-Encoding: gzip\r\nContent-Length: {coded.Length}\r\n\r\n"), .. coded]);
+        }
+
+        string last = requests.Split(' ')[^1];
+        SideBySideRun run = await SideBySide.AgreeAsync(Coded, SideBySide.Get(target), settings =>
+        {
+            settings.AllowAutoRedirect = most > 0;
+            settings.MaxAutomaticRedirections = Math.Max(most, 1);
+            settings.AutomaticDecompression = DecompressionMethods.GZip;
+        });
+        Assert.Equal(requests, string.Join(' ', run.Requests.Select(request => request.Target)));
+        Assert.Contains($"its content: \"moved, says {last}\"", run.Program, StringComparison.Ordinal);
+
+        foreach (HttpAsmClientEngine engine in new[] { HttpAsmClientEngine.Workers, HttpAsmClientEngine.Blocking })
+        {
+            using var upstream = new ScriptedUpstream(Coded);
+            using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Engine = engine, Workers = 1, MaxRedirects = most }));
+            using HttpResponseMessage response = await client.GetAsync($"http://127.0.0.1:{upstream.Port}{target}", Token);
+            Assert.Equal((HttpStatusCode.Found, $"moved, says {last}"), (response.StatusCode, await response.Content.ReadAsStringAsync(Token)));
+            Assert.Equal(requests, string.Join(' ', upstream.Requests.Select(request => request.Target)));
+            Assert.All(upstream.Requests, request => Assert.Contains("gzip", request.Header("Accept-Encoding"), StringComparison.Ordinal));
+            Assert.False(response.Content.Headers.NonValidated.Contains("Content-Encoding"));
+        }
+    }
+
+    /// <summary>
+    /// The stage asks an answer's builder whether it is coded (<see cref="AnswerMessage.IsCoded"/>); of a message that no builder of ours made it knows nothing, so it reads that one's headers: coded, it is decoded, and a plain one is left as
+    /// it is.
+    /// </summary>
+    /// <param name="coded">Whether the answer is coded.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LooksAtAMessageThatNobodyNoted(bool coded)
+    {
+        Platform.RequireLinuxX64();
+        var content = new ByteArrayContent(coded ? CodedContent.Code("gzip", "there"u8.ToArray()) : "there"u8.ToArray());
+        if (coded)
+        {
+            content.Headers.ContentEncoding.Add("gzip");
+        }
+
+        using var engine = new ScriptedEngine(_ => (200, null), content);
+        using var connection = new HttpConnectionHandler(engine, new HostResolver(), proxy: null, proxyCredentials: null);
+        var stage = new AnswerStage(connection, redirects: null, new DecompressionHandler(DecompressionMethods.All, chosen: false, connection));
+        using HttpResponseMessage response = await stage.SendAsync(new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.1/"), async: true, Token);
+        Assert.Equal("there", await response.Content.ReadAsStringAsync(Token));
+        Assert.Equal(!coded, ReferenceEquals(content, response.Content));
     }
 
     /// <summary>

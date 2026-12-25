@@ -8,8 +8,9 @@
 ;   gzip     members back to back (RFC 1952 2.2), each with its optional fields: the extra field, the name and
 ;            the comment passed over, the header's CRC-16 (FHCRC) checked; a reserved flag, another method than
 ;            8 or another magic refused; the CRC-32 and the length modulo 2^32 (ISIZE) of what was given out
-;            checked. After a member an octet other than 0x1F begins no member: the stream ended before it,
-;            and it is left to the caller (what .NET's GZipStream does with octets after the last member).
+;            checked. After a member octets that do not begin with 0x1F 0x8B are no other: the stream ended
+;            before them, and they are left to the caller (what .NET's GZipStream does with octets after the last
+;            member). A 0x1F that no 0x8B follows is used all the same: it may have come in an earlier call.
 ;   deflate  the ZLIB format (RFC 1950: method 8, a window of 32 KiB or less, FCHECK, no preset dictionary, the
 ;            Adler-32 at the end), and raw DEFLATE, which some servers send under that name: RFC 9110 8.4.1.2
 ;            notes it. They are told apart as .NET's handler tells them, by the first octet: a ZLIB header's
@@ -1842,11 +1843,11 @@ CDF_JOIN_ROOM   equ 4 << (CDF_ROOT - CDF_JOIN_LEAST + 1)
     lea     rax, [rel cdf_gzip_magic]
     cmp     dl, [rax + rcx]
     je      .gzip_next
-    test    ecx, ecx
-    jnz     .header_bad
+    cmp     ecx, 2
+    je      .header_bad                     ; a member, by its magic, but not DEFLATE's
     cmp     dword [r13 + cd.members], 0
     je      .header_bad
-    jmp     .done                           ; no member begins here: the last one's end was the stream's
+    jmp     .whole                          ; no member begins here: the last one's end was the stream's, for good
 .gzip_flags:
     test    edx, 0xE0
     jnz     .header_bad                     ; a reserved flag (2.3.1.2: "must give an error indication")

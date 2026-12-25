@@ -5,9 +5,9 @@ What HttpAsm protects, how, and what it leaves to the program.
 ## Untrusted input
 
 Everything that comes from the network is untrusted: every parser bounds what it reads by its input, refuses what
-its document refuses, and is fuzzed - 67 fuzzers, at every CPU tier, with inputs that end at an inaccessible page so
+its document refuses, and is [fuzzed](../proof/fuzzing.md) at every CPU tier, with inputs that end at an inaccessible page so
 a read past the input faults. HTTP's parsers are strict where leniency is what request smuggling feeds on: a bare LF,
-Transfer-Encoding with Content-Length, and a coding other than chunked last are refused. HTTP/2's and HTTP/3's
+two lengths that differ, a coding other than chunked last, and a request with both Transfer-Encoding and Content-Length are refused. HTTP/2's and HTTP/3's
 request rules are one text, so the versions cannot read one request two ways. See [Proof](../proof/index.md).
 
 ## Resources a peer can spend
@@ -51,10 +51,10 @@ connection.** It is a callback the program sets, never on by default, and a NoKe
   is told the server's name and port and the `User-Agent`; the rest is a TLS connection that ends at the server, whose certificate is
   judged as without a proxy, and what the proxy says for itself never passes for the server's answer. A SOCKS proxy is told its
   password in the clear. `HttpAsmHandler` goes through the proxies that the machine's `http_proxy` and its like name, unless its `Proxy`
-  is set ([Proxies](httpclient.md#proxies)).
+  is set ([Proxies](httpclient-proxies.md)).
 - **Who is told a password:** a `NetworkCredential` given to `HttpAsmHandler` by itself is for every server that asks, and Basic
   tells it the password, over `http` too. A `CredentialCache` names the place and the scheme
-  ([Credentials](httpclient.md#credentials)).
+  ([Credentials](httpclient-credentials.md)).
 - **Where a redirect leads:** a server chooses it. The `HttpClient` handler goes from https to http for nobody, and to a Location with
   a user in it for nobody, but it does go to an address inside your network. A program that fetches addresses other people give it sets
   `MaxRedirects = 0` and judges each Location, and what its name resolves to, before it asks there
@@ -62,9 +62,9 @@ connection.** It is a callback the program sets, never on by default, and a NoKe
 - **Whose cookies are sent:** whoever has a cookie store has its sessions. One handler sends one store's, whoever asks: give each user one,
   or none ([Cookies](httpclient.md#cookies)). What came over http neither sets a Secure cookie there nor takes the place of one.
 - **How much of a compressed answer to read:** a few octets can stand for gigabytes, and `HttpAsmHandler` decodes what it is
-  asked to read. It decodes nothing ahead of its reader and holds 22 MiB at the most, what br's largest window takes;
-  `HttpClient.MaxResponseContentBufferSize` bounds what HttpClient's own methods read. See
-  [Content codings](httpclient.md#content-codings).
+  asked to read. It decodes nothing ahead of its reader and holds 22 MiB at the most for each coding of a content, what br's largest
+  window takes, and undoes four codings at the most; `HttpClient.MaxResponseContentBufferSize` bounds what HttpClient's own methods
+  read. See [Content codings](httpclient.md#content-codings).
 
 ## Algorithms refused
 

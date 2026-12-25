@@ -4,6 +4,8 @@ using System.Net;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using HttpAsm.Net.Http;
+using HttpAsm.Net.Http.Internal;
+using HttpAsm.Net.Http.Interop;
 
 namespace HttpAsm.Tests;
 
@@ -248,7 +250,8 @@ public sealed class HttpClientCookieTests
         Assert.Equal([alone, expected, alone], Cookies(run));
     }
 
-    /// <summary>With content the cookies' field is one of the request's own, before those of its content, and the content arrives whole: a POST and a streamed upload as well as a GET.</summary>
+    /// <summary>With content the cookies' field is one of the request's own, before those of its content, and the content arrives whole: from memory, from a stream that ends within the engine's first piece of
+    /// 1 MiB, and from one that goes on past it.</summary>
     /// <returns>The test.</returns>
     [Fact]
     public async Task GoesWithContentToo()
@@ -259,15 +262,15 @@ public sealed class HttpClientCookieTests
             SideBySideRun run = await SideBySide.RunAsync(which, () => request => request.Target == "/set" ? Sets("a=1; Path=/") : UpstreamReply.Ok("ok"), async (client, origin) =>
             {
                 (await client.GetAsync(new Uri(origin, "/set"), Token)).Dispose();
-                foreach (HttpContent content in (HttpContent[])[new StringContent("b=2"), new StreamContent(new MemoryStream(new byte[300_000])), new ByteArrayContent([])])
+                foreach (HttpContent content in (HttpContent[])[new StringContent("b=2"), new StreamContent(new MemoryStream(new byte[300_000])), new StreamContent(new MemoryStream(new byte[1_500_000])), new ByteArrayContent([])])
                 {
                     (await client.PostAsync(new Uri(origin, "/post"), content, Token)).Dispose();
                 }
 
                 return "";
             });
-            Assert.Equal(["-", "a=1", "a=1", "a=1"], Cookies(run));
-            Assert.Equal([0, 3, 300_000, 0], run.Requests.Select(request => request.Body.Length));
+            Assert.Equal(["-", "a=1", "a=1", "a=1", "a=1"], Cookies(run));
+            Assert.Equal([0, 3, 300_000, 1_500_000, 0], run.Requests.Select(request => request.Body.Length));
         }
     }
 
@@ -338,6 +341,74 @@ public sealed class HttpClientCookieTests
         string all = kept.GetCookieHeader("http://127.0.0.1/x");
         Assert.Equal((180 * 4097) + (179 * 2), all.Length);
         Assert.True(Cookies(run).SequenceEqual(["-", all, "-", all]), $"other cookies: {string.Join(", ", Cookies(run).Select(cookies => cookies.Length))}");
+    }
+
+    /// <summary>
+    /// The head's room is made as long as its cookies need, whatever was free of it: more than they are, exactly as much, less. (Each length around the 1,024 octets that a head's room begins with, with and
+    /// without a cookie of the program's own.)
+    /// </summary>
+    [Fact]
+    public unsafe void FindsRoomForCookiesOfEveryLength()
+    {
+        Platform.RequireLinuxX64();
+        var origin = new Origin(IPAddress.Loopback, 80, "a.example");
+        foreach (string? own in (string?[])[null, "own=1"])
+        {
+            for (int length = 960; length < 1040; length++)
+            {
+                string value = new('v', length);
+                var cookies = new HttpAsmCookies { new HttpAsmCookie("n", value, "a.example") };
+                using var request = new HttpRequestMessage(HttpMethod.Get, "http://a.example/");
+                if (own is not null)
+                {
+                    request.Headers.Add("Cookie", own);
+                }
+
+                var scratch = new RequestScratch();
+                scratch.Encode(request, origin, bodyLength: null, codings: null, hop: null, cookies);
+                Assert.Equal(1, scratch.FieldCount);
+                HttpAsmRequest native;
+                HttpAsmField field;
+                fixed (byte* text = scratch.Text)
+                {
+                    scratch.Fill(&native, &field, text, close: false);
+                    Assert.Equal("Cookie", Encoding.ASCII.GetString(field.Name, (int)field.NameLength));
+                    Assert.Equal($"{(own is null ? "" : own + "; ")}n={value}", Encoding.ASCII.GetString(field.Value, (int)field.ValueLength));
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Behind a proxy that reads the request the head holds the whole URI, where the program set a Host header of its own: the cookies go by the URI's path there too, and by its host, never by that header.
+    /// </summary>
+    /// <param name="host">The program's Host header; null for none.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("other.example")]
+    public async Task GoByThePathBehindAProxyToo(string? host)
+    {
+        Platform.RequireLinuxX64();
+        foreach (SideBySideHandler which in new[] { SideBySideHandler.DotNet, SideBySideHandler.Workers })
+        {
+            using var proxy = new ScriptedProxy(ProxyCases.Reading((_, _) => "HTTP/1.1 200 OK\r\nSet-Cookie: a=1; Path=/x\r\nContent-Length: 2\r\n\r\nok"));
+            using HttpClient client = ProxyCases.Client(which, ProxyCases.At(proxy));
+            foreach (string target in (string[])["/x/1", "/x/2?q", "/y", "/x"])
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get, $"http://a.example{target}");
+                request.Headers.Host = host;
+                if (target == "/x")
+                {
+                    request.Headers.Add("Cookie", "own=1");
+                }
+
+                using HttpResponseMessage response = await client.SendAsync(request, Token);
+            }
+
+            Assert.Equal(["GET http://a.example/x/1 -", "GET http://a.example/x/2?q a=1", "GET http://a.example/y -", "GET http://a.example/x own=1; a=1"],
+                proxy.Heads.Select(head => $"{head[..head.IndexOf(" HTTP/", StringComparison.Ordinal)]} {head.Split("\r\n").FirstOrDefault(line => line.StartsWith("Cookie: ", StringComparison.OrdinalIgnoreCase))?[8..] ?? "-"}"));
+        }
     }
 
     // ------------------------------------------------------------------------------------------------- whose cookies

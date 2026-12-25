@@ -192,17 +192,30 @@ public sealed unsafe class ZstdTests
     /// merged, the tail in 8-, 4- and 1-octet steps, the avalanche).</summary>
     /// <param name="data">The octets.</param>
     /// <param name="seed">The seed.</param>
+    /// <param name="before">Octets that stand before those, for a content that no array holds: whole stripes, a multiple of 32.</param>
+    /// <param name="times">How many times they do.</param>
     /// <returns>The hash.</returns>
-    internal static ulong Xxh64Reference(ReadOnlySpan<byte> data, ulong seed)
+    internal static ulong Xxh64Reference(ReadOnlySpan<byte> data, ulong seed, ReadOnlySpan<byte> before = default, long times = 0)
     {
         const ulong P1 = 0x9E3779B185EBCA87, P2 = 0xC2B2AE3D27D4EB4F, P3 = 0x165667B19E3779F9, P4 = 0x85EBCA77C2B2AE63, P5 = 0x27D4EB2F165667C5;
         static ulong Round(ulong acc, ulong lane) => ulong.RotateLeft(acc + lane * P2, 31) * P1;
         static ulong Merge(ulong h, ulong v) => (h ^ Round(0, v)) * P1 + P4;
         int i = 0;
         ulong h;
-        if (data.Length >= 32)
+        if (data.Length >= 32 || times != 0)
         {
             ulong v1 = seed + P1 + P2, v2 = seed + P2, v3 = seed, v4 = seed - P1;
+            for (long time = 0; time < times; time++)
+            {
+                for (int at = 0; at < before.Length; at += 32)
+                {
+                    v1 = Round(v1, BitConverter.ToUInt64(before[at..]));
+                    v2 = Round(v2, BitConverter.ToUInt64(before[(at + 8)..]));
+                    v3 = Round(v3, BitConverter.ToUInt64(before[(at + 16)..]));
+                    v4 = Round(v4, BitConverter.ToUInt64(before[(at + 24)..]));
+                }
+            }
+
             for (; i + 32 <= data.Length; i += 32)
             {
                 v1 = Round(v1, BitConverter.ToUInt64(data[i..]));
@@ -219,7 +232,7 @@ public sealed unsafe class ZstdTests
             h = seed + P5;
         }
 
-        h += (ulong)data.Length;
+        h += (ulong)((before.Length * times) + data.Length);
         for (; i + 8 <= data.Length; i += 8)
         {
             h = ulong.RotateLeft(h ^ Round(0, BitConverter.ToUInt64(data[i..])), 27) * P1 + P4;

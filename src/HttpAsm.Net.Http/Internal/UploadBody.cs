@@ -185,10 +185,12 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
         }
         catch (Exception e)
         {
-            // The upload's own end - the request failed, was canceled or the engine stopped - is no content's failure.
+            // The upload's own end - the request failed, was canceled, the engine stopped, or (C5) its answer ended before the content did - is no content's failure.
             // Anything else is, and the request ends for it rather than waiting for a body that never comes: here when
-            // nothing was posted yet, else in its worker (the cancel).
-            if (e is not UploadEndedException)
+            // nothing was posted yet, else in its worker (the cancel). (Which came first says it, and not the exception's type: the content heard UploadEndedException, but HttpContent.CopyToAsync puts every I/O failure of
+            // the stream it writes to into an HttpRequestException, and a program's own content may make anything of it. Until 2026-12-25 the type was asked, so a request's own failure was told as "Error while copying
+            // content to a stream", as often as that was heard first, and an answer that a server gave without waiting for the rest of a content was thrown away.)
+            if (!IsOver())
             {
                 ContentFailure = e;
                 if (!FailUnposted(e))
@@ -200,6 +202,15 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
         {
             Finish();
         }
+    }
+
+    /// <summary>(C5) Whether the request has its end already: its answer's, or a failure's, which the first piece that comes back without having been sent tells a moment before head() does. A write is refused from then on, so what a content
+    /// throws afterwards is what became of that, and no reason for the request to fail: whoever waits for it hears the request's own end.</summary>
+    /// <returns>True from the end on, for good.</returns>
+    private bool IsOver()
+    {
+        lock (_gate)
+            return _ended || _status < 0;
     }
 
     /// <summary>Takes octets: copied into pieces, each full one lent; waits for room past the window.</summary>

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Net;
 using System.Runtime.CompilerServices;
@@ -230,6 +231,33 @@ public sealed class HttpAsmCookiesTests
         largest.Add(new HttpAsmCookie("n", new string('v', 65_535), "a.example"));
         Assert.Equal(65_537, largest.GetCookieHeader("http://a.example/").Length);
         Assert.Equal(new string('v', 65_535), largest["http://a.example/", "n"]);
+    }
+
+    /// <summary>
+    /// The room that cookies are copied through for a moment goes back to the pool empty: the pool's next user, any code of the process, finds no session in it. (The pool gives a thread the array that this one
+    /// gave back last, unless a collection came between: so it is tried until the array was used.)
+    /// </summary>
+    [Fact]
+    public void LeavesNoSecretInThePool()
+    {
+        Platform.RequireLinuxX64();
+        var cookies = new HttpAsmCookies { new HttpAsmCookie("sid", "a secret", "a.example") };
+        foreach ((int size, Func<object> ask) in ((int, Func<object>)[])[(1024, () => cookies.GetCookieHeader("http://a.example/")), (4096, () => cookies.GetCookies("http://a.example/"))])
+        {
+            byte[] room;
+            int tries = 0;
+            do
+            {
+                Assert.True(++tries < 100, "no array that this thread gave back was used");
+                room = ArrayPool<byte>.Shared.Rent(size);
+                room.AsSpan().Fill(0xA5);
+                ArrayPool<byte>.Shared.Return(room);
+                _ = ask();
+            }
+            while (room[^1] == 0xA5 && room[0] == 0xA5);                                    // (nobody wrote to it, nor cleared it)
+            Assert.Equal(-1, room.AsSpan().IndexOf("secret"u8));
+            Assert.Equal(0, room[^1]);
+        }
     }
 
     /// <summary>

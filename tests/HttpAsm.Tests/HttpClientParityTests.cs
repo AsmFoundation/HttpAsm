@@ -1,4 +1,6 @@
+using System.Net;
 using System.Net.Http;
+using System.Text;
 using HttpAsm.Net.Http;
 
 namespace HttpAsm.Tests;
@@ -34,6 +36,196 @@ public sealed class HttpClientParityTests
 
         Assert.Equal(200, (int)response.StatusCode);
         Assert.Equal("done", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+    }
+
+    /// <summary>
+    /// (C5) A known method goes out in capital letters, however a program wrote it, and any other as it is written: methods are case-sensitive (RFC 9110 9.1), so a server that is asked to "post" says that it knows no such method. (.NET's own
+    /// CustomMethod_SentUppercasedIfKnown; until 2026-12-25 ours sent what was written.) And whatever looks at the method sees the known one: a redirect makes a GET of a "post", an answer to "head" has no content.
+    /// </summary>
+    [Fact]
+    public async Task SendsAKnownMethodInCapitals()
+    {
+        Platform.RequireLinuxX64();
+        string[] written = ["get", "Head", "pOst", "put", "Delete", "options", "patch", "query", "GET", "PrOpFiNd", "custom", "getter"];
+        SideBySideRun run = await SideBySide.AgreeAsync(request => request.Target == "/from"
+                ? UpstreamReply.Raw("HTTP/1.1 302 Found\r\nLocation: /to\r\nContent-Length: 0\r\n\r\n")
+                : request.Method == "HEAD" ? UpstreamReply.Raw("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n") : UpstreamReply.Ok(request.Method),
+            async (client, origin) =>
+            {
+                var said = new StringBuilder();
+                foreach (string method in written)
+                {
+                    using var request = new HttpRequestMessage(new HttpMethod(method), origin);
+                    using HttpResponseMessage response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+                    said.AppendLine(await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+                }
+
+                using var post = new HttpRequestMessage(new HttpMethod("post"), new Uri(origin, "/from")) { Content = new StringContent("a=1") };
+                using HttpResponseMessage last = await client.SendAsync(post, TestContext.Current.CancellationToken);
+                return said.Append(await last.Content.ReadAsStringAsync(TestContext.Current.CancellationToken)).ToString();
+            });
+        Assert.Equal(["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH", "QUERY", "GET", "PrOpFiNd", "custom", "getter", "POST", "GET"], run.Requests.Select(request => request.Method));
+    }
+
+    /// <summary>(C5) The same over HTTP/2 and HTTP/3, where the method is a pseudo-field.</summary>
+    /// <param name="version">The version, exactly.</param>
+    [Theory]
+    [InlineData("2.0")]
+    [InlineData("3.0")]
+    public async Task SendsAKnownMethodInCapitalsOverEveryProtocol(string version)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        using var origin = new HttpClientHttp3Tests.Http3Origin(pki, exchange => _ = exchange.Respond(200, $"{exchange.Version} {exchange.Method}"));
+        using HttpClient client = SideBySide.Client(SideBySideHandler.Workers, root: pki.Root);
+        foreach ((string written, string sent) in ((string, string)[])[("delete", "DELETE"), ("Query", "QUERY"), ("propfind", "propfind")])
+        {
+            using var request = new HttpRequestMessage(new HttpMethod(written), $"https://localhost:{origin.Port}/") { Version = Version.Parse(version), VersionPolicy = HttpVersionPolicy.RequestVersionExact };
+            using HttpResponseMessage response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+            Assert.Equal($"{version[0]}0 {sent}", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        }
+    }
+
+    /// <summary>(C5) What a Digest answer signs is the method as it went out: whoever wrote "get" gets in. (.NET's handler signs the letters that the program wrote and sends others, so its answer is refused: a defect of its own, and no departure of ours.)</summary>
+    /// <param name="which">Whose handler.</param>
+    /// <param name="status">What the server says in the end.</param>
+    [Theory]
+    [InlineData(SideBySideHandler.DotNet, HttpStatusCode.Unauthorized)]
+    [InlineData(SideBySideHandler.Workers, HttpStatusCode.OK)]
+    [InlineData(SideBySideHandler.Blocking, HttpStatusCode.OK)]
+    public async Task SignsTheMethodThatItSends(SideBySideHandler which, HttpStatusCode status)
+    {
+        Platform.RequireLinuxX64();
+        ProxyCases.Guard guard = ProxyCases.Asks("Digest", isProxy: false);
+        using var upstream = new ScriptedUpstream(guard.Answer);
+        using HttpClient client = SideBySide.Client(which, settings => settings.Credentials = guard.Right);
+        using var request = new HttpRequestMessage(new HttpMethod("get"), $"http://127.0.0.1:{upstream.Port}/");
+        using HttpResponseMessage response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+        Assert.Equal(status, response.StatusCode);
+        Assert.All(upstream.Requests, sent => Assert.Equal("GET", sent.Method));
+    }
+
+    /// <summary>
+    /// (C5) What no handler could send fails before anything is dialled, by the same exceptions as with .NET's handler and in its order: a version that is none of HTTP's; a request that says it is chunked and has no content; HTTP/1.0 with a chunked
+    /// one; no URI, or a relative one; a scheme nobody speaks. An asynchronous send answers with a failed task, a synchronous one throws.
+    /// </summary>
+    /// <param name="version">The version.</param>
+    /// <param name="chunked">Whether TransferEncodingChunked is set.</param>
+    /// <param name="content">Whether there is a content.</param>
+    /// <param name="uri">The URI; null for none.</param>
+    /// <param name="expected">The exception, and the one inside it.</param>
+    [Theory]
+    [InlineData("0.9", true, false, null, "NotSupportedException")]
+    [InlineData("1.2", false, false, "http://127.0.0.1:1/", "NotSupportedException")]
+    [InlineData("2.1", false, true, "http://127.0.0.1:1/", "NotSupportedException")]
+    [InlineData("4.0", false, false, "http://127.0.0.1:1/", "NotSupportedException")]
+    [InlineData("1.1.0", false, false, "http://127.0.0.1:1/", "NotSupportedException")]
+    [InlineData("1.1", true, false, null, "HttpRequestException Unknown InvalidOperationException")]
+    [InlineData("2.0", true, false, "ftp://127.0.0.1:1/", "HttpRequestException Unknown InvalidOperationException")]
+    [InlineData("1.0", true, false, "http://127.0.0.1:1/", "HttpRequestException Unknown InvalidOperationException")]
+    [InlineData("1.0", true, true, null, "NotSupportedException")]
+    [InlineData("1.1", false, false, null, "InvalidOperationException")]
+    [InlineData("1.1", false, true, "/relative", "InvalidOperationException")]
+    [InlineData("1.1", false, false, "ftp://127.0.0.1:1/", "NotSupportedException")]
+    [InlineData("1.1", true, true, "http://127.0.0.1:1/", "HttpRequestException ConnectionError SocketException")]           // (nothing is wrong with it but that nobody listens there)
+    public async Task RefusesWhatCannotBeSent(string version, bool chunked, bool content, string? uri, string expected)
+    {
+        Platform.RequireLinuxX64();
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            // (An invoker: HttpClient would look at the URI before its handler does.)
+            using HttpMessageHandler handler = which == SideBySideHandler.DotNet
+                ? new SocketsHttpHandler()
+                : new HttpAsmHandler(new HttpAsmClientOptions { Engine = which == SideBySideHandler.Workers ? HttpAsmClientEngine.Workers : HttpAsmClientEngine.Blocking, Workers = 1 });
+            using var invoker = new HttpMessageInvoker(handler, disposeHandler: false);
+            foreach (bool asynchronous in new[] { true, false })
+            {
+                if (!asynchronous && version is "2.0")
+                {
+                    continue;                                               // (.NET's handler sends nothing above 1.1 synchronously, and says so first)
+                }
+
+                using var request = new HttpRequestMessage { Version = Version.Parse(version), RequestUri = uri is null ? null : new Uri(uri, UriKind.RelativeOrAbsolute), Content = content ? new StringContent("foo") : null };
+                if (chunked)
+                {
+                    request.Headers.TransferEncodingChunked = true;
+                }
+
+                Exception failure;
+                if (asynchronous)
+                {
+                    Task<HttpResponseMessage> sending = invoker.SendAsync(request, TestContext.Current.CancellationToken);
+                    failure = await Assert.ThrowsAnyAsync<Exception>(() => sending);
+                }
+                else
+                {
+                    failure = Assert.ThrowsAny<Exception>(() => invoker.Send(request, TestContext.Current.CancellationToken));
+                }
+
+                string got = failure is HttpRequestException e ? $"{e.GetType().Name} {e.HttpRequestError} {e.InnerException?.GetType().Name}" : failure.GetType().Name;
+                Assert.Equal((which, asynchronous, expected), (which, asynchronous, got));
+            }
+        }
+    }
+
+    /// <summary>Fields of answers: the eleven that .NET keeps with the content (but Content-Length, which every answer here has), and of the message's own some that it knows and some that it does not, with a number in the library and without.</summary>
+    private static readonly string[] s_fields =
+    [
+        "Allow: GET", "Content-Disposition: attachment", "Content-Encoding: nobodys", "Content-Language: en", "Content-Location: /x", "Content-MD5: AAECAwQFBgcICQoLDA0ODw==", "Content-Range: bytes 0-1/2",
+        "Content-Type: text/plain", "Expires: 0", "Last-Modified: Thu, 24 Dec 2026 10:00:00 GMT", "Age: 1", "ETag: \"1\"", "TE: trailers", "X-Frame-Options: DENY", "X-Request-ID: 1", "Content-Security-Policy: none",
+        "X-Forwarded-For: 10.0.0.1", "Early-Data: 1", "Purpose: none", "Nobodys-Field: 1",
+    ];
+
+    /// <summary>
+    /// (C5) An answer's fields stand among the message's headers or among its content's, where .NET's handler puts them, and under the names it shows: its own for a field that .NET knows, else the server's, letter for letter, whatever another
+    /// answer's server wrote before. (Until 2026-12-25 the first spelling a process met stayed for the fields that the library numbers and .NET does not know.)
+    /// </summary>
+    [Fact]
+    public async Task ShowsFieldsWhereAndAsDotNetDoes()
+    {
+        Platform.RequireLinuxX64();
+        SideBySideRun run = await SideBySide.AgreeAsync(request => UpstreamReply.Ok("ok", string.Join("\r\n", s_fields.Select(field =>
+        {
+            int colon = field.IndexOf(':', StringComparison.Ordinal);
+            string name = request.Target switch { "/lower" => field[..colon].ToLowerInvariant(), "/upper" => field[..colon].ToUpperInvariant(), _ => field[..colon] };
+            return name + field[colon..];
+        }))), async (client, origin) =>
+        {
+            var said = new StringBuilder();
+            foreach (string target in (string[])["/upper", "/lower", "/written", "/upper"])
+            {
+                using HttpResponseMessage response = await client.GetAsync(new Uri(origin, target), TestContext.Current.CancellationToken);
+                said.AppendLine(await SideBySide.DescribeAsync(response));
+            }
+
+            return said.ToString();
+        });
+        // (what the case is there for: both kinds of names were among them)
+        Assert.Equal(4, run.Program.Split("  X-Frame-Options: DENY").Length - 1);
+        Assert.Equal((2, 1, 1), (run.Program.Split("  X-FORWARDED-FOR:").Length - 1, run.Program.Split("  x-forwarded-for:").Length - 1, run.Program.Split("  X-Forwarded-For:").Length - 1));
+    }
+
+    /// <summary>(C5) HTTP/2 and HTTP/3 bring a field's name in small letters, or as a number of their own tables: the fields are sorted the same.</summary>
+    /// <param name="version">The version, exactly.</param>
+    [Theory]
+    [InlineData("1.1")]
+    [InlineData("2.0")]
+    [InlineData("3.0")]
+    public async Task SortsFieldsOverEveryProtocol(string version)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        (string, string)[] fields = [.. s_fields.Select(field => field.Split(": ", 2)).Where(field => field[0] != "TE").Select(field => (field[0].ToLowerInvariant(), field[1]))];
+        using var origin = new HttpClientHttp3Tests.Http3Origin(pki, exchange => _ = exchange.Respond(200, "ok", fields));
+        using HttpClient client = SideBySide.Client(SideBySideHandler.Workers, root: pki.Root);
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"https://localhost:{origin.Port}/") { Version = Version.Parse(version), VersionPolicy = HttpVersionPolicy.RequestVersionExact };
+        using HttpResponseMessage response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+        Assert.Equal((Version.Parse(version), HttpStatusCode.OK), (response.Version, response.StatusCode));
+        string[] ofContent = ["allow", "content-disposition", "content-encoding", "content-language", "content-length", "content-location", "content-md5", "content-range", "content-type", "expires", "last-modified"];
+        Assert.Equal(ofContent, response.Content.Headers.NonValidated.Select(field => field.Key.ToLowerInvariant()).Order(StringComparer.Ordinal));
+        string[] ofMessage = [.. fields.Select(field => field.Item1).Except(ofContent).Order(StringComparer.Ordinal)];
+        Assert.Equal(ofMessage, response.Headers.NonValidated.Select(field => field.Key.ToLowerInvariant()).Intersect(ofMessage).Order(StringComparer.Ordinal));
+        Assert.DoesNotContain(response.Headers.NonValidated, field => ofContent.Contains(field.Key.ToLowerInvariant()));
     }
 
     /// <summary>(C5) A field that a program gave several values goes out as one line, its values apart as .NET's handler writes them: a User-Agent's products by a space, cookies by "; ", all others by a comma.</summary>

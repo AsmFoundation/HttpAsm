@@ -697,9 +697,10 @@ extern httpasm_cookies_count        ; uint32_t (cookies)
 extern httpasm_cookies_list         ; int64_t (cookies, const httpasm_cookie_request *of, room, size, uint32_t *count): octets needed
 
 ; -----------------------------------------------------------------------------
-; Upstreams (phase G, httpasm.h "Upstreams"): an asynchronous HTTP/1.1 client inside the
-; server's own workers. A handler sends its exchange's request to an upstream and returns; the
-; same worker calls done() with the answer, and done() answers the exchange there.
+; Upstreams (phase G, httpasm.h "Upstreams"): an asynchronous HTTP client inside the server's own
+; workers, over HTTP/1.1, HTTP/2 and HTTP/3. A handler sends its exchange's request to an upstream
+; and returns; the same worker calls done() with the answer, and done() answers the exchange there.
+; Any other thread posts its request, and a worker sends it the same way.
 ; -----------------------------------------------------------------------------
 ; httpasm_upstream_policy (an enum: 4 octets)
 HTTPASM_UPSTREAM_FIRST          equ 0   ; the first member that is not resting (Caddy's lb_policy first)

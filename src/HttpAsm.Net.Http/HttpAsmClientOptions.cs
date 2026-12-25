@@ -4,25 +4,21 @@ using HttpAsm.Net.Http.Stages;
 namespace HttpAsm.Net.Http;
 
 /// <summary>
-/// How an <see cref="HttpAsmHandler"/> connects and pools: HttpAsm's own options (the owner's pick of 2026-12-12,
-/// "Options of its own"), not <see cref="System.Net.Http.SocketsHttpHandler"/>'s settings mirrored. A handler copies
-/// them when it is built, so changing this object afterwards changes no handler.
+/// How an <see cref="HttpAsmHandler"/> connects and pools, and what it does for a request above that: redirects, cookies,
+/// credentials, proxies, content codings. The names are HttpAsm's own; an application that has settings for
+/// <see cref="System.Net.Http.SocketsHttpHandler"/> keeps them under .NET's names in <see cref="SocketsHttpHandlerOptions"/>,
+/// which converts to this. A handler copies the options when it is built, so changing this object afterwards changes no
+/// handler.
 /// </summary>
 /// <remarks>
-/// Phase C0 (docs/DESIGN.md, section 7, "M5's client") honours <see cref="MaxConnectionsPerOrigin"/>,
-/// <see cref="ConnectTimeout"/>, <see cref="Workers"/> and <see cref="Engine"/>, C1 adds <see cref="Tls"/>,
-/// <see cref="IdleTimeout"/>, <see cref="ConnectionLifetime"/> and <see cref="IoBackend"/>, C2 adds
-/// <see cref="MaxResponseDrainSize"/>, <see cref="ResponseDrainTimeout"/> and <see cref="Expect100ContinueTimeout"/>,
-/// C3c adds .NET's HTTP/2 options - <see cref="EnableMultipleHttp2Connections"/>, <see cref="KeepAlivePingDelay"/>,
-/// <see cref="KeepAlivePingTimeout"/> and <see cref="KeepAlivePingPolicy"/> -, C3e
-/// <see cref="Http2ConnectionPerWorker"/>, the HTTP/2 connection model that lost the default, C4d .NET's
-/// <see cref="EnableMultipleHttp3Connections"/>, and C4e <see cref="EnableEarlyData"/>. C5 adds what lies above the connection -
-/// <see cref="MaxRedirects"/>, <see cref="Cookies"/>, <see cref="Decompression"/>, <see cref="Credentials"/>,
-/// <see cref="PreAuthenticate"/>, <see cref="Proxy"/> and <see cref="DefaultProxyCredentials"/> -: one setting for each thing, where 0
-/// or null turns it off, so that no two can disagree (the owner's pick of 2026-12-24, "Short, one each");
-/// <see cref="SocketsHttpHandlerOptions"/> has .NET's names for all of them and converts to these. Like .NET's own handler, no option bounds
-/// a response's wait: <see cref="System.Net.Http.HttpClient.Timeout"/> and the request's token do, and either ends the
-/// request at once.
+/// <para>
+/// One setting for each thing, where 0 or null turns it off, so that no two can disagree. The defaults do what .NET's handler does, but for
+/// <see cref="Decompression"/>: compressed answers are asked for and decoded.
+/// </para>
+/// <para>
+/// Like .NET's own handler, no option bounds a response's wait: <see cref="System.Net.Http.HttpClient.Timeout"/> and the request's token do,
+/// and either ends the request at once.
+/// </para>
 /// </remarks>
 public sealed class HttpAsmClientOptions
 {
@@ -35,7 +31,7 @@ public sealed class HttpAsmClientOptions
     /// .NET's own handler opens by default.
     /// </summary>
     /// <remarks>Footgun: an HTTP/1.1 connection carries one request at a time, so a low limit queues requests behind
-    /// slow answers - the wait counts against the caller's timeout, not against <see cref="ConnectTimeout"/>. (C5) Behind an
+    /// slow answers - the wait counts against the caller's timeout, not against <see cref="ConnectTimeout"/>. Behind an
     /// HTTP proxy all http origins share the connections to it, and this is the limit of them together, as in .NET's handler; tunnels
     /// (https origins, SOCKS) count for each origin.</remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set below 1.</exception>
@@ -50,9 +46,10 @@ public sealed class HttpAsmClientOptions
     /// <summary>
     /// How long a new connection may take to be established before the request fails; default
     /// <see cref="Timeout.InfiniteTimeSpan"/>, leaving it to the caller's own timeout (an <see cref="HttpClient"/>'s
-    /// 100 s by default), as .NET's handler does. (C4d) A QUIC handshake ends after ten seconds even so, as .NET's does:
-    /// an origin that must be HTTP/3 and answers nothing fails its request then. (C5) Through a proxy it covers the whole way: the connection to the
-    /// proxy, what the proxy asks and hears, the tunnel, and the server's TLS handshake in it.
+    /// 100 s by default), as .NET's handler does. A QUIC handshake ends after ten seconds even so, as .NET's does:
+    /// an origin that must be HTTP/3 and answers nothing fails its request then. Through a proxy it covers the whole way: the connection to the
+    /// proxy, what the proxy asks and hears, the tunnel, and the server's TLS handshake in it. A name that has to be looked up first gets as long again for that,
+    /// where .NET's handler counts both together.
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">Set to zero, to a negative span other than
     /// <see cref="Timeout.InfiniteTimeSpan"/>, or past <see cref="int.MaxValue"/> milliseconds.</exception>
@@ -92,8 +89,7 @@ public sealed class HttpAsmClientOptions
     private int _workers;
 
     /// <summary>
-    /// What carries the requests (the owner's pick after phase C0's measurement, 2026-12-14):
-    /// <see cref="HttpAsmClientEngine.Workers"/> by default, or <see cref="HttpAsmClientEngine.Blocking"/> for a process
+    /// What carries the requests: <see cref="HttpAsmClientEngine.Workers"/> by default, or <see cref="HttpAsmClientEngine.Blocking"/> for a process
     /// that sends one request at a time - read the footgun on it first.
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">Set to a value <see cref="HttpAsmClientEngine"/> does not
@@ -109,7 +105,7 @@ public sealed class HttpAsmClientOptions
     private HttpAsmClientEngine _engine = HttpAsmClientEngine.Workers;
 
     /// <summary>
-    /// (C1) How https connections judge the servers they reach: by default, every server's certificate chain must
+    /// How https connections judge the servers they reach: by default, every server's certificate chain must
     /// reach one of the system's trust anchors and name the request's host. The handshake, TLS 1.3 or 1.2, runs in the
     /// engine (<see cref="Engine"/>) like the rest of the exchange, under <see cref="ConnectTimeout"/>.
     /// </summary>
@@ -123,45 +119,45 @@ public sealed class HttpAsmClientOptions
     private HttpAsmTlsOptions _tls = new();
 
     /// <summary>
-    /// (C1) How long a connection may wait in the pool between requests before it is closed; default one minute, as
+    /// How long a connection may wait in the pool between requests before it is closed; default one minute, as
     /// .NET's <c>SocketsHttpHandler.PooledConnectionIdleTimeout</c>. <see cref="TimeSpan.Zero"/>: no connection is
     /// kept for another request (each request asks the server to close, <c>Connection: close</c>);
-    /// <see cref="Timeout.InfiniteTimeSpan"/>: kept until the server closes it or the handler is disposed.
+    /// <see cref="Timeout.InfiniteTimeSpan"/>, or anything past <see cref="int.MaxValue"/> milliseconds (24 days; <see cref="TimeSpan.MaxValue"/> is how programs write "never"): kept until the server closes it or the handler is disposed.
     /// </summary>
     /// <remarks>A connection the server closed while it idled is found closed before a request is sent on it (the
     /// request then goes on a new one), so a timeout longer than the server's own keep-alive costs a dial, never a
-    /// request. (C4d) An HTTP/3 connection idles no longer than QUIC's idle timeout allows, the shorter of the server's and
+    /// request. An HTTP/3 connection idles no longer than QUIC's idle timeout allows, the shorter of the server's and
     /// ours - which is this option's and a second, 30 seconds at least and ten minutes at most.</remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set to a negative span other than
-    /// <see cref="Timeout.InfiniteTimeSpan"/>, or past <see cref="int.MaxValue"/> milliseconds.</exception>
+    /// <see cref="Timeout.InfiniteTimeSpan"/>.</exception>
     public TimeSpan IdleTimeout
     {
         get => _idleTimeout;
-        set => _idleTimeout = Window(value);
+        set => _idleTimeout = PoolWindow(value);
     }
 
     private TimeSpan _idleTimeout = TimeSpan.FromMinutes(1);
 
     /// <summary>
-    /// (C1) How long a connection may be used from its dial: an older one is closed once its request is answered,
+    /// How long a connection may be used from its dial: an older one is closed once its request is answered,
     /// never reused; default <see cref="Timeout.InfiniteTimeSpan"/>, as .NET's
-    /// <c>SocketsHttpHandler.PooledConnectionLifetime</c>. Set it to spread a long-lived client's requests over the
+    /// <c>SocketsHttpHandler.PooledConnectionLifetime</c>, and what anything past <see cref="int.MaxValue"/> milliseconds means too. Set it to spread a long-lived client's requests over the
     /// instances behind one address (a load balancer's), which a kept connection would otherwise never leave.
     /// <see cref="TimeSpan.Zero"/>: no connection is reused.
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">Set to a negative span other than
-    /// <see cref="Timeout.InfiniteTimeSpan"/>, or past <see cref="int.MaxValue"/> milliseconds.</exception>
+    /// <see cref="Timeout.InfiniteTimeSpan"/>.</exception>
     public TimeSpan ConnectionLifetime
     {
         get => _connectionLifetime;
-        set => _connectionLifetime = Window(value);
+        set => _connectionLifetime = PoolWindow(value);
     }
 
     private TimeSpan _connectionLifetime = Timeout.InfiniteTimeSpan;
 
     /// <summary>
-    /// (C1) The interface the workers engine's event loops wait on: <see cref="HttpAsmIoBackend.Epoll"/>, the default
-    /// (the library's own, chosen by measurement for its server in M1), or <see cref="HttpAsmIoBackend.IoUring"/>,
+    /// The interface the workers engine's event loops wait on: <see cref="HttpAsmIoBackend.Epoll"/>, the default
+    /// (the library's own, chosen by measurement), or <see cref="HttpAsmIoBackend.IoUring"/>,
     /// each worker on its own ring - epoll where the kernel refuses one. The blocking engine makes plain system calls
     /// either way.
     /// </summary>
@@ -178,7 +174,7 @@ public sealed class HttpAsmClientOptions
     private HttpAsmIoBackend _ioBackend = HttpAsmIoBackend.Epoll;
 
     /// <summary>
-    /// (C2: the owner's pick of 2026-12-18, "Drain, then reuse") The most of a response body's octets the workers
+    /// The most of a response body's octets the workers
     /// engine reads and drops to keep its connection when the body is disposed before its end; default 1 MiB, as .NET's
     /// <c>SocketsHttpHandler.MaxResponseDrainSize</c>. A body with more left - known at once from its Content-Length,
     /// met on the way for a chunked one - closes its connection instead, as does a body the close delimits (its end is
@@ -200,7 +196,7 @@ public sealed class HttpAsmClientOptions
     private int _maxResponseDrainSize = 1024 * 1024;
 
     /// <summary>
-    /// (C2) How long the workers engine may take draining a disposed response body's rest
+    /// How long the workers engine may take draining a disposed response body's rest
     /// (<see cref="MaxResponseDrainSize"/>) before it closes the connection instead; default 2 s, as .NET's
     /// <c>SocketsHttpHandler.ResponseDrainTimeout</c>, counted from the disposal: octets that keep coming do not extend
     /// it. <see cref="TimeSpan.Zero"/>: nothing is drained; <see cref="Timeout.InfiniteTimeSpan"/>: about 49 days,
@@ -217,7 +213,7 @@ public sealed class HttpAsmClientOptions
     private TimeSpan _responseDrainTimeout = TimeSpan.FromSeconds(2);
 
     /// <summary>
-    /// (C2: the owner's pick of 2026-12-18, "The rest of C2") How long the workers engine holds the body of a request
+    /// How long the workers engine holds the body of a request
     /// that expects 100 (Continue) (<c>HttpRequestMessage.Headers.ExpectContinue</c>): the head goes first, and the body
     /// once the server's 100 came or this passed; default 1 s, as .NET's
     /// <c>SocketsHttpHandler.Expect100ContinueTimeout</c>. <see cref="TimeSpan.Zero"/>: the body follows its head at
@@ -226,7 +222,7 @@ public sealed class HttpAsmClientOptions
     /// </summary>
     /// <remarks>
     /// The wait is the point: a server that refuses the request (a 401, a 413) says so before the body travels, and a
-    /// content that is not one of the kept types (a <c>StreamContent</c>, say) is not even serialized until the 100.
+    /// content that does not hold its octets already (a <c>StreamContent</c>, say) is not even serialized until the 100.
     /// Its cost is a round trip per request - and this window per request for a server that never sends a 100 (an
     /// HTTP/1.0 hop). A final answer that comes before the 100 is the request's answer: its body is never sent and the
     /// connection closes after it, where .NET's handler sends a small body, or any body after a success, to keep its
@@ -243,13 +239,13 @@ public sealed class HttpAsmClientOptions
     private TimeSpan _expect100ContinueTimeout = TimeSpan.FromSeconds(1);
 
     /// <summary>
-    /// (C3c) Whether the workers engine may open more HTTP/2 connections to an origin once every one it has carries as
+    /// Whether the workers engine may open more HTTP/2 connections to an origin once every one it has carries as
     /// many streams as the server allows (its SETTINGS_MAX_CONCURRENT_STREAMS); default false, as .NET's
     /// <c>SocketsHttpHandler.EnableMultipleHttp2Connections</c>: the requests past the server's limit wait on the open
     /// connection for a stream to end. True: another connection opens for them, within
     /// <see cref="MaxConnectionsPerOrigin"/>'s share.
     /// </summary>
-    /// <remarks>(C3e) An origin's HTTP/2 requests all go to one of the engine's workers by default (one connection per
+    /// <remarks>An origin's HTTP/2 requests all go to one of the engine's workers by default (one connection per
     /// origin, as .NET's handler keeps), so the connections this option opens are that worker's: they add streams, not
     /// threads - that worker's one thread still carries every one of them - and they count against
     /// <see cref="MaxConnectionsPerOrigin"/> whole. Under <see cref="Http2ConnectionPerWorker"/> each worker opens its
@@ -257,7 +253,7 @@ public sealed class HttpAsmClientOptions
     public bool EnableMultipleHttp2Connections { get; set; }
 
     /// <summary>
-    /// (C4d) Whether the workers engine may open more HTTP/3 connections to an origin once every one it has carries as many
+    /// Whether the workers engine may open more HTTP/3 connections to an origin once every one it has carries as many
     /// streams as the server allows (QUIC's MAX_STREAMS); default false, as .NET's
     /// <c>SocketsHttpHandler.EnableMultipleHttp3Connections</c>: the requests past the server's limit wait on the open
     /// connection for a stream to end. True: another connection opens for them, within
@@ -269,7 +265,7 @@ public sealed class HttpAsmClientOptions
     public bool EnableMultipleHttp3Connections { get; set; }
 
     /// <summary>
-    /// (C4e: the owner's pick of 2026-12-22, "An option, off") Whether an HTTP/3 connection that resumes a session sends the requests that
+    /// Whether an HTTP/3 connection that resumes a session sends the requests that
     /// wait for it in its very first packets - TLS's early data, 0-RTT -, where the server's tickets allow it: their answers come a
     /// round trip sooner. Default false. Only GET, HEAD, OPTIONS and TRACE without content go so; any other request waits for the
     /// handshake. No counterpart in <see cref="System.Net.Http.SocketsHttpHandler"/>.
@@ -286,9 +282,9 @@ public sealed class HttpAsmClientOptions
     public bool EnableEarlyData { get; set; }
 
     /// <summary>
-    /// (C3c) How long an HTTP/2 connection may stay silent - nothing at all read from it - before the workers engine
+    /// How long an HTTP/2 connection may stay silent - nothing at all read from it - before the workers engine
     /// sends a PING to learn whether it still lives; default <see cref="Timeout.InfiniteTimeSpan"/>, no pings, as
-    /// .NET's <c>SocketsHttpHandler.KeepAlivePingDelay</c>. A ping whose ACK does not come within
+    /// .NET's <c>SocketsHttpHandler.KeepAlivePingDelay</c>, and what anything past <see cref="int.MaxValue"/> milliseconds means too. A ping whose ACK does not come within
     /// <see cref="KeepAlivePingTimeout"/> breaks the connection, and <see cref="KeepAlivePingPolicy"/> says whether an
     /// idle connection pings too.
     /// </summary>
@@ -298,7 +294,7 @@ public sealed class HttpAsmClientOptions
     /// the server restarts the delay. HTTP/1.1 connections never ping.
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set below one second other than
-    /// <see cref="Timeout.InfiniteTimeSpan"/>, or past <see cref="int.MaxValue"/> milliseconds.</exception>
+    /// <see cref="Timeout.InfiniteTimeSpan"/>.</exception>
     public TimeSpan KeepAlivePingDelay
     {
         get => _keepAlivePingDelay;
@@ -308,9 +304,9 @@ public sealed class HttpAsmClientOptions
     private TimeSpan _keepAlivePingDelay = Timeout.InfiniteTimeSpan;
 
     /// <summary>
-    /// (C3c) How long the workers engine waits for a keep-alive ping's ACK (<see cref="KeepAlivePingDelay"/>) before it
+    /// How long the workers engine waits for a keep-alive ping's ACK (<see cref="KeepAlivePingDelay"/>) before it
     /// takes the connection for broken; default 20 s, as .NET's <c>SocketsHttpHandler.KeepAlivePingTimeout</c>.
-    /// <see cref="Timeout.InfiniteTimeSpan"/>: about 49 days, the most the library's window holds - in practice the ACK
+    /// <see cref="Timeout.InfiniteTimeSpan"/>, or anything past <see cref="int.MaxValue"/> milliseconds: about 49 days, the most the library's window holds - in practice the ACK
     /// is awaited without end, and no other ping goes meanwhile.
     /// </summary>
     /// <remarks>
@@ -323,7 +319,7 @@ public sealed class HttpAsmClientOptions
     /// ended before the ACK still breaks when it does not come.
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set below one second other than
-    /// <see cref="Timeout.InfiniteTimeSpan"/>, or past <see cref="int.MaxValue"/> milliseconds.</exception>
+    /// <see cref="Timeout.InfiniteTimeSpan"/>.</exception>
     public TimeSpan KeepAlivePingTimeout
     {
         get => _keepAlivePingTimeout;
@@ -333,7 +329,7 @@ public sealed class HttpAsmClientOptions
     private TimeSpan _keepAlivePingTimeout = TimeSpan.FromSeconds(20);
 
     /// <summary>
-    /// (C3c) When an HTTP/2 connection pings (<see cref="KeepAlivePingDelay"/>): <see cref="HttpKeepAlivePingPolicy.Always"/>,
+    /// When an HTTP/2 connection pings (<see cref="KeepAlivePingDelay"/>): <see cref="HttpKeepAlivePingPolicy.Always"/>,
     /// the default as .NET's <c>SocketsHttpHandler.KeepAlivePingPolicy</c>, while it waits in the pool too;
     /// <see cref="HttpKeepAlivePingPolicy.WithActiveRequests"/> only while a request is open on it.
     /// </summary>
@@ -359,20 +355,19 @@ public sealed class HttpAsmClientOptions
     /// Whether every worker of the workers engine sends an HTTP/2 origin's requests over a connection of its own (true),
     /// rather than all of them going to one worker's connection (the default, false): one HTTP/2 connection per origin,
     /// as .NET's own handler keeps and as RFC 9113 9.1 asks of a client. Set it for one origin's large downloads on many
-    /// cores: measured on four workers against SocketsHttpHandler (C3e, 2026-12-19), one connection per worker read
+    /// cores: measured on four workers against SocketsHttpHandler (2026-12-19), one connection per worker read
     /// 1 MiB answers 1.29 times faster (1,773 a second against 1,379: four threads read them, not one) at 20% more CPU
     /// an octet, and cost more CPU a request than the default in every other scenario - 1.59 times more on small answers
     /// with many in flight. No counterpart in <see cref="System.Net.Http.SocketsHttpHandler"/>, which has no workers.
     /// </summary>
     /// <remarks>
-    /// (The owner's pick of 2026-12-19, "A public option", after C3e measured the two models: the faster one the
-    /// default, the other kept where it wins - as C0 kept <see cref="HttpAsmClientEngine.Blocking"/>.) Under the default,
+    /// Under the default,
     /// one worker carries all of an origin's HTTP/2 requests - its thread is their ceiling -, and past the server's
     /// stream limit requests wait for a stream unless <see cref="EnableMultipleHttp2Connections"/> opens more
     /// connections on that worker (within <see cref="MaxConnectionsPerOrigin"/> whole); with this option each worker
     /// keeps its own connections, within its share of <see cref="MaxConnectionsPerOrigin"/>. HTTP/1.1 origins are not
     /// affected either way, nor an origin whose server chose HTTP/1.1 when offered h2: from its first such answer on, its
-    /// requests go as HTTP/1.1, spread over the workers, as .NET's handler stops offering h2 to it. (C4d) HTTP/3's requests
+    /// requests go as HTTP/1.1, spread over the workers, as .NET's handler stops offering h2 to it. HTTP/3's requests
     /// follow it too, over a connection an origin or a connection a worker. The blocking engine speaks HTTP/1.1 alone and
     /// ignores it.
     /// Footgun: an origin then sees one connection per worker - against RFC 9113 9.1's "SHOULD NOT open more than one" -,
@@ -381,7 +376,7 @@ public sealed class HttpAsmClientOptions
     public bool Http2ConnectionPerWorker { get; set; }
 
     /// <summary>
-    /// (C5) How many redirects a request follows, one after another; 50 by default, as .NET's handler. 0 follows none: a 3xx answer is
+    /// How many redirects a request follows, one after another; 50 by default, as .NET's handler. 0 follows none: a 3xx answer is
     /// handed back as it came, its Location the caller's to read. Past the limit the last 3xx answer is handed back, not an exception.
     /// </summary>
     /// <remarks>
@@ -406,8 +401,8 @@ public sealed class HttpAsmClientOptions
     private int _maxRedirects = 50;
 
     /// <summary>
-    /// (C5) The cookies: kept from every answer and sent back where they belong, in HttpAsm's own store (the owner's pick of 2026-12-24,
-    /// "Ours alone"). A new one by default, as .NET's handler keeps cookies by default; null keeps none and sends none. Give one store
+    /// The cookies: kept from every answer and sent back where they belong, in HttpAsm's own store.
+    /// A new one by default, as .NET's handler keeps cookies by default; null keeps none and sends none. Give one store
     /// to several handlers to share what they know, or keep a reference to read a session's cookie.
     /// </summary>
     /// <remarks>
@@ -417,8 +412,8 @@ public sealed class HttpAsmClientOptions
     public HttpAsmCookies? Cookies { get; set; } = new();
 
     /// <summary>
-    /// (C5) The content codings undone for the caller: gzip, deflate, Brotli and Zstandard, all of them by default (the owner's pick of
-    /// 2026-12-24, "And decompress"), where .NET's handler undoes none until asked. A request then says that it takes them, and its
+    /// The content codings undone for the caller: gzip, deflate, Brotli and Zstandard, all of them by default,
+    /// where .NET's handler undoes none until asked. A request then says that it takes them, and its
     /// answer's content is read as plain octets, without the Content-Encoding and Content-Length that spoke of the coded ones.
     /// <see cref="DecompressionMethods.None"/> asks for none and undoes none.
     /// </summary>
@@ -462,7 +457,7 @@ public sealed class HttpAsmClientOptions
     internal string? AskedCodings => DecompressionIsSet ? null : DecompressionHandler.Everything;
 
     /// <summary>
-    /// (C5) What answers a server that asks who is there (401): null, the default, leaves the 401 to the caller. A
+    /// What answers a server that asks who is there (401): null, the default, leaves the 401 to the caller. A
     /// <see cref="CredentialCache"/> ties each credential to a place and a scheme.
     /// </summary>
     /// <remarks>
@@ -483,7 +478,7 @@ public sealed class HttpAsmClientOptions
     public ICredentials? Credentials { get; set; }
 
     /// <summary>
-    /// (C5) Whether <see cref="Credentials"/> go with a request before the server asks, once it asked for them at that place: it saves
+    /// Whether <see cref="Credentials"/> go with a request before the server asks, once it asked for them at that place: it saves
     /// the 401 and the second request each time. False by default, as in .NET's handler; the first request to a place goes without
     /// either way.
     /// </summary>
@@ -501,7 +496,7 @@ public sealed class HttpAsmClientOptions
     public bool PreAuthenticate { get; set; }
 
     /// <summary>
-    /// (C5) What stands between the handler and the servers: null for nothing. While nobody set it, the system's -
+    /// What stands between the handler and the servers: null for nothing. While nobody set it, the system's -
     /// <see cref="HttpClient.DefaultProxy"/>, which reads HTTP_PROXY, HTTPS_PROXY, ALL_PROXY and NO_PROXY - as for .NET's handler.
     /// A <see cref="WebProxy"/> brings its own credentials.
     /// </summary>
@@ -536,23 +531,41 @@ public sealed class HttpAsmClientOptions
     internal bool ProxyIsSet => _proxyIsSet;
 
     /// <summary>
-    /// (C5) What answers a proxy that asks who is there (407, or a SOCKS server's user name and password) and has no credentials of its own
+    /// What answers a proxy that asks who is there (407, or a SOCKS server's user name and password) and has no credentials of its own
     /// (<see cref="IWebProxy.Credentials"/> null): the system's, whose settings seldom name a user, and one set as <see cref="Proxy"/> without any, as in .NET's
     /// handler. Null, the default: nothing answers it.
     /// </summary>
-    /// <remarks>Read once, with the proxy's own, at the handler's first request.</remarks>
+    /// <remarks>Footgun, .NET's own: which object answers, the proxy's own or this one, is settled at the handler's first request, and another one put into the proxy later
+    /// is not seen. A password that has to change while the handler runs belongs in a <see cref="CredentialCache"/>, whose entry can be taken out and put in anew.</remarks>
     public ICredentials? DefaultProxyCredentials { get; set; }
 
     /// <summary>(C3c) A keep-alive ping's window checked as .NET's handler checks its own - at least one second, or
-    /// infinite - and within what the library's millisecond fields hold.</summary>
+    /// infinite. (C5: one that is longer than the library's millisecond fields hold is <see cref="IsEndless"/>; it was refused until 2026-12-25.)</summary>
     /// <param name="value">The span.</param>
     /// <returns><paramref name="value"/>.</returns>
-    /// <exception cref="ArgumentOutOfRangeException">Below one second other than infinite, or past
-    /// <see cref="int.MaxValue"/> milliseconds.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Below one second other than infinite.</exception>
     private static TimeSpan PingWindow(TimeSpan value) =>
-        value == Timeout.InfiniteTimeSpan || (value >= TimeSpan.FromSeconds(1) && value.TotalMilliseconds <= int.MaxValue)
+        value == Timeout.InfiniteTimeSpan || value >= TimeSpan.FromSeconds(1)
             ? value
             : throw new ArgumentOutOfRangeException(nameof(value), value, "at least one second, or Timeout.InfiniteTimeSpan");
+
+    /// <summary>(C1) One of the pool's two windows checked as .NET's handler checks them: zero, infinite, or any positive span. (C5: one that is longer than the library's millisecond fields hold is <see cref="IsEndless"/>; it was refused until
+    /// 2026-12-25.)</summary>
+    /// <param name="value">The span.</param>
+    /// <returns><paramref name="value"/>.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">Negative other than infinite.</exception>
+    private static TimeSpan PoolWindow(TimeSpan value) =>
+        value == Timeout.InfiniteTimeSpan || value >= TimeSpan.Zero
+            ? value
+            : throw new ArgumentOutOfRangeException(nameof(value), value, "zero, positive, or Timeout.InfiniteTimeSpan");
+
+    /// <summary>
+    /// (C5) Whether a window has no end that anybody would live to see: it is infinite, or longer than <see cref="int.MaxValue"/> milliseconds, 24 days, which is as far as .NET counts a wait and half of what the library's fields hold.
+    /// <see cref="TimeSpan.MaxValue"/> is how many programs write "never"; .NET's handler takes it for the pool's windows and the pings' (its other three it bounds as <see cref="Window"/> does), and so an engine reads it as infinite there.
+    /// </summary>
+    /// <param name="window">The option's value.</param>
+    /// <returns>True: the engine uses what the library's field has for "none".</returns>
+    internal static bool IsEndless(TimeSpan window) => window == Timeout.InfiniteTimeSpan || window.TotalMilliseconds > int.MaxValue;
 
     /// <summary>(C1) A window option's value checked: zero, infinite, or a positive span the library's millisecond
     /// fields hold.</summary>
@@ -605,8 +618,8 @@ public sealed class HttpAsmClientOptions
 }
 
 /// <summary>
-/// (C1) The interfaces the workers engine's event loops can wait on (<see cref="HttpAsmClientOptions.IoBackend"/>):
-/// both the library's server backends, which its server chose between by measurement in M1.
+/// The interfaces the workers engine's event loops can wait on (<see cref="HttpAsmClientOptions.IoBackend"/>): the two that the
+/// library's server has, whose default was chosen between them by measurement.
 /// </summary>
 public enum HttpAsmIoBackend
 {
@@ -619,28 +632,27 @@ public enum HttpAsmIoBackend
 }
 
 /// <summary>
-/// The engines an <see cref="HttpAsmHandler"/> can carry its requests with. Phase C0 measured three against .NET's
-/// own <see cref="System.Net.Http.SocketsHttpHandler"/> on one CPU (docs/DESIGN.md, section 7, "C0 measured"); the
-/// owner kept these two and removed the third (.NET's sockets with HttpAsm's HTTP/1.1 codec), which was cheaper than
-/// .NET's handler in none of the four scenarios.
+/// The engines an <see cref="HttpAsmHandler"/> can carry its requests with, each the cheaper one for its kind of program:
+/// <see cref="Workers"/> where requests are in flight together, <see cref="Blocking"/> where one follows the other. Only the first speaks
+/// HTTP/2 and HTTP/3, goes through proxies and hands an answer over before all of it is there.
 /// </summary>
 public enum HttpAsmClientEngine
 {
     /// <summary>
     /// HttpAsm's own event loops, the default: each request is handed from the caller's thread to one of the handler's
     /// worker threads, which sends it over that worker's pooled connections and builds the answer there; the caller's
-    /// continuation then runs on .NET's thread pool. The cheapest with requests in flight - in C0, 1.21 times less CPU
-    /// a request than SocketsHttpHandler with 32 in flight, and 1.05 times less with 256 waiting on a slow origin, at
-    /// the origin's full rate. One request at a time it costs about 1.2 times SocketsHttpHandler's CPU, since each
-    /// request crosses to the worker and back (two thread wake-ups against one).
+    /// continuation then runs on .NET's thread pool. The cheapest with requests in flight together: with 32 small ones
+    /// over HTTP/1.1 in the clear it took 1.2 to 1.7 times less CPU a request than SocketsHttpHandler (two machines, December 2026). One
+    /// request at a time in the clear costs 1.1 to 1.2 times SocketsHttpHandler's CPU, since each request crosses to
+    /// the worker and back (two thread wake-ups against one).
     /// </summary>
     Workers,
 
     /// <summary>
     /// The library's blocking HTTP/1.1 client, one per connection, each request's whole exchange one call on a .NET
-    /// thread-pool thread: the cheapest when a process sends one request at a time - in C0, 1.33 times less CPU a
-    /// request than SocketsHttpHandler. HTTP/1.1 only, in the clear or over TLS; HTTP/2 and HTTP/3, and (C5) the way through a proxy, are
-    /// <see cref="Workers"/>' alone.
+    /// thread-pool thread: the cheapest when a process sends one request at a time - 1.3 times less CPU a
+    /// request than SocketsHttpHandler in the clear, 1.9 times over TLS (December 2026). HTTP/1.1 only, in the clear or over TLS; HTTP/2 and HTTP/3, and the way through a proxy, are
+    /// <see cref="Workers"/>' alone: a request that needs one of them throws <see cref="NotSupportedException"/> here.
     /// </summary>
     /// <remarks>Footgun: every request in flight holds a thread-pool thread for its whole exchange, and the pool adds
     /// threads slowly - with 256 requests waiting 50 ms each on a slow origin, C0 measured 143 completed a second of

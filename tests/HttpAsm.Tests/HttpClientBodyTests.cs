@@ -144,6 +144,72 @@ public sealed class HttpClientBodyTests
     }
 
     /// <summary>
+    /// A copy to a target that takes its time, and the response disposed meanwhile, by a program that has waited long enough: whatever becomes of that copy, the target gets no octet of another answer. The array it is written from
+    /// must not go back to the pool under it, where the next answer takes it. (.NET's handler writes from its connection's own buffer, which goes to nobody else.)
+    /// </summary>
+    /// <param name="way">What copies: the content or its stream, by a task or on a thread that blocks.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("content")]
+    [InlineData("stream")]
+    [InlineData("content, blocking")]
+    [InlineData("stream, blocking")]
+    public async Task KeepsItsArrayWhileACopyReadsIt(string way)
+    {
+        CancellationToken ends = TestContext.Current.CancellationToken;
+        byte[] body = Pattern(100_000);
+        HttpContent content = ResponseBuilder.Content(body);
+        Stream stream = await content.ReadAsStreamAsync(ends);
+        using var target = new SlowTarget();
+        Task copy = way switch
+        {
+            "content" => content.CopyToAsync(target, ends),
+            "stream" => stream.CopyToAsync(target, ends),
+            "content, blocking" => Task.Run(() => content.CopyTo(target, null, ends), ends),
+            _ => Task.Run(() => stream.CopyTo(target), ends),
+        };
+        Assert.True(target.Began.Wait(TimeSpan.FromSeconds(10), ends), "the copy never began");
+        content.Dispose();
+
+        // Whoever asks the pool next on this thread gets the array that came back last on it: the next answer of about this size, say.
+        byte[] another = System.Buffers.ArrayPool<byte>.Shared.Rent(body.Length);
+        another.AsSpan().Fill(0xEE);
+        target.Go.Set();
+        await copy.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        System.Buffers.ArrayPool<byte>.Shared.Return(another);
+        Assert.Equal(body, target.Taken);
+        await Assert.ThrowsAnyAsync<Exception>(() => content.ReadAsByteArrayAsync(ends));
+    }
+
+    /// <summary>A stream that looks at what it is given only once a test says so, as one that is slow to send does.</summary>
+    private sealed class SlowTarget : MemoryStream
+    {
+        /// <summary>Set once a write came.</summary>
+        public ManualResetEventSlim Began { get; } = new();
+
+        /// <summary>Set by the test: the write may look at its octets.</summary>
+        public ManualResetEventSlim Go { get; } = new();
+
+        /// <summary>What it was given, as that was when it looked.</summary>
+        public byte[] Taken { get; private set; } = [];
+
+        /// <summary>Takes a write's octets once it may, on another thread.</summary>
+        /// <param name="buffer">They.</param>
+        /// <param name="cancellationToken">Unused.</param>
+        /// <returns>When it took them.</returns>
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) => new(Task.Run(() => Write(buffer.Span), CancellationToken.None));
+
+        /// <summary>Takes a write's octets once it may.</summary>
+        /// <param name="buffer">They.</param>
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            Began.Set();
+            Go.Wait(TimeSpan.FromSeconds(10));
+            Taken = buffer.ToArray();
+        }
+    }
+
+    /// <summary>
     /// Whole answers through HttpAsmHandler, both engines, from an upstream that answers each target with its size
     /// in octets: small ones, either side of the pooling threshold, 1 MiB and 2 MiB - three times over, so the
     /// workers engine's kept input carries answers of every size one after another on its connections, and the pool

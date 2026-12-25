@@ -68,6 +68,7 @@ A binding in another language checks its copies of the structures with `httpasm_
 | `src/HttpAsm.Core/` | the protocol core: no I/O, no allocation |
 | `src/HttpAsm/` | `libhttpasm.so`: the C ABI, the server, the client, the Linux drivers; `include/` the headers |
 | `src/HttpAsm.AspNetCore.Kestrel/` | the ASP.NET Core server |
+| `src/HttpAsm.Net.Http/`, `src/HttpAsm.Extensions.Http/` | the `HttpClient` handler, and its `IHttpClientFactory` integration |
 | `specs/` | the pinned documents, the requirement registry, the table generators |
 | `tests/` | the .NET suite, the native programs, the fuzzers, the conformance and interop harnesses |
 | `benchmarks/` | the benchmark harness and its recorded results |

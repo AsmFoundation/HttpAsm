@@ -6,7 +6,7 @@ milestone to account: every row of its documents is proven or deferred with a wr
 
 ## The documents, pinned
 
-`specs/documents.json` lists every document HttpAsm implements, 92 today, each pinned by the SHA-256 of
+`specs/documents.json` lists every document HttpAsm implements, 103 with those of the client, each pinned by the SHA-256 of
 the RFC Editor's canonical file:
 
 - the published XML (RFCXML v3) for RFCs from 2019 on, whose paragraphs carry the numbers the
@@ -36,10 +36,11 @@ change once published, so a mismatch means a re-rendered file, and a person deci
 CI runs `extract --check` on every push: the committed registry must be exactly what the pinned files
 produce, so the rows the tests name can never drift from the documents.
 
-Ten documents hold no keyword and no grammar block: the codecs' formats (RFC 1950, 1951, 7932, 8878),
-RFC 8448's example traces, RFC 7905's cipher suites, RFC 9851, RFC 2268 and the two Unicode data files.
-They give no rows. Test data proves them, as NIST's vectors prove the standards NIST publishes; each
-one's page in [the registry](registry/index.md) says which.
+Thirteen documents hold no keyword and no grammar block that the extraction knows: the codecs' formats (RFC
+1950, 1951, 1952, 7932, 8878), RFC 8448's example traces, RFC 7905's cipher suites, RFC 9851, RFC 2268, MD5
+(RFC 1321), the syntax of URIs (RFC 3986) and the two Unicode data files. They give no rows. Test data proves
+them, as NIST's vectors prove the standards NIST publishes; each one's page in [the registry](registry/index.md)
+says which.
 
 ## Tests that name their rows
 
@@ -78,7 +79,7 @@ The state today, from the gates' own inputs:
 
 | Milestone | Documents | Rows | Proven | Deferred | Open |
 |---|---:|---:|---:|---:|---:|
-| 1: HTTP/1.1 and HTTP/2 | 5 | 1,003 | 519 | 484 | 0 |
+| 1: HTTP/1.1 and HTTP/2 | 5 | 1,003 | 520 | 483 | 0 |
 | 2: TLS 1.3 and cryptography | 31 (5 without rows) | 1,289 | 845 | 444 | 0 |
 | 3: TLS 1.2 and certificates | 36 (5 without rows) | 1,695 | 834 | 861 | 0 |
 | 4: QUIC and HTTP/3 | 20 | 1,414 | 1,002 | 412 | 0 |

@@ -9,14 +9,17 @@ This file is the single plan: the decisions, the architecture and the milestones
 decisions are made. Evidence (measurements, test reports) lives next to the code that produced
 it.
 
-**Status (2026-12-11):** in development. M1 is complete, and so are phase H (M1's code hardened
+**Status (2026-12-25):** in development. M1 is complete, and so are phase H (M1's code hardened
 and accelerated), M2 (crypto and TLS 1.3: the engine both ways, HTTPS on both backends, and
 its proof - the registry gate, RFC 8448's traces, BoGo, tlsfuzzer, interop, the fuzzing
 campaign, the benchmarks against OpenSSL, nginx and h2o), M3 (TLS 1.2 and certificates) and M4
 (QUIC, HTTP/3, QPACK and server push, and its proof - the registry gate, h3spec, the QUIC interop
 runner in both roles, browsers and curl over HTTP/3, the fuzzing campaign, the benchmarks against
-nginx, h2o, quiche, ngtcp2, OpenSSL and msquic; section 7). By the owner's order the work pauses
-after M4, as it did after M3. The ASP.NET Core server that
+nginx, h2o, quiche, ngtcp2, OpenSSL and msquic; section 7). M5, the .NET interfaces, is under way
+since 2026-12-12, the client first (the owner: "All of M5 here, client first"): `HttpAsmHandler`, the
+handler under .NET's `HttpClient`, speaks HTTP/1.1, HTTP/2 and HTTP/3 (C0 to C4, 2026-12-24) and does what
+lies above the wire - redirects, cookies, credentials, content codings, proxies (C5, on `main` since
+2026-12-25, its proofs being finished); C6, parity with .NET's own handler, is next. The ASP.NET Core server that
 replaces Kestrel (`HttpAsm.AspNetCore.Kestrel`, M5's server) has its P0 done (section 7, "M5's
 server, pulled forward"): built for whole bodies, measured on one core (Inlined and
 SinglethreadDecoupled's rings 2.7-3.2x cheaper than Kestrel on HTTP/1.1), the owner's pick kept.
@@ -27,7 +30,8 @@ Working on Linux x64:
   QUIC on request, on NICs with zero-copy), handlers that answer at once or later from any
   thread, server push on HTTP/2 and HTTP/3;
 - the client: one blocking HTTP/1.1 connection, or one HTTP/3 connection over QUIC with many
-  requests at once, sessions and 0-RTT;
+  requests at once, sessions and 0-RTT; and (M5) the upstream client, asynchronous inside the workers:
+  pools of HTTP/1.1, HTTP/2 and HTTP/3 connections, contents and answers in pieces, through proxies too;
 - TLS 1.3 (M2) on our own cryptography: the engine as server and client (sans-I/O: the
   caller's memory, random source and clock), HTTPS in the server on both backends and in the
   client, resumption and 0-RTT, post-handshake authentication, ECH, certificate compression,
@@ -11128,7 +11132,10 @@ more connections where .NET's handler would:
   `usend.h2_tnext` and `h2_tprev`; marked `UH2S_TIMED`), its window's end in `usend.h2_due`. `uh2_time` puts it last,
   its window from now: when its HEADERS leave (`uh2_start`), when its reader asks again (`uh2_wait_server`), and at
   each frame of its own (`uh2_touch`: its head, interim or final, its trailers, its DATA, a WINDOW_UPDATE for its
-  content). It leaves the list when its reader waits on its caller (`uh2_wait_caller`), when it leaves the connection
+  content) - (C5) and at each frame of its content that goes: a server that opens its windows wide at once, as nginx
+  does for a content it buffers, says nothing more before its answer, and a content that took longer to leave than one
+  window failed in the middle, the whole connection taken for silent with it. It leaves the list when its reader waits
+  on its caller (`uh2_wait_caller`), when it leaves the connection
   (`uh2_unlink`), and when it is detached (`uh2_detach`).
 - **The queue's windows.** `uh2_enqueue` gives a request its window from its queueing and counts it (`uh2.queued`);
   every path off the queue keeps the count (the pump, a requeue, a cancel, a failure, an expiry). The requests that
@@ -12770,7 +12777,8 @@ it does for a reader is on the page `docs/architecture/codecs/content-codings.md
 - **zstd's limits are RFC 9659's:** a window over 8 MiB is refused, not followed, since a sender must not use one and a receiver need not hold one. An offset past Window_Size is refused as well (RFC 8878 3.1.1.4), which
   the reference takes as long as its buffer happens to reach so far.
 - **gzip and deflate behave as .NET's do where the RFCs are silent,** found by reading release/10.0 and trying it: what follows the last member and begins no other is left and is no fault; "deflate" is raw when its
-  first octet's low four bits are not 8. Not taken over: .NET's streams end quietly at a body cut short, and its handler undoes only the last of several codings. The decoder says that a body is not whole, and the
+  first octet's low four bits are not 8. (Both octets of the magic decide what begins another member. At first 0x1F alone did, and 0x1F 0x00 behind a member was an error, against `httpasm.h`'s own words and .NET's stream: found by a second
+  reader on 25 December. .NET's answer hangs on whether one read brought both octets; ours must not, so the 0x1F counts as used whether or not it came in an earlier call.) Not taken over: .NET's streams end quietly at a body cut short, and its handler undoes only the last of several codings. The decoder says that a body is not whole, and the
   handler decides ("C5, content codings in the handler").
 - **The CRC-32 folds by PCLMULQDQ (v2), 64 octets a step, and copies in the same pass;** tables of eight below 64 octets and at v1. A version with VPCLMULQDQ was not built: the fold is eight
   multiplications for 64 octets, one a cycle since Broadwell, of the 1.6 to 4 cycles an octet that a page takes; twice as fast would not show.
@@ -12780,6 +12788,23 @@ it does for a reader is on the page `docs/architecture/codecs/content-codings.md
 Turned down, measured: a copy by `rep movsb` for stored data (0.208 cycles an octet at 16 KiB against 0.171 by AVX2, 0.182 against 0.152 at 64 KiB; aligned no better); runs of 32 and 256 KiB between two handings-over in br
 (as fast as 64); copies of 32 octets instead of 64 at once; the code lengths of a DEFLATE header read without a branch on "is this a repeat" (0 to 1% on sets of small bodies, within what the same build differs
 from itself).
+
+**What it costs beside .NET's classes** (2026-12-25; the lab's Xeon E5-2690 v2, one core, the tree of 5ddbee23; `benchmarks/codings.cs`, `benchmarks/results/2026-12-25-0839-codings.md`): the rival's time over ours, the geometric mean over two levels
+of each coding and rooms of 16 KiB, of 64 KiB and of the whole content, two runs together, in brackets the least and the most of the cases.
+
+| | gzip beside `GZipStream`, v1 | v2 | br beside `BrotliStream`, v1 | v2 | zstd beside libzstd 1.5.7, v1 | v2 |
+|---|---:|---:|---:|---:|---:|---:|
+| 64 small bodies (1, 4, 16 KiB) | 1.63 (1.28 to 2.24) | 1.75 (1.42 to 2.31) | 1.72 (1.47 to 1.87) | 1.75 (1.44 to 1.99) | 1.18 (1.10 to 1.29) | 1.18 (1.12 to 1.28) |
+| pages, scripts, JSON, a book | 1.24 (0.90 to 1.77) | 1.41 (1.00 to 1.83) | 1.54 (1.24 to 1.90) | 1.57 (1.24 to 2.00) | 1.14 (0.95 to 1.36) | 1.15 (0.97 to 1.35) |
+| a photograph, rooms of 16 and 64 KiB | 0.90 (0.88 to 0.92) | 1.11 (1.06 to 1.15) | 1.69 (1.45 to 1.90) | 1.72 (1.53 to 1.90) | 1.01 (0.96 to 1.09) | 1.03 (0.96 to 1.10) |
+| the same into one room | 0.94 (0.94 to 0.95) | 1.15 (1.15 to 1.16) | 1.53 (1.53 to 1.53) | 1.56 (1.52 to 1.60) | 0.56 (0.47 to 0.67) | 0.56 (0.48 to 0.66) |
+
+- *The lab had others at work,* a load of 50 to 80 on its 16 CPUs, and never fell quiet for a measurement of its own. So `codings.cs` times the process's own CPU time and not the clock's. Two runs, one behind the other, differ by 2.5% at
+  the most in a coding's mean; of the 468 single ratios half lie within 3.6% of each other, nine in ten within 11%.
+- *At v1 HttpAsm alone is held back:* a rival chooses its code by the CPU, so zlib-ng folds its CRC-32 there while we use tables. In gzip v1 and v2 differ by nothing else.
+- *Stored octets into one room* that takes the whole content: libzstd sees that it does and copies them there at once; ours go into the window and out of it, twice the work. Photographs come without a coding, so nothing was built for it.
+- *v3 is missing.* This CPU has no BMI2, .NET does not run under SDE, and the first machine, a Platinum 8269CY, was gone before the benchmark was written. There, on 24 December, a scratch harness in C had called the libraries beneath
+  .NET's classes directly while the loops took their shape: gzip 1.2 to 2.6 times as fast as zlib-ng, br 1.4 to 2.5 times as Google's Brotli. It is no run of record; one takes a CPU with BMI2 and the command in `codings.cs`'s head.
 
 **What an octet can cost was measured, too.** A body is a stranger's. That a few octets may stand for millions is its reader's to bound, who counts what comes. But a body can also ask for much work and give next to nothing, and that no
 reader sees. So the decoder was given legal ones of that kind (a scratch harness in C, beside zlib-ng 2.2.5, Brotli 1.1.1 and zstd 1.5.7, on the lab): DEFLATE blocks of nothing but a header, empty gzip members and zstd frames, br
@@ -12793,6 +12818,11 @@ the empty bodies we know, none costs more than those maps.
 - A zstd decoder carried to another block after its window had gone round left octets behind. The laps of its ring end where the next block may not fit, at another place each time, and the move took the last lap's end for the end of
   both. No error, other content, and only a checksum would have told. It came up after 122,460 inputs of the fuzzer, whose random pieces carry the decoder now and then; `CarriesAWindowThatWentRound` carries it before every call.
 - A decoder begun in a block larger than it asked for said it could be carried into the least one, and would have written past that one's end.
+- A zstd decoder that had been given more memory to gather a block in parted it anew for the next frame, as it should, but its move still gave each part what the earlier frame had asked for. Behind a frame of 128 KiB blocks, in the middle of
+  one with a window of 64 KiB, `httpasm_decoder_move` into as many octets as `httpasm_decoder_wanted` said wrote up to 130 KB past them. A reader who had written none of the code found it; the fuzzers carry a decoder at any time, and had not
+  come upon two such frames. The handler moves a decoder only where it asks, and never met it. `CarriesAFrameThatGathersLessThanTheOneBefore` makes the two frames.
+- br asked for 23,343,936 octets where `httpasm.h` names 23,081,792 as the most: in a block of just so many, which another body had grown, a stream of the largest window took all but the tables' first part for that window, and behind more than
+  16 MiB of content nothing of it could go to the tables any more. A window never has more now than the largest needs (`CDB_WINDOW_MOST`). The end of `HoldsAsMuchAsAStreamCanMakeIt` holds it. The handler keeps no block of more than 1 MiB.
 - A body cut short inside an entry of two joined symbols gave one octet less than zlib, though the literal was all there.
 - A test that failed once in three runs was itself wrong: it carried br's decoder into the least block it could live in, and its content was other octets in every run, so that its codes took more memory in some. What a test draws
   comes from a fixed seed.
@@ -12801,11 +12831,13 @@ the empty bodies we know, none costs more than those maps.
 refuses with the whole frame before it; its fast loops take literals whose bitstream has bits left (the fuzzers build it without those loops); it takes an offset past Window_Size as long as its buffer reaches so far; it tells a wrong
 content size late, and reads a size of all ones as none. Google's Brotli keeps back what it had not handed on when it met a fault, and asks for more input while content waits for room.
 
-*Its proof.* 83 test cases (`ContentCodingTests`, `Crc32Tests`): what zlib, Google's Brotli and libzstd write at every kind of setting, whole, at every cut and into every room, each piece and each room ending at an inaccessible page;
-bodies made bit by bit that no encoder writes (`DeflateCraft`, `BrotliCraft`, `ZstdCraft`); each rule of the formats broken alone. Three fuzzers, `coding_deflate`, `coding_brotli` and `coding_zstd`, hold the decoder to those libraries as
-streaming decoders, and to itself: in pieces of any size, carried to another block and to another CPU tier between two of them. `tests/native/tiers` holds each tier to the others, on the processor and under SDE as a Sapphire Rapids,
-`tests/native/registers` what a call may change. 271 mutants: 256 caught - 211 at once, 40 by tests written or sharpened for them, 5 by the fuzzers' kept inputs -, 4 retired with instructions that did nothing, 11 that change nothing, each
-said beside its code. Registry: RFC9659-3-1#1, RFC9110-8.4.1.1-1 and RFC9110-8.4.1.3-1; the formats' own RFCs hold no keyword, and so no row. Nothing here is secret: a body's octets are its caller's, and how long they take depends on them,
+*Its proof.* 84 test cases (`ContentCodingTests`, `Crc32Tests`): what zlib, Google's Brotli and libzstd write at every kind of setting, whole, at every cut and into every room, each piece and each room ending at an inaccessible page;
+bodies made bit by bit that no encoder writes (`DeflateCraft`, `BrotliCraft`, `ZstdCraft`); each rule of the formats broken alone; and, in each format, more than 4 GiB of content (`CountsPastFourGibibytes`), whose places are chosen, for a
+count that begins anew at 2^32 does harm only where a call ends just behind it, or a window goes round there. Three fuzzers, `coding_deflate`, `coding_brotli` and `coding_zstd`, hold the decoder to those libraries as streaming decoders, and to
+itself: in pieces of any size, carried to another block and to another CPU tier between two of them; 1.71, 1.25 and 0.97 million inputs, the last 20.5 minutes of each without a finding. `tests/native/tiers` holds each tier to the others, on the
+processor and under SDE as a Sapphire Rapids, `tests/native/registers` what a call may change. 280 mutants: 265 caught - 211 at once, 49 by tests written or sharpened for them, 5 by the fuzzers' kept inputs -, 4 retired with instructions that did
+nothing, 11 that change nothing, each said beside its code. Coverage: on the lab every block and every edge but nine in the loops with BMI2, which no test class can run there; on CI's processors the classes run them, and the gate
+listed none of the nine. It has no entry of this part's. Registry: RFC9659-3-1#1, RFC9110-8.4.1.1-1 and RFC9110-8.4.1.3-1; the formats' own RFCs hold no keyword, and so no row. Nothing here is secret: a body's octets are its caller's, and how long they take depends on them,
 as in every decoder.
 
 **Traps.**
@@ -12817,6 +12849,8 @@ as in every decoder.
 - A small body decoded again and again is learnt by heart by the branch predictor, and a change may look worse there that is better on bodies met once. Small bodies are measured in sets of 64.
 - The lab gives a process's cycle counters to root alone. While the others work, two copies of one library differed by up to 10% in their least time and by up to 6% in cycles, in instructions not at all.
 - .NET does not run under Intel's SDE. So on the lab the loops with BMI2 and AVX2 are held by `tests/native/tiers` and by the fuzzers' replays under it; on CI's processors by the test classes, too.
+- libFuzzer's plain merge kept 7,500 inputs of 28 MB, for it tells apart how often an edge ran as well; a set cover over the edges alone (`-set_cover_merge=1 -use_counters=0`) keeps 581 of 2.4 MB, and they still catch the five mutants
+  that only the inputs catch.
 
 **C5, content codings in the handler** (2026-12-24 and 25, branch `c5-h-codecs`: 1bb147d6 and what follows it). How a body is decoded is the library's part's section; this one is what the handler does with the decoder, and the
 guide's "Content codings" what a program sees of it.
@@ -13060,10 +13094,12 @@ which request - is its own part's section; this one is what the handler does wit
 content or without it) and `httpasm_redirect_keeps` (does this field go along). It stands inside the codings' stage and outside the credentials', and only while `MaxRedirects` is above 0. An answer that is no redirect costs it one look at the status.
 
 At a redirect the answer goes first, what is left of its content read and dropped within the handler's limits, so that its connection is there for the next hop. Then the program's own `HttpRequestMessage` is changed as .NET's handler changes it - `RequestUri`, `Method`,
-`Content`, the fields that stay behind -, the mark `RequestMarks.CredentialsWithheld` is set where the credentials name no place, and the message is sent again. Three things lie between the library, which reads octets, and .NET's `Uri`, which reads letters:
+`Content`, the fields that stay behind -, the mark `RequestMarks.CredentialsWithheld` is set where the credentials name no place, and the message is sent again. Four things lie between the library, which reads octets, and .NET's `Uri`, which reads letters:
 
 - **A Location's octets go to the library as the server sent them,** never through `Uri`. A program reads the text that .NET's handler would show it (UTF-8 where the octets are that, else Latin-1); the octets are kept beside the answer where they are not all ASCII (`ResponseBuilder.LocationOctets`).
 - **A host with percent-encodings is decoded** before a `Uri` is made of the next address, for `Uri` takes no such host, and the library, which knows no IDNA, writes "bücher.example" so.
+- **A server's own name is its own in any form.** The library compares hosts by their octets, so "bücher.example" in a Location was another origin than the request's "xn--bcher-kva.example", and an address written another way too: the program's
+  Host, Cookie, Referer and Origin stayed behind on the way to the same server. Where the library sees another origin, the handler compares once more what `Uri` made of both.
 - **A link-local address keeps its zone** while a redirect stays at its origin: no request says a zone, so no server can name one, and without it there is no way back.
 
 *Where it departs from .NET's handler.* Each row is a test that runs .NET's handler beside ours (`HttpClientRedirectTests`):
@@ -13076,6 +13112,7 @@ At a redirect the answer goes first, what is left of its content read and droppe
 | `Expect: 100-continue` where a POST became a GET | stays | goes with the content | RFC 9110 10.1.1 forbids it without content |
 | a letter in Latin-1, "/caf\xE9" | asks for "/caf%C3%A9" | asks for "/caf%E9" | the server knows its own name for the place; browsers send it so |
 | a host with percent-encodings, `http://b%C3%BCcher.example/to` | hands the 3xx back | goes there | RFC 3986 3.2.2 |
+| a host that `Uri` parses and has no name for: IDNA makes a "/" of a letter of it (U+FF0F), or nothing of all of them, or needs more than 63 octets for a label | `UriFormatException`, or a failed lookup, at the next hop | hands the 3xx back | it names no place, and the answer that said so is still there |
 | a link-local address with its zone, while the redirect stays there | loses the zone with the request's fragment, or where the server names itself | keeps it | without it there is no way there |
 | a user in the program's own URI | stays in `RequestUri` | goes | nobody is sent it, and `RequestUri` ends in logs |
 

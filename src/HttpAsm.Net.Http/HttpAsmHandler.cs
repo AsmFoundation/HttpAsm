@@ -16,18 +16,18 @@ namespace HttpAsm.Net.Http;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Phase C0 (docs/DESIGN.md, section 7, "M5's client"): plain HTTP/1.1 to an IPv4 or (2026-12-18) IPv6 address, or a
-/// name that resolves to one (its first IPv4 address, else its first IPv6 one), whole bodies both ways, connections
-/// pooled per origin; C1 adds https - HTTP/1.1 over TLS 1.3 or 1.2, the handshake and every record HttpAsm's, each
-/// server's chain validated against the system's trust anchors or <see cref="HttpAsmClientOptions.Tls"/>'s roots;
-/// C2 streams bodies both ways; (C3c) the workers engine speaks HTTP/2 - over TLS when ALPN chooses it, in the clear by
-/// prior knowledge - and (C4d) HTTP/3 over https, for requests whose version and policy ask for them, as .NET's handler
-/// reads them. A request that HTTP/3 or a lower version may carry finds out which from the first: both are dialled, and
-/// the one that opens first answers (the owner's pick of 2026-12-22).
-/// (C5) What lies above the connection is there too: an answer's content codings are undone, gzip, deflate, Brotli and Zstandard
+/// It speaks HTTP/1.1, HTTP/2 - over TLS when the server chooses it, in the clear by prior knowledge - and HTTP/3 over https, for requests
+/// whose version and policy ask for them, as .NET's handler reads them. A request that HTTP/3 or a lower version may carry finds out
+/// which from the first: both are dialled, and the one that opens first answers. TLS 1.3 or 1.2, the handshake and every record HttpAsm's, each
+/// server's chain validated against the system's trust anchors or <see cref="HttpAsmClientOptions.Tls"/>'s roots. Of a name's addresses one is used:
+/// its first IPv4 one, or its first IPv6 one where it has no other.
+/// </para>
+/// <para>
+/// What lies above the connection is there too: an answer's content codings are undone, gzip, deflate, Brotli and Zstandard
 /// (<see cref="HttpAsmClientOptions.Decompression"/>), redirects are followed (<see cref="HttpAsmClientOptions.MaxRedirects"/>), cookies kept and sent
 /// (<see cref="HttpAsmClientOptions.Cookies"/>), and a server's challenge is answered (<see cref="HttpAsmClientOptions.Credentials"/>), as a proxy's is.
 /// The servers are reached through the proxies that <see cref="HttpAsmClientOptions.Proxy"/> or the machine's settings name, over HTTP and SOCKS.
+/// Not there yet: client certificates, a connect callback, WebSockets and other upgrades, metrics and traces.
 /// </para>
 /// <para>
 /// Two engines carry the requests (<see cref="HttpAsmClientOptions.Engine"/>): HttpAsm's own event loops by default,
@@ -69,7 +69,7 @@ public sealed class HttpAsmHandler : HttpMessageHandler
 
     /// <summary>(C1) The hosts' addresses, each kept a minute rather than looked up for every request (which cost the
     /// workers engine 83 us a request: <see cref="HostResolver"/>'s remarks).</summary>
-    private readonly HostResolver _names = new();
+    private readonly HostResolver _names;
 
     private bool _disposed;
 
@@ -88,6 +88,7 @@ public sealed class HttpAsmHandler : HttpMessageHandler
     {
         ArgumentNullException.ThrowIfNull(options);
         _options = options.Clone();
+        _names = new HostResolver(limit: _options.ConnectTimeout);
     }
 
     /// <summary>Whether this process can use the handler at all: Linux on x64, the only build of libhttpasm.so.</summary>
@@ -96,6 +97,9 @@ public sealed class HttpAsmHandler : HttpMessageHandler
     /// <summary>The handler's own copy of its options, for the tests (HttpClientFactoryTests reads what UseHttpAsm
     /// built): never change it - the engine read it once, when the first request made it.</summary>
     internal HttpAsmClientOptions Options => _options;
+
+    /// <summary>(C5) The handler's resolver, for the tests: that it has its time from the options.</summary>
+    internal HostResolver Names => _names;
 
     /// <summary>Whether the handler was disposed, for the tests (whether IHttpClientFactory ever disposes the handler
     /// UseHttpAsm gave it).</summary>
@@ -110,19 +114,20 @@ public sealed class HttpAsmHandler : HttpMessageHandler
         }
     }
 
-    /// <summary>Sends a request asynchronously.</summary>
-    /// <param name="request">The request.</param>
-    /// <param name="cancellationToken">Cancels the request.</param>
-    /// <returns>The response, its body read whole.</returns>
+    /// <summary>Sends a request; its response is there once the head of the answer has come, and the body follows as the caller reads it.</summary>
+    /// <param name="request">The request. A redirect or a refusal that is answered changes it, as with .NET's handler: afterwards its URI is the last place asked.</param>
+    /// <param name="cancellationToken">Cancels the request, wherever it is on its way.</param>
+    /// <returns>The response, for the caller to dispose: until then, or until its body was read to the end, it holds its connection or its stream. (Under
+    /// <see cref="HttpAsmClientEngine.Blocking"/> its body has come whole.)</returns>
     /// <exception cref="ArgumentNullException"><paramref name="request"/> is null.</exception>
     /// <exception cref="ObjectDisposedException">The handler was disposed.</exception>
     /// <exception cref="PlatformNotSupportedException">Not Linux x64.</exception>
-    /// <exception cref="NotSupportedException">The request needs what phase C0 does not do yet (the message names the
-    /// phase that brings it).</exception>
+    /// <exception cref="NotSupportedException">The request's scheme or version is none that HTTP has; or it needs HTTP/2, HTTP/3 or a proxy, and the engine is
+    /// <see cref="HttpAsmClientEngine.Blocking"/>.</exception>
     /// <exception cref="InvalidOperationException">The loaded libhttpasm.so is not the one this assembly was built
     /// for, or the request's URI is not absolute.</exception>
-    /// <exception cref="HttpRequestException">The connect or the exchange failed.</exception>
-    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    /// <exception cref="HttpRequestException">The connect or the exchange failed: <see cref="HttpRequestException.HttpRequestError"/> says at what, as .NET's handler says it.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled, or <see cref="HttpAsmClientOptions.ConnectTimeout"/> passed.</exception>
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -136,17 +141,17 @@ public sealed class HttpAsmHandler : HttpMessageHandler
             : stages.SendAsync(request, async: true, cancellationToken).AsTask();
     }
 
-    /// <summary>Sends a request, blocking the calling thread until its response is whole.</summary>
-    /// <param name="request">The request.</param>
+    /// <summary>Sends a request, blocking the calling thread until the head of its answer has come (what <see cref="HttpClient.Send(HttpRequestMessage)"/> calls).</summary>
+    /// <param name="request">The request, as <see cref="SendAsync"/> takes it.</param>
     /// <param name="cancellationToken">Cancels the request.</param>
-    /// <returns>The response.</returns>
+    /// <returns>The response, as <see cref="SendAsync"/> returns it.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="request"/> is null.</exception>
     /// <exception cref="ObjectDisposedException">The handler was disposed.</exception>
     /// <exception cref="PlatformNotSupportedException">Not Linux x64.</exception>
-    /// <exception cref="NotSupportedException">The request needs a later phase.</exception>
+    /// <exception cref="NotSupportedException">As <see cref="SendAsync"/>.</exception>
     /// <exception cref="InvalidOperationException">The library does not match, or the URI is not absolute.</exception>
     /// <exception cref="HttpRequestException">The connect or the exchange failed.</exception>
-    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled, or <see cref="HttpAsmClientOptions.ConnectTimeout"/> passed.</exception>
     protected override HttpResponseMessage Send(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -160,14 +165,24 @@ public sealed class HttpAsmHandler : HttpMessageHandler
     }
 
     /// <summary>(C5) Why no stage could send a request, asked before any of them sees it (a redirect resolves its Location against
-    /// this URI); null for one that can go.</summary>
+    /// this URI); null for one that can go. The questions, their order and their answers are .NET's (its SocketsHttpHandler.ValidateAndNormalizeRequest).</summary>
     /// <param name="request">The caller's request.</param>
-    /// <returns>An <see cref="InvalidOperationException"/> for a request without a URI, or with a relative one; a
+    /// <returns>A <see cref="NotSupportedException"/> for a version that is none of HTTP's, and for 1.0 with a chunked content; an <see cref="HttpRequestException"/> with an <see cref="InvalidOperationException"/> inside for one that says it
+    /// is chunked and has no content; an <see cref="InvalidOperationException"/> for a request without a URI, or with a relative one; a
     /// <see cref="NotSupportedException"/> for a scheme other than http and https; or null. The asynchronous send fails its task with
     /// it, as .NET's handler does, and the synchronous one throws it.</returns>
     private static Exception? Refusal(HttpRequestMessage request)
     {
         // (An exception that nobody threw has no stack trace of its own: this one's says where the request was judged.)
+        var version = request.Version;
+        if (version != HttpVersion.Version11 && version != HttpVersion.Version20 && version != HttpVersion.Version30 && version != HttpVersion.Version10)
+            return ExceptionDispatchInfo.SetCurrentStackTrace(new NotSupportedException($"There is no HTTP/{version}: set HttpRequestMessage.Version to 1.1, 2.0 or 3.0 (1.0 goes out as 1.1), and VersionPolicy to what else may carry the request."));
+        // Two contents contradict what this field says of them: none at all, which nothing could be sent of in chunks, and any at all in HTTP/1.0, which knows no chunks.
+        if ((request.Content is null || version == HttpVersion.Version10) && request.Headers.TransferEncodingChunked == true)
+            return request.Content is null
+                ? ExceptionDispatchInfo.SetCurrentStackTrace(new HttpRequestException("The request cannot be sent: Headers.TransferEncodingChunked is set and there is no Content.",
+                    ExceptionDispatchInfo.SetCurrentStackTrace(new InvalidOperationException("A request without content has no transfer coding: leave Headers.TransferEncodingChunked unset, or set Content."))))
+                : ExceptionDispatchInfo.SetCurrentStackTrace(new NotSupportedException("HTTP/1.0 has no chunked transfer coding: set Version to 1.1, or leave Headers.TransferEncodingChunked unset."));
         if (request.RequestUri is not { } uri)
             return ExceptionDispatchInfo.SetCurrentStackTrace(new InvalidOperationException("The request has no URI: set RequestUri, or the HttpClient's BaseAddress."));
         if (!uri.IsAbsoluteUri)
@@ -216,12 +231,18 @@ public sealed class HttpAsmHandler : HttpMessageHandler
                 stages = _authentication = new AuthenticationHandler(connection, credentials, _options.PreAuthenticate);
 
             // -- redirects: around the credentials
+            RedirectHandler? redirects = null;
             if (_options.MaxRedirects > 0)
-                stages = new RedirectHandler(_options.MaxRedirects, stages, disableAuthOnRedirect: _options.Credentials is not (null or CredentialCache));
+                stages = redirects = new RedirectHandler(_options.MaxRedirects, stages, disableAuthOnRedirect: _options.Credentials is not (null or CredentialCache));
 
             // -- content codings: outermost, so that what a redirect or a challenge carried is never decoded
+            DecompressionHandler? codings = null;
             if ((_options.Decompression & DecompressionHandler.Known) != 0)
-                stages = new DecompressionHandler(_options.Decompression, _options.DecompressionIsSet, stages);
+                stages = codings = new DecompressionHandler(_options.Decompression, _options.DecompressionIsSet, stages);
+
+            // -- and where no credentials stand between, one stage for both, which costs a request that needs neither one look
+            if (_options.Credentials is null && (redirects is not null || codings is not null))
+                stages = new AnswerStage(connection, redirects, codings);
 
             Volatile.Write(ref _stages, stages);
             return stages;

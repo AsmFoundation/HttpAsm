@@ -112,5 +112,6 @@ not see.
 This blocking client speaks HTTP/1.1, HTTP/3 and HTTP/0.9 over QUIC, not HTTP/2: the asynchronous
 [upstream client](upstream.md) (`httpasm_upstream_*`, a server's workers carrying the requests) speaks HTTP/1.1, HTTP/2 and
 HTTP/3, and finds out by a race which of them an origin speaks best. The QUIC client
-does not move to a server's preferred address: its socket is connected to the address it was given. An
-`HttpClient` handler for .NET is in progress: see [HttpClient](../../guide/httpclient.md).
+does not move to a server's preferred address: its socket is connected to the address it was given. The
+`HttpClient` handler for .NET stands on the upstream client, and on this one where a program chooses it: see
+[HttpClient](../../guide/httpclient.md).

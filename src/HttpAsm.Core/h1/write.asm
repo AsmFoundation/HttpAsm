@@ -28,9 +28,9 @@
 ;   - Field values are sent as valid field-value: no CTL but HTAB, no leading or trailing
 ;     whitespace (RFC9110-2.2-5#1).
 ;   - Requests put Host first (RFC9110-7.2-4#2) and carry exactly one framing.
-;   - (M5's client, C5) TE goes in a request alone and as "trailers" alone: any other t-coding offers a transfer coding, and
-;     the library's readers take none but chunked. The connection option it needs goes with it, so that the next hop keeps it
-;     to itself (RFC9110-10.1.4-6).
+;   - (M5's client, C5) TE goes in a request alone and as "trailers" alone: any other t-coding asks for a transfer coding, and
+;     nothing here undoes one but chunked, so the content would come as it was coded. The connection option it needs goes with
+;     it, so that the next hop keeps it to itself (RFC9110-10.1.4-6).
 ;   - (M5's client, C5) A request for an HTTP proxy (HTTPASM_REQUEST_ABSOLUTE) names its target whole:
 ;     "http://", the authority and an origin-form target (RFC9112-3.2.2-1), "*" as the authority alone
 ;     (3.2.4), Host all the same (RFC9112-3.2.2-6).

@@ -11,6 +11,7 @@ core's codecs and engines from them. It lives in `src/HttpAsm/`, one file per pa
 | `tls.asm` | HTTPS: each connection's TLS layer between its socket and the HTTP layers, on both backends |
 | `uring.asm` | The io_uring backend, in place of epoll when asked for and offered |
 | `udp.asm` | QUIC's datapath: each worker's UDP sockets, batched receiving and sending |
+| `xdp.asm` | AF_XDP's in its place, for a NIC with zero-copy where a program asks for it |
 | `quic_driver.asm` | A worker's QUIC connections: routing datagrams, starting connections, the stateless replies, the timers, hand-overs between workers, sending, the stop |
 | `h3.asm`, `hq.asm` | The applications over QUIC: HTTP/3, and hq-interop (HTTP/0.9 over QUIC, the interop runner's) |
 | `timers.asm` | A worker's QUIC timers: a 4-ary heap |
@@ -23,6 +24,7 @@ core's codecs and engines from them. It lives in `src/HttpAsm/`, one file per pa
 | `idle.asm` | Where the upstream client's connections idle, for the requests posted to it |
 | `pinned.asm` | The upstream client's connections that one caller keeps for its next request, as NTLM and Negotiate need |
 | `proxy.asm` | The proxy: a handler that routes requests by host to upstreams |
+| `cookies.asm` | A cookie store that any number of threads may ask |
 | `fetch.asm`, `online.asm` | Fetching what certificates name, and online verification with its shared cache |
 | `trust.asm` | Trust stores from files and directories |
 | `random.asm` | The random source: the kernel's `getrandom` |
