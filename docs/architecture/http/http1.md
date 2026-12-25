@@ -65,8 +65,8 @@ read in an answer (`HTTPASM_CHUNKED_PADDED`) and refused in a request, whose chu
 
 `Keep-Alive: timeout=5, max=100` is what Node and Apache say of a connection that they keep, though no RFC defines the
 two words. The parser tells how long the server waits (`idle_seconds`), and a `timeout` or a `max` of 0 ends the
-connection as `Connection: close` does. Both clients use a connection a second less than its server said, so that no
-request meets the server's close on its way.
+connection as `Connection: close` does. The blocking client uses a connection a second less than its server said, so
+that no request meets the server's close on its way; the upstream client keeps one for its own `keepalive_ms`.
 
 ## Writers
 
