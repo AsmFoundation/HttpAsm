@@ -15,7 +15,7 @@ internal sealed record CodingEnd(int Answer, byte[] Content, int Used, long Want
 /// decoder's block has kills the test process instead of passing silently. <see cref="GuardedBuffer"/> for more than a page.
 /// </summary>
 /// <remarks>Linux only (mmap and mprotect). Dispose unmaps it.</remarks>
-internal sealed unsafe class GuardedRoom : IDisposable
+internal sealed unsafe class CodingRoom : IDisposable
 {
     /// <summary>The mapping's first octet.</summary>
     private readonly nint mapping;
@@ -26,7 +26,7 @@ internal sealed unsafe class GuardedRoom : IDisposable
     /// <summary>Maps so many octets, rounded up to pages, and an inaccessible page behind them.</summary>
     /// <param name="capacity">The most octets a piece placed there will have.</param>
     /// <exception cref="InvalidOperationException">mmap or mprotect failed (the errno is in the message).</exception>
-    public GuardedRoom(long capacity)
+    public CodingRoom(long capacity)
     {
         long pages = (capacity + GuardedBuffer.PageSize - 1) / GuardedBuffer.PageSize;
         length = (nuint)((pages + 1) * GuardedBuffer.PageSize);
@@ -73,9 +73,9 @@ internal static unsafe class CodingDecoder
     public static CodingEnd Decode(uint coding, byte[] body, Func<int, int>? input = null, int room = 1 << 16, long most = long.MaxValue, bool moving = false, long first = 0)
     {
         long size = first == 0 ? (long)Native.DecoderRoom(coding) : first;
-        var block = new GuardedRoom(size);
-        using var pieces = new GuardedRoom(Math.Max(body.Length, 1));
-        using var rooms = new GuardedRoom(room);
+        var block = new CodingRoom(size);
+        using var pieces = new CodingRoom(Math.Max(body.Length, 1));
+        using var rooms = new CodingRoom(room);
         try
         {
             byte* d = block.End - size;
@@ -90,7 +90,7 @@ internal static unsafe class CodingDecoder
                 {
                     long least = (long)Native.DecoderWanted(d);
                     Assert.True(least <= size, $"{least} octets wanted without having been asked for, there are {size}");
-                    var other = new GuardedRoom(least);
+                    var other = new CodingRoom(least);
                     Assert.Equal(0, Native.DecoderMove(other.End - least, (nuint)least, d));
                     block.Dispose();
                     block = other;
@@ -131,7 +131,7 @@ internal static unsafe class CodingDecoder
                             break;
                         }
 
-                        var larger = new GuardedRoom(wanted);
+                        var larger = new CodingRoom(wanted);
                         Assert.Equal(-22, Native.DecoderMove(larger.End - wanted, (nuint)(wanted - 1), d));
                         Assert.Equal(0, Native.DecoderMove(larger.End - wanted, (nuint)wanted, d));
                         block.Dispose();

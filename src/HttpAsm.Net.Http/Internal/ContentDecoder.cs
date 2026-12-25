@@ -11,7 +11,7 @@ namespace HttpAsm.Net.Http.Internal;
 /// <remarks>
 /// <para>
 /// Native memory, because the decoder holds addresses of its own tables and may never move. The same first size for every coding, so that any kept block serves any answer; gzip and deflate never need
-/// more, while br and zstd ask for more as the content comes (<see cref="Decode"/> gives it), as much as their windows hold: 24 MiB and 9 MiB at the most.
+/// more, while br and zstd ask for more as the content comes (<see cref="Decode"/> gives it), as much as their windows hold: 22 MiB and 9 MiB at the most.
 /// </para>
 /// <para>
 /// Kept: one block a processor at the most, none larger than <see cref="MostKept"/>, and none that no answer needed between two full garbage collections (<see cref="Trim"/>).

@@ -65,6 +65,10 @@ A request goes again on another connection only when it provably never left, whe
 (HTTP/2's REFUSED_STREAM, HTTP/3's H3_REQUEST_REJECTED, a GOAWAY), or when it is idempotent and a connection that had
 answered before closed without an octet of its answer.
 
+A dial that fails is told apart from a connection that failed with the request on it: its errno has `HTTPASM_ERROR_CONNECT`
+added, so `-(HTTPASM_ERROR_CONNECT + ECONNRESET)` is a server that closed inside the TLS handshake, and `-ECONNRESET` one that
+closed before its answer was whole. Nothing of the request was sent on a connection that never was, whatever its method.
+
 Two bounds hold against a server that never comes to an answer:
 
 - **Its word that it did not take a request counts three times.** The fourth ends the request with `-EAGAIN`: it may

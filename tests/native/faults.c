@@ -75,7 +75,8 @@
  * session of the one before, a GET in their early data (h3_origin_early_gets). (C5) And its ways through a proxy
  * (tunnel_steps, tls_tunnel_steps): this program's own (proxy_peer.h) for tunnels - CONNECT refused twice and answered by
  * on_tunnel, SOCKS 5 with a user name, the origin's TLS inside a proxy's -, and the scenario's servers for a proxy that reads
- * the requests, in the clear and over TLS.
+ * the requests, in the clear and over TLS. And a cookie store (cookie_steps), which asks for memory at its creation and as
+ * it grows: after each refusal it must be as it was, and take the same cookie once memory is there again.
  *
  *   1. Allocation failures. This program defines malloc, calloc and realloc (they interpose on
  *      the C library's for the whole process, libhttpasm.so included) and counts the calls; the
@@ -279,7 +280,7 @@ enum { ROLE_OTHERS, ROLE_SCENARIO, ROLES };
  * HTTP/3 steps - the H3 member's four, the scripted QUIC origin's two -, which make it 54, room for ten more; (C4c)
  * the race's two make it 56, and 55 since /vast and the request after it are one step (2026-12-23); (C4d) 57 with one
  * connection more beside a full one, over HTTP/2 and over HTTP/3; (C4e) 58 with sessions resumed; (C5) 64 with the five
- * through proxies and the one with a pinned connection, and 80 since. */
+ * through proxies and the one with a pinned connection, and 80 since; 65 with the cookie store. */
 #define STEPS 80
 
 /* step: the scenario's step, moved on by its own thread alone (step_enter) and only once the
@@ -684,7 +685,7 @@ static void step_reset(void)
  * only between connections (step), so no other thread is allocating for the step before - or, where a
  * connection is kept, after a request whose answer leaves the worker nothing to allocate once its done()
  * has run (upstream_steps' /vast is followed by one for that). The last table takes any step past STEPS
- * (never: the scenario has 64). Rests first when asked to (step_rest_ms). */
+ * (never: STEPS has room for more than the scenario has). Rests first when asked to (step_rest_ms). */
 static void step_enter(const char *name)
 {
     if (step_rest_ms != 0)
@@ -3214,7 +3215,7 @@ static int h3_origin_upload(httpasm_server *client, httpasm_upstream *upstream)
 
 /* h3_origin_race: (C4c) a raced member on the scripted origin's port, where TCP is refused at once, so HTTP/3's side is the only
  * one that can open; and so is each request that must leave it. In turn: a GET the origin sends lower, whose TCP dial is refused
- * (ha_race_lower: -ECONNREFUSED is its end); a GET answered on the same connection, which the origin then closes; and, the
+ * (ha_race_lower: a dial's ECONNREFUSED is its end); a GET answered on the same connection, which the origin then closes; and, the
  * origin gone (*running cleared, its thread joined), a GET whose dial is HTTP/3's alone - it worked last time -, refused, and
  * TCP's after it, refused too (ha_race_failed). Every allocation of these dials fails in turn, the TCP side's among them:
  * this process's own failures, which must neither count against the origin nor lose a request. Returns 0 when each ended so,
@@ -3224,14 +3225,14 @@ static int h3_origin_race(httpasm_server *client, httpasm_upstream *upstream, pt
     httpasm_request get = request_of("GET", "/", 0);
     atomic_store(&h3_origin.wait, 1);
     atomic_store(&h3_origin.how, H3O_LOWER);
-    int result = post_expect(client, upstream, &get, NULL, 0, -ECONNREFUSED, 0, 0);
+    int result = post_expect(client, upstream, &get, NULL, 0, -(HTTPASM_ERROR_CONNECT + ECONNREFUSED), 0, 0);
     atomic_store(&h3_origin.how, H3O_CLOSE);
     if (result == 0)
         result = post_expect(client, upstream, &get, NULL, 0, 0, 200, 2);
     h3_origin_stop(thread);
     *running = 0;
     if (result == 0)
-        result = post_expect(client, upstream, &get, NULL, 0, -ECONNREFUSED, 0, 0);
+        result = post_expect(client, upstream, &get, NULL, 0, -(HTTPASM_ERROR_CONNECT + ECONNREFUSED), 0, 0);
     return result;
 }
 
@@ -4266,12 +4267,46 @@ static int trust_steps(void)
     return 0;
 }
 
+/* cookie_steps: (M5's client, C5) a cookie store's life: created, twelve cookies received from as many hosts, destroyed. They make it ask for
+ * memory in each way it does: for its first piece (4 KiB), for one when a cookie does not fit what is left (the longer ones), and for one
+ * when the cookie did and its domain does not: a small cookie takes 128 octets and its domain 320, the eighth cookie 256, so that the ninth
+ * finds 320 octets left and its domain 192. A refusal (-ENOMEM) must leave the store as it was, and the cookie must be taken when it comes again. Returns 0; 18 when
+ * a call told of a failure; SCENARIO_PARTIAL when the store was not what it said. */
+static int cookie_steps(void)
+{
+    static uint8_t value[4100];
+    step_enter("the cookie store");
+    memset(value, 'v', sizeof value);
+    memcpy(value, "a=", 2);
+    int error = 0, refused = 0, wrong = 0;
+    httpasm_cookies *store = httpasm_cookies_create(NULL, &error);
+    if (store == NULL)
+        return error < 0 ? 18 : SCENARIO_PARTIAL;
+    for (int i = 0; i < 12; i++) {
+        char host[16];
+        size_t length = i == 7 ? 150 : i < 9 ? 10 : 1000 * (size_t)(i - 8);
+        httpasm_cookie_request request = { .host = (const uint8_t *)host, .target = (const uint8_t *)"/", .target_length = 1 };
+        request.host_length = (uint32_t)snprintf(host, sizeof host, "h%d.example", i);
+        int answer = httpasm_cookies_receive(store, &request, value, length);
+        if (answer == -ENOMEM) {
+            refused = 1;
+            wrong |= httpasm_cookies_count(store) != (uint32_t)i || httpasm_cookies_write(store, &request, NULL, 0) != 0;
+            answer = httpasm_cookies_receive(store, &request, value, length);
+        }
+        wrong |= answer != HTTPASM_SET_COOKIE_KEPT || httpasm_cookies_count(store) != (uint32_t)i + 1
+              || httpasm_cookies_write(store, &request, NULL, 0) != (int64_t)length;
+    }
+    httpasm_cookies_destroy(store);
+    return wrong ? SCENARIO_PARTIAL : refused ? 18 : 0;
+}
+
 /* scenario: both halves, cleartext then HTTPS (HTTPS first when scenario_https_first is set),
- * then the trust stores' step (first when scenario_trust_first is set), from step 0. Returns 0
+ * then the trust stores' step (first when scenario_trust_first is set) and (C5) the cookie store's, from step 0. Returns 0
  * when all went whole, else the first failure code (1-4, 12 and 13 the cleartext steps' - 12 the
  * fetches', 13 the online verification's -, 5-8 and 17 the HTTPS steps', 9-11 the trust and CRL
- * stores'), as cleartext_steps, https_steps and trust_steps report them - (M5's client, C4e) but SCENARIO_LEAK whatever they
- * say when a block the library asked for is left (blocks_left prints which). */
+ * stores', 18 the cookie store's), as cleartext_steps, https_steps, trust_steps and cookie_steps report them - but
+ * SCENARIO_PARTIAL from the last goes before what came before it, and (M5's client, C4e) SCENARIO_LEAK before all of them
+ * when a block the library asked for is left (blocks_left prints which). */
 static int scenario(void)
 {
     step_reset();
@@ -4281,9 +4316,12 @@ static int scenario(void)
     int second = scenario_https_first ? cleartext_steps() : https_steps();
     if (!scenario_trust_first)
         trusted = trust_steps();
+    int cookies = cookie_steps();
     if (blocks_left() != 0)
         return SCENARIO_LEAK;
-    return first != 0 ? first : second != 0 ? second : trusted;
+    if (cookies == SCENARIO_PARTIAL)
+        return SCENARIO_PARTIAL;
+    return first != 0 ? first : second != 0 ? second : trusted != 0 ? trusted : cookies;
 }
 
 /* ---- 2. System calls: a seccomp filter failing one, with an errno. */
@@ -4311,7 +4349,7 @@ static int fail_syscall(int nr, int err)
  * 1-4: the cleartext step whose API reported the failure, 5-8: the HTTPS step's, 9-10: the trust
  * stores' load and load_system, 11: the CRL store's load, 12: a fetch, 13: an online
  * verification, 14: (M4 step 6b) a QUIC request, 15: (M4 step 9d) the HTTP/3 client's step, 16: (M5's merge of phase G)
- * the upstream client's step, 17: (M5's C1) the upstream client's TLS member's step, 100: the filter could not be
+ * the upstream client's step, 17: (M5's C1) the upstream client's TLS member's step, 18: (C5) the cookie store, 100: the filter could not be
  * installed) - the evidence that the injected failures reach
  * the library
  * rather than passing unnoticed. SCENARIO_PARTIAL (99) is never counted: judge fails it. */
@@ -4344,7 +4382,7 @@ static int judge(int status, const struct rusage *usage, char *how, size_t how_s
         return -1;
     }
     if (WEXITSTATUS(status) == SCENARIO_PARTIAL) {
-        snprintf(how, how_size, "a trust or CRL load succeeded without an entry its files hold (memory's failure passed over)");
+        snprintf(how, how_size, "a store lacks what its call said it holds: a trust or CRL load's, or the cookies' (memory's failure passed over)");
         return -1;
     }
     if (WEXITSTATUS(status) == SCENARIO_LEAK) {
@@ -6107,11 +6145,11 @@ int main(int argc, char **argv)
     printf("faults: the children's scenarios: %ld whole, %ld refused at create, %ld at start, %ld at the client's connect, "
            "%ld at its send; HTTPS: %ld at create, %ld at start, %ld at the client's TLS connect, %ld at its send; trust "
            "stores: %ld at load, %ld at load_system; CRL stores: %ld at load; fetches: %ld; online verifications: %ld; QUIC "
-           "requests: %ld; (M4 step 9d) the HTTP/3 client: %ld; (M5's merge of phase G) the upstream client: %ld; %ld without "
-           "a filter; the most CPU a child used: %.2f s (the limit is %.1f s)\n",
+           "requests: %ld; (M4 step 9d) the HTTP/3 client: %ld; (M5's merge of phase G) the upstream client: %ld; the cookie "
+           "store: %ld; %ld without a filter; the most CPU a child used: %.2f s (the limit is %.1f s)\n",
            outcomes[0], outcomes[1], outcomes[2], outcomes[3], outcomes[4], outcomes[5], outcomes[6], outcomes[7], outcomes[8],
            outcomes[9], outcomes[10], outcomes[11], outcomes[12], outcomes[13], outcomes[14], outcomes[15], outcomes[16],
-           outcomes[100], child_cpu_most, CHILD_CPU_LIMIT);
+           outcomes[18], outcomes[100], child_cpu_most, CHILD_CPU_LIMIT);
 
     int exhausted = exhaustion_all();
     return failures + syscall_failures + sweep_failures + datapath_failures + exhausted == 0 ? 0 : 1;

@@ -374,8 +374,9 @@ public sealed class HttpClientTlsTests
         Assert.True(closed.Wait(10_000, TestContext.Current.CancellationToken), "the connection was never closed");
     }
 
-    /// <summary>A handshake that outlasts the connect timeout fails the request (the dial's window covers it): the
-    /// connection is closed, and the request does not wait for the 30 s response timeout.</summary>
+    /// <summary>A handshake that outlasts the connect timeout fails the request (the dial's window covers it), (C5) as a cancellation
+    /// with a <see cref="TimeoutException"/> inside, .NET's way: the connection is closed, and the request does not wait for the 30 s
+    /// response timeout.</summary>
     /// <param name="engine">The engine.</param>
     [Theory]
     [InlineData(HttpAsmClientEngine.Workers)]
@@ -399,13 +400,13 @@ public sealed class HttpClientTlsTests
         }));
         var clock = Stopwatch.StartNew();
 
-        await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync($"https://localhost:{upstream.Port}/", TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<TaskCanceledException>(() => client.GetStringAsync($"https://localhost:{upstream.Port}/", TestContext.Current.CancellationToken));
 
         // Both engines fail at the 500 ms timeout: the workers engine's upstream fails fast (HTTPASM_UPSTREAM_FAIL_FAST,
         // C1's options - before them it rested the member and waited its 5 s try window), the blocking client's
         // handshake runs under the same timeout.
         Assert.True(clock.ElapsedMilliseconds < 4_000, $"the request failed after {clock.ElapsedMilliseconds} ms");
-        Assert.Contains("ETIMEDOUT", (await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync($"https://localhost:{upstream.Port}/again", TestContext.Current.CancellationToken))).Message);
+        Assert.Contains("ETIMEDOUT", (await Assert.ThrowsAsync<TaskCanceledException>(() => client.GetStringAsync($"https://localhost:{upstream.Port}/again", TestContext.Current.CancellationToken))).Message);
         Assert.True(closed.Wait(10_000, TestContext.Current.CancellationToken), "the connection was never closed");
     }
 
@@ -494,7 +495,8 @@ public sealed class HttpClientTlsTests
 
     /// <summary>
     /// What an idle connection meets after its answer - application data no request asked for, a record that does not
-    /// open, or the server's FIN without close_notify - ends it: the next request is answered on a new connection.
+    /// open, or the server's FIN without close_notify - ends it: the next request is answered on a new connection, one that
+    /// may not be repeated too, for nothing of it was sent on the old.
     /// </summary>
     /// <param name="engine">The engine.</param>
     /// <param name="what">"stray" (application data), "forged" (a record no key opens) or "fin" (the TCP connection
@@ -543,7 +545,8 @@ public sealed class HttpClientTlsTests
         Assert.Equal("connection 1", await client.GetStringAsync($"https://localhost:{origin.Port}/a", TestContext.Current.CancellationToken));
         Assert.True(sent.Wait(10_000, TestContext.Current.CancellationToken));
         await Task.Delay(200, TestContext.Current.CancellationToken);       // the idle connection meets it
-        Assert.Equal("connection 2", await client.GetStringAsync($"https://localhost:{origin.Port}/b", TestContext.Current.CancellationToken));
+        using HttpResponseMessage ordered = await client.PostAsync($"https://localhost:{origin.Port}/b", new StringContent("an order"), TestContext.Current.CancellationToken);
+        Assert.Equal("connection 2", await ordered.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
         Assert.Equal(2, origin.Connections);
     }
 

@@ -24,7 +24,7 @@ the same code serves the library's own loops, a host's loop and a test that hand
 
 | Folder | What it holds |
 |---|---|
-| `semantics/` | HTTP's shared rules: field names and values, the known fields, URLs, IPv6 addresses, authentication, the tables computed from the grammar |
+| `semantics/` | HTTP's shared rules: field names and values, the known fields, URLs and where a redirect leads, IPv6 addresses, cookies, authentication, the tables computed from the grammar |
 | `h1/`, `h2/`, `h3/` | Each HTTP version's framing: requests, responses, chunked bodies; HTTP/2's request view; HTTP/3's frames and request rules |
 | `hpack/`, `qpack/` | Field compression for HTTP/2 and HTTP/3 |
 | `quic/` | QUIC's transport: integers and packets, frames, the connection, streams and flow control, IDs and paths, loss recovery, congestion control, packet protection, the key update, the steering program |

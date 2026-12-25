@@ -9,12 +9,6 @@
 # Columns (tab-separated): match (a row id, or a glob with * over ids), actor (empty: any), keyword (empty: any), milestone (where the work belongs), reason.
 #
 # match	actor	keyword	milestone	reason
-RFC6265-3-p3#2			C5	being built (stage 2, the handler): which answers' Set-Cookie fields it hands to the store
-RFC6265-3-p3#3			C5	being built (stage 2, the handler): which answers' Set-Cookie fields it hands to the store
-RFC6265-5.4-p2			C5	being built (stage 2, the handler): one Cookie field a request
-RFC6265-5.4-p3			C5	being built (stage 2, the handler): none where cookies are off
-RFC6265-5.4-p4			C5	being built (stage 2, the handler): the store's cookie-string (CookieStoreTests) as the field's value
-RFC6265-7.2-p2#*			C5	being built (stage 2, the handler): cookies turned off
 RFC6265-1-p5			app	what cookies a server sets, and in which form, is its application's: the library writes the fields it is given
 RFC6265-2.2-*			spec	notation of section 4's grammar, which is for who writes cookies; section 5's algorithms, which read them, name their whitespace themselves
 RFC6265-3-p3#1			app	as 1-p5: a Set-Cookie field goes out with whichever answer the application puts it in

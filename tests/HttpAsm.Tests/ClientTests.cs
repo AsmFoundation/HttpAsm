@@ -107,6 +107,12 @@ internal sealed unsafe class AsmClient : IDisposable
     /// httpasm_client_session). 0 once disposed.</summary>
     public nint Handle => client;
 
+    /// <summary>White-box: the client's QUIC block, whose first member is its connection (client_quic.asm's struc qclient) - what
+    /// <see cref="QuicKeys"/>, <see cref="QuicCc"/> and <see cref="QuicLoss"/> read; null for a client over TCP. Only between the
+    /// client's calls, when nothing runs in it. Its address stands in driver.inc's struc client, at .quic: client.asm has the assembler
+    /// check that this is where.</summary>
+    public byte* QuicBlock => *(byte**)((byte*)client + 0x90);
+
     /// <summary>Every request's authority (HTTP/1.1's Host, HTTP/3's :authority): 127.0.0.1 by default; null sends none
     /// (NULL, length 0) - (M4 step 9) a QUIC client then names the connect's server_name. (M4 step 9d) "" sends a pointer
     /// with length 0 - not NULL: the C ABI's other way of giving none, which the client must read the same.</summary>
@@ -359,6 +365,11 @@ internal sealed unsafe class AsmClient : IDisposable
     /// <param name="maxResponse">The octets of input, at most (0: no bound).</param>
     /// <param name="totalMs">Each send's milliseconds (0: none).</param>
     public void Limit(nuint maxResponse, uint totalMs) => Native.ClientLimit(client, maxResponse, totalMs);
+
+    /// <summary>(M5's client, C5) Bounds each later wait anew (httpasm_client_timeout).</summary>
+    /// <param name="timeoutMs">The milliseconds; 0: none.</param>
+    /// <returns>0, or -ENOTCONN.</returns>
+    public int Timeout(uint timeoutMs) => Native.ClientTimeout(client, timeoutMs);
 
     /// <summary>(M4 step 12c) httpasm_client_update_keys: a QUIC client's key update, its next packets under the next
     /// generation of keys.</summary>
@@ -721,6 +732,61 @@ public sealed class ClientTests
     }
 
     /// <summary>
+    /// (M5's client, C5) The connect's bound holds for every later wait until the client is given another: none, and an answer that comes after twice the connect's time is read; 100 ms, and the
+    /// same answer comes too late (-ETIMEDOUT), the connection closed. Under a deadline of the whole send (httpasm_client_limit) the nearer of the two counts, there too.
+    /// </summary>
+    /// <param name="total">A deadline of the whole send, far away, or 0 for none: the waits are the socket's own then, and polls otherwise.</param>
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(20_000u)]
+    public unsafe void WaitsAsLongAsItIsTold(uint total)
+    {
+        Platform.RequireLinuxX64();
+        const string late = CannedServer.Pause + "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nlate";
+        using var server = new CannedServer([late, late], close: false, pauseMs: 400);
+        using var client = new AsmClient(server.Port, timeoutMs: 200);
+        client.Limit(0, total);
+        Assert.Equal(0, client.Timeout(0));
+        Assert.Equal("late", client.Send("GET", "/").Text);
+        Assert.Equal(0, client.Timeout(100));
+        Assert.Equal(-110, client.Send("GET", "/").Result);
+        Assert.Equal(-107, client.Timeout(0));
+        Assert.Equal(-22, Native.ClientTimeout(0, 0));
+    }
+
+    /// <summary>
+    /// (M5's client, C5) The bound is the sends' too: a server that reads nothing for more than twice the connect's time has all of a request larger than the sockets hold once the client has none.
+    /// </summary>
+    [Fact]
+    public void SendsAsLongAsItIsTold()
+    {
+        Platform.RequireLinuxX64();
+        const int octets = 32 << 20;
+        using var origin = new RawUpstream((socket, _) =>
+        {
+            Pause.AtLeast(500);
+            (string _, List<byte> rest) = RawUpstream.ReadHead(socket);
+            byte[] buffer = new byte[1 << 20];
+            for (int came = rest.Count; came < octets;)
+            {
+                int read = socket.Receive(buffer);
+                if (read == 0)
+                {
+                    return;                                                 // the client gave up
+                }
+
+                came += read;
+            }
+
+            socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nall"u8);
+        });
+        using var client = new AsmClient(origin.Port, timeoutMs: 200);
+        Assert.Equal(0, client.Timeout(0));
+        ClientResult sent = client.Send("POST", "/", new byte[octets]);
+        Assert.Equal((0, "all"), (sent.Result, sent.Text));
+    }
+
+    /// <summary>
     /// A chunked answer's trailers take the client's field records the head left
     /// (HTTPASM_CLIENT_FIELDS, 256): after a head of one field, 255 trailer fields are read whole
     /// and 256 are refused with TOO_MANY_FIELDS. A malformed trailer line is refused with its own
@@ -837,7 +903,7 @@ public sealed class ClientTests
     /// at a time, nothing the server sends outside a response answers anything. Octets right
     /// after a response close the connection once that response is returned (they are
     /// discarded); octets that come while the client is idle fail the next send with -EPROTO,
-    /// before it is sent; and an idle connection the server closed fails it with -ECONNRESET,
+    /// before it is sent; and an idle connection the server closed, or reset, fails it with -ENOTCONN,
     /// also before it is sent (so it may be retried elsewhere). The connection is closed after
     /// each (-ENOTCONN).
     /// </summary>
@@ -847,7 +913,7 @@ public sealed class ClientTests
     [Theory]
     [InlineData("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nbad", "", -107)]
     [InlineData("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nbad", -71)]
-    [InlineData("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", null, -104)]
+    [InlineData("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", null, -107)]
     [Requirement("RFC9112-9.2-3#1", "RFC9112-9.2-3#2", "RFC9112-6.3-8#1", "RFC9112-6.3-8#2")]
     public void NeverTakesUnsolicitedOctetsForAResponse(string answer, string? later, int second)
     {

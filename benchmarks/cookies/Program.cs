@@ -285,6 +285,21 @@ internal static unsafe class Program
     /// <summary>Their target.</summary>
     private const string Target = "/shop/items/4711?color=teal";
 
+    /// <summary>Where a site sends whoever has to sign in: OpenID Connect's parameters, a state and a nonce as frameworks make them.</summary>
+    private static readonly string SignIn = "https://login.example.com/common/oauth2/v2.0/authorize?client_id=6731de76-14a6-49ae-97bc-6eba6914391e"
+        + "&redirect_uri=https%3A%2F%2Fwww.example.com%2Fsignin-oidc&response_type=code&scope=openid%20profile%20offline_access&response_mode=form_post"
+        + $"&code_challenge={Random64(43, 1)}&code_challenge_method=S256&nonce=638{Random64(96, 2)}&state=CfDJ8{Random64(320, 3)}";
+
+    /// <summary>Octets of a text that looks random, the same in every run: base64url's alphabet.</summary>
+    /// <param name="length">How many.</param>
+    /// <param name="seed">Which text.</param>
+    /// <returns>The text.</returns>
+    private static string Random64(int length, int seed)
+    {
+        var random = new Random(seed);
+        return string.Concat(Enumerable.Range(0, length).Select(_ => "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"[random.Next(64)]));
+    }
+
     /// <summary>Memory that stays where it is, for as long as the process.</summary>
     /// <param name="text">What it holds, Latin-1.</param>
     /// <param name="room">More octets behind that.</param>
@@ -489,10 +504,11 @@ internal static unsafe class Program
     /// <param name="libraries">The libraries.</param>
     /// <param name="name">The scenario's name.</param>
     /// <param name="location">The Location.</param>
+    /// <param name="fragment">The request's own fragment, with its "#", which a Location without one takes along; "" as most requests: .NET then parses a URI once instead of twice.</param>
     /// <returns>The scenario.</returns>
-    private static Scenario Follow(List<Library> libraries, string name, string location)
+    private static Scenario Follow(List<Library> libraries, string name, string location, string fragment = "")
     {
-        const string asked = "https://www.example.com/shop/items/4711?color=teal#reviews";
+        string asked = $"https://{Host}{Target}{fragment}";
         var uri = new Uri(asked);
         List<Contender> contenders = [new(".NET", n =>
         {
@@ -510,25 +526,25 @@ internal static unsafe class Program
         {
             contenders.Add(new(library.Label, n =>
             {
-                byte* room = stackalloc byte[1024];
+                byte* room = stackalloc byte[4096];
                 var next = library.Next;
                 long sum = 0;
                 for (int i = 0; i < n; i++)
                 {
-                    var redirect = new Redirect { Uri = from, UriLength = (uint)asked.Length, Location = to, LocationLength = (uint)location.Length, Next = room, NextCapacity = 1024, Status = 302, Method = 1 };
+                    var redirect = new Redirect { Uri = from, UriLength = (uint)asked.Length, Location = to, LocationLength = (uint)location.Length, Next = room, NextCapacity = 4096, Status = 302, Method = 1 };
                     sum += next(&redirect) + redirect.TargetLength;
                 }
 
                 return sum;
             }, () =>
             {
-                byte* room = stackalloc byte[1024];
-                var redirect = new Redirect { Uri = from, UriLength = (uint)asked.Length, Location = to, LocationLength = (uint)location.Length, Next = room, NextCapacity = 1024, Status = 302, Method = 1 };
+                byte* room = stackalloc byte[4096];
+                var redirect = new Redirect { Uri = from, UriLength = (uint)asked.Length, Location = to, LocationLength = (uint)location.Length, Next = room, NextCapacity = 4096, Status = 302, Method = 1 };
                 return library.Next(&redirect) != 1 ? "not followed" : Encoding.Latin1.GetString(room, (int)redirect.NextLength);
             }));
         }
 
-        return new Scenario(name, $"a 302 from {asked} to {location}", contenders);
+        return new Scenario(name, $"a 302 from {asked} to {(location.Length < 100 ? location : $"{location[..60]}..., {location.Length} octets")}", contenders);
     }
 
     /// <summary>What dotnet/runtime's RedirectHandler.GetUriForRedirect does with a Location, by the public API it uses (release/10.0).</summary>
@@ -620,6 +636,8 @@ internal static unsafe class Program
             () => Follow(libraries, "redirect, path", "/login?next=%2Fshop"),
             () => Follow(libraries, "redirect, relative", "../4712/reviews"),
             () => Follow(libraries, "redirect, absolute", "https://accounts.example.com/sign-in?from=www&state=0123456789abcdef"),
+            () => Follow(libraries, "redirect, fragment", "/login?next=%2Fshop", "#reviews"),
+            () => Follow(libraries, "redirect, long", SignIn),
         ];
         var report = new StringBuilder();
         report.AppendLine(CultureInfo.InvariantCulture, $".NET {Environment.Version}, {rounds} rounds of about {ms} ms a contender, each round in a new order; a thread on each of CPU {string.Join(", ", cpus)}; {Processor()}.");

@@ -98,7 +98,7 @@ public sealed class HttpClientHttp3Tests
     /// <param name="url">The URL.</param>
     /// <param name="version">The request's version.</param>
     /// <param name="policy">Its policy.</param>
-    /// <returns>"version body", or the exception's type name - with the HttpRequestError when it is about the version.</returns>
+    /// <returns>"version body", or the exception's type name - with the HttpRequestError when it is about the version, (C5) and of the exception inside where ConnectTimeout passed.</returns>
     private static async Task<string> Probe(HttpMessageInvoker client, string url, Version version, HttpVersionPolicy policy)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, url) { Version = version, VersionPolicy = policy };
@@ -114,6 +114,10 @@ public sealed class HttpClientHttp3Tests
         catch (NotSupportedException)
         {
             return "NotSupportedException";
+        }
+        catch (TaskCanceledException e) when (e.InnerException is TimeoutException)
+        {
+            return "TimeoutException";
         }
     }
 
@@ -246,9 +250,11 @@ public sealed class HttpClientHttp3Tests
             var version = new Version(major, major == 1 ? 1 : 0);
             var clock = Stopwatch.StartNew();
             string first = await Probe(ours, $"https://localhost:{origin.Port}/", version, policy);
-            Assert.StartsWith(expected, first, StringComparison.Ordinal);
+            // (C5: where only the time ends it, it is ours that passes, and QUIC's own ten seconds for .NET's handler here)
+            string oursExpected = expected[0] == 'H' && silent ? "TimeoutException" : expected;
+            Assert.StartsWith(oursExpected, first, StringComparison.Ordinal);
             Assert.True(clock.ElapsedMilliseconds < (expected[0] == 'H' ? 5_000 : 1_000), $"{clock.ElapsedMilliseconds} ms: {first}");
-            Assert.StartsWith(expected, await Probe(ours, $"https://localhost:{origin.Port}/", version, policy), StringComparison.Ordinal);
+            Assert.StartsWith(oursExpected, await Probe(ours, $"https://localhost:{origin.Port}/", version, policy), StringComparison.Ordinal);
             Assert.StartsWith(expected, await Probe(theirs, $"https://localhost:{origin.Port}/", version, policy), StringComparison.Ordinal);
         }
     }

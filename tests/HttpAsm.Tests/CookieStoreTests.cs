@@ -6,7 +6,7 @@ namespace HttpAsm.Tests;
 /// <summary>
 /// (M5's client, C5) The cookie store (src/HttpAsm/cookies.asm): RFC 6265's storage model (5.3) and its Cookie header (5.4), and what httpasm.h
 /// adds to them. Each rule is held to explicit values and to <see cref="CookieModel.Store"/>, the RFC's steps over a list in C#, which is
-/// given every call beside it; then random sequences of calls to both; then the 222 cases of the RFC's own author; then many threads at
+/// given every call beside it; then random sequences of calls to both; then the 217 cases of the RFC's own author; then many threads at
 /// once, whose every answer must be one state of the store.
 /// </summary>
 public sealed class CookieStoreTests
@@ -585,6 +585,12 @@ public sealed class CookieStoreTests
 
         pair.Receive("http://f.example/", "i=1", 22_000);
         Assert.Equal("defhi", string.Concat(pair.List(null, 22_000).Select(c => c.Name)));
+        // of two that came in one ms, the one that came first, wherever its path puts it among those that are sent
+        using var tie = new Pair(maxPerDomain: 2);
+        tie.Receive("http://a.example/", "a=1; Path=/", 1000);
+        tie.Receive("http://a.example/", "b=1; Path=/x", 1000);
+        tie.Receive("http://a.example/", "c=1; Path=/x/y", 1000);
+        Assert.Equal("c=1; b=1", tie.Write("http://a.example/x/y", 1000));
         // the last of a domain's cookies pushed out by the next of the same domain, whose list begins anew
         using var one = new Pair(maxCookies: 1);
         for (int i = 0; i < 10; i++)
@@ -980,6 +986,95 @@ public sealed class CookieStoreTests
     /// <returns>One of them.</returns>
     private static string Pick(Random random, string[] from) => from[random.Next(from.Length)];
 
+    /// <summary>
+    /// Two hosts whose names the store's hash makes one number of are two hosts still: neither gets the other's cookies, takes their place or removes them. By chance two such names
+    /// meet once in 2^32 of them; here they are computed, some millions of tries, from the store's own random key.
+    /// </summary>
+    /// <remarks>It reads the key where src/HttpAsm/cookies.asm keeps it, and then the hash of the domain it finds in its bucket (struct ck: the buckets at 16, the mask at 24, the key at 32;
+    /// struct cd: the hash at 8), so that a change of either's layout, or of the hash, fails here instead of leaving nothing tested.</remarks>
+    /// <param name="length">The second name's octets; the first has 16.</param>
+    [Theory]
+    [InlineData(16)]
+    [InlineData(15)]
+    public unsafe void KeepsTwoNamesOfOneHashApart(int length)
+    {
+        Platform.RequireLinuxX64();
+        using var store = new CookieStore();
+        ulong seed = ((ulong*)store.Handle)[4], multiplier = ((ulong*)store.Handle)[5];
+        ulong Step(ulong word, ulong state)
+        {
+            ulong high = Math.BigMul(word ^ state, multiplier, out ulong low);
+            return high ^ low;
+        }
+
+        // The hash takes 8 octets a step: with one second word for the first name, the second name's follows from what the two first words came to, and is a name's now and then.
+        var random = new Random(16 * length);
+        ulong first = NameWord(random), second = NameWord(random), state = Step(first, seed ^ 16), other, rest;
+        const ulong Last = 0xFFUL << 56;
+        do
+        {
+            other = NameWord(random);
+            ulong difference = state ^ Step(other, seed ^ (ulong)length);
+            second = length == 16 ? second : (second & ~Last) | (difference & Last);     // (15 octets: the 16th is the zero behind them)
+            rest = second ^ difference;
+        }
+        while (!IsNameWord(rest, length - 8) || !IsNameWord(second, 8));
+
+        string one = Name(first, second)[..16], two = Name(other, rest)[..length];
+        Assert.Equal(SetCookieAnswer.Kept, store.Receive($"http://{one}/", "a=1"));
+        ulong hash = Step(second, state);
+        ulong* domain = ((ulong**)((ulong*)store.Handle)[2])[hash & ((uint*)store.Handle)[6]];
+        Assert.True(domain != null && domain[1] == hash, "the store's hash, or where it lies, is another one than this test computes");
+        Assert.Equal("", store.Write($"http://{two}/"));
+        Assert.Equal(SetCookieAnswer.Kept, store.Receive($"http://{two}/", "a=2"));
+        // (each of the two is met first in the bucket by one of these)
+        Assert.Equal(("a=1", "a=2"), (store.Write($"http://{one}/"), store.Write($"http://{two}/")));
+        Assert.Equal(SetCookieAnswer.Kept, store.Receive($"http://{one}/", "a=3"));
+        Assert.Equal(SetCookieAnswer.Kept, store.Receive($"http://{two}/", "a=4"));
+        Assert.Equal((2u, "a=3", "a=4"), (store.Count, store.Write($"http://{one}/"), store.Write($"http://{two}/")));
+        Assert.True(store.Remove("a", two));
+        Assert.Equal(("a=3", ""), (store.Write($"http://{one}/"), store.Write($"http://{two}/")));
+        Assert.True(store.Remove("a", one));
+        Assert.Equal(0u, store.Count);
+    }
+
+    /// <summary>Eight octets of a host's name, as a word of memory.</summary>
+    /// <param name="random">What chooses them.</param>
+    /// <returns>The word: letters, and digits from 0 to 5.</returns>
+    private static ulong NameWord(Random random)
+    {
+        ulong word = 0, chosen = (ulong)random.NextInt64();
+        for (int i = 0; i < 64; i += 8, chosen >>= 5)
+        {
+            word |= (ulong)"abcdefghijklmnopqrstuvwxyz012345"[(int)(chosen & 31)] << i;
+        }
+
+        return word;
+    }
+
+    /// <summary>Whether a word's first octets could be a name's, and no others are there.</summary>
+    /// <param name="word">The word.</param>
+    /// <param name="octets">How many of its octets the name has.</param>
+    /// <returns>Letters and digits, then zeros.</returns>
+    private static bool IsNameWord(ulong word, int octets)
+    {
+        for (int i = 0; i < 8; i++, word >>= 8)
+        {
+            if (i < octets ? !char.IsAsciiLetterLower((char)(byte)word) && !char.IsAsciiDigit((char)(byte)word) : (byte)word != 0)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>A name of two words.</summary>
+    /// <param name="first">Its first eight octets.</param>
+    /// <param name="second">The next.</param>
+    /// <returns>Sixteen characters.</returns>
+    private static string Name(ulong first, ulong second) => Encoding.Latin1.GetString([.. BitConverter.GetBytes(first), .. BitConverter.GetBytes(second)]);
+
     /// <summary>Three thousand domains in one store, met in any order, come and go: each is found among those that share its bucket.</summary>
     [Fact]
     public void FindsOneOfThousandsOfDomains()
@@ -1045,6 +1140,10 @@ public sealed class CookieStoreTests
         /// <summary>How many values there are: the count goes round.</summary>
         private const int Numbers = 1024;
 
+        /// <summary>The path the readers ask for, and one cookie's own: long, so that a value written over another one moves it, and a reader who came too early would see
+        /// it half moved - and not send the cookie.</summary>
+        private static readonly string Deep = "/x/y/" + new string('z', 1000);
+
         /// <summary>What went wrong.</summary>
         public System.Collections.Concurrent.ConcurrentQueue<string> Failures { get; } = new();
 
@@ -1054,7 +1153,7 @@ public sealed class CookieStoreTests
         /// <summary>The answers read.</summary>
         public long Answers;
 
-        /// <summary>The changes made.</summary>
+        /// <summary>The changes made, about: the writers count without waiting for each other.</summary>
         public long Changes;
 
         /// <summary>A value's letters, which its number tells: how many.</summary>
@@ -1096,14 +1195,15 @@ public sealed class CookieStoreTests
                 }
             }
 
-            Changes++;                      // (each thread's own store would be tidier: a count that is a little low says as much)
+            Changes++;
         }
 
-        /// <summary>Counts three cookies up in turn: at any moment p is as far as q or one further, and q as far as r or one further, but not both.</summary>
+        /// <summary>Counts three cookies up in turn: at any moment p is as far as q or one further, and q as far as r or one further, but not both. Two values of three go into the
+        /// block that is there, the others into another.</summary>
         public void Count()
         {
             byte[][] p = [.. Enumerable.Range(0, Numbers).Select(i => SetCookie("p", i, "; Path=/"))], q = [.. Enumerable.Range(0, Numbers).Select(i => SetCookie("q", i, "; Path=/; Domain=a.example"))],
-                r = [.. Enumerable.Range(0, Numbers).Select(i => SetCookie("r", i, "; Path=/x"))];
+                r = [.. Enumerable.Range(0, Numbers).Select(i => SetCookie("r", i, $"; Path={Deep}"))];
             for (int count = 0; !Over; count = (count + 1) % Numbers)
             {
                 Receive("www.a.example"u8, p[count]);
@@ -1164,9 +1264,10 @@ public sealed class CookieStoreTests
         {
             byte[] room = new byte[1 << 18];
             bool counting = false;
-            fixed (byte* h = "www.a.example"u8, t = "/x/y"u8, at = room)
+            byte[] target = Encoding.ASCII.GetBytes(Deep);
+            fixed (byte* h = "www.a.example"u8, t = target, at = room)
             {
-                var request = new CookieRequest { Host = h, HostLength = 13, Target = t, TargetLength = 4 };
+                var request = new CookieRequest { Host = h, HostLength = 13, Target = t, TargetLength = (uint)target.Length };
                 while (!Over)
                 {
                     var rest = new ReadOnlySpan<byte>(at, (int)Native.CookiesWrite(store, &request, at, (nuint)room.Length));

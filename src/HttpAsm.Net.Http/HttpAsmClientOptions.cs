@@ -377,8 +377,13 @@ public sealed class HttpAsmClientOptions
     /// handed back as it came, its Location the caller's to read. Past the limit the last 3xx answer is handed back, not an exception.
     /// </summary>
     /// <remarks>
+    /// <para>
+    /// Handed back too, whatever the limit: a redirect from https to http, one that names a user or another scheme than http and https, and one without a Location.
+    /// </para>
+    /// <para>
     /// Footgun: a server chooses where a redirect leads. In a program that fetches addresses other people give it, a stranger's answer
     /// can lead to one inside its network that no stranger can reach: set 0 there, and judge each Location before following it.
+    /// </para>
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set below 0.</exception>
     public int MaxRedirects
