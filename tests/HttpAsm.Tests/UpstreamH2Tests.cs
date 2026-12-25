@@ -4607,6 +4607,163 @@ public sealed unsafe class UpstreamH2Tests
     }
 
     /// <summary>
+    /// (M5's client, C5) Three thousand streams open on one connection; half of them end, drawn by lot, the oldest and the youngest among them; as many begin, and then all end, drawn by lot again. One in seven is reset, the others are answered: each request hears its own
+    /// end, and all go over the one connection. (A frame finds its stream in a table of 256 buckets: a dozen share each one here, and leave from its front, its middle and its end.)
+    /// </summary>
+    [Fact]
+    public void FindsEachStreamAmongThousands()
+    {
+        Platform.RequireLinuxX64();
+        const int Many = 3000, Again = 1500;
+        using var halfway = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake((3, 100_000));                                   // SETTINGS_MAX_CONCURRENT_STREAMS
+            peer.Respond(peer.Next().Stream, 200, "known"u8.ToArray());
+            var random = new Random(1113);
+            var open = new List<(int Stream, string Path)>();
+            void Take(int count)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    H2Request request = peer.Next();
+                    open.Add((request.Stream, request.Pseudo(":path")));
+                }
+            }
+
+            void End((int Stream, string Path)[] drawn)
+            {
+                random.Shuffle(drawn);
+                foreach ((int stream, string path) in drawn)
+                {
+                    if (IsReset(path))
+                    {
+                        peer.SendU32(H2Peer.RstStream, stream, H2Peer.InternalError);
+                    }
+                    else
+                    {
+                        peer.Respond(stream, 200, Encoding.ASCII.GetBytes(path));
+                    }
+
+                    open.Remove((stream, path));
+                }
+            }
+
+            Take(Many);
+            (int Stream, string Path)[] between = [.. open[1..^1]];
+            random.Shuffle(between);
+            End([open[0], open[^1], .. between[..(Many / 2 - 2)]]);
+            halfway.Set();
+            Take(Again);
+            End([.. open]);
+            peer.WaitForClose();
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            engine.Send(upstream, "GET", "/known").Wait();
+            var calls = new List<(string Path, H2Call Call)>();
+            void Ask(int count)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    string path = $"/{calls.Count}";
+                    calls.Add((path, engine.Send(upstream, "GET", path)));
+                }
+            }
+
+            Ask(Many);
+            Assert.True(SpinWait.SpinUntil(() => halfway.IsSet || origin.Failed, 60_000), "the first half did not end");
+            origin.AssertNoFailures();                                      // (its connection closed, and every request would go again)
+            Ask(Again);
+            foreach ((string path, H2Call call) in calls)
+            {
+                call.Wait();
+                Assert.Equal(IsReset(path) ? (path, CodeError.Reset(H2Peer.InternalError), "") : (path, 0, path), (path, call.Error, call.BodyText));
+            }
+
+            origin.AssertNoFailures();
+            Assert.Equal(1, origin.Connections);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+
+        static bool IsReset(string path) => int.Parse(path.AsSpan(1), System.Globalization.CultureInfo.InvariantCulture) % 7 == 0;
+    }
+
+    /// <summary>
+    /// (M5's client, C5) What a frame costs the worker depends neither on how many streams are open nor on the one it names: with two thousand open, WINDOW_UPDATEs for the first, for one in the middle and for the last cost no more than twenty times what frames do that
+    /// nobody has to find a stream for; the least of five times counts, for the machine's noise only adds. (It was some thousand times as much for the last one until 2026-12-25, a walk over all the others: nine octets of a server's and four of credit kept the worker for
+    /// microseconds.)
+    /// </summary>
+    [Fact]
+    public void FindsAStreamWithoutAWalk()
+    {
+        Platform.RequireLinuxX64();
+        const int Many = 2000, Frames = 50_000;
+        double[] least = [double.MaxValue, double.MaxValue, double.MaxValue, double.MaxValue];
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake((3, 100_000));
+            peer.Respond(peer.Next().Stream, 200, "known"u8.ToArray());
+            int[] streams = [.. Enumerable.Range(0, Many).Select(_ => peer.Next().Stream)];
+            for (int round = 0; round < 5; round++)
+            {
+                least[0] = Math.Min(least[0], Time(peer, 0xFA, streams[^1]));   // (a type that nobody knows: read, and passed over)
+                least[1] = Math.Min(least[1], Time(peer, H2Peer.WindowUpdate, streams[0]));
+                least[2] = Math.Min(least[2], Time(peer, H2Peer.WindowUpdate, streams[Many / 2]));
+                least[3] = Math.Min(least[3], Time(peer, H2Peer.WindowUpdate, streams[^1]));
+            }
+
+            foreach (int stream in streams)
+            {
+                peer.Respond(stream, 200, "x"u8.ToArray());
+            }
+
+            peer.WaitForClose();
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            engine.Send(upstream, "GET", "/known").Wait();
+            H2Call[] calls = [.. Enumerable.Range(0, Many).Select(i => engine.Send(upstream, "GET", $"/{i}"))];
+            foreach (H2Call call in calls)
+            {
+                call.Wait();
+                Assert.Equal("x", call.BodyText);
+            }
+
+            origin.AssertNoFailures();
+            Assert.True(least[1..].Max() < 20 * least[0], $"ns a frame: {string.Join(", ", least.Select(ns => ns.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)))} (no stream's, the first's, the middle's, the last's)");
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+
+        // The time from the first of these frames, four octets of payload each, to the answer of a PING behind them.
+        static double Time(H2Peer peer, int type, int stream)
+        {
+            byte[] frame = H2Peer.Frame(type, 0, stream, [0, 0, 0, 1]);
+            byte[] all = new byte[frame.Length * Frames];
+            for (int i = 0; i < Frames; i++)
+            {
+                frame.CopyTo(all, i * frame.Length);
+            }
+
+            var clock = Stopwatch.StartNew();
+            peer.SendRaw(all);
+            peer.SendFrame(H2Peer.Ping, 0, 0, new byte[8]);
+            peer.ExpectFrame(H2Peer.Ping);
+            return clock.Elapsed.TotalNanoseconds / Frames;
+        }
+    }
+
+    /// <summary>
     /// GOAWAY with requests still waiting for a stream (the limit 1 holds two of three): the queue goes to a new
     /// connection with the stream the server did not take, a second GOAWAY naming a higher last stream changes nothing
     /// (RFC 9113 6.8: it may only fall), and the one stream taken is answered where it is.

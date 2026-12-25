@@ -1571,14 +1571,22 @@ uh2_pump:
     test    dword [r12 + uh2.flags], UH2F_H3
     jnz     .h3_room
 .room_known:
+    ; (C5) Most requests have no content, and a program may wait for a thousand answers here: they are gone through only while one of them has some to send.
+    test    dword [r12 + uh2.flags], UH2F_CONTENT
+    jz      .queued
+    xor     r15d, r15d                      ; UH2F_CONTENT once the walk met such a stream
     mov     r13, [r12 + uh2.streams]
 .content:
     test    r13, r13
-    jz      .queued
+    jz      .looked
     mov     r14, [r13 + usend.h2_next]      ; (uh2_send_data unlinks only the stream it fails: never the next)
     ; (C3b) Content held for the server's 100, all sent, or an upload waiting for its caller's next piece: nothing to
     ; go now. An upload with no piece being framed takes its next (uh2_send_data); a whole body goes while it lasts.
-    test    dword [r13 + usend.h2_flags], UH2S_EXPECT | UH2S_ENDED_LOCAL | UH2S_STARVED
+    mov     eax, [r13 + usend.h2_flags]
+    test    eax, UH2S_ENDED_LOCAL
+    jnz     .next_content
+    mov     r15d, UH2F_CONTENT              ; (what this turn sends to its end the next one's walk finds sent)
+    test    eax, UH2S_EXPECT | UH2S_STARVED
     jnz     .next_content
     cmp     qword [r13 + usend.h2_data_left], 0
     jne     .send
@@ -1592,6 +1600,9 @@ uh2_pump:
 .next_content:
     mov     r13, r14
     jmp     .content
+.looked:
+    and     dword [r12 + uh2.flags], ~UH2F_CONTENT
+    or      [r12 + uh2.flags], r15d
 .queued:
     test    dword [r12 + uh2.flags], UH2F_GOAWAY
     jnz     .done
@@ -2089,18 +2100,26 @@ uh2_start:
     mov     [r13 + usend.h2_recv_window], ecx
     mov     [r13 + usend.h2_window], ecx
 .near:
-    ; On the open list, last (the list stays in id order), counted.
+    ; On the open list, last (the list stays in id order), counted; (C5) and first in its bucket.
+    mov     rcx, [r12 + uh2.streams_tail]
     mov     qword [r13 + usend.h2_next], 0
-    lea     rax, [r12 + uh2.streams]
-.tail:
-    mov     rcx, [rax]
-    test    rcx, rcx
-    jz      .append
+    mov     [r13 + usend.h2_prev], rcx
+    mov     [r12 + uh2.streams_tail], r13
     lea     rax, [rcx + usend.h2_next]
-    jmp     .tail
-.append:
+    lea     rdx, [r12 + uh2.streams]
+    test    rcx, rcx
+    cmovz   rax, rdx                        ; the link that names it: the youngest's before it, or the list's own
     mov     [rax], r13
+    mov     eax, [r13 + usend.h2_id]
+    UH2_BUCKET eax
+    mov     rcx, [r12 + uh2.table + rax * 8]
+    mov     [r13 + usend.h2_chain], rcx
+    mov     [r12 + uh2.table + rax * 8], r13
     inc     dword [r12 + uh2.active]
+    test    dword [r13 + usend.h2_flags], UH2S_ENDED_LOCAL
+    jnz     .all_sent
+    or      dword [r12 + uh2.flags], UH2F_CONTENT
+.all_sent:
     ; (C3b) Expect: 100-continue written - up_prepare sets .hold only when content follows: the content waits for the
     ; server's 100 or the expectation's window, on the expectation list; nothing of it goes now.
     cmp     qword [r13 + usend.hold], 0
@@ -4582,21 +4601,24 @@ uh2_window:
 ; =============================================================================
 
 ; -----------------------------------------------------------------------------
-; uh2_find: the open stream with this id, or 0 (never opened, or gone). A walk of the open list: its length is the
-;   streams at once, which the server's MAX_CONCURRENT_STREAMS bounds. (What a table would save has not been measured.)
+; uh2_find: the open stream with this id, or 0 (never opened, or gone). (C5) By the table, a few at the most looked at. It walked the open list until
+;   2026-12-25: a frame of 13 octets for the last of a thousand streams took the worker 3.0 to 4.5 us, for the last of four thousand 18, where one for
+;   the first took 11 ns; so a server that is waited on by many requests could keep the worker, and every frame of a busy connection paid something.
 ;   In: r12 = uh2, edi = the id. Out: rax = the usend, or 0. Clobbers nothing else.
 ; -----------------------------------------------------------------------------
 global ha_uh2_find:function hidden
 align 16
 ha_uh2_find:
 uh2_find:
-    mov     rax, [r12 + uh2.streams]
+    mov     eax, edi
+    UH2_BUCKET eax
+    mov     rax, [r12 + uh2.table + rax * 8]
 .next:
     test    rax, rax
     jz      .out
     cmp     [rax + usend.h2_id], edi
     je      .out
-    mov     rax, [rax + usend.h2_next]
+    mov     rax, [rax + usend.h2_chain]
     jmp     .next
 .out:
     ret
@@ -4613,19 +4635,36 @@ global ha_uh2_unlink:function hidden
 align 16
 ha_uh2_unlink:
 uh2_unlink:
-    lea     rax, [r12 + uh2.streams]
+    ; (C5) Its bucket says whether it is open, and has the link to it (a request that never started has the id 0, whose bucket it is not in).
+    mov     eax, [rdi + usend.h2_id]
+    UH2_BUCKET eax
+    lea     rax, [r12 + uh2.table + rax * 8]
 .scan:
     mov     rcx, [rax]
     test    rcx, rcx
     jz      .out
     cmp     rcx, rdi
     je      .found
-    lea     rax, [rcx + usend.h2_next]
+    lea     rax, [rcx + usend.h2_chain]
     jmp     .scan
 .found:
-    mov     rcx, [rdi + usend.h2_next]
+    xor     edx, edx
+    mov     rcx, [rdi + usend.h2_chain]
     mov     [rax], rcx
-    mov     qword [rdi + usend.h2_next], 0
+    ; Off the open list by its two neighbours, or the list's own ends. (Its .h2_chain and .h2_prev stay as they are: whoever puts it on a list again sets them.)
+    mov     rcx, [rdi + usend.h2_next]
+    mov     rax, [rdi + usend.h2_prev]
+    mov     [rdi + usend.h2_next], rdx
+    lea     rdx, [rax + usend.h2_next]
+    lea     rsi, [r12 + uh2.streams]
+    test    rax, rax
+    cmovz   rdx, rsi
+    mov     [rdx], rcx
+    lea     rdx, [rcx + usend.h2_prev]
+    lea     rsi, [r12 + uh2.streams_tail]
+    test    rcx, rcx
+    cmovz   rdx, rsi
+    mov     [rdx], rax
     dec     dword [r12 + uh2.active]
     btr     dword [rdi + usend.h2_flags], UH2S_READY_BIT
     sbb     dword [r12 + uh2.ready], 0
@@ -4998,6 +5037,10 @@ ha_uh2_fail:
     mov     [r12 + uh2.timed_tail], rax
     mov     [r12 + uh2.expecting], rax      ; (C3b: and the expectation list, likewise)
     mov     [r12 + uh2.expecting_tail], rax
+    mov     [r12 + uh2.streams_tail], rax   ; (C5: and the table: whoever looks for one of these streams behind the close finds none, on the list or in it)
+    lea     rdi, [r12 + uh2.table]
+    mov     ecx, UH2_BUCKETS
+    rep     stosq
     mov     rdi, rbx
     call    ha_up_close                     ; (out of its slot: ha_uh2_closing)
 .open:
