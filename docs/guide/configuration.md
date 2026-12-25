@@ -9,7 +9,7 @@ environment, the build, and the system.
 | Variable | Read | Effect |
 |---|---|---|
 | `HTTPASM_CPU` | once, when the library loads | caps the CPU tiers: `native` (or unset) for all, `v1` to `v4` for at most that level, then `,-group` items to drop groups (`v3,-vaes`, `-sha`). **Anything invalid selects v1,** so a typo never leaves the faster code running unnoticed |
-| `SSL_CERT_FILE`, `SSL_CERT_DIR` | by `httpasm_trust_store_load_system` and `_load_first` | the file that is read in the place of the system's bundle; the folders that are read besides. Footgun: without the second no folder is read where there is a bundle, not even the bundle's own, which OpenSSL would search. Both ignored by setuid and setgid programs |
+| `SSL_CERT_FILE`, `SSL_CERT_DIR` | by `httpasm_trust_store_load_system` and `_load_first` | the file that is read in the place of the system's bundle; the folders that are read in the place of the system's, `:` between them. Each stands for its own half whatever it names, and one that is set to nothing names none. Footgun: one alone adds to the public roots and takes none away, since the other half goes on counting: to trust a root of your own and no other, set both. Both ignored by setuid and setgid programs |
 
 `httpasm_cpu_features()` tells what the library uses; `httpasm_cpu_limit(cap)` changes the cap at run time, safely
 while other threads run, since every tier computes the same results. See [CPU tiers](../architecture/cpu-tiers.md).

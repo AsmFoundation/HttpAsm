@@ -8,7 +8,7 @@ its leaf's key; deciding whether to trust the chain is then the program's.
 
 | To trust | Call |
 |---|---|
-| The system's anchors | `httpasm_trust_store_load_system(&error)` - the distribution's bundle, or the file that `SSL_CERT_FILE` names in its place; and the folders that `SSL_CERT_DIR` names |
+| The system's anchors | `httpasm_trust_store_load_system(&error)` - the distribution's bundle and what lies beside it in `/etc/ssl/certs`; `SSL_CERT_FILE` names another file, `SSL_CERT_DIR` other folders |
 | Files or directories of your own | `httpasm_trust_store_load(paths, count, &error)` |
 | Certificates in memory | `httpasm_trust_store_init` over a room `httpasm_trust_store_room` sized, then `_add` or `_add_pem` |
 

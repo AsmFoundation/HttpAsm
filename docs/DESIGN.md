@@ -4071,7 +4071,8 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
         unreadable or malformed files and paths past 4,095 octets left out, a named file that
         does not read or is malformed failing the load), `_load_first` (SSL_CERT_FILE, else the
         first of a list of bundles that reads; then SSL_CERT_DIR's directories, else - only
-        without a bundle - the first of a list of directories that opens; secure_getenv, so a
+        without a bundle - the first of a list of directories that opens; since 2026-12-25 a file
+        and directories count both, "C5, the machine's roots" in section 7; secure_getenv, so a
         setuid program ignores them; a malformed bundle trusts nothing) and `_load_system`
         (`_load_first` over Go's list: Debian's, Fedora's, openSUSE's, OpenELEC's, CentOS's and
         Alpine's bundles, then /etc/ssl/certs and /etc/pki/tls/certs). Each file is measured as it
@@ -10479,7 +10480,7 @@ with the library's own engine, inside the worker's loop like the rest of the exc
 - **The handler.** https URIs through both engines (the blocking one with `httpasm_client_connect_tls`).
   `HttpAsmClientOptions.Tls` (`HttpAsmTlsOptions`) holds the trust: `TrustedRoots` null, the default, takes the
   system's anchors (`httpasm_trust_store_load_system`: the distribution's bundle, or what `SSL_CERT_FILE` and
-  `SSL_CERT_DIR` name), read once per handler; a collection replaces them, as .NET's `CustomRootTrust` does, never
+  `SSL_CERT_DIR` name; since C5 the folder beside the bundle too), read once per handler; a collection replaces them, as .NET's `CustomRootTrust` does, never
   adds to them. Every server's chain is validated by the engine and held to the host - its DNS name, sent as the
   server name, or an address literal, sent as none and named by the certificate itself. There is no option that
   accepts any certificate: the validation callback is a caller's callback, which the design keeps .NET's and brings
@@ -13828,6 +13829,25 @@ C5 changed in the two clients, and looked for what no test asked. Each finding i
   - *What is not mended by it:* a content that its caller is still writing when the answer ends is cut short with RST_STREAM(CANCEL) over HTTP/2, and reset over HTTP/3. .NET's handler goes on with it until the server says that it wants no more.
   - *Shown by* `UpstreamLingerTests`, `HttpClientDisposeTests.DeliversAContentThatWasAnsweredEarly` and three of `UpstreamH3Tests`' own.
 
+
+**C5, the machine's roots** (2026-12-25). `httpasm_trust_store_load_system` read the distribution's bundle, and `/etc/ssl/certs` only where there was none, "for the folder would repeat it". A container's mount proves that wrong: a cluster's own root lies beside
+the bundle as a file of its own. .NET's handler trusted a server under it, OpenSSL did where the file has its hash's name, and ours answered `unknown_ca`. The guide had to warn of it, on the page that says how to move from .NET's handler.
+
+- **The rule** is that of the system's other programs: a file and directories, and both count. `SSL_CERT_FILE` stands in the place of the one, `SSL_CERT_DIR` in the place of the others. One that is set to nothing names nothing with .NET, and is as if it were not set with Go: here it names nothing,
+  for a deployment that sets it means something by it.
+- **Each variable takes away its own half and nothing else.** On Debian the bundle is a file of `/etc/ssl/certs`, so `SSL_CERT_DIR=/my/roots` leaves every public root trusted beside the two that somebody may have meant. The first form of this let the bundle go with its folder, and its reason was read, not tried: OpenSSL and
+  .NET look for the file at a place of their own, `cert.pem` in OpenSSL's folder, where Debian was thought to have none. `tests/interop/roots` was written to hold the rule beside .NET's handler, and that kept the bundle. Eight distributions' images and .NET's own three asked: `cert.pem` leads to the bundle on Debian 12 and 13, Ubuntu
+  24.04, Alpine 3.22, Fedora 42, Rocky Linux 9 and in .NET's, on Ubuntu, Alpine and Azure Linux; on Ubuntu 22.04 and openSUSE Leap 15.6 there is none, and there the bundle goes for them. Go keeps it everywhere. So here it stays everywhere: a server that another program on the machine reaches is no `unknown_ca` here, and whoever wants their own roots alone has `TrustedRoots`, or both variables.
+- **Nothing that lies in a folder may hold a load up or fail it.** Whoever may write there need not be whoever starts the program. A pipe without a writer held the first `https` request for good, since the open waited for one; a link to a device without an end fed the load up to its bound and
+  failed it, and so did a file past 64 MiB. An entry is opened without waiting and asked what it is then; only a regular file counts, as with .NET. What a caller names itself is read whatever it is. CRLs are the exception to the size: they do come that large, and one that was left out in silence is
+  one that nobody checks against, so there it stays a failure.
+- **No root at all is an error,** where an empty folder had made a store of none: every server was `unknown_ca`, and nothing said that the machine trusts nobody.
+- **What it costs:** 3.6 ms in the place of 1.0, once in a handler's life, with its first `https` request (120 roots, 244 entries in the folder, on a runner of GitHub's). The folder has each root twice, by its name and by its hash's, a link to the first. A link that leads to another entry of the same
+  folder is passed over by where it says it leads: with all of them read it is 4.9 ms. One store for all handlers was not tried.
+- **Not taken over:** .NET's handler sees a root that comes while the program runs, for it looks at the folder again; here a new handler does. And its store of the user's own (`~/.dotnet/corefx`), which no other program reads.
+- **Shown by** `TrustStoreTests.LoadsAFileAndTheDirectories` (each setting of the two variables over lists of its own), `IsHeldUpByNothingInADirectory` (pipes, devices, sockets, links to nothing and to themselves, a file past the bound) and `LoadsTheSystemStore`; `CrlStoreTests`; 23 mutants, of which 22 are caught and one
+  changes the cost alone (two lived at first: no test had a bundle past the bound, and two links of one led to the same root); the fault program, whose scenario has a link now, with `fstat` and `readlinkat` failed in turn; and `tests/interop/roots/run.sh`, which lays a copy of the machine's folder over it in a namespace of
+  its own and asks four servers, each under another root, over .NET's handler and ours with either engine, for nine settings of the variables: both trust the same.
 
 **C5, the handler read again** (2026-12-25, 0a16a22c to 3a0ba049). Two readers who had written none of it: somebody who read `HttpAsm.Net.Http` from its first line to its last for what no test asks, and .NET's own tests of its
 handler, run over ours (`tests/dotnet-suite`). `CHANGELOG.md` has what each finding was for a program, its commit what showed it and what the mend is. What they have in common is worth more than the list.

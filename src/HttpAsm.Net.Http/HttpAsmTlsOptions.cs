@@ -25,16 +25,19 @@ public sealed class HttpAsmTlsOptions
     /// <summary>
     /// The root certificates a server's chain must reach, in place of the system's - as .NET's
     /// <see cref="X509ChainTrustMode.CustomRootTrust"/> replaces them, never added to them; null, the default: the
-    /// system's trust anchors - the distribution's CA bundle (<c>/etc/ssl/certs/ca-certificates.crt</c> and its kin in
-    /// Go's order), or the file that the <c>SSL_CERT_FILE</c> environment variable names in its place, and every file in the
-    /// folders that <c>SSL_CERT_DIR</c> names -, read once per handler, at its first https request.
+    /// system's trust anchors, which are those of .NET's handler - the distribution's CA bundle (<c>/etc/ssl/certs/ca-certificates.crt</c>
+    /// and its kin in Go's order) and every file in the system's folders, <c>/etc/ssl/certs</c> above all. The environment variable
+    /// <c>SSL_CERT_FILE</c> names another file in the bundle's place, <c>SSL_CERT_DIR</c> other folders in the folders'. Read once per
+    /// handler, at its first https request.
     /// </summary>
     /// <remarks>
     /// <para>Footgun: an application that sets roots for a private service trusts nothing else through this
     /// handler - a public site's certificate then fails (unknown_ca). Use one handler per trust.</para>
-    /// <para>Footgun: a root that lies beside the bundle, as a file of its own in <c>/etc/ssl/certs</c> or in .NET's store of the user
-    /// (<c>dotnet dev-certs https --trust</c>), is not read, where .NET's handler reads it: make the bundle anew
-    /// (<c>update-ca-certificates</c>), or name its folder in <c>SSL_CERT_DIR</c>.</para>
+    /// <para>Footgun: <c>SSL_CERT_DIR</c> with a folder of one's own takes the place of <c>/etc/ssl/certs</c>, and what lies there as a
+    /// file of its own, beside the bundle, is no longer trusted: <c>SSL_CERT_DIR=/my/roots:/etc/ssl/certs</c> keeps it. It takes no
+    /// public root away, for the bundle goes on counting: that is what this property is for. And a root in .NET's store of the user is not
+    /// read, where .NET's handler reads it: name the folder that <c>dotnet dev-certs https --trust</c> leaves its certificate in the same
+    /// way.</para>
     /// </remarks>
     public X509Certificate2Collection? TrustedRoots { get; set; }
 

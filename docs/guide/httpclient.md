@@ -386,12 +386,19 @@ literal. Which roots are trusted is read once, at the handler's first `https` re
 | A root | Is trusted |
 |---|---|
 | in the distribution's bundle, on Debian `/etc/ssl/certs/ca-certificates.crt` | by default |
+| in a file of its own beside it in `/etc/ssl/certs`, as a container's mount leaves it, whatever its name | by default |
 | in the file that `SSL_CERT_FILE` names | in the place of the bundle's |
-| in a folder that `SSL_CERT_DIR` names, whatever its file is called | besides |
+| in a folder that `SSL_CERT_DIR` names | in the place of those in `/etc/ssl/certs` |
 | in `TrustedRoots` | in the place of all others |
 
-Footgun: a private root that lies in `/etc/ssl/certs` as a file of its own, as a container's mount leaves it, is not in the bundle, and not
-trusted. .NET's handler reads that folder too. Make the bundle anew (`update-ca-certificates`), or set `SSL_CERT_DIR=/etc/ssl/certs`.
+The two variables mean what they mean to .NET's handler, and each stands in the place of its own half alone:
+
+- **`SSL_CERT_DIR=/my/roots` adds a folder of your own** to the bundle. What else lies in `/etc/ssl/certs` as a file of its own no longer counts:
+  `SSL_CERT_DIR=/my/roots:/etc/ssl/certs` keeps that too.
+- **`SSL_CERT_FILE` with a root of your own adds it** to those of the folder, which on Debian are the public ones.
+- **Your own roots and no other** are what `TrustedRoots` says, or both variables together.
+
+A handler that finds no root at all says so with its first `https` request.
 
 `TrustedRoots` never adds to the system's roots, so a handler that trusts a private one fails every public site (`unknown_ca`), and each
 trust wants a handler of its own:

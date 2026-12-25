@@ -559,7 +559,8 @@ public sealed unsafe class CrlStoreTests
     /// named PEM with a malformed block (-1) fail the load; no paths make an empty store, and a named PEM text with no
     /// CRL adds none. The DER file's CRL lists 64 revoked certificates and the PEM's one: the store's room is sized
     /// from the counts the loader takes of each (a DER file's entries uncounted left its CRL no room - add's -2,
-    /// "skipped" - which a CRL of no entries never showed: the step 7d mutation run's t4).
+    /// "skipped" - which a CRL of no entries never showed: the step 7d mutation run's t4). (M5's client, C5) A pipe in the directory is
+    /// passed over, and the load does not wait for its writer; but a file of more than 64 MiB there fails the load (-5), for a list left out in silence is one nobody checks against.
     /// </summary>
     [Fact]
     public void LoadsCrlFilesAndDirectories()
@@ -586,6 +587,7 @@ public sealed unsafe class CrlStoreTests
             File.WriteAllBytes(Path.Combine(dir, "empty"), []);
             string noCrl = Path.Combine(dir, "only-a-certificate.pem");
             File.WriteAllText(noCrl, Pem("CERTIFICATE", other.Der));
+            Assert.Equal(0, Native.MakeFifo(Path.Combine(dir, "pipe"), 0x180));
 
             foreach ((string what, string[] paths, uint count, uint skipped) in new (string, string[], uint, uint)[]
             {
@@ -637,6 +639,12 @@ public sealed unsafe class CrlStoreTests
                 Assert.True(store is null && error == expected, $"{what}: error {error}");
             }
 
+            using (FileStream large = File.Create(Path.Combine(dir, "large.crl")))
+            {
+                large.SetLength((64L << 20) + 1);
+            }
+
+            Assert.True(LoadCrls(out int refusal, dir) is null && refusal == -5, $"a directory with a file past 64 MiB: error {refusal}");
             Native.CrlStoreFree(null);                                   // nothing, as free(NULL)
         }
         finally

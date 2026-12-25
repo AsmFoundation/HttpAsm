@@ -140,8 +140,8 @@ internal sealed unsafe class TlsClient : IDisposable
             int error;
             _systemStore = Native.TrustStoreLoadSystem(&error);
             if (_systemStore == 0)
-                throw new HttpRequestException(
-                    $"HttpAsm's TLS client found no system trust anchors (httpasm_trust_store_load_system: {error}): install the distribution's CA bundle (ca-certificates), point SSL_CERT_FILE at one, or set HttpAsmTlsOptions.TrustedRoots.");
+                throw new HttpRequestException(HttpRequestError.SecureConnectionError,
+                    $"HttpAsm's TLS client found no trusted root on this machine (httpasm_trust_store_load_system: {error}): install the distribution's CA bundle (ca-certificates), or set HttpAsmTlsOptions.TrustedRoots. Where SSL_CERT_FILE or SSL_CERT_DIR is set it stands in the place of the system's file or folders, whatever it names.");
             store = _systemStore;
         }
         _store = store;

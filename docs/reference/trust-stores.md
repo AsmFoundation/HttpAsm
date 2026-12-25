@@ -162,7 +162,9 @@ const httpasm_trust_anchor *httpasm_trust_store_next(const httpasm_trust_store *
 ```c
 /* A store of every certificate in the PEM files and directories named (a directory: each entry
  * not starting with '.' read as a file; an entry that does not read, or whose PEM is malformed,
- * is left out), allocated to fit them exactly (one malloc: httpasm_trust_store_free it). A
+ * is left out, and so is one that is no regular file - a pipe would hold the call until somebody writes - or
+ * has more than 64 MiB; a link to another entry of the directory is passed over, for that one is read
+ * itself), allocated to fit them exactly (one malloc: httpasm_trust_store_free it). A
  * named file that does not read (-3) or whose PEM is malformed (-1), or a named directory that
  * does not open (-3), fails the load. Returns the store, or NULL with *error (when error is not
  * NULL) the reason: -1, -3, or -5 (memory, or more than 64 MiB of text). *error is 0 on success;
@@ -175,15 +177,22 @@ httpasm_trust_store *httpasm_trust_store_load(const char *const *paths, size_t c
 ### `httpasm_trust_store_load_first`
 
 ```c
-/* A system's way of finding its trust, over the lists given: the file SSL_CERT_FILE names, else
- * the first of files that reads; then every directory SSL_CERT_DIR names (':'-separated; those
- * that do not open passed over; set but empty: as if unset), else - only when no file was read -
- * the first of dirs that opens (a bundle's directory would repeat it). A file found whose PEM is
- * malformed fails the load (-1: a damaged bundle trusts nothing); one SSL_CERT_FILE names that
- * does not read gives way to the directories; nothing read at all is -3. The variables are read
- * with secure_getenv (a setuid or setgid program ignores them). Returns as
- * httpasm_trust_store_load does. For a platform whose places differ from the distributions'
- * (httpasm_trust_store_load_system's lists), or an application's own first. */
+/* A system's way of finding its trust, over the lists given: a file and directories, which count both
+ * (M5's client, C5: as they do for the system's other programs, OpenSSL's, .NET's and Go's).
+ *   - The file is the first of files that reads. Where SSL_CERT_FILE is set it is the one that it names instead.
+ *   - The directories are all of dirs. Where SSL_CERT_DIR is set they are those that it names instead (':'-separated).
+ *   - A variable that is set takes the place of its half whatever it names: one that is set to nothing ("") names no file, or
+ *     no directory. What it names and does not read counts for nothing. The other half goes on counting, a file of files too that
+ *     lies in one of dirs, as Debian's bundle does. Both are read with secure_getenv: a setuid or setgid program ignores them.
+ *   - Only regular files are read, by whatever name, links followed.
+ *   - A file found whose PEM is malformed fails the load (-1: a damaged bundle trusts nothing); a directory's is left out.
+ *   - Where all of this holds no anchor the answer is NULL and -3, never an empty store: a program would hear of every server that
+ *     it is not trusted, and of nothing that says why.
+ * Returns as httpasm_trust_store_load does. For a platform whose places differ from the distributions'
+ * (httpasm_trust_store_load_system's lists), or an application's own first.
+ * Footgun: neither variable takes the public roots away by itself. SSL_CERT_FILE with a private root adds it to those of the directories, the
+ * public ones on Debian; SSL_CERT_DIR adds to those of the bundle. A program that is to trust one root alone loads that one
+ * (httpasm_trust_store_load), or sets both variables. */
 httpasm_trust_store *httpasm_trust_store_load_first(const char *const *files, size_t file_count,
                                                     const char *const *dirs, size_t dir_count,
                                                     int *error);
@@ -199,8 +208,9 @@ httpasm_trust_store *httpasm_trust_store_load_first(const char *const *files, si
  * /etc/pki/tls/certs/ca-bundle.crt (Fedora, RHEL 6), /etc/ssl/ca-bundle.pem (openSUSE),
  * /etc/pki/tls/cacert.pem (OpenELEC), /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem (CentOS,
  * RHEL 7), /etc/ssl/cert.pem (Alpine) - and their directories, /etc/ssl/certs and
- * /etc/pki/tls/certs: so SSL_CERT_FILE and SSL_CERT_DIR choose instead when set. Footgun: it
- * reads the files on every call - load once, keep the store (searches are safe on any threads at
+ * /etc/pki/tls/certs, where a root may lie beside the bundle, as a container's mount leaves it: so SSL_CERT_FILE and
+ * SSL_CERT_DIR choose instead when set. Footgun: it
+ * reads the files on every call, some hundreds on a Debian - load once, keep the store (searches are safe on any threads at
  * once). */
 httpasm_trust_store *httpasm_trust_store_load_system(int *error);
 ```

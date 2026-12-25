@@ -82,6 +82,22 @@ by it whether asking again makes sense.
 - **A request whose answer had begun goes again in no case.** One whose answer the library held whole did, when the server said behind it that it had processed nothing.
 - **A read whose response is disposed on another thread** ends with an `IOException`, as with .NET's handler: a loop that reads has a catch for that. It was an `ObjectDisposedException`. Not released yet.
 
+### Changed: a root beside the system's bundle is trusted (2026-12-25)
+
+`httpasm_trust_store_load_system`, and with it `HttpAsmHandler`, trusts what the system's other programs trust: the distribution's bundle, and every root that lies in `/etc/ssl/certs` (or
+`/etc/pki/tls/certs`) as a file of its own, as a container's mount leaves it. Until now the folder was read only where there was no bundle. What a program notices:
+
+- **`SSL_CERT_FILE` adds to the folder's roots.** It had been the only file that was read. On Debian the public roots lie in the folder too, so a private root in `SSL_CERT_FILE` no longer means that root alone:
+  `HttpAsmTlsOptions.TrustedRoots`, or both variables, say that.
+- **`SSL_CERT_DIR` takes the folder's place,** and the bundle goes on counting, as it did: `SSL_CERT_DIR=/my/roots` trusts what is in that folder and in the bundle, and `SSL_CERT_DIR=/my/roots:/etc/ssl/certs` what lies beside
+  the bundle too.
+- **A variable that is set to nothing names nothing.** It had been as if it were not set.
+- **No root at all is an error (-3),** which the handler tells with its first `https` request. An empty folder had made a store that trusted nobody, and every server was `unknown_ca`.
+- **Nothing in a folder can hold a load up:** a pipe, a device and a file of more than 64 MiB are left out there. A pipe that nobody wrote to had held the first `https` request for good, and the others had failed it. The same
+  goes for the folders that `httpasm_trust_store_load` is given, and for a pipe or a device in those of `httpasm_crl_store_load`.
+
+What counts under which variable is .NET's handler's rule too, wherever OpenSSL's own `cert.pem` leads to the bundle, as on Debian 12 and 13, Ubuntu 24.04, Alpine and Fedora. Not released yet.
+
 ### Changed: requests that follow each other keep to one connection (2026-12-25)
 
 With several workers each worker opened a connection of its own: sixteen handshakes for the first sixteen requests on sixteen CPUs, and one for nearly every request of a program that asks less often than its connections live. An HTTP/1.1 request goes

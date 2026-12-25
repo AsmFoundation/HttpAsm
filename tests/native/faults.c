@@ -4217,7 +4217,7 @@ static int https_steps(void)
 
 /* The files main makes once (children inherit the names): a PEM file holding the HTTPS
  * certificate, and a directory holding it again (the loads read both; the store holds it once). */
-static char trust_root[64], trust_file[96], trust_dir[96], trust_entry[128];
+static char trust_root[64], trust_file[96], trust_dir[96], trust_entry[128], trust_link[128];
 
 /* The CRL stores' files (M3 step 7d), under trust_root as well: revocation.h's CRL as DER in a
  * file, and as PEM ("X509 CRL") in a directory of its own - the block written over and over to
@@ -4289,6 +4289,7 @@ static int build_trust(void)
     snprintf(trust_file, sizeof trust_file, "%s/bundle.pem", trust_root);
     snprintf(trust_dir, sizeof trust_dir, "%s/certs", trust_root);
     snprintf(trust_entry, sizeof trust_entry, "%s/certs/fuzz.pem", trust_root);
+    snprintf(trust_link, sizeof trust_link, "%s/certs/0a1b2c3d.0", trust_root);
     snprintf(crl_file, sizeof crl_file, "%s/root.crl", trust_root);
     snprintf(crl_dir, sizeof crl_dir, "%s/crls", trust_root);
     snprintf(crl_entry, sizeof crl_entry, "%s/crls/root.pem", trust_root);
@@ -4296,6 +4297,12 @@ static int build_trust(void)
     if (mkdir(trust_dir, 0700) != 0 || (f = fopen(trust_file, "w")) == NULL || fwrite(pem, 1, length, f) != length
         || fclose(f) != 0 || (f = fopen(trust_entry, "w")) == NULL || fwrite(pem, 1, length, f) != length || fclose(f) != 0) {
         perror("faults: the trust stores' files");
+        return -1;
+    }
+    /* (M5's client, C5) A link to that entry by another name, as a Debian's directory has one for each root by its hash: where it leads is asked
+     * (readlinkat), and it is passed over - or read, where that cannot be had: the same certificate again. */
+    if (symlink("fuzz.pem", trust_link) != 0) {
+        perror("faults: a link in the trust stores' directory");
         return -1;
     }
     if (mkdir(crl_dir, 0700) != 0 || (f = fopen(crl_file, "w")) == NULL || fwrite(rv_crl_der, 1, sizeof rv_crl_der, f) != sizeof rv_crl_der
@@ -4334,6 +4341,7 @@ static void remove_trust(void)
     if (trust_root[0] == 0 || getpid() != trust_owner)
         return;
     (void)unlink(trust_entry);
+    (void)unlink(trust_link);
     (void)unlink(trust_file);
     (void)rmdir(trust_dir);
     (void)unlink(crl_entry);
@@ -5851,6 +5859,9 @@ static const struct sweep_entry sweep_entries[] = {
     { SYS_read, EIO, 1, 0, "read EIO (trust stores first)", 0, 1, 0, 0, 0 },
     { SYS_getdents64, EINTR, 1, 0, "getdents64 EINTR (trust stores first)", 0, 1, 0, 0, 0 },
     { SYS_getdents64, EIO, 1, 0, "getdents64 EIO (trust stores first)", 0, 1, 0, 0, 0 },
+    /* (M5's client, C5) what an entry is, and where a link leads */
+    { SYS_fstat, EIO, 1, 0, "fstat EIO (trust stores first)", 0, 1, 0, 0, 0 },
+    { SYS_readlinkat, EIO, 1, 0, "readlinkat EIO (trust stores first)", 0, 1, 0, 0, 0 },
     /* (M4 step 9d) The HTTP/3 client's own calls (client_quic.asm), its step first: its socket's opening (socket,
      * setsockopt's don't-fragment, connect, getsockname: each a connect's failure, -errno), its waits (poll EINTR made
      * again; ENOMEM ends the wait with its error), its datagrams' reads (recvmsg EINTR read again; ENOMEM gives the
@@ -5902,6 +5913,7 @@ static const struct lasting_call lasting_calls[] = {
     { SYS_getrandom, ENOSYS, "getrandom ENOSYS (no TLS handshake can draw)", 0, 0, 0, 0 },
     { SYS_openat, EACCES, "openat EACCES (no trust store reads)", 0, 0, 0, 0 },
     { SYS_getdents64, EIO, "getdents64 EIO (no directory lists)", 0, 0, 0, 0 },
+    { SYS_fstat, EIO, "fstat EIO (no file says what it is)", 0, 0, 0, 0 },
     /* (M4 step 6b) QUIC's: no datagram ever read, none ever sent (both end the QUIC steps unserved), and no
      * microsecond wait - epoll_wait in milliseconds instead, under which QUIC must still be served. The reads
      * again under io_uring, whose polls a resting socket must not arm (worker_main's .uring_udp): one armed

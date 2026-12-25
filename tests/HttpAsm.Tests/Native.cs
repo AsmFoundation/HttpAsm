@@ -3833,6 +3833,13 @@ internal static unsafe partial class Native
     [LibraryImport(Libc, EntryPoint = "unsetenv", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int UnsetEnv(string name);
 
+    /// <summary>int mkfifo(const char *pathname, mode_t mode): a pipe with a name, whose open waits until its other side is opened too.</summary>
+    /// <param name="path">Its path.</param>
+    /// <param name="mode">Its permissions, less the umask's.</param>
+    /// <returns>0, or -1 with errno set.</returns>
+    [LibraryImport(Libc, EntryPoint = "mkfifo", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int MakeFifo(string path, uint mode);
+
     /// <summary>The io_uring_setup system call's number on x86-64.</summary>
     internal const long SysIoUringSetup = 425;
 

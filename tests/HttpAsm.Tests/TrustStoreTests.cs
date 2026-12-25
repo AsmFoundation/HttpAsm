@@ -1,4 +1,5 @@
 using System.Formats.Asn1;
+using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -377,7 +378,8 @@ public sealed unsafe class TrustStoreTests
     /// its hidden files, subdirectories, links to directories (read's EISDIR), malformed and unreadable
     /// files, and an entry whose path would pass 4,095 octets left out; a path ending in '/' read as
     /// one without; a named file that is malformed (-1), missing (-3), empty or too long to name its
-    /// entries (-3), or more than 64 MiB of text, named or in a directory (-5), fails the load; no
+    /// entries (-3), or more than 64 MiB of text (-5), fails the load - (C5) not a directory's file of that size, which is
+    /// left out, but two that pass it together -; no
     /// paths makes an empty store. Each store is sized to its certificates; error may be NULL.
     /// </summary>
     [Fact]
@@ -427,6 +429,22 @@ public sealed unsafe class TrustStoreTests
 
         Assert.Null(LoadOrNull(out error, big));
         Assert.Equal(-5, error);
+        Assert.Empty(Load(out error, Path.GetDirectoryName(big)!));
+        Assert.Equal(0, error);
+        using (FileStream f = File.Create(big))
+        {
+            f.Write(Encoding.ASCII.GetBytes(Pem("CERTIFICATE", a1)));
+            f.SetLength(64L << 20);
+        }
+
+        Assert.Equal(["CN=File A1"], Load(out error, Path.GetDirectoryName(big)!));
+        File.Delete(big);
+        foreach (string half in new[] { "half.pem", "other-half.pem" })
+        {
+            using FileStream f = File.Create(Path.Combine(Path.GetDirectoryName(big)!, half));
+            f.SetLength(33L << 20);
+        }
+
         Assert.Null(LoadOrNull(out error, Path.GetDirectoryName(big)!));
         Assert.Equal(-5, error);
 
@@ -480,65 +498,102 @@ public sealed unsafe class TrustStoreTests
     }
 
     /// <summary>
-    /// httpasm_trust_store_load_first over lists of its own (SSL_CERT_FILE and SSL_CERT_DIR unset): the
-    /// first file that reads, the missing ones before it passed over; with none, the first directory
-    /// that opens (missing ones and files passed over); a file read keeps the directories out; nothing
-    /// read is -3, an empty list too; a malformed bundle fails the load (-1); 64 MiB of text in a
-    /// listed directory or an SSL_CERT_DIR one fails it (-5). SSL_CERT_FILE naming a directory (read's
-    /// EISDIR) gives way to the directories; an SSL_CERT_DIR set but empty is as if unset; one entry
-    /// past 4,095 octets is passed over. error may be NULL. The variables are restored afterwards.
+    /// httpasm_trust_store_load_first over lists of its own: a file and directories, which count both (C5). With neither variable set these are the first file that reads, the missing ones before it passed over, and every
+    /// directory that opens; a malformed bundle fails the load (-1), whatever the directories hold; an anchor in none of it is -3, never an empty store: an empty list, an empty directory, a certificate that is no anchor.
+    /// SSL_CERT_FILE takes the files' place and SSL_CERT_DIR the directories', whatever they name: nothing at all (""), a directory for a file, an entry past 4,095 octets. Each leaves the other half as it is, a file too that lies in
+    /// one of the directories whose place was taken. More than 64 MiB of text is a failure (-5), of a file of the list by itself too. error may be NULL. The variables are restored afterwards.
     /// </summary>
     [Fact]
-    public void LoadsTheFirstPlaceThatReads()
+    public void LoadsAFileAndTheDirectories()
     {
         Platform.RequireLinuxX64();
         string? file = Environment.GetEnvironmentVariable("SSL_CERT_FILE"), dirs = Environment.GetEnvironmentVariable("SSL_CERT_DIR");
         using var temp = new TempDirectory();
-        using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256), brainpool = ECDsa.Create(ECCurve.NamedCurves.brainpoolP256r1);
         string first = temp.Write("first.pem", Pem("CERTIFICATE", Ca("CN=First Bundle", key)));
         string second = temp.Write("second.pem", Pem("CERTIFICATE", Ca("CN=Second Bundle", key)));
         string bad = temp.Write("bad.pem", "-----BEGIN CERTIFICATE-----\n*\n-----END CERTIFICATE-----\n");
+        string refused = temp.Write("refused.pem", Pem("CERTIFICATE", Ca("CN=No Anchor", brainpool)));
         string missing = Path.Combine(temp.Path, "missing.pem"), missingDir = Path.Combine(temp.Path, "missing-dir");
-        string d1 = Path.Combine(temp.Path, "d1"), d2 = Path.Combine(temp.Path, "d2"), big = Path.Combine(temp.Path, "big");
+        string d1 = Path.Combine(temp.Path, "d1"), d2 = Path.Combine(temp.Path, "d2"), empty = Path.Combine(temp.Path, "empty");
         Directory.CreateDirectory(d1);
         Directory.CreateDirectory(d2);
-        Directory.CreateDirectory(big);
-        File.WriteAllText(Path.Combine(d1, "x.pem"), Pem("CERTIFICATE", Ca("CN=Dir One", key)));
-        File.WriteAllText(Path.Combine(d2, "y.pem"), Pem("CERTIFICATE", Ca("CN=Dir Two", key)));
-        using (FileStream f = File.Create(Path.Combine(big, "big.pem")))
+        Directory.CreateDirectory(empty);
+        string heavy = Directory.CreateDirectory(Path.Combine(temp.Path, "heavy")).FullName;
+        foreach (string half in new[] { "half.pem", "other-half.pem" })
+        {
+            using FileStream f = File.Create(Path.Combine(heavy, half));
+            f.SetLength(33L << 20);
+        }
+
+        string large = Path.Combine(temp.Path, "large.pem"), x = Path.Combine(d1, "x.pem"), y = Path.Combine(d2, "y.pem");
+        using (FileStream f = File.Create(large))
         {
             f.SetLength((64L << 20) + 1);
         }
 
+        File.WriteAllText(x, Pem("CERTIFICATE", Ca("CN=Dir One", key)));
+        File.WriteAllText(y, Pem("CERTIFICATE", Ca("CN=Dir Two", key)));
         try
         {
-            Assert.Equal(0, Native.UnsetEnv("SSL_CERT_FILE"));
-            Assert.Equal(0, Native.UnsetEnv("SSL_CERT_DIR"));
-            Assert.Equal(["CN=Second Bundle"], LoadFirst(out int error, [missing, missing, second, first], [d1]));
-            Assert.Equal(0, error);
-            Assert.Equal(["CN=Dir Two"], LoadFirst(out error, [missing], [missingDir, first, d2, d1]));
-            Assert.Equal(["CN=First Bundle"], LoadFirst(out error, [first], [d1]));
-            Assert.Null(LoadFirstOrNull(out error, [missing], [missingDir]));
-            Assert.Equal(-3, error);
-            Assert.Null(LoadFirstOrNull(out error, [], []));
-            Assert.Equal(-3, error);
-            Assert.Null(LoadFirstOrNull(out error, [missing, bad, first], [d1]));
-            Assert.Equal(-1, error);
-            Assert.Null(LoadFirstOrNull(out error, [missing], [big, d1]));
-            Assert.Equal(-5, error);
+            void Holds(string[] subjects, string[] files, string[] directories)
+            {
+                string[]? held = LoadFirstOrNull(out int error, files, directories);
+                Assert.Equal(subjects.Length > 0 ? 0 : -3, error);
+                Assert.Equal(subjects.Length > 0 ? subjects : null, held?.Order(StringComparer.Ordinal));
+            }
 
-            // the variables: SSL_CERT_FILE naming a directory gives way; SSL_CERT_DIR empty, long, too big
-            Assert.Equal(0, Native.SetEnv("SSL_CERT_FILE", d1, 1));
-            Assert.Equal(["CN=Dir Two"], LoadFirst(out error, [first], [d2]));
-            Assert.Equal(0, Native.SetEnv("SSL_CERT_DIR", "", 1));
-            Assert.Equal(["CN=Dir Two"], LoadFirst(out error, [first], [d2]));
-            Assert.Equal(0, Native.SetEnv("SSL_CERT_DIR", new string('x', 5000) + ":" + d1, 1));
-            Assert.Equal(["CN=Dir One"], LoadFirst(out error, [first], [d2]));
-            Assert.Equal(0, Native.SetEnv("SSL_CERT_DIR", d1 + ":" + big, 1));
+            void Set(string? theFile, string? theDirectories)
+            {
+                Assert.Equal(0, theFile is null ? Native.UnsetEnv("SSL_CERT_FILE") : Native.SetEnv("SSL_CERT_FILE", theFile, 1));
+                Assert.Equal(0, theDirectories is null ? Native.UnsetEnv("SSL_CERT_DIR") : Native.SetEnv("SSL_CERT_DIR", theDirectories, 1));
+            }
+
+            Set(null, null);
+            Holds(["CN=Dir One", "CN=Second Bundle"], [missing, missing, second, first], [d1]);
+            Holds(["CN=Dir One", "CN=Dir Two"], [missing], [missingDir, first, d2, d1]);
+            Holds(["CN=First Bundle"], [first], [empty, missingDir]);
+            Holds([], [missing], [missingDir, empty]);
+            Holds([], [refused], [empty]);
+            Holds([], [], []);
+            Assert.Null(LoadFirstOrNull(out int error, [missing, bad, first], [d1]));
+            Assert.Equal(-1, error);
+            Assert.Null(LoadFirstOrNull(out error, [first], [heavy, d1]));
+            Assert.Equal(-5, error);                        // (more than 64 MiB of text in all)
+            Assert.Null(LoadFirstOrNull(out error, [large, first], [d1]));
+            Assert.Equal(-5, error);                        // (a file of the list is not passed over for its size, as a directory's is: who made it meant it)
+
+            // SSL_CERT_FILE: the file it names alone, or none
+            Set(second, null);
+            Holds(["CN=Dir Two", "CN=Second Bundle"], [first], [d2]);
+            foreach (string none in new[] { "", d1, missing })
+            {
+                Set(none, null);
+                Holds(["CN=Dir Two"], [first], [d2]);
+                Holds([], [first], []);
+            }
+
+            Set(bad, null);
+            Assert.Null(LoadFirstOrNull(out error, [first], [d2]));
+            Assert.Equal(-1, error);
+
+            // SSL_CERT_DIR: the directories it names alone, or none; the file goes on counting, wherever it lies
+            Set(null, new string('x', 5000) + "::" + d1 + ":" + missingDir);
+            Holds(["CN=Dir One", "CN=First Bundle"], [first], [d2]);
+            Holds(["CN=Dir One", "CN=Dir Two"], [missing, y], [d2]);
+            Holds(["CN=Dir One"], [missing], [d2]);
+            Set(null, heavy + ":" + d1);
             Assert.Null(LoadFirstOrNull(out error, [first], [d2]));
             Assert.Equal(-5, error);
-            Assert.Equal(0, Native.UnsetEnv("SSL_CERT_DIR"));
-            Assert.Equal(0, Native.UnsetEnv("SSL_CERT_FILE"));
+            Set(null, "");
+            Holds(["CN=First Bundle"], [first], [d2]);
+            Holds(["CN=Dir Two"], [y], [d2]);
+            Holds([], [missing], [d2]);
+
+            // both: nothing of the lists counts
+            Set(second, d1);
+            Holds(["CN=Dir One", "CN=Second Bundle"], [first], [d2]);
+            Set(null, null);
 
             // error NULL
             nint one = Marshal.StringToCoTaskMemUTF8(first);
@@ -562,11 +617,70 @@ public sealed unsafe class TrustStoreTests
     }
 
     /// <summary>
+    /// (M5's client, C5) Nothing that lies in a directory holds a load up or fails it, however it came there: a pipe that nobody writes to, links to a device without an end, to nothing and to themselves, a socket, a file of
+    /// more than 64 MiB, a text without a certificate. What is a root beside them is held: a file, one that a link names elsewhere, and one that is hidden itself; and once where two names lead to it. So it is of a directory
+    /// that is named, of a system's and of SSL_CERT_DIR's; and a pipe that SSL_CERT_FILE names is no file. A pipe that a caller names is read to its end.
+    /// </summary>
+    [Fact]
+    public void IsHeldUpByNothingInADirectory()
+    {
+        Platform.RequireLinuxX64();
+        string? file = Environment.GetEnvironmentVariable("SSL_CERT_FILE"), dirs = Environment.GetEnvironmentVariable("SSL_CERT_DIR");
+        using var temp = new TempDirectory();
+        using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        string roots = Path.Combine(temp.Path, "roots"), pipe = Path.Combine(roots, "pipe");
+        temp.Write("elsewhere.pem", Pem("CERTIFICATE", Ca("CN=Elsewhere", key)));
+        string farther = temp.Write("farther.pem", Pem("CERTIFICATE", Ca("CN=Farther", key)));
+        Directory.CreateDirectory(roots);
+        File.WriteAllText(Path.Combine(roots, "good.pem"), Pem("CERTIFICATE", Ca("CN=Good", key)));
+        File.WriteAllText(Path.Combine(roots, ".kept.pem"), Pem("CERTIFICATE", Ca("CN=Hidden", key)));
+        File.WriteAllText(Path.Combine(roots, "notes.txt"), "no certificate here\n");
+        foreach ((string name, string target) in new[]
+        {
+            ("0a1b2c3d.0", "good.pem"), ("absolute.crt", farther), ("relative.crt", "../elsewhere.pem"), ("hidden.crt", ".kept.pem"), ("nowhere", "../missing.pem"), ("itself", "itself"), ("zeros", "/dev/zero"),
+        })
+        {
+            File.CreateSymbolicLink(Path.Combine(roots, name), target);
+        }
+
+        using (FileStream f = File.Create(Path.Combine(roots, "large.pem")))
+        {
+            f.SetLength((64L << 20) + 1);
+        }
+
+        Assert.Equal(0, Native.MakeFifo(pipe, 0x180));
+        using var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        socket.Bind(new UnixDomainSocketEndPoint(Path.Combine(roots, "socket")));
+        string[] all = ["CN=Elsewhere", "CN=Farther", "CN=Good", "CN=Hidden"];
+        try
+        {
+            Assert.Equal(0, Native.UnsetEnv("SSL_CERT_FILE"));
+            Assert.Equal(0, Native.UnsetEnv("SSL_CERT_DIR"));
+            Assert.Equal(all, WithinSeconds(() => Load(out _, roots)));
+            Assert.Equal(all, WithinSeconds(() => LoadFirst(out _, [pipe], [roots])));
+            Assert.Equal(0, Native.SetEnv("SSL_CERT_FILE", pipe, 1));
+            Assert.Equal(0, Native.SetEnv("SSL_CERT_DIR", roots, 1));
+            Assert.Equal(all, WithinSeconds(() => LoadSystem(out _)));
+
+            string root = Pem("CERTIFICATE", Ca("CN=Piped", key));
+            var writer = new Thread(() => File.WriteAllText(pipe, root));
+            writer.Start();
+            Assert.Equal(["CN=Piped"], WithinSeconds(() => Load(out _, pipe)));
+            writer.Join();
+        }
+        finally
+        {
+            Restore("SSL_CERT_FILE", file);
+            Restore("SSL_CERT_DIR", dirs);
+        }
+    }
+
+    /// <summary>
     /// httpasm_trust_store_load_system: with neither variable set, the distribution's bundle - every
     /// certificate of /etc/ssl/certs/ca-certificates.crt an anchor (none skipped), each found by its
-    /// subject. SSL_CERT_FILE names the file instead (empty: as if unset); one that does not read gives
-    /// way to SSL_CERT_DIR's directories (':'-separated, one missing passed over); a malformed one fails
-    /// the load (-1); nothing found is -3. The variables are restored afterwards.
+    /// subject - (C5) and whatever root lies beside it in /etc/ssl/certs. SSL_CERT_FILE names another file, and the directory goes on
+    /// counting; SSL_CERT_DIR names other directories (':'-separated, one missing passed over), and the bundle goes on counting; a
+    /// malformed file fails the load (-1); nothing found is -3. The variables are restored afterwards.
     /// </summary>
     [Fact]
     public void LoadsTheSystemStore()
@@ -590,7 +704,7 @@ public sealed unsafe class TrustStoreTests
             Assert.Equal(0, Native.UnsetEnv("SSL_CERT_DIR"));
             var bundle = new X509Certificate2Collection();
             bundle.ImportFromPemFile(Bundle);
-            HashSet<string> distinct = [.. bundle.Select(c => Convert.ToHexString(c.RawData))];
+            HashSet<string> distinct = [.. bundle.Select(c => Convert.ToHexString(c.RawData)), .. CertificatesIn(Path.GetDirectoryName(Bundle)!)];
             int error;
             TrustStore* store = Native.TrustStoreLoadSystem(&error);
             Assert.True(store != null, $"error {error}");
@@ -620,10 +734,17 @@ public sealed unsafe class TrustStoreTests
             File.WriteAllText(Path.Combine(d1, "x.pem"), Pem("CERTIFICATE", Ca("CN=Env Dir 1", key)));
             File.WriteAllText(Path.Combine(d2, "y.pem"), Pem("CERTIFICATE", Ca("CN=Env Dir 2", key)));
 
+            string[] system = LoadSystem(out error);
             Assert.Equal(0, Native.SetEnv("SSL_CERT_FILE", one, 1));
-            Assert.Equal(["CN=Env File"], LoadSystem(out error));
+            Assert.Equal([.. system.Append("CN=Env File").Order()], LoadSystem(out error).Order());
             Assert.Equal(0, Native.SetEnv("SSL_CERT_FILE", "", 1));
-            Assert.Equal((int)distinct.Count, LoadSystem(out error).Length);
+            Assert.Equal(system.Order(), LoadSystem(out error).Order());
+            Assert.Equal(0, Native.UnsetEnv("SSL_CERT_FILE"));
+            Assert.Equal(0, Native.SetEnv("SSL_CERT_DIR", "", 1));
+            string[] bundled = LoadSystem(out error);
+            Assert.Equal(bundle.Select(c => Convert.ToHexString(c.RawData)).Distinct().Count(), bundled.Length);
+            Assert.Equal(0, Native.SetEnv("SSL_CERT_DIR", d1, 1));
+            Assert.Equal([.. bundled.Append("CN=Env Dir 1").Order()], LoadSystem(out error).Order());
             Assert.Equal(0, Native.SetEnv("SSL_CERT_FILE", Path.Combine(temp.Path, "missing.pem"), 1));
             Assert.Equal(0, Native.SetEnv("SSL_CERT_DIR", $"{d1}::{Path.Combine(temp.Path, "missing")}:{d2}", 1));
             Assert.Equal(["CN=Env Dir 1", "CN=Env Dir 2"], LoadSystem(out error).Order());
@@ -901,6 +1022,54 @@ public sealed unsafe class TrustStoreTests
                 Marshal.FreeCoTaskMem(s);
             }
         }
+    }
+
+    /// <summary>What a load answers, given ten seconds: one that waits for a pipe's writer has no end, and a test that waited with it would have none either.</summary>
+    /// <param name="load">The load, on a thread of its own.</param>
+    /// <returns>Its answer, in order.</returns>
+    /// <exception cref="Xunit.Sdk.XunitException">It did not end in time, or it failed.</exception>
+    private static string[] WithinSeconds(Func<string[]> load)
+    {
+        string[]? answer = null;
+        string said = "nothing";
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                answer = [.. load().Order(StringComparer.Ordinal)];
+            }
+            catch (Xunit.Sdk.XunitException failed)
+            {
+                said = failed.Message;
+            }
+        })
+        { IsBackground = true };
+        thread.Start();
+        return !thread.Join(TimeSpan.FromSeconds(10)) ? throw new Xunit.Sdk.XunitException("the load waits for something") : answer ?? throw new Xunit.Sdk.XunitException(said);
+    }
+
+    /// <summary>The certificates in a directory's files as .NET reads them, whatever the files are called: what the system's directory adds to its bundle.</summary>
+    /// <param name="path">The directory.</param>
+    /// <returns>Each certificate's DER, in hex, once.</returns>
+    private static HashSet<string> CertificatesIn(string path)
+    {
+        HashSet<string> found = [];
+        foreach (string name in Directory.GetFiles(path).Where(f => Path.GetFileName(f)[0] != '.' && File.Exists(f)))
+        {
+            var read = new X509Certificate2Collection();
+            try
+            {
+                read.ImportFromPemFile(name);
+            }
+            catch (Exception e) when (e is CryptographicException or IOException or UnauthorizedAccessException)
+            {
+                continue;                                   // (left out whole, as the library leaves it out)
+            }
+
+            found.UnionWith(read.Select(c => Convert.ToHexString(c.RawData)));
+        }
+
+        return found;
     }
 
     /// <summary>httpasm_trust_store_load_first over two lists; the subjects of what it took.</summary>

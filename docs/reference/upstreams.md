@@ -721,7 +721,9 @@ int httpasm_upstream_tunnel_authorize(httpasm_server *server, uint64_t tunnel, c
  *   -ETIMEDOUT     the response head, or a body's next octets, did not come in time (or the
  *                  request waited past response_timeout_ms for a connection - (C3a step 3) to
  *                  an HTTP/2 member, for a stream)
- *   -ECONNRESET    the upstream closed or reset the connection before the answer was whole
+ *   -ECONNRESET    the upstream closed or reset the connection before the answer was whole - (C5) or that happened to a request
+ *                  that could go again, and the servers it went to then refused it as -EAGAIN below says: the first may have
+ *                  done what it asks for
  *   -EPIPE         the same, met by a send
  *   -(HTTPASM_ERROR_STREAM_RESET, HTTPASM_ERROR_CONNECTION_ENDED or HTTPASM_ERROR_PROTOCOL + an error code)  (M5's client, C5)
  *                  over HTTP/2 or HTTP/3: the upstream broke the request off or ended the connection, or broke the

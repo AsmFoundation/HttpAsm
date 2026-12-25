@@ -292,7 +292,7 @@ extern httpasm_trust_store_anchor   ; const httpasm_trust_anchor * (store, size_
 extern httpasm_trust_store_query    ; int (store, httpasm_trust_query *query, const uint8_t *name, size_t length): 0, -1 no Name
 extern httpasm_trust_store_next     ; const httpasm_trust_anchor * (store, query): the next match, NULL
 extern httpasm_trust_store_load     ; httpasm_trust_store * (const char *const *paths, size_t count, int *error) (trust.asm)
-extern httpasm_trust_store_load_first   ; httpasm_trust_store * (files, file_count, dirs, dir_count, int *error): the first that reads
+extern httpasm_trust_store_load_first   ; httpasm_trust_store * (files, file_count, dirs, dir_count, int *error): the first file that reads, and the directories
 extern httpasm_trust_store_load_system  ; httpasm_trust_store * (int *error): load_first over the distributions' places
 extern httpasm_trust_store_free     ; void (httpasm_trust_store *store): a loaded store freed
 extern httpasm_crl_store_room       ; size_t (size_t crls, size_t entries, size_t der_octets): a store's capacity (M3 step 7a)

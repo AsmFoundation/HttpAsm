@@ -104,7 +104,7 @@ One run of the scenario is a whole life, through the public API as any caller dr
 5. **The datapath's own rules,** under the conditions they answer: a route that cannot segment (every
    send asking for GSO refused with `EIO`, as the kernel does), and the like.
 
-The sweep table holds 81 system-call failures over 31 system calls, among them `socket`, `bind`,
+The sweep table holds 83 system-call failures over 33 system calls, among them `socket`, `bind`,
 `listen`, `accept4`, `epoll_ctl`, `epoll_wait`, `epoll_pwait2`, `io_uring_setup`, `recvmmsg`, `sendmmsg`,
 `mremap`, `clone3`, `clock_gettime` and `sched_getaffinity`.
 

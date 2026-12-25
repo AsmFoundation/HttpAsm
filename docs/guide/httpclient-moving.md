@@ -38,8 +38,8 @@ Going back is the same line again. Only a program with a store of cookies of its
    process may use. Give a client that sends little fewer `Workers`.
 5. **Does a name of a server's have several addresses?** Only one of them is asked. Where another one is to take over when it dies, the name
    has to change, or a balancer stand before them.
-6. **Does it trust a private root?** One in the machine's bundle is found. One beside it is not, as a container's mount into `/etc/ssl/certs`
-   leaves it ([HTTPS](httpclient.md#https)).
+6. **Does it trust a private root?** One in the machine's bundle is found, or beside it in `/etc/ssl/certs`, or where `SSL_CERT_FILE` and
+   `SSL_CERT_DIR` say. One in .NET's own store of the user is not ([HTTPS](httpclient.md#https)).
 7. **What if it has a fault?** It is native code inside your process, and what goes wrong there may end the process, where managed code would
    throw. What stands against that is on the pages under [Proof](../proof/index.md).
 
@@ -68,8 +68,7 @@ Going back is the same line again. Only a program with a store of cookies of its
 |---|---|
 | Client certificates, a certificate callback, a choice of TLS versions or suites (`SslOptions`; `HttpClientHandler`'s `ClientCertificates`, `ServerCertificateCustomValidationCallback`, `SslProtocols`) | No such setting. TLS 1.3 and 1.2 are spoken, and `Tls.TrustedRoots` trusts a root of your own |
 | A server that does not send its intermediate certificate | The request fails (`unknown_ca`). .NET's handler fetches what is missing. The server has to send it; or trust the intermediate itself, which is enough here |
-| A trusted root that is not in the machine's bundle: a file beside it in `/etc/ssl/certs`, where a container mounts one, or one in .NET's own store of the user, where `dotnet dev-certs https --trust` puts its certificate | Is not seen (`unknown_ca`) until `SSL_CERT_DIR` names its folder: `/etc/ssl/certs`, or for the development certificate `~/.aspnet/dev-certs/trust` ([HTTPS](httpclient.md#https)) |
-| `SSL_CERT_FILE` with a root of your own | That root alone is trusted. .NET's handler goes on reading `/etc/ssl/certs`, and so does this one with `SSL_CERT_DIR=/etc/ssl/certs` |
+| A trusted root in .NET's own store of the user, where `dotnet dev-certs https --trust` puts its certificate | Is not seen (`unknown_ca`). That command leaves the certificate in a folder too, which `SSL_CERT_DIR` can name beside the system's: `SSL_CERT_DIR=$HOME/.aspnet/dev-certs/trust:/etc/ssl/certs` ([HTTPS](httpclient.md#https)) |
 | A root that comes while the program runs | Is trusted by a new handler. .NET's looks again within minutes |
 
 ### Requests and answers
