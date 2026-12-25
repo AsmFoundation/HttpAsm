@@ -962,6 +962,11 @@ internal sealed class BodyReadStream(BodyHold hold) : Stream
     /// <summary>True until the stream is disposed.</summary>
     public override bool CanRead => !_disposed;
 
+    /// <summary>(C5) What a read of a disposed stream throws. The body knows by itself that it was given up, but not where its end was read before: until 2026-12-25 such a stream went on
+    /// saying that the end is there, where the other two streams that an answer may have refuse. (.NET's own handler does the one over HTTP/1.1, and the other over HTTP/2 and HTTP/3.)</summary>
+    /// <returns>The exception; null for a stream that was not disposed.</returns>
+    private ObjectDisposedException? Refusal() => _disposed ? new(nameof(BodyReadStream), "The stream of the response's body was disposed.") : null;
+
     /// <summary>(C5) How large a buffer the next read is best given (<see cref="StreamedBody.NextRead"/>).</summary>
     internal int NextRead => hold.Body.NextRead;
 
@@ -989,7 +994,12 @@ internal sealed class BodyReadStream(BodyHold hold) : Stream
     /// <returns>How many; 0 at the end, or for an empty buffer.</returns>
     /// <exception cref="HttpIOException">The body failed.</exception>
     /// <exception cref="ObjectDisposedException">The body was disposed.</exception>
-    public override int Read(Span<byte> buffer) => hold.Body.Read(buffer, hold);
+    public override int Read(Span<byte> buffer)
+    {
+        if (Refusal() is { } refusal)
+            throw refusal;
+        return hold.Body.Read(buffer, hold);
+    }
 
     /// <summary>Reads the body's next octets, blocking until they come.</summary>
     /// <param name="buffer">Where they go.</param>
@@ -1003,7 +1013,7 @@ internal sealed class BodyReadStream(BodyHold hold) : Stream
     public override int Read(byte[] buffer, int offset, int count)
     {
         ValidateBufferArguments(buffer, offset, count);
-        return hold.Body.Read(buffer.AsSpan(offset, count), hold);
+        return Read(buffer.AsSpan(offset, count));
     }
 
     /// <summary>Reads the body's next octets.</summary>
@@ -1014,7 +1024,7 @@ internal sealed class BodyReadStream(BodyHold hold) : Stream
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
     /// <exception cref="ObjectDisposedException">The body was disposed.</exception>
     public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
-        hold.Body.ReadAsync(buffer, hold, cancellationToken);
+        Refusal() is { } refusal ? ValueTask.FromException<int>(refusal) : hold.Body.ReadAsync(buffer, hold, cancellationToken);
 
     /// <summary>Reads the body's next octets.</summary>
     /// <param name="buffer">Where they go.</param>
@@ -1026,10 +1036,11 @@ internal sealed class BodyReadStream(BodyHold hold) : Stream
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="offset"/> and <paramref name="count"/> lie outside it.</exception>
     /// <exception cref="HttpIOException">The body failed.</exception>
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
+    /// <exception cref="ObjectDisposedException">The body was disposed.</exception>
     public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
     {
         ValidateBufferArguments(buffer, offset, count);
-        return hold.Body.ReadAsync(buffer.AsMemory(offset, count), hold, cancellationToken).AsTask();
+        return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
     }
 
     /// <summary>Writes the rest of the body to a stream, as it comes (<see cref="PullBody.CopyToAsync"/>).</summary>
@@ -1040,13 +1051,13 @@ internal sealed class BodyReadStream(BodyHold hold) : Stream
     /// <exception cref="ArgumentNullException"><paramref name="destination"/> is null.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="bufferSize"/> is not positive.</exception>
     /// <exception cref="NotSupportedException"><paramref name="destination"/> cannot be written.</exception>
-    /// <exception cref="ObjectDisposedException"><paramref name="destination"/> was disposed.</exception>
+    /// <exception cref="ObjectDisposedException"><paramref name="destination"/> was disposed, or the body.</exception>
     /// <exception cref="HttpIOException">The body failed.</exception>
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
     public override Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
     {
         ValidateCopyToArguments(destination, bufferSize);
-        return hold.Body.CopyToAsync(destination, bufferSize, hold, cancellationToken);
+        return Refusal() is { } refusal ? Task.FromException(refusal) : hold.Body.CopyToAsync(destination, bufferSize, hold, cancellationToken);
     }
 
     /// <summary>Nothing to do: nothing is written.</summary>

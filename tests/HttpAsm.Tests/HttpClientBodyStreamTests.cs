@@ -234,6 +234,86 @@ public sealed class HttpClientBodyStreamTests
         Assert.False(stream.CanSeek);
     }
 
+    /// <summary>The cases of <see cref="ReadsNothingOnceItWasDisposed"/>: either engine of ours, a short answer and a long one, coded or not, read to its end before or not; and .NET's handler where it says the same each time.</summary>
+    /// <returns>They.</returns>
+    public static TheoryData<SideBySideHandler, int, bool, bool> Disposed()
+    {
+        var cases = new TheoryData<SideBySideHandler, int, bool, bool>();
+        foreach (SideBySideHandler which in Enum.GetValues<SideBySideHandler>())
+        {
+            foreach (int length in (int[])[12, 200_000])
+            {
+                foreach (bool coded in s_both)
+                {
+                    foreach (bool whole in s_both)
+                    {
+                        if (which != SideBySideHandler.DotNet || (whole && !coded))
+                        {
+                            cases.Add(which, length, coded, whole);
+                        }
+                    }
+                }
+            }
+        }
+
+        return cases;
+    }
+
+    /// <summary>
+    /// Whatever reads a disposed stream on hears that it was disposed, by each way there is to read one: whether the answer lay in memory or came as it was read, through the decoder too, and where its end had been read before as well.
+    /// There .NET's handler says over HTTP/1.1 that the end is there; over HTTP/2 and HTTP/3 it refuses too, as .NET's own tests want it (tests/dotnet-suite), and one of ours did not.
+    /// </summary>
+    /// <param name="which">Whose handler.</param>
+    /// <param name="length">The answer's octets (<see cref="SaysWhetherItCanBeReadAndRefusesWhatIsNoBuffer"/> says which stream each has).</param>
+    /// <param name="coded">Sent in gzip, and decoded by the handler.</param>
+    /// <param name="whole">Read to its end before; else the first octets alone.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Disposed))]
+    public async Task ReadsNothingOnceItWasDisposed(SideBySideHandler which, int length, bool coded, bool whole)
+    {
+        Platform.RequireLinuxX64();
+        string all = new('a', length);
+        byte[] sent = coded ? [.. Coded(all).SelectMany(part => part)] : Encoding.ASCII.GetBytes(all);
+        using var origin = new RawUpstream((socket, _) =>
+        {
+            while (RawUpstream.TryReadHead(socket, out string _, out List<byte> _))
+            {
+                socket.Send([.. Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\n{(coded ? "Content-Encoding: gzip\r\n" : "")}Content-Length: {sent.Length}\r\n\r\n"), .. sent]);
+            }
+        });
+        using HttpClient client = SideBySide.Client(which, settings => settings.AutomaticDecompression = DecompressionMethods.GZip);
+        using HttpResponseMessage response = await client.GetAsync($"http://127.0.0.1:{origin.Port}/", HttpCompletionOption.ResponseHeadersRead, Ends);
+        Stream stream = await response.Content.ReadAsStreamAsync(Ends);
+        byte[] some = new byte[4];
+        if (whole)
+        {
+            var read = new MemoryStream();
+            await stream.CopyToAsync(read, Ends);
+            Assert.Equal(length, read.Length);
+            Assert.Equal(0, await stream.ReadAsync(some, Ends));
+        }
+        else
+        {
+            Assert.Equal(4, await stream.ReadAtLeastAsync(some, 4, cancellationToken: Ends));
+        }
+
+        await stream.DisposeAsync();
+        if (which == SideBySideHandler.DotNet)
+        {
+            Assert.Equal((0, 0), (stream.Read(some), await stream.ReadAsync(some, Ends)));
+            return;
+        }
+
+        Assert.Throws<ObjectDisposedException>(() => stream.Read(some));
+        Assert.Throws<ObjectDisposedException>(() => stream.Read(some, 0, 4));
+        Assert.Throws<ObjectDisposedException>(() => stream.ReadByte());
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () => _ = await stream.ReadAsync(some, Ends));
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () => _ = await stream.ReadAsync(some, 0, 4, Ends));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => stream.CopyToAsync(Stream.Null, Ends));
+        Assert.Throws<ObjectDisposedException>(() => stream.CopyTo(Stream.Null));
+    }
+
     /// <summary>A text in gzip, in parts each of which can be decoded when it came.</summary>
     /// <param name="parts">The text's parts.</param>
     /// <returns>As many parts of the coded octets.</returns>

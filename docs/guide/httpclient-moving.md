@@ -101,12 +101,17 @@ Each on purpose; where no reason stands beside one, it is that more works this w
 | `Expect: 100-continue` on a request without content, or with an empty one | Is sent | Is not: there is nothing to wait with | - |
 | `HttpClient.Send`, the synchronous one, for HTTP/2 or HTTP/3 | `NotSupportedException` | Is sent, as any other | - |
 | HTTP/2: a frame of a type that nobody told the client of | Ends the connection, and every request on it fails (`PROTOCOL_ERROR`) | Is passed over, as RFC 9113 (4.1, 5.5) has it | - |
+| HTTP/2: a server that breaks a rule of the connection's | Sees the connection close | Hears by a `GOAWAY` which rule it was, then the connection closes (RFC 9113 5.4.1) | - |
+| HTTP/2: a content that comes before its answer's head | Ends the connection, and every request on it fails | Makes that answer malformed: its request alone fails (RFC 9113 8.1.1) | - |
+| HTTP/2: a server that wants HTTP/1.1 for a request (`HTTP_1_1_REQUIRED`) | The request fails, but for one that answers with NTLM or Negotiate | Is asked over HTTP/1.1, where the request may go so low (RFC 9113 7) | A request for 2.0 alone (`RequestVersionExact`) fails |
+| Several requests that wait for one new connection to a server that is not there | Each has an attempt of its own | Hear of the failure together | - |
 | HTTP/2: a request with `Expect: 100-continue` that the server refuses (`REFUSED_STREAM`, a `GOAWAY`) before it said 100 | Fails (`TaskCanceledException`) | Goes again, as any other: nothing was done with it | - |
 | HTTP/2: a request that the server refuses while its content waits by the token it was given | Goes again, or fails (`TaskCanceledException`): whichever is heard first, the refusal or the content's end | Goes again | - |
 | HTTP/2: the server closes with a `GOAWAY` four times, each time without the request | The code is the last `GOAWAY`'s: `NO_ERROR`, as a rule | The code is `REFUSED_STREAM`'s: the request may safely go again | - |
 | HTTP/2: the server refuses a request whose content was read already, and that content writes nothing when it is asked again: a gRPC call that streams its messages does so | Goes again without the content, whole in its server's eyes: a gRPC service hears a call without a message, and answers it | Fails with the refusal, `Unavailable` to a gRPC call: the content has to write as much again as it had | Ask again, with the content made anew |
 | HTTP/2: a read of a content whose token is cancelled | Ends that read alone: the next one reads on | Ends the content, as over HTTP/1.1 and HTTP/3 with either handler | - |
 | HTTP/3: a request for 3.0 alone, to an origin whose handshake failed before | Fails for ten minutes, without asking the origin | Asks the origin | - |
+| HTTP/3: a server that says nothing for as long as QUIC lets a connection idle, half a minute as a rule, with an answer to give | The connection ends, and the request fails | The connection is kept open, as over TCP (RFC 9114 5.1): your timeout counts | `HttpClient.Timeout` |
 | .NET's own switches: `System.Net.SocketsHttpHandler.Http3Support` and the others, the `DOTNET_SYSTEM_NET_HTTP_*` variables | Are obeyed | Are not read | The request's version and policy |
 
 ### Certificates
@@ -143,6 +148,7 @@ An answer that two readers could read two ways is refused, for that is how one a
 | A content of your own is asked to write | Once its request has a connection, or a stream | At once. One that throws before it wrote anything ends its request, and nothing is dialled |
 | A content that disposes the stream it writes to, as a `StreamWriter` around it does | Fails its request | Is fine: the content is over once its method returns |
 | An answer that came whole with its head | Is a stream that reads once | Is a stream over memory: it can seek, and be read again |
+| An answer's stream, read on once it was disposed | Is at its end over HTTP/1.1, and throws `ObjectDisposedException` over HTTP/2 and HTTP/3 | Throws `ObjectDisposedException` |
 
 ### Redirects
 
