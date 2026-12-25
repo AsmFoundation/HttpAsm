@@ -42,8 +42,9 @@ public sealed unsafe partial class UpstreamH3Tests
     /// <summary>Waits until a condition holds, or fails the test.</summary>
     /// <param name="condition">The condition.</param>
     /// <param name="what">What was awaited, for the failure.</param>
-    private static void Until(Func<bool> condition, string what) =>
-        Assert.True(SpinWait.SpinUntil(condition, 10_000), $"waited 10 s for {what}");
+    /// <param name="seconds">How long; more where much has to come through a path that loses, which on a busy machine takes its time.</param>
+    private static void Until(Func<bool> condition, string what, int seconds = 10) =>
+        Assert.True(SpinWait.SpinUntil(condition, seconds * 1000), $"waited {seconds} s for {what}");
 
     /// <summary>One request answered whole.</summary>
     /// <param name="engine">The engine.</param>

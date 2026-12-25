@@ -6781,8 +6781,8 @@ int64_t httpasm_h1_write_response(uint8_t *out, size_t cap, httpasm_response *re
  * an authority that names no host is then -HTTPASM_ERROR_AUTHORITY.
  * (C5) A TE field goes as "trailers" alone, which tells the server that trailer fields are welcome (gRPC's servers want it), with
  * the connection option it needs ("Connection: TE", or "close, TE": RFC 9110 10.1.4); requests over HTTP/2 and HTTP/3, which have no
- * Connection field, carry TE alone. Any other value is -HTTPASM_ERROR_FRAMING_FIELD: it would offer a transfer coding, and nothing
- * here reads one but chunked. */
+ * Connection field, carry TE alone. Any other value is -HTTPASM_ERROR_FRAMING_FIELD: it would ask for a transfer coding, and nothing
+ * here undoes one but chunked. */
 int64_t httpasm_h1_write_request(uint8_t *out, size_t cap, const httpasm_request *request);
 
 /* One chunk (len >= 1): hex size CRLF data CRLF. Returns the length, 0 if cap is too small, or
