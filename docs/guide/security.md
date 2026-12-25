@@ -66,6 +66,8 @@ connection.** It is a callback the program sets, never on by default, and a NoKe
   window takes, and undoes four codings at the most; `HttpClient.MaxResponseContentBufferSize` bounds what HttpClient's own methods
   read. See [Content codings](httpclient.md#content-codings). Under the `Blocking` engine that bound comes too late: it reads every
   answer whole first, up to 2 GB ([the engines](httpclient.md#the-engines)).
+- **What was tried on the handler:** the published faults of other clients, one after the other, and servers and proxies that lie
+  ([Hostile servers and proxies](../proof/hostile.md)).
 
 ## Algorithms refused
 
