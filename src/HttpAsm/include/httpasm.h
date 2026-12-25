@@ -10556,8 +10556,8 @@ void httpasm_upstream_network_changed(httpasm_upstream *upstream);
  * for a post. */
 int httpasm_upstream_unpin(httpasm_server *server, uint64_t connection);
 
-/* Closes a pinned connection instead, from any thread: at once where it waits, when that is whole where its answer is still on
- * its way - its reader hears nothing of it. For a server whose last word does not prove who it is, and for a
+/* Closes a pinned connection instead, from any thread: at once where it waits; where its answer is still on its way, when
+ * that is whole, and its reader hears nothing of it. For a server whose last word does not prove who it is, and for a
  * conversation that nobody goes on with: given back, the connection would be the next request's, which would take that
  * server's word for granted, or be a stranger among somebody's messages. Whoever waits for room has its place. Returns
  * and footgun: as httpasm_upstream_unpin. */

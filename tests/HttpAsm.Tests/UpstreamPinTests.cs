@@ -834,7 +834,7 @@ public sealed unsafe class UpstreamPinTests
             Assert.Equal((0, 200), engine.Message(up, new PinMessage { Target = "/open" }).Finish().Outcome);
             Assert.Equal(past ? (2, 1) : (1, 2), (origin.Requests.Last().Connection, origin.Requests.Last().Index));
             Assert.Equal((Enotconn, -1), engine.Message(up, new PinMessage(Connection: refused.Connection)).Finish().Outcome);
-        }, o => o with { LifetimeMs = past ? 300u : 60_000u });
+        }, o => o with { LifetimeMs = past ? 300u : 60_000u, KeepaliveMs = 60_000 });         // (nothing but its lifetime can close it in the wait)
     }
 
     /// <summary>
@@ -1273,26 +1273,40 @@ public sealed unsafe class UpstreamPinTests
 
     /// <summary>
     /// Content stays held where nobody can answer the refusal on that connection: any other final answer, a server's last word among them, a session challenge that
-    /// closes its connection, one to a request that did not ask for the pin. It is not sent, and the connection closes, as ever.
+    /// closes its connection, one to a request that did not ask for the pin. It is not sent, and the connection closes, as ever; the answer names none.
+    /// (A streamed head goes to its caller before its body came: a number that is over by the answer's end would show in it alone.)
     /// </summary>
+    /// <param name="mode">How the content is handed over.</param>
     /// <param name="answer">The answer, a CRLF written as |.</param>
     /// <param name="flags">The request's flags beside the expectation.</param>
     [Theory]
-    [InlineData("HTTP/1.1 401 U|WWW-Authenticate: Basic realm=\"x\"|Content-Length: 2||no", Abi.RequestPin)]
-    [InlineData("HTTP/1.1 413 L|Content-Length: 2||no", Abi.RequestPin)]
-    [InlineData("HTTP/1.1 200 K|WWW-Authenticate: Negotiate oRQwEqADCgEB|Content-Length: 2||no", Abi.RequestPin)]
-    [InlineData("HTTP/1.1 401 U|Proxy-Authenticate: Negotiate oRQwEqADCgEB|Content-Length: 2||no", Abi.RequestPin)]
-    [InlineData("HTTP/1.1 401 U|WWW-Authenticate: NTLM|Connection: close|Content-Length: 2||no", Abi.RequestPin)]
-    [InlineData("HTTP/1.1 401 U|WWW-Authenticate: NTLM|Content-Length: 2||no", 0u)]
-    public void KeepsHeldContentWhereNoMessageFollows(string answer, uint flags)
+    [InlineData(Mode.Copied, "HTTP/1.1 401 U|WWW-Authenticate: Basic realm=\"x\"|Content-Length: 2||no", Abi.RequestPin)]
+    [InlineData(Mode.Copied, "HTTP/1.1 413 L|Content-Length: 2||no", Abi.RequestPin)]
+    [InlineData(Mode.Copied, "HTTP/1.1 200 K|WWW-Authenticate: Negotiate oRQwEqADCgEB|Content-Length: 2||no", Abi.RequestPin)]
+    [InlineData(Mode.Streamed, "HTTP/1.1 200 K|WWW-Authenticate: Negotiate oRQwEqADCgEB|Content-Length: 2||no", Abi.RequestPin)]
+    [InlineData(Mode.Copied, "HTTP/1.1 401 U|Proxy-Authenticate: Negotiate oRQwEqADCgEB|Content-Length: 2||no", Abi.RequestPin)]
+    [InlineData(Mode.Streamed, "HTTP/1.1 401 U|Proxy-Authenticate: Negotiate oRQwEqADCgEB|Content-Length: 2||no", Abi.RequestPin)]
+    [InlineData(Mode.Copied, "HTTP/1.1 401 U|WWW-Authenticate: NTLM|Connection: close|Content-Length: 2||no", Abi.RequestPin)]
+    [InlineData(Mode.Streamed, "HTTP/1.1 401 U|WWW-Authenticate: NTLM|Connection: close|Content-Length: 2||no", Abi.RequestPin)]
+    [InlineData(Mode.Copied, "HTTP/1.1 401 U|WWW-Authenticate: NTLM|Content-Length: 2||no", 0u)]
+    public void KeepsHeldContentWhereNoMessageFollows(Mode mode, string answer, uint flags)
     {
         Platform.RequireLinuxX64();
         int came = -1;
+        var gate = new Gate();
         using var origin = new RawUpstream((socket, _) =>
         {
             var reader = new RequestReader(socket);
             Assert.True(reader.ReadHead());
-            socket.Send(Encoding.ASCII.GetBytes(answer.Replace("|", "\r\n", StringComparison.Ordinal)));
+            byte[] octets = Encoding.ASCII.GetBytes(answer.Replace("|", "\r\n", StringComparison.Ordinal));
+            int first = mode == Mode.Streamed ? octets.Length - 2 : octets.Length;      // (its head by itself: only so is it told before its end)
+            socket.Send(octets.AsSpan(0, first));
+            if (first < octets.Length)
+            {
+                gate.Pass();
+                socket.Send(octets.AsSpan(first));
+            }
+
             int count = reader.Ahead;
             byte[] buffer = new byte[4096];
             for (int n; (n = socket.Receive(buffer)) > 0;)
@@ -1305,8 +1319,11 @@ public sealed unsafe class UpstreamPinTests
         using var engine = new StreamEngine(1);
         Against(origin.Port, up =>
         {
-            StreamCall call = engine.Message(up, new PinMessage { Body = Pattern(50_000), Flags = flags | Abi.RequestExpectContinue }).Finish();
-            Assert.Equal((0, "no", 0ul), (call.HeadError, call.Text, call.Connection));
+            StreamCall call = engine.Message(up, new PinMessage(Mode: mode) { Body = Pattern(50_000), Flags = flags | Abi.RequestExpectContinue });
+            call.WaitHead();
+            Assert.Equal((0, 0ul), (call.HeadError, call.Connection));
+            gate.Open();
+            Assert.Equal("no", call.Finish().Text);
             Until(() => Volatile.Read(ref came) >= 0, "the connection stayed open behind content that was never sent");
             Assert.Equal(0, Volatile.Read(ref came));
         }, o => o with { ExpectTimeoutMs = 30_000 });

@@ -1,3 +1,4 @@
+using System.Formats.Asn1;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
@@ -156,6 +157,39 @@ public sealed class EndPointTests
             byte[] answer = Ask(changed);
             Assert.True(answer.Length == 0 || answer.SequenceEqual(SHA256.HashData(changed)), $"octet {i} changed");
         }
+    }
+
+    /// <summary>
+    /// A certificate of which the signature's algorithm reads well, and the rest does not, has no end point either: an element behind the signature, a
+    /// signature that ends inside an octet, an algorithm inside that is not the one outside (RFC 5280 4.1.1.2). The hash of octets that no handshake
+    /// takes for a certificate binds nothing.
+    /// </summary>
+    /// <param name="wrong">What is wrong with it.</param>
+    /// <param name="octets">The hash's octets; 0: none.</param>
+    [Theory]
+    [InlineData("nothing", 32)]
+    [InlineData("an element behind the signature", 0)]
+    [InlineData("a signature of 255 bits", 0)]
+    [InlineData("another algorithm outside", 0)]
+    public void SaysNothingWhereOnlyTheAlgorithmReads(string wrong, int octets)
+    {
+        Platform.RequireLinuxX64();
+        AsnReader made = new AsnReader(Signed(Convert.FromHexString("300A06082A8648CE3D040302")), AsnEncodingRules.DER).ReadSequence();
+        byte[] inside = made.ReadEncodedValue().ToArray(), algorithm = made.ReadEncodedValue().ToArray(), signature = made.ReadBitString(out _);
+        var written = new AsnWriter(AsnEncodingRules.DER);
+        using (written.PushSequence())
+        {
+            written.WriteEncodedValue(inside);
+            written.WriteEncodedValue(wrong == "another algorithm outside" ? Convert.FromHexString("300A06082A8648CE3D040303") : algorithm);
+            written.WriteBitString(signature, wrong == "a signature of 255 bits" ? 1 : 0);         // (the signature's last bit is a zero)
+            if (wrong == "an element behind the signature")
+            {
+                written.WriteNull();
+            }
+        }
+
+        byte[] certificate = written.Encode();
+        Assert.Equal(Convert.ToHexString(octets == 0 ? [] : SHA256.HashData(certificate)), Convert.ToHexString(Ask(certificate)));
     }
 
     /// <summary>
