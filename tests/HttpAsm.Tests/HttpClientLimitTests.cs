@@ -1,4 +1,5 @@
 using System.Net;
+using System.Runtime.CompilerServices;
 using static HttpAsm.Tests.HttpClientConnectionsTests;
 
 namespace HttpAsm.Tests;
@@ -143,6 +144,8 @@ public sealed class HttpClientLimitTests
         /// <returns>The look.</returns>
         internal async Task HasEveryPlaceAsync()
         {
+            // The server may hold one still whose program is gone: until that one has taken its pass, the next one held could go by it.
+            await ProxyCases.UntilAsync(() => _go.CurrentCount == 0, "nobody left whom the server was told to let go");
             int before = Volatile.Read(ref _more);
             Task<string>[] held = await HoldAsync();
             Task<string> more = Client.GetStringAsync("/more", Ends);
@@ -449,6 +452,43 @@ public sealed class HttpClientLimitTests
             }
         }, Ends)));
         await place.HasEveryPlaceAsync();
+    }
+
+    /// <summary>
+    /// Answers that a program dropped, neither read nor disposed, have their places until the garbage collector comes by, and no longer: the next requests go then, over either handler. (.NET's own test of it, GetAsync_DontDisposeResponse_EventuallyUnblocksWaiters, has answers that
+    /// came whole; these are on their way still, and so are their connections.)
+    /// </summary>
+    /// <param name="sender">Who sends.</param>
+    /// <param name="limit">The limit.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Cases))]
+    public async Task HasThePlacesOfAnswersThatNobodyHolds(Sender sender, int limit)
+    {
+        Platform.RequireLinuxX64();
+        string large = new('x', 8_000_000);                             // (more than the sockets take between them, so the server is at it until somebody reads)
+        using var place = new Place(sender, limit, _ => UpstreamReply.Ok(large));
+        await DropAsync(place.Client, limit);
+        Task<Task<string>[]> holds = place.HoldAsync();
+        await ProxyCases.UntilAsync(() =>
+        {
+            GC.Collect();
+            return holds.IsCompleted;
+        }, "a place for each of the next requests");
+        place.LetGo(limit);
+        Assert.All(await Task.WhenAll(await holds), answer => Assert.Equal("let go", answer));
+        await place.HasEveryPlaceAsync();
+    }
+
+    /// <summary>Asks for answers that are too long to come whole, and lets them go once their heads came. Apart, so that nothing of them is reachable from the test.</summary>
+    /// <param name="client">The client.</param>
+    /// <param name="count">How many.</param>
+    /// <returns>When every head has come.</returns>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task DropAsync(HttpClient client, int count)
+    {
+        HttpResponseMessage[] answers = await Task.WhenAll(Enumerable.Range(0, count).Select(_ => client.GetAsync("/large", HttpCompletionOption.ResponseHeadersRead, Ends)));
+        Assert.All(answers, answer => Assert.Equal(HttpStatusCode.OK, answer.StatusCode));
     }
 
     /// <summary>

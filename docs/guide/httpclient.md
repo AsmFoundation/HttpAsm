@@ -464,7 +464,7 @@ The handler copies the options when it is built: changing them afterwards change
 - **`MaxResponseDrainSize` or `ResponseDrainTimeout` at zero** drains nothing: a response disposed before its end
   closes its connection (over HTTP/2 and HTTP/3, its stream alone, as it does with any limit).
 - **Host names** are looked up once a minute rather than for every request, and one address of a name is used: its first IPv4 one, or its
-  first IPv6 one where it has no other. No second address is tried; a request that fails makes the next one look the name up again.
+  first IPv6 one where it has no other. No second address is tried; after a request that failed the next one that has to connect looks the name up again.
 - **A server that moves is followed.** While connections are open no request waits for its name: the one that finds the minute over goes
   over them, and the lookup beside it says where the next one goes. .NET's handler stays with its connection for as long as that lives.
   A name server that is out, or that has no such name any more, stops nobody whose connections are open; a request that has to
