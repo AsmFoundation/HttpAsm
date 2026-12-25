@@ -12774,7 +12774,8 @@ it does for a reader is on the page `docs/architecture/codecs/content-codings.md
 - **zstd's limits are RFC 9659's:** a window over 8 MiB is refused, not followed, since a sender must not use one and a receiver need not hold one. An offset past Window_Size is refused as well (RFC 8878 3.1.1.4), which
   the reference takes as long as its buffer happens to reach so far.
 - **gzip and deflate behave as .NET's do where the RFCs are silent,** found by reading release/10.0 and trying it: what follows the last member and begins no other is left and is no fault; "deflate" is raw when its
-  first octet's low four bits are not 8. Not taken over: .NET's streams end quietly at a body cut short, and its handler undoes only the last of several codings. The decoder says that a body is not whole, and the
+  first octet's low four bits are not 8. (Both octets of the magic decide what begins another member. At first 0x1F alone did, and 0x1F 0x00 behind a member was an error, against `httpasm.h`'s own words and .NET's stream: found by a second
+  reader on 25 December. .NET's answer hangs on whether one read brought both octets; ours must not, so the 0x1F counts as used whether or not it came in an earlier call.) Not taken over: .NET's streams end quietly at a body cut short, and its handler undoes only the last of several codings. The decoder says that a body is not whole, and the
   handler decides ("C5, content codings in the handler").
 - **The CRC-32 folds by PCLMULQDQ (v2), 64 octets a step, and copies in the same pass;** tables of eight below 64 octets and at v1. A version with VPCLMULQDQ was not built: the fold is eight
   multiplications for 64 octets, one a cycle since Broadwell, of the 1.6 to 4 cycles an octet that a page takes; twice as fast would not show.

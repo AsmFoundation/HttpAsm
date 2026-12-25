@@ -624,9 +624,9 @@ public sealed unsafe class ContentCodingTests
     }
 
     /// <summary>
-    /// Members back to back are one content (RFC 1952 2.2), empty ones among them, cut at any octet. Behind a member an octet that
-    /// begins no other ends the body and is left: a block of zeros, as tapes pad, or anything but 0x1F. With 0x1F another
-    /// member begins, and has to be one.
+    /// Members back to back are one content (RFC 1952 2.2), empty ones among them, cut at any octet. Behind a member octets that
+    /// begin no other end the body and are left, as .NET's stream leaves them: a block of zeros, as tapes pad, anything but 0x1F, or a 0x1F that no
+    /// 0x8B follows, which alone is used. With those two another member begins, and has to be one.
     /// </summary>
     [Fact]
     public void JoinsMembers()
@@ -656,9 +656,39 @@ public sealed unsafe class ContentCodingTests
             Assert.True(end.Answer == Coding.Done && end.Used == small.Length && end.Content.Length == 4);
         }
 
+        byte* block = stackalloc byte[78_912];
+        byte* room8 = stackalloc byte[8];
+        foreach (byte[] behind in new byte[][] { [0x1F, 0x8C], [0x1F, 0, 1, 2], [0x1F, .. small] })
+        {
+            byte[] padded = [.. small, .. behind];
+            using var z = new GZipStream(new MemoryStream(padded), CompressionMode.Decompress);
+            using var theirs = new MemoryStream();
+            z.CopyTo(theirs);
+            Assert.Equal("abcd"u8.ToArray(), theirs.ToArray());
+            for (int piece = 1; piece <= padded.Length; piece++)
+            {
+                CodingEnd end = CodingDecoder.Decode(Coding.Gzip, padded, _ => piece);
+                Assert.True(end.Answer == Coding.Done && end.Used == small.Length + 1 && end.Content.Length == 4, $"by {piece}: {end.Answer}, {end.Used} used");
+            }
+
+            // and it has ended for good: with nothing more, or with a member that comes too late
+            fixed (byte* body1 = padded, late = small)
+            {
+                Assert.Equal(0, Native.DecoderInit(block, 78_912, Coding.Gzip));
+                foreach ((nint from, int length, int left) in new[] { ((nint)body1, padded.Length, behind.Length - 1), ((nint)late, 0, 0), ((nint)late, small.Length, small.Length) })
+                {
+                    var io = new DecoderIo { In = (byte*)from, InLeft = (nuint)length, Out = room8, OutLeft = 8 };
+                    Assert.Equal(Coding.Done, Native.DecoderDecode(block, &io));
+                    Assert.Equal((nuint)left, io.InLeft);
+                }
+            }
+        }
+
         Assert.Equal(Coding.Input, CodingDecoder.Decode(Coding.Gzip, [.. small, 0x1F]).Answer);
-        Assert.Equal(Coding.BadHeader, CodingDecoder.Decode(Coding.Gzip, [.. small, 0x1F, 0x8C]).Answer);
+        Assert.Equal(Coding.Input, CodingDecoder.Decode(Coding.Gzip, [.. small, 0x1F, 0x8B]).Answer);
+        Assert.Equal(Coding.BadHeader, CodingDecoder.Decode(Coding.Gzip, [.. small, 0x1F, 0x8B, 7]).Answer);
         Assert.Equal(Coding.BadHeader, CodingDecoder.Decode(Coding.Gzip, [0, .. small]).Answer);        // (no member at all)
+        Assert.Equal(Coding.BadHeader, CodingDecoder.Decode(Coding.Gzip, [0x1F, 0x8C, .. small]).Answer);
     }
 
     /// <summary>

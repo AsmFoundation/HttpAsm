@@ -49,8 +49,8 @@ is full, but how much of a body to read is the caller's to bound.
 ## What is taken
 
 - **gzip** (RFC 1952): members back to back, each with its optional fields; the header's CRC-16, the content's CRC-32
-  and its length checked. Octets behind the last member are left, as .NET's `GZipStream` leaves them; the RFC has
-  no rule for them.
+  and its length checked. Octets behind the last member that do not begin another, with 0x1F 0x8B, are left, as .NET's
+  `GZipStream` leaves them; the RFC has no rule for them.
 - **deflate:** the ZLIB format, which the name stands for, its header and its Adler-32 checked; and raw DEFLATE, which
   some servers send under that name (RFC 9110 8.4.1.2). The first octet tells them apart: a ZLIB header's low four
   bits are 8, and a DEFLATE stream that began so would be one no encoder writes. .NET's handler decides the same way.
