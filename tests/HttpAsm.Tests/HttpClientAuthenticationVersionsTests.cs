@@ -234,6 +234,60 @@ public sealed class HttpClientAuthenticationVersionsTests
     }
 
     /// <summary>
+    /// What a request leaves behind over HTTP/2 when it is asked again over HTTP/1.1: the credentials that went unasked and were refused, a password that the next question may not be about; and the refusal itself, whose stream is closed though its content had no end.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task TakesNothingAlongFromHttp2()
+    {
+        Platform.RequireLinuxX64();
+        HttpClientNegotiateTests.UseManagedNtlm();
+        using var pki = new TlsTestPki();
+        var guard = new NtlmGuard("NTLM") { User = (User, "", Password) };
+        RequestDelegate alone = Guarded(guard);
+        string basic = "Basic " + Convert.ToBase64String(Encoding.ASCII.GetBytes($"{User}:{Password}"));
+        bool changed = false;                                               // the server's mind: Basic at first, then NTLM alone
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using Origin origin = await StartAsync(pki.Server, async context =>
+        {
+            if (!changed)
+            {
+                await (context.Request.Headers.Authorization == basic ? context.Response.WriteAsync("in", context.RequestAborted) : RefuseAsync(context, "Basic realm=\"r\""));
+                return;
+            }
+
+            if (context.Request.Protocol != "HTTP/2")
+            {
+                await alone(context);
+                return;
+            }
+
+            context.RequestAborted.Register(() => closed.TrySetResult());
+            context.Response.StatusCode = 401;
+            context.Response.Headers.WWWAuthenticate = "NTLM";
+            byte[] piece = new byte[16384];
+            try
+            {
+                while (true)
+                {
+                    await context.Response.Body.WriteAsync(piece, context.RequestAborted);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // (the client wants no more of it)
+            }
+        });
+        using HttpClient client = SideBySide.Client(SideBySideHandler.Workers, h => (h.Credentials, h.PreAuthenticate) = (Right(), true), root: pki.Root);
+        Assert.Equal("2.0 200 in", await AskAsync(client, origin.Uri, "2.0"));
+        changed = true;
+        Assert.Equal("1.1 200 in", await AskAsync(client, origin.Uri, "2.0"));
+        Assert.Equal((string[])["HTTP/2 -", "HTTP/2 Basic", "HTTP/2 Basic", "HTTP/1.1 -", "HTTP/1.1 NTLM", "HTTP/1.1 NTLM"], origin.Seen);
+        Assert.Empty(guard.Violations);
+        await closed.Task.WaitAsync(TimeSpan.FromSeconds(20), Ends);
+    }
+
+    /// <summary>
     /// A server that takes a request over HTTP/1.1 alone, and says so by resetting its stream (HTTP_1_1_REQUIRED, RFC 9113 7), as Windows' servers do for these schemes: ours sends it again over HTTP/1.1, .NET's handler fails it.
     /// </summary>
     /// <returns>The test.</returns>

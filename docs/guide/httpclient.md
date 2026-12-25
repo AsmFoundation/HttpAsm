@@ -283,7 +283,8 @@ Of the schemes that a server offers, the strongest that you have something for i
   asked for one scheme after the other, the strongest first, until it has something.
 - **`PreAuthenticate` saves the refusals.** With Basic and Digest each request is refused once and sent again, unless the handler may
   send what a place took before. Basic's then go with every request in and below the folder of the path that took them, Digest's
-  with every request to the space that the server named, or to its whole origin where it named none.
+  with every request to the space that the server named, or to its whole origin where it named none. Where a folder inside another
+  has users of its own, each request carries what is for the inner one.
 - **NTLM and Negotiate prove who is at the other end of a connection.** The handler keeps one for the messages, and over TLS binds
   them to the server's certificate; from then on that connection is the user's, and the requests over it need no word about
   credentials. The messages are .NET's (`NegotiateAuthentication`). Kerberos takes the machine's GSS-API library, and a password

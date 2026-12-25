@@ -15,13 +15,18 @@ internal sealed class PreAuthCredential
     /// <summary>Basic's credentials.</summary>
     /// <param name="basic">What the request that was let in carried.</param>
     /// <param name="authenticated">Its path and query: the space around it is what they are for.</param>
-    internal PreAuthCredential(BasicValue basic, byte[] authenticated) => (Credential, Basic, Place) = (basic.Credential, basic, authenticated);
+    internal PreAuthCredential(BasicValue basic, byte[] authenticated)
+    {
+        (Credential, Basic, Place) = (basic.Credential, basic, authenticated);
+        var query = authenticated.AsSpan().IndexOf((byte)'?');
+        Depth = authenticated.AsSpan(0, query < 0 ? authenticated.Length : query).LastIndexOf((byte)'/') + 1;
+    }
 
     /// <summary>A Digest session.</summary>
     /// <param name="credential">The program's object it was made of.</param>
     /// <param name="session">It, held for this object from now on.</param>
     /// <param name="origin">The origin that gave the challenge ("https://www.example.org").</param>
-    internal PreAuthCredential(NetworkCredential credential, DigestSession session, byte[] origin) => (Credential, Session, Place) = (credential, session, origin);
+    internal PreAuthCredential(NetworkCredential credential, DigestSession session, byte[] origin) => (Credential, Session, Place, Depth) = (credential, session, origin, session.Depth);
 
     /// <summary>The program's object: what is kept is over once the program has another one for this place.</summary>
     internal NetworkCredential Credential { get; }
@@ -35,6 +40,9 @@ internal sealed class PreAuthCredential
 
     /// <summary>What <see cref="Covers"/> compares by: Basic's path and query, Digest's origin.</summary>
     internal byte[] Place { get; }
+
+    /// <summary>How deep the space lies that these are for, by which the closer of two is told that both cover a request: the octets of its path, 0 for a whole origin of which no path was named.</summary>
+    internal int Depth { get; }
 
     /// <summary>The scheme's name, by which the program's credentials are looked up.</summary>
     internal string Scheme => Session is null ? "Basic" : "Digest";
@@ -76,8 +84,8 @@ internal sealed class PreAuthCredential
 /// asked, for its answer may cost something, a question to a person say: it is asked at a challenge alone, as by .NET's handler.
 /// </para>
 /// <para>
-/// Read without a lock: each place has an array that is never changed, only replaced. What was let in last is first in it, and the first that covers a
-/// request goes with it: where two overlap, the refusal of the wrong one puts the right one in front.
+/// Read without a lock: each place has an array that is never changed, only replaced, what was let in last in front. Of several that cover a request those
+/// of the closest space go with it, as with .NET's handler: a site whose one folder has users of its own refuses nothing then, in whatever order it is read.
 /// </para>
 /// </remarks>
 internal sealed class PreAuthCredentialCache(ICredentials credentials, Uri? proxy) : IDisposable
@@ -141,12 +149,13 @@ internal sealed class PreAuthCredentialCache(ICredentials credentials, Uri? prox
         var path = request!.RequestUri!.PathAndQuery;
         Span<byte> target = path.Length <= 512 ? stackalloc byte[path.Length] : new byte[path.Length];
         Encoding.ASCII.GetBytes(path, target);
+        PreAuthCredential? closest = null;
         foreach (var credential in kept)
         {
-            if (credential.Covers(target) && IsStill(credential, request.RequestUri))
-                return credential;
+            if ((closest is null || credential.Depth > closest.Depth) && credential.Covers(target) && IsStill(credential, request.RequestUri))
+                closest = credential;
         }
-        return null;
+        return closest;
     }
 
     /// <summary>Whether the program still has these credentials for a place, where it can be asked without a cost.</summary>
