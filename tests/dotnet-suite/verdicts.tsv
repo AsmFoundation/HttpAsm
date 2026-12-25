@@ -25,6 +25,7 @@ Http2Connection_Should_(Not_)?Wrap_HttpContent	departure	a content that fails be
 LargeUriAndHeaders_Works	departure	a field's name of ten million octets goes over HTTP/1.1 alone
 DisposeTargetStream_ThrowsObjectDisposedException	departure	a content may dispose the stream it writes to, as a StreamWriter around it does: the request goes on
 (ContentLength|SingleChunk|MultiChunk)ResponseStreamConformanceTests\.ArgumentValidation|ReadAsStreamAsync_(Empty|Handler).*WellBehavedResponseStream	departure	a content that came whole with its head is a stream over memory, which can seek, as the one of a buffered answer does with .NET's
+TrailingHeaders_Test\.GetAsync_(TrailingHeadersReceived\(emptyContent: True|UseResponseHeadersReadOption_TrailingHeadersReceived\()(, )?includeContentLength: True\)	departure	an answer over HTTP/2 or HTTP/3 whose octets are not as many as its Content-Length says is malformed, and a client must not accept one (RFC 9113, 8.1.1; RFC 9114, 4.1.2)
 SocksProxyTest_.*\.TestExceptionalAsync	inside	the text of .NET's own SOCKS exceptions, word for word
 ZeroByteRead_IssuesZeroByteReadOnUnderlyingStream	inside	the reads that .NET's handler makes from its own connection's stream
 BadRttPingResponse_RequestShouldFail|GoAwayFrame_AbortAllPendingStreams_StreamFailWithExpectedException	inside	the pings by which .NET's handler finds its HTTP/2 window

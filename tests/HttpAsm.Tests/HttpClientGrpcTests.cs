@@ -354,10 +354,11 @@ public sealed class HttpClientGrpcTests
             int port = OriginPorts.Free();
             WebApplicationBuilder builder = WebApplication.CreateBuilder();
             builder.Logging.ClearProviders();
-            // (localhost, by both its addresses: .NET's QUIC takes no server that is named by an address, and dials the first one that a name has)
+            // (localhost, by both its addresses: .NET's QUIC takes no server that is named by an address, and dials the first one that a name has. And with TCP beside QUIC: over SocketsHttpHandler grpc-dotnet dials every address by TCP before
+            // it calls, whatever the version; the calls' version is exact, and the first test asks the server which it was)
             builder.WebHost.ConfigureKestrel(k => k.ListenLocalhost(port, listen =>
             {
-                listen.Protocols = quic ? HttpProtocols.Http3 : HttpProtocols.Http2;
+                listen.Protocols = quic ? HttpProtocols.Http1AndHttp2AndHttp3 : HttpProtocols.Http2;
                 if (tls)
                 {
                     listen.UseHttps(pki.Server);
