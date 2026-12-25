@@ -91,6 +91,7 @@ static struct {
     atomic_long at;                             /* instructions of the text's so far */
     atomic_long stand[STANDS];                  /* it stands before these, the first and the second; NEVER: before none */
     atomic_int stood;                           /* how many times it has */
+    atomic_int gone_on;                         /* and how many of these are over: what the others do there is done */
     uint8_t *where[STANDS];                     /* and where, for a report */
     void (*meanwhile)(void);                    /* what others do then */
     uint8_t **trace;                            /* each instruction's address goes here, or NULL */
@@ -524,6 +525,7 @@ static void on_trap(int signal, siginfo_t *info, void *context)
             steps.where[stood] = at;
             atomic_store(&steps.stood, ++stood);
             steps.meanwhile();
+            atomic_store(&steps.gone_on, stood);
             errno = saved;
             if (stood == STANDS || atomic_load(&steps.stand[stood]) == NEVER)
                 registers[REG_EFL] &= ~(greg_t)TRAP_FLAG;       /* the rest at its own speed */
@@ -561,24 +563,27 @@ static void stand_before(long first, long second, void (*meanwhile)(void))
 {
     atomic_store(&steps.at, 0);
     atomic_store(&steps.stood, 0);
+    atomic_store(&steps.gone_on, 0);
     atomic_store(&steps.stand[0], first);
     atomic_store(&steps.stand[1], second);
     steps.meanwhile = meanwhile;
 }
 
 /* still: waits until the stepped worker waits for events: the kernel says that it sleeps, and its count is the same before and after. (That it stands still for a while says nothing on a machine that
- * is busy.) Returns the count. */
+ * is busy. Nor is it at rest while it stands: what is done there may wait for something, too.) Returns the count. */
 static long still(void)
 {
     static const struct timespec moment = { 0, 20000 };
     for (;; nanosleep(&moment, NULL)) {
         long at = atomic_load(&steps.at);
-        if (state_of_the_stepped() == 'S' && atomic_load(&steps.at) == at)
+        if (state_of_the_stepped() == 'S' && atomic_load(&steps.at) == at && atomic_load(&steps.gone_on) == atomic_load(&steps.stood))
             return at;
     }
 }
 
-/* stood_in_the_end: whether the stepped worker came to its stand, or its last one, now that it has done what it had to do; if not, it is stepped no longer. */
+/* stood_in_the_end: whether the stepped worker came to its stand, or its last one, now that it has done what it had to do; if not, it is stepped no longer. What the others do there is done when this
+ * returns: the rest is this thread's to do then. (Until 2026-12-25 it returned as the worker came to its stand, and the post that was being made there was made once more here, now and then, on a machine
+ * that was busy: a request more, and a connection for it, that no rule of the library's had asked for.) */
 static int stood_in_the_end(int last)
 {
     if (steps.stood <= last && still() <= steps.stand[last]) {  /* (the same: it would stand before the first thing it does next) */
@@ -586,6 +591,8 @@ static int stood_in_the_end(int last)
         if (steps.stood <= last)
             pthread_kill(thread_of[0], SIGUSR2);
     }
+    while (atomic_load(&steps.gone_on) < atomic_load(&steps.stood))
+        sched_yield();
     return steps.stood > last;
 }
 
