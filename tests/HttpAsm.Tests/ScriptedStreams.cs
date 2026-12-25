@@ -592,7 +592,7 @@ internal sealed class ScriptedStreamOrigin : IDisposable
     private readonly RawH3Origin? http3;
 
     /// <summary>HTTP/3's connections, by their numbers. The origin's thread's own.</summary>
-    private readonly Dictionary<int, (StreamSide Side, Http3Wire Wire, Dictionary<ulong, int> Came)> sides = [];
+    private readonly Dictionary<int, (StreamSide Side, Http3Wire Wire, Dictionary<ulong, Http3Frames> Came)> sides = [];
 
     /// <summary>Starts one.</summary>
     /// <param name="script">The script.</param>
@@ -873,7 +873,7 @@ internal sealed class ScriptedStreamOrigin : IDisposable
     /// <exception cref="IOException">The client ended the connection with an error (<see cref="AssertNoFailures"/> tells it).</exception>
     private void ServeHttp3(StreamScript script, H3Peer peer, IReadOnlyList<QuicSeen> events)
     {
-        if (!sides.TryGetValue(peer.Number, out (StreamSide Side, Http3Wire Wire, Dictionary<ulong, int> Came) of))
+        if (!sides.TryGetValue(peer.Number, out (StreamSide Side, Http3Wire Wire, Dictionary<ulong, Http3Frames> Came) of))
         {
             var wire = new Http3Wire(peer);
             sides.Add(peer.Number, of = (script.Open(peer.Number, wire), wire, []));
@@ -886,7 +886,7 @@ internal sealed class ScriptedStreamOrigin : IDisposable
                 switch (e.Kind)
                 {
                     case QuicApi.EventStream when e.A % 4 == 0:
-                        OnOctets(of.Side, of.Came, peer, e.A);
+                        OnOctets(of.Side, of.Came, peer, e);
                         break;
                     case QuicApi.EventStreamReset:
                         of.Side.OnGivenUp((long)e.A, Http3Wire.Name(e.B), content: true, answer: false);
@@ -919,25 +919,129 @@ internal sealed class ScriptedStreamOrigin : IDisposable
 
     /// <summary>Octets came on a request's stream: its head once that is whole, and what is new of its content.</summary>
     /// <param name="side">The connection's part of the script.</param>
-    /// <param name="came">How much of each request's content the script has.</param>
+    /// <param name="came">What came of each request's stream so far.</param>
     /// <param name="peer">The connection.</param>
-    /// <param name="stream">The stream.</param>
-    private static void OnOctets(StreamSide side, Dictionary<ulong, int> came, H3Peer peer, ulong stream)
+    /// <param name="e">The event: the stream, its next octets, and whether they are the last.</param>
+    private static void OnOctets(StreamSide side, Dictionary<ulong, Http3Frames> came, H3Peer peer, QuicSeen e)
     {
-        H3ScriptRequest request = peer.Request(stream);
-        if (request.Fields.Count == 0)
+        if (!came.TryGetValue(e.A, out Http3Frames? frames))
         {
-            return;                                                         // (its HEADERS frame is not whole yet)
+            came.Add(e.A, frames = new Http3Frames());
         }
 
-        bool ended = peer.Ended(stream);
-        if (!came.TryGetValue(stream, out int before))
+        byte[] content = frames.Take(e.Data ?? []);
+        bool ended = (e.Flags & QuicApi.EfFin) != 0;
+        if (!frames.IsTold)
         {
-            side.OnHead((long)stream, request.Fields, ended && request.Body.Length == 0);
+            // (the connection has read the head already, all of the turn's events before the script's first)
+            if (!frames.HasHead || peer.Requests.LastOrDefault(request => request.Stream == e.A) is not { } head)
+            {
+                return;
+            }
+
+            frames.IsTold = true;
+            side.OnHead((long)e.A, head.Fields, ended && content.Length == 0);
         }
 
-        came[stream] = request.Body.Length;
-        side.OnContent((long)stream, request.Body.AsSpan(before), ended);
+        side.OnContent((long)e.A, content, ended);
+    }
+
+    /// <summary>
+    /// The frames of a request's stream, taken apart as they come: a frame ends anywhere in a datagram, and the next begins there (RFC 9114 7.1). (Until 2026-12-25 all that had come was parsed again with every datagram. An upload of 300 KB took
+    /// some 150 MB of copies so, and twenty at a time next to a busy machine so long that their client seemed to hang.)
+    /// </summary>
+    private sealed class Http3Frames
+    {
+        /// <summary>The first octets of a frame whose type and length are not whole yet.</summary>
+        private readonly List<byte> begun = [];
+
+        /// <summary>The octets of the present frame's payload that are still to come.</summary>
+        private ulong left;
+
+        /// <summary>The present frame's type; meaningless while <see cref="left"/> is 0.</summary>
+        private ulong type;
+
+        /// <summary>The request's HEADERS came whole.</summary>
+        public bool HasHead { get; private set; }
+
+        /// <summary>The script has the request.</summary>
+        public bool IsTold { get; set; }
+
+        /// <summary>Takes the stream's next octets.</summary>
+        /// <param name="octets">They, in order.</param>
+        /// <returns>Those of them that are content.</returns>
+        public byte[] Take(ReadOnlySpan<byte> octets)
+        {
+            var content = new List<byte>();
+            while (true)
+            {
+                if (left > 0)
+                {
+                    int n = (int)Math.Min(left, (ulong)octets.Length);
+                    if (type == H3.Data)
+                    {
+                        content.AddRange(octets[..n]);
+                    }
+
+                    octets = octets[n..];
+                    left -= (ulong)n;
+                    HasHead |= left == 0 && type == H3.Headers;
+                    if (left > 0)
+                    {
+                        break;
+                    }
+                }
+
+                if (octets.IsEmpty)
+                {
+                    break;
+                }
+
+                begun.Add(octets[0]);
+                octets = octets[1..];
+                if (Header(out type, out left))
+                {
+                    begun.Clear();
+                    HasHead |= left == 0 && type == H3.Headers;
+                }
+            }
+
+            return [.. content];
+        }
+
+        /// <summary>Reads a frame's type and length out of <see cref="begun"/>.</summary>
+        /// <param name="kind">The type.</param>
+        /// <param name="length">The payload's octets.</param>
+        /// <returns>False: they are not whole yet.</returns>
+        private bool Header(out ulong kind, out ulong length)
+        {
+            int at = 0;
+            length = 0;
+            return Number(ref at, out kind) && Number(ref at, out length);
+        }
+
+        /// <summary>Reads a variable-length integer (RFC 9000 16).</summary>
+        /// <param name="at">Where it begins; behind it, afterwards.</param>
+        /// <param name="value">It.</param>
+        /// <returns>False: it is not whole yet.</returns>
+        private bool Number(ref int at, out ulong value)
+        {
+            value = 0;
+            if (at >= begun.Count || begun.Count - at < 1 << (begun[at] >> 6))
+            {
+                return false;
+            }
+
+            int length = 1 << (begun[at] >> 6);
+            value = (ulong)(begun[at] & 0x3F);
+            for (int i = 1; i < length; i++)
+            {
+                value = (value << 8) | begun[at + i];
+            }
+
+            at += length;
+            return true;
+        }
     }
 
     /// <summary>HTTP/3's frames on QUIC's streams.</summary>
@@ -972,15 +1076,24 @@ internal sealed class ScriptedStreamOrigin : IDisposable
         /// <inheritdoc/>
         public override void Data(long stream, ReadOnlySpan<byte> octets, bool end) => Write(stream, octets.IsEmpty ? [] : H3Peer.Data(octets.ToArray()), end);
 
-        /// <summary>Writes frames to a request's stream, and counts them.</summary>
+        /// <summary>Writes frames to a request's stream, and counts them; nothing where its client gave the answer up.</summary>
+        /// <remarks>The connection knows of a STOP_SENDING, and resets the stream, as the datagram comes; the script hears of it when it takes that event, behind the request's head, say, that came in the same datagram and that it answers with a
+        /// 100 at once. (Until 2026-12-25 such a refusal ended the origin's thread, and every request over it waited for good: <see cref="HttpClientStormTests"/>.)</remarks>
         /// <param name="stream">The stream.</param>
         /// <param name="frames">The frames; none: the end alone.</param>
         /// <param name="end">Nothing follows.</param>
+        /// <exception cref="Xunit.Sdk.XunitException">The connection refused the write, and not for the client's word.</exception>
         private void Write(long stream, byte[] frames, bool end)
         {
+            int answered = peer.Connection.Write((ulong)stream, frames, end);
+            if (answered != 0)
+            {
+                Assert.True(peer.Connection.Events.Any(e => e.Kind == QuicApi.EventStopSending && e.A == (ulong)stream), $"httpasm_quic_stream_write({stream}): {answered}, and its client did not stop it");
+                return;
+            }
+
             (long sent, long arrived) = octets.GetValueOrDefault(stream);
             octets[stream] = (sent + frames.Length, arrived);
-            peer.Write((ulong)stream, frames, end);
         }
 
         /// <summary>The client acknowledged octets of a stream.</summary>
