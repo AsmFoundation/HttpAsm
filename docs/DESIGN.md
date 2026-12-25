@@ -13253,7 +13253,8 @@ last answer kept, and why the last sending failed. A redirect's next hop gets a 
   program read them. A handler without credentials passes null and pays for nothing.
 - **What a hop holds is not a value but what makes one** (`AuthorizationValue`): Basic's is the program's credentials object, Digest's a session with the request's method and target, NTLM's a message. It writes itself into the head at each sending, and the head's buffer is wiped
   once the library has read it: so the password is in the clear for the length of one call, where a value kept in the hop was for as long as the server took to answer. And in memory that is never moved: the garbage collector had left dozens of copies of Basic's value
-  behind (`HttpClientCredentialsMemoryTests` searches the whole process for every form of a password; its first run is why this is so). A Digest session is native memory, counted by its holders, wiped by the last.
+  behind (`HttpClientCredentialsMemoryTests` searches the whole process for every form of a password; its first run is why this is so). The search looks for the last half of each form, for that is what a freed chunk and a stack's old frame keep. A Digest session is native memory, counted
+  by its holders, wiped by the last.
 - **A kept connection is an object** (`KeptConnection`), whichever engine made it: for the workers the library's number, for the blocking engine a client that is not given back to its pool. It names the origin it was made for, since an origin's later requests may
   be routed elsewhere. It is used once: taken by the sending that names it, or given back, or closed. Closed is what it is wherever the server may be waiting for something that will not come, or did not prove who it is; the next request there would be a stranger in the middle
   of a conversation, or would take that server's word for granted.
@@ -13275,7 +13276,8 @@ path for Basic, as with .NET's handler, the longest that its domain names for Di
 every change of place, for as long as anybody read it.
 
 *A CONNECT* is dialled by the engine, on its own thread and for several requests at once, so the same rules stand there taken apart (`TunnelAuthentication`): asked before each CONNECT, told when a dial is over, with a dial's state kept by its last question's
-number in between. Either end may come first: an answer still being computed for a dial that is over finds that out and puts everything away.
+number in between. Either end may come first: an answer still being computed for a dial that is over finds that out and puts everything away. A refusal that has nothing to do with who asks, a 502 for an origin that the proxy cannot reach, is told as a
+question too, though nothing is said to it: at first it was not, so the end named a question nobody had heard of, and each such dial stayed for as long as the handler (`KeepsNothingOfADialThatIsRefusedForGood`).
 
 *Weighed:*
 
@@ -13321,6 +13323,8 @@ number in between. Either end may come first: an answer still being computed for
 - **.NET 10's own SPNEGO** (`System.Net.Security.UseManagedNtlm`) comes to NTLM only without gss-ntlmssp - with it, a user whom Kerberos does not know ends it with `UnknownCredentials` -, and to Kerberos only with it: without, NTLM is all it offers, though a ticket is there.
 - **.NET 10's NTLM keeps the array it returned** as its first message and hashes it into the last (the MIC): whoever wipes that array breaks the conversation. And it reads past the end of a token that is cut short.
 - **mod_auth_gssapi 1.6.4 with gss-ntlmssp** leaves the MIC out of SPNEGO's last word, which GSS-API's own client then refuses, whoever's handler carries it.
+- **ICU counts a composed text by composing it.** `GetNormalizedLength`, asked how long a password will be in Unicode's form C, writes the whole of it into memory of ICU's own, which is freed as it is. No fault of ICU's, which knows nothing of passwords; but ours asked. With room for four times the
+  text, more than form D ever takes, it works in place (`SecretText`).
 
 *Proof.* .NET's own cases (v10.0.16: `HttpClientHandlerTest.Authentication.cs`, `NtAuthTests*.cs`, `.BasicAuth.cs`, and what `SocketsHttpHandlerTest.cs`, `PostScenarioTest.cs` and `RemoteServer.cs` ask of credentials) were gone through one by one and became cases of these tests, but for those that
 take Windows or somebody's server on the internet. The judges are written from the documents and share nothing with either handler: `CredentialCheck` and `DigestGuard` (RFC 7616: each count of a nonce once, an old nonce told from an unknown one), `NtlmGuard` ([MS-NLMP]: the proof, the
