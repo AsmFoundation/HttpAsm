@@ -12777,13 +12777,47 @@ given up there, as by a disposal.
 and `Decode` moves them. Kept for the next answers: a place for each processor, the renter's own first, none over 1 MiB, and none that no answer needed between two full garbage collections - .NET's own array pool trims by the same rule, through a
 finalizer that registers itself again. A decoder that nobody gave back frees its block in its finalizer.
 
+**What it costs** (2026-12-25; the lab's Xeon E5-2690 v2, one core, HTTP/1.1, the code of c8b7b9c5; `benchmarks/results/2026-12-25-0141-httpclient.md`). The rest of the team kept that machine at a load
+of up to 50, where the CPU time of one and the same client goes up and down by half. So what is compared is the instructions a client executes itself (`COUNT=on`), which repeat to within a few in a hundred:
+
+| Its own instructions a request | .NET's handler | `Workers` | `Blocking` |
+|---|---:|---:|---:|
+| 128 octets, nobody asking for codings | 17,714 | 19,128 | 19,005 |
+| the same with the codings asked for and none used, by our own rule | - | 20,782 | 21,045 |
+| the same, by the option | 23,426 | 21,475 | 21,672 |
+| 16 KiB of JSON in gzip | 202,219 | 169,736 | 170,570 |
+| in br | 318,196 | 234,492 | 236,133 |
+| in zstd | - | 243,908 | 244,670 |
+| 1 MiB of JSON as it is | 262,226 | 132,242 | 220,720 |
+| in gzip | 8,142,652 | 6,206,368 | 6,259,777 |
+| in deflate | 8,482,318 | 6,722,823 | 6,771,105 |
+| in br | 12,886,113 | 9,422,313 | 9,477,654 |
+| in zstd | - | 10,679,469 | 10,731,411 |
+
+- A request that needs nothing of the stage pays 1,650 of them by default, 1 in 22 of all that it costs with the kernel's: an await more, the field in the head, the look at the answer. By the option it pays 2,350, for the field goes through the program's own
+  headers then; .NET's handler, set so, 4,700 to 5,700.
+- An answer that is coded takes 1.2 to 1.4 times fewer than with .NET's handler. An octet of the text takes 5.8 in gzip (.NET's 7.5), 8.9 in br (12.0), 10.1 in zstd, which .NET 10 has not.
+- In CPU time `Workers` was the cheaper in 11 of these 12 paired rounds with coded answers, 1.1 to 2.1 times, and once the dearer, at 0.92. Times of record want a quiet machine.
+
+**The sizes were asked too,** each against its rivals, the same way (own instructions in millions a request of 1 MiB with four in flight, two rounds; a build of the same code that reads its sizes from the environment):
+
+| | gzip | br | zstd |
+|---|---:|---:|---:|
+| 1, 4 or 16 decoders kept | 6.23, 6.22, 6.25 | | 10.68, 10.69, 10.70 |
+| none kept over 1 MiB, or 2 | | 9.43, 9.40 | 10.70, 10.64 |
+| 64, 128 or 256 KiB decoded at a time for a copy | 6.41, 6.22, 6.12 | | |
+| 64 or 256 KiB of coded octets asked for at once | 6.25, 6.23 | | |
+
+None of them is worth more memory: one place a processor, 1 MiB at the most in each, copies in pieces of 128 KiB. (A block that the system gives anew costs page faults, which are the kernel's instructions and not in this table. Nor do they show there: they drown in
+those of the 1 MiB arrays that the program itself gets, 8 to 230 a request whatever the size.)
+
 *Found on the way, in what was there:* **a disposal between two reads passed for the body's end** (`PullBody.Deliver`; since C2, bodies without a coding too). The disposal has the worker read the rest and drop it, and the end of that drain was
 written where the reader's own end is told; a reader that came back between the two saw a clean end after 16,341 of 200,000 octets. Only the answer to a read says the end now (`HttpClientStreamingTests.ADisposalIsNoEnd`).
 
 *.NET's own cases* (v10.0.16: `HttpClientHandlerTest.Decompression.cs`, whole, and what `RemoteServer.cs`, `HttpClientHandlerTest.cs` and `SocketsHttpHandlerTest.cs` ask of codings) are tests here under .NET's names, each run by .NET's handler and by ours
 over both engines against one scripted server. Left out: that a setter throws once the handler has sent (a handler copies its options), and `SupportsAutomaticDecompression`, which is HttpClientHandler's.
 
-*Its proof:* 242 tests - 76 beside .NET's handler; 151 of the handler's own rule, of pieces, members, faults, cuts, tokens and disposals, a bomb of a hundred gigabytes, HTTP/2 and HTTP/3; 15 of what is left in memory, wherever a content ends and whoever ends
+*Its proof:* 244 tests - 76 beside .NET's handler; 153 of the handler's own rule, of pieces, members, faults, cuts, tokens and disposals, a bomb of a hundred gigabytes, HTTP/2 and HTTP/3; 15 of what is left in memory, wherever a content ends and whoever ends
 it - and 62 mutants of its C#, 61 caught, the last one equivalent. Ten had escaped at first (4cc04d10 has what became of each); the disposal that gives a pooled array away was one, met too seldom by tests that dispose at any moment, and some had
 been stopped by somebody else: `Stream.Null` hears a token itself, and the body's stream refuses a second reader where it waits. Registry: RFC9110-8.4-2, -8.4.1-2, -8.4.1.3-1, -12.5.3-5, -12.5.3-6.
 

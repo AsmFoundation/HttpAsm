@@ -82,8 +82,6 @@
 # DECOMPRESS (C5, 2026-12-24; default 1): how HttpAsmHandler is told to undo content codings where a scenario has them (gzip, br, small-asked and the
 # rest: scenario_args): 1, by its setting, as SocketsHttpHandler is told; default, by leaving that setting alone, which undoes them too, by the rule the
 # handler has while nobody set anything. SocketsHttpHandler undoes nothing unasked, so it is set in both.
-# WARMUP (C5, 2026-12-25; default 2): the seconds before each run's window. .NET compiles its code anew while it runs, on the client's one CPU: windows of a second after 1.2 s of
-# warm-up gave 4.2 ns an octet of gzip, and 2.2 after 4 s, minutes apart on one machine. Who wants a shorter run shortens the window, not this.
 # The server: httpasm-serve (tests/interop/serve.c) in the clear, built here against the worktree's
 # Release library, its workers on SERVER_CPUS: four CPUs against the client's one, so it is never the
 # limit.
@@ -117,7 +115,6 @@ warmup="${WARMUP:-2}"
 client_cpu="${CLIENT_CPU:-2}"
 server_cpus="${SERVER_CPUS:-8-11}"
 server_workers="${SERVER_WORKERS:-4}"
-warmup="${WARMUP:-2}"
 tls="${TLS:-off}"
 case "$tls" in on|off) ;; *) echo "httpclient.sh: TLS is on or off, not $tls" >&2; exit 2 ;; esac
 # (C3e) HTTP/2 alone, and the workers kinds' worker count (the header says when the two models differ)
