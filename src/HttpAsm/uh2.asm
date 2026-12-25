@@ -3400,7 +3400,7 @@ uh2_section:
     ; (C3e) Its body whole in this read already: answered whole (uh2_whole_ahead), as an HTTP/1.1 answer whose body
     ; came with its head is - else head() now, and the body streams.
     mov     rdi, r13
-    call    uh2_whole_ahead                 ; eax = 1: answered, the stream gone
+    call    uh2_whole_ahead                 ; eax = 1: answered, the stream gone; (C5) 2: its trailers, in this read, answer it
     test    eax, eax
     jnz     .done
     mov     rdi, r13
@@ -3670,13 +3670,21 @@ uh2_answer:
 ;   callback, where streaming it took head(), a read posted back and on_body (C3e measured that round trip on every
 ;   small answer). The body is lent from the input as it lies (UH2S_BORROWED: valid through head(), as every answer's
 ;   octets are); the frames stay in the input, and uh2_frames then drops them as a gone stream's (uh2_data counts them
-;   against the connection's window there, as any). Anything else - a frame of another kind or stream between, one not
+;   against the connection's window there, as any).
+;   (C5) In the place of its END_STREAM the data may have the answer's trailers behind it, a HEADERS frame of the stream's with
+;   END_STREAM and END_HEADERS, whole in this read too: so a server answers a unary gRPC call, in one write. They cannot be read ahead
+;   - HPACK's sections are decoded in the order they come -, so the answer's head is held back instead (eax = 2): without a head() the
+;   frames behind it take the stream for an answer held whole, which uh2_data gathers (within max_response, asked here) and the
+;   trailers' section answers (uh2_section), later in this very read and in one callback as well. That the answer's end is in this
+;   read is all that allows it: a head held back for frames that are still to come would keep a program from what its server said.
+;   Anything else - a frame of another kind or stream between, one not
 ;   whole yet, data in two frames or more, a check the frame-by-frame path would fail - leaves the body to stream as
 ;   before, so nothing is answered here that the frames would refuse; and so does a request whose own content is still
 ;   going (no END_STREAM of ours yet: an upload's pieces, a lent body being framed), whose caller may still touch it
 ;   until the streamed body's end.
 ;   In: rbx = conn, r12 = uh2 (frame_end: past the head's last frame), rdi = usend (open, UH2S_FINAL, its head kept, no
-;   body held yet). Out: eax = 1 (answered: the stream is gone), 0 (not whole in this read: stream it).
+;   body held yet). Out: eax = 1 (answered: the stream is gone), 2 (C5: held back; its trailers, in this read, answer it), 0 (not
+;   whole in this read: stream it).
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 WA_DATA     equ 0       ; the data's first octet in the input (0: no data yet)
@@ -3714,7 +3722,7 @@ uh2_whole_ahead:
     cmp     rax, r8
     jb      .stream                         ; not whole yet
     cmp     cl, H2_DATA
-    jne     .stream                         ; another kind between: frame by frame
+    jne     .behind                         ; another kind: its trailers, or frame by frame
     mov     eax, [rsi + r14 + 5]
     bswap   eax
     and     eax, H2_MAX_WINDOW
@@ -3765,6 +3773,33 @@ uh2_whole_ahead:
     mov     rdi, r13
     call    uh2_answer                      ; head() whole, the stream gone (rbx = conn, r12 = uh2)
     mov     eax, 1
+    jmp     .out
+.behind:
+    ; (C5) Its trailers, whole? What the frame-by-frame path would find wrong with them or the length it finds: a stream they do not end
+    ; (8.1), a content-length the data missed (8.1.1), a section that breaks a rule of its own, which then fails an answer held whole.
+    cmp     cl, H2_HEADERS
+    jne     .stream
+    mov     eax, [rsi + r14 + 5]
+    bswap   eax
+    and     eax, H2_MAX_WINDOW
+    cmp     eax, [r13 + usend.h2_id]
+    jne     .stream                         ; another stream's between: frame by frame
+    movzx   eax, byte [rsi + r14 + 4]
+    and     eax, H2_FLAG_END_STREAM | H2_FLAG_END_HEADERS | H2_FLAG_PADDED | H2_FLAG_PRIORITY
+    cmp     eax, H2_FLAG_END_STREAM | H2_FLAG_END_HEADERS
+    jne     .stream                         ; a CONTINUATION behind it, which may not be here yet; no end; or a padding or a priority, whose
+                                            ; octets the frame may not have room for: a connection error, found frame by frame
+    mov     rax, [rsp + WA_LENGTH]
+    test    dword [r13 + usend.h2_response + httpasm_client_response.head + httpasm_response_head.flags], HTTPASM_RESPONSE_HEAD_CONTENT_LENGTH
+    jz      .bounded
+    cmp     rax, [r13 + usend.h2_response + httpasm_client_response.head + httpasm_response_head.content_length]
+    jne     .stream
+.bounded:
+    mov     rcx, [rbx + UPX + upx.pool]
+    mov     rcx, [rcx + upool.upstream]
+    cmp     rax, [rcx + upstream.max_response]
+    ja      .stream                         ; more than an answer held whole may have: its caller streams it
+    mov     eax, 2
     jmp     .out
 .stream:
     xor     eax, eax

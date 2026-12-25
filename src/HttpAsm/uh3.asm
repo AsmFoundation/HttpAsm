@@ -3380,7 +3380,9 @@ uh3_data:
 ;   - after the final head, trailers (httpasm_h3_trailers), kept until the answer's end was told.
 ;   Where the final head leaves the answer: ended with it, whole now; a streamed post's whose rest of this event is its whole
 ;   body and the end - one DATA frame to the FIN, within its content-length, the request's own content all given -, lent
-;   where it lies and answered whole in one callback (C3e's rule: uh2_whole_ahead); any other streamed post's head() hears it
+;   where it lies and answered whole in one callback (C3e's rule: uh2_whole_ahead); (C5) one whose rest is that DATA frame, or none,
+;   and its trailers' HEADERS to the FIN: held back, for the frames behind it gather it and its trailers answer it whole
+;   (uh3_data, uh3_ended), in one callback too; any other streamed post's head() hears it
 ;   now (ha_uh2_stream_head); an answer held whole past max_response is cancelled before its octets come.
 ;   In: rbx, r12, r13, rdi = usend, rsi = the section, rdx = its octets, r14 = what follows it in the event, rbp = those
 ;   octets, r15 = the event; called with rsp 16-aligned. Out: eax = 0 (the stream goes on), 1 (it is gone), 2 (the connection
@@ -3390,8 +3392,10 @@ SE_USEND    equ 0
 SE_BLOCK    equ 8       ; the kept section
 SE_COUNT    equ 16      ; its records
 SE_END      equ 20      ; 1 when the stream ends with this section
-SE_VALUE    equ 24      ; the DATA frame's length ahead
-SE_FRAME    equ 40      ; + 40: aligned for the calls
+SE_VALUE    equ 24      ; the length of a frame ahead
+SE_DATA     equ 32      ; (C5) the octets of data ahead
+SE_NEXT     equ 40      ; (C5) where the frame behind them begins, from r14
+SE_FRAME    equ 56      ; + 56: aligned for the calls
 align 16
 uh3_section:
     sub     rsp, SE_FRAME
@@ -3505,8 +3509,10 @@ uh3_section:
     jz      .head_now                       ; its end has not come
     test    dword [rdi + usend.h2_flags], UH2S_ENDED_LOCAL
     jz      .head_now                       ; its own content still goes: its caller may still touch it
+    xor     ecx, ecx
+    mov     [rsp + SE_DATA], rcx
     cmp     byte [r14], HTTPASM_H3_FRAME_DATA   ; (an octet at least follows: with none the head ended the stream, above)
-    jne     .head_now
+    jne     .behind                         ; (C5) no data: its trailers, perhaps
     lea     rdi, [r14 + 1]
     lea     rsi, [rbp - 1]
     lea     rdx, [rsp + SE_VALUE]
@@ -3515,10 +3521,12 @@ uh3_section:
     jz      .head_now
     lea     rcx, [rax + 1]
     add     rcx, [rsp + SE_VALUE]
-    cmp     rcx, rbp
-    jne     .head_now                       ; a frame more behind it, or one the FIN cuts: read frame by frame
-    mov     rdi, [rsp + SE_USEND]
     mov     rdx, [rsp + SE_VALUE]
+    mov     [rsp + SE_DATA], rdx
+    cmp     rcx, rbp
+    jb      .behind                         ; (C5) a frame more: its trailers, perhaps
+    ja      .head_now                       ; one the FIN cuts: read frame by frame
+    mov     rdi, [rsp + SE_USEND]
     test    dword [rdi + usend.h2_response + httpasm_client_response.head + httpasm_response_head.flags], HTTPASM_RESPONSE_HEAD_CONTENT_LENGTH
     jz      .lent
     cmp     rdx, [rdi + usend.h2_response + httpasm_client_response.head + httpasm_response_head.content_length]
@@ -3533,6 +3541,35 @@ uh3_section:
     call    uh3_finish
     call    ha_uh2_answer
     jmp     .gone
+.behind:
+    ; (C5) The frame at r14 + rcx: its trailers' HEADERS, and nothing behind it? Then no head() yet (uh2_whole_ahead says why it may be so).
+    ; What is wrong with them is found as they are read.
+    cmp     byte [r14 + rcx], HTTPASM_H3_FRAME_HEADERS
+    jne     .head_now
+    mov     [rsp + SE_NEXT], rcx
+    lea     rdi, [r14 + rcx + 1]
+    lea     rsi, [rbp - 1]
+    sub     rsi, rcx                        ; (0 where the FIN cuts it behind its type: no length then)
+    lea     rdx, [rsp + SE_VALUE]
+    call    httpasm_quic_varint_read
+    test    rax, rax
+    jz      .head_now
+    lea     rcx, [rax + 1]
+    add     rcx, [rsp + SE_NEXT]
+    add     rcx, [rsp + SE_VALUE]
+    cmp     rcx, rbp
+    jne     .head_now                       ; something behind it, or it is cut
+    mov     rdi, [rsp + SE_USEND]
+    mov     rdx, [rsp + SE_DATA]
+    test    dword [rdi + usend.h2_response + httpasm_client_response.head + httpasm_response_head.flags], HTTPASM_RESPONSE_HEAD_CONTENT_LENGTH
+    jz      .bounded
+    cmp     rdx, [rdi + usend.h2_response + httpasm_client_response.head + httpasm_response_head.content_length]
+    jne     .head_now                       ; malformed: found as it streams
+.bounded:
+    mov     rcx, [rbx + UPX + upx.pool]
+    mov     rcx, [rcx + upool.upstream]
+    cmp     rdx, [rcx + upstream.max_response]
+    jbe     .goes_on                        ; (more than an answer held whole may have: its caller streams it)
 .head_now:
     mov     rdi, [rsp + SE_USEND]
     call    ha_uh2_stream_head

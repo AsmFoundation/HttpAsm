@@ -56,6 +56,13 @@ library's now, and tests run .NET's handler beside this one. Where the two diffe
 - **`TE: trailers` goes out** in a request, over HTTP/1.1 with the `TE` option in `Connection` that belongs to it (`httpasm_h1_write_request`, and every client over it). It had been refused. Any other `TE` asks for a transfer
   coding that nothing here undoes: the writer refuses it, and the handler leaves it out. Not released yet.
 
+### Changed: an answer whose trailers came with it is told whole (2026-12-25)
+
+Over HTTP/2 and HTTP/3 an answer whose head, content and trailer fields come in one read reaches a streamed post's `head()` whole - no stream, no `on_body`, its trailers in the response -, as an answer without trailers does, and as HTTP/1.1's do. It had been
+streamed. A server answers every unary gRPC call that way: over `HttpAsmHandler` one takes one hand-off between the worker and the program now where it took three, and 315,667 instructions of the
+client's machine where it took 369,132 (.NET's handler: 340,919); with 32 calls at once 62,971 where it took 78,133 (74,430). An answer whose content came in more than one DATA frame, or whose trailers come later,
+streams as before. Not released yet.
+
 ### Changed: a request over HTTP/2 or HTTP/3 tells which error code ended it, and whose it was (2026-12-25)
 
 A break of the C ABI, without an alias. A request that failed there was "the connection ended", whatever the server had said. gRPC's clients make a call's status of the code - `CANCEL`, `REFUSED_STREAM`, `ENHANCE_YOUR_CALM` -, and any program can see

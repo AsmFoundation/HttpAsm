@@ -64,6 +64,11 @@ What a member speaks is its flags':
    head is read back and encoded with HPACK or QPACK on the worker, for that state is the connection's.
 5. **Answered.** The callbacks run on the worker with pointers into its buffers, valid until they return.
 
+**An answer that came in one read is told in one callback,** a streamed post's as well: `head()` has the content and the trailer
+fields behind it, and no stream follows. So servers send small answers, and every answer to a unary gRPC call. What is not surely whole streams:
+content in two frames, fields that a later read brings, a request whose own content still goes. The head is never held back for something that has yet
+to come.
+
 A request goes again on another connection only when it provably never left, when the server said it did not take it
 (HTTP/2's REFUSED_STREAM, HTTP/3's H3_REQUEST_REJECTED, a GOAWAY), or when it is idempotent and a connection that had
 answered before closed without an octet of its answer.

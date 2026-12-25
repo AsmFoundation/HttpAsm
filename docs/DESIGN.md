@@ -12986,6 +12986,34 @@ been stopped by somebody else: `Stream.Null` hears a token itself, and the body'
 - A connection whose dropped rest is still being sent cannot carry the next request. A test that wants that connection again waits with a pause that grows, not with one that is long enough on a quiet machine.
 - A mutant that frees native memory early ends the test process, with a signal and no test's name.
 
+**C5, an answer that came whole with its trailers** (2026-12-25). C3e tells an answer in one callback whose content came in the read that has its head. It asked for an END_STREAM on the DATA, and an answer with trailers has it on the section behind
+them. So the answer to every unary gRPC call was streamed, though its server writes it at once: `head()` to the program, a read posted back to the worker, `on_body` to the program again, three hand-offs between two threads where one does; and
+a call cost more over `HttpAsmHandler` than over .NET's handler.
+
+- *Held back, not read ahead.* HPACK's sections are decoded in the order in which they come, for each may change the table that the next one is read by. So nobody can look into the trailers from the head's place. `uh2_whole_ahead` reads
+  their frame's header alone - HEADERS, this stream's, END_STREAM and END_HEADERS, all of it in this read - and then no `head()` is called. The frames that follow find an answer held whole, as that of a post without `on_body`: `uh2_data` gathers
+  the content, and the trailers' section answers it (`uh2_section`). HTTP/3 does the same where the rest of the event is one DATA frame, or none, and a HEADERS frame to the FIN (`uh3_section`); a section can always be read there once it is here,
+  for this client allows its server no dynamic table.
+- *Why a head may wait at all:* because the answer's end is in the same read. Held back for frames that are still to come, it would keep a program from what its server said for as long as the server likes: an event stream has its head long before its
+  first word.
+- *What streams all the same:* a content in two frames; more of it than `max_response`, which bounds an answer held whole; a content that misses its Content-Length; a section that a CONTINUATION goes on with; another stream's frame between; a request
+  whose own content still goes. And trailers with a padding or a priority: their frame may have no room for the octets that its flags announce, an error of the connection (RFC 9113 6.2) that is found where the frame is read.
+- *What changes for a caller:* trailers that break a rule fail the whole answer, for nobody had heard of its head; before, its reader was told. And the content is copied once, where a stream's is lent.
+
+*What it costs, and what it saves.* Instructions a request on worker1's Xeon E5-2690 v2, the client's own code and the kernel's for it, medians of seven rounds with the machine to itself, the client on one CPU, everything compiled at once (`DOTNET_TieredCompilation=0`, `DOTNET_ReadyToRun=0`).
+
+| A unary call over HTTP/2: own + kernel | .NET's handler | Before | Now |
+|---|---|---|---|
+| one at a time | 133,138 + 207,781 = 340,919 | 117,590 + 251,542 = 369,132 | 104,544 + 211,123 = 315,667 |
+| context switches of it | 15.4 | 18.7 | 7.4 |
+| 32 at once | 65,953 + 8,477 = 74,430 | 61,133 + 17,000 = 78,133 | 51,502 + 11,469 = 62,971 |
+
+An answer without trailers pays nothing that shows (own instructions, medians of five rounds beside other work): 128 octets over HTTP/2 20,508 before and 20,494 now, over HTTP/3 25,598 and 25,520; 1 MiB over HTTP/3 5,827,297 and 5,832,936.
+
+*Its proof:* `UpstreamTrailerTests` and `UpstreamH3Tests` have each shape that is told whole and each that streams, over both versions, pulled and pushed, on epoll and io_uring; `HttpClientGrpcTests` runs grpc-dotnet's own client over HTTP/2 and HTTP/3;
+`UpstreamTrailerMemoryTests` holds that nothing of such an answer stays, sound or refused. Of 30 mutants 28 are caught, and two change nothing: the value that says "held back" is any but 0, and an octet read behind a frame that was cut is part of no
+length. One lived at first and was the worst of them: a content cut by the stream's end was lent as a whole answer, with octets that never came. The code refused it, no test did (`FailTheReaderWhereTheStreamsEndCutsThem`).
+
 **C5, redirects and cookies** (2026-12-24, branch `c5-redirects`: 38dd9036, 96edbab5 and what follows them). Stage 1, what needs no handler: a Location resolved and judged (`semantics/resolve.asm`, `redirect.asm`), the
 grammar of cookies (`cookie.asm`), and a cookie store that threads share (`src/HttpAsm/cookies.asm`); 17 functions of the C ABI in `httpasm.h`'s sections "Redirects" and "Cookies". What they do for a reader is on the
 pages `docs/architecture/http/redirects.md` and `cookies.md`; here is why it is so, what it costs, and what went wrong on the way. Decided by running .NET 10.0.16's handler, `Uri` and `CookieContainer`, and by reading

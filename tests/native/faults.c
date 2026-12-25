@@ -1561,7 +1561,7 @@ static int h3_client_steps(uint16_t port)
     httpasm_request crowded = h3_request("GET", "/");
     crowded.fields = many;
     crowded.field_count = sizeof many / sizeof many[0];
-    whole &= httpasm_client_send(c, &crowded, NULL, 0, &response) == -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_HEAD_TOO_LARGE);
+    whole &= httpasm_client_send(c, &crowded, NULL, 0, &response) == -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_PEER_FIELD_LIMIT);
     uint8_t session[1024];
     (void)httpasm_client_session(c, session, sizeof session);
     httpasm_client_close(c);

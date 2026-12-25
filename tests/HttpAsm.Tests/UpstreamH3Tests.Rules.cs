@@ -164,7 +164,8 @@ public sealed unsafe partial class UpstreamH3Tests
     /// <summary>
     /// A streamed post whose whole answer came in one datagram is answered whole, in one callback (C3e's rule) - with a
     /// content-length and without, and with no content at all -; one whose DATA is in two frames, or whose end is not in the
-    /// datagram, streams. A post held whole takes each alike.
+    /// datagram, streams. (C5) Trailers may be behind the one DATA frame, or behind none, and are in the response then; with a frame between or
+    /// behind them, or in their place, of a kind that nobody knows and everybody passes over (RFC 9114 9), it streams. A post held whole takes each alike.
     /// </summary>
     /// <param name="target">The answer's shape.</param>
     /// <param name="whole">Whether head() hears it whole.</param>
@@ -175,7 +176,12 @@ public sealed unsafe partial class UpstreamH3Tests
     [InlineData("/empty-data", true)]
     [InlineData("/two-frames", false)]
     [InlineData("/end-later", false)]
-    [InlineData("/trailers", false)]
+    [InlineData("/trailers", true)]
+    [InlineData("/empty-trailers", true)]
+    [InlineData("/trailers-later", false)]
+    [InlineData("/trailers-reserved-between", false)]
+    [InlineData("/trailers-reserved-behind", false)]
+    [InlineData("/reserved-last", false)]
     public void AnswersWholeWhatCameInOneDatagram(string target, bool whole)
     {
         Platform.RequireLinuxX64();
@@ -203,6 +209,23 @@ public sealed unsafe partial class UpstreamH3Tests
                 case "/trailers":
                     peer.Write(id, [.. head, .. H3Peer.Data("body"u8.ToArray()), .. peer.Head(id, ("x-t", "1"))]);
                     break;
+                case "/empty-trailers":
+                    peer.Write(id, [.. head, .. peer.Head(id, ("x-t", "1"))]);
+                    break;
+                case "/trailers-later":
+                    peer.Write(id, [.. head, .. H3Peer.Data("body"u8.ToArray()), .. peer.Head(id, ("x-t", "1"))], fin: false);
+                    peer.Flush();
+                    peer.Write(id, [], fin: true);
+                    break;
+                case "/trailers-reserved-between":
+                    peer.Write(id, [.. head, .. H3Peer.Data("body"u8.ToArray()), 0x21, 2, 7, 7, .. peer.Head(id, ("x-t", "1"))]);
+                    break;
+                case "/trailers-reserved-behind":
+                    peer.Write(id, [.. head, .. H3Peer.Data("body"u8.ToArray()), .. peer.Head(id, ("x-t", "1")), 0x21, 2, 7, 7]);
+                    break;
+                case "/reserved-last":
+                    peer.Write(id, [.. head, .. H3Peer.Data("body"u8.ToArray()), 0x21, 2, 7, 7]);
+                    break;
                 default:
                     peer.Write(id, [.. head, .. H3Peer.Data("body"u8.ToArray())], fin: false);
                     peer.Flush();
@@ -226,6 +249,11 @@ public sealed unsafe partial class UpstreamH3Tests
             {
                 Assert.Equal(1, call.ReadToEnd(100));
                 Assert.Equal(body, Encoding.ASCII.GetString(call.Body));
+            }
+
+            if (target.Contains("trailers", StringComparison.Ordinal))
+            {
+                Assert.Equal(["x-t: 1"], call.Trailers!);
             }
 
             using var engine = new H2Engine();

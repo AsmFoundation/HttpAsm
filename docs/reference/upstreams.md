@@ -949,6 +949,9 @@ const httpasm_field *httpasm_upstream_trailers(const httpasm_upstream_stream *st
  * DATA alone, its data in one frame at most, the last with END_STREAM - and the request's own content has all gone (a
  * GET's at its HEADERS): head() gets it whole, the body lent from the connection's input until it returns. Measured on
  * small answers against .NET's handler, streaming such a body cost a read posted back and an on_body call each time.
+ * (C5) Its trailers may be behind the data in that read, one HEADERS frame that ends the stream: so a server answers a unary
+ * gRPC call. Then too head() gets it whole, with them in the response - but for data past max_response, which streams. HTTP/3's
+ * answers go by the same rules.
  * Footgun: pushed, on_body's octets come as fast as the server sends - copy and return, or pause; a pause holds the
  * connection, which the server's own sending then waits on. */
 int httpasm_upstream_post_streamed(httpasm_server *server, httpasm_upstream *upstream, const httpasm_request *request,

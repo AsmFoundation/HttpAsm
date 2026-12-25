@@ -2199,11 +2199,13 @@ public sealed unsafe class UpstreamH2Tests
         Platform.RequireLinuxX64();
         byte[] body = Pattern(1000);
         var synced = new ManualResetEventSlim();
+        var heard = new ManualResetEventSlim();
         using var origin = new RawH2Origin((peer, _) =>
         {
             peer.Handshake();
             int s = peer.Next().Stream;
             peer.SendHeaders(s, false, (":status", "200"));
+            Assert.True(heard.Wait(10_000), "the head never came");         // (all of it in one read would be a whole answer: UpstreamTrailerTests)
             peer.SendData(s, body, false);
             peer.SendHeaders(s, true, ("x-digest", "abc"));
             peer.Sync();
@@ -2216,6 +2218,7 @@ public sealed unsafe class UpstreamH2Tests
         {
             StreamCall call = streams.Post(upstream, "/trailers", pull: pull, push: (_, _) => 1);
             call.WaitHead();
+            heard.Set();
             Assert.True(synced.Wait(10_000, TestContext.Current.CancellationToken), "the origin never synced");
             if (pull)
             {
