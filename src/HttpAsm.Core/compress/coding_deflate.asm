@@ -755,7 +755,7 @@ ha_coding_deflate:
     cmp     rcx, CDF_DIRECT_LEAST
     jb      .to_window
     mov     rdx, rdi
-    sub     rdx, [rsp + cf.out_start]       ; what this call gave out of the member
+    sub     rdx, [rsp + cf.out_start]       ; what this call gave out: all of a member that began in it, or more
     mov     rax, [r13 + cd.total]
     cmp     rax, rdx
     jbe     .to_room
@@ -1891,8 +1891,6 @@ CDF_JOIN_ROOM   equ 4 << (CDF_ROOT - CDF_JOIN_LEAST + 1)
     mov     rax, [r13 + cd.pos]
     mov     [r13 + cd.base], rax
     mov     dword [rsp + cdff.stale], 0
-    mov     rax, [rsp + cf.out]
-    mov     [rsp + cf.out_start], rax
     mov     dword [r13 + cd.state], CDF_BLOCK
     jmp     .region
 .gzip_cut:

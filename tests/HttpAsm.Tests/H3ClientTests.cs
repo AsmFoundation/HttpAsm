@@ -482,6 +482,41 @@ public sealed class H3ClientTests
     }
 
     /// <summary>
+    /// (M5's client, C5) httpasm_client_timeout over HTTP/3, whose waits no socket bounds but the client itself: the connect's second holds until the client is given another bound. With none, an answer that
+    /// comes after a second and a half is read; with 100 ms the same answer comes too late (-ETIMEDOUT).
+    /// </summary>
+    [Fact]
+    public void WaitsAsLongAsItIsTold()
+    {
+        Platform.RequireLinuxX64();
+        using var tickets = new TlsTickets();
+        using QuicServerConfig quic = ServerConfig(tickets);
+        using var server = new TestServer(x =>
+        {
+            x.Defer();                                                      // (held until it is answered, whoever waits for it then)
+            new Thread(() =>
+            {
+                Pause.AtLeast(1500);
+                x.Respond(200, "late"u8.ToArray());
+            }) { IsBackground = true }.Start();
+        }, workers: 1, edit: quic.Options());
+        using HttpsClientConfig config = ClientConfig();
+        (AsmClient? client, int error) = AsmClient.ConnectQuic(server.Port, config, timeoutMs: 1000);
+        Assert.Equal(0, error);
+        using (client)
+        {
+            Assert.Equal(0, client!.Timeout(0));
+            Assert.Equal("late", client.Send("GET", "/").Text);
+            Assert.Equal(0, client.Timeout(100));
+            var clock = Stopwatch.StartNew();
+            Assert.Equal(-110, client.Send("GET", "/").Result);             // -ETIMEDOUT
+            Assert.True(clock.ElapsedMilliseconds < 1400, $"{clock.ElapsedMilliseconds} ms");
+        }
+
+        Pause.AtLeast(1600);                                                // (the second answer is given before its server goes)
+    }
+
+    /// <summary>
     /// (M4 step 9b) httpasm_client_send_many against our server: 300 requests at once - more than the server's 100
     /// streams and our 127, so the rest open as earlier ones end (MAX_STREAMS, our slots) - answered with 0 octets to
     /// 256 KiB each, every response its own (its body and head kept apart, all of them valid together until the next

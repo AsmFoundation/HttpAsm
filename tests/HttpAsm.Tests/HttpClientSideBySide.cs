@@ -183,11 +183,12 @@ internal static class SideBySide
 
     /// <summary>All that a program sees of an answer, as a text: its version and status, the request that <see cref="HttpResponseMessage.RequestMessage"/> says it answers - after a redirect not the one that was
     /// sent -, its fields, its content's fields, its content.</summary>
-    /// <param name="response">The answer; its content is read to the end.</param>
+    /// <param name="response">The answer; its content is read to the end, unless it is given.</param>
+    /// <param name="read">The content, where the program has read it in a way of its own, or none of it: then the answer's is left alone.</param>
     /// <returns>The text; fields by name, so that the order they are kept in does not count.</returns>
-    internal static async Task<string> DescribeAsync(HttpResponseMessage response)
+    internal static async Task<string> DescribeAsync(HttpResponseMessage response, byte[]? read = null)
     {
-        byte[] content = await response.Content.ReadAsByteArrayAsync(TestContext.Current.CancellationToken);
+        byte[] content = read ?? await response.Content.ReadAsByteArrayAsync(TestContext.Current.CancellationToken);
         HttpRequestMessage? request = response.RequestMessage;
         return $"""
             HTTP/{response.Version} {(int)response.StatusCode} {response.ReasonPhrase} to {request?.Method} {request?.RequestUri} ({(request?.Content is null ? "no content" : "with content")})

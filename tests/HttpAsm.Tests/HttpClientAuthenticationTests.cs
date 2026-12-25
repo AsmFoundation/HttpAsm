@@ -176,8 +176,8 @@ public sealed partial class HttpClientAuthenticationTests
     public async Task PicksWhatThereAreCredentialsFor(string fields, string supported)
     {
         Platform.RequireLinuxX64();
-        // (the server's port is another one for each handler, and the cache is asked by the whole URI: a cache for all three would name none of them)
-        SideBySideRun run = await AgreeAsync(() => Asks(fields), SideBySide.Get("/"), h => h.Credentials = new Schemes { [supported] = Right(), ["Negotiate"] = Right() });
+        // (the server's port is another one for each handler, and the cache is asked by the whole URI: a cache for all three would name none of them. One connection: that of a refusal which offers NTLM waits for its first message, and must not when there is none.)
+        SideBySideRun run = await AgreeAsync(() => Asks(fields), SideBySide.Get("/"), h => (h.Credentials, h.MaxConnectionsPerServer) = (new Schemes { [supported] = Right(), ["Negotiate"] = Right() }, 1));
         Assert.Equal(2, run.Requests.Count);
         Assert.StartsWith(supported + " ", run.Requests[1].Header("Authorization"), StringComparison.Ordinal);
         Assert.Contains("HTTP/1.1 200", run.Program, StringComparison.Ordinal);
@@ -329,6 +329,32 @@ public sealed partial class HttpClientAuthenticationTests
     {
         /// <inheritdoc/>
         public NetworkCredential? GetCredential(Uri uri, string authType) => throw new FormatException("no vault here");
+    }
+
+    /// <summary>
+    /// A refusal that comes to nothing - the program's credentials throw, or the content cannot be read for the digest that the server wants of it - holds its connection no longer than any other: the next request goes, though the server has one connection to give and the
+    /// refusal was far from read.
+    /// </summary>
+    /// <param name="which">Whose handler.</param>
+    /// <param name="challenge">The challenge: one that the program's credentials are asked for, or one that only the whole content answers.</param>
+    /// <param name="ends">What the request ends with.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.Workers, "Basic realm=\"r\"", "FormatException")]
+    [InlineData(SideBySideHandler.Workers, "Digest realm=\"r\", nonce=\"n\", qop=\"auth-int\"", "HttpRequestException: Unknown")]
+    [InlineData(SideBySideHandler.Blocking, "Basic realm=\"r\"", "FormatException")]
+    [InlineData(SideBySideHandler.Blocking, "Digest realm=\"r\", nonce=\"n\", qop=\"auth-int\"", "HttpRequestException: Unknown")]
+    public async Task LetsGoOfARefusalItCannotAnswer(SideBySideHandler which, string challenge, string ends)
+    {
+        Platform.RequireLinuxX64();
+        SideBySideRun run = await SideBySide.RunAsync(which, () => r => r.Target != "/" ? UpstreamReply.Ok("open")
+            : UpstreamReply.Raw($"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: {challenge}\r\nContent-Length: 3000000\r\n\r\n{new string('x', 3_000_000)}"), async (client, origin) =>
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, origin) { Content = new StreamContent(new ReadOnce([1, 2, 3])) };
+            Exception thrown = await Assert.ThrowsAnyAsync<Exception>(() => client.SendAsync(request, Ends));
+            return $"{SideBySide.Describe(thrown)}, then {await client.GetStringAsync(new Uri(origin, "/open"), Ends)}";
+        }, h => (h.Credentials, h.MaxConnectionsPerServer) = (challenge.StartsWith("Basic", StringComparison.Ordinal) ? (ICredentials)new Throwing() : Right(), 1));
+        Assert.Equal($"{ends}, then open", run.Program);
     }
 
     /// <summary>
@@ -486,6 +512,22 @@ public sealed partial class HttpClientAuthenticationTests
     {
         /// <inheritdoc/>
         public override bool CanSeek => false;
+    }
+
+    /// <summary>A 407 is a proxy's question. From an origin, with no proxy before it, it is an answer as any other, whatever it offers: the program's credentials are for the origin's own 401 (RFC 9110 15.5.8), and with .NET's handler too.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task LeavesAProxysQuestionUnanswered()
+    {
+        Platform.RequireLinuxX64();
+        const string Asks = "Basic realm=\"r\"";
+        SideBySideRun run = await AgreeAsync(() => _ => UpstreamReply.Raw($"HTTP/1.1 407 Proxy Authentication Required\r\nWWW-Authenticate: {Asks}\r\nProxy-Authenticate: {Asks}\r\nContent-Length: 2\r\n\r\nno"), async (client, origin) =>
+        {
+            using HttpResponseMessage response = await client.GetAsync(origin, Ends);
+            return $"{(int)response.StatusCode} {await response.Content.ReadAsStringAsync(Ends)}";
+        }, h => (h.Credentials, h.PreAuthenticate) = (Right(), true));
+        Assert.Equal("407 no", run.Program);
+        Assert.Null(Assert.Single(run.Requests).Header("Authorization"));
     }
 
     /// <summary>
@@ -752,6 +794,120 @@ public sealed partial class HttpClientAuthenticationTests
         Assert.Equal([null, Sent("one"), Sent("one"), Sent("one"), Sent("two"), Sent("two")], run.Requests.Select(r => r.Header("Authorization")));
     }
 
+    /// <summary>What a server refused is not kept: the next request comes as the first did, with nothing, though PreAuthenticate is on.</summary>
+    /// <param name="challenge">The challenge.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("Basic realm=\"hello\"")]
+    [InlineData("Digest realm=\"hello\", nonce=\"testnonce\", qop=\"auth\"")]
+    public async Task KeepsNothingThatWasRefused(string challenge)
+    {
+        Platform.RequireLinuxX64();
+        SideBySideRun run = await AgreeAsync(() => _ => Refused($"WWW-Authenticate: {challenge}\r\n"), async (client, origin) =>
+        {
+            using HttpResponseMessage first = await client.GetAsync(origin, Ends), second = await client.GetAsync(origin, Ends);
+            return $"{(int)first.StatusCode} {(int)second.StatusCode}";
+        }, h => (h.PreAuthenticate, h.Credentials) = (true, Right()));
+        Assert.Equal("401 401", run.Program);
+        Assert.Equal([false, true, false, true], run.Requests.Select(r => r.Header("Authorization") is not null));
+    }
+
+    /// <summary>A program's own credentials by place. (A <see cref="CredentialCache"/> would be asked again before each request, and say itself which are for it.)</summary>
+    /// <param name="of">The credentials for a place.</param>
+    private sealed class Places(Func<Uri, NetworkCredential?> of) : ICredentials
+    {
+        /// <inheritdoc/>
+        public NetworkCredential? GetCredential(Uri uri, string authType) => of(uri);
+    }
+
+    /// <summary>
+    /// A site whose one folder lets in others than the rest of it, read here and there in turn: each request carries what is for the closest space, whichever was taken last, and nothing is refused after the first time. As with .NET's handler, which keeps Basic's alone.
+    /// Digest's server names its next nonce with each answer, so that every session is soon another one, for the same space.
+    /// </summary>
+    /// <param name="wide">What the server asks for, but for one folder.</param>
+    /// <param name="narrow">What it asks for in that.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("Basic realm=\"r\"", "Basic realm=\"s\"")]
+    [InlineData("Digest realm=\"r\", nonce=\"n\", qop=\"auth\"", "Digest realm=\"s\", domain=\"/deeper/\", nonce=\"m\", qop=\"auth\"")]
+    [InlineData("Digest realm=\"r\", domain=\"/abc/ http://127.0.0.1:PORT/\", nonce=\"n\", qop=\"auth\"", "Digest realm=\"s\", domain=\"/n /deeper/\", nonce=\"m\", qop=\"auth\"")]
+    public async Task SendsWhatIsForTheClosestSpace(string wide, string narrow)
+    {
+        Platform.RequireLinuxX64();
+        string scheme = wide.Split(' ')[0];
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            if (which == SideBySideHandler.DotNet && scheme == "Digest")
+            {
+                continue;
+            }
+
+            NetworkCredential one = new("one", Password), two = new("two", Password);
+            SideBySideRun run = await SideBySide.RunAsync(which, () => r =>
+            {
+                bool deeper = r.Target.StartsWith("/deeper/", StringComparison.Ordinal);
+                string challenge = (deeper ? narrow : wide).Replace("127.0.0.1:PORT", r.Header("Host"), StringComparison.Ordinal);
+                return r.Header("Authorization") is { } sent && CredentialCheck.Wrong(sent, challenge[(scheme.Length + 1)..], deeper ? "two" : "one", Password, r.Method, r.Target, r.Body) is null
+                    ? UpstreamReply.Ok("in", scheme == "Digest" ? $"Authentication-Info: nextnonce=\"{(deeper ? "m" : "n")}\"" : "") : Refused($"WWW-Authenticate: {challenge}\r\n");
+            }, async (client, origin) =>
+            {
+                string all = "";
+                foreach (string path in new[] { "/deeper/a", "/a?b=/c/d/e/f/g", "/deeper/b", "/b", "/deeper/still/c" })
+                {
+                    all += await client.GetStringAsync(new Uri(origin, path), Ends);
+                }
+
+                return all;
+            }, h => (h.PreAuthenticate, h.Credentials) = (true, new Places(uri => uri.AbsolutePath.StartsWith("/deeper/", StringComparison.Ordinal) ? two : one)));
+            Assert.Equal((which, "ininininin"), (which, run.Program));
+            Assert.Equal((which, "none some none some some some some"), (which, string.Join(' ', run.Requests.Select(r => r.Header("Authorization") is null ? "none" : "some"))));
+        }
+    }
+
+    /// <summary>
+    /// What was refused goes for all of its space once others were taken in its place, though theirs is a part of it: nobody can tell any more where it is still good, and what goes nowhere unasked costs a refusal, where a wrong password may cost the account. As with .NET's
+    /// handler, which keeps Basic's alone.
+    /// </summary>
+    /// <param name="wide">What the server asks for at first, for all of its paths.</param>
+    /// <param name="narrow">What it asks for below /deeper/, where another user is let in.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("Basic realm=\"r\"", "Basic realm=\"s\"")]
+    [InlineData("Digest realm=\"r\", domain=\"/\", nonce=\"n\", qop=\"auth\"", "Digest realm=\"s\", domain=\"/deeper/\", nonce=\"m\", qop=\"auth\"")]
+    public async Task DropsWhatWasRefusedForAllItsSpace(string wide, string narrow)
+    {
+        Platform.RequireLinuxX64();
+        string scheme = wide.Split(' ')[0];
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            if (which == SideBySideHandler.DotNet && scheme == "Digest")
+            {
+                continue;
+            }
+
+            var credentials = new Schemes();
+            SideBySideRun run = await SideBySide.RunAsync(which, () => r =>
+            {
+                (string user, string challenge) = r.Target.StartsWith("/deeper/", StringComparison.Ordinal) ? ("two", narrow) : ("one", wide);
+                return r.Header("Authorization") is { } sent && CredentialCheck.Wrong(sent, challenge[(scheme.Length + 1)..], user, Password, r.Method, r.Target, r.Body) is null
+                    ? UpstreamReply.Ok("in") : Refused($"WWW-Authenticate: {challenge}\r\n");
+            }, async (client, origin) =>
+            {
+                string all = "";
+                foreach ((string path, string user) in new[] { ("/a", "one"), ("/deeper/b", "two"), ("/a", "one") })
+                {
+                    credentials[scheme] = new NetworkCredential(user, Password);
+                    all += await client.GetStringAsync(new Uri(origin, path), Ends);
+                }
+
+                return all;
+            }, h => (h.PreAuthenticate, h.Credentials) = (true, credentials));
+            Assert.Equal((which, "ininin"), (which, run.Program));
+            // refused and let in; unasked with the first user's, refused and let in with the second's; and the first one's go unasked no more
+            Assert.Equal((which, "none some some some none some"), (which, string.Join(' ', run.Requests.Select(r => r.Header("Authorization") is null ? "none" : "some"))));
+        }
+    }
+
     /// <summary>
     /// Credentials that the program took out of its <see cref="CredentialCache"/> are not sent any more: its user logged out. .NET's handler goes on sending them until the server refuses them.
     /// </summary>
@@ -799,6 +955,28 @@ public sealed partial class HttpClientAuthenticationTests
             bool dotnet = which == SideBySideHandler.DotNet;
             Assert.Equal((which, dotnet ? "Basic" : "Bearer"), (which, run.Requests[2].Header("Authorization")!.Split(' ')[0]));
             Assert.Equal((which, dotnet), (which, run.Requests[3].Header("Authorization") is not null));
+        }
+    }
+
+    /// <summary>What one server took goes to no other: not to another port of the same host, nor to the same address and port by another name, which may be another server's. With .NET's handler too, each of whose pools of connections keeps its own.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task KeepsWhatAServerTookToThatServer()
+    {
+        Platform.RequireLinuxX64();
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            using var other = new ScriptedUpstream(_ => UpstreamReply.Ok("open"));
+            SideBySideRun run = await SideBySide.RunAsync(which, () => r => r.Header("Authorization") is null && r.Target == "/" ? Refused("WWW-Authenticate: Basic realm=\"hello\"\r\n") : UpstreamReply.Ok("ok"), async (client, origin) =>
+            {
+                string all = await client.GetStringAsync(origin, Ends);
+                all += await client.GetStringAsync(new UriBuilder(origin) { Host = "localhost", Path = "/open" }.Uri, Ends);
+                all += await client.GetStringAsync(new Uri($"http://127.0.0.1:{other.Port}/"), Ends);
+                return all + await client.GetStringAsync(new Uri(origin, "/open"), Ends);
+            }, h => (h.PreAuthenticate, h.Credentials) = (true, Right()));
+            Assert.Equal((which, "okokopenok"), (which, run.Program));
+            Assert.Equal((which, "none some none some"), (which, string.Join(' ', run.Requests.Select(r => r.Header("Authorization") is null ? "none" : "some"))));
+            Assert.Null(Assert.Single(other.Requests).Header("Authorization"));
         }
     }
 
@@ -1078,7 +1256,8 @@ public sealed partial class HttpClientAuthenticationTests
     }
 
     /// <summary>
-    /// However the refusal comes - closed with its connection, chunked, a piece at a time, longer than the handler reads for nothing -, the request is answered; and where its connection can live on, it serves the repeat.
+    /// However the refusal comes - closed with its connection, chunked, a piece at a time, longer than the handler reads for nothing -, the request is answered; and where its connection can live on, it serves the repeat. The server has one connection to give, so a
+    /// refusal that the handler had not let go of would hold the request that answers it.
     /// </summary>
     /// <param name="how">How it comes.</param>
     /// <returns>The test.</returns>
@@ -1092,23 +1271,26 @@ public sealed partial class HttpClientAuthenticationTests
     public async Task AnswersHoweverTheRefusalComes(string how)
     {
         Platform.RequireLinuxX64();
-        const string Head = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"r\", nonce=\"n\", qop=\"auth\"\r\n";
-        SideBySideRun run = await AgreeAsync(() => r => r.Header("Authorization") is not null
-            ? Asks("WWW-Authenticate: Digest realm=\"r\", nonce=\"n\", qop=\"auth\"\r\n")(r)
-            : how switch
-            {
-                "close" => UpstreamReply.Raw($"{Head}Connection: close\r\nContent-Length: 2\r\n\r\nno", close: true),
-                "chunked" => UpstreamReply.Raw($"{Head}Transfer-Encoding: chunked\r\n\r\n2\r\nno\r\n0\r\n\r\n"),
-                "pieces" => UpstreamReply.InPieces(30, $"{Head}Content-Length: 6\r\n\r\nno", ", ", "no"),
-                "long" => UpstreamReply.Raw($"{Head}Content-Length: 3000000\r\n\r\n{new string('x', 3_000_000)}"),
-                "until close" => UpstreamReply.Raw($"{Head}\r\nno", close: true),
-                _ => UpstreamReply.Raw($"{Head}Content-Length: 0\r\n\r\n"),
-            }, SideBySide.Get("/"), h => h.Credentials = Right());
-        Assert.StartsWith("HTTP/1.1 200", run.Program, StringComparison.Ordinal);
-        Assert.Equal(2, run.Requests.Count);
-        if (how is "chunked" or "nothing")
+        foreach (string fields in new[] { "WWW-Authenticate: Digest realm=\"r\", nonce=\"n\", qop=\"auth\"\r\n", "WWW-Authenticate: Basic realm=\"r\"\r\n" })
         {
-            Assert.All(run.Requests, r => Assert.Equal(1, r.Connection));
+            string head = $"HTTP/1.1 401 Unauthorized\r\n{fields}";
+            SideBySideRun run = await AgreeAsync(() => r => r.Header("Authorization") is not null
+                ? Asks(fields)(r)
+                : how switch
+                {
+                    "close" => UpstreamReply.Raw($"{head}Connection: close\r\nContent-Length: 2\r\n\r\nno", close: true),
+                    "chunked" => UpstreamReply.Raw($"{head}Transfer-Encoding: chunked\r\n\r\n2\r\nno\r\n0\r\n\r\n"),
+                    "pieces" => UpstreamReply.InPieces(30, $"{head}Content-Length: 6\r\n\r\nno", ", ", "no"),
+                    "long" => UpstreamReply.Raw($"{head}Content-Length: 3000000\r\n\r\n{new string('x', 3_000_000)}"),
+                    "until close" => UpstreamReply.Raw($"{head}\r\nno", close: true),
+                    _ => UpstreamReply.Raw($"{head}Content-Length: 0\r\n\r\n"),
+                }, SideBySide.Get("/"), h => (h.Credentials, h.MaxConnectionsPerServer) = (Right(), 1));
+            Assert.StartsWith("HTTP/1.1 200", run.Program, StringComparison.Ordinal);
+            Assert.Equal(2, run.Requests.Count);
+            if (how is "chunked" or "nothing")
+            {
+                Assert.All(run.Requests, r => Assert.Equal(1, r.Connection));
+            }
         }
     }
 
