@@ -3932,9 +3932,11 @@ utls_idle:
 ;   as the socket takes it now; then the engine wiped and the block freed (its keys are secrets),
 ;   upx.tls cleared. (C5) Every layer so, from the top down: each one's goodbye goes through those below it.
 ;   In: rdi = conn (upx.tls set, its socket still open). Clobbers the caller-saved registers.
-;   Keeps rbx, rbp, r12-r15.
+;   Keeps rbx, rbp, r12-r15. (C5: ha_up_tls_free to uh2.asm, whose connection says it before its FIN.)
 ; -----------------------------------------------------------------------------
+global ha_up_tls_free:function hidden
 align 16
+ha_up_tls_free:
 utls_free:
     push    rbx
     push    r12

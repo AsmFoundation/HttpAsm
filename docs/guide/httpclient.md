@@ -220,6 +220,9 @@ other differences: [Content codings](httpclient-moving.md#content-codings).
   ends the content only until the answer is there.
   - Footgun: over HTTP/1.1 nobody looks for the answer before the content's end, as with .NET's handler. A server that answers early,
     or closes, is heard with the content's next write.
+- **What was sent arrives, though the answer came first.** Over HTTP/2 and HTTP/3 a server may answer before it has read a content. The connection stays
+  until the server has all of it. A `Dispose` right behind such an answer waits for that, five seconds at the most. (.NET's handler closes the
+  connection, and the server may lose what it had not read yet.)
 - **A content may be asked for the same again:** after a redirect or a challenge, and where a server over HTTP/2 or HTTP/3 says that it did
   nothing with a request whose content had begun to leave. Servers do when they retire a connection (`GOAWAY`) or have too much to do. The request goes again
   then, three times at the most, whatever its method, and its `SerializeToStreamAsync` is called once more, as by .NET's handler.

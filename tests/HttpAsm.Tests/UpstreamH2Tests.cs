@@ -5953,6 +5953,9 @@ internal sealed class RawH2Origin : IDisposable
     /// <summary>Asserts that no serving thread failed (an assertion of the origin's included).</summary>
     public void AssertNoFailures() => Assert.True(failures.IsEmpty, string.Join("\n", failures));
 
+    /// <summary>Whether a serving thread failed: a test that waits for what the others do can stop waiting then, and <see cref="AssertNoFailures"/> says why.</summary>
+    public bool Failed => !failures.IsEmpty;
+
     /// <summary>(C4c) Stops listening, the connections there are left as they are: a connect to the port is refused from here
     /// on.</summary>
     public void Refuse() => listener.Stop();
@@ -6474,6 +6477,23 @@ internal sealed class H2Peer : IDisposable
     /// <returns>The frame.</returns>
     /// <exception cref="IOException">The client closed first, or a field block of its did not decode.</exception>
     public H2Frame NextFrame() => ReadFrame() ?? throw new IOException("The client closed before a frame came.");
+
+    /// <summary>(M5's client, C5) Reads frames until they brought so many octets of content, and keeps them for the next read, in order: room for as much of the client's output, and for no more.</summary>
+    /// <param name="octets">How many.</param>
+    /// <returns>How many they brought: so many, and what else the last of them had.</returns>
+    /// <exception cref="IOException">The client closed before so many came.</exception>
+    public int ReadAhead(int octets)
+    {
+        int come = 0;
+        while (come < octets)
+        {
+            H2Frame frame = ReadRaw() ?? throw new IOException("The client closed before so much content came.");
+            kept.Enqueue(frame);
+            come += frame.Type == Data ? frame.Payload.Length : 0;
+        }
+
+        return come;
+    }
 
     /// <summary>Reads frames until one of this type comes (the others kept for later reads, in order).</summary>
     /// <param name="type">The type.</param>

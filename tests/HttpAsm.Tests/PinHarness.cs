@@ -322,6 +322,9 @@ internal sealed class SessionOrigin
 /// <summary>The library's own sockets, which only this process's descriptors show.</summary>
 internal static unsafe class OwnSocket
 {
+    /// <summary>SIOCOUTQNSD of linux/sockios.h.</summary>
+    private const nuint OutputNotSent = 0x894B;
+
     /// <summary>Ends the sending side of the library's end of a connection: it goes on looking open to a read, and the next write fails at once, with
     /// nothing written. No server can bring that about at a moment of a test's choosing.</summary>
     /// <param name="port">The port it is bound to: the origin's peer.</param>
@@ -329,20 +332,51 @@ internal static unsafe class OwnSocket
     /// <exception cref="InvalidOperationException">No socket of this process has both, or it could not be shut down.</exception>
     public static void EndWriting(int port, int origin)
     {
+        if (Native.ShutdownSocket(To(origin, port), 1) != 0)
+        {
+            throw new InvalidOperationException($"the socket from port {port} to {origin} could not be shut down");
+        }
+    }
+
+    /// <summary>Has the library's end of a connection keep as little for its peer as the kernel allows, some KiB (SO_SNDBUF), where one on loopback keeps up to 4 MiB: a test fills it with a few writes, and one long record finds no room in it.</summary>
+    /// <param name="socket">The descriptor (<see cref="To"/>).</param>
+    /// <exception cref="InvalidOperationException">The kernel refused.</exception>
+    public static void Narrow(int socket)
+    {
+        if (Native.SetSocketOption(socket, 1, 7, 1, sizeof(int)) != 0)      // SOL_SOCKET, SO_SNDBUF: the least there is
+        {
+            throw new InvalidOperationException("the socket's buffer could not be set");
+        }
+    }
+
+    /// <summary>What a socket has that its peer's window has no room for: more than 0, and only what its own buffer has left goes in still.</summary>
+    /// <param name="socket">The descriptor.</param>
+    /// <returns>The octets.</returns>
+    /// <exception cref="InvalidOperationException">The kernel does not say.</exception>
+    public static int NotSent(int socket) =>
+        Native.SocketQueue(socket, OutputNotSent, out int octets) == 0 ? octets : throw new InvalidOperationException("the kernel does not say what waits");
+
+    /// <summary>The library's end of a connection to an origin of this process.</summary>
+    /// <param name="origin">The port it is connected to.</param>
+    /// <param name="port">The port it is bound to; 0: any, for an origin that has one connection.</param>
+    /// <returns>Its descriptor, the library's: not to be closed.</returns>
+    /// <exception cref="InvalidOperationException">No socket of this process is that.</exception>
+    public static int To(int origin, int port = 0)
+    {
         byte* address = stackalloc byte[128];                               // sockaddr_storage
         foreach (string entry in Directory.EnumerateFileSystemEntries("/proc/self/fd"))
         {
             int fd = int.Parse(Path.GetFileName(entry), System.Globalization.CultureInfo.InvariantCulture);
             int length = 128;
-            if (Native.SocketName(fd, address, ref length) != 0 || *(ushort*)address != 2 || ((address[2] << 8) | address[3]) != port)
+            if (Native.SocketName(fd, address, ref length) != 0 || *(ushort*)address != 2 || (port != 0 && ((address[2] << 8) | address[3]) != port))
             {
                 continue;                                                   // (2: AF_INET)
             }
 
             length = 128;
-            if (Native.PeerName(fd, address, ref length) == 0 && ((address[2] << 8) | address[3]) == origin && Native.ShutdownSocket(fd, 1) == 0)
+            if (Native.PeerName(fd, address, ref length) == 0 && ((address[2] << 8) | address[3]) == origin)
             {
-                return;
+                return fd;
             }
         }
 

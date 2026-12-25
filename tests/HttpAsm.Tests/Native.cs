@@ -3920,6 +3920,14 @@ internal static unsafe partial class Native
     [LibraryImport(Libc, EntryPoint = "setsockopt", SetLastError = true)]
     internal static partial int SetSocketOption(int fd, int level, int name, in int value, int length);
 
+    /// <summary>int ioctl(int fd, unsigned long request, int *octets) - (M5's client, C5) what one of a TCP socket's queues holds.</summary>
+    /// <param name="fd">The socket.</param>
+    /// <param name="request">SIOC*Q*.</param>
+    /// <param name="octets">Receives the octets.</param>
+    /// <returns>0, or -1 with errno set.</returns>
+    [LibraryImport(Libc, EntryPoint = "ioctl", SetLastError = true)]
+    internal static partial int SocketQueue(int fd, nuint request, out int octets);
+
     /// <summary>int getsockname(int fd, struct sockaddr *addr, socklen_t *addrlen): what a socket is bound to.</summary>
     /// <param name="fd">The socket.</param>
     /// <param name="address">Receives the address (a sockaddr_storage's 128 octets hold any).</param>

@@ -2570,7 +2570,8 @@ uh3_state:
 ; -----------------------------------------------------------------------------
 ; uh3_acked: the server acknowledged a stream's first b octets (ACKED; EF_FIN: the FIN too, our side done). An open
 ;   request's window runs from now while some are still to go - the server is taking its content, as an HTTP/2 WINDOW_UPDATE
-;   says -, and (C4b) an upload's pieces among them go back to their caller; a lingering stream's block goes once all are.
+;   says -, and (C4b) an upload's pieces among them go back to their caller; a lingering stream's block goes once all are, (C5) and
+;   each acknowledgment of one is counted: the window of a connection with no stream open begins anew with it (uh2_timer).
 ;   In: rbx, r12, r15 = the event; called with rsp 16-aligned. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
@@ -2591,10 +2592,12 @@ uh3_acked:
     mov     [rcx], rdi                      ; off the lingering list
     mov     rdi, rax
     call    uh3_give
+.lingering:
+    inc     qword [r12 + uh2.left]
     jmp     .out
 .more:
     test    rdx, rdx
-    jz      .out
+    jz      .lingering
     mov     rdi, rdx
     call    ha_uh2_touch                    ; (keeps rdi, not rdx)
     mov     rdx, rdi

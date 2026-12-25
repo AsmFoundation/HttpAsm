@@ -691,7 +691,8 @@ uh2_leave_slot:
 ; uh2_retire: a connection that should take no new request (its lifetime passed) leaves its slot and is CLOSING: what
 ;   it carries finishes there (its queue still starts), and it closes once it carries nothing (uh2_settle) - at once
 ;   here when it carries nothing already and is not inside its own turn. (C4c) One side of a race stays while requests
-;   wait on the other: whichever opens takes them, and the other closes then (ha_race_opened, ha_race_failed).
+;   wait on the other: whichever opens takes them, and the other closes then (ha_race_opened, ha_race_failed). (C5) One whose last
+;   request's content is on its way still closes behind that (uh2_settle), or by the timer that it has.
 ;   In: rdi = conn. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 align 16
@@ -709,6 +710,8 @@ uh2_retire:
     jne     .out
     cmp     qword [r12 + uh2.queue], 0
     jne     .out
+    call    uh2_lingers
+    jnz     .out
     mov     rax, [r12 + uh2.rival]
     test    rax, rax
     jz      .close
@@ -716,6 +719,9 @@ uh2_retire:
     cmp     qword [rax + uh2.queue], 0
     jne     .out                            ; (C4c) the race goes on for the other side's requests: this one may win them
 .close:
+    call    uh2_parts
+    test    eax, eax
+    jnz     .out                            ; (C5) it closes in stages
     mov     rdi, rbx
     call    ha_up_close
 .out:
@@ -995,7 +1001,8 @@ ha_uh2_downgrade:
 ;   for only while output waits and the server may send nothing -; (C4d) the first time, requests its server's stream limit left
 ;   waiting go to other connections, where the upstream may have more (uh2_spread); then a connection that may take no new
 ;   stream (GOAWAY, CLOSING,
-;   the worker stopping) and carries nothing closes - a request waiting on the pool may take its room - and any other
+;   the worker stopping) and carries nothing closes - a request waiting on the pool may take its room -, (C5) in stages where the end of a
+;   content may be on its way (uh2_parts), and any other
 ;   gets its timer (uh2_timer) and the events its state waits for (ha_set_interest). A failure on the way - no memory
 ;   for output, a send that failed - fails the connection (ha_uh2_fail, UF_NONE).
 ;   In: rbx = conn (open: every caller settles one - ha_uh2_take's from its slot, which a closed one has left; the
@@ -1037,10 +1044,18 @@ uh2_settle:
     cmp     qword [r12 + uh2.queue], 0
     jne     .timer
     test    dword [r12 + uh2.flags], UH2F_GOAWAY | UH2F_CLOSING
-    jnz     .finish
+    jnz     .last
     mov     rax, [rbx + conn.worker]
     cmp     dword [rax + worker.stopping], 0
-    jne     .finish
+    je      .timer
+.last:
+    call    uh2_lingers                     ; (C5) its last request's content may be on its way still: it closes behind that, or by its timer. (A
+    jnz     .timer                          ; stop too waits for it, within its grace)
+    call    uh2_parts
+    test    eax, eax
+    jz      .finish
+    xor     eax, eax                        ; (its timer and its events are set)
+    jmp     .out
 .timer:
     call    uh2_timer
     mov     rdi, rbx
@@ -1075,6 +1090,126 @@ uh2_settle:
 .out:
     pop     r13
     ret
+
+; -----------------------------------------------------------------------------
+; uh2_lingers: (C5) whether a content is on its way still on a connection that has no stream open: its answer came first, and a client goes on
+;   sending what its server did not stop (RFC 9114 4.1; RFC 9113 8.1 has the server ask for the end). An HTTP/2 stream is over once its last
+;   frame lies in the output, up to UH2_OUTPUT_HIGH octets before the socket has it, or in a record sealed for a full one: whoever closes the
+;   connection then cuts a request short that both sides hold for sent. HTTP/3's goes until its last octet is acknowledged (uh3.lingering).
+;   (HTTP/2's look is whether anything waits for the socket, a PING's ACK among it: the window that this gives begins anew only as octets leave.)
+;   In: rbx = conn, r12 = uh2. Out: ZF clear: it is. A leaf: clobbers rcx.
+; -----------------------------------------------------------------------------
+align 16
+uh2_lingers:
+    test    dword [r12 + uh2.flags], UH2F_H3
+    jnz     .h3
+    test    dword [r12 + uh2.flags], UH2F_TLS_OUT
+    jnz     .out
+    mov     rcx, [rbx + conn.wlen]
+    cmp     rcx, [rbx + conn.wsent]
+.out:
+    ret
+.h3:
+    cmp     qword [r12 + uh3.lingering], 0
+    ret
+
+; -----------------------------------------------------------------------------
+; uh2_content_ended: (C5) a request's content ends where the output does now (uh2.content_end). In: rbx = conn, r12 = uh2. Clobbers rax.
+; -----------------------------------------------------------------------------
+align 16
+uh2_content_ended:
+    mov     rax, [rbx + conn.wlen]
+    sub     rax, [rbx + conn.wsent]
+    add     rax, [r12 + uh2.left]
+    mov     [r12 + uh2.content_end], rax
+    ret
+
+; -----------------------------------------------------------------------------
+; uh2_parts: (C5) a connection that carries nothing more is to close. Where the end of a request's content may still be on its way, its answer having
+;   come first, it closes in stages, as RFC 9112 9.6 has a server do it: our side now - TLS's close_notify, FIN -, and the rest once the server
+;   closed its own (uh2_read) or takes nothing more (ha_uh2_expire). Closed at once, the kernel would send on by itself, but answer the next frame of
+;   the server's with a reset, or one that lies here unread, and drop what the server does not have yet, up to 4 MiB: and a server that reads a content says
+;   WINDOW_UPDATE all the while.
+;   What is on its way the kernel knows (uh2_on_the_way), and uh2.content_end where the last content ended. What was written behind it is counted
+;   without TLS's own octets, so over TLS a few of those may pass for content: such a connection waits for its server's close, and loses nothing.
+;   HTTP/3's contents were acknowledged before it comes here (uh2_lingers).
+;   (Mutation testing: without the look at the output nothing ends otherwise, for the next event's write would fail behind the FIN and end the
+;   connection. It stays all the same: TLS's state would be gone while frames still wait, and only the FIN would keep those from leaving in the clear.)
+;   In: rbx = conn (US_H2, no stream open, nothing queued), r12 = uh2; called with rsp 16-aligned. Out: eax = 1: it closes in stages, its timer and its
+;   events set; 0: the caller closes it. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+uh2_parts:
+    test    dword [r12 + uh2.flags], UH2F_PARTED
+    jnz     .does                           ; (each of its turns comes by here)
+    cmp     qword [r12 + uh2.content_end], 0
+    je      .no                             ; (HTTP/3's always)
+    call    uh2_lingers
+    jnz     .no                             ; the time for that is over, and the output has some of it still
+    call    uh2_on_the_way
+    mov     rcx, [r12 + uh2.left]
+    sub     rcx, [r12 + uh2.content_end]
+    cmp     rcx, rax
+    jae     .no                             ; whatever is on its way came behind the content
+    sub     rsp, 8                          ; aligned for the calls
+    cmp     qword [rbx + UPX + upx.tls], 0
+    je      .fin
+    mov     rdi, rbx
+    call    ha_up_tls_free
+.fin:
+    mov     edi, [rbx + conn.fd]
+    mov     esi, SHUT_WR
+    mov     eax, SYS_shutdown
+    syscall                                 ; (where the server reset it this fails, and its event says so)
+    or      dword [r12 + uh2.flags], UH2F_PARTED | UH2F_CLOSING
+    mov     rdi, rbx
+    call    uh2_leave_slot                  ; (its keep-alive may have ended it: no request comes here any more)
+    call    uh2_on_the_way
+    mov     rdx, [rbx + conn.worker]
+    mov     rdx, [rdx + worker.now_ms]
+    call    uh2_parted_window
+    mov     rdi, rbx
+    call    ha_set_interest                 ; (no room is waited for any more: the socket has it, and would wake the worker over and over)
+    add     rsp, 8
+.does:
+    mov     eax, 1
+    ret
+.no:
+    xor     eax, eax
+    ret
+
+; -----------------------------------------------------------------------------
+; uh2_on_the_way: (C5) the octets that the socket has and the server's kernel has not acknowledged, TLS's own and our FIN among them; 0 too where the kernel
+;   does not say. In: rbx = conn (over TCP). Out: rax. Clobbers rcx, rdx, rsi, rdi, r11.
+; -----------------------------------------------------------------------------
+align 16
+uh2_on_the_way:
+    push    0                               ; the answer, an int
+    mov     edi, [rbx + conn.fd]
+    mov     esi, SIOCOUTQ
+    mov     rdx, rsp
+    mov     eax, SYS_ioctl
+    syscall
+    pop     rax
+    ret
+
+; -----------------------------------------------------------------------------
+; uh2_parted_window: (C5) a connection that closes in stages has its window from now, which is uh2_timer's for a content on its way (the keep-alive,
+;   UH2_LINGER_LEAST at the least): for the server to take more, and once it has all, to read it and close. The next look comes sooner (ha_uh2_expire).
+;   In: rbx = conn, r12 = uh2, rax = what is on its way, rdx = now; called with rsp 16-aligned. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+uh2_parted_window:
+    mov     [r12 + uh2.lingered], rax
+    mov     eax, [r12 + uh2.keep_ms]
+    mov     ecx, UH2_LINGER_LEAST
+    cmp     eax, ecx
+    cmovb   eax, ecx
+    add     rax, rdx
+    mov     [r12 + uh2.idle_due], rax
+    lea     rsi, [rdx + UH2_PARTED_LOOK]
+    mov     rdi, rbx
+    jmp     ha_up_heap_set                  ; (a tail call)
 
 ; -----------------------------------------------------------------------------
 ; uh2_ready: (C4h) the plain reads that this turn brought octets for (UH2S_READY) are answered, each with all that came for it: the
@@ -1186,6 +1321,9 @@ uh2_spread:
 ;   last octets heard. It turns "never" into that moment (a response window's kind: its expiry judges only windows
 ;   that ended), and goes before the keep-alive's end, which stays as it was set (uh2.idle_due): pings never keep
 ;   an unused connection open. Without pings every path below is as before, one compare more.
+;   (C5) A connection whose last request was answered while its content went still (uh2_lingers) is not idle. Its window is the keep-alive,
+;   UH2_LINGER_LEAST at the least, and no lifetime ends it sooner; it begins anew whenever some of the content went (uh2.left: to the socket, or
+;   over HTTP/3 acknowledged), and as the last of it did the keep-alive proper begins. A server that takes nothing more is left at its end.
 ;   In: rbx = conn, r12 = uh2. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 align 16
@@ -1236,12 +1374,25 @@ uh2_timer:
     jne     .response                       ; a window runs
     cmp     dword [r12 + uh2.active], 0
     jne     .no_timer                       ; (step 2) every open stream waits on its caller
+    xor     r10d, r10d                      ; (C5) how far a content behind its answer has come, or 0: none is on its way
+    call    uh2_lingers
+    jz      .come
+    mov     r10, [r12 + uh2.left]
+    inc     r10
+.come:
+    cmp     r10, [r12 + uh2.lingered]
+    je      .as_it_was
+    mov     [r12 + uh2.lingered], r10
+    and     eax, ~UH2F_IDLE_TIMER           ; it went on, or is there: the window begins now
+.as_it_was:
     test    eax, UH2F_IDLE_TIMER
     jnz     .idle                           ; the keep-alive runs already: its end as it was set
     and     eax, ~(UH2F_RESPONSE_TIMER | UH2F_NO_TIMER)
     or      eax, UH2F_IDLE_TIMER
     mov     [r12 + uh2.flags], eax
     mov     esi, [r12 + uh2.keep_ms]
+    test    r10, r10
+    jnz     .lingers
     mov     ecx, [r8 + upstream.lifetime_ms]
     test    ecx, ecx
     jz      .set
@@ -1251,6 +1402,11 @@ uh2_timer:
     jle     .now
     cmp     rsi, rcx
     cmova   rsi, rcx
+    jmp     .set
+.lingers:
+    mov     ecx, UH2_LINGER_LEAST
+    cmp     esi, ecx
+    cmovb   esi, ecx
     jmp     .set
 .now:
     xor     esi, esi
@@ -2322,6 +2478,7 @@ uh2_send_data:
     mov     r8d, [r13 + usend.h2_id]
     call    uh2_header
     add     qword [rbx + conn.wlen], H2_FRAME_HEADER
+    call    uh2_content_ended
     or      dword [r13 + usend.h2_flags], UH2S_ENDED_LOCAL
     lock or dword [r13 + usend.stream], UST_SENT
     jmp     .frame                          ; (it finds the piece in frames whole: back, the last)
@@ -2395,6 +2552,10 @@ uh2_send_data:
     sub     [r12 + uh2.send_window], r14
     lea     rax, [r14 + H2_FRAME_HEADER]
     add     [rbx + conn.wlen], rax
+    test    r15d, r15d
+    jz      .moves
+    call    uh2_content_ended
+.moves:
     ; (C5) It moves, so its response window runs from now. The server need not say that it takes a content: one that opened its windows wide
     ; at once sends nothing before its answer, and without this the content had one window for all of its way, after which the whole
     ; connection passed for silent. (A server that stops reading fills the socket, then the output: .held, and the window ends.)
@@ -2615,7 +2776,8 @@ ha_uh2_event:
 ;   the connection (ha_uh2_fail, UF_NONE: what it carried fails, or goes again where it may). (Step 4) Over TLS the
 ;   input is plaintext from the records (utls_recv: a ticket or a key update taken on the way, what the engine owes
 ;   for them sent as far as the socket takes it); the server's close_notify, or a FIN without it, is the end of the
-;   stream, and a TLS failure fails the connection with its code (our alert sent first).
+;   stream, and a TLS failure fails the connection with its code (our alert sent first). (C5) What comes over a connection that
+;   closes in stages is read and discarded, records as they are: the end of the stream is all that is waited for.
 ;   In: rbx = conn, r12 = uh2. Out: eax = 0 (read to EAGAIN, or as often as a turn may), 1 (closed).
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -2665,6 +2827,8 @@ uh2_read:
     mov     eax, 1
     jmp     .out
 .octets:
+    test    dword [r12 + uh2.flags], UH2F_PARTED
+    jnz     .recv
     add     [rbx + conn.rlen], rax
     mov     rax, [rbx + conn.worker]
     mov     rax, [rax + worker.now_ms]
@@ -4933,6 +5097,8 @@ uh2_beside:
 ;     says: uh2_end), and each queued request whose window ended fails -ETIMEDOUT; the connection and the rest go on,
 ;     the turn settled (the resets out, the next window's timer). BUSY meanwhile: a done() that sends to this member
 ;     only joins the queue, as inside any turn.
+;   (C5) A connection that closes in stages is only looked after: it goes once its window passed without the server's taking anything more
+;   (uh2_parted_window). Everything there, the server still has that time to read it and to close, but not from a worker that stops.
 ;   In: rdi = conn (US_H2). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_uh2_expire:function hidden (ha_uh2_expire.end - ha_uh2_expire)
@@ -4947,6 +5113,8 @@ ha_uh2_expire:
     mov     r12, [rbx + UPX + upx.h2]
     mov     rax, [rbx + conn.worker]
     mov     r13, [rax + worker.now_ms]      ; now
+    test    dword [r12 + uh2.flags], UH2F_PARTED
+    jnz     .parted
     ; (C3c) The keep-alive ping, before anything the timer may have come for: an overdue ACK ends the connection
     ; whatever else ended with it.
     mov     rax, [rbx + UPX + upx.pool]
@@ -4987,11 +5155,40 @@ ha_uh2_expire:
     jz      .window
     cmp     [r12 + uh2.idle_due], r13
     ja      .settle                         ; (C3c) a ping's timer before the keep-alive's end: it runs on
+    call    uh2_parts
+    test    eax, eax
+    jnz     .out                            ; (C5) it closes in stages
     mov     r13, [rbx + UPX + upx.pool]
     mov     rdi, rbx
     call    ha_up_close
     mov     rdi, r13
     call    ha_up_pool_kick
+    jmp     .out
+.parted:
+    call    uh2_on_the_way
+    test    rax, rax
+    jnz     .some
+    mov     rcx, [rbx + conn.worker]
+    cmp     dword [rcx + worker.stopping], 0
+    jne     .gone
+.some:
+    cmp     rax, [r12 + uh2.lingered]
+    jne     .took
+    cmp     [r12 + uh2.idle_due], r13
+    jbe     .gone
+    lea     rsi, [r13 + UH2_PARTED_LOOK]
+    mov     rdi, rbx
+    call    ha_up_heap_set
+    jmp     .out
+.took:
+    mov     rdx, r13
+    call    uh2_parted_window
+    jmp     .out
+.gone:
+    mov     rdi, rbx
+    mov     esi, -ECONNRESET                ; (nobody hears it)
+    mov     edx, UF_NONE
+    call    ha_uh2_fail
     jmp     .out
 .window:
     ; (r13: now, read above)

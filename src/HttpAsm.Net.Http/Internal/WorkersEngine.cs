@@ -1573,7 +1573,8 @@ internal sealed partial class WorkersEngine : IClientEngine
 
     /// <inheritdoc/>
     /// <remarks>It returns at once, however much is under way: the idle connections are closing by then, by workers that were woken for it. With nothing under way the engine has ended when it returns, its threads and its connections with it.
-    /// Safe beside requests and other disposals on other threads, and inside a content's or the credentials' own code.</remarks>
+    /// Safe beside requests and other disposals on other threads, and inside a content's or the credentials' own code. One thing it waits for, five seconds at the most: a content whose answer came before its end, and which the server
+    /// has not taken yet - its program holds it for sent.</remarks>
     public void Dispose()
     {
         Volatile.Write(ref _disposer, Environment.CurrentManagedThreadId);
@@ -1592,7 +1593,7 @@ internal sealed partial class WorkersEngine : IClientEngine
 
     /// <summary>
     /// (C5) The engine's end: the workers stop, the server and what is left of the upstreams go, and TLS's set-up, which those read, last. Called when nobody holds the engine any more, or when nobody can reach it: so nothing is under way, and
-    /// the stop, which would give a request five seconds to finish, has none to wait for. A second call does nothing.
+    /// the stop, which would give a request five seconds to finish, has none to wait for - but the end of a content whose answer came first. A second call does nothing.
     /// </summary>
     /// <remarks>Footgun: never on a worker's thread, which the stop joins.</remarks>
     private void End()

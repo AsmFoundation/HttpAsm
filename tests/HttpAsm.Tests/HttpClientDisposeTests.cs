@@ -1008,6 +1008,61 @@ public sealed class HttpClientDisposeTests
         Assert.True(clock.ElapsedMilliseconds < AtOnce, $"the disposal and the engine's end took {clock.ElapsedMilliseconds} ms");
     }
 
+    /// <summary>
+    /// A content whose answer came before its end is with its server all the same, though its program disposes the client right behind the answer: it was sent, as far as the program knows. This server answers first, reads nothing more until the disposal has
+    /// begun, and says WINDOW_UPDATE all the while it reads. (From .NET's handler, which closes the connection, it gets what it had read by then; from ours too until 2026-12-25.) A request before this one opened the windows, so the content goes at once,
+    /// and most of it lies in the client's socket as the answer comes.
+    /// </summary>
+    /// <param name="ours">Our handler, or .NET's.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DeliversAContentThatWasAnsweredEarly(bool ours)
+    {
+        Platform.RequireLinuxX64();
+        byte[] octets = UpstreamH2Tests.Pattern(1_000_000), heard = [];
+        using var disposes = new ManualResetEventSlim();
+        using var over = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake((4, 0x7FFFFFFF));                                // SETTINGS_INITIAL_WINDOW_SIZE
+            peer.SendU32(H2Peer.WindowUpdate, 0, 0x7FFFFFFFu - 65535);
+            peer.Respond(peer.Next().Stream, 200, "first"u8.ToArray());
+            int stream = peer.ExpectFrame(H2Peer.Headers).Stream;
+            Pause.AtLeast(200);                                             // (whichever client it is has given its socket everything by then)
+            peer.SendHeaders(stream, endStream: true, (":status", "202"));
+            Assert.True(disposes.Wait(20_000), "nobody disposed the client");
+            Pause.AtLeast(100);
+            heard = peer.Next().Body;                                       // (it throws where the connection ends before the content)
+            peer.WaitForClose();
+            over.Set();
+        }, receiveBuffer: 65_536);
+        using (HttpClient client = SideBySide.Client(ours ? SideBySideHandler.Workers : SideBySideHandler.DotNet))
+        {
+            using var first = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{origin.Port}/") { Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionExact };
+            using HttpResponseMessage opened = await client.SendAsync(first, Ends);
+            Assert.Equal("first", await opened.Content.ReadAsStringAsync(Ends));
+            using var request = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{origin.Port}/")
+            {
+                Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionExact, Content = new ByteArrayContent(octets),
+            };
+            using HttpResponseMessage response = await client.SendAsync(request, Ends);
+            Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+            disposes.Set();
+        }
+
+        Until(() => over.IsSet || origin.Failed, "the server heard no end");
+        if (!ours)
+        {
+            Assert.True(origin.Failed, "the server had all of it");
+            return;
+        }
+
+        origin.AssertNoFailures();
+        Assert.Equal(UpstreamH2Tests.Digest(octets), UpstreamH2Tests.Digest(heard));
+    }
+
     // ------------------------------------------------------------------------------------------------- how often
 
     /// <summary>

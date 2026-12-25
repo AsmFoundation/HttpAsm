@@ -178,6 +178,16 @@ What no server processed may go again whatever its method, and the library sends
 or a stream used them up. Of a burst to a server that ends each connection after a number of requests, as nginx does after a thousand, every request that still waited after five seconds failed with the connection; and one that its server
 refused after holding it that long was asked for once, where it is asked for up to four times. The time counts from the first attempt now, and a server's word that it processed nothing is counted, not timed. In `HttpAsmHandler` and the C ABI. Not released yet.
 
+### Fixed: connections that closed in the middle of a request's content (2026-12-25)
+
+A server may answer before it has read all of a request's content, and over HTTP/2 and HTTP/3 what the library has taken goes on to it. But from the answer on the connection counted as idle: at the end of its keep-alive or of its lifetime, or behind a
+`GOAWAY`, it closed with the rest unsent, up to 1 MiB over HTTP/2 and as much as the server's window held back over HTTP/3. A server that answers first and reads on never had the request whole. The connection stays now until the content is with the
+server. One that takes nothing more of it is left after five seconds.
+
+What lay in the socket by then was lost as well, up to 4 MiB: the kernel answers what comes for a closed socket with a reset and drops what it still has to send, and a server says `WINDOW_UPDATE` while it reads. Such a connection closes in stages now: the
+library's side first, the rest once the server has closed its own. So a content whose answer came first also arrives where the program disposes the handler, releases the upstream or stops the server right behind that answer; the disposal and the stop wait
+for it, five seconds at the most. Not released yet.
+
 ### Fixed: answers, contents and connections that the `HttpClient` handler lost (2026-12-25)
 
 - **An answer that comes before the request's content has ended is kept.** Over HTTP/2 and HTTP/3 a server may answer whole and want no more of the content; Kestrel does wherever a handler returns without having read its request.

@@ -8987,7 +8987,8 @@ typedef struct httpasm_xdp_stats {
 int httpasm_server_xdp_stats(const httpasm_server *server, httpasm_xdp_stats *stats);
 
 /* Stops accepting, lets exchanges in flight finish for up to 5 seconds (deferred ones too, even
- * when their client is gone), closes every connection, and returns when every worker has
+ * when their client is gone; (M5's client, C5) and an upstream's requests, to the end of a content
+ * whose answer came first), closes every connection, and returns when every worker has
  * exited. A deferred exchange may still be answered after that (its answer is dropped, freed by
  * the next start or by httpasm_server_destroy). The server may be started again.
  * The listeners stop listening at once (shut before they are closed), even where another process

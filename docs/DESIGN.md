@@ -13810,6 +13810,19 @@ C5 changed in the two clients, and looked for what no test asked. Each finding i
     (`MaxConnectionFailureRetries`): without it one request that ends its connection each time would end one after the other.
   - *Shown by* eleven tests of the library's, whose windows are 60 to 600 ms, and by one of the handler's over its five seconds, .NET's beside it. Each rule taken away by itself: twelve mutants, all caught. (Three had lived at first: the window
     that begins with every stream, the one that a refused dial begins anew, and the one that began while a request waited and then lost its stream.)
+- **A connection with no stream open may have a content on its way.** A client goes on sending what its server did not stop (RFC 9114 4.1; RFC 9113 8.1 has the server ask), and the engine takes a request for over once its answer is there and its content is
+  taken. The rest of it lies then in QUIC's send buffers until it is acknowledged, or in HTTP/2's output, 1 MiB at the most, until the socket has room. Three places closed on it, for they asked for open streams alone: the keep-alive's timer, the turn's
+  end behind a GOAWAY or a lifetime (`uh2_settle`), and the next request that finds the lifetime over (`uh2_retire`). They ask `uh2_lingers` now.
+  - *How long it stays:* for as long as something goes. The window is the keep-alive's, but five seconds at the least (`UH2_LINGER_LEAST`), for a loss needs some round trips; each octet that leaves over HTTP/2, each acknowledgment over HTTP/3, begins it
+    anew, and behind the last one the keep-alive proper begins. What the server says meanwhile begins nothing: one that pings and reads nothing is left.
+  - *What the socket has is not with the server yet* (`uh2_parts`). `strace` showed it, where a test's server said PING while it read: the client had written everything, said close_notify and closed, and the server got 1.3 MB of 5.4. Linux answers
+    what comes for a closed socket, or lies in it unread, with a reset, and drops up to 4 MiB that it still had to send; and a server that reads a content says WINDOW_UPDATE all the while. So the connection closes in stages, as RFC 9112 9.6 has a server
+    do it: FIN behind the content, what comes read and discarded, the close once the server closed. Only where some of a content may be on its way: the kernel says how much is unacknowledged (`SIOCOUTQ`), and `uh2.content_end` where in the output the
+    last content ended. All other connections close as they did, for one comparison, or one system call where a request of theirs had a content.
+  - *When it stops waiting:* nothing tells that the server's kernel has all, so a look every 250 ms does. The window is the one above, begun anew while less is on its way than at the last look. With everything there the server still has that long to read
+    it and close, for a reset then would end many a server's reading too; a worker that stops does not wait for that. A stop does wait for the content itself, within its grace, and so does the handler's disposal.
+  - *What is not mended by it:* a content that its caller is still writing when the answer ends is cut short with RST_STREAM(CANCEL) over HTTP/2, and reset over HTTP/3. .NET's handler goes on with it until the server says that it wants no more.
+  - *Shown by* `UpstreamLingerTests`, `HttpClientDisposeTests.DeliversAContentThatWasAnsweredEarly` and three of `UpstreamH3Tests`' own.
 
 
 **C5, the handler read again** (2026-12-25, 0a16a22c to 3a0ba049). Two readers who had written none of it: somebody who read `HttpAsm.Net.Http` from its first line to its last for what no test asks, and .NET's own tests of its
