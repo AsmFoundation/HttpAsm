@@ -33,6 +33,9 @@ public sealed unsafe class UpstreamH2UploadTests
     /// <summary>-ECANCELED: a cancel, or a piece no longer wanted.</summary>
     private const int Ecanceled = -125;
 
+    /// <summary>-EAGAIN: the server said that it did not process the request.</summary>
+    private const int Eagain = -11;
+
     /// <summary>-EMSGSIZE: an upload's pieces broke its length.</summary>
     private const int Emsgsize = -90;
 
@@ -615,13 +618,16 @@ public sealed unsafe class UpstreamH2UploadTests
     /// of its pieces went back - a piece given back is its caller's, and the body could not go again whole. Before any
     /// went back (the server's initial window 0: nothing of the piece could be framed) the upload goes again as a new
     /// stream and is answered, its body whole; once its pieces went back (the whole body in frames, then the refusal) it
-    /// fails with the refusal's code, with no second HEADERS.
+    /// ends -EAGAIN, with no second HEADERS: (C5) its caller may send it again, and hears so, by a GOAWAY that leaves the stream out as well.
+    /// Until 2026-12-25 the code told it, and of a GOAWAY's nobody could say whether the server had taken the request.
     /// </summary>
     /// <param name="pieceBack">A piece went back before the refusal.</param>
+    /// <param name="leftOut">The refusal is a GOAWAY whose last stream comes before this one.</param>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void SendsARefusedUploadAgainOnlyWhileNoPieceWentBack(bool pieceBack)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void SendsARefusedUploadAgainOnlyWhileNoPieceWentBack(bool pieceBack, bool leftOut)
     {
         Platform.RequireLinuxX64();
         byte[] body = Pattern(5000);
@@ -697,7 +703,15 @@ public sealed unsafe class UpstreamH2UploadTests
 
             firstIn.Set();
             Assert.True(refuseNow.Wait(10_000), "the test never let the origin refuse");
-            peer.SendU32(H2Peer.RstStream, stream, H2Peer.RefusedStream);
+            if (leftOut)
+            {
+                peer.SendGoAway(0, H2Peer.NoError);
+            }
+            else
+            {
+                peer.SendU32(H2Peer.RstStream, stream, H2Peer.RefusedStream);
+            }
+
             peer.WaitForClose();
         });
         using var streams = new StreamEngine(workers: 1);
@@ -725,7 +739,7 @@ public sealed unsafe class UpstreamH2UploadTests
                 call.WaitSent(2);                                   // both in frames whole: back, 0
                 refuseNow.Set();
                 call.WaitHead();
-                Assert.Equal(CodeError.Reset(H2Peer.RefusedStream), call.HeadError);
+                Assert.Equal(Eagain, call.HeadError);
                 Assert.Equal([(0, 0), (1, 0)], call.SentPieces);
                 Assert.Single(heads);
             }

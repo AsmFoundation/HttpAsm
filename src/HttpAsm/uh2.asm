@@ -3848,7 +3848,7 @@ uh2_priority:
 ;   break its contract. (C5) And one whose answer is held whole: a server that says of a request it answered that it did nothing
 ;   of it is wrong in one of the two, and .NET's handler does not send it again either.) It ends with the code, its reader
 ;   hearing it after what the stream holds (uh2_end). (C3b) Nor does an upload one of whose pieces went back to its caller
-;   (UST_PIECED): its body could not go again whole.
+;   (UST_PIECED): its body could not go again whole. (C5) It ends -EAGAIN: its caller may send it again, who may have the body still.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_rst:
@@ -3872,8 +3872,10 @@ uh2_rst:
     jne     .reset
     test    dword [r15 + usend.h2_flags], UH2S_FINAL
     jnz     .reset
+    mov     rdi, r15
+    mov     esi, -EAGAIN
     test    dword [r15 + usend.stream], UST_PIECED
-    jnz     .reset
+    jnz     .code_known
     mov     rdi, [rbx + UPX + upx.pool]
     mov     rsi, r15
     call    uh2_unserved
@@ -4199,7 +4201,7 @@ uh2_ping_send:
 ;   queue does (uh2_unserved, uh2_requeue); those at or below it finish here, and the connection closes when none is left
 ;   (uh2_settle). A later GOAWAY may only lower the last id. (C3a step 2, C5) A stream past it whose answer began - the
 ;   server answered what it says it did not process - is not sent again (uh2_rst's rule): it ends with
-;   the GOAWAY's code (uh2_end); (C3b) so does an upload one of whose pieces went back to its caller (UST_PIECED). (C5) With the code
+;   the GOAWAY's code (uh2_end); (C3b) nor is an upload one of whose pieces went back to its caller (UST_PIECED): (C5) it ends -EAGAIN. With the code
 ;   HTTP_1_1_REQUIRED nothing goes again: streams and queue end -HTTPASM_ERROR_HTTP11_REQUIRED, but the one whose answer had begun.
 ;   The newest GOAWAY's code is kept (uh2.goaway_error): a stream that the connection's end meets open hears it (ha_uh2_fail).
 ; -----------------------------------------------------------------------------
@@ -4238,7 +4240,8 @@ uh2_goaway:
 ; -----------------------------------------------------------------------------
 ; uh2_going_away: (uh2_goaway's work, for HTTP/3's GOAWAY too: C4a) the server takes no stream past an id: no new one starts
 ;   here from now on (UH2F_GOAWAY, the slot left), the open ones past it - never processed - go again elsewhere ((C5) a few
-;   times: uh2_unserved), or end where they may not (an answer that began, a piece already given back): with its code, or
+;   times: uh2_unserved), or end where they may not: -EAGAIN where a piece went back already, for the caller alone can send that one again;
+;   an answer that began with its code, or
 ;   -ECONNRESET over HTTP/3, whose GOAWAY has none. The
 ;   queue goes elsewhere too, and nothing is counted: a server that ends its connections after so many requests moves it often. Over
 ;   HTTP/3 each of those is reset first (H3_REQUEST_CANCELLED): QUIC would go on sending its content. (C5) Under UH2F_LOWER
@@ -4284,8 +4287,11 @@ uh2_going_away:
     mov     esi, -HTTPASM_ERROR_HTTP11_REQUIRED
     test    dword [r12 + uh2.flags], UH2F_LOWER
     jnz     .ended
+    ; Those of the others do: nothing was done with it, and its caller alone can send it again. (No code of the GOAWAY's could say so: a
+    ; request that the server took hears the same one when the connection ends under it.)
+    mov     esi, -EAGAIN
     test    dword [r13 + usend.stream], UST_PIECED
-    jnz     .once
+    jnz     .ended
     mov     rdi, r14
     mov     rsi, r13
     call    uh2_unserved

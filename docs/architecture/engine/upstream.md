@@ -99,7 +99,8 @@ Three bounds hold against a server that never comes to an answer:
 
 - **Its word that it did not take a request counts three times.** The fourth ends the request with `-EAGAIN`: it may
   safely be sent again, whatever its method. The members that could not be reached are not counted, so a request still
-  finds the one of a group that lives.
+  finds the one of a group that lives. An upload whose pieces went back to its caller ends so at the first such word, for
+  only the caller can send its content again.
 - **Its interim answers (1xx) may come to 64 KiB** before one final answer, as much as a head may. Past that the request
   fails with `HTTPASM_ERROR_HEAD_TOO_LARGE`.
 - **It has to read its acknowledgments.** An HTTP/2 server that sends SETTINGS or PING on and on and reads none of the

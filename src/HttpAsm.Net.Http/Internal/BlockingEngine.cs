@@ -825,7 +825,7 @@ internal static class Errors
         99 => "this machine has no address to connect from (EADDRNOTAVAIL)",
         101 => "the network is unreachable (ENETUNREACH)",
         113 => "no route to the host (EHOSTUNREACH)",
-        Unprocessed => "the server said each time, the first and three more, that it had not processed the request, which may safely be sent again (EAGAIN)",
+        Unprocessed => "the server said, as often as the request was sent, that it had not processed it: it may safely be sent again (EAGAIN)",
         // (C5) a dial's: the errno says it, but for a server that closed, which says more where it is told when
         Native.ErrorConnect + 104 or Native.ErrorConnect + 32 => "the server closed the connection inside the handshake (ECONNRESET)",
         >= Native.ErrorConnect and < Native.ErrorConnect + 0x1000 => Describe(code + Native.ErrorConnect),

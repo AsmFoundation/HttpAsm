@@ -220,6 +220,14 @@ other differences: [Content codings](httpclient-moving.md#content-codings).
   ends the content only until the answer is there.
   - Footgun: over HTTP/1.1 nobody looks for the answer before the content's end, as with .NET's handler. A server that answers early,
     or closes, is heard with the content's next write.
+- **A content may be asked for the same again:** after a redirect or a challenge, and where a server over HTTP/2 or HTTP/3 says that it did
+  nothing with a request whose content had begun to leave. Servers do when they retire a connection (`GOAWAY`) or have too much to do. The request goes again
+  then, three times at the most, whatever its method, and its `SerializeToStreamAsync` is called once more, as by .NET's handler.
+  - A content that cannot say it again - a `StreamContent` over a stream that does not seek, a gRPC call that streams its messages - fails its request with
+    that refusal, by which the program may open its source anew and ask again. So does one that writes less than it had written, or that does not
+    come to its end within a second of the refusal.
+  - Footgun: a content of your own that passes on what it has left when it is asked again sends its server the rest for the whole. Give it a length
+    (`Content-Length`), which is held to, or have it throw.
 - **A content that writes more or fewer octets than it declared** fails its request with an
   `HttpRequestException`, as .NET's handler fails it. What a content throws comes out of the request as it does there: an
   `IOException` and an `InvalidOperationException` inside an `HttpRequestException`, any other as it was thrown.
@@ -494,7 +502,7 @@ exception's message names the library's own code.
 | The request's header fields come to more than an HTTP/2 or HTTP/3 server says that it takes. Nothing was sent, and the message has the number | `HttpRequestException` | - |
 | A head of more than 64 KiB or 128 fields (255 over HTTP/2 and HTTP/3), or 64 KiB of interim answers (1xx) | `HttpRequestException`: `ConfigurationLimitExceeded` | - |
 | Over HTTP/2 or HTTP/3 the server broke the request off, or ended the connection, by an error code; or it broke a rule itself | `HttpRequestException`: `HttpProtocolError` | `HttpProtocolException`, the code in its `ErrorCode` |
-| The server said four times that it did not take the request | `HttpRequestException`: `HttpProtocolError` | `HttpProtocolException`: `REFUSED_STREAM` (7) or `H3_REQUEST_REJECTED` (0x10b) |
+| The server said that it did nothing with the request: four times, or once of a [content that cannot be asked again](#request-bodies) | `HttpRequestException`: `HttpProtocolError` | `HttpProtocolException`: `REFUSED_STREAM` (7) or `H3_REQUEST_REJECTED` (0x10b) |
 | It left a keep-alive ping unanswered | `HttpRequestException`: `HttpProtocolError` | `HttpProtocolException`: `PROTOCOL_ERROR` (1), as .NET's; over HTTP/3, where QUIC gives a silent connection up, `HttpIOException` |
 | It speaks no version that the request may go by: it chose HTTP/1.1 in the TLS handshake where 2.0 exactly was asked for, or resets a request for 3.0 alone with `H3_VERSION_FALLBACK` | `HttpRequestException`: `VersionNegotiationError` | -, or `HttpProtocolException` |
 

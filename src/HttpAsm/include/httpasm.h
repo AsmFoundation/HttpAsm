@@ -306,8 +306,9 @@ typedef struct httpasm_request {
  * these, and -error & HTTPASM_ERROR_CODE_OTHER is the code. (An HTTP/2 code has 32 bits and an HTTP/3 one 62. Neither RFC has any
  * from HTTPASM_ERROR_CODE_OTHER on, but a server may make one up: it is told as that number.)
  * What may be done is told by codes of their own instead: -EAGAIN where the server says that it did not process the request
- * (REFUSED_STREAM, H3_REQUEST_REJECTED, a GOAWAY that leaves it out) and the library may send it again, but came to the end of its
- * tries, and -HTTPASM_ERROR_HTTP11_REQUIRED. A connection that ended without a word is -ECONNRESET. */
+ * (REFUSED_STREAM, H3_REQUEST_REJECTED, a GOAWAY that leaves it out) and the library does not send it again, for it came to the end of its
+ * tries, or its caller has the content (httpasm_upstream_post_upload); and -HTTPASM_ERROR_HTTP11_REQUIRED. A connection that ended
+ * without a word is -ECONNRESET. */
 #define HTTPASM_ERROR_STREAM_RESET        0x100000  /* the server broke the request's stream off (RST_STREAM, RESET_STREAM):
                                                      * CANCEL, INTERNAL_ERROR, ENHANCE_YOUR_CALM ... */
 #define HTTPASM_ERROR_CONNECTION_ENDED    0x200000  /* it ended the connection under the request, by a GOAWAY and then the close,
@@ -10747,7 +10748,8 @@ int httpasm_upstream_tunnel_authorize(httpasm_server *server, uint64_t tunnel, c
  *                  more than the server takes (httpasm_upstream_field_limit says how much that is): nothing was sent, and
  *                  the connection serves the others
  *   -EAGAIN        (M5's client, C5) every server it went to over HTTP/2 or HTTP/3 said that it had not processed it, the
- *                  first and three more, or until try_duration_ms passed: it may safely be sent again, whatever its method
+ *                  first and three more, or until try_duration_ms passed - or the first alone, for an upload whose content its
+ *                  caller has (httpasm_upstream_post_upload): it may safely be sent again, whatever its method
  *   -HTTPASM_ERROR_HTTP11_REQUIRED (M5's client, C5) the server wants the request over HTTP/1.1
  *   -ENOTCONN, -EBUSY (C5) the pinned connection the request named is gone, or its answer is not
  *                  whole yet: nothing was sent
@@ -11010,7 +11012,8 @@ typedef void (*httpasm_upstream_sent)(void *context, httpasm_upstream_piece *pie
  * connection's windows and given back once in them, the connection carrying other streams while this one waits for
  * pieces. The answer may come and stream while the upload still goes (the server's choice); if it ends first, the
  * stream is reset with CANCEL and the pieces held go back with -ECANCELED. Refused by the server (REFUSED_STREAM, or
- * past GOAWAY's last stream id) it goes again only while no piece went back - else it fails with the code. With
+ * past GOAWAY's last stream id) it goes again only while no piece went back - (C5) else it ends -EAGAIN: nothing was done
+ * with it, and a caller that has its whole body still, or can make it once more, may post it anew. With
  * Expect: 100-continue a final answer first refuses the body as above, but the stream is reset with CANCEL and the
  * connection kept.
  * (C4b) To an HTTP/3 member it is a stream the same way, and a piece comes back later: QUIC reads its octets where they

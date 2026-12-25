@@ -315,8 +315,9 @@ typedef struct httpasm_request {
  * these, and -error & HTTPASM_ERROR_CODE_OTHER is the code. (An HTTP/2 code has 32 bits and an HTTP/3 one 62. Neither RFC has any
  * from HTTPASM_ERROR_CODE_OTHER on, but a server may make one up: it is told as that number.)
  * What may be done is told by codes of their own instead: -EAGAIN where the server says that it did not process the request
- * (REFUSED_STREAM, H3_REQUEST_REJECTED, a GOAWAY that leaves it out) and the library may send it again, but came to the end of its
- * tries, and -HTTPASM_ERROR_HTTP11_REQUIRED. A connection that ended without a word is -ECONNRESET. */
+ * (REFUSED_STREAM, H3_REQUEST_REJECTED, a GOAWAY that leaves it out) and the library does not send it again, for it came to the end of its
+ * tries, or its caller has the content (httpasm_upstream_post_upload); and -HTTPASM_ERROR_HTTP11_REQUIRED. A connection that ended
+ * without a word is -ECONNRESET. */
 #define HTTPASM_ERROR_STREAM_RESET        0x100000  /* the server broke the request's stream off (RST_STREAM, RESET_STREAM):
                                                      * CANCEL, INTERNAL_ERROR, ENHANCE_YOUR_CALM ... */
 #define HTTPASM_ERROR_CONNECTION_ENDED    0x200000  /* it ended the connection under the request, by a GOAWAY and then the close,

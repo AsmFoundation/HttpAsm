@@ -1769,6 +1769,33 @@ public sealed unsafe partial class UpstreamRaceTests
         }
     }
 
+    /// <summary>
+    /// (C5) Nor can one that its server would serve over a lower version (H3_VERSION_FALLBACK, RFC 9114 8.1), though TCP is there for it: its caller hears that it is wanted over HTTP/1.1, and not that it may be sent again as it is, which would
+    /// come to the same server by the same way.
+    /// </summary>
+    [Fact]
+    public void TellsTheCallerOfAnUploadThatIsWantedLower()
+    {
+        Platform.RequireLinuxX64();
+        (TcpProbe tcp, RawH3Origin udp) = OnePort(() => new TcpProbe(), p => p.Port,
+            port => Udp(port, (peer, request) => peer.Connection.ResetStream(request.Stream, VersionFallback)));
+        using (tcp)
+        using (udp)
+        {
+            Race(tcp.Port, upstream =>
+            {
+                using var streams = new StreamEngine(1);
+                StreamCall call = streams.PostUpload(upstream, "/up", null);
+                Assert.Equal(0, call.Send("some"u8));
+                call.WaitSent(1);
+                Assert.Equal(0, call.Send("more"u8, last: true));
+                call.WaitHead();
+                Assert.Equal(-UpstreamPinTests.Http11Required, call.HeadError);
+                call.WaitSent(2);
+            }, udp: udp);
+        }
+    }
+
     /// <summary>A 421 over TCP, HTTP/2 or HTTP/1.1, is its request's answer, and its Alt-Svc is ignored.</summary>
     /// <param name="protocol">What TCP speaks.</param>
     [Theory]

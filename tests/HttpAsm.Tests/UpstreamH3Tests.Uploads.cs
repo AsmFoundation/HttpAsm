@@ -74,9 +74,10 @@ public sealed unsafe partial class UpstreamH3Tests
     /// consumed, so what lies past the window stays with the client.</summary>
     /// <param name="answer">The script.</param>
     /// <param name="window">The streams' window.</param>
+    /// <param name="settings">Its SETTINGS, or null: it opens no control stream.</param>
     /// <returns>The origin.</returns>
-    private static RawH3Origin Tight(Action<H3Peer, H3ScriptRequest> answer, int window) =>
-        new(answer, parameters: p => p with { InitialMaxStreamDataBidiRemote = (ulong)window }, early: true) { Consumes = false };
+    private static RawH3Origin Tight(Action<H3Peer, H3ScriptRequest> answer, int window, (ulong Id, ulong Value)[]? settings = null) =>
+        new(answer, settings, p => p with { InitialMaxStreamDataBidiRemote = (ulong)window }, early: true) { Consumes = false };
 
     /// <summary>
     /// An upload's pieces arrive whole and in order, and go back in order with 0. A known length is content-length and one
@@ -790,20 +791,22 @@ public sealed unsafe partial class UpstreamH3Tests
     /// A request the server says it did not process (H3_REQUEST_REJECTED, RFC 9114 4.1.1) goes again, an upload only while
     /// none of its pieces went back: then on a new stream, whole, from its first piece. The rejection stops both directions,
     /// in either order: a STOP_SENDING with that code read first gives no piece back. Once a piece went back the body cannot
-    /// go again, and the upload fails with the rejection's code.
+    /// go again, and the upload ends -EAGAIN: (C5) its caller may send it again, and hears so, by a GOAWAY that leaves the stream out as well.
     /// </summary>
     /// <param name="stopFirst">The STOP_SENDING goes before the reset.</param>
     /// <param name="pieceBack">A small piece went first, and back.</param>
+    /// <param name="leftOut">No rejection comes, but a GOAWAY from this stream on.</param>
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, true, true)]
     [Requirement("RFC9114-4.1.1-6#3")]
-    public void SendsARejectedUploadAgainWhileNoPieceWentBack(bool stopFirst, bool pieceBack)
+    public void SendsARejectedUploadAgainWhileNoPieceWentBack(bool stopFirst, bool pieceBack, bool leftOut)
     {
         Platform.RequireLinuxX64();
         byte[] body = UpstreamH2Tests.Pattern(60_000);
-        using RawH3Origin origin = Tight((_, _) => { }, 16_384);
+        using RawH3Origin origin = Tight((_, _) => { }, 16_384, leftOut ? RawH3Origin.NoSettings : null);
         Against(origin, upstream =>
         {
             using var streams = new StreamEngine(1);
@@ -814,6 +817,12 @@ public sealed unsafe partial class UpstreamH3Tests
             Until(() => origin.Peers().Count == 1 && origin.Peers()[0].Raw(0).Length >= 16_384, "the window filled");
             origin.Do(peer =>
             {
+                if (leftOut)
+                {
+                    peer.Write(peer.Control!.Value, H3Wire.Value(H3.Goaway, 0), fin: false);
+                    return;
+                }
+
                 if (stopFirst)
                 {
                     peer.Connection.StopStream(0, H3Codes.RequestRejected);
@@ -827,7 +836,7 @@ public sealed unsafe partial class UpstreamH3Tests
             if (pieceBack)
             {
                 call.WaitHead();
-                Assert.Equal(CodeError.Reset(H3Codes.RequestRejected), call.HeadError);
+                Assert.Equal(Eagain, call.HeadError);
                 call.WaitSent(2);
                 Assert.Equal(0, call.SentPieces[0].Status);
                 Assert.True(call.SentPieces[1].Status < 0);

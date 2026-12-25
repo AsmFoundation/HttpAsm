@@ -75,6 +75,8 @@ by it whether asking again makes sense.
 | It broke a rule of the protocol's | `-EPROTO` | `-(HTTPASM_ERROR_PROTOCOL + the code that it was told)` |
 
 - **What says what may be done keeps its number:** `-EAGAIN` (the server did not process the request, however often it was asked) and `-HTTPASM_ERROR_HTTP11_REQUIRED`. So do `-ECONNRESET` and `-EPIPE` for an end without a word, and `-ENOMEM`.
+- **An upload whose pieces went back to its caller hears `-EAGAIN` too,** at the first such word, for only the caller can send it again; so does one that a `GOAWAY` leaves out. It had been the end of its connection (`-ECONNRESET`), which leaves open whether the
+  server took the request.
 - **In `HttpAsmHandler`** the `HttpRequestException` (`HttpProtocolError`) has .NET's `HttpProtocolException` inside, the code in its `ErrorCode`, and a content's read throws that one itself. A server that speaks no version which the request may go by
   is a `VersionNegotiationError`.
 - **A request whose answer had begun goes again in no case.** One whose answer the library held whole did, when the server said behind it that it had processed nothing.
@@ -163,6 +165,12 @@ It was so in everything here that speaks QUIC: the server, both HTTP/3 clients, 
 - **A content goes on beside its answer.** Over HTTP/2 and HTTP/3 a server may answer while it still reads. An answer's head had ended the request's content, so a server that sends back what it reads waited for the rest of it for
   good. `SendAsync` completes at the head, as with .NET's handler, and .NET's own kinds of content are sent first, for a program disposes them once it has the answer.
 - **A flush sends the request's head,** though nothing is written yet: who flushes then wants the server to speak first. It had sent nothing, and both sides waited. Not released yet.
+
+### Fixed: a request whose content had begun to leave failed where its server had done nothing with it (2026-12-25)
+
+A server over HTTP/2 or HTTP/3 that retires a connection leaves out by its `GOAWAY` what it did not take, and one with too much to do refuses a stream. `HttpAsmHandler` sent such a request again while it had the whole content still: one that is kept, or
+that is written in less than 20 ms. Any other failed. Now the content is asked for the same once more, three times at the most, as by .NET's handler. One that cannot say it again fails the request with the refusal, where .NET's
+handler sends what is left: a gRPC call that streams its messages reaches its service without them. Not released yet.
 
 ### Fixed: answers, contents and connections that the `HttpClient` handler lost (2026-12-25)
 

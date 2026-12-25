@@ -31,6 +31,9 @@ public sealed unsafe partial class UpstreamH3Tests
     /// <summary>-ECANCELED.</summary>
     private const int Ecanceled = -125;
 
+    /// <summary>-EAGAIN: the server said that it did not process the request.</summary>
+    private const int Eagain = -11;
+
     /// <summary>-EMSGSIZE.</summary>
     private const int Emsgsize = -90;
 

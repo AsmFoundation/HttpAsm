@@ -2904,7 +2904,7 @@ uh3_stopped:
 ; uh3_reset: the server reset an answer (STREAM_RESET: b its code). Our side ends too (H3_REQUEST_CANCELLED: nothing of the
 ;   request is wanted now), and the request ends with that code, -(HTTPASM_ERROR_STREAM_RESET + it) - but one the server says it did not process
 ;   (H3_REQUEST_REJECTED, RFC 9114 4.1.1) goes again, (C5) a few times, unless its answer began or a piece of its
-;   upload went back: REFUSED_STREAM's rule (uh2_rst). (C4c) So does one it would serve over a lower version alone (H3_VERSION_FALLBACK),
+;   upload went back, which ends -EAGAIN: REFUSED_STREAM's rule (uh2_rst). (C4c) So does one it would serve over a lower version alone (H3_VERSION_FALLBACK),
 ;   to a raced member: over TCP. (C5) Where the member has none, and no answer began, it ends -HTTPASM_ERROR_HTTP11_REQUIRED.
 ;   In: rbx, r12, r15 = the event; called with rsp 16-aligned. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -2940,7 +2940,7 @@ uh3_reset:
     test    dword [r15 + usend.h2_flags], UH2S_FINAL
     jnz     .ends
     test    dword [r15 + usend.stream], UST_PIECED
-    jnz     .ends
+    jnz     .pieced
     mov     rdi, [rbx + UPX + upx.pool]
     mov     rsi, r15
     cmp     r13, HTTPASM_H3_REQUEST_REJECTED
@@ -2951,6 +2951,12 @@ uh3_reset:
 .rejected:
     call    ha_uh2_unserved
     jmp     .out
+.pieced:
+    ; (C5) Its caller alone can send it again, and hears that it may: as it is, or over a lower version (.ends).
+    mov     rdi, r15
+    mov     esi, -EAGAIN
+    cmp     r13, HTTPASM_H3_REQUEST_REJECTED
+    je      .code_known
 .ends:
     mov     rdi, r15
     cmp     r13, HTTPASM_H3_VERSION_FALLBACK

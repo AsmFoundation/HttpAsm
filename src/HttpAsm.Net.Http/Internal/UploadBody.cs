@@ -60,7 +60,8 @@ namespace HttpAsm.Net.Http.Internal;
 /// <param name="expect">(C2: Expect: 100-continue) The request expects 100 (Continue): posted at once, its content
 /// serialized only after the library's word (<see cref="MayWriteAsync"/>).</param>
 /// <param name="chunked">(C5) The program asked for chunks, and <paramref name="declared"/> is null: the body streams, however short it is, for a body that is posted whole names its length.</param>
-internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending owner, Origin origin, long? declared, bool expect = false, bool chunked = false)
+/// <param name="before">(C5) The octets that the content wrote when it was sent the last time, and its server did nothing with it: it has to write as many again (<see cref="FellShort"/>). -1: there was no last time.</param>
+internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending owner, Origin origin, long? declared, bool expect = false, bool chunked = false, long before = -1)
     : Stream
 {
     /// <summary>
@@ -171,6 +172,15 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// request's failure (<see cref="WorkersEngine"/>'s SendUploadAsync reports it).</summary>
     internal Exception? ContentFailure { get; private set; }
 
+    /// <summary>(C5) With a <see cref="ContentFailure"/>: the content had been sent before, and did not write as much again. It can be read once, and what its server refused is gone.</summary>
+    internal bool FellShort { get; private set; }
+
+    /// <summary>(C5) The octets the content wrote. Footgun: for whoever waited until the content was through; before that it is the writer's alone.</summary>
+    internal long Written => _written;
+
+    /// <summary>(C5) A piece left and came back, and has been written over since for all anybody knows: only the content can say again what was in it. Set on the worker, before the request's own end is told.</summary>
+    internal bool WentBack { get; private set; }
+
     /// <summary>
     /// Writes the content into the upload, then lends the last piece. A content that fails or breaks its declared length
     /// ends the request in its worker (its cancel: head() then hears -ECANCELED, and the content's failure is reported).
@@ -197,6 +207,8 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
                 Volatile.Write(ref _late, Counting());
             await writing.ConfigureAwait(false);
             await EndWritingAsync().ConfigureAwait(false);
+            if (_written < before)
+                throw new HttpRequestException($"The request's content wrote {_written} octets, and had written {before} when it was sent before.");
             if (declared is { } length && length != _written)
                 throw new HttpRequestException($"The request's content wrote {_written} octets, but its Content-Length declared {length}.");
             // The last write completed the declared length and went as the last piece itself: the body is whole.
@@ -218,6 +230,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
             // content to a stream", as often as that was heard first, and an answer that a server gave without waiting for the rest of a content was thrown away.)
             if (!IsOver())
             {
+                FellShort = _written <= before;
                 ContentFailure = e;
                 if (!FailUnposted(e))
                     owner.Cancel();
@@ -751,6 +764,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
             }
             if (status < 0 && _status == 0)
                 _status = status;
+            WentBack |= status >= 0;
             settle = SettlesLocked();
         }
         if (piece is not null)

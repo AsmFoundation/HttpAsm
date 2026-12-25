@@ -2155,7 +2155,7 @@ UST_UNWANTED        equ 4096    ; (C2: Expect) a final answer came before the se
                                 ; still to go: a failure, a cancel, a reset, its answer's end (uh2_upload_stop)
 UST_PIECED          equ 8192    ; (C3b) a piece of this upload went back to its caller: its body can no longer go
                                 ; again whole, so a refused HTTP/2 stream (REFUSED_STREAM, past GOAWAY's last id)
-                                ; fails -ECONNRESET rather than going again
+                                ; ends -EAGAIN rather than going again: its caller may send it anew
 UST_LOWER           equ 16384   ; (C4c) HTTP/3 could not serve it - H3_VERSION_FALLBACK, or a connection that ended
                                 ; unanswered -: it goes over TCP, past a raced member's HTTP/3 connections (race.asm)
 UST_STAYS           equ 32768   ; (C4d) a connection more was dialled for it beside full ones, and was not to be had: it waits
