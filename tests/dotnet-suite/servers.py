@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""servers.py - the servers of .NET's tests, made to understand a client that is not .NET's own.
+
+    servers.py FOLDER OUT        FOLDER: src/libraries/Common/tests/System/Net/Http/ of the clone; OUT: where the changed copies go
+
+These servers were written with one client in mind and rely on what it happens to do. What they ask for, no RFC does, and HttpAsm's client does otherwise:
+
+    Http3LoopbackConnection.cs  takes a client's SETTINGS for wrong when there is more than one setting in it. HttpAsm's has a second one, of the identifiers that are reserved so that a server learns to ignore what it does
+                                not know (RFC 9114, 7.2.4.1). The copy ignores those.
+    Http2LoopbackConnection.cs  reads a request's fields without a table of the connection's own: a field that the client put into the table and names by its number (RFC 7541, 2.3.2) is out of its bounds. The copy has the table.
+    Http2LoopbackConnection.cs, Http3LoopbackStream.cs
+                                send an answer's field names as a test wrote them, "Set-Cookie". Over HTTP/2 and HTTP/3 a name has no upper-case letters, and an answer that has some is malformed (RFC 9113, 8.2.1; RFC 9114, 4.2):
+                                HttpAsm's client refuses it, .NET's takes it. The copies send lower case.
+
+The copies are what both handlers are tested with, so .NET's own goes through the same changes. Every text that is changed has to be in its file exactly as often as said here: a newer .NET that moved it stops the build and does not
+pass by unnoticed."""
+import os
+import sys
+
+# File: a list of (what is there, what stands there instead, how often it is there).
+CHANGES = {
+    'Http3LoopbackConnection.cs': [
+        ('Assert.Single(settings);', 'Assert.Single(settings, setting => (setting.settingId - 0x21) % 0x1f != 0);', 1),
+    ],
+    'Http3LoopbackStream.cs': [
+        ('QPackTestEncoder.EncodeHeader(buffer.AsSpan(bytesWritten), header.Name, header.Value,', 'QPackTestEncoder.EncodeHeader(buffer.AsSpan(bytesWritten), header.Name.ToLowerInvariant(), header.Value,', 1),
+    ],
+    'Http2LoopbackConnection.cs': [
+        ('HPackEncoder.EncodeHeader(headerData.Name, headerData.Value,', 'HPackEncoder.EncodeHeader(headerData.Name.ToLowerInvariant(), headerData.Value,', 1),
+        ('''        private static HttpHeaderData GetHeaderForIndex(int index)
+        {
+            return s_staticTable[index - 1];
+        }
+''', '''        // The fields that the client put into the connection's table, the newest first, and their size as RFC 7541 (4.1) counts it.
+        private readonly List<HttpHeaderData> _table = new List<HttpHeaderData>();
+        private int _tableSize;
+
+        private HttpHeaderData GetHeaderForIndex(int index)
+        {
+            return index <= s_staticTable.Length ? s_staticTable[index - 1] : _table[index - 1 - s_staticTable.Length];
+        }
+
+        // A field comes in at the front, and the oldest ones go until 4,096 octets hold the rest (RFC 7541, 4.4): the size that is agreed on without a word, and no test names another.
+        private void AddToTable(HttpHeaderData field)
+        {
+            _table.Insert(0, field);
+            _tableSize += field.Name.Length + field.Value.Length + HttpHeaderData.RfcOverhead;
+            while (_tableSize > 4096)
+            {
+                HttpHeaderData oldest = _table[_table.Count - 1];
+                _tableSize -= oldest.Name.Length + oldest.Value.Length + HttpHeaderData.RfcOverhead;
+                _table.RemoveAt(_table.Count - 1);
+            }
+        }
+''', 1),
+        ('private static (int bytesConsumed, HttpHeaderData headerData) DecodeLiteralHeader(', 'private (int bytesConsumed, HttpHeaderData headerData) DecodeLiteralHeader(', 1),
+        ('private static (int bytesConsumed, HttpHeaderData headerData) DecodeHeader(', 'private (int bytesConsumed, HttpHeaderData headerData) DecodeHeader(', 1),
+        ('''                return DecodeLiteralHeader(headerBlock, 0b00111111);
+''', '''                (int literalLength, HttpHeaderData literal) = DecodeLiteralHeader(headerBlock, 0b00111111);
+                AddToTable(literal);
+                return (literalLength, literal);
+''', 1),
+    ],
+}
+
+
+def main():
+    """Writes a changed copy of each file that CHANGES names.
+
+    Returns:
+        The exit status: 0 when every change was made, 1 when a text was not there as often as it has to be (said on standard error).
+    """
+    folder, out = sys.argv[1], sys.argv[2]
+    os.makedirs(out, exist_ok=True)
+    for name, changes in CHANGES.items():
+        with open(os.path.join(folder, name), encoding='utf-8-sig', newline='') as source:
+            text = source.read().replace('\r\n', '\n')
+        for old, new, times in changes:
+            if text.count(old) != times:
+                print(f'servers.py: {name} has {text.count(old)} times what it should have {times} times: {old.strip().splitlines()[0]}', file=sys.stderr)
+                return 1
+            text = text.replace(old, new)
+        with open(os.path.join(out, name), 'w', encoding='utf-8', newline='\n') as copy:
+            copy.write(text)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
