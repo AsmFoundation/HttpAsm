@@ -814,6 +814,20 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_destroy")]
     internal static partial void UpstreamDestroy(nint upstream);
 
+    /// <summary>(C5) Whether anything but the caller's own reference holds an upstream: a worker with a connection of it or a request for it, a post on its way there. One that nobody can post to any more, and that says no here, goes at
+    /// <see cref="UpstreamDestroy"/> there and then, and what its options named by pointer may go behind it.</summary>
+    /// <param name="upstream">The upstream, not destroyed.</param>
+    /// <returns>1 or 0; a 0 holds until something is posted to it.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_in_use")]
+    internal static partial int UpstreamInUse(nint upstream);
+
+    /// <summary>(C5) From now on no connection of an upstream is kept: those that idle close, each other one once its requests are over; requests go on, and more may be posted, each over a new connection. There is no way back.</summary>
+    /// <param name="server">The server, whose workers are woken to do it now; 0: each does it at its next turn, whenever that comes.</param>
+    /// <param name="upstream">The upstream, not destroyed.</param>
+    /// <returns>0; -EINVAL for no upstream.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_retire")]
+    internal static partial int UpstreamRetire(nint server, nint upstream);
+
     /// <summary>
     /// (C4d) Where a raced member's HTTP/3 is, said by the handler: at an address, for the alternative's lifetime - its answer
     /// to on_alternative, from any thread. The next request starts a dial there in the background; TLS goes on asking for

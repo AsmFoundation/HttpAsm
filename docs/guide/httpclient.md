@@ -467,13 +467,14 @@ builder.Services.AddHttpClient("api", c => c.BaseAddress = new Uri("https://api.
   start new worker threads each time; the handler already looks each host name up again once a minute for its new
   connections, and `ConnectionLifetime` retires old ones where requests must follow a changing address.
 - **The handlers end with the service provider.** The factory never disposes a handler it holds active, not even when
-  its provider is disposed, so `UseHttpAsm` disposes the ones it built then: their workers stop and their connections
-  close. A client kept past that throws `ObjectDisposedException`.
+  its provider is disposed, so `UseHttpAsm` disposes the ones it built then. A client kept past that throws
+  `ObjectDisposedException`; what is under way goes on to its end, and the workers stop behind it.
 - Footgun: the handler's cookies live as long as it does, and go with every request of that client, whoever it is made for: in an
   application that serves many users, one's session is the next one's. Set `o.Cookies = null` there.
 - Footgun: every client name gets a handler, and workers, of its own - one worker per CPU by default. Give a client that
   sends little fewer `Workers`, or share one name. A `SetHandlerLifetime` after `UseHttpAsm` wins, and then each new
-  handler starts new workers.
+  handler starts new workers. An old one goes once no client of it is left; an answer that is still read then is read to its
+  end all the same.
 
 ## The options
 
@@ -527,6 +528,8 @@ differs between the two classes is the content codings': .NET's name begins with
   An `IdleTimeout` below the server's own avoids that moment.
 - **`IdleTimeout` or `ConnectionLifetime` at zero** reuses nothing: every request asks the server to close. Without an end they
   are at `Timeout.InfiniteTimeSpan`, and at anything past 24 days (`TimeSpan.MaxValue`) too, as the two windows of the pings are.
+- **A server that no request came for in a while is forgotten,** once its connections closed: a program may reach as many in its
+  life as it likes, and pays for those that it still asks. The next request there begins as the first one did.
 - **`MaxResponseDrainSize` or `ResponseDrainTimeout` at zero** drains nothing: a response disposed before its end
   closes its connection (over HTTP/2 and HTTP/3, its stream alone, as it does with any limit).
 - **Host names** are resolved once a minute rather than for every request, and a name's IPv4 address is taken first where it has
@@ -558,6 +561,10 @@ A response's stream throws the `HttpIOException` itself, with the same kind.
 
 - **A handler per request** opens a connection, and starts the workers engine's threads, per request. One that nobody disposes
   ends, its threads and its connections with it, only once the garbage collector finds that nobody holds it.
+- **Disposing a handler ends no request.** New ones are refused, and what idles closes at once; but what is under way goes on for as
+  long as it takes, as with .NET's handler: an answer that is read slowly, an upload, a redirect's next hop. The handler's threads and
+  connections go with the last of it. Cancel what should stop. (`HttpClient`'s own disposal cancels the sends that it still waits for,
+  and leaves an answer that you have to you.)
 - **`TrustedRoots` replaces the system's roots**: a handler trusting a private root fails every public site
   (`unknown_ca`). Use one handler per trust.
 - **`Blocking` with many requests waiting** starves (above).

@@ -58,7 +58,16 @@ internal static class SideBySide
     /// <param name="ours">What only ours has, or what a test wants otherwise there; run after the settings were taken over, and never for .NET's.</param>
     /// <param name="root">The root that signed the server's certificate, for a case over https: ours trusts it, .NET's takes any certificate (these tests are not about trust). Null: in the clear.</param>
     /// <returns>The client, for the caller to dispose, and its handler with it. It gives up after 30 s, so that a hang is a failure with a name.</returns>
-    internal static HttpClient Client(SideBySideHandler which, Action<SocketsHttpHandler>? settings = null, Action<HttpAsmClientOptions>? ours = null, X509Certificate2? root = null)
+    internal static HttpClient Client(SideBySideHandler which, Action<SocketsHttpHandler>? settings = null, Action<HttpAsmClientOptions>? ours = null, X509Certificate2? root = null) =>
+        new(Handler(which, settings, ours, root)) { Timeout = TimeSpan.FromSeconds(30) };
+
+    /// <summary>One of the handlers, for a test that disposes it by itself.</summary>
+    /// <param name="which">Whose.</param>
+    /// <param name="settings">As <see cref="Client"/>'s.</param>
+    /// <param name="ours">As <see cref="Client"/>'s.</param>
+    /// <param name="root">As <see cref="Client"/>'s.</param>
+    /// <returns>The handler, for the caller to dispose.</returns>
+    internal static HttpMessageHandler Handler(SideBySideHandler which, Action<SocketsHttpHandler>? settings = null, Action<HttpAsmClientOptions>? ours = null, X509Certificate2? root = null)
     {
         var dotnet = new SocketsHttpHandler();
         settings?.Invoke(dotnet);
@@ -85,7 +94,7 @@ internal static class SideBySide
             dotnet.Dispose();                                               // (it only held the settings: nothing was sent with it)
         }
 
-        return new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
+        return handler;
     }
 
     /// <summary>Our options with the settings a .NET handler has: every property of <see cref="SocketsHttpHandlerOptions"/>, whose names and types are .NET's, copied from it.</summary>

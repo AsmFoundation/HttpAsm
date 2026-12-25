@@ -26,7 +26,7 @@ namespace Microsoft.Extensions.DependencyInjection;
 /// The handlers end with the service provider: IHttpClientFactory never disposes a handler it holds active, not even when
 /// its provider is disposed (.NET 10's factory, checked by HttpAsm's tests), so the first call registers one singleton
 /// in the provider that disposes every <see cref="HttpAsmHandler"/> built for it when the provider is disposed - their
-/// workers stop and their connections close, where they would otherwise run until the process exits.
+/// workers stop and their connections close, (C5) behind whatever is still under way there, where they would otherwise run until the process exits.
 /// </para>
 /// <para>
 /// Footguns: an <see cref="System.Net.Http.HttpClient"/> kept past its provider's disposal fails every later request
@@ -34,7 +34,7 @@ namespace Microsoft.Extensions.DependencyInjection;
 /// client name that uses it gets a handler of its own, so two names with the default
 /// <see cref="HttpAsmClientOptions.Workers"/> run two sets of one worker per CPU - give a client that sends little
 /// fewer workers, or share one name. A <c>SetHandlerLifetime</c> after this call wins, and then each new handler starts
-/// new workers. The factory builds the handler when the name's first client or handler is created, so an invalid option
+/// new workers; (C5) the factory disposes the old one once no client of it is left, and an answer that is still read then is read to its end. The factory builds the handler when the name's first client or handler is created, so an invalid option
 /// (an empty <see cref="HttpAsmTlsOptions.TrustedRoots"/>) throws there, not here; on another OS or CPU than Linux x64
 /// the handler builds and its first request throws <see cref="PlatformNotSupportedException"/>, naming the fix.
 /// </para>

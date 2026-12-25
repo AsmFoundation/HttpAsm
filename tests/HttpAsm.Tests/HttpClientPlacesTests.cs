@@ -19,7 +19,7 @@ public sealed class HttpClientPlacesTests
     /// <summary>An engine that carries nothing: it keeps the origins it is told of, and answers 200, or whatever a test wants of a request.</summary>
     /// <param name="answer">Says how a request ends that may throw; null: with a 200.</param>
     /// <param name="speaksHttp2">Whether it speaks more than HTTP/1.1.</param>
-    private sealed class ToldEngine(Func<HttpRequestMessage, HttpResponseMessage>? answer = null, bool speaksHttp2 = true) : IClientEngine
+    private sealed class ToldEngine(Func<HttpRequestMessage, HttpResponseMessage>? answer = null, bool speaksHttp2 = true) : EngineOfATest
     {
         /// <summary>The origins, in the order of the requests.</summary>
         public ConcurrentQueue<Origin> Told { get; } = new();
@@ -28,27 +28,20 @@ public sealed class HttpClientPlacesTests
         public Origin Last => Told.Last();
 
         /// <inheritdoc/>
-        public bool SpeaksHttp2 => speaksHttp2;
-
-        /// <inheritdoc/>
-        public bool GoesThroughProxies => true;
+        public override bool SpeaksHttp2 => speaksHttp2;
 
         /// <summary>Notes the origin and answers.</summary>
         /// <param name="request">The request.</param>
         /// <param name="origin">Where it goes.</param>
+        /// <param name="pool">Unused.</param>
         /// <param name="hop">Unused.</param>
         /// <param name="cancellationToken">Unused.</param>
         /// <returns>The answer, or its failure.</returns>
-        public async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, RequestHop? hop, CancellationToken cancellationToken)
+        public override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, OriginPool pool, RequestHop? hop, CancellationToken cancellationToken)
         {
             Told.Enqueue(origin);
             await Task.Yield();                                             // (as an engine's answer comes: later, on another thread)
             return answer?.Invoke(request) ?? new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = request };
-        }
-
-        /// <summary>It holds nothing.</summary>
-        public void Dispose()
-        {
         }
     }
 
@@ -238,29 +231,19 @@ public sealed class HttpClientPlacesTests
 
     /// <summary>An engine that looks at each request beside the origin it came with.</summary>
     /// <param name="check">The look.</param>
-    private sealed class CheckingEngine(Action<HttpRequestMessage, Origin> check) : IClientEngine
+    private sealed class CheckingEngine(Action<HttpRequestMessage, Origin> check) : EngineOfATest
     {
-        /// <inheritdoc/>
-        public bool SpeaksHttp2 => true;
-
-        /// <inheritdoc/>
-        public bool GoesThroughProxies => true;
-
         /// <summary>Looks, and answers 200.</summary>
         /// <param name="request">The request.</param>
         /// <param name="origin">Where it goes.</param>
+        /// <param name="pool">Unused.</param>
         /// <param name="hop">Unused.</param>
         /// <param name="cancellationToken">Unused.</param>
         /// <returns>The answer.</returns>
-        public Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, RequestHop? hop, CancellationToken cancellationToken)
+        public override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, OriginPool pool, RequestHop? hop, CancellationToken cancellationToken)
         {
             check(request, origin);
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = request });
-        }
-
-        /// <summary>It holds nothing.</summary>
-        public void Dispose()
-        {
         }
     }
 

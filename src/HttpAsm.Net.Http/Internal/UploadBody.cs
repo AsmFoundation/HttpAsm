@@ -337,7 +337,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
             }
             catch (Exception e)
             {
-                // The engine disposed, or no upstream for the origin: the request's failure, as the post would have been.
+                // The head cannot be written, or there is no memory for it: the request's failure, as the post would have been.
                 _ended = true;
                 _status = Ecanceled;
                 _wholeWrite = null;
@@ -695,7 +695,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
         }
         catch (Exception e)
         {
-            // The engine disposed, or no upstream for the origin: the request's failure, as the post would have been.
+            // The head cannot be written, or there is no memory for it: the request's failure, as the post would have been.
             _ended = true;
             _status = Ecanceled;
             owner.Completion?.TrySetException(e);

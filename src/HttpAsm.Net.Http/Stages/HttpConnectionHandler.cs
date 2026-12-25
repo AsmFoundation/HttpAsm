@@ -28,6 +28,10 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
     /// the object. .NET's handler compares the URIs, which finds the same ones equal.</summary>
     private readonly ConcurrentDictionary<Uri, ProxyServer> _proxies = new();
 
+    /// <summary>(C5) Whether the proxy is a class of the program's own, which may do anything when it is asked, dispose this handler too: the request that asks it has to be under way by then (<see cref="FindPlaceAsync"/>). .NET's own ones answer, and
+    /// nearly every request is asked for through one that knows no proxy at all.</summary>
+    private readonly bool _asksProgram = proxy?.GetType() is { } type && type != typeof(WebProxy) && type.Assembly != typeof(HttpClient).Assembly;
+
     /// <summary>(C5) How many places are kept (<see cref="_places"/>); a power of two.</summary>
     private const int PlacesKept = 64;
 
@@ -43,8 +47,13 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
     /// <param name="Kept">The name's address, which says whether the origin holds; null for an address literal, which holds for good.</param>
     private sealed record Place(string Name, Origin Origin, KeptAddress? Kept);
 
-    /// <summary>(C5) The handler is disposed: what its proxies took before is wiped (<see cref="ProxyAuthentication.Dispose"/>). Call it behind the engine's own disposal, after which no request can name a proxy that this would miss, and no
-    /// proxy can take anything more. The engine is not this stage's to dispose.</summary>
+    /// <summary>(C5) Where a request goes, and what carries it there.</summary>
+    /// <param name="Origin">Its origin, as it was found; the engine may have routed it since.</param>
+    /// <param name="Pool">The origin's pool, held for the request.</param>
+    private readonly record struct Held(Origin Origin, OriginPool Pool);
+
+    /// <summary>(C5) The handler is disposed, and the engine has ended: what the handler's proxies took before is wiped (<see cref="ProxyAuthentication.Dispose"/>). Footgun: never before the engine's end (<see cref="IClientEngine.Ended"/>), behind which no
+    /// request can name a proxy that this would miss, and no proxy can take anything more. The engine is not this stage's to dispose.</summary>
     public void Dispose()
     {
         foreach (var known in _proxies.Values)
@@ -80,13 +89,15 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
         new(SendCoreAsync(request, hop, null, async, cancellationToken));
 
     /// <summary>Finds a request's protocol, its proxy and its origin and hands it to the engine: one exchange, whatever stage asked for it - or (C5) more
-    /// than one, where a proxy that reads the request wants to know who asks.</summary>
+    /// than one, where a proxy that reads the request wants to know who asks. It holds the origin's pool from before the first of them until the last one's answer needs nothing more, a redirect's later hops among them: so the engine is there for all,
+    /// though the handler be disposed meanwhile.</summary>
     /// <param name="request">The request.</param>
     /// <param name="hop">What answers a challenge, or null: a request that no credentials stand behind, but perhaps the proxy's.</param>
     /// <param name="above">Who looks at the answer before the caller gets it, or null.</param>
     /// <param name="async">False for a caller that blocks its own thread until the answer.</param>
     /// <param name="cancellationToken">Cancels it.</param>
     /// <returns>The response.</returns>
+    /// <exception cref="ObjectDisposedException">(C5) The handler was disposed before the request was under way, and the engine has ended.</exception>
     /// <exception cref="InvalidOperationException">(An https request) A trusted root of the options is no anchor the library can use; or (C5) a proxy's URI
     /// is relative.</exception>
     /// <exception cref="NotSupportedException">(C3c) A request that must be HTTP/2 or (C4d) HTTP/3 to the blocking engine (which speaks HTTP/1.1), or (C5) one that
@@ -104,34 +115,50 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
         var uri = request.RequestUri!;
         // (C5) Chosen once for a place, however often credentials send the request there: a connection that waits for the next message is found on its own way
         // alone, and .NET's handler asks a program's proxy no more often.
-        var origin = hop?.Place ?? await OriginOfAsync(request, uri, cancellationToken).ConfigureAwait(false);
-        if (hop is not null)
-        {
-            hop.Place = origin;
-            hop.ReadByProxy = origin.Way is { IsTunnel: false };
-            // (C5) A server that challenged with NTLM or Negotiate over HTTP/2 or HTTP/3 is answered over HTTP/1.1, where the policy allows that.
-            if (hop.Http11)
-                origin = origin with { Kind = ProtocolKind.Http11 };
-        }
-        // Asked for every sending, and not for the caller's first one alone (HttpAsmHandler): a redirect's next hop, the request that goes again with its credentials, one whose host's name took a while. The
-        // workers' engine posts a request at once and hears of its cancel behind that: the server would carry out what nobody waits for.
-        Errors.ThrowIfCancelled(cancellationToken);
-        HttpResponseMessage response;
+        var (origin, pool) = hop?.Place is { } place ? Again(place, request, hop) : await PlaceOfAsync(request, uri, cancellationToken).ConfigureAwait(false);
         try
         {
-            // (C5) A proxy that reads the request may answer 407, and is then told who asks: that is its credentials' matter, which send the request again
-            // over the same way. (One await for both, so that a request without a proxy carries nothing of the other.)
-            response = await (origin.Way is { IsTunnel: false, Proxy.Authentication: { } authentication }
-                ? KnownToProxyAsync(authentication, request, hop, origin, async, cancellationToken)
-                : engine.SendAsync(request, origin, hop, cancellationToken)).ConfigureAwait(false);
+            if (hop is not null)
+            {
+                hop.Place ??= origin;
+                hop.ReadByProxy = origin.Way is { IsTunnel: false };
+            }
+            // Asked for every sending, and not for the caller's first one alone (HttpAsmHandler): a redirect's next hop, the request that goes again with its credentials, one whose host's name took a while. The
+            // workers' engine posts a request at once and hears of its cancel behind that: the server would carry out what nobody waits for.
+            Errors.ThrowIfCancelled(cancellationToken);
+            HttpResponseMessage response;
+            try
+            {
+                // (C5) A proxy that reads the request may answer 407, and is then told who asks: that is its credentials' matter, which send the request again
+                // over the same way. (One await for both, so that a request without a proxy carries nothing of the other.)
+                response = await (origin.Way is { IsTunnel: false, Proxy.Authentication: { } authentication }
+                    ? KnownToProxyAsync(authentication, request, hop, origin, pool, async, cancellationToken)
+                    : engine.SendAsync(request, origin, pool, hop, cancellationToken)).ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is HttpRequestException or TaskCanceledException { InnerException: TimeoutException })
+            {
+                Forget(uri, origin.Way);                                    // (a connect whose time passed is a failed one, whatever .NET calls it)
+                throw;
+            }
+            // (C5) Behind the catch: what a redirect's next hop meets is another place's failure, and forgets no address of this one.
+            return above is null || !above.Concerns(response) ? response : await above.GoOnAsync(request, response, async, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception e) when (e is HttpRequestException or TaskCanceledException { InnerException: TimeoutException })
+        finally
         {
-            Forget(uri, origin.Way);                                        // (a connect whose time passed is a failed one, whatever .NET calls it)
-            throw;
+            pool.LetGo();
         }
-        // (C5) Behind the catch: what a redirect's next hop meets is another place's failure, and forgets no address of this one.
-        return above is null || !above.Concerns(response) ? response : await above.GoOnAsync(request, response, async, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>(C5) A later sending of a request to the place that was chosen for the first one.</summary>
+    /// <param name="place">The place.</param>
+    /// <param name="request">The request.</param>
+    /// <param name="hop">What its sendings share.</param>
+    /// <returns>Where it goes, and the pool. (The engine is there: whoever sends more often than once holds it.)</returns>
+    private Held Again(Origin place, HttpRequestMessage request, RequestHop hop)
+    {
+        // A server that challenged with NTLM or Negotiate over HTTP/2 or HTTP/3 is answered over HTTP/1.1, where the policy allows that.
+        var origin = hop.Http11 ? place with { Kind = ProtocolKind.Http11 } : place;
+        return new(origin, engine.Hold(origin, request));
     }
 
     /// <summary>(C5) Sends a request through a proxy that reads it and has credentials: as often as the proxy asks who is there, and they have an answer.</summary>
@@ -140,31 +167,33 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
     /// <param name="hop">The request's own, where credentials for its server stand behind it: the two share it, each with a field of its own. Null: one is made here, and wiped
     /// before the answer goes out.</param>
     /// <param name="origin">Where the request goes, and through which proxy.</param>
+    /// <param name="pool">The proxy's pool, held by the caller.</param>
     /// <param name="async">False for a caller that blocks its own thread until the answer.</param>
     /// <param name="cancellationToken">Cancels it.</param>
     /// <returns>The response: the server's, or the proxy's 407 where nothing can be said to it.</returns>
     /// <exception cref="HttpRequestException">An exchange failed.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
-    private async Task<HttpResponseMessage> KnownToProxyAsync(ProxyAuthentication authentication, HttpRequestMessage request, RequestHop? hop, Origin origin, bool async,
+    private async Task<HttpResponseMessage> KnownToProxyAsync(ProxyAuthentication authentication, HttpRequestMessage request, RequestHop? hop, Origin origin, OriginPool pool, bool async,
         CancellationToken cancellationToken)
     {
         using var own = hop is null ? new RequestHop() : null;
         var shared = hop ?? own!;
-        return await authentication.SendAsync(request, shared, async, new Exchange(engine, origin, shared), cancellationToken).ConfigureAwait(false);
+        return await authentication.SendAsync(request, shared, async, new Exchange(engine, origin, pool, shared), cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>(C5) One exchange over a way that is chosen already: what a proxy's credentials send a request through, each time they send it.</summary>
     /// <param name="engine">What carries it.</param>
     /// <param name="origin">Where it goes, and through which proxy.</param>
+    /// <param name="pool">The proxy's pool, held until the last of them.</param>
     /// <param name="hop">What the sendings share.</param>
-    private sealed class Exchange(IClientEngine engine, Origin origin, RequestHop hop) : HttpMessageHandlerStage
+    private sealed class Exchange(IClientEngine engine, Origin origin, OriginPool pool, RequestHop hop) : HttpMessageHandlerStage
     {
         /// <inheritdoc/>
         /// <exception cref="TaskCanceledException">The token was cancelled, while the program's credentials were asked perhaps: nothing was sent.</exception>
         internal override ValueTask<HttpResponseMessage> SendAsync(HttpRequestMessage request, bool async, CancellationToken cancellationToken)
         {
             Errors.ThrowIfCancelled(cancellationToken);
-            return new(engine.SendAsync(request, origin, hop, cancellationToken));
+            return new(engine.SendAsync(request, origin, pool, hop, cancellationToken));
         }
     }
 
@@ -190,12 +219,13 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
     /// <param name="request">The request.</param>
     /// <param name="uri">Its URI, absolute.</param>
     /// <param name="cancellationToken">Cancels a lookup.</param>
-    /// <returns>The origin, for <see cref="IClientEngine.SendAsync"/>.</returns>
+    /// <returns>The origin, for <see cref="IClientEngine.SendAsync"/>, and its pool, held.</returns>
+    /// <exception cref="ObjectDisposedException">As <see cref="SendCoreAsync"/>.</exception>
     /// <exception cref="InvalidOperationException">As <see cref="SendCoreAsync"/>.</exception>
     /// <exception cref="NotSupportedException">As <see cref="SendCoreAsync"/>.</exception>
     /// <exception cref="HttpRequestException">As <see cref="SendCoreAsync"/>, but for a failed exchange.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
-    private ValueTask<Origin> OriginOfAsync(HttpRequestMessage request, Uri uri, CancellationToken cancellationToken)
+    private ValueTask<Held> PlaceOfAsync(HttpRequestMessage request, Uri uri, CancellationToken cancellationToken)
     {
         // (C3c) The protocol the request asks for, from its version and policy (KindOf). The blocking engine speaks
         // HTTP/1.1 alone: a request that may go lower goes as HTTP/1.1 there, and one that must be HTTP/2 or HTTP/3 is
@@ -208,30 +238,55 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
                 throw new NotSupportedException($"HttpAsmHandler's blocking engine speaks HTTP/1.1 alone; HTTP/{request.Version} with {request.VersionPolicy} allows nothing so low: use HttpAsmClientEngine.Workers.");
             kind = ProtocolKind.Http11;
         }
-        // (C5) Behind a proxy it is the proxy that is dialled, HTTP/3 is out, and most proxies look the server's name up themselves.
-        var through = ProxyOf(uri);
-        if (through is not null)
+        var through = _asksProgram ? null : ProxyOf(uri);
+        if (!_asksProgram && through is null && KnownOrigin(uri, tls, kind) is { } known)
         {
-            if (!engine.GoesThroughProxies)
-                throw new NotSupportedException($"{uri.Scheme}://{uri.Authority} is behind the proxy {through.Name}, and HttpAsmHandler's blocking engine goes through none: use HttpAsmClientEngine.Workers, or set HttpAsmClientOptions.Proxy to null to go there directly.");
-            kind = KindBehind(kind, request);
+            // (C5) What most requests come to: nothing is made, nothing waits.
+            var origin = Judged(known, request);
+            return new(new Held(origin, engine.Hold(origin, request)));
         }
-        else if (KnownOrigin(uri, tls, kind) is { } known)
-            return new(Judged(known, request));                             // (C5) what most requests come to: nothing is made, nothing waits
-        return FindOriginAsync(request, uri, kind, through, cancellationToken);
+        return FindPlaceAsync(request, uri, tls, kind, through, cancellationToken);
     }
 
-    /// <summary>The rest of <see cref="OriginOfAsync"/>, for a request that goes where none went lately, or through a proxy.</summary>
+    /// <summary>The rest of <see cref="PlaceOfAsync"/>, for a request that goes where none went lately, or through a proxy. (C5) It is under way from here on, whoever disposes the handler while a name is looked up, or inside the
+    /// program's own <see cref="IWebProxy"/>: it holds the engine until it has a pool.</summary>
     /// <param name="request">The request.</param>
     /// <param name="uri">Its URI.</param>
-    /// <param name="kind">What it may be carried in, there.</param>
-    /// <param name="through">(C5) The proxy, or null.</param>
+    /// <param name="tls">Whether it is https.</param>
+    /// <param name="kind">What it may be carried in without a proxy.</param>
+    /// <param name="through">(C5) The proxy, or null: for none, or where the program has still to be asked (<see cref="_asksProgram"/>).</param>
     /// <param name="cancellationToken">Cancels a lookup.</param>
-    /// <returns>The origin.</returns>
+    /// <returns>The origin, and its pool, held.</returns>
+    /// <exception cref="ObjectDisposedException">As <see cref="SendCoreAsync"/>.</exception>
+    /// <exception cref="InvalidOperationException">As <see cref="SendCoreAsync"/>.</exception>
+    /// <exception cref="NotSupportedException">As <see cref="SendCoreAsync"/>.</exception>
     /// <exception cref="HttpRequestException">As <see cref="SendCoreAsync"/>, but for a failed exchange.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
-    private async ValueTask<Origin> FindOriginAsync(HttpRequestMessage request, Uri uri, ProtocolKind kind, ProxyServer? through, CancellationToken cancellationToken) =>
-        Judged(await (through is null ? ResolveAsync(uri, kind, cancellationToken) : ThroughAsync(through, uri, kind, cancellationToken)).ConfigureAwait(false), request);
+    private async ValueTask<Held> FindPlaceAsync(HttpRequestMessage request, Uri uri, bool tls, ProtocolKind kind, ProxyServer? through, CancellationToken cancellationToken)
+    {
+        engine.Pools.Enter();
+        try
+        {
+            if (_asksProgram)
+                through = ProxyOf(uri);
+            Origin found;
+            // (C5) Behind a proxy it is the proxy that is dialled, HTTP/3 is out, and most proxies look the server's name up themselves.
+            if (through is not null)
+            {
+                if (!engine.GoesThroughProxies)
+                    throw new NotSupportedException($"{uri.Scheme}://{uri.Authority} is behind the proxy {through.Name}, and HttpAsmHandler's blocking engine goes through none: use HttpAsmClientEngine.Workers, or set HttpAsmClientOptions.Proxy to null to go there directly.");
+                found = await ThroughAsync(through, uri, KindBehind(kind, request), cancellationToken).ConfigureAwait(false);
+            }
+            else
+                found = KnownOrigin(uri, tls, kind) ?? await ResolveAsync(uri, kind, cancellationToken).ConfigureAwait(false);
+            var origin = Judged(found, request);
+            return new(origin, engine.Hold(origin, request));
+        }
+        finally
+        {
+            engine.Pools.LetGo();
+        }
+    }
 
     /// <summary>(C1) An origin as this request has it judged: over https, a request's own Host header names the server as .NET's handler takes it, the name sent (SNI) and the one the certificate must carry - the connection still
     /// goes to the URI's address. Its port, if any, is no part of the name; a header that does not read as a host leaves the URI's.</summary>

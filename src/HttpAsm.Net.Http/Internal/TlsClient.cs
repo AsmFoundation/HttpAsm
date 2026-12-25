@@ -9,16 +9,17 @@ namespace HttpAsm.Net.Http.Internal;
 /// (C1) The native TLS setup one engine's https connections share: the client configuration
 /// (httpasm_tls13_client_config, initialized once) with the library's own random source and clock, "http/1.1" offered
 /// over ALPN, and the trust store every server's chain is validated against - the system's, or the options' roots -
-/// plus, per host, the connection options naming it (server_name, or the identity of an address). (C3c) Two more
+/// plus, for whoever asks, a host's connection options naming it (server_name, or the identity of an address). (C3c) Two more
 /// configurations, made at their first use, offer "h2" and "http/1.1", and "h2" alone (<see cref="ConfigFor"/>): the
 /// workers engine's HTTP/2. (C4d) And a third, for QUIC's handshake, offers "h3", under the QUIC configuration of the
 /// engine's HTTP/3 connections (<see cref="QuicConfig"/>). Everything lives in native memory that never moves: the library
-/// keeps pointers to the configurations, the store and each host's options for as long as connections use them.
+/// keeps pointers to the configurations, the store and each host's options for as long as connections use them. (C5) A host's options are
+/// their caller's, who frees them with the last connection to that host (<see cref="HostOptions"/>); all else goes with the setup.
 /// </summary>
 /// <remarks>
 /// <para>
 /// Lifetime, the footgun this class exists to hold: the engine that made it frees it with <see cref="Dispose"/> only
-/// once no connection can use it any more - the workers engine after its server and upstreams are destroyed, the
+/// once no connection can use it any more, at its own end - the workers engine after its server and upstreams are destroyed, the
 /// blocking engine after its last exchange returned and every client it kept is closed. Disposing it sooner frees
 /// memory a TLS connection reads.
 /// </para>
@@ -71,11 +72,7 @@ internal sealed unsafe class TlsClient : IDisposable
     /// <summary>The options' store's room, or null.</summary>
     private byte* _room;
 
-    /// <summary>Each host's connection options (one block: the structure, then the name's octets), made at the host's
-    /// first connection and kept until <see cref="Dispose"/>: an upstream holds its pointer for its life.</summary>
-    private readonly Dictionary<string, nint> _hosts = new(StringComparer.Ordinal);
-
-    /// <summary>Guards <see cref="_hosts"/> (engines ask from any thread), and (C3c) the later configurations' making.</summary>
+    /// <summary>(C3c) Guards the later configurations' making: engines ask from any thread.</summary>
     private readonly Lock _gate = new();
 
     /// <summary>(C3c) The trust store every configuration points at (the system's or the options'), kept for the
@@ -171,7 +168,7 @@ internal sealed unsafe class TlsClient : IDisposable
     /// <see cref="Config"/>, made by <see cref="Create"/>; the two that offer h2 are made at their first use - the same random
     /// source, clock and trust store, their own ALPN list - and kept until <see cref="Dispose"/>, since an upstream keeps
     /// its configuration by pointer. (C4d) A kind raced against HTTP/3 offers over TCP what it would offer without it.
-    /// Called inside an engine's post guard, as <see cref="OptionsFor"/> is.
+    /// Called by whoever makes a pool, which holds the engine (<see cref="OriginPools"/>).
     /// </summary>
     /// <param name="kind">The request's protocol kind; never <see cref="ProtocolKind.Http3"/>, which has no TCP.</param>
     /// <returns>The configuration; valid until <see cref="Dispose"/>.</returns>
@@ -187,7 +184,7 @@ internal sealed unsafe class TlsClient : IDisposable
     /// <summary>
     /// (C4d) The HTTP/3 connections' QUIC configuration, made at its first use and kept until <see cref="Dispose"/>: the
     /// library's own choices for an HTTP/3 client (httpasm_quic_config_h3_client), over a TLS configuration that offers "h3"
-    /// and judges the server as every other of this setup does. Called inside an engine's post guard.
+    /// and judges the server as every other of this setup does. Called by whoever makes a pool, as <see cref="ConfigFor"/> is.
     /// </summary>
     /// <param name="idleTimeoutMs">QUIC's idle timeout, ms (1 at least): how long a connection may be silent before both
     /// sides take it for gone - the server's own when that is shorter. The first call's stands.</param>
@@ -288,52 +285,43 @@ internal sealed unsafe class TlsClient : IDisposable
     }
 
     /// <summary>
-    /// The connection options for a server's host - an https origin's, or (C5) an https proxy's -, made at its first use and kept until
-    /// <see cref="Dispose"/>: a DNS
+    /// The connection options for a server's host - an https origin's, or (C5) an https proxy's: a DNS
     /// name is sent as server_name (without a trailing dot, RFC 6066 3) and is the identity the certificate must name;
     /// an address is never sent (RFC 6066 3 allows no address there) and is itself the identity.
     /// </summary>
     /// <param name="host">The host, as its certificate must name it.</param>
     /// <param name="isAddress">Whether it is an address literal.</param>
-    /// <returns>The options; valid until <see cref="Dispose"/>.</returns>
-    internal HttpAsmTlsClientOptions* OptionsFor(string host, bool isAddress)
+    /// <returns>The options, an <see cref="HttpAsmTlsClientOptions"/> in a block of the C library's, with the name's octets behind it. (C5) They are the caller's, who frees them (<see cref="NativeMemory.Free"/>) once no connection and no
+    /// upstream can read them any more. (Until 2026-12-25 the setup kept them for every host that was ever asked for.)</returns>
+    internal static nint HostOptions(string host, bool isAddress)
     {
-        lock (_gate)
+        var name = isAddress ? host : host.TrimEnd('.');
+        var octets = Encoding.ASCII.GetByteCount(name);   // IdnHost: ASCII by construction
+        var block = (byte*)NativeMemory.AllocZeroed((nuint)(sizeof(HttpAsmTlsClientOptions) + octets));
+        var options = (HttpAsmTlsClientOptions*)block;
+        var text = block + sizeof(HttpAsmTlsClientOptions);
+        Encoding.ASCII.GetBytes(name, new Span<byte>(text, octets));
+        if (isAddress)
         {
-            if (_hosts.TryGetValue(host, out var known))
-                return (HttpAsmTlsClientOptions*)known;
-            var name = isAddress ? host : host.TrimEnd('.');
-            var octets = Encoding.ASCII.GetByteCount(name);   // IdnHost: ASCII by construction
-            var block = (byte*)NativeMemory.AllocZeroed((nuint)(sizeof(HttpAsmTlsClientOptions) + octets));
-            var options = (HttpAsmTlsClientOptions*)block;
-            var text = block + sizeof(HttpAsmTlsClientOptions);
-            Encoding.ASCII.GetBytes(name, new Span<byte>(text, octets));
-            if (isAddress)
-            {
-                options->Identity = text;
-                options->IdentityLength = (nuint)octets;
-            }
-            else
-            {
-                options->ServerName = text;
-                options->ServerNameLength = (nuint)octets;
-            }
-            _hosts.Add(host, (nint)block);
-            return options;
+            options->Identity = text;
+            options->IdentityLength = (nuint)octets;
         }
+        else
+        {
+            options->ServerName = text;
+            options->ServerNameLength = (nuint)octets;
+        }
+        return (nint)block;
     }
 
     /// <summary>
-    /// Frees the configuration, the store, every host's options and the library reference. Only once no connection
+    /// Frees the configuration, the store and the library reference. Only once no connection
     /// can use them (the class's remarks); a second call does nothing.
     /// </summary>
     public void Dispose()
     {
         lock (_gate)
         {
-            foreach (var block in _hosts.Values)
-                NativeMemory.Free((void*)block);
-            _hosts.Clear();
             // (C4d) QUIC's configuration, then (C3c) the TLS ones made at their first use, with their ALPN octets and
             // Certificate rooms (0 where never made).
             NativeMemory.Free(_quic);

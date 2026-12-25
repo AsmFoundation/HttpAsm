@@ -78,7 +78,7 @@ internal sealed class HttpAsmHandlers : IDisposable
             _handlers.Clear();
         }
 
-        // Outside the gate: each Dispose closes its idle connections and stops its engine; requests in flight finish.
+        // Outside the gate: each Dispose closes its idle connections and returns at once; (C5) requests in flight finish, and the engine ends behind the last of them.
         foreach (var handler in live)
             handler.Dispose();
     }

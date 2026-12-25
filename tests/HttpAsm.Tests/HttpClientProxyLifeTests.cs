@@ -7,6 +7,8 @@ using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using HttpAsm.Net.Http;
+using HttpAsm.Net.Http.Internal;
+using Interop = HttpAsm.Net.Http.Interop;
 
 namespace HttpAsm.Tests;
 
@@ -445,6 +447,71 @@ public sealed class HttpClientProxyLifeTests
         }
 
         Assert.Equal([], forms.Search());
+    }
+
+    /// <summary>What the engine does for an upstream behind a proxy, and nothing of what comes before and behind it in a request.</summary>
+    /// <param name="engine">The engine.</param>
+    /// <param name="way">The way.</param>
+    /// <param name="request">The request that it is made for.</param>
+    /// <param name="kept">Where its options go.</param>
+    /// <param name="options">The upstream's options, whole but for the proxy.</param>
+    /// <param name="error">The library's refusal.</param>
+    /// <returns>The upstream.</returns>
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "CreateBehind")]
+    private static extern unsafe nint CreateBehind(WorkersEngine engine, ProxyWay way, HttpRequestMessage request, WorkersEngine.KeptUpstream kept, Interop.HttpAsmUpstreamOptions* options, int* error);
+
+    /// <summary>Makes an upstream behind a proxy, in a frame of its own.</summary>
+    /// <param name="engine">The engine.</param>
+    /// <param name="way">The way.</param>
+    /// <param name="request">A request.</param>
+    /// <param name="kept">Where its options go.</param>
+    /// <returns>The upstream.</returns>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static unsafe nint Behind(WorkersEngine engine, ProxyWay way, HttpRequestMessage request, WorkersEngine.KeptUpstream kept)
+    {
+        var member = new Interop.HttpAsmUpstreamMember { Address = Interop.HttpAsmAddress.From(IPAddress.Loopback, way.Proxy.Port) };
+        var options = new Interop.HttpAsmUpstreamOptions { Members = &member, MemberCount = 1 };
+        int error;
+        return CreateBehind(engine, way, request, kept, &options, &error);
+    }
+
+    /// <summary>
+    /// A SOCKS user's password becomes octets on the stack of the thread whose request is the first to go that way, and the library takes a copy, which each dial sends. What a call leaves on its stack may be written over by the next one, or by none for hours: so the thread that
+    /// made the upstream stands still and calls nothing while the process's memory is searched. The library's copy is all that is there, and goes with the upstream.
+    /// </summary>
+    [Fact]
+    public void LeavesNoSocksPasswordOnTheStack()
+    {
+        Platform.RequireLinuxX64();
+        string user = $"user{Random.Shared.Next()}", password = Convert.ToHexString(RandomNumberGenerator.GetBytes(100));
+        using var forms = new HttpClientCredentialsMemoryTests.Forms(user, password, "r");
+        using var engine = new WorkersEngine(new HttpAsmClientOptions { Workers = 1 }.Clone());
+        var way = new ProxyWay(new ProxyServer(new Uri("socks5://127.0.0.1:9"), null), "origin.test", 80, user, password);
+        using var request = new HttpRequestMessage(HttpMethod.Get, "http://origin.test/");
+        var kept = new WorkersEngine.KeptUpstream(engine, new Origin(IPAddress.Loopback, 80, "origin.test"));        // (nobody ends it: it only takes what is made)
+        nint made = 0;
+        bool searched = false;
+        var thread = new Thread(() =>
+        {
+            Volatile.Write(ref made, Behind(engine, way, request, kept));
+            while (!Volatile.Read(ref searched))
+            {
+                // (no call: it would write over what this is about)
+            }
+        }) { IsBackground = true };
+        thread.Start();
+        try
+        {
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref made) != 0, 20_000));
+            Assert.StartsWith("the password at ", Assert.Single(forms.Search()), StringComparison.Ordinal);
+            Native.UpstreamDestroy(made);
+            Assert.Equal([], forms.Search());
+        }
+        finally
+        {
+            Volatile.Write(ref searched, true);
+            thread.Join();
+        }
     }
 
     /// <summary>Sends one request through a proxy with credentials, with a client and a handler that nobody holds once it is on its way.</summary>

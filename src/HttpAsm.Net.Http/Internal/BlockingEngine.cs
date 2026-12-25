@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Security.Authentication;
 using HttpAsm.Net.Http.Interop;
 using HttpAsm.Net.Http.Stages;
@@ -12,16 +13,36 @@ namespace HttpAsm.Net.Http.Internal;
 /// section 7, "C0 measured"); the owner kept two - <see cref="WorkersEngine"/>, the default, and
 /// <see cref="BlockingEngine"/> - chosen by <see cref="HttpAsmClientOptions.Engine"/>.
 /// </summary>
+/// <remarks>
+/// (C5) Disposing it is its handler's word that no new request comes: it closes what idles, returns at once, and ends when nothing is under way any more (<see cref="OriginPools"/>), however long that takes. Until then whatever is under way does all that it
+/// would have done: reads its answer, sends its content, answers a challenge, goes where a redirect leads. So a request says that it is under way, by a hold on its origin's pool, and before it has one, on the engine.
+/// </remarks>
 internal interface IClientEngine : IDisposable
 {
+    /// <summary>(C5) The engine's pools, whose holders keep it from ending: for whoever has no pool yet, or sends more often than once (<see cref="OriginPools.Enter"/>).</summary>
+    OriginPools Pools { get; }
+
+    /// <summary>(C5) What the handler does when the engine has ended, called once, on any thread: until then a request that is under way may ask for what a disposal would wipe. It must not throw.</summary>
+    Action? Ended { get; set; }
+
+    /// <summary>(C5) The pool that carries a request, held for it: for all that it sends there, and for as long as something above the connection may send it on.</summary>
+    /// <param name="origin">Where it goes.</param>
+    /// <param name="request">The request; the first one to an origin makes the pool.</param>
+    /// <returns>The pool. Footgun: the caller lets go of it (<see cref="Shared.LetGo"/>), whatever becomes of the request, and once.</returns>
+    /// <exception cref="ObjectDisposedException">The engine has ended.</exception>
+    /// <exception cref="HttpRequestException">There is no making one: the system's trust anchors did not load (https), or the library refused.</exception>
+    /// <exception cref="InvalidOperationException">(https) A trusted root is no anchor the library can use.</exception>
+    OriginPool Hold(Origin origin, HttpRequestMessage request);
+
     /// <summary>Sends one request to its origin and returns its whole response.</summary>
     /// <param name="request">The request, validated by the handler (absolute http URI, HTTP/1.1).</param>
     /// <param name="origin">Where it goes.</param>
+    /// <param name="pool">(C5) Its pool, from <see cref="Hold"/>, held until the task has ended.</param>
     /// <param name="hop">(C5) What answers a challenge: the credentials this sending carries, the connection it must go over (in the place of any of
     /// <paramref name="origin"/>'s), and where the engine tells what connection the answer kept. Null for a request that has no credentials to answer with.</param>
     /// <param name="cancellationToken">Cancels the wait for a connection and the exchange.</param>
     /// <returns>The response, its body read whole.</returns>
-    Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, RequestHop? hop, CancellationToken cancellationToken);
+    Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, OriginPool pool, RequestHop? hop, CancellationToken cancellationToken);
 
     /// <summary>(C3c) Whether the engine carries HTTP/2 and (C4d) HTTP/3 (every <see cref="ProtocolKind"/>): the workers
     /// engine does; the blocking one speaks HTTP/1.1 alone, so the handler sends a request that may go lower as HTTP/1.1
@@ -49,8 +70,8 @@ internal interface IClientEngine : IDisposable
 /// </remarks>
 internal sealed class BlockingEngine : IClientEngine
 {
-    /// <summary>Each origin's pool of connected clients.</summary>
-    private readonly ConcurrentDictionary<Origin, ClientPool> _pools = new();
+    /// <summary>Each origin's pool of connected clients, (C5) forgotten when no request comes for it any more, and with them the engine's life.</summary>
+    private readonly OriginPools _pools;
 
     /// <summary>The options, copied by the handler.</summary>
     private readonly HttpAsmClientOptions _options;
@@ -59,75 +80,47 @@ internal sealed class BlockingEngine : IClientEngine
     [ThreadStatic]
     private static RequestScratch? t_scratch;
 
-    /// <summary>(C1) The https origins' shared TLS setup, made at the first one's connect (<see cref="TlsSetup"/>) and
-    /// freed by <see cref="Retire"/> once no exchange runs and every client it kept is closed: a TLS client reads the
+    /// <summary>(C1) The https origins' shared TLS setup, made with the first one's pool (<see cref="TlsSetup"/>) and
+    /// freed by <see cref="End"/> once no exchange runs and every client it kept is closed: a TLS client reads the
     /// configuration for as long as it is open.</summary>
     private TlsClient? _tls;
 
     /// <summary>(C1) Guards <see cref="_tls"/>'s creation.</summary>
     private readonly Lock _tlsGate = new();
 
-    /// <summary>
-    /// (C1) Requests between their look at <see cref="_disposed"/> and their end - connections taken, exchanges run,
-    /// clients given back. Both sides use a full fence (this increment, then the read of <see cref="_disposed"/>;
-    /// Dispose's exchange, then the read of this), so either a request sees the engine disposed or Dispose sees it here
-    /// and leaves <see cref="Retire"/> to the last request out - the workers engine's guard, for the same reason: the
-    /// pools' semaphores and the TLS setup must outlive every request that uses them.
-    /// </summary>
-    private int _busy;
-
-    /// <summary>(C1) 1 once <see cref="Dispose"/> began: new requests are refused.</summary>
-    private int _disposed;
-
-    /// <summary>(C1) 1 once <see cref="Retire"/> ran: it runs once, whoever comes last.</summary>
-    private int _retired;
-
-    /// <summary>(C1) Closes idle clients past their windows (<see cref="HttpAsmClientOptions.IdleTimeout"/>,
-    /// <see cref="HttpAsmClientOptions.ConnectionLifetime"/>) every half window - between a quarter second and 30 s -
-    /// as .NET's pool scavenges its own; null when no window is finite or nothing is reused.</summary>
-    private readonly Timer? _scavenger;
-
     /// <summary>An engine with these options.</summary>
     /// <param name="options">The handler's copy.</param>
-    internal BlockingEngine(HttpAsmClientOptions options)
+    /// <param name="names">(C5) The handler's kept host addresses, looked through with the pools; null: there are none.</param>
+    internal BlockingEngine(HttpAsmClientOptions options, HostResolver? names = null)
     {
         _options = options;
-        // (C1) The shortest finite window decides the scavenger's period; without one, idle clients wait for their
-        // next request or the engine's end.
+        _pools = new OriginPools((origin, _) => new ClientPool(origin, this), End, LookPeriod(options), names);
+    }
+
+    /// <summary>(C1) How often the engine looks through its pools, to close the idle clients that are past their windows (<see cref="HttpAsmClientOptions.IdleTimeout"/>, <see cref="HttpAsmClientOptions.ConnectionLifetime"/>): every half of the
+    /// shorter one, between a quarter second and half a minute; (C5) and where nothing closes by itself, every half minute, for the pools that nobody asks for any more.</summary>
+    /// <param name="options">The options.</param>
+    /// <returns>The time from one look to the next, ms.</returns>
+    internal static int LookPeriod(HttpAsmClientOptions options)
+    {
         var shortest = Timeout.InfiniteTimeSpan;
         foreach (var window in (ReadOnlySpan<TimeSpan>)[options.IdleTimeout, options.ConnectionLifetime])
             if (!HttpAsmClientOptions.IsEndless(window) && (shortest == Timeout.InfiniteTimeSpan || window < shortest))
                 shortest = window;
-        if (options.ReusesConnections && shortest != Timeout.InfiniteTimeSpan)
-        {
-            var period = TimeSpan.FromTicks(Math.Clamp(shortest.Ticks / 2, TimeSpan.FromMilliseconds(250).Ticks, TimeSpan.FromSeconds(30).Ticks));
-            // (C4h) Weakly, as .NET's own pools do: a timer is held by the runtime, and would hold an engine that its owner forgot for good.
-            _scavenger = new Timer(static state =>
-            {
-                if (((WeakReference<BlockingEngine>)state!).TryGetTarget(out var engine))
-                    engine.Scavenge();
-            }, new WeakReference<BlockingEngine>(this), period, period);
-        }
+        return options.ReusesConnections && shortest != Timeout.InfiniteTimeSpan ? (int)Math.Clamp(shortest.TotalMilliseconds / 2, 250, 30_000) : 30_000;
     }
 
-    /// <summary>(C1) The scavenger's turn: every pool's expired idle clients closed - inside the requests' guard, so
-    /// <see cref="Retire"/> never frees a pool or the TLS setup under it.</summary>
-    private void Scavenge()
-    {
-        Interlocked.Increment(ref _busy);
-        try
-        {
-            if (Volatile.Read(ref _disposed) != 0)
-                return;
-            foreach (var pool in _pools.Values)
-                pool.Scavenge();
-        }
-        finally
-        {
-            if (Interlocked.Decrement(ref _busy) == 0 && Volatile.Read(ref _disposed) != 0)
-                Retire();
-        }
-    }
+    /// <inheritdoc/>
+    public OriginPools Pools => _pools;
+
+    /// <inheritdoc/>
+    public Action? Ended { get; set; }
+
+    /// <inheritdoc/>
+    /// <exception cref="ObjectDisposedException">The engine has ended.</exception>
+    /// <exception cref="HttpRequestException">(https) The system's trust anchors did not load.</exception>
+    /// <exception cref="InvalidOperationException">(https) A trusted root is no anchor the library can use.</exception>
+    public OriginPool Hold(Origin origin, HttpRequestMessage request) => _pools.Hold(origin, request);
 
     /// <inheritdoc/>
     /// <remarks>(C3c) False: the library's blocking client is one HTTP/1.1 connection, as C0 decided ("HTTP/2 and HTTP/3
@@ -139,22 +132,20 @@ internal sealed class BlockingEngine : IClientEngine
     public bool GoesThroughProxies => false;
 
     /// <inheritdoc/>
-    /// <exception cref="ObjectDisposedException">The engine was disposed before the request took a connection.</exception>
     /// <exception cref="HttpRequestException">The connect (a TLS handshake's failure with its alert named) or the
-    /// exchange failed, or (https) the system's trust anchors did not load.</exception>
-    /// <exception cref="InvalidOperationException">(https) A trusted root is no anchor the library can use.</exception>
+    /// exchange failed.</exception>
     /// <exception cref="OperationCanceledException">The token was cancelled before the answer had come whole. A request under way ends at once, its connection with it (C5); the server may have it all the
     /// same.</exception>
-    public Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, RequestHop? hop, CancellationToken cancellationToken)
+    public Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, OriginPool pool, RequestHop? hop, CancellationToken cancellationToken)
     {
-        return hop?.Begin() is PinnedClient pinned ? OverAsync() : SendAsync(request, origin, hop, null, cancellationToken);
+        return hop?.Begin() is PinnedClient pinned ? OverAsync() : SendAsync(request, origin, (ClientPool)pool, hop, null, cancellationToken);
 
         // (C5) The client that waited for this request is closed where no exchange took it - the content could not be read again, the token was cancelled -, for its server may wait for this very message.
         async Task<HttpResponseMessage> OverAsync()
         {
             try
             {
-                return await SendAsync(request, origin, hop, pinned, cancellationToken).ConfigureAwait(false);
+                return await SendAsync(request, origin, pinned.Pool, hop, pinned, cancellationToken).ConfigureAwait(false);
             }
             finally
             {
@@ -166,15 +157,14 @@ internal sealed class BlockingEngine : IClientEngine
     /// <summary>One sending, over the client that waited for it or over any.</summary>
     /// <param name="request">The request.</param>
     /// <param name="origin">Its origin.</param>
+    /// <param name="pool">(C5) Its origin's pool, which the caller holds.</param>
     /// <param name="hop">(C5) What answers a challenge, begun (<see cref="RequestHop.Begin"/>), or null.</param>
     /// <param name="pinned">(C5) The client that waited; the caller closes it where no exchange took it. Null: any.</param>
     /// <param name="cancellationToken">Cancels it.</param>
     /// <returns>The response.</returns>
-    /// <exception cref="ObjectDisposedException">The engine was disposed before the request took a connection.</exception>
     /// <exception cref="HttpRequestException">As the engine's own SendAsync.</exception>
-    /// <exception cref="InvalidOperationException">(https) A trusted root is no anchor the library can use.</exception>
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
-    private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, RequestHop? hop, PinnedClient? pinned, CancellationToken cancellationToken)
+    private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, ClientPool pool, RequestHop? hop, PinnedClient? pinned, CancellationToken cancellationToken)
     {
         // (C1's write side) A request with content is sent from the content's own memory for the types that keep it,
         // else from a pooled copy (RequestBody.ReadAsync) - either way the body is read whole before a connection is
@@ -185,63 +175,48 @@ internal sealed class BlockingEngine : IClientEngine
         using var body = request.Content is { } content
             ? await RequestBody.ReadAsync(content, cancellationToken).ConfigureAwait(false)
             : null;
-        // (C1) Inside the guard from here to the end: Dispose frees nothing a request still uses (_busy says why).
-        Interlocked.Increment(ref _busy);
+        // (C5) A client that waited has its room still.
+        if (pinned is null)
+        {
+            try
+            {
+                await pool.WaitForRoomAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw Errors.Cancelled(cancellationToken);                  // (the semaphore's own is the base class)
+            }
+        }
         try
         {
-            // (C5) A request whose client waits for it is one in flight, and finishes: its client is in the guard since the answer before.
-            if (Volatile.Read(ref _disposed) != 0 && pinned is null)
-                throw new ObjectDisposedException(nameof(HttpAsmHandler));
-            var pool = pinned?.Pool ?? _pools.GetOrAdd(origin, static (o, engine) => new ClientPool(o, engine), this);
-            // (C5) A client that waited has its room still.
-            if (pinned is null)
+            // The exchange blocks: it runs on a pool thread so the caller's thread is never the one held. Task.Run's
+            // token keeps a task that has not started from starting; one that started is ended from within
+            // (Exchange), and this await ends with it, never before - so the body is not given back while the
+            // client reads it.
+            return await Task.Run(() =>
             {
                 try
                 {
-                    await pool.WaitForRoomAsync(cancellationToken).ConfigureAwait(false);
+                    return Exchange(request, origin, hop, pool, pinned, body, cancellationToken);
                 }
-                catch (OperationCanceledException)
+                finally
                 {
-                    throw Errors.Cancelled(cancellationToken);              // (the semaphore's own is the base class)
+                    // (C5) The credentials out of this thread's buffer, whatever became of the request: the exchange was one call, so this thread is the one it ran on.
+                    if (hop is not null)
+                        t_scratch?.Wipe();
                 }
-            }
-            try
-            {
-                // The exchange blocks: it runs on a pool thread so the caller's thread is never the one held. Task.Run's
-                // token keeps a task that has not started from starting; one that started is ended from within
-                // (Exchange), and this await ends with it, never before - so the body is not given back while the
-                // client reads it.
-                return await Task.Run(() =>
-                {
-                    try
-                    {
-                        return Exchange(request, origin, hop, pool, pinned, body, cancellationToken);
-                    }
-                    finally
-                    {
-                        // (C5) The credentials out of this thread's buffer, whatever became of the request: the exchange was one call, so this thread is the one it ran on.
-                        if (hop is not null)
-                            t_scratch?.Wipe();
-                    }
-                }, cancellationToken).ConfigureAwait(false);
-            }
-            finally
-            {
-                // (C5) The room goes with its client: with one that waits again (the hop has it), and with one that no exchange took.
-                if (hop?.Kept is null && pinned is not { Waits: true })
-                    pool.Release();
-            }
+            }, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
-            // The last request out of a disposed engine frees what Dispose could not while it ran.
-            if (Interlocked.Decrement(ref _busy) == 0 && Volatile.Read(ref _disposed) != 0)
-                Retire();
+            // (C5) The room goes with its client: with one that waits again (the hop has it), and with one that no exchange took.
+            if (hop?.Kept is null && pinned is not { Waits: true })
+                pool.Release();
         }
     }
 
-    /// <summary>(C1) The engine's TLS setup, made at its first https connect (the system's trust store read from disk
-    /// then, once). Called inside a request's guard, so it is never freed meanwhile.</summary>
+    /// <summary>(C1) The engine's TLS setup, made with its first https pool (the system's trust store read from disk
+    /// then, once). (C5) Called by whoever makes one, which holds the engine: it is never freed meanwhile.</summary>
     /// <returns>The setup.</returns>
     /// <exception cref="HttpRequestException">The system's trust anchors did not load.</exception>
     /// <exception cref="InvalidOperationException">A trusted root is no anchor the library can use.</exception>
@@ -422,66 +397,47 @@ internal sealed class BlockingEngine : IClientEngine
         method == HttpMethod.Get || method == HttpMethod.Head || method == HttpMethod.Options
         || method == HttpMethod.Trace || method == HttpMethod.Put || method == HttpMethod.Delete;
 
-    /// <summary>
-    /// Refuses later requests and closes the idle connections; requests in flight finish, and the last one out frees
-    /// the rest (<see cref="Retire"/>). A second call does nothing.
-    /// </summary>
+    /// <inheritdoc/>
     /// <remarks>(C1) Until C1 this disposed every pool at once: a request still in its exchange then met a disposed
     /// semaphore at its end (ObjectDisposedException in place of its response) and kept its client open for good - and
     /// with TLS, would have read a freed configuration.</remarks>
-    public void Dispose()
+    public void Dispose() => _pools.Dispose();
+
+    /// <summary>
+    /// (C5) The engine's end: every client is closed, with its pool, and the TLS setup that they read goes behind them. On the thread of whoever held it last, for it waits for nobody.
+    /// </summary>
+    private void End()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
-            return;
         GC.SuppressFinalize(this);
-        // (C1) No scavenger turn starts any more; one under way is inside the guard (Scavenge) and ends before Retire.
-        _scavenger?.Dispose();
-        foreach (var pool in _pools.Values)
-            pool.Close();
-        if (Volatile.Read(ref _busy) == 0)
-            Retire();
+        lock (_tlsGate)
+        {
+            _tls?.Dispose();
+            _tls = null;
+        }
+        Ended?.Invoke();
     }
 
     /// <summary>
     /// (C4h) A handler that nobody disposed and nobody holds: its engine's idle connections close, and the TLS setup that they read is freed after them. No exchange runs then - each holds the engine
-    /// from its thread -, and no scavenger's turn, which holds it too.
+    /// from its thread -, and no look through the pools, which holds it too.
     /// </summary>
     /// <remarks>On .NET's pool, not here: closing a connection says goodbye to its server, and every other finalizer of the process would wait with it.</remarks>
     ~BlockingEngine() => ThreadPool.UnsafeQueueUserWorkItem(static engine => engine.Forgotten(), this, preferLocal: false);
 
-    /// <summary>(C4h) What <see cref="Dispose"/> and <see cref="Retire"/> do, for an engine that the collector found: each pool's idle clients through <see cref="ClientPool.CloseForgotten"/>, since what
+    /// <summary>(C4h) What <see cref="Dispose"/> and <see cref="End"/> do, for an engine that the collector found: each pool's idle clients through <see cref="ClientPool.CloseForsaken"/>, since what
     /// the pools are made of may have been finalized already. An exception is kept from ending the process, whose program made no call here: what it leaves behind leaks, as the whole engine
     /// would have.</summary>
     private void Forgotten()
     {
         try
         {
-            Volatile.Write(ref _disposed, 1);
-            foreach (var pool in _pools.Values)
-                pool.CloseForgotten();
-            // Last, as in Retire: a TLS client reads it for as long as it is open.
-            _tls?.Dispose();
+            _pools.Forsake();
+            _pools.CloseAll();
+            End();
         }
         catch (Exception)
         {
             // Nobody asked for this, so nobody can be told.
-        }
-    }
-
-    /// <summary>(C1) Frees what requests used, once none can any more: every pool's clients closed and its semaphore
-    /// disposed, then the TLS setup. Runs once, from Dispose or from the last request out.</summary>
-    private void Retire()
-    {
-        if (Interlocked.Exchange(ref _retired, 1) != 0)
-            return;
-        foreach (var pool in _pools.Values)
-            pool.Dispose();
-        _pools.Clear();
-        // Last: no client is open any more to read it.
-        lock (_tlsGate)
-        {
-            _tls?.Dispose();
-            _tls = null;
         }
     }
 
@@ -493,7 +449,7 @@ internal sealed class BlockingEngine : IClientEngine
     private readonly record struct Lease(nint Client, object Handle, bool Reused, long Born);
 
     /// <summary>
-    /// (C5) A client that waits for the next message of NTLM or Negotiate. No request finds it meanwhile, for it is in no pool; its room there stays taken, as a connection in use takes it; and it is inside the engine's guard (<see cref="_busy"/>), so that
+    /// (C5) A client that waits for the next message of NTLM or Negotiate. No request finds it meanwhile, for it is not among its pool's idle ones; its room there stays taken, as a connection in use takes it; and it holds the pool, so that
     /// what it reads as long as it is open - the TLS configuration - outlives it, whenever the engine is disposed.
     /// </summary>
     private sealed class PinnedClient : KeptConnection
@@ -509,8 +465,8 @@ internal sealed class BlockingEngine : IClientEngine
             : base(origin)
         {
             (Pool, _lease) = (pool, lease);
-            // (by a request inside the guard: never the first one in)
-            Interlocked.Increment(ref pool.Engine._busy);
+            // (never in vain: the request whose answer it came with holds the pool)
+            pool.TryHold();
         }
 
         /// <summary>The pool it goes back to.</summary>
@@ -521,8 +477,8 @@ internal sealed class BlockingEngine : IClientEngine
         internal Lease Claim()
         {
             Take();
-            // (never the last one out: the request that claims it is inside the guard itself)
-            Interlocked.Decrement(ref Pool.Engine._busy);
+            // (never the last one: the request that claims it holds the pool itself)
+            Pool.LetGo();
             return _lease with { Reused = true };
         }
 
@@ -544,12 +500,11 @@ internal sealed class BlockingEngine : IClientEngine
             Leave();
         }
 
-        /// <summary>The client is gone from here: so is its room, and its place in the guard, whose last one out ends a disposed engine.</summary>
+        /// <summary>The client is gone from here: so is its room, and its hold on the pool.</summary>
         private void Leave()
         {
             Pool.Release();
-            if (Interlocked.Decrement(ref Pool.Engine._busy) == 0 && Volatile.Read(ref Pool.Engine._disposed) != 0)
-                Pool.Engine.Retire();
+            Pool.LetGo();
         }
     }
 
@@ -557,7 +512,7 @@ internal sealed class BlockingEngine : IClientEngine
     /// One origin's connected clients: idle ones to reuse, and a count of open ones held under the options'
     /// <see cref="HttpAsmClientOptions.MaxConnectionsPerOrigin"/> by a semaphore each request waits on.
     /// </summary>
-    private sealed class ClientPool : IDisposable
+    private sealed class ClientPool : OriginPool
     {
         /// <summary>(C1) An idle client: when it was dialled and since when it idles (Environment.TickCount64).</summary>
         /// <param name="Client">The native client.</param>
@@ -571,11 +526,14 @@ internal sealed class BlockingEngine : IClientEngine
         private readonly Origin _origin;
         private readonly uint _connectTimeout;
 
-        /// <summary>(C1) The engine, for its TLS setup (an https origin's connects).</summary>
-        private readonly BlockingEngine _engine;
+        /// <summary>(C1) The engine's TLS setup, for an https origin's connects; null in the clear.</summary>
+        private readonly TlsClient? _tls;
+
+        /// <summary>(C5) TLS's options for the origin's host (<see cref="TlsClient.HostOptions"/>), read by its connects; 0 in the clear.</summary>
+        private nint _tlsOptions;
 
         /// <summary>(C1) 1 once the engine was disposed: a client given back is closed, not kept.</summary>
-        private int _closed;
+        private int _retired;
 
         /// <summary>(C1) An idle client older than this since it was given back is closed, not reused; 0: no limit
         /// (<see cref="HttpAsmClientOptions.IdleTimeout"/> infinite).</summary>
@@ -591,10 +549,17 @@ internal sealed class BlockingEngine : IClientEngine
         /// <summary>A pool for one origin.</summary>
         /// <param name="origin">The origin.</param>
         /// <param name="engine">The engine (its options, and its TLS setup for an https origin).</param>
+        /// <exception cref="HttpRequestException">(https) The system's trust anchors did not load: no pool is kept, and the next request tries again.</exception>
+        /// <exception cref="InvalidOperationException">(https) A trusted root is no anchor the library can use.</exception>
         internal ClientPool(Origin origin, BlockingEngine engine)
+            : base(origin, engine._pools)
         {
             _origin = origin;
-            _engine = engine;
+            if (origin.Tls)
+            {
+                _tls = engine.TlsSetup();
+                _tlsOptions = TlsClient.HostOptions(origin.Host, origin.HostIsAddress);
+            }
             var options = engine._options;
             _room = new SemaphoreSlim(options.MaxConnectionsPerOrigin, options.MaxConnectionsPerOrigin);
             // (0: none.) The connect's bound, over TLS the handshake's too; Open takes it off the connection behind them.
@@ -616,9 +581,6 @@ internal sealed class BlockingEngine : IClientEngine
         /// <summary>(C5) The handler's cookies: what is for a request goes with it, and what its answer sets goes there; null for none.</summary>
         internal HttpAsmCookies? Cookies { get; }
 
-        /// <summary>(C5) The engine, for a client that waits inside its guard.</summary>
-        internal BlockingEngine Engine => _engine;
-
         /// <summary>Waits until a connection may be used: one per request in flight, at most the option's count.</summary>
         /// <param name="cancellationToken">Cancels the wait.</param>
         /// <returns>When room was taken.</returns>
@@ -632,9 +594,8 @@ internal sealed class BlockingEngine : IClientEngine
         /// <param name="fresh">(C5) A new one, whatever idles: for a request that a reused connection broke under. The pool never has more open by it than it may, for that connection was one of them.</param>
         /// <returns>The lease: the client, whether it was reused (only a reused one may be found closed and retried),
         /// and its dial's time (its lifetime's start). Whoever has it gives it to <see cref="Return"/> or <see cref="Discard"/>.</returns>
-        /// <exception cref="HttpRequestException">(https) The system's trust anchors did not load; or the library has no memory for a client.</exception>
-        /// <exception cref="InvalidOperationException">(https) A trusted root is no anchor the library can use.</exception>
-        internal unsafe Lease Rent(bool fresh)
+        /// <exception cref="HttpRequestException">The library has no memory for a client.</exception>
+        internal Lease Rent(bool fresh)
         {
             var now = Environment.TickCount64;
             while (!fresh && _idle.TryTake(out var idle))
@@ -643,9 +604,6 @@ internal sealed class BlockingEngine : IClientEngine
                     return new Lease(idle.Client, idle.Handle, true, idle.Born);
                 Native.ClientClose(idle.Client);
             }
-            // What the opening needs and may throw for is made before the client is: nobody has a client yet whom an exception would lose it for.
-            if (_origin.Tls)
-                _engine.TlsSetup().OptionsFor(_origin.Host, _origin.HostIsAddress);
             var client = Native.ClientCreate();
             return client != 0
                 ? new Lease(client, client, false, now)
@@ -659,16 +617,9 @@ internal sealed class BlockingEngine : IClientEngine
         {
             // (2026-12-18) The library's one address type: IPv4 or IPv6, read during the connect only.
             var address = HttpAsmAddress.From(_origin.Address, _origin.Port);
-            int opened;
-            if (!_origin.Tls)
-            {
-                opened = Native.ClientOpen(client, &address, _connectTimeout, null, null);
-            }
-            else
-            {
-                var tls = _engine.TlsSetup();                               // (made by Rent, and the options with it: nothing of this throws)
-                opened = Native.ClientOpen(client, &address, _connectTimeout, tls.Config, tls.OptionsFor(_origin.Host, _origin.HostIsAddress));
-            }
+            var opened = _tls is null
+                ? Native.ClientOpen(client, &address, _connectTimeout, null, null)
+                : Native.ClientOpen(client, &address, _connectTimeout, _tls.Config, (HttpAsmTlsClientOptions*)_tlsOptions);
             // (C5) The library keeps the connect's bound for every later wait. Until 2026-12-25 it stayed, and an answer that took longer than a connect may failed its request.
             if (opened == 0 && Timed)
                 _ = Native.ClientTimeout(client, 0);                        // (refused only for a connection that is gone, as the send will be)
@@ -687,10 +638,10 @@ internal sealed class BlockingEngine : IClientEngine
                 return;
             }
             _idle.Add(new Idle(lease.Client, lease.Handle, lease.Born, now));
-            // Added, then the flag read behind a full fence (Close sets it with one, then drains): either Close's drain
+            // Added, then the flag read behind a full fence (Retire sets it with one, then drains): either Retire's drain
             // sees this client, or this sees the flag and drains it - never kept open by a disposed engine.
             Interlocked.MemoryBarrier();
-            if (Volatile.Read(ref _closed) != 0)
+            if (Volatile.Read(ref _retired) != 0)
                 CloseIdle();
         }
 
@@ -702,9 +653,13 @@ internal sealed class BlockingEngine : IClientEngine
         private bool Expired(in Idle idle, long now) =>
             (_idleMs != 0 && now - idle.Since >= _idleMs) || (_lifetimeMs != 0 && now - idle.Born >= _lifetimeMs);
 
-        /// <summary>(C1) The scavenger's pass: every idle client past its windows closed, the rest kept. A request
-        /// renting meanwhile may find the bag empty for those microseconds and dial: never a client used twice.</summary>
-        internal void Scavenge()
+        /// <inheritdoc/>
+        protected override bool IsUnused => _idle.IsEmpty;
+
+        /// <inheritdoc/>
+        /// <remarks>(C1) Every idle client past its windows is closed, the rest kept. A request
+        /// renting meanwhile may find the bag empty for those microseconds and dial: never a client used twice.</remarks>
+        internal override void LookAfter()
         {
             var now = Environment.TickCount64;
             var keep = new List<Idle>();
@@ -717,9 +672,9 @@ internal sealed class BlockingEngine : IClientEngine
             }
             foreach (var idle in keep)
                 _idle.Add(idle);
-            // As Return: a pool closed meanwhile closes what was put back.
+            // As Return: a pool retired meanwhile closes what was put back.
             Interlocked.MemoryBarrier();
-            if (Volatile.Read(ref _closed) != 0)
+            if (Volatile.Read(ref _retired) != 0)
                 CloseIdle();
         }
 
@@ -727,10 +682,11 @@ internal sealed class BlockingEngine : IClientEngine
         /// <param name="client">The client.</param>
         internal void Discard(nint client) => Native.ClientClose(client);
 
-        /// <summary>(C1) The engine was disposed: every idle client closes now, and every one given back later.</summary>
-        internal void Close()
+        /// <inheritdoc/>
+        /// <remarks>(C1) Every idle client closes here, and every one given back later.</remarks>
+        internal override void Retire(bool last)
         {
-            Interlocked.Exchange(ref _closed, 1);
+            Interlocked.Exchange(ref _retired, 1);
             CloseIdle();
         }
 
@@ -741,20 +697,29 @@ internal sealed class BlockingEngine : IClientEngine
                 Native.ClientClose(idle.Client);
         }
 
-        /// <summary>(C4h) Closes every idle client of a pool that the collector found, with nobody else at it. Not by taking them: a ConcurrentBag finds a thread's own part through a ThreadLocal, whose
-        /// finalizer may have run by now, and a look at it throws then. A copy of the bag needs none.</summary>
-        internal void CloseForgotten()
+        /// <inheritdoc/>
+        /// <remarks>(C4h) Every idle client is closed, with nobody else at the pool. Not by taking them: a ConcurrentBag finds a thread's own part through a ThreadLocal, whose
+        /// finalizer may have run by now, and a look at it throws then. A copy of the bag needs none.</remarks>
+        internal override void CloseForsaken()
         {
             foreach (var idle in _idle.ToArray())
                 Native.ClientClose(idle.Client);
+            FreeOptions();
         }
 
-        /// <summary>Closes every idle client and frees the semaphore - (C1) only once no request uses the pool (the
-        /// engine's Retire).</summary>
-        public void Dispose()
+        /// <inheritdoc/>
+        protected override void Close()
         {
             CloseIdle();
             _room.Dispose();
+            FreeOptions();
+        }
+
+        /// <summary>(C5) Frees TLS's options for the origin's host, once every client that read them is closed.</summary>
+        private unsafe void FreeOptions()
+        {
+            NativeMemory.Free((void*)_tlsOptions);
+            _tlsOptions = 0;
         }
     }
 }

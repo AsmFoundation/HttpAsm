@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using HttpAsm.Net.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Http;
@@ -237,6 +239,79 @@ public sealed class HttpClientFactoryTests
             Disposed |= disposing;
             base.Dispose(disposing);
         }
+    }
+
+    /// <summary>A handler of .NET's that records its disposal and does everything else as ever.</summary>
+    /// <param name="inner">The handler.</param>
+    private sealed class Watched(HttpMessageHandler inner) : DelegatingHandler(inner)
+    {
+        /// <summary>Whether <see cref="Dispose(bool)"/> ran with disposing set.</summary>
+        public bool Disposed { get; private set; }
+
+        /// <summary>Records the disposal.</summary>
+        /// <param name="disposing">True from Dispose.</param>
+        protected override void Dispose(bool disposing)
+        {
+            Disposed |= disposing;
+            base.Dispose(disposing);
+        }
+    }
+
+    /// <summary>Asks a named client for a stream, in a method that keeps nothing of the client.</summary>
+    /// <param name="factory">The factory.</param>
+    /// <param name="name">The client's name.</param>
+    /// <returns>The stream, its head read.</returns>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<Stream> OpenAsync(IHttpClientFactory factory, string name) => await factory.CreateClient(name).GetStreamAsync("", TestContext.Current.CancellationToken);
+
+    /// <summary>
+    /// (M5's client, C5) What a handler's lifetime may not do: the factory disposes a handler whose time is over once nobody holds a client of it, though a program still reads an answer that came by it. The answer goes on to its end, long after that, as it does with
+    /// .NET's handler beside it; and then the engine ends. (Until 2026-12-25 the answer broke off.)
+    /// </summary>
+    /// <returns>The test.</returns>
+    /// <remarks>It takes the factory's own times: a second is the shortest lifetime that there is, and what has expired is looked through every ten.</remarks>
+    [Fact]
+    public async Task ReadsOnBehindTheHandlersLifetime()
+    {
+        Platform.RequireLinuxX64();
+        using var goOn = new ManualResetEventSlim();
+        using var origin = new RawUpstream((socket, _) =>
+        {
+            while (RawUpstream.TryReadHead(socket, out string _head, out List<byte> _rest))
+            {
+                socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\nthe first "u8.ToArray());
+                goOn.Wait(TimeSpan.FromMinutes(1));
+                socket.Send("last"u8.ToArray());
+            }
+        });
+        var services = new ServiceCollection();
+        var theirs = new Watched(new SocketsHttpHandler());
+        services.ConfigureHttpClientDefaults(client => client.ConfigureHttpClient(c => c.BaseAddress = new Uri($"http://127.0.0.1:{origin.Port}/")));
+        services.AddHttpClient("ours").UseHttpAsm(o => o.Workers = 1).SetHandlerLifetime(TimeSpan.FromSeconds(1));
+        services.AddHttpClient("theirs").ConfigurePrimaryHttpMessageHandler(() => theirs).SetHandlerLifetime(TimeSpan.FromSeconds(1));
+        using var provider = services.BuildServiceProvider();
+        var factory = provider.GetRequiredService<IHttpClientFactory>();
+        var ours = Assert.IsType<HttpAsmHandler>(Primary(provider.GetRequiredService<IHttpMessageHandlerFactory>().CreateHandler("ours")));
+        Stream[] streams = [await OpenAsync(factory, "ours"), await OpenAsync(factory, "theirs")];
+        Assert.Equal(2, origin.Connections);
+        var clock = Stopwatch.StartNew();
+        while (!(ours.IsDisposed && theirs.Disposed) && clock.Elapsed < TimeSpan.FromSeconds(60))
+        {
+            GC.Collect();                                                   // (the factory waits for it: so it learns that no client is left)
+            await Task.Delay(500, TestContext.Current.CancellationToken);
+        }
+
+        Assert.Equal((true, true), (ours.IsDisposed, theirs.Disposed));
+        await Task.Delay(200, TestContext.Current.CancellationToken);
+        Assert.False(HttpClientDisposeTests.HasEnded(ours), "the engine ended under an answer that is still read");
+        goOn.Set();
+        foreach (Stream stream in streams)
+        {
+            using var reader = new StreamReader(stream);
+            Assert.Equal("the first last", await reader.ReadToEndAsync(TestContext.Current.CancellationToken));
+        }
+
+        HttpClientDisposeTests.Until(() => HttpClientDisposeTests.HasEnded(ours), "the engine did not end behind its last answer");
     }
 
     /// <summary>Why UseHttpAsm registers HttpAsmHandlers: IHttpClientFactory alone disposes no handler it holds active

@@ -43,7 +43,8 @@ namespace HttpAsm.Net.Http;
 /// so a handler per request opens a connection per request.
 /// </para>
 /// <para>
-/// Dispose it where its life ends, and every response where nobody reads it any more. What nobody disposed goes when the garbage collector finds that nobody can reach it, as with .NET's own handler -
+/// Dispose it where its life ends, and every response where nobody reads it any more. (C5) A disposal is the end of new requests, as with .NET's own handler, and of none that is under way: it returns at once, and what was begun goes on for as long as it
+/// takes - an answer that is read slowly, an upload, a redirect's next hop. The workers' threads and the connections end with the last of it. What nobody disposed goes when the garbage collector finds that nobody can reach it, as with .NET's too -
 /// (C4h) a handler with its workers' threads and its connections, a response with its connection or its stream -, and holds all of that until then.
 /// </para>
 /// </remarks>
@@ -96,6 +97,9 @@ public sealed class HttpAsmHandler : HttpMessageHandler
     /// <summary>The handler's own copy of its options, for the tests (HttpClientFactoryTests reads what UseHttpAsm
     /// built): never change it - the engine read it once, when the first request made it.</summary>
     internal HttpAsmClientOptions Options => _options;
+
+    /// <summary>(C5) The engine, for the tests: whether it has ended, and what it keeps. Null until the first request.</summary>
+    internal IClientEngine? Engine => _engine;
 
     /// <summary>Whether the handler was disposed, for the tests (whether IHttpClientFactory ever disposes the handler
     /// UseHttpAsm gave it).</summary>
@@ -214,21 +218,24 @@ public sealed class HttpAsmHandler : HttpMessageHandler
             IClientEngine engine = _options.Engine switch
             {
                 HttpAsmClientEngine.Workers => new WorkersEngine(_options, _names),
-                HttpAsmClientEngine.Blocking => new BlockingEngine(_options),
+                HttpAsmClientEngine.Blocking => new BlockingEngine(_options, _names),
                 _ => throw new System.Diagnostics.UnreachableException($"engine {_options.Engine}"),
             };
             _engine = engine;
+            engine.Ended = Wipe;
             // Innermost first; .NET's order (HttpMessageHandlerStage's remarks). Each part of C5 puts its stage in its place here.
             var connection = _connection = new HttpConnectionHandler(engine, _names, proxy, proxyCredentials);
             HttpMessageHandlerStage stages = connection;
-            // -- credentials: around the connection, so that each hop of a redirect is challenged and answered on its own
+            // -- credentials: around the connection, so that each hop of a redirect is challenged and answered on its own. (The outermost stage that sends more than once holds the engine meanwhile; the connection's does so where that is the
+            // answers' stage, below.)
+            var follows = _options.MaxRedirects > 0;
             if (_options.Credentials is { } credentials)
-                stages = _authentication = new AuthenticationHandler(connection, credentials, _options.PreAuthenticate);
+                stages = _authentication = new AuthenticationHandler(connection, credentials, _options.PreAuthenticate, follows ? null : engine.Pools);
 
             // -- redirects: around the credentials
             RedirectHandler? redirects = null;
-            if (_options.MaxRedirects > 0)
-                stages = redirects = new RedirectHandler(_options.MaxRedirects, stages, disableAuthOnRedirect: _options.Credentials is not (null or CredentialCache));
+            if (follows)
+                stages = redirects = new RedirectHandler(_options.MaxRedirects, stages, disableAuthOnRedirect: _options.Credentials is not (null or CredentialCache), _options.Credentials is null ? null : engine.Pools);
 
             // -- content codings: outermost, so that what a redirect or a challenge carried is never decoded
             DecompressionHandler? codings = null;
@@ -244,27 +251,34 @@ public sealed class HttpAsmHandler : HttpMessageHandler
         }
     }
 
-    /// <summary>Closes the idle connections and refuses later requests; requests in flight finish.</summary>
+    /// <summary>
+    /// Closes the idle connections and refuses later requests (<see cref="ObjectDisposedException"/>); (C5) whatever is under way goes on as if nothing had happened, without a limit of its own, and the workers' threads end with the last of it. It returns
+    /// at once, may be called from inside a request - from its content, the credentials, a proxy -, and more than once.
+    /// </summary>
     /// <param name="disposing">True from <see cref="IDisposable.Dispose"/>.</param>
+    /// <remarks>It is <see cref="HttpClient"/>'s own disposal that cancels the sends it still waits for, not an answer's body whose head it has handed over. Footgun: a program that ends its handler to end its requests has to cancel them; and one that waits for
+    /// their end has to await them, for this does not.</remarks>
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
             IClientEngine? engine;
-            AuthenticationHandler? authentication;
-            HttpConnectionHandler? connection;
             lock (_gate)
             {
                 if (_disposed)
                     return;
                 _disposed = true;
-                (engine, authentication, connection) = (_engine, _authentication, _connection);
+                engine = _engine;
             }
-            // The engine first: the last requests end with it, and nothing is taken by a server or a proxy any more.
             engine?.Dispose();
-            authentication?.Dispose();
-            connection?.Dispose();
         }
         base.Dispose(disposing);
+    }
+
+    /// <summary>(C5) The engine has ended (<see cref="IClientEngine.Ended"/>), so no request asks for credentials any more, and no server and no proxy takes any: what is as good as a password is wiped.</summary>
+    private void Wipe()
+    {
+        _authentication?.Dispose();
+        _connection?.Dispose();
     }
 }

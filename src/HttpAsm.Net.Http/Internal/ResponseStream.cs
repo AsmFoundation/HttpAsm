@@ -41,7 +41,7 @@ internal abstract class StreamedBody : IValueTaskSource<int>
     /// <summary>(C5) -ENOMEM: no memory for what came behind the body.</summary>
     protected const int Enomem = -12;
 
-    /// <summary>The engine: its server, and the guard every native call passes (a call never races its disposal).</summary>
+    /// <summary>The engine, whose server every native call needs. (C5) The body holds its pool, and through it the engine, up to its final status: no call is made behind that.</summary>
     protected readonly WorkersEngine Engine;
 
     /// <summary>The native stream (httpasm_upstream_stream *), valid until its final status.</summary>
@@ -140,8 +140,8 @@ internal abstract class StreamedBody : IValueTaskSource<int>
             if (FinalStatus != 0)
                 return;
             // A read on its way holds a buffer the worker writes into: a drain would end it as a cancel does anyway
-            // (httpasm.h), so the cancel says so at once. A drain refused (off, the engine disposed, -EBUSY) is
-            // cancelled too: the stream is not final, so the cancel still finds it - or the stop ends it.
+            // (httpasm.h), so the cancel says so at once. A drain refused (off, -EBUSY) is
+            // cancelled too: the stream is not final, so the cancel still finds it.
             if (!ReadOnItsWay && Engine.DrainStream(Stream) == 0)
                 return;
             Engine.CancelStream(Owner.Context);

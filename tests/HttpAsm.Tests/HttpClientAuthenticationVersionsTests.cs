@@ -323,6 +323,44 @@ public sealed class HttpClientAuthenticationVersionsTests
         }
     }
 
+    /// <summary>The server says so to a handler that was disposed meanwhile: the request goes over HTTP/1.1 all the same, on a connection that is made for it then, and the engine ends behind that.</summary>
+    /// <param name="kind">Its content: none, one that is sent from its own memory, or one that writes itself.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("none")]
+    [InlineData("kept")]
+    [InlineData("streamed")]
+    public async Task GoesLowerThoughItsHandlerWasDisposed(string kind)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        TaskCompletionSource asked = new(TaskCreationOptions.RunContinuationsAsynchronously), goOn = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using Origin origin = await StartAsync(pki.Server, async context =>
+        {
+            if (context.Request.Protocol == "HTTP/2")
+            {
+                asked.TrySetResult();
+                await goOn.Task;
+                context.Features.Get<IHttpResetFeature>()!.Reset(0xD);
+                return;
+            }
+
+            using var reader = new StreamReader(context.Request.Body);
+            await context.Response.WriteAsync($"in {(await reader.ReadToEndAsync(context.RequestAborted)).Length}", context.RequestAborted);
+        });
+        using HttpMessageHandler handler = SideBySide.Handler(SideBySideHandler.Workers, root: pki.Root);
+        using var client = new HttpClient(handler, disposeHandler: false);
+        using HttpContent? content = kind switch { "none" => null, "kept" => new ByteArrayContent(new byte[100_000]), _ => new StreamContent(new MemoryStream(new byte[100_000])) };
+        Task<string> sending = AskAsync(client, origin.Uri, "2.0", content: content);
+        await asked.Task.WaitAsync(TimeSpan.FromSeconds(20), Ends);
+        handler.Dispose();
+        await Task.Delay(30, Ends);
+        goOn.SetResult();
+        Assert.Equal(kind == "none" ? "1.1 200 in 0" : "1.1 200 in 100000", await sending);
+        Assert.Equal((string[])["HTTP/2 -", "HTTP/1.1 -"], origin.Seen);
+        HttpClientDisposeTests.Until(() => HttpClientDisposeTests.HasEnded(handler), "the engine did not end behind its last request");
+    }
+
     /// <summary>A content that watches itself: it writes its octets a piece at a time, and tells when two serializations of it run at once.</summary>
     /// <param name="octets">What it writes.</param>
     private sealed class Watched(byte[] octets) : HttpContent

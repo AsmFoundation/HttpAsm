@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Net.Http;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -17,37 +16,29 @@ internal sealed partial class WorkersEngine
     /// <summary>The most octets that a tunnel's texts have each: the origin's host, a SOCKS user's name and password.</summary>
     internal const int TunnelTextMost = 255;
 
-    /// <summary>The upstreams whose proxy may ask who is there, each with its way: what <see cref="OnTunnel"/> finds the proxy's credentials by. An entry
-    /// is made before the upstream's first request, and lives as long as the upstream.</summary>
-    private readonly ConcurrentDictionary<nint, ProxyWay> _tunnels = new();
-
-    /// <summary>1 once every worker has ended (<see cref="Dispose"/>, after the stop). An answer to a tunnel's question is given until then, not until
-    /// <see cref="_disposed"/>: a request on its way may finish within the stop's grace, and its dial waits for that answer.</summary>
-    private int _stopped;
-
-    /// <summary>Cancelled once every worker has ended: a program's credentials that still think about an answer then do so for nobody. Never disposed,
-    /// for they may still hold its token.</summary>
+    /// <summary>Cancelled once every worker has ended (<see cref="End"/>), and not when the handler is disposed, whose requests go on and may need another tunnel: a program's credentials that still think about an answer then do so for nobody. Never
+    /// disposed, for they may still hold its token.</summary>
     private readonly CancellationTokenSource _unasked = new();
 
     /// <summary>httpasm_upstream_create for an origin behind a proxy: <paramref name="options"/> as they are for the origin itself, and the way to it.</summary>
     /// <param name="way">The way.</param>
     /// <param name="request">The request that makes the upstream: its User-Agent goes to an HTTP proxy with every CONNECT of this upstream.</param>
+    /// <param name="kept">What is made for the origin: an https proxy's TLS options go there, whatever comes of the upstream.</param>
     /// <param name="options">The options, whole but for the proxy.</param>
     /// <param name="error">-errno on failure.</param>
     /// <returns>The upstream, or 0.</returns>
     /// <exception cref="HttpRequestException">(An https proxy) The system's trust anchors did not load.</exception>
     /// <exception cref="InvalidOperationException">(An https proxy) A trusted root is no anchor the library can use.</exception>
     /// <remarks>.NET's handler sends the User-Agent that it saw last, here it is the first: the library writes the CONNECT once.</remarks>
-    private unsafe nint CreateBehind(ProxyWay way, HttpRequestMessage request, HttpAsmUpstreamOptions* options, int* error)
+    private unsafe nint CreateBehind(ProxyWay way, HttpRequestMessage request, KeptUpstream kept, HttpAsmUpstreamOptions* options, int* error)
     {
         var server = way.Proxy;
         var proxy = new HttpAsmUpstreamProxy { Kind = way.Kind, Port = way.Port };
         if (server.Tls)
         {
-            // Kept by pointer, both, as the origin's own are: the setup outlives the upstreams. It offers http/1.1, which is what a proxy is asked in.
-            var tls = TlsSetup();
-            proxy.Tls = (nint)tls.Config;
-            proxy.TlsOptions = (nint)tls.OptionsFor(server.Host, server.HostIsAddress);
+            // Kept by pointer, both, as the origin's own are. The configuration is the setup's, which outlives the upstreams, and offers http/1.1, which is what a proxy is asked in.
+            proxy.Tls = (nint)TlsSetup().Config;
+            proxy.TlsOptions = kept.ProxyOptions = TlsClient.HostOptions(server.Host, server.HostIsAddress);
         }
         var asks = way.IsTunnel && server.Answers is not null;
         if (asks)
@@ -77,7 +68,7 @@ internal sealed partial class WorkersEngine
                 upstream = Native.UpstreamCreate(options, error);
             }
             if (upstream != 0 && asks)
-                _tunnels[upstream] = way;
+                _calling[upstream] = kept;
             return upstream;
         }
         finally
@@ -106,7 +97,7 @@ internal sealed partial class WorkersEngine
     }
 
     /// <summary>This engine as a callback's context, made at its first use: weak, so that a handler its owner forgot is not kept alive by it.</summary>
-    /// <returns>The context, valid until <see cref="Dispose"/> has seen every worker end.</returns>
+    /// <returns>The context, valid until <see cref="End"/> has seen every worker end.</returns>
     private nint Self()
     {
         lock (_tlsGate)
@@ -126,15 +117,15 @@ internal sealed partial class WorkersEngine
     /// <param name="tunnel">The question's number; 0: no question, the dial is over.</param>
     /// <param name="answer">The proxy's answer to the CONNECT before, or the dial's end, valid for this call; null for a dial's first CONNECT.</param>
     /// <returns>For a question 1: <see cref="Authorize"/> says it, now or later; 0: nobody does - a first CONNECT goes without, a refusal stands. For an
-    /// end as <see cref="End"/>.</returns>
+    /// end as <see cref="DialEnded"/>.</returns>
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe int OnTunnel(nint context, nint upstream, ulong tunnel, HttpAsmClientResponse* answer)
     {
         try
         {
-            if (GCHandle.FromIntPtr(context).Target is not WorkersEngine engine || !engine._tunnels.TryGetValue(upstream, out var way))
+            if (GCHandle.FromIntPtr(context).Target is not WorkersEngine engine || !engine._calling.TryGetValue(upstream, out var pool) || pool.Origin.Way is not { } way)
                 return 0;
-            return tunnel == 0 ? End(way, answer) : answer is null ? engine.AskFirst(way, tunnel) : engine.AskAgain(way, tunnel, answer);
+            return tunnel == 0 ? DialEnded(way, answer) : answer is null ? engine.AskFirst(way, tunnel) : engine.AskAgain(way, tunnel, answer);
         }
         catch (Exception)
         {
@@ -147,7 +138,7 @@ internal sealed partial class WorkersEngine
     /// <param name="way">The way.</param>
     /// <param name="answer">The end: the last question's number, and the 2xx with its fields or the status 0.</param>
     /// <returns>0: the tunnel is used, or there is none; 1: it is not, and its requests fail (<see cref="HttpRequestError.UserAuthenticationError"/>).</returns>
-    private static unsafe int End(ProxyWay way, HttpAsmClientResponse* answer)
+    private static unsafe int DialEnded(ProxyWay way, HttpAsmClientResponse* answer)
     {
         if (way.Proxy.Over is not { } over)
             return 0;
@@ -256,21 +247,25 @@ internal sealed partial class WorkersEngine
     /// <param name="tunnel">The question's number.</param>
     /// <param name="value">Proxy-Authorization's value; null: none.</param>
     /// <returns>False when the library did not take it, and the dial goes on waiting.</returns>
-    /// <remarks>Inside the posting guard, as every call that needs the server: Dispose frees it once nobody is there. It asks <see cref="_stopped"/>, not
-    /// <see cref="_disposed"/>, for the reason that one gives.</remarks>
+    /// <remarks>It holds the engine for as long as it takes, and not before: the credentials may think about an answer for longer than anybody waits for it.</remarks>
     private unsafe bool Authorize(ulong tunnel, byte[]? value)
     {
-        Interlocked.Increment(ref _posting);
         try
         {
-            if (Volatile.Read(ref _stopped) != 0)
-                return true;                                        // no dial is left
-            fixed (byte* octets = value)
-                return Native.UpstreamTunnelAuthorize(_server, tunnel, octets, (nuint)(value?.Length ?? 0)) is 0 or Ecanceled;
+            if (!_pools.TryHold())
+                return true;                                        // the engine has ended: nobody waits
+            try
+            {
+                fixed (byte* octets = value)
+                    return Native.UpstreamTunnelAuthorize(_server, tunnel, octets, (nuint)(value?.Length ?? 0)) is 0 or Ecanceled;
+            }
+            finally
+            {
+                _pools.LetGo();
+            }
         }
         finally
         {
-            Interlocked.Decrement(ref _posting);
             CryptographicOperations.ZeroMemory(value);
         }
     }

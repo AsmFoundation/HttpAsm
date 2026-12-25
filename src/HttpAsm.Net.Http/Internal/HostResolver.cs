@@ -95,6 +95,19 @@ internal sealed class HostResolver(Func<string, CancellationToken, Task<IPAddres
     /// <returns>False: look the name up again.</returns>
     internal bool Holds(KeptAddress kept) => kept.Holds(_clock());
 
+    /// <summary>(C5) Lets go of the addresses whose time is over, which nobody uses and nobody else would take away: a name that is asked for again gets a new one at once.</summary>
+    /// <returns>Whether any is kept still: for the engine, which calls this as often as it looks after its pools (<see cref="OriginPools.Look"/>), and stops when nothing is left.</returns>
+    internal bool Sweep()
+    {
+        var now = _clock();
+        foreach (var name in _names)
+        {
+            if (!name.Value.Holds(now))
+                _names.TryRemove(name);                                     // (this address alone, not one that a lookup put there meanwhile)
+        }
+        return !_names.IsEmpty;
+    }
+
     /// <summary>Forgets a name's address after a request to it failed: the next request looks it up again (a server
     /// that moved, a name whose address changed) instead of failing for the rest of the minute.</summary>
     /// <param name="name">The host name.</param>

@@ -1082,7 +1082,7 @@ public sealed class HttpClientRedirectTests
     /// <summary>An engine that answers from a script, for what the stages do between two exchanges.</summary>
     /// <param name="answer">Says for a URI the status, and the Location or null.</param>
     /// <param name="content">The answers' content; null for none.</param>
-    private sealed class ScriptedEngine(Func<Uri, (int Status, string? Location)> answer, HttpContent? content = null) : IClientEngine
+    private sealed class ScriptedEngine(Func<Uri, (int Status, string? Location)> answer, HttpContent? content = null) : EngineOfATest
     {
         /// <summary>What answers.</summary>
         private readonly ScriptedStage stage = new(answer);
@@ -1090,28 +1090,18 @@ public sealed class HttpClientRedirectTests
         /// <summary>The URIs it was asked for, in order.</summary>
         public List<Uri> Asked => stage.Asked;
 
-        /// <summary>Yes.</summary>
-        public bool SpeaksHttp2 => true;
-
-        /// <summary>Yes; no test here has one.</summary>
-        public bool GoesThroughProxies => true;
-
         /// <summary>Answers.</summary>
         /// <param name="request">The request.</param>
         /// <param name="origin">Unused.</param>
+        /// <param name="pool">Unused.</param>
         /// <param name="hop">Unused.</param>
         /// <param name="cancellationToken">Unused.</param>
         /// <returns>The answer.</returns>
-        public async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, RequestHop? hop, CancellationToken cancellationToken)
+        public override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, OriginPool pool, RequestHop? hop, CancellationToken cancellationToken)
         {
             HttpResponseMessage response = await stage.SendAsync(request, async: true, cancellationToken);
             response.Content = content ?? response.Content;
             return response;
-        }
-
-        /// <summary>It holds nothing.</summary>
-        public void Dispose()
-        {
         }
     }
 

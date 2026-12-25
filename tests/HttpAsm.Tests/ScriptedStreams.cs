@@ -18,6 +18,12 @@ internal enum StreamEnd
 
     /// <summary>Nowhere: not even its head comes, and only the client can end it.</summary>
     Silent,
+
+    /// <summary>To its end as well, but for a pause at <see cref="StreamPlan.At"/> octets of its content, which lasts until <see cref="StreamPlan.Until"/> is over.</summary>
+    Paused,
+
+    /// <summary>Nowhere: once it may begin, the request is turned away as one that the server did not look at (as those of <see cref="StreamPlan.Refusals"/> are, at once).</summary>
+    TurnedAway,
 }
 
 /// <summary>What a scripted server does with one request over HTTP/2 or HTTP/3.</summary>
@@ -49,14 +55,14 @@ internal sealed record StreamPlan(int Status)
     /// <summary>How far the answer goes.</summary>
     public StreamEnd End { get; init; }
 
-    /// <summary>Where a <see cref="StreamEnd.Broken"/> or <see cref="StreamEnd.Held"/> one ends, in octets of its content.</summary>
+    /// <summary>Where a <see cref="StreamEnd.Broken"/> or <see cref="StreamEnd.Held"/> one ends, and a <see cref="StreamEnd.Paused"/> one pauses, in octets of its content.</summary>
     public int At { get; init; }
 
     /// <summary>How often the request is turned away before it is answered, as one that the server did not look at (REFUSED_STREAM, H3_REQUEST_REJECTED): the client may send it again whatever its method is.</summary>
     public int Refusals { get; init; }
 
-    /// <summary>What a <see cref="StreamEnd.Broken"/> answer waits for before it breaks off; null: nothing. (A break that comes right behind the head is told by the request or by the read, as it happens; a test that knows which waits
-    /// here until the program has the head.)</summary>
+    /// <summary>What a <see cref="StreamEnd.Broken"/> answer waits for before it breaks off, and a <see cref="StreamEnd.Paused"/> one before it goes on; null: nothing. (A break that comes right behind the head is told by the request or by the read,
+    /// as it happens; a test that knows which waits here until the program has the head.)</summary>
     public Task? Until { get; init; }
 
     /// <summary>Called once a <see cref="StreamEnd.Held"/> or <see cref="StreamEnd.Silent"/> answer goes no further. On the server's thread, so it must not wait for anything.</summary>
@@ -211,6 +217,9 @@ internal sealed class StreamScript(int seed, StreamSettings settings, Func<Strea
     /// <summary>How often the next request for each target was turned away so far.</summary>
     private readonly Dictionary<string, int> refused = [];
 
+    /// <summary>The numbers of the connections that are over.</summary>
+    private readonly HashSet<int> over = [];
+
     /// <summary>Held by whoever looks at the script's state: each connection's thread for a frame, and the test for a moment.</summary>
     internal Lock Gate { get; } = new();
 
@@ -226,6 +235,21 @@ internal sealed class StreamScript(int seed, StreamSettings settings, Func<Strea
             return [.. requests];
         }
     }
+
+    /// <summary>Whether a connection is over, whichever side ended it.</summary>
+    /// <param name="connection">Its number, from 1.</param>
+    /// <returns>True when it is.</returns>
+    public bool IsOver(int connection)
+    {
+        lock (Gate)
+        {
+            return over.Contains(connection);
+        }
+    }
+
+    /// <summary>A connection is over. Under <see cref="Gate"/>.</summary>
+    /// <param name="connection">Its number.</param>
+    internal void End(int connection) => over.Add(connection);
 
     /// <summary>Waits until every request's stream is over, both ways: what a client keeps open once its program is done with it, it has forgotten.</summary>
     /// <param name="ms">For how long.</param>
@@ -310,8 +334,11 @@ internal sealed class StreamSide(StreamScript script, int number, StreamWire wir
         /// <summary>It goes no further (<see cref="StreamEnd.Held"/>, <see cref="StreamEnd.Silent"/>).</summary>
         public bool Holds { get; set; }
 
+        /// <summary>It goes to its end from here on.</summary>
+        public bool GoesOn => Request.Plan.End == StreamEnd.Whole || (Request.Plan.End == StreamEnd.Paused && Request.Plan.Until is not { IsCompleted: false });
+
         /// <summary>The octets of its content that are to go.</summary>
-        public int Limit => Request.Plan.End == StreamEnd.Whole ? Request.Plan.Content.Length : Math.Min(Request.Plan.At, Request.Plan.Content.Length);
+        public int Limit => GoesOn ? Request.Plan.Content.Length : Math.Min(Request.Plan.At, Request.Plan.Content.Length);
 
         /// <summary>The next thing is a piece of its content.</summary>
         public bool IsAtItsContent => Headed && Sent < Limit;
@@ -405,6 +432,7 @@ internal sealed class StreamSide(StreamScript script, int number, StreamWire wir
     /// <summary>The connection is over, and with it every stream that was still open: a client that closes a connection gives up what goes on over it.</summary>
     public void OnEnd()
     {
+        script.End(number);
         foreach (long stream in answers.Keys)
         {
             OnGivenUp(stream, WithTheConnection, content: true, answer: !answers[stream].Request.Answered);
@@ -453,7 +481,8 @@ internal sealed class StreamSide(StreamScript script, int number, StreamWire wir
             return wire.Room(request.Stream) > 0;
         }
 
-        return !answer.Headed || request.Plan.End == StreamEnd.Whole || (wire.HasArrived(request.Stream) && (request.Plan.End == StreamEnd.Held || request.Plan.Until is not { IsCompleted: false }));
+        return !answer.Headed || answer.GoesOn
+               || (request.Plan.End != StreamEnd.Paused && wire.HasArrived(request.Stream) && (request.Plan.End == StreamEnd.Held || request.Plan.Until is not { IsCompleted: false }));
     }
 
     /// <summary>An answer's next frame.</summary>
@@ -469,6 +498,13 @@ internal sealed class StreamSide(StreamScript script, int number, StreamWire wir
             return;
         }
 
+        if (plan.End == StreamEnd.TurnedAway)
+        {
+            wire.Refuse(request.Stream);
+            request.Answered = request.Stopped = true;
+            return;
+        }
+
         if (answer.Interim < plan.Interim.Length)
         {
             (int status, (string, string)[] fields) = plan.Interim[answer.Interim++];
@@ -476,7 +512,7 @@ internal sealed class StreamSide(StreamScript script, int number, StreamWire wir
             return;
         }
 
-        bool isLast = plan.End == StreamEnd.Whole && plan.Trailers.Length == 0;
+        bool isLast = answer.GoesOn && plan.Trailers.Length == 0;
         if (!answer.Headed)
         {
             // (an answer without content ends with its head, or behind it: servers do both)
