@@ -31,6 +31,8 @@ CPU time per request from the process itself.
 
 `gzip`, `br`, `zstd` and `deflate` read a JSON text of 1 MiB as a server coded it (`gzip -6`, `brotli -q 5`, `zstd -3`), `gzip-16k`, `br-16k` and `zstd-16k` one of 16 KiB with 32
 requests in flight, and `plain-json` the text as it is; `redirect` is sent on once, `cookie` sends one cookie, `private` sends credentials ahead, `forward` goes through an HTTP proxy.
+`digest` does what `private` does by Digest, which .NET's handler never sends ahead; `private-asked` and `digest-asked` send nothing ahead, so that each request is refused first;
+`unasked` is `small` with credentials that nobody asks for.
 Both handlers are set alike for each (`HTTPCLIENT_BENCH_DECOMPRESS`, `_CREDENTIALS`, `_PROXY`), whatever either does by default. The texts are made at the start (python3, gzip, brotli
 and zstd), or come from a folder made before (`FILES`). .NET 10 has no Zstandard: leave `sockets` out there.
 
