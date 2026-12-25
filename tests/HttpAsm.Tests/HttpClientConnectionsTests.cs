@@ -317,21 +317,25 @@ public sealed class HttpClientConnectionsTests
 
     /// <summary>
     /// HTTP/2 with a connection for each of four workers (Http2ConnectionPerWorker), which a limit below four does not give: the origin has one connection then, as without that option. And where a request allows HTTP/1.1 as well, whose connections the limit has to count, it takes a
-    /// limit that gives each worker a share.
+    /// limit that gives each worker a share. So it is where HTTP/3 was asked for too, which this server does not speak.
     /// </summary>
     /// <param name="limit">The limit.</param>
-    /// <param name="exact">Whether nothing but HTTP/2 will do.</param>
+    /// <param name="version">The version that is asked for.</param>
+    /// <param name="exact">Whether nothing but that version will do.</param>
     /// <param name="connections">The connections that sixteen requests at once have.</param>
     /// <returns>The test.</returns>
     [Theory]
-    [InlineData(3, true, 1)]
-    [InlineData(4, true, 4)]
-    [InlineData(int.MaxValue, true, 4)]
-    [InlineData(4, false, 1)]
-    [InlineData((4 * 64) - 1, false, 1)]
-    [InlineData(4 * 64, false, 4)]
-    [InlineData(int.MaxValue, false, 4)]
-    public async Task GivesEachWorkerAConnectionWhereTheLimitDoes(int limit, bool exact, int connections)
+    [InlineData(3, "2.0", true, 1)]
+    [InlineData(4, "2.0", true, 4)]
+    [InlineData(int.MaxValue, "2.0", true, 4)]
+    [InlineData(4, "2.0", false, 1)]
+    [InlineData((4 * 64) - 1, "2.0", false, 1)]
+    [InlineData(4 * 64, "2.0", false, 4)]
+    [InlineData(int.MaxValue, "2.0", false, 4)]
+    [InlineData(4, "3.0", false, 1)]
+    [InlineData((4 * 64) - 1, "3.0", false, 1)]
+    [InlineData(4 * 64, "3.0", false, 4)]
+    public async Task GivesEachWorkerAConnectionWhereTheLimitDoes(int limit, string version, bool exact, int connections)
     {
         Platform.RequireLinuxX64();
         CancellationToken token = TestContext.Current.CancellationToken;
@@ -353,7 +357,7 @@ public sealed class HttpClientConnectionsTests
             Tls = new HttpAsmTlsOptions { TrustedRoots = [pki.Root] },
         }))
         {
-            DefaultRequestVersion = HttpVersion.Version20,
+            DefaultRequestVersion = Version.Parse(version),
             DefaultVersionPolicy = exact ? HttpVersionPolicy.RequestVersionExact : HttpVersionPolicy.RequestVersionOrLower,
         };
         for (int burst = 0; burst < 3; burst++)
@@ -363,6 +367,48 @@ public sealed class HttpClientConnectionsTests
         }
 
         Assert.Equal(connections, origin.Connections);
+        origin.AssertNoFailures();
+    }
+
+    /// <summary>
+    /// HTTP/2 where every worker has connections of its own (Http2ConnectionPerWorker) and more than one of them (EnableMultipleHttp2Connections), to a server that allows one stream on each: a worker opens its share of the limit and no more,
+    /// or four workers would have four times what the program allows.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task SharesTheLimitBetweenWorkersWithConnectionsOfTheirOwn()
+    {
+        Platform.RequireLinuxX64();
+        const int Workers = 4, Limit = 8;
+        CancellationToken token = TestContext.Current.CancellationToken;
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake((3, 1));                                     // (SETTINGS_MAX_CONCURRENT_STREAMS)
+            while (peer.ReadRequest() is { } request)
+            {
+                Thread.Sleep(5);
+                peer.Respond(request.Stream, 200, "ok"u8.ToArray());
+            }
+        });
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions
+        {
+            Workers = Workers,
+            Http2ConnectionPerWorker = true,
+            EnableMultipleHttp2Connections = true,
+            MaxConnectionsPerOrigin = Limit,
+        }))
+        {
+            DefaultRequestVersion = HttpVersion.Version20,
+            DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact,
+        };
+        for (int burst = 0; burst < 3; burst++)
+        {
+            // (sixteen for each worker: far more than its two connections take, so each opens what it may)
+            string[] answers = await Task.WhenAll(Enumerable.Range(0, 16 * Workers).Select(_ => client.GetStringAsync($"http://127.0.0.1:{origin.Port}/", token)));
+            Assert.All(answers, answer => Assert.Equal("ok", answer));
+        }
+
+        Assert.Equal(Limit, origin.Connections);
         origin.AssertNoFailures();
     }
 

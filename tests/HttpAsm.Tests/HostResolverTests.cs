@@ -25,6 +25,9 @@ public sealed class HostResolverTests
         /// <summary>What the next lookup answers.</summary>
         public IPAddress[] Answer { get; set; } = answer;
 
+        /// <summary>What happens between the question and the answer; null: nothing.</summary>
+        public Action? Meanwhile { get; set; }
+
         /// <summary>The lookup.</summary>
         /// <param name="name">The name (ignored).</param>
         /// <param name="token">Ignored.</param>
@@ -32,12 +35,13 @@ public sealed class HostResolverTests
         public Task<IPAddress[]> Resolve(string name, CancellationToken token)
         {
             Interlocked.Increment(ref Calls);
+            Meanwhile?.Invoke();
             return Task.FromResult(Answer);
         }
     }
 
     /// <summary>The first lookup's answer serves every request of the next minute; past it, the name is looked up
-    /// again and the new answer served.</summary>
+    /// again and the new answer served. (C5) The minute begins with the question: an answer that took its time is as old as that.</summary>
     [Fact]
     public async Task KeepsAnAnswerForAMinute()
     {
@@ -55,6 +59,16 @@ public sealed class HostResolverTests
         now += 1;                                                           // the minute has passed
         Assert.Equal(IPAddress.Parse("10.0.0.2"), await names.ResolveAsync("example.test", token));
         Assert.Equal(2, lookup.Calls);
+
+        now += 60_000;
+        lookup.Meanwhile = () => now += 20_000;
+        await names.ResolveAsync("example.test", token);
+        now += 39_999;
+        await names.ResolveAsync("example.test", token);
+        Assert.Equal(3, lookup.Calls);
+        now += 1;
+        await names.ResolveAsync("example.test", token);
+        Assert.Equal(4, lookup.Calls);
     }
 
     /// <summary>A forgotten name (a request to it failed) is looked up again at once; other names keep theirs.</summary>
@@ -138,7 +152,10 @@ public sealed class HostResolverTests
         Volatile.Write(ref says, silent ? silence.Task : Task.FromException<IPAddress[]>(new SocketException((int)SocketError.TryAgain)));
         for (int minute = 1; minute <= 3; minute++)
         {
-            Interlocked.Add(ref now, 60_000);
+            // (a whole one, whoever gave it: with less, everybody would come to wait again, and again)
+            Interlocked.Add(ref now, 59_999);
+            Assert.True(names.Holds(kept));
+            Interlocked.Increment(ref now);
             Assert.False(names.Holds(kept));
             kept = await names.KeptAsync("a.test", token).AsTask().WaitAsync(Soon, token);
             Assert.Equal((before, true), (kept.Address, names.Holds(kept)));
@@ -167,20 +184,19 @@ public sealed class HostResolverTests
             Interlocked.Add(ref now, 60_000);
         }
 
-        while (names.Holds(kept))
-        {
-            await Task.Delay(1, token);
-        }
-
+        HttpClientDisposeTests.Until(() => !names.Holds(kept), "the address of before holds behind an answer that has another one");
         Assert.Equal(after, await names.ResolveAsync("a.test", token).AsTask().WaitAsync(Soon, token));
     }
 
-    /// <summary>(C5) A name server that says that there is no such name is believed, whenever it says so: the address of before is gone, and no silence brings it back.</summary>
+    /// <summary>(C5) A name server that says that there is no such name, or no address for it, is believed, whenever it says so: the address of before is gone, and no silence brings it back.</summary>
     /// <param name="late">Whether it says so only when the request that asked has gone on with the address of before.</param>
+    /// <param name="word">What it says.</param>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task DropsAnAddressWhoseNameIsGone(bool late)
+    [InlineData(false, SocketError.HostNotFound)]
+    [InlineData(true, SocketError.HostNotFound)]
+    [InlineData(false, SocketError.NoData)]
+    [InlineData(true, SocketError.NoData)]
+    public async Task DropsAnAddressWhoseNameIsGone(bool late, SocketError word)
     {
         CancellationToken token = TestContext.Current.CancellationToken;
         long now = 0;
@@ -197,12 +213,8 @@ public sealed class HostResolverTests
             Assert.True(names.Holds(kept));
         }
 
-        gone.SetException(new SocketException((int)SocketError.HostNotFound));
-        while (names.Holds(kept))
-        {
-            await Task.Delay(1, token);
-        }
-
+        gone.SetException(new SocketException((int)word));
+        HttpClientDisposeTests.Until(() => !names.Holds(kept), "the address holds, though the name server knows none for the name");
         HttpRequestException none = await Assert.ThrowsAsync<HttpRequestException>(() => names.ResolveAsync("a.test", token).AsTask().WaitAsync(Soon, token));
         Assert.Equal(HttpRequestError.NameResolutionError, none.HttpRequestError);
         Volatile.Write(ref says, Task.FromException<IPAddress[]>(new SocketException((int)SocketError.TryAgain)));
@@ -416,6 +428,28 @@ public sealed class HostResolverTests
         }
 
         Assert.Equal(expected, string.Join(' ', led));
+    }
+
+    /// <summary>
+    /// (C5) An address is as new as the last answer that had it first: until then whoever had to connect was led there, so the youngest connection may be as young as that, and the time that one may live is counted from it. Two minutes here, of which the first is over when the name turns.
+    /// </summary>
+    [Fact]
+    public async Task IsAsNewAsTheLastAnswerThatHasItFirst()
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        IPAddress one = IPAddress.Parse("10.0.0.1"), other = IPAddress.Parse("10.0.0.2");
+        long now = 0;
+        bool turned = false;
+        var names = new HostResolver((_, _) => Task.FromResult<IPAddress[]>(turned ? [other, one] : [one, other]), () => now, connections: TimeSpan.FromMinutes(2)) { Patience = Timeout.InfiniteTimeSpan, IsOpenAt = _ => true };
+        var led = new List<IPAddress>();
+        for (int minute = 0; minute < 5; minute++)
+        {
+            turned = minute >= 2;
+            led.Add(await names.ResolveAsync("a.test", token));
+            now += 60_000;
+        }
+
+        Assert.Equal([one, one, one, other, other], led);
     }
 
     /// <summary>(C5) An address that was forgotten is over for everybody who has it (<see cref="HostResolver.Holds"/>), and one that was looked up since is not: whoever made something of the first asks again.</summary>
