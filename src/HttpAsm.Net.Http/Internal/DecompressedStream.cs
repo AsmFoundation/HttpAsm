@@ -12,8 +12,9 @@ namespace HttpAsm.Net.Http.Internal;
 /// </summary>
 /// <remarks>
 /// <para>
-/// What it holds while its content comes: a buffer of <see cref="InputSize"/> octets for the coded body - as large as the workers engine lends at once, so that the octets a worker reads land here without a
-/// copy -, and a <see cref="ContentDecoder"/>. Both are taken with the first read and given back at the content's end, which gives the body's connection back as well; a disposal has nothing left to do then.
+/// What it holds while its content comes: a buffer for the coded body - as large as the workers engine would lend for the next read, 16 to 256 KiB (<see cref="BodyReadStream.NextRead"/>), so that the octets a worker reads land here without a
+/// copy -, and a <see cref="ContentDecoder"/>. Both are taken with the first read and given back at the content's end, which gives the body's connection back as well; a disposal has nothing left to do then. A content whose server says
+/// little at a time waits with 16 KiB. (Until 2026-12-25 every one held 256 KiB, and a copy 128 KiB more: some 400 event streams in gzip that waited at once ended a process whose heap may have 128 MiB.)
 /// </para>
 /// <para>
 /// The end is the coding's and the message's: after the coded stream's own end the message is read on, for a second gzip member or zstd frame may follow, and so that a message cut short is told whatever
@@ -26,8 +27,7 @@ namespace HttpAsm.Net.Http.Internal;
 /// </remarks>
 internal sealed class DecompressedStream : Stream
 {
-    /// <summary>The most coded octets asked for at once: what the body's stream hands on to its worker as it is (<see cref="WorkersEngine.AheadSize"/>); a smaller buffer would be filled from a second one of
-    /// that size.</summary>
+    /// <summary>The coded octets asked for at once where the body does not say what is best: a stream of the program's own, or one of .NET's.</summary>
     private const int InputSize = WorkersEngine.AheadSize;
 
     /// <summary>The octets decoded at a time for a copy (<see cref="CopyToAsync(Stream, int, CancellationToken)"/>).</summary>
@@ -195,9 +195,21 @@ internal sealed class DecompressedStream : Stream
     }
 
     /// <summary>Where the body's next octets go: only once everything that came was decoded.</summary>
-    /// <returns>The whole of <see cref="_buffer"/>.</returns>
+    /// <returns><see cref="_buffer"/>, or as much of it as the read asks for.</returns>
     private Memory<byte> Refill()
     {
+        if (_source is BodyReadStream body)
+        {
+            // (C5) As much as the body would ask its worker for: with less it would fill a buffer of its own first, and with more this would hold for hours what a few octets need.
+            var size = body.NextRead;
+            if (_buffer is { } other && other.Length != size)
+            {
+                _buffer = null;
+                ArrayPool<byte>.Shared.Return(other);
+            }
+            _buffer ??= ArrayPool<byte>.Shared.Rent(size);
+            return _buffer.AsMemory(0, size);
+        }
         // A body that lies in memory needs no more room than it has. (1 at the least: a read into no room says 0, which would be the end.)
         _buffer ??= ArrayPool<byte>.Shared.Rent(_source!.CanSeek ? (int)Math.Clamp(_source.Length, 1, InputSize) : InputSize);
         return _buffer;
@@ -272,7 +284,8 @@ internal sealed class DecompressedStream : Stream
     /// </summary>
     /// <param name="room">The buffer.</param>
     /// <param name="decoded">How many octets of content are in it; 0 at the content's end, or for a buffer without room.</param>
-    /// <returns>True when the read is answered with <paramref name="decoded"/>; false when more of the body has to come first (<see cref="Refill"/>, <see cref="Came"/>).</returns>
+    /// <returns>True when the read is answered with <paramref name="decoded"/>; false when more of the body has to come first (<see cref="Refill"/>, <see cref="Came"/>). A buffer without room is answered once something came that is not
+    /// decoded yet: whether it makes an octet is only known by decoding it.</returns>
     /// <exception cref="InvalidDataException">The content cannot be decoded (as .NET's). Every octet before the fault was read first.</exception>
     /// <exception cref="HttpIOException">The content cannot be decoded. Every octet before the fault was read first.</exception>
     /// <exception cref="ObjectDisposedException">The original content was disposed before the first read.</exception>
@@ -282,10 +295,12 @@ internal sealed class DecompressedStream : Stream
         decoded = 0;
         if (_fault != 0)
             throw Failure(_fault);
-        if (_ended || room.IsEmpty)
+        if (_ended)
             return true;
         if (_source is null)
             Open();
+        if (room.IsEmpty)
+            return _more || !_input.IsEmpty;
         while (_more || !_input.IsEmpty)
         {
             _decoder ??= ContentDecoder.Rent(_coding);
@@ -312,7 +327,7 @@ internal sealed class DecompressedStream : Stream
     }
 
     /// <summary>Reads the content's next octets, blocking until some come.</summary>
-    /// <param name="buffer">Where they go.</param>
+    /// <param name="buffer">Where they go; empty: waits until something came, and takes nothing.</param>
     /// <returns>How many; 0 at the content's end, or for a buffer without room.</returns>
     /// <exception cref="InvalidDataException">The content cannot be decoded, for a handler whose <see cref="HttpAsmClientOptions.Decompression"/> was set.</exception>
     /// <exception cref="HttpIOException">The content cannot be decoded, for any other; or the message was cut short.</exception>
@@ -366,7 +381,7 @@ internal sealed class DecompressedStream : Stream
     }
 
     /// <summary>Reads the content's next octets: at once where they came already, on the caller's thread.</summary>
-    /// <param name="buffer">Where they go; the reader may not touch it until the read is answered.</param>
+    /// <param name="buffer">Where they go; the reader may not touch it until the read is answered. Empty: waits until something came, and takes nothing.</param>
     /// <param name="cancellationToken">Cancels the read, and with it the body, which is ended in its worker.</param>
     /// <returns>How many; 0 at the content's end, or for a buffer without room.</returns>
     /// <exception cref="InvalidDataException">The content cannot be decoded, for a handler whose <see cref="HttpAsmClientOptions.Decompression"/> was set.</exception>
@@ -509,11 +524,12 @@ internal sealed class DecompressedStream : Stream
     /// <exception cref="ObjectDisposedException">The content was disposed meanwhile.</exception>
     private async Task CopyAsync(Stream destination, bool async, CancellationToken cancellationToken)
     {
-        var room = ArrayPool<byte>.Shared.Rent(CopySize);
+        byte[]? room = null;
         try
         {
             while (true)
             {
+                room ??= ArrayPool<byte>.Shared.Rent(CopySize);
                 while (TryDecode(room, out var decoded))
                 {
                     if (decoded == 0)
@@ -527,6 +543,10 @@ internal sealed class DecompressedStream : Stream
                     Errors.ThrowIfCancelled(cancellationToken);
                     ObjectDisposedException.ThrowIf(Volatile.Read(ref _use) == Closing, this);
                 }
+                // (C5) No room is held for what is not there yet: the server may take hours, and many such copies may wait at once.
+                var idle = room;
+                room = null;
+                ArrayPool<byte>.Shared.Return(idle);
                 Came(async
                     ? await _source!.ReadAsync(Refill(), cancellationToken).ConfigureAwait(false)
                     : _source!.Read(Refill().Span));
@@ -534,7 +554,8 @@ internal sealed class DecompressedStream : Stream
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(room);
+            if (room is not null)
+                ArrayPool<byte>.Shared.Return(room);
             Exit();
         }
     }

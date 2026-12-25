@@ -10483,7 +10483,10 @@ typedef struct httpasm_upstream_options {
     uint32_t response_timeout_ms;       /* the response head must come within this of the request
                                            leaving, and a body must keep moving within it, the
                                            request's as well as the answer's; default 30000 */
-    uint32_t keepalive_ms;              /* an idle connection closes after this; default 5000.
+    uint32_t keepalive_ms;              /* an idle connection closes after this; default 5000. (C5) Sooner
+                                           where its server says how long it keeps one (an answer's
+                                           Keep-Alive: timeout=N): a second before that, so that no
+                                           request meets the server's close.
                                            Footgun: an activator that stops an idle application
                                            only once its connections close (fastrun's) is kept
                                            running by a longer one */

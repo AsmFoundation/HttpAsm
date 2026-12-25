@@ -598,7 +598,7 @@ internal unsafe struct HttpAsmTlsClientOptions
 /// <see cref="ClientSend"/>, <see cref="ClientClose"/>) wait on the network and keep the normal transition, so a GC
 /// never waits for a server's answer; so do the server and upstream calls, which allocate and may wake a worker.
 /// The HTTP/1.1 codec's sans-I/O functions (httpasm_h1_write_request, _parse_response, _chunked_decode,
-/// _parse_trailers) were bound here for the sockets engine, which C0 measured and the owner removed on 2026-12-14.
+/// _parse_trailers) were bound here for the sockets engine, which C0 measured and the owner removed on 2026-12-14; (C5) the first of them is here again, for a request that failed.
 /// </remarks>
 internal static unsafe partial class Native
 {
@@ -761,6 +761,14 @@ internal static unsafe partial class Native
     /// <param name="totalMilliseconds">The time for the whole of it, request and answer: -ETIMEDOUT; 0: none.</param>
     [LibraryImport(Library, EntryPoint = "httpasm_client_limit")]
     internal static partial void ClientLimit(nint client, nuint maxResponse, uint totalMilliseconds);
+
+    /// <summary>(C5) Writes a request's head as HTTP/1.1 has it, for what it says of a request that no rule allows (<see cref="Internal.RequestScratch.IsRefused"/>).</summary>
+    /// <param name="head">Where it goes.</param>
+    /// <param name="capacity">The room there.</param>
+    /// <param name="request">The request.</param>
+    /// <returns>The head's length; 0: there is too little room; -HTTPASM_ERROR_*: the rule that it breaks.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_h1_write_request")]
+    internal static partial long H1WriteRequest(byte* head, nuint capacity, HttpAsmRequest* request);
 
     /// <summary>Sends a request and reads its final response whole on a blocking client.</summary>
     /// <param name="client">The client.</param>

@@ -184,7 +184,8 @@ program that knows nothing of it. Once it is set, to whatever, .NET's rule holds
   one that is unknown or not set, and four at the most. The field then names what is left.
 - **A part of a content (206) is never decoded**, since a part of compressed octets decodes to nothing. A request for a range
   therefore asks for `identity`, unless it names codings itself.
-- **What it holds** while a content is read, for each of its codings: a buffer of 256 KiB at the most, and a decoder of 127 KiB.
+- **What it holds** while a content is read, for each of its codings: a buffer for what comes, 16 KiB where that is little at a time
+  and 256 KiB at the most, and a decoder of 127 KiB.
   br's and zstd's grow with the content, up to the window the server compressed it with: 22 MiB for br and 9 MiB for zstd at
   the most. Both go back at the content's end. The process keeps decoders of up to 1 MiB for the next answers, one for each
   processor, and frees those that two full garbage collections found unused.
@@ -211,6 +212,14 @@ other differences: [Content codings](httpclient-moving.md#content-codings).
   socket completes once the kernel took it. The body is framed by the content's length, or chunked when it
   declares none. A content that ends inside its first piece, and the whole declared body written at once, go in
   one post, as a kept content does.
+- **A content that waits** - for a recording to go on, for the next part of what it passes on - has what it wrote sent 20 ms after the
+  first octet of it, and its request's head as long after it began to wait, though it never flushes; a flush sends both at once.
+  (.NET's handler keeps up to 4 KiB over HTTP/1.1 and 32 KiB over HTTP/2 until a flush.)
+- **A content that waits hears that its request is over** - refused, given up, or answered to its end over HTTP/2 or HTTP/3 - by the
+  token that its `SerializeToStreamAsync` was given; a write after that throws `ObjectDisposedException`. The send's own token
+  ends the content only until the answer is there.
+  - Footgun: over HTTP/1.1 nobody looks for the answer before the content's end, as with .NET's handler. A server that answers early,
+    or closes, is heard with the content's next write.
 - **A content that writes more or fewer octets than it declared** fails its request with an
   `HttpRequestException`, as .NET's handler fails it. What a content throws comes out of the request as it does there: an
   `IOException` and an `InvalidOperationException` inside an `HttpRequestException`, any other as it was thrown.
@@ -233,12 +242,17 @@ other differences: [Content codings](httpclient-moving.md#content-codings).
 it ahead of the caller, so a reader that waits leaves the rest in the server's sending and the kernel's buffers, as
 with .NET's own handler. (The `Blocking` engine is another matter: there `SendAsync` completes once the whole answer is in memory.)
 
-- **Reads of the response's stream** smaller than 256 KiB go through a 256 KiB read-ahead: one hand-off from the
-  worker for each 256 KiB, then the reads after it are answered from what it brought. A larger read is lent to the
-  worker whole, and a body in the clear with a Content-Length is received straight into it.
+- **Reads of the response's stream** smaller than 256 KiB go through a read-ahead of up to 256 KiB: one hand-off from
+  the worker for each 256 KiB, then the reads after it are answered from what it brought. A larger read is lent to the
+  worker whole, and a body in the clear with a Content-Length is received straight into it. A body that names no length
+  is asked for 64 KiB first, and then for as much as its server keeps up with: one that waits for the server's next word,
+  an event stream say, holds 16 KiB.
+- **A read into an empty buffer** (`ReadAsync(Memory<byte>.Empty)`) waits until there is something to read, or the end, and takes
+  nothing, as with .NET's handler: who carries many quiet streams needs a buffer only for one that has said something.
 - **HttpClient's own buffering** - `GetByteArrayAsync`, `GetStringAsync`, `ReadAsByteArrayAsync`, and `GetAsync` with
   its default `ResponseContentRead` - takes the body in reads of its length, up to 1 MiB each, each answered only once
-  it is full: a 1 MiB answer is one hand-off from the worker.
+  it is full: a 1 MiB answer is one hand-off from the worker. One without a length is asked for 64 KiB first and four
+  times as much each time, so its first megabyte is three.
 - **A response disposed before its end is drained**: its worker reads the rest and drops it, then keeps the
   connection for the next request - unless more is left than `MaxResponseDrainSize` (known at once from a
   Content-Length; then the connection closes at once), the drain takes longer than `ResponseDrainTimeout`, or the
@@ -391,6 +405,10 @@ Footgun: under `Blocking`, every request in flight holds a thread-pool thread fo
 threads slowly: 256 requests at a time to a server that takes 50 ms for each went through at 143 a second, where that server allows
 5,120 and `Workers` reached them ([the measurement](../benchmarks/httpclient.md#in-the-clear)).
 
+Footgun: `Blocking` reads an answer whole before the program sees its head, and holds it in memory till then: 2 GB, if the server
+sends so much. `HttpClient.MaxResponseContentBufferSize` does not make it less, nor does reading the answer as a stream. Choose
+`Workers` for servers that are not your own: it holds back what nobody has read yet.
+
 ## The options
 
 | `HttpAsmClientOptions` | Default | `SocketsHttpHandler`'s counterpart |
@@ -465,7 +483,7 @@ exception's message names the library's own code.
 | The request names no absolute URI | `InvalidOperationException` | - |
 | It asks for a version or a scheme that is none of HTTP's, or for `TransferEncodingChunked` in HTTP/1.0; or it needs HTTP/2, HTTP/3 or a proxy, and the engine is `Blocking` | `NotSupportedException` | - |
 | It sets `TransferEncodingChunked` and has no content | `HttpRequestException`: `Unknown` | `InvalidOperationException` |
-| It cannot be sent: a character past US-ASCII or a control character in a field; a field `Upgrade`, `Keep-Alive` or `Proxy-Connection`; CONNECT | `HttpRequestException`: `Unknown` | - |
+| It cannot be sent: a character past US-ASCII or a control character in a field; a field `Upgrade`; CONNECT | `HttpRequestException`: `Unknown` | - |
 | HTTP/3 alone may carry it, and it goes over `http` or through a proxy | `HttpRequestException`: `VersionNegotiationError` | - |
 | The name does not resolve | `HttpRequestException`: `NameResolutionError` | `SocketException` |
 | Nothing listens there, no route leads there | `HttpRequestException`: `ConnectionError` | `SocketException` |

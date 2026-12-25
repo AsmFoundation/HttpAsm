@@ -110,7 +110,8 @@ bursts keeps as many as its largest burst had requests.
 ## Connections
 
 - **HTTP/1.1:** one request at a time on each, `max_connections` a member and worker at most (64), kept idle for
-  `keepalive_ms` (5 seconds).
+  `keepalive_ms` (5 seconds) - or for a second less than its server says that it keeps one (`Keep-Alive: timeout=N`), where that is
+  sooner: a request that met the server's close would be lost, and one that may not be repeated could not go again.
 - **A content has the time it needs,** a request's as well as an answer's. `response_timeout_ms` (30 seconds) bounds the wait for an answer's head, and
   how long a content may stand still.
 - **HTTP/2 and HTTP/3:** one connection to a member on each worker that sends to it. With `HTTPASM_UPSTREAM_ONE_WORKER`
@@ -127,6 +128,10 @@ bursts keeps as many as its largest burst had requests.
   the caller counts, and posts no request that would wait: a post finds the connection that idles, whichever worker has it, and whoever hears an answer's end
   posts the next request there and then, from inside the callback. `HttpAsmHandler` counts so for HTTP/1.1. An upstream that races HTTP/3 and
   finds its server at HTTP/1.1 spreads its requests over the workers by itself where that gives each 64 connections or more, and stays on the one otherwise.
+- **A server has the worker for a turn at a time.** The worker reads what a connection's socket holds, but sixteen times at the most (64 times over HTTP/3); the rest
+  is reported again at the next wait, after the others had theirs. Read until it is empty, a server that never pauses would keep the worker for itself, with frames
+  that hold nothing and cost it nine octets each: every other request of that worker would wait for it, and so would their cancels. An idle TLS connection whose server
+  has that much to say is closed.
 - **A stream the server stalls fails alone,** at its own response window; a connection silent through a whole window is
   taken for dead, and its waiting requests go to a new one.
 - **A reader that waits holds back its own stream:** a streamed body's window is granted back as its reader takes octets,

@@ -120,9 +120,14 @@ public sealed class HttpClientLimitTests
         {
             int before = Volatile.Read(ref _held);
             Task<string>[] held = [.. Enumerable.Range(0, _limit).Select(_ => Client.GetStringAsync("/held", Ends))];
-            await ProxyCases.UntilAsync(() => Volatile.Read(ref _held) == before + _limit, "as many requests at once as the program allows");
+            await HasAsync(before + _limit);
             return held;
         }
+
+        /// <summary>Waits until the server has so many requests to hold, those among them that it let go.</summary>
+        /// <param name="count">How many.</param>
+        /// <returns>The wait.</returns>
+        internal Task HasAsync(int count) => ProxyCases.UntilAsync(() => Volatile.Read(ref _held) == count, $"{count} requests that the server holds");
 
         /// <summary>Lets held requests have their answers.</summary>
         /// <param name="count">How many, or none.</param>
@@ -190,7 +195,7 @@ public sealed class HttpClientLimitTests
     }
 
     /// <summary>
-    /// Twelve requests wait, four of them are given up: those end at once and by their own token, though every connection is taken, and the server never hears of them. The first connection that comes free takes the others, in the order they came.
+    /// Twelve requests wait, every other one with a content, and four of them are given up: those end at once and by their own token, though every connection is taken, and the server never hears of them. The first connection that comes free takes the others, in the order they came.
     /// </summary>
     /// <param name="sender">Who sends.</param>
     /// <param name="limit">The limit.</param>
@@ -204,7 +209,13 @@ public sealed class HttpClientLimitTests
         Task<string>[] held = await place.HoldAsync();
         using var gone = new CancellationTokenSource();
         int[] given = [0, 3, 7, 11], others = [1, 2, 4, 5, 6, 8, 9, 10];
-        Task<string>[] waiting = [.. Enumerable.Range(0, 12).Select(i => place.Client.GetStringAsync($"/{i}", given.Contains(i) ? gone.Token : Ends))];
+        async Task<string> AskAsync(int i, CancellationToken token)
+        {
+            using HttpResponseMessage response = i % 2 == 0 ? await place.Client.GetAsync($"/{i}", token) : await place.Client.PostAsync($"/{i}", new StringContent("some"), token);
+            return await response.Content.ReadAsStringAsync(token);
+        }
+
+        Task<string>[] waiting = [.. Enumerable.Range(0, 12).Select(i => AskAsync(i, given.Contains(i) ? gone.Token : Ends))];
         await Task.Delay(100, Ends);
         Assert.Empty(place.Asked);
         gone.Cancel();
@@ -225,6 +236,31 @@ public sealed class HttpClientLimitTests
         await Task.WhenAll(held);
         await place.HasEveryPlaceAsync();
         Assert.Equal(limit, place.Origin.Connections);
+    }
+
+    /// <summary>One that waited and went is cancelled as any other: it ends at once and by its own token, though its server still thinks, and its place is the next one's.</summary>
+    /// <param name="sender">Who sends.</param>
+    /// <param name="limit">The limit.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Cases))]
+    public async Task EndsOneThatWaitedAndWent(Sender sender, int limit)
+    {
+        Platform.RequireLinuxX64();
+        using var place = new Place(sender, limit);
+        Task<string>[] held = await place.HoldAsync();
+        using var gone = new CancellationTokenSource();
+        Task<string> waits = place.Client.GetStringAsync("/held", gone.Token), next = place.Client.GetStringAsync("/next", Ends);
+        place.LetGo(1);
+        await place.HasAsync(limit + 1);
+        Assert.Empty(place.Asked);
+        gone.Cancel();
+        OperationCanceledException e = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waits.WaitAsync(TimeSpan.FromSeconds(5), Ends));
+        Assert.Equal(gone.Token, e.CancellationToken);
+        Assert.Equal("/next", await next);
+        place.LetGo(limit);                                             // (the server's thread for the one that is gone among them)
+        await Task.WhenAll(held);
+        await place.HasEveryPlaceAsync();
     }
 
     /// <summary>

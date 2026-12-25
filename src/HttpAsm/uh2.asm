@@ -2534,18 +2534,20 @@ ha_uh2_event:
 .end:
 
 ; -----------------------------------------------------------------------------
-; uh2_read: the socket's octets into the input until it is empty (recvfrom, MSG_DONTWAIT; EINTR tried again), the
+; uh2_read: the socket's octets into the input until it is empty (recvfrom, MSG_DONTWAIT; EINTR tried again) - (C5) or was read
+;   HA_UP_READS times: the rest waits for the next turn, or a server that sends without a pause would keep the worker -, the
 ;   frames taken whole as they come (uh2_frames). The end of the stream - the server closed - or a socket error fails
 ;   the connection (ha_uh2_fail, UF_NONE: what it carried fails, or goes again where it may). (Step 4) Over TLS the
 ;   input is plaintext from the records (utls_recv: a ticket or a key update taken on the way, what the engine owes
 ;   for them sent as far as the socket takes it); the server's close_notify, or a FIN without it, is the end of the
 ;   stream, and a TLS failure fails the connection with its code (our alert sent first).
-;   In: rbx = conn, r12 = uh2. Out: eax = 0 (read to EAGAIN), 1 (closed).
+;   In: rbx = conn, r12 = uh2. Out: eax = 0 (read to EAGAIN, or as often as a turn may), 1 (closed).
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_read:
     sub     rsp, 8                          ; aligned for the calls
+    UP_TURN rbx
 .recv:
     mov     rdx, [rbx + conn.rcap]
     mov     rsi, [rbx + conn.rlen]
@@ -2553,7 +2555,9 @@ uh2_read:
                                             ; input keeps at most one partial frame between reads)
     add     rsi, [rbx + conn.rbuf]
     cmp     qword [rbx + UPX + upx.tls], 0
-    jne     .tls
+    jne     .tls                            ; (C5: counted where the records are read: utls_layer_fill)
+    dec     dword [rbx + UPX + upx.reads]
+    jz      .drained
     mov     edi, [rbx + conn.fd]
     mov     r10d, MSG_DONTWAIT
     xor     r8d, r8d
@@ -2597,6 +2601,7 @@ uh2_read:
 .drained:
     xor     eax, eax
 .out:
+    mov     dword [rbx + UPX + upx.reads], 0    ; (a closed connection's memory stays until the batch ends)
     add     rsp, 8
     ret
 

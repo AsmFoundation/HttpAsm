@@ -1369,6 +1369,73 @@ public sealed unsafe partial class UpstreamRaceTests
     }
 
     /// <summary>
+    /// (C5) The same with nobody waiting: TCP's side is given up five seconds after its request left it, and none is dialled in its place until somebody asks. QUIC's goes on by itself, so a request that comes then is
+    /// answered over TCP once QUIC's ten seconds have ended.
+    /// </summary>
+    [Fact]
+    public void DialsNothingAnewWhenNobodyWaitsForTheRace()
+    {
+        Platform.RequireLinuxX64();
+        using var over = new ManualResetEventSlim();
+        (RawH2Origin tcp, UdpProbe udp) = OnePort(() => Tcp("h2", hold: index =>
+        {
+            if (index == 1)
+            {
+                over.Wait(30_000);
+            }
+        }), t => t.Port, port => new UdpProbe(port));
+        using (tcp)
+        using (udp)
+        {
+            Race(tcp.Port, upstream =>
+            {
+                using var engine = new H2Engine();
+                H2Call first = engine.Send(upstream, "GET", "/first");
+                Until(() => tcp.Connections == 1 && udp.Clients == 1, "both dials");
+                engine.Cancel(first);
+                first.Wait();
+                Assert.Equal(Ecanceled, first.Error);
+                Pause.AtLeast(6_000);
+                Assert.Equal((1, 1), (tcp.Connections, udp.Clients));
+                H2Call second = engine.Send(upstream, "GET", "/second");
+                second.Wait();
+                Assert.Equal((0, 20, "h2 /second"), (second.Error, second.Version, second.BodyText));
+                Assert.Equal((2, 1), (tcp.Connections, udp.Clients));
+            }, o => o with { ConnectTimeoutMs = 60_000 });
+            tcp.AssertNoFailures();
+            over.Set();
+        }
+    }
+
+    /// <summary>
+    /// (C5) TCP is refused, and the request that began the race is cancelled while QUIC's side, alone by then, has its tenth of a second more to answer: there is no dial of TCP's to end, and QUIC's ends by itself. Whoever asks next hears
+    /// of TCP's failure soon.
+    /// </summary>
+    [Fact]
+    public void LeavesQuicsSideItsMomentWhenTheRequestThatBeganTheRaceLeft()
+    {
+        Platform.RequireLinuxX64();
+        (TcpClosedPort tcp, UdpProbe udp) = OnePort(() => new TcpClosedPort(), t => t.Port, port => new UdpProbe(port));
+        using (tcp)
+        using (udp)
+        {
+            Race(tcp.Port, upstream =>
+            {
+                using var engine = new H2Engine();
+                H2Call first = engine.Send(upstream, "GET", "/first");
+                Until(() => udp.Clients == 1, "QUIC's dial");
+                Pause.AtLeast(10);                                          // (TCP's is refused by then)
+                engine.Cancel(first);
+                first.Wait();
+                Assert.Contains(first.Error, new[] { Ecanceled, DialError.Of(Econnrefused) });      // (the latter where the lines above took longer than QUIC's moment)
+                var clock = Stopwatch.StartNew();
+                Assert.Equal(DialError.Of(Econnrefused), Get(engine, upstream).Error);
+                Assert.InRange(clock.ElapsedMilliseconds, 0, 3_000);
+            }, o => o with { ConnectTimeoutMs = 9_000 }, UpstreamAbi.MemberRacedH2);
+        }
+    }
+
+    /// <summary>
     /// The worker stops while both sides dial: a request TCP can answer within the stop's grace is answered, one no side answers
     /// ends -ECANCELED, and the stop ends.
     /// </summary>

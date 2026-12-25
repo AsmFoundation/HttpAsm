@@ -104,6 +104,7 @@ HA_DEFAULT_IDLE_MS  equ 60000       ; idle and request-head timeout
 HA_DEFAULT_MIN_RATE equ 240         ; octets a second a transfer keeps to earn another idle window
                                     ; (ha_conn_expire; ASP.NET Core Kestrel's MinRequestBodyDataRate)
 HA_LINGER_MS        equ 2000        ; after a closing response: read and discard this long, then close
+HA_LINGER_READS     equ 16          ; (M5's client, C5) and so many reads of such a socket in one turn of its worker (server.asm)
 HA_STOP_GRACE_MS    equ 5000        ; httpasm_server_stop waits this long for in-flight exchanges
 HA_SCHED_REST_MS    equ 1000        ; (C4g) SCHED_BATCH rests this long once a client engine's worker was woken late under it, and
                                     ; twice as long each time after (upstream.asm)
@@ -2224,7 +2225,23 @@ struc upx
     .tunnel:            resq 1  ; (C5) its way through a proxy, while the dial is on it (struc utunnel: tunnel.asm); 0: open, or none to go
     .pinned:            resq 1  ; (C5) the number under which the answer in hand pinned it, or the one it waits with (US_PINNED); 0: not pinned
     .interim:           resq 1  ; (C5) the octets of the interim (1xx) heads before the answer in hand so far (up_parse's bound)
+    .reads:             resq 1  ; (C5) the reads of its socket that this turn's reader has left, and one more (UP_TURN); 0 outside a reader: nobody counts
+    .idle_seconds:      resd 1  ; (C5) how long its server keeps it idle, by the last of its answers whose Keep-Alive told; 0: none has
+    alignb 8
 endstruc
+; (C5) The reads of its socket that one turn of an upstream connection makes at the most. A server may send faster than its octets are
+; read, and for as long as it likes, what costs it next to nothing and the caller hears nothing of: frames without content, session
+; tickets, chunks of one octet with much around it. Read until the socket is empty, such a one kept the worker for itself: every other
+; request of that worker waited, and so did a cancel of its own, for that is a post to the worker. So its reader stops here as if the
+; socket were empty, and what is left there is reported again at the next wait (both backends' readiness is level-triggered). HTTP/3
+; counts its reads itself (uh3.asm's UH3_READS). A read brings 64 KiB at the most in the clear and 19 KiB over TLS, so a transfer pays
+; one wait more for each 300 KiB, if it ever comes to that many reads in a row.
+HA_UP_READS         equ 16
+; UP_TURN: a reader of the connection's octets begins (%1 = a register that holds the conn): its reads are counted from here on. It sets
+; upx.reads back to 0 when it ends.
+%macro UP_TURN 1
+    mov     dword [%1 + UPX + upx.reads], HA_UP_READS + 1
+%endmacro
 ; An answer whose input passes this moves once into a mapping of its own, which then grows with
 ; mremap: the kernel moves page tables, not octets, so a 64 MiB answer is never copied as it grows
 ; (the owner's note on answers past 8 MiB). glibc's realloc does so only above its dynamic mmap

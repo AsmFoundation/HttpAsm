@@ -1863,6 +1863,73 @@ public sealed class ServerTests
         Assert.True(reset, $"still lingering {clock.ElapsedMilliseconds} ms after the answer");
     }
 
+    /// <summary>
+    /// (M5's client, C5) A client that sends on behind its connection's last answer, as fast as it can, has a turn of its worker at a time and no longer: whoever else is on that worker is answered while it sends, and its linger ends as anybody's
+    /// (HA_LINGER_MS). Until 2026-12-25 the epoll backend read such a connection until its socket was empty, which it need not be before the client says so.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9112-9.6-6#1")]
+    public void KeepsNoWorkerForAClientThatSendsOnBehindItsAnswer()
+    {
+        Platform.RequireLinuxX64();
+        using var server = new TestServer(x => x.Respond(200, "ok"), workers: 1);
+        byte[] much = new byte[1 << 20];
+        var clock = Stopwatch.StartNew();
+        var ends = new long[3];                                  // when each sender heard that its connection is gone, ms; long.MaxValue: never, in eight seconds
+        using var sending = new CountdownEvent(ends.Length);
+        Thread[] senders = [.. Enumerable.Range(0, ends.Length).Select(i => new Thread(() =>
+        {
+            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { SendTimeout = 8_000 };
+            socket.Connect(IPAddress.Loopback, server.Port);
+            socket.Send("GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"u8);
+            byte[] answer = new byte[4096];
+            while (socket.Receive(answer) > 0)
+            {
+                // (to the server's half-close: the linger began)
+            }
+
+            sending.Signal();
+            ends[i] = long.MaxValue;
+            try
+            {
+                while (clock.ElapsedMilliseconds < 8_000)
+                {
+                    socket.Send(much);
+                }
+            }
+            catch (SocketException)
+            {
+                ends[i] = clock.ElapsedMilliseconds;
+            }
+        }) { IsBackground = true })];
+        foreach (Thread sender in senders)
+        {
+            sender.Start();
+        }
+
+        Assert.True(sending.Wait(8_000, TestContext.Current.CancellationToken), "a closing answer did not come, or not its connection's end");
+        long slowest = 0;
+        int answered = 0;
+        using (var c = new RawConnection(server.Port))
+        {
+            for (long began = clock.ElapsedMilliseconds; clock.ElapsedMilliseconds < began + 1_500; answered++)
+            {
+                long asked = clock.ElapsedMilliseconds;
+                c.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+                Assert.Equal("ok", c.ReadResponse().Text);
+                slowest = Math.Max(slowest, clock.ElapsedMilliseconds - asked);
+            }
+        }
+
+        foreach (Thread sender in senders)
+        {
+            sender.Join();
+        }
+
+        Assert.True(slowest < 1_000, $"a request waited {slowest} ms beside clients that send on, {answered} were answered");
+        Assert.True(ends.Max() < 7_000, $"the clients that send on were closed after {string.Join(", ", ends)} ms");
+    }
+
     /// <summary>Octets that are the same on every run (seeded by the length).</summary>
     /// <param name="length">How many.</param>
     /// <returns>The octets.</returns>

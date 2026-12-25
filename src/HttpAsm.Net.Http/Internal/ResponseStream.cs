@@ -94,7 +94,7 @@ internal abstract class StreamedBody : IValueTaskSource<int>
     /// <param name="buffer">Where they go.</param>
     /// <param name="hold">(C4h) The caller's hold on this body, kept until the read is answered: a read is often all that is left of its response.</param>
     /// <param name="token">Cancels the read: the body is ended in its worker, and the read throws.</param>
-    /// <returns>How many came; 0 at the body's end (or for an empty buffer).</returns>
+    /// <returns>How many came; 0 at the body's end. (C5) An empty buffer gets 0 too, and only once there is something to read, or the end.</returns>
     /// <exception cref="HttpIOException">The body failed (the upstream cut it, a timeout, the engine stopping).</exception>
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
     /// <exception cref="ObjectDisposedException">The body's content or stream was disposed.</exception>
@@ -104,11 +104,14 @@ internal abstract class StreamedBody : IValueTaskSource<int>
     /// <summary>Reads the body's next octets, blocking the calling thread until they come.</summary>
     /// <param name="buffer">Where they go.</param>
     /// <param name="hold">(C4h) The caller's hold on this body, kept until the read is answered.</param>
-    /// <returns>How many came; 0 at the body's end (or for an empty buffer).</returns>
+    /// <returns>How many came; 0 at the body's end. (C5) An empty buffer gets 0 too, and only once there is something to read, or the end.</returns>
     /// <exception cref="HttpIOException">The body failed.</exception>
     /// <exception cref="ObjectDisposedException">The body's content or stream was disposed.</exception>
     /// <exception cref="InvalidOperationException">Another read of this body is on its way.</exception>
     internal abstract int Read(Span<byte> buffer, BodyHold hold);
+
+    /// <summary>(C5) How many octets the next read asks the worker for, where its reader's buffer is smaller: a reader that has a choice asks for as many, and nothing is read ahead beside its own buffer.</summary>
+    internal abstract int NextRead { get; }
 
     /// <summary>Writes the rest of the body to a stream.</summary>
     /// <param name="destination">The target.</param>
@@ -298,7 +301,8 @@ internal sealed class BodyHold(StreamedBody body)
 /// nothing is read between reads, so a reader that waits leaves the server's sending waiting in TCP and holds no
 /// queue. A read smaller than <see cref="WorkersEngine.AheadSize"/> lends the engine's pinned buffer of that size
 /// instead and is answered from it, as are the reads after it until it is drained - one round trip through the worker
-/// per 256 KiB (worker1: 1.2x less CPU than SocketsHttpHandler on a streamed answer); a larger read lends its own.
+/// per 256 KiB (worker1: 1.2x less CPU than SocketsHttpHandler on a streamed answer); a larger read lends its own. (C5) Of a body whose
+/// length nobody knows less is asked for until more comes (<see cref="Next"/>): it may stand open for hours with a read that waits.
 /// HttpClient's own buffering (GetByteArrayAsync and GetStringAsync call the stream's CopyToAsync, a buffered GetAsync
 /// the content's SerializeToStreamAsync) takes the rest in fill reads (HTTPASM_UPSTREAM_READ_FILL): one buffer of the
 /// body's length, at most <see cref="FillPiece"/>, answered once full or at the end - one hand-off per buffer, as
@@ -327,6 +331,9 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
 
     /// <summary>(C5) The body was given up with octets in the read-ahead buffer: whoever reads on all the same hears that, and not that the body is over.</summary>
     private bool _cut;
+
+    /// <summary>(C5) What the last read asked for - 0 before the first -, and what it brought: the next one's size goes by them (<see cref="NextRead"/>).</summary>
+    private int _asked, _came;
 
     /// <summary>A read is lent to the worker and not answered yet.</summary>
     private bool _reading;
@@ -385,23 +392,63 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
     /// <inheritdoc/>
     internal override ValueTask<int> ReadAsync(Memory<byte> buffer, BodyHold hold, CancellationToken token)
     {
-        if (buffer.IsEmpty)
-            return new(0);
         if (token.IsCancellationRequested)
             return ValueTask.FromCanceled<int>(token);
-        // Octets read ahead answer first, with no call at all.
+        // Octets read ahead answer first, with no call at all. (C5) An empty buffer goes the way of a small one: it waits for the read-ahead buffer to be filled, and leaves everything in it.
         var ahead = Interlocked.Exchange(ref _ahead, null);
         if (ahead is { Left: > 0 })
             return new(Serve(ahead, buffer.Span, hold));
-        if (buffer.Length < WorkersEngine.AheadSize)
-            return ReadAhead(ahead, buffer, hold, token);
+        var wanted = NextRead;
+        if (buffer.Length < wanted)
+            return ReadAhead(Sized(ahead, wanted), buffer, hold, token);
         if (ahead is not null)
-            PutBack(ahead);
+            Engine.ReturnAhead(ahead);                                  // (the reader's own is large enough)
         return Lend(buffer, hold, token);
     }
 
+    /// <summary>
+    /// (C5) How many octets the next read asks the worker for. A body of known length: all of it, up to <see cref="WorkersEngine.AheadSize"/>, for it is on its way. Any other's first read asks for <see cref="WorkersEngine.AheadFirst"/>, more than most
+    /// of those have, and each later one goes by what the last one brought (<see cref="Next"/>).
+    /// </summary>
+    /// <value>The octets: <see cref="WorkersEngine.AheadIdle"/>, <see cref="WorkersEngine.AheadFirst"/> or <see cref="WorkersEngine.AheadSize"/>, or something between them where the reader's own buffers were used.</value>
+    internal override int NextRead => _length switch
+    {
+        null => _asked == 0 ? WorkersEngine.AheadFirst : Next(_asked, _came, WorkersEngine.AheadSize),
+        <= WorkersEngine.AheadIdle => WorkersEngine.AheadIdle,
+        <= WorkersEngine.AheadFirst => WorkersEngine.AheadFirst,
+        _ => WorkersEngine.AheadSize,
+    };
+
+    /// <summary>
+    /// (C5) What to ask for after a read of a body whose length nobody knows: four times as much where that one came back full, for there is more; and only <see cref="WorkersEngine.AheadIdle"/> where less than that came, for then the reader keeps up with
+    /// its server, and the next read may wait for hours, its buffer with it - an event stream, a gRPC call.
+    /// </summary>
+    /// <param name="asked">What that read asked for.</param>
+    /// <param name="came">What it brought.</param>
+    /// <param name="most">The most there is to ask for.</param>
+    /// <returns>The octets.</returns>
+    /// <remarks>Until 2026-12-25 each read asked for the most there is, 256 KiB, and HttpClient's own for 1 MiB. 400 answers without a length that waited for their server at the same time had .NET's heap at its end in a container of 512 MB, which gives
+    /// it three quarters of that; and it counts what was asked for, not what came.</remarks>
+    private static int Next(int asked, int came, int most) =>
+        came >= asked ? (int)Math.Min(asked * 4L, most) : came < WorkersEngine.AheadIdle ? WorkersEngine.AheadIdle : asked;
+
+    /// <summary>(C5) A read-ahead buffer with room for what the next read wants: the one the caller has where it is of that size, else that one goes back and another comes.</summary>
+    /// <param name="ahead">The caller's, with nothing left in it; null: it has none.</param>
+    /// <param name="wanted">The octets (<see cref="NextRead"/>).</param>
+    /// <returns>The buffer, the caller's.</returns>
+    private ReadAheadBuffer Sized(ReadAheadBuffer? ahead, int wanted)
+    {
+        if (ahead is not null)
+        {
+            if (WorkersEngine.AheadKind(wanted) == WorkersEngine.AheadKind(ahead.Whole.Length))
+                return ahead;
+            Engine.ReturnAhead(ahead);
+        }
+        return Engine.RentAhead(wanted);
+    }
+
     /// <summary>A small read with read-ahead: the read-ahead buffer is lent whole, then the read is answered from it.</summary>
-    /// <param name="ahead">(C5) The buffer, this read's now, with nothing left in it; null where the body has none, or somebody else has it.</param>
+    /// <param name="ahead">(C5) The buffer, this read's now, with nothing left in it.</param>
     /// <param name="buffer">The reader's buffer.</param>
     /// <param name="hold">The caller's hold, for the lent read (what is read ahead is this body's own, given up or not).</param>
     /// <param name="token">The read's token.</param>
@@ -410,9 +457,8 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
     /// <exception cref="ObjectDisposedException">The body was disposed meanwhile.</exception>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<int> ReadAhead(ReadAheadBuffer? ahead, Memory<byte> buffer, BodyHold hold, CancellationToken token)
+    private async ValueTask<int> ReadAhead(ReadAheadBuffer ahead, Memory<byte> buffer, BodyHold hold, CancellationToken token)
     {
-        ahead ??= Engine.RentAhead();
         try
         {
             ahead.Filled(await Lend(ahead.Whole, hold, token, own: true).ConfigureAwait(false));
@@ -430,7 +476,7 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
     /// <param name="ahead">The read-ahead buffer, the caller's until here.</param>
     /// <param name="destination">The read's buffer.</param>
     /// <param name="hold">The caller's hold, which knows the message.</param>
-    /// <returns>The octets copied (0 only at the end).</returns>
+    /// <returns>The octets copied (0 only at the end, or into an empty buffer).</returns>
     private int Serve(ReadAheadBuffer ahead, Span<byte> destination, BodyHold hold)
     {
         var n = ahead.Take(destination);
@@ -505,6 +551,7 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
             Source.Reset();
             version = Source.Version;
             _reading = true;
+            _asked = buffer.Length;
             refused = Engine.ReadStream(Stream, (byte*)pin.Pointer, buffer.Length, flags);
             if (refused != 0)
                 _reading = false;
@@ -563,14 +610,13 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
     /// <inheritdoc/>
     internal override int Read(Span<byte> buffer, BodyHold hold)
     {
-        if (buffer.IsEmpty)
-            return 0;
         var ahead = Interlocked.Exchange(ref _ahead, null);
         if (ahead is { Left: > 0 })
             return Serve(ahead, buffer, hold);
-        if (buffer.Length < WorkersEngine.AheadSize)
+        var wanted = NextRead;
+        if (buffer.Length < wanted)
         {
-            ahead ??= Engine.RentAhead();
+            ahead = Sized(ahead, wanted);
             try
             {
                 ahead.Filled(LendBlocking(ahead.Whole.Span, hold, own: true));
@@ -583,7 +629,7 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
             return Serve(ahead, buffer, hold);
         }
         if (ahead is not null)
-            PutBack(ahead);
+            Engine.ReturnAhead(ahead);                                  // (the reader's own is large enough)
         return LendBlocking(buffer, hold, own: false);
     }
 
@@ -608,6 +654,7 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
                 Source.Reset();
                 version = Source.Version;
                 _reading = true;
+                _asked = buffer.Length;
                 refused = Engine.ReadStream(Stream, p, buffer.Length, 0);
                 if (refused != 0)
                     _reading = false;
@@ -625,7 +672,8 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
     /// <summary>
     /// Writes the rest of the body to a stream: what the read-ahead buffer holds first, then one pooled buffer lent again and again and written on. Into a buffer of HttpClient's
     /// (GetByteArrayAsync, GetStringAsync, a buffered GetAsync) or a plain <see cref="MemoryStream"/> by fill reads, each answered once full or at the body's end, of the body's length and at most
-    /// <see cref="FillPiece"/>: a 1 MiB answer is one hand-off from the worker. Into any other stream by reads that are answered with what came.
+    /// <see cref="FillPiece"/>: a 1 MiB answer is one hand-off from the worker. Into any other stream by reads that are answered with what came. (C5) Where nobody knows the length the buffer begins with <see cref="WorkersEngine.AheadFirst"/>, and
+    /// another one takes its place as more comes (<see cref="Next"/>).
     /// </summary>
     /// <remarks>Until 2026-12-24 every copy went by fill reads. A program that copied an event stream to a client of its own, or a slow download to a file, was given nothing until a megabyte had come or the
     /// answer ended; .NET's handler hands on what comes. Nobody sees the octets of a buffer before the last one came, so there the fewer hand-offs cost nothing.</remarks>
@@ -664,7 +712,7 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
         var type = destination.GetType();
         var buffers = type == typeof(MemoryStream) || type.DeclaringType == typeof(HttpContent);
         var most = buffers ? FillPiece : WorkersEngine.AheadSize;
-        var size = (int)Math.Clamp(_length ?? most, 1, most);
+        var size = (int)Math.Clamp(_length ?? WorkersEngine.AheadFirst, 1, most);
         var buffer = ArrayPool<byte>.Shared.Rent(size);
         try
         {
@@ -672,7 +720,16 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
             // The worker holds the buffer until its read is answered, and never after - the pool gets it back only once the
             // last read was answered.
             while ((n = await Lend(buffer.AsMemory(0, size), hold, token, buffers ? Native.ReadFill : 0, own: true).ConfigureAwait(false)) > 0)
+            {
                 await destination.WriteAsync(buffer.AsMemory(0, n), token).ConfigureAwait(false);
+                if (_length is null && !_ended && Next(size, n, most) is var next && next != size)
+                {
+                    // (The old one first, for the new one may find no memory; and the array that is given back below is the one that is there.)
+                    ArrayPool<byte>.Shared.Return(buffer);
+                    buffer = [];
+                    buffer = ArrayPool<byte>.Shared.Rent(size = next);
+                }
+            }
             hold.Ended();
             hold.Tell();
         }
@@ -714,6 +771,7 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
             throw Failure(_status, token);
         if (_status == 1)
             _ended = true;
+        _came = length;
         return length;
     }
 }
@@ -882,10 +940,18 @@ internal sealed class StreamedContent(StreamedBody body) : HttpContent
 /// buffering dispose the stream, not always the response).
 /// </summary>
 /// <param name="hold">(C4h) The caller's hold on the body, the content's own: the body goes on while this stream can be reached, though its response cannot.</param>
+/// <remarks>(C5) A read into an empty buffer waits until there is something to read, or the end, and takes nothing, as with .NET's handler: whoever copies many streams that say little waits so, and holds no buffer of its own meanwhile (YARP
+/// does). The body holds one then: 16 KiB where little comes at a time.</remarks>
 internal sealed class BodyReadStream(BodyHold hold) : Stream
 {
-    /// <summary>Always true.</summary>
-    public override bool CanRead => true;
+    /// <summary>The stream was disposed.</summary>
+    private volatile bool _disposed;
+
+    /// <summary>True until the stream is disposed.</summary>
+    public override bool CanRead => !_disposed;
+
+    /// <summary>(C5) How large a buffer the next read is best given (<see cref="StreamedBody.NextRead"/>).</summary>
+    internal int NextRead => hold.Body.NextRead;
 
     /// <summary>Always false: a body on its way cannot be sought.</summary>
     public override bool CanSeek => false;
@@ -907,8 +973,8 @@ internal sealed class BodyReadStream(BodyHold hold) : Stream
     }
 
     /// <summary>Reads the body's next octets, blocking until they come.</summary>
-    /// <param name="buffer">Where they go.</param>
-    /// <returns>How many; 0 at the end.</returns>
+    /// <param name="buffer">Where they go; empty: waits for them alone.</param>
+    /// <returns>How many; 0 at the end, or for an empty buffer.</returns>
     /// <exception cref="HttpIOException">The body failed.</exception>
     /// <exception cref="ObjectDisposedException">The body was disposed.</exception>
     public override int Read(Span<byte> buffer) => hold.Body.Read(buffer, hold);
@@ -917,16 +983,21 @@ internal sealed class BodyReadStream(BodyHold hold) : Stream
     /// <param name="buffer">Where they go.</param>
     /// <param name="offset">Where in it.</param>
     /// <param name="count">The room there.</param>
-    /// <returns>How many; 0 at the end.</returns>
-    /// <exception cref="ArgumentOutOfRangeException">offset and count lie outside buffer.</exception>
+    /// <returns>How many; 0 at the end, or for no room.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="buffer"/> is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="offset"/> and <paramref name="count"/> lie outside it.</exception>
     /// <exception cref="HttpIOException">The body failed.</exception>
     /// <exception cref="ObjectDisposedException">The body was disposed.</exception>
-    public override int Read(byte[] buffer, int offset, int count) => hold.Body.Read(buffer.AsSpan(offset, count), hold);
+    public override int Read(byte[] buffer, int offset, int count)
+    {
+        ValidateBufferArguments(buffer, offset, count);
+        return hold.Body.Read(buffer.AsSpan(offset, count), hold);
+    }
 
     /// <summary>Reads the body's next octets.</summary>
-    /// <param name="buffer">Where they go.</param>
+    /// <param name="buffer">Where they go; empty: waits for them alone.</param>
     /// <param name="cancellationToken">Cancels the read, ending the body in its worker.</param>
-    /// <returns>How many; 0 at the end.</returns>
+    /// <returns>How many; 0 at the end, or for an empty buffer.</returns>
     /// <exception cref="HttpIOException">The body failed.</exception>
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
     /// <exception cref="ObjectDisposedException">The body was disposed.</exception>
@@ -938,22 +1009,33 @@ internal sealed class BodyReadStream(BodyHold hold) : Stream
     /// <param name="offset">Where in it.</param>
     /// <param name="count">The room there.</param>
     /// <param name="cancellationToken">Cancels the read, ending the body in its worker.</param>
-    /// <returns>How many; 0 at the end.</returns>
-    /// <exception cref="ArgumentOutOfRangeException">offset and count lie outside buffer.</exception>
+    /// <returns>How many; 0 at the end, or for no room.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="buffer"/> is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="offset"/> and <paramref name="count"/> lie outside it.</exception>
     /// <exception cref="HttpIOException">The body failed.</exception>
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
-    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
-        hold.Body.ReadAsync(buffer.AsMemory(offset, count), hold, cancellationToken).AsTask();
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+    {
+        ValidateBufferArguments(buffer, offset, count);
+        return hold.Body.ReadAsync(buffer.AsMemory(offset, count), hold, cancellationToken).AsTask();
+    }
 
     /// <summary>Writes the rest of the body to a stream, as it comes (<see cref="PullBody.CopyToAsync"/>).</summary>
     /// <param name="destination">The target.</param>
-    /// <param name="bufferSize">Not read: how much is read at once goes by the target and the body's length.</param>
+    /// <param name="bufferSize">Checked and not used: how much is read at once goes by the target and the body's length.</param>
     /// <param name="cancellationToken">Cancels the copy, ending the body in its worker.</param>
     /// <returns>When the end was written.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="destination"/> is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="bufferSize"/> is not positive.</exception>
+    /// <exception cref="NotSupportedException"><paramref name="destination"/> cannot be written.</exception>
+    /// <exception cref="ObjectDisposedException"><paramref name="destination"/> was disposed.</exception>
     /// <exception cref="HttpIOException">The body failed.</exception>
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
-    public override Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken) =>
-        hold.Body.CopyToAsync(destination, bufferSize, hold, cancellationToken);
+    public override Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
+    {
+        ValidateCopyToArguments(destination, bufferSize);
+        return hold.Body.CopyToAsync(destination, bufferSize, hold, cancellationToken);
+    }
 
     /// <summary>Nothing to do: nothing is written.</summary>
     public override void Flush()
@@ -983,6 +1065,7 @@ internal sealed class BodyReadStream(BodyHold hold) : Stream
     /// <param name="disposing">True from <see cref="IDisposable.Dispose"/>.</param>
     protected override void Dispose(bool disposing)
     {
+        _disposed = true;
         if (disposing)
             hold.GiveUp();
         base.Dispose(disposing);

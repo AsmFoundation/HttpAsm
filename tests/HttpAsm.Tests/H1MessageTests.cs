@@ -490,6 +490,7 @@ public sealed class H1MessageTests
     [InlineData("timeout=5, max=100", true, 5)]
     [InlineData("max=100", true, 0)]
     [InlineData("TimeOut = 7 ,\tMAX=1", true, 7)]
+    [InlineData("max\t=\t9\t,\ttimeout\t=\t5", true, 5)]
     [InlineData("timeout=1", true, 1)]
     [InlineData("timeout=9,timeout=4, timeout=6", true, 4)]
     [InlineData("timeout=0065", true, 65)]

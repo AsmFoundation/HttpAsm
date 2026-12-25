@@ -297,6 +297,74 @@ public sealed class HttpClientParityTests
         }
     }
 
+    /// <summary>
+    /// (C5) What a program says of keeping connections, in Keep-Alive and Proxy-Connection, stays with the client, over every protocol: the request goes, its server reads everything else, and the connection is kept all the same.
+    /// (.NET's handler sends both over HTTP/1.1, and Keep-Alive over HTTP/2 and 3 as well, where a server may take the request for a malformed one: RFC 9113 8.2.2.)
+    /// </summary>
+    /// <param name="engine">Which engine sends it.</param>
+    /// <param name="version">The version, exactly.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Blocking, "1.1")]
+    [InlineData(HttpAsmClientEngine.Workers, "1.1")]
+    [InlineData(HttpAsmClientEngine.Workers, "2.0")]
+    [InlineData(HttpAsmClientEngine.Workers, "3.0")]
+    public async Task KeepsToItselfWhatIsSaidOfKeepingConnections(HttpAsmClientEngine engine, string version)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        using var origin = new HttpClientHttp3Tests.Http3Origin(pki, exchange => _ = exchange.Respond(200, $"{exchange.Method} " + string.Join(' ', exchange.Fields.Select(field => field.Name.ToLowerInvariant()).Where(name => name is not "host").Order())));
+        using HttpClient client = SideBySide.Client(engine == HttpAsmClientEngine.Workers ? SideBySideHandler.Workers : SideBySideHandler.Blocking, root: pki.Root);
+        foreach (string method in (string[])["GET", "POST"])
+        {
+            using var request = new HttpRequestMessage(new HttpMethod(method), $"https://localhost:{origin.Port}/")
+            {
+                Version = Version.Parse(version), VersionPolicy = HttpVersionPolicy.RequestVersionExact, Content = method == "POST" ? new StringContent("content") : null,
+            };
+            foreach ((string name, string value) in ((string, string)[])[("Connection", "keep-alive"), ("Keep-Alive", "timeout=5, max=100"), ("keep-alive", "300"), ("Proxy-Connection", "keep-alive"), ("X-Kept", "1")])
+            {
+                Assert.True(request.Headers.TryAddWithoutValidation(name, value), name);
+            }
+
+            Assert.True(request.Content?.Headers.TryAddWithoutValidation("Keep-Alive", "timeout=5") ?? true);
+            using HttpResponseMessage response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+            Assert.Equal((HttpStatusCode.OK, Version.Parse(version)), (response.StatusCode, response.Version));
+            Assert.Equal(method == "POST" ? "POST content-length content-type x-kept" : "GET x-kept", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        }
+    }
+
+    /// <summary>
+    /// (C5) A request that no rule allows, or that asks for another protocol (Upgrade: an answer without a word of it would leave the program waiting for one that nobody speaks), is refused by either engine, in the same words, and its server
+    /// hears nothing; the next request goes. It is the program's mistake, and no <see cref="HttpRequestError"/> of a server's: until 2026-12-25 the blocking engine called it one, InvalidResponse, for the library has the same codes for both.
+    /// </summary>
+    /// <param name="engine">Which engine is asked to send it.</param>
+    /// <param name="name">A field's name.</param>
+    /// <param name="value">Its value.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers, "Upgrade", "websocket")]
+    [InlineData(HttpAsmClientEngine.Blocking, "Upgrade", "websocket")]
+    [InlineData(HttpAsmClientEngine.Workers, "X-Own", "a\u0001b")]
+    [InlineData(HttpAsmClientEngine.Blocking, "X-Own", "a\u0001b")]
+    public async Task RefusesWhatNoRequestMayHave(HttpAsmClientEngine engine, string name, string value)
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new ScriptedUpstream(_ => UpstreamReply.Ok("ok"));
+        using HttpClient client = SideBySide.Client(engine == HttpAsmClientEngine.Workers ? SideBySideHandler.Workers : SideBySideHandler.Blocking);
+        foreach (string? content in (string?[])[null, "content"])
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{upstream.Port}/") { Content = content is null ? null : new StringContent(content) };
+            Assert.True(request.Headers.TryAddWithoutValidation(name, value));
+            HttpRequestException refused = await Assert.ThrowsAsync<HttpRequestException>(() => client.SendAsync(request, TestContext.Current.CancellationToken));
+            Assert.Equal(HttpRequestError.Unknown, refused.HttpRequestError);
+            Assert.Null(refused.InnerException);
+            Assert.Contains("refused the request: an HTTP rule was broken", refused.Message, StringComparison.Ordinal);
+        }
+
+        Assert.Equal("ok", await client.GetStringAsync($"http://127.0.0.1:{upstream.Port}/after", TestContext.Current.CancellationToken));
+        Assert.Equal(["/after"], upstream.Requests.Select(request => request.Target));
+    }
+
     /// <summary>A request with every field of <see cref="s_blanks"/>, and one of its content's.</summary>
     /// <param name="request">The request.</param>
     /// <returns>The same.</returns>

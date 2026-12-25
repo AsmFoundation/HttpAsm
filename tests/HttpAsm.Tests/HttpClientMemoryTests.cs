@@ -94,4 +94,170 @@ public sealed class HttpClientMemoryTests
         Assert.Equal(2, (await client.GetByteArrayAsync("/small", ct)).Length);
         Assert.Equal(2, origin.Connections);
     }
+
+    /// <summary>
+    /// (C5) An answer that waits for its server holds no more of the heap than a few octets need, however it is read: 600 of them at once, each with the beginning of its content there and the rest still to come - event streams, a slow server's lists,
+    /// a gateway in front of either. In a process whose heap has a limit, 128 MiB here, as .NET gives itself one in every container that has one (three quarters of its memory).
+    /// </summary>
+    /// <param name="how">How the program reads: "text" (GetStringAsync), "whole" (GetAsync, which takes the content into memory), "stream" (a little at a time), "copy" (into a stream of its own); "coded ..." a content in gzip.</param>
+    /// <param name="which">Whose handler.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("text", SideBySideHandler.DotNet)]
+    [InlineData("text", SideBySideHandler.Workers)]
+    [InlineData("whole", SideBySideHandler.DotNet)]
+    [InlineData("whole", SideBySideHandler.Workers)]
+    [InlineData("stream", SideBySideHandler.DotNet)]
+    [InlineData("stream", SideBySideHandler.Workers)]
+    [InlineData("copy", SideBySideHandler.DotNet)]
+    [InlineData("copy", SideBySideHandler.Workers)]
+    [InlineData("coded text", SideBySideHandler.DotNet)]
+    [InlineData("coded text", SideBySideHandler.Workers)]
+    [InlineData("coded stream", SideBySideHandler.Workers)]
+    [InlineData("coded copy", SideBySideHandler.Workers)]
+    public async Task HoldsManyAnswersThatWait(string how, SideBySideHandler which)
+    {
+        Platform.RequireLinuxX64();
+        if (await ProxyChild.RunsElsewhereAsync(typeof(HttpClientMemoryTests), nameof(HoldsManyAnswersThatWait), $"{how} {which}", tests: 12, runtime: "DOTNET_GCHeapHardLimit=8000000") || ProxyChild.Case != $"{how} {which}")
+        {
+            return;
+        }
+
+        int count = how == "coded copy" ? 900 : 600;                        // (600 of 128 KiB, which such a copy kept once, are 75 MiB of the 128: they passed. .NET's handler ends at 900 coded texts)
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        bool coded = how.StartsWith("coded ", StringComparison.Ordinal);
+        string way = coded ? how[6..] : how;
+        using var origin = new WaitingOrigin(count, coded, ct);
+        using HttpClient client = SideBySide.Client(which, settings => settings.AutomaticDecompression = DecompressionMethods.GZip);
+        client.Timeout = TimeSpan.FromSeconds(100);
+        string address = $"http://127.0.0.1:{origin.Port}/";
+        async Task<string> ReadAsync()
+        {
+            switch (way)
+            {
+                case "whole":
+                    using (HttpResponseMessage response = await client.GetAsync(address, ct))
+                    {
+                        return await response.Content.ReadAsStringAsync(ct);
+                    }
+
+                case "stream" or "copy":
+                    using (HttpResponseMessage response = await client.GetAsync(address, HttpCompletionOption.ResponseHeadersRead, ct))
+                    {
+                        await using Stream stream = await response.Content.ReadAsStreamAsync(ct);
+                        if (way == "stream")
+                        {
+                            return await new StreamReader(stream).ReadToEndAsync(ct);
+                        }
+
+                        await using var pipe = new BufferedStream(new MemoryStream());
+                        await stream.CopyToAsync(pipe, ct);
+                        await pipe.FlushAsync(ct);
+                        return $"{pipe.Length} octets";
+                    }
+
+                default:
+                    return await client.GetStringAsync(address, ct);
+            }
+        }
+
+        Task<string>[] all = [.. Enumerable.Range(0, count).Select(_ => ReadAsync())];
+        await origin.Waiting.WaitAsync(TimeSpan.FromSeconds(60), ct);
+        await Task.Delay(1000, ct);                                         // (time for each to ask for the rest: whoever finds no memory for that has heard it by then)
+        origin.Go();
+        string[] got = await Task.WhenAll(all);
+        Assert.All(got, text => Assert.Equal(way == "copy" ? "12 octets" : "first, last.", text));
+    }
+
+    /// <summary>A server whose answers all wait in the middle of their content until every one of them does, and the test gives the word.</summary>
+    private sealed class WaitingOrigin : IDisposable
+    {
+        /// <summary>Where it listens.</summary>
+        private readonly TcpListener listener = new(IPAddress.Loopback, 0);
+
+        /// <summary>The test's word.</summary>
+        private readonly TaskCompletionSource go = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>All answers have begun.</summary>
+        private readonly TaskCompletionSource waiting = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>How many answers are still to begin.</summary>
+        private int left;
+
+        /// <summary>Starts it. It serves one request on each connection.</summary>
+        /// <param name="count">How many requests come.</param>
+        /// <param name="coded">Whether the contents are sent in gzip.</param>
+        /// <param name="ct">Ends it.</param>
+        public WaitingOrigin(int count, bool coded, CancellationToken ct)
+        {
+            left = count;
+            listener.Start(count);
+            byte[][] parts = coded ? HttpClientBodyStreamTests.Coded("first, ", "last.") : ["first, "u8.ToArray(), "last."u8.ToArray()];
+            byte[] first = [.. Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\n{(coded ? "Content-Encoding: gzip\r\n" : "")}Transfer-Encoding: chunked\r\n\r\n"), .. Chunk(parts[0])], last = [.. Chunk(parts[1]), .. "0\r\n\r\n"u8];
+            _ = Task.Run(async () =>
+            {
+                while (true)
+                {
+                    Socket socket = await listener.AcceptSocketAsync(ct);
+                    _ = ServeAsync(socket, first, last, ct);
+                }
+            }, ct);
+        }
+
+        /// <summary>The port it listens on.</summary>
+        public int Port => ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        /// <summary>Completes once every answer has begun.</summary>
+        public Task Waiting => waiting.Task;
+
+        /// <summary>Lets every answer end.</summary>
+        public void Go() => go.TrySetResult();
+
+        /// <summary>Stops listening.</summary>
+        public void Dispose()
+        {
+            go.TrySetResult();
+            listener.Dispose();
+        }
+
+        /// <summary>One chunk of a content (RFC 9112 7.1).</summary>
+        /// <param name="octets">Its octets.</param>
+        /// <returns>The chunk.</returns>
+        private static byte[] Chunk(ReadOnlySpan<byte> octets) => [.. Encoding.ASCII.GetBytes($"{octets.Length:x}\r\n"), .. octets, .. "\r\n"u8];
+
+        /// <summary>One connection, and its one request.</summary>
+        /// <param name="socket">The connection.</param>
+        /// <param name="first">The answer up to its content's middle.</param>
+        /// <param name="last">The rest of it.</param>
+        /// <param name="ct">Ends it.</param>
+        /// <returns>The work.</returns>
+        private async Task ServeAsync(Socket socket, byte[] first, byte[] last, CancellationToken ct)
+        {
+            using (socket)
+            {
+                byte[] head = new byte[2048];
+                int length = 0;
+                while (!head.AsSpan(0, length).EndsWith("\r\n\r\n"u8))
+                {
+                    int n = await socket.ReceiveAsync(head.AsMemory(length), ct);
+                    if (n == 0)
+                    {
+                        return;
+                    }
+
+                    length += n;
+                }
+
+                await socket.SendAsync(first, ct);
+                if (Interlocked.Decrement(ref left) == 0)
+                {
+                    waiting.TrySetResult();
+                }
+
+                await go.Task;
+                await socket.SendAsync(last, ct);
+                await socket.ReceiveAsync(head, ct);                        // (until the client closes)
+            }
+        }
+    }
 }

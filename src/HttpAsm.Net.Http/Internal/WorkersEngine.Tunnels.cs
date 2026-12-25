@@ -90,8 +90,8 @@ internal sealed partial class WorkersEngine
 
     /// <summary>A request's User-Agent for a CONNECT: as the request's own field goes out, without the blanks around it (RequestScratch).</summary>
     /// <param name="request">The request.</param>
-    /// <returns>Its octets; null for a request without one, or with one that no request may have: that request is refused for it at its post, in words
-    /// of its own, and its upstream then stands without.</returns>
+    /// <returns>Its octets, without the blanks around them, as the request itself has it (<see cref="RequestScratch"/>); null for a request without one, or with one that no request may have: that request is refused for it at its post,
+    /// in words of its own, and its upstream then stands without.</returns>
     private static byte[]? UserAgentOf(HttpRequestMessage request)
     {
         if (!request.Headers.NonValidated.TryGetValues("User-Agent", out var values))

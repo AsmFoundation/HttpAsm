@@ -356,6 +356,33 @@ public sealed class UpstreamPoolTests
         Native.UpstreamDestroy(other);
     }
 
+    /// <summary>A server that was made and never started has no worker to wake, and the call takes it all the same: the upstream is retired for whichever server it has.</summary>
+    [Fact]
+    public unsafe void IsRetiredWhereTheServerNeverRan()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new ManyConnections();
+        using var engine = new StreamEngine(1);
+        var options = new ServerOptions { Handler = 1, Workers = 1 };
+        int error = 0;
+        nint upstream = Upstream(origin.Port), server = Native.ServerCreate(&options, &error);
+        Assert.Equal(0, error);
+        try
+        {
+            int kept = Ask(engine, upstream);
+            Assert.Equal(kept, Ask(engine, upstream));
+            Assert.Equal(0, Native.UpstreamRetire(server, upstream));
+            int over = Ask(engine, upstream);                           // (over the one that idled, or a new one where the worker closed that first)
+            UpstreamPinTests.Until(() => !origin.IsOpen(kept) && !origin.IsOpen(over), "a connection was kept after all");
+            UpstreamPinTests.Until(() => Native.UpstreamInUse(upstream) == 0, "a pool without a connection stays");
+        }
+        finally
+        {
+            Native.ServerDestroy(server);
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
     /// <summary>A request that is under way when its upstream is retired is answered whenever that is, and its connection closes behind it, not before.</summary>
     [Fact]
     public void FinishesWhatIsUnderWayWhenItIsRetired()

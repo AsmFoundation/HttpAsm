@@ -144,8 +144,14 @@ internal sealed partial class WorkersEngine : IClientEngine
     private readonly Lock _tlsGate = new();
 
     /// <summary>(C2) A pulled body's read-ahead buffer: what one round trip through the worker brings for the reads
-    /// smaller than it.</summary>
+    /// smaller than it. (C5) The largest of three; which one a read takes is the body's to say (<see cref="PullBody"/>).</summary>
     internal const int AheadSize = 256 * 1024;
+
+    /// <summary>(C5) The one that a body of unknown length begins with: more than most of those have, so that they come in one round trip as before, and small enough for thousands that wait at once.</summary>
+    internal const int AheadFirst = 64 * 1024;
+
+    /// <summary>(C5) The one that a read waits with once its body brings little at a time.</summary>
+    internal const int AheadIdle = 16 * 1024;
 
     /// <summary>(C2's uploads) Large pieces (<see cref="UploadBody.PieceSize"/>) given back by uploads, for the next ones
     /// (at most <see cref="PiecesKept"/>).</summary>
@@ -252,25 +258,32 @@ internal sealed partial class WorkersEngine : IClientEngine
     private readonly uint _pingTimeoutMs;
 
     /// <summary>(C2) Read-ahead buffers given back by bodies that ended, pinned (the POH), at most
-    /// <see cref="AheadKept"/> kept.</summary>
-    private readonly ConcurrentQueue<ReadAheadBuffer> _ahead = new();
+    /// <see cref="AheadKept"/> kept (C5: of each size, by <see cref="AheadKind"/>).</summary>
+    private readonly ConcurrentQueue<ReadAheadBuffer>[] _ahead = [new(), new(), new()];
 
     /// <summary>(C2) How many read-ahead buffers the engine keeps for the next bodies.</summary>
     private const int AheadKept = 64;
 
-    /// <summary>(C2) Buffers in <see cref="_ahead"/>, counted beside the queue.</summary>
-    private int _aheadCount;
+    /// <summary>(C2) Buffers in <see cref="_ahead"/>, counted beside the queues.</summary>
+    private readonly int[] _aheadCount = new int[3];
+
+    /// <summary>(C5) Which of the three sizes has room for so many octets.</summary>
+    /// <param name="octets">The octets; more than <see cref="AheadSize"/> are as many as those.</param>
+    /// <returns>0 for <see cref="AheadIdle"/>, 1 for <see cref="AheadFirst"/>, 2 for <see cref="AheadSize"/>.</returns>
+    internal static int AheadKind(int octets) => octets <= AheadIdle ? 0 : octets <= AheadFirst ? 1 : 2;
 
     /// <summary>(C2) A read-ahead buffer: a kept one, or a new pinned one (no GCHandle per read).</summary>
-    /// <returns>A buffer of <see cref="AheadSize"/> octets, with none in it.</returns>
-    internal ReadAheadBuffer RentAhead()
+    /// <param name="octets">(C5) How many octets it is to have room for (<see cref="AheadKind"/>).</param>
+    /// <returns>A buffer of the smallest size that has, with nothing in it.</returns>
+    internal ReadAheadBuffer RentAhead(int octets)
     {
-        if (_ahead.TryDequeue(out var kept))
+        var kind = AheadKind(octets);
+        if (_ahead[kind].TryDequeue(out var kept))
         {
-            Interlocked.Decrement(ref _aheadCount);
+            Interlocked.Decrement(ref _aheadCount[kind]);
             return kept;
         }
-        return new ReadAheadBuffer(AheadSize);
+        return new ReadAheadBuffer(kind == 0 ? AheadIdle : kind == 1 ? AheadFirst : AheadSize);
     }
 
     /// <summary>(C2) A body that ended, or (C5) was given up, gives its read-ahead buffer back (kept up to <see cref="AheadKept"/>;
@@ -279,10 +292,11 @@ internal sealed partial class WorkersEngine : IClientEngine
     internal void ReturnAhead(ReadAheadBuffer buffer)
     {
         buffer.Filled(0);                                                   // (whoever gets it next finds nothing in it that came for another)
-        if (Interlocked.Increment(ref _aheadCount) <= AheadKept)
-            _ahead.Enqueue(buffer);
+        var kind = AheadKind(buffer.Whole.Length);
+        if (Interlocked.Increment(ref _aheadCount[kind]) <= AheadKept)
+            _ahead[kind].Enqueue(buffer);
         else
-            Interlocked.Decrement(ref _aheadCount);
+            Interlocked.Decrement(ref _aheadCount[kind]);
     }
 
     /// <summary>The engine: its server created and started.</summary>
@@ -427,13 +441,20 @@ internal sealed partial class WorkersEngine : IClientEngine
         // httpasm_upstream_post_borrowed), whatever its size: C1's write side measured a lent body level with a copied
         // one from 1 to 16 KiB and ahead from 64 KiB (1.25x at 64 KiB, 2x at 1 MiB), so no size is copied. (C2: the
         // owner's pick of 2026-12-18, "The rest of C2") Any other content streams as it writes itself (an upload:
-        // SendUploadAsync). A request without content posts as before, with no extra async level.
+        // SendUploadAsync). A request without content posts as before, with no extra async level. (C5) What is lent whole
+        // names its length: a request that asks for chunks is an upload, whatever its content is.
         return request.Content is { } content
-            ? RequestBody.Keeps(content)
+            ? RequestBody.Keeps(content) && !AsksForChunks(request)
                 ? SendWithBodyAsync(request, origin, kept, hop, content, cancellationToken)
                 : SendUploadAsync(request, origin, kept, hop, content, cancellationToken)
             : PostWithinAsync(request, origin, kept, hop, null, cancellationToken);
     }
+
+    /// <summary>(C5) Whether a program asks for a content in chunks, whatever the content knows of its length (<see cref="System.Net.Http.Headers.HttpRequestHeaders.TransferEncodingChunked"/>): the length goes nowhere then, over any protocol, and is not held against
+    /// what the content writes. .NET's handler does the same.</summary>
+    /// <param name="request">The request.</param>
+    /// <returns>True where it does.</returns>
+    private static bool AsksForChunks(HttpRequestMessage request) => request.Headers.TransferEncodingChunked == true;
 
     /// <summary>
     /// (C3e) The origin a request goes to: an <see cref="ProtocolKind.Either"/> origin whose server chose HTTP/1.1
@@ -530,7 +551,8 @@ internal sealed partial class WorkersEngine : IClientEngine
             await last.WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             Errors.ThrowIfCancelled(cancellationToken);
         }
-        var declared = content.Headers.ContentLength;
+        var chunked = AsksForChunks(request);
+        var declared = chunked ? null : content.Headers.ContentLength;
         var pending = new Pending(this, request, origin, pool, hop, cancellationToken);
         if (pool.Limit is { } limit && pending.Over is null)
         {
@@ -545,10 +567,10 @@ internal sealed partial class WorkersEngine : IClientEngine
         // the library's word (UploadBody.MayWriteAsync), as .NET's handler serializes it only after the 100. (C5) Not one whose
         // content says that it is empty: the library writes no expectation there (RFC 9110 10.1.1 has none without content), so
         // its word would never come.
-        var upload = new UploadBody(this, pending, origin, declared, declared != 0 && request.Headers.ExpectContinue == true);
+        var upload = new UploadBody(this, pending, origin, declared, declared != 0 && request.Headers.ExpectContinue == true, chunked);
         pending.Upload = upload;
         pending.AddHandleReference();               // the upload's: released once its writer ended and its pieces came back
-        var writing = upload.WriteAllAsync(content, cancellationToken);
+        var writing = upload.WriteAllAsync(content);
         try
         {
             using (cancellationToken.UnsafeRegister(static state => ((Pending)state!).Cancel(), pending))
@@ -1107,8 +1129,8 @@ internal sealed partial class WorkersEngine : IClientEngine
             Flags = Native.UpstreamFailFast,
             // (C1) An answer read whole may be as large as the managed array it is copied into (HttpClient buffers up
             // to MaxResponseContentBufferSize, int.MaxValue by default) - not the upstream's own 64 MiB, a proxy's
-            // bound, which failed a 100 MiB download with -EMSGSIZE where .NET's handler reads it. The blocking client
-            // has no bound by default; C2's streaming makes a body's size no matter at all.
+            // bound, which failed a 100 MiB download with -EMSGSIZE where .NET's handler reads it. The blocking engine
+            // bounds its clients so too (C5); C2's streaming makes a body's size no matter at all.
             MaxResponse = int.MaxValue,
         };
         if (origin.Tls)
@@ -1769,8 +1791,14 @@ internal sealed partial class WorkersEngine : IClientEngine
         /// uploads) An upload not posted yet has no request in a worker: it ends here, its task canceled.</summary>
         internal void Cancel()
         {
-            if (Upload is { } upload && upload.CancelUnposted(Token))
+            if (Upload is { } upload)
+            {
+                var unposted = upload.CancelUnposted(Token);
+                if (!unposted)
+                    Engine.Cancel(Context);
+                upload.Stop();                                              // (C5: last, for it runs what the program registered with the content's token)
                 return;
+            }
             Engine.Cancel(Context);
         }
     }

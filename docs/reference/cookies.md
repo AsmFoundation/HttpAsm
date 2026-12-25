@@ -173,8 +173,9 @@ typedef struct httpasm_cookie_request {
 ```c
 /* Whether everybody can register names under a domain ("co.uk"), so that a cookie for all of it would reach
  * strangers: nonzero. Asked by httpasm_cookies_receive about a Domain attribute that covers the request's host and
- * has two labels or more, in lower case; never about an address. Called on the thread that receives, with no lock
- * held: it may be slow, and use the store. */
+ * has two labels or more, in lower case, an absolute name's trailing "." left out (at "a.co.uk." a Domain of "co.uk."
+ * is asked about as "co.uk"); never about an address. Called on the thread that receives, with no lock held: it may
+ * be slow, and use the store. */
 typedef int (*httpasm_public_suffix_fn)(void *context, const uint8_t *domain, size_t length);
 ```
 
@@ -187,7 +188,11 @@ typedef int (*httpasm_public_suffix_fn)(void *context, const uint8_t *domain, si
 typedef struct httpasm_cookies_options {
     uint32_t max_cookies;               /* kept in all; 0: HTTPASM_COOKIES_MOST. Past it the least recently used
                                            goes */
-    uint32_t max_per_domain;            /* kept of one domain; 0: HTTPASM_COOKIES_PER_DOMAIN */
+    uint32_t max_per_domain;            /* kept of those that name one domain; 0: HTTPASM_COOKIES_PER_DOMAIN.
+                                           Footgun: browsers count a whole site's, by a list of public suffixes; here
+                                           a server with many names under its own keeps as many for each, and can push
+                                           every other site's cookies out. Give one that you do not trust a store of
+                                           its own */
     uint32_t max_octets;                /* of a cookie's name and value together, and of its path, 65536 at most;
                                            0: HTTPASM_COOKIE_OCTETS. A longer one is not kept */
     uint32_t flags;                     /* zero */
@@ -200,7 +205,8 @@ typedef struct httpasm_cookies_options {
 ```
 
 ```c
-/* The defaults: 3000 and 4096 are the least RFC 6265 asks for (6.1), 180 what browsers keep of a domain (6.1: 50). */
+/* The defaults: 3000 and 4096 are the least RFC 6265 asks for (6.1), 180 is what browsers keep of a site (6.1: 50 of a
+ * domain). */
 #define HTTPASM_COOKIES_MOST 3000
 #define HTTPASM_COOKIES_PER_DOMAIN 180
 #define HTTPASM_COOKIE_OCTETS 4096
@@ -277,9 +283,10 @@ int64_t httpasm_cookies_write(httpasm_cookies *cookies, const httpasm_cookie_req
  * domain is needed (a "." before it is dropped, one label makes it HTTPASM_COOKIE_HOST_ONLY); path NULL is "/";
  * expires counts with HTTPASM_COOKIE_PERSISTENT; created and accessed 0 are now, and any other value stands, so that
  * what httpasm_cookies_list told fills another store alike. Returns HTTPASM_SET_COOKIE_KEPT, _EXPIRED or _TOO_LONG;
- * -EINVAL for what could not go out in a field and come back the same - no name, a "=" in it, a ";" or a control
- * character anywhere, whitespace at an end of a text, a path that does not begin with "/", no domain or one past 255
- * octets -, for an unknown flag, or when reserved is not zero; -ENOMEM. */
+ * -EINVAL for what could not go out in a field and come back the same - no name, a "=" in it, a ";" anywhere but in
+ * the path, a control character, whitespace at an end of a text, a path that does not begin with "/", no domain or one
+ * past 255 octets -, for an unknown flag, or when reserved is not zero; -ENOMEM. (A path has a ";" where the request's
+ * had one, "/app;v=1/login", and the cookie came without a Path.) */
 int httpasm_cookies_set(httpasm_cookies *cookies, const httpasm_cookie *cookie, int64_t now);
 ```
 

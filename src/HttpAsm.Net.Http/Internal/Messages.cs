@@ -219,7 +219,7 @@ internal sealed class RequestScratch
             // caller's: HTTPASM_ERROR_FRAMING_FIELD). Connection's "close" - HttpRequestHeaders.ConnectionClose - becomes
             // the writer's own close (HTTPASM_REQUEST_CLOSE, see CloseRequested); its other tokens name hop-by-hop
             // fields this client does not send, or an upgrade it does not make yet. Transfer-Encoding - chunked, from
-            // TransferEncodingChunked - goes: the writer frames a body by its length where that is known, and in chunks where it is not. Until
+            // TransferEncodingChunked - goes: the writer frames a body by its length where it is told one, and in chunks where it is not (C5: as where the program asks for them, WorkersEngine.AsksForChunks). Until
             // 2026-12-16 both were passed on, and the writer refused every such request.
             if (string.Equals(header.Key, "Connection", StringComparison.OrdinalIgnoreCase))
             {
@@ -229,7 +229,7 @@ internal sealed class RequestScratch
                             CloseRequested = true;
                 continue;
             }
-            if (string.Equals(header.Key, "Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(header.Key, "Transfer-Encoding", StringComparison.OrdinalIgnoreCase) || SaysHowToKeep(header.Key))
                 continue;
             // (C5) TE says what a client takes in a transfer besides chunked. Trailer fields it does, and gRPC sends "te: trailers" with every call; a transfer coding (TE: gzip) nobody here would undo, so a program's wish for one goes no
             // further than here (the library refuses it: HTTPASM_ERROR_FRAMING_FIELD). The option that belongs into Connection is the writer's, over HTTP/1.1 alone.
@@ -281,7 +281,7 @@ internal sealed class RequestScratch
             foreach (var header in content.Headers.NonValidated)
             {
                 // The writer frames the body itself, from the octets it is given.
-                if (string.Equals(header.Key, "Content-Length", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(header.Key, "Content-Length", StringComparison.OrdinalIgnoreCase) || SaysHowToKeep(header.Key))
                     continue;
                 AddField(header.Key, header.Value, ", ");
             }
@@ -295,6 +295,18 @@ internal sealed class RequestScratch
             AddSecret("Proxy-Authorization"u8, hop.ProxyAuthorization);
         }
     }
+
+    /// <summary>
+    /// (C5) Whether a field is one in which HTTP/1.0's clients asked a server, or a proxy, to keep their connection. A program may set them still, and here they are left out: how long a connection is kept is this client's own matter
+    /// (<see cref="HttpAsmClientOptions.IdleTimeout"/>), what either says holds between the two ends of one connection and never for the request (RFC 9110 7.6.1), and HTTP/2 and HTTP/3 take a request that has one for a malformed one
+    /// (RFC 9113 8.2.2, RFC 9114 4.2).
+    /// </summary>
+    /// <remarks>The library refuses a request with either (HTTPASM_ERROR_FRAMING_FIELD), which a program's author reads once and mends. Behind HttpClient such a field often comes from a setting or another library, and .NET's handler sends it: until 2026-12-25 every
+    /// request with one failed here. Upgrade, the third that the library refuses, still fails its request: whoever asks for another protocol has to hear that there is none.</remarks>
+    /// <param name="name">The field's name.</param>
+    /// <returns>True for the two.</returns>
+    private static bool SaysHowToKeep(string name) =>
+        string.Equals(name, "Keep-Alive", StringComparison.OrdinalIgnoreCase) || string.Equals(name, "Proxy-Connection", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// (C5) Whether a field that is a comma-separated list has a word among its members, their case aside. A member with parameters behind the word ("trailers;q=1") is another one: no list that is asked here gives its words any.
@@ -356,6 +368,27 @@ internal sealed class RequestScratch
         if (_secrets != _used)
             CryptographicOperations.ZeroMemory(Text.AsSpan(_secrets, _used - _secrets));
         _secrets = _used;
+    }
+
+    /// <summary>(C5) Whether the library's writer refuses the request that lies here: asked once one failed by a rule of HTTP, to tell a request that breaks one, of which nothing was sent, from an answer that does.</summary>
+    /// <param name="close">As <see cref="Fill"/>'s.</param>
+    /// <returns>True where it does.</returns>
+    /// <remarks>It writes the head once more, into memory of its own: nothing for a request that goes well.</remarks>
+    internal unsafe bool IsRefused(bool close)
+    {
+        var fields = new HttpAsmField[FieldCount];
+        // (each line's colon, blank and end, and the writer's own lines, beside the octets that lie here)
+        var head = new byte[_used + 4 * FieldCount + 512];
+        HttpAsmRequest request;
+        fixed (byte* text = Text)
+        fixed (HttpAsmField* records = fields)
+        fixed (byte* written = head)
+        {
+            Fill(&request, records, text, close);
+            var length = Native.H1WriteRequest(written, (nuint)head.Length, &request);
+            CryptographicOperations.ZeroMemory(head);                       // (credentials may be among the fields)
+            return length < 0;
+        }
     }
 
     /// <summary>
@@ -730,6 +763,7 @@ internal sealed class PooledBodyContent : HttpContent
         /// <param name="disposing">True from <see cref="IDisposable.Dispose"/>.</param>
         protected override void Dispose(bool disposing)
         {
+            _disposed = true;
             if (disposing)
                 content.Release();
             base.Dispose(disposing);
@@ -738,11 +772,14 @@ internal sealed class PooledBodyContent : HttpContent
         /// <summary>The next octet's offset in the body.</summary>
         private long _position;
 
-        /// <summary>Always true: the body is read.</summary>
-        public override bool CanRead => true;
+        /// <summary>(C5) The stream was disposed.</summary>
+        private volatile bool _disposed;
 
-        /// <summary>Always true: the body is in memory, so any position is cheap.</summary>
-        public override bool CanSeek => true;
+        /// <summary>True until the stream is disposed.</summary>
+        public override bool CanRead => !_disposed;
+
+        /// <summary>True until the stream is disposed: the body is in memory, so any position is cheap.</summary>
+        public override bool CanSeek => !_disposed;
 
         /// <summary>Always false: a response's body is not written.</summary>
         public override bool CanWrite => false;
@@ -785,9 +822,14 @@ internal sealed class PooledBodyContent : HttpContent
         /// <param name="offset">Where in it.</param>
         /// <param name="count">The room there.</param>
         /// <returns>The octets copied; 0 at the end.</returns>
-        /// <exception cref="ArgumentOutOfRangeException">offset and count lie outside buffer.</exception>
+        /// <exception cref="ArgumentNullException"><paramref name="buffer"/> is null.</exception>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="offset"/> and <paramref name="count"/> lie outside it.</exception>
         /// <exception cref="ObjectDisposedException">The content was disposed.</exception>
-        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            ValidateBufferArguments(buffer, offset, count);
+            return Read(buffer.AsSpan(offset, count));
+        }
 
         /// <summary>Copies up to buffer's room from the position on, at once: nothing waits.</summary>
         /// <param name="buffer">Where the octets go.</param>
@@ -804,19 +846,37 @@ internal sealed class PooledBodyContent : HttpContent
         /// <param name="count">The room there.</param>
         /// <param name="cancellationToken">A token already cancelled ends the read before it starts.</param>
         /// <returns>The octets copied; 0 at the end.</returns>
-        /// <exception cref="ArgumentOutOfRangeException">offset and count lie outside buffer.</exception>
+        /// <exception cref="ArgumentNullException"><paramref name="buffer"/> is null.</exception>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="offset"/> and <paramref name="count"/> lie outside it.</exception>
         /// <exception cref="ObjectDisposedException">The content was disposed.</exception>
         /// <exception cref="OperationCanceledException">The token was cancelled (in the returned task).</exception>
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
-            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            ValidateBufferArguments(buffer, offset, count);
+            return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+        }
 
         /// <summary>Writes everything from the position on in one call - the whole body, for GetByteArrayAsync.</summary>
         /// <param name="destination">The target.</param>
-        /// <param name="bufferSize">Unused: the octets are in memory already.</param>
+        /// <param name="bufferSize">Checked and not used: the octets are in memory already.</param>
+        /// <param name="cancellationToken">Cancels the write.</param>
+        /// <returns>When written.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="destination"/> is null.</exception>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="bufferSize"/> is not positive.</exception>
+        /// <exception cref="NotSupportedException"><paramref name="destination"/> cannot be written.</exception>
+        /// <exception cref="ObjectDisposedException">The content was disposed, or <paramref name="destination"/> was.</exception>
+        public override Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
+        {
+            ValidateCopyToArguments(destination, bufferSize);               // (at once, as every stream does it: not in the task)
+            return CopyRestAsync(destination, cancellationToken);
+        }
+
+        /// <summary><see cref="CopyToAsync(Stream, int, CancellationToken)"/>, its arguments checked.</summary>
+        /// <param name="destination">The target.</param>
         /// <param name="cancellationToken">Cancels the write.</param>
         /// <returns>When written.</returns>
         /// <exception cref="ObjectDisposedException">The content was disposed.</exception>
-        public override async Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
+        private async Task CopyRestAsync(Stream destination, CancellationToken cancellationToken)
         {
             var rest = content.Enter()[(int)Math.Min(_position, content._length)..];
             try
@@ -832,10 +892,14 @@ internal sealed class PooledBodyContent : HttpContent
 
         /// <summary>Writes everything from the position on in one call.</summary>
         /// <param name="destination">The target.</param>
-        /// <param name="bufferSize">Unused.</param>
-        /// <exception cref="ObjectDisposedException">The content was disposed.</exception>
+        /// <param name="bufferSize">Checked and not used.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="destination"/> is null.</exception>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="bufferSize"/> is not positive.</exception>
+        /// <exception cref="NotSupportedException"><paramref name="destination"/> cannot be written.</exception>
+        /// <exception cref="ObjectDisposedException">The content was disposed, or <paramref name="destination"/> was.</exception>
         public override void CopyTo(Stream destination, int bufferSize)
         {
+            ValidateCopyToArguments(destination, bufferSize);
             var rest = content.Enter()[(int)Math.Min(_position, content._length)..];
             try
             {

@@ -61,7 +61,7 @@ internal static class SideBySide
     internal static HttpClient Client(SideBySideHandler which, Action<SocketsHttpHandler>? settings = null, Action<HttpAsmClientOptions>? ours = null, X509Certificate2? root = null) =>
         new(Handler(which, settings, ours, root)) { Timeout = TimeSpan.FromSeconds(30) };
 
-    /// <summary>One of the handlers, for a test that disposes it by itself.</summary>
+    /// <summary>One of the handlers, for a test that disposes it by itself, or sends without <see cref="HttpClient"/>, which gives a handler a token of its own (<see cref="HttpMessageInvoker"/> hands on the caller's, as gRPC's client does).</summary>
     /// <param name="which">Whose.</param>
     /// <param name="settings">As <see cref="Client"/>'s.</param>
     /// <param name="ours">As <see cref="Client"/>'s.</param>

@@ -181,7 +181,10 @@ public sealed class HttpAsmClientOptions
             : throw new ArgumentOutOfRangeException(nameof(value), value, "HttpAsmIoBackend.Epoll or .IoUring");
     }
 
-    private HttpAsmIoBackend _ioBackend = HttpAsmIoBackend.Epoll;
+    private HttpAsmIoBackend _ioBackend = DefaultIoBackend;
+
+    /// <summary>(C5) What <see cref="IoBackend"/> is where nobody sets it: epoll, always, in a program. Our tests alone change it, before the first of them, in the run that is to prove io_uring: every handler they make has it then.</summary>
+    internal static HttpAsmIoBackend DefaultIoBackend { get; set; } = HttpAsmIoBackend.Epoll;
 
     /// <summary>
     /// The most of a response body's octets the workers
@@ -665,8 +668,13 @@ public enum HttpAsmClientEngine
     /// request than SocketsHttpHandler in the clear, 1.9 times over TLS (December 2026). HTTP/1.1 only, in the clear or over TLS; HTTP/2 and HTTP/3, and the way through a proxy, are
     /// <see cref="Workers"/>' alone: a request that needs one of them throws <see cref="NotSupportedException"/> here.
     /// </summary>
-    /// <remarks>Footgun: every request in flight holds a thread-pool thread for its whole exchange, and the pool adds
+    /// <remarks>
+    /// <para>Footgun: every request in flight holds a thread-pool thread for its whole exchange, and the pool adds
     /// threads slowly - with 256 requests waiting 50 ms each on a slow origin, C0 measured 143 completed a second of
-    /// the 5,120 the origin allowed, the CPU 1% busy. Choose it only where requests go one at a time.</remarks>
+    /// the 5,120 the origin allowed, the CPU 1% busy. Choose it only where requests go one at a time.</para>
+    /// <para>(C5) Footgun: an answer is read whole before the program sees its head, and held in memory till then. A server can make that 2 GB (<see cref="Array.MaxLength"/>); what is longer fails its request
+    /// (<see cref="System.Net.Http.HttpRequestError.ConfigurationLimitExceeded"/>). Neither <see cref="System.Net.Http.HttpClient.MaxResponseContentBufferSize"/> nor reading the answer as a stream makes it less: no
+    /// handler hears of the one, and the other begins when all of it is here. Choose <see cref="Workers"/> for servers that are not your own.</para>
+    /// </remarks>
     Blocking,
 }
