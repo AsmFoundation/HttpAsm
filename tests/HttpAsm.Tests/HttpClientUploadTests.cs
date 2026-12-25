@@ -212,20 +212,22 @@ public sealed class HttpClientUploadTests
     /// (C2) A request canceled while its content waits halfway - its first 64 KiB lent, the rest never written - ends
     /// at once with a cancellation, its connection closed (the upstream sees it), and the content's wait ends with it.
     /// </summary>
+    /// <remarks>It is canceled as the upstream has its head. (Until 2026-12-25 300 ms after it began: on a busy machine a process that sent its first request then had not dialled yet, and nothing could be seen to close.)</remarks>
     [Fact]
     public async Task CancelsAnUploadMidway()
     {
         Platform.RequireLinuxX64();
         var closed = new ManualResetEventSlim();
+        using var cancel = new CancellationTokenSource();
         using var upstream = new RawUpstream((socket, _) =>
         {
             RawUpstream.ReadHead(socket);
+            cancel.Cancel();
             RawUpstream.WaitForClose(socket);
             closed.Set();
         });
         using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1 }));
         var content = new GatedContent(Pattern(200 * 1024), 64 * 1024);
-        using var cancel = new CancellationTokenSource(300);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             client.PostAsync($"http://127.0.0.1:{upstream.Port}/up", content, cancel.Token));
         Assert.True(closed.Wait(20_000, TestContext.Current.CancellationToken), "the upload's connection stayed open");
@@ -384,16 +386,17 @@ public sealed class HttpClientUploadTests
         Platform.RequireLinuxX64();
         var canceled = new ManualResetEventSlim();
         var closed = new ManualResetEventSlim();
+        using var cancel = new CancellationTokenSource();
         using var upstream = new RawUpstream((socket, _) =>
         {
             RawUpstream.ReadHead(socket);
+            cancel.Cancel();
             canceled.Wait(30_000);                                          // (no body read until the cancel was seen)
             RawUpstream.WaitForClose(socket);
             closed.Set();
         });
         using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1 }));
         var content = new OneWriteContent(Pattern(32 << 20));
-        using var cancel = new CancellationTokenSource(300);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             client.PostAsync($"http://127.0.0.1:{upstream.Port}/up", content, cancel.Token));
         Exception? outcome = await content.Outcome.WaitAsync(TimeSpan.FromSeconds(20), TestContext.Current.CancellationToken);
