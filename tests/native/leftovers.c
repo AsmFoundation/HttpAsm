@@ -7,7 +7,7 @@
  *
  * The secret is 36 letters drawn anew for each case. This program knows it only masked (secret_masked), and looks for it in
  * three pieces of 12, any of which counts: free() writes into a freed block's first octets, so a block that was not wiped may have
- * lost its first piece and still hold the others. What the caller hands in is wiped the moment the call that took it returned, as
+ * lost its first piece and still hold the others. And no freed block is handed out again before it was looked at (free, below). What the caller hands in is wiped the moment the call that took it returned, as
  * httpasm.h has a caller do; the proxy that hears the secret forgets it (pp_forget) before anyone looks.
  *
  * The cases: CONNECT with the options' credentials, granted at once and after a refusal, in the clear and over TLS to the proxy; CONNECT
@@ -69,7 +69,7 @@ static uint8_t coded_masked[CODED];
 static int coded;
 
 /* malloc: the C library's, but for the one of this thread's calls that fail_in counts down to (0: none), which finds no memory. (It interposes on every
- * malloc of the process, libhttpasm.so's too, and the blocks are the C library's own, so its free and realloc serve them.) */
+ * malloc of the process, libhttpasm.so's too, and the blocks are the C library's own, which gets them back.) */
 extern void *__libc_malloc(size_t n);
 static _Thread_local int fail_in;
 static _Atomic size_t grown;    /* the last block of more than a megabyte that anybody asked for: what an HTTP/2 output with secrets in it has grown to (own_moved) */
@@ -82,6 +82,62 @@ void *malloc(size_t n)
     if (n > 1 << 20)
         atomic_store(&grown, n);
     return __libc_malloc(n);
+}
+
+/* free and realloc: a freed block keeps what it held until the next look at memory is over (expect). The C library hands it out again at the first chance, and its next owner
+ * writes over what is there, so it hung on that whether one that had gone back as it was would be found: until 2026-12-25 this program passed though the requests to a
+ * proxy were wiped nowhere. realloc always moves its block, as the C library's may at any time: what it leaves behind is looked at as well. */
+extern void __libc_free(void *p);
+#define KEPT 65536
+static void *kept[KEPT];        /* the blocks freed since the last look, in turn */
+static size_t kept_count;
+static int kept_over;           /* there were more: one went back that nobody looked at */
+static pthread_mutex_t kept_lock = PTHREAD_MUTEX_INITIALIZER;
+void free(void *p)
+{
+    if (p == NULL)
+        return;
+    pthread_mutex_lock(&kept_lock);
+    const int keeps = kept_count < KEPT;
+    if (keeps)
+        kept[kept_count++] = p;
+    else
+        kept_over = 1;
+    pthread_mutex_unlock(&kept_lock);
+    if (!keeps)
+        __libc_free(p);
+}
+
+void *realloc(void *p, size_t n)
+{
+    void *moved = NULL;
+    if (n > 0 || p == NULL) {
+        moved = __libc_malloc(n);
+        if (moved == NULL)
+            return NULL;                        /* (the old block stays its owner's) */
+        if (p != NULL)
+            memcpy(moved, p, malloc_usable_size(p) < n ? malloc_usable_size(p) : n);
+    }
+    free(p);
+    return moved;
+}
+
+/* kept_now: how many blocks wait. kept_go: the first n of them go back to the C library: they were looked at. */
+static size_t kept_now(void)
+{
+    pthread_mutex_lock(&kept_lock);
+    const size_t n = kept_count;
+    pthread_mutex_unlock(&kept_lock);
+    return n;
+}
+static void kept_go(size_t n)
+{
+    pthread_mutex_lock(&kept_lock);
+    for (size_t i = 0; i < n; i++)
+        __libc_free(kept[i]);
+    kept_count -= n;
+    memmove(kept, kept + n, kept_count * sizeof kept[0]);
+    pthread_mutex_unlock(&kept_lock);
 }
 
 /* The scenario's servers' flags: HTTPASM_SERVER_URING, or 0. */
@@ -233,17 +289,23 @@ static void seen(long counts[FORMS][PIECES], int tell)
 }
 
 /* expect: every piece of the secret is in memory exactly so many times, and none in Huffman's code, now or at one of nine looks more: a worker frees a
- * request once its done() returned, which this thread does not see. when: what the case is at. */
+ * request once its done() returned, which this thread does not see. The blocks freed before the look go back once it found nothing. when: what the case is at. */
 static void expect(const char *when, long copies)
 {
     long counts[FORMS][PIECES];
+    if (kept_over)
+        fail("more blocks were freed between two looks than can be kept", KEPT);
+    kept_over = 0;
     for (int tries = 0; tries < 10; tries++) {
         int right = 1;
+        const size_t freed = kept_now();
         seen(counts, 0);
         for (int piece = 0; piece < PIECES; piece++)
             right &= counts[PLAIN][piece] == copies && counts[HUFFMAN][piece] == 0;
-        if (right)
+        if (right) {
+            kept_go(freed);
             return;
+        }
         usleep(20000);
     }
     printf("leftovers: FAILED: %s, %s: its pieces are there %ld, %ld and %ld times, not %ld; coded, %ld, %ld and %ld times\n", case_name, when,
@@ -543,13 +605,18 @@ static const pp_refusal refusals[2] = {
     { refused_and_closed, sizeof refused_and_closed - 1, 1 },
 };
 
-/* control: a copy freed as it is must be found, all but what free() writes over it: the secret's own octets, and those Huffman's code makes of it. */
+/* control: a copy freed as it is must be found, all but what free() writes over it, though somebody asks for as much right behind it and writes there: the secret's own octets, and those Huffman's code makes of it. */
 static void control(void)
 {
     case_name = "the control";
     draw();
     expect("before it", 0);
     free(revealed("Basic "));
+    volatile uint8_t *next = malloc(strlen("Basic ") + SECRET);
+    if (next == NULL)
+        abort();
+    wipe((void *)next, strlen("Basic ") + SECRET);
+    free((void *)next);
     long counts[FORMS][PIECES];
     seen(counts, 0);
     if (counts[PLAIN][PIECES - 1] != 1)

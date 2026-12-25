@@ -487,7 +487,7 @@ tunnel_value:
 ; -----------------------------------------------------------------------------
 ; ha_tunnel_line: up_prepare's question about a request for an HTTP proxy: whether a Proxy-Authorization line of ours joins its head
 ;   - the options' value, unless the request has a field of that name: the caller's own word, for this request -, and whether the
-;   head will hold a secret, either's.
+;   head will hold a secret, either's. (Mutation testing: of the caller's own up_prepare hears a second time, from ha_request_secret, which it asks about every request.)
 ;   In: rdi = the upstream's proxy (upstream.forward), rsi = httpasm_request. Out: rax = the line's octets (0: none joins),
 ;   edx = UST_SECRET or 0. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
