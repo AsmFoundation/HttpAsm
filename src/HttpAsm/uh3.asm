@@ -2948,6 +2948,9 @@ uh3_reset:
     mov     edx, -ECONNRESET
     call    ha_uh2_retry                    ; (to TCP, once: nothing to count)
     jmp     .out
+    mov     rax, [rdi + upool.worker]       ; (C5) its try window begins anew there, however long this server took to say so
+    mov     rax, [rax + worker.now_ms]
+    mov     [rsi + usend.started], rax
 .rejected:
     call    ha_uh2_unserved
     jmp     .out
@@ -3657,6 +3660,9 @@ uh3_section:
     mov     edx, -ECONNRESET
     call    ha_uh2_retry
     jmp     .gone
+    mov     rax, [rdi + upool.worker]       ; (C5) its try window begins anew there, however long this server took to say so
+    mov     rax, [rax + worker.now_ms]
+    mov     [rsi + usend.started], rax
 .malformed_block:
     ; eax = -rule: the request answers -(HTTPASM_ERROR_RULE + rule)
     mov     [rsp + SE_COUNT], eax

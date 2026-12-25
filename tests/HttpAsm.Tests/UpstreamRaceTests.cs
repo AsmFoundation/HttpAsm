@@ -1008,6 +1008,49 @@ public sealed unsafe partial class UpstreamRaceTests
         }
     }
 
+    /// <summary>
+    /// (M5's client, C5) A server over HTTP/3 may take its time to say that a request belongs to TCP - 421 (Misdirected Request), H3_VERSION_FALLBACK, or an end that comes as an error -: it goes there all the same, once, though it is older than its try
+    /// window by then, which begins anew there. (Until 2026-12-25 it failed.)
+    /// </summary>
+    /// <param name="misdirected">The server answers 421; else it ends the stream with H3_VERSION_FALLBACK.</param>
+    /// <param name="method">The request's method: what the server did not process may go again whatever that is.</param>
+    [Theory]
+    [InlineData(true, "GET")]
+    [InlineData(true, "POST")]
+    [InlineData(false, "POST")]
+    public void GoesOverTcpHoweverLongHttp3TookToSaySo(bool misdirected, string method)
+    {
+        Platform.RequireLinuxX64();
+        int held = 1;
+        (RawH2Origin tcp, RawH3Origin udp) = OnePort(
+            () => Tcp("h2", hold: _ => SpinWait.SpinUntil(() => Volatile.Read(ref held) == 0, 5_000)), t => t.Port, port => Udp(port, (_, _) => { }));
+        using (tcp)
+        using (udp)
+        {
+            Race(tcp.Port, upstream =>
+            {
+                using var engine = new H2Engine();
+                H2Call call = engine.Send(upstream, method, "/late", method == "POST" ? "content"u8.ToArray() : null);
+                Until(() => udp.Peers() is [{ Requests.Count: 1 }], "the request over HTTP/3");
+                Pause.AtLeast(300);
+                Volatile.Write(ref held, 0);
+                udp.Do(peer =>
+                {
+                    if (misdirected)
+                    {
+                        peer.Answer(0, "no"u8.ToArray(), 421);
+                    }
+                    else
+                    {
+                        peer.Connection.ResetStream(0, VersionFallback);
+                    }
+                });
+                call.Wait();
+                Assert.Equal((0, 20, 200), (call.Error, call.Version, call.Status));
+            }, o => o with { TryDurationMs = 100 }, udp: udp);
+        }
+    }
+
     /// <summary>A POST on an HTTP/3 connection that ends before it answered anything may have been processed: it fails, and is
     /// sent once.</summary>
     [Fact]

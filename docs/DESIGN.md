@@ -13801,6 +13801,15 @@ C5 changed in the two clients, and looked for what no test asked. Each finding i
   call that ends its sending, before it is settled.
   - *Weighed and dropped:* settling in the pass, whose turn comes when nothing more urgent waits, so the peer's next stream would wait for that; a walk through the list at each acknowledgment, whose time a peer that cancels
     thousands of streams chooses; a mark and a sweep.
+- **Time that a request waits is not time that it was tried.** `try_ms` is Caddy's `lb_try_duration`: how long a request may look for a server that takes it. It counted from the worker's taking the request, and HTTP/2's wait for a stream may be longer
+  than that by itself. So an old request failed where a new one went again: behind a GOAWAY, behind a connection that broke, behind a refusal. Now the window begins with the first attempt - a member picked (`up_dispatch`), a stream begun
+  (`uh2_start`) - and an attempt that comes to nothing at once gives back what the window was, else a member that is refused at each tick would be tried for ever.
+  - *What waited on a connection that opened a stream was tried nowhere* (`uh2_waited`): it is placed anew and nothing counts, however many connections the server ends that way. Where the connection never opened one it does count, for
+    the next may be like it: a server that takes connections and serves none is given up when the window closes.
+  - *What a server says that it did not process* (`uh2_unserved`) goes again three times, however long it took to say so. The window had been a second bound there, and only punished a slow server. The count stays the bound, .NET's own
+    (`MaxConnectionFailureRetries`): without it one request that ends its connection each time would end one after the other.
+  - *Shown by* eleven tests of the library's, whose windows are 60 to 600 ms, and by one of the handler's over its five seconds, .NET's beside it. Each rule taken away by itself: twelve mutants, all caught. (Three had lived at first: the window
+    that begins with every stream, the one that a refused dial begins anew, and the one that began while a request waited and then lost its stream.)
 
 
 **C5, the handler read again** (2026-12-25, 0a16a22c to 3a0ba049). Two readers who had written none of it: somebody who read `HttpAsm.Net.Http` from its first line to its last for what no test asks, and .NET's own tests of its

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 
@@ -995,6 +996,57 @@ public sealed unsafe partial class UpstreamH3Tests
         }, "the first request");
         first.Wait();
         return first.Error == 0;
+    }
+
+    /// <summary>(M5's client, C5) What waited for a stream while GOAWAY came was tried nowhere, however long that took: it goes over the next connection, though it waited longer than the try window.</summary>
+    [Fact]
+    [Requirement("RFC9114-5.2-3#1")]
+    public void MovesWhatWaitedToTheNextConnection()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH3Origin((peer, request) =>
+        {
+            if (request.Path != "/held")
+            {
+                peer.Answer(request.Stream, Encoding.ASCII.GetBytes($"{peer.Number} {request.Path}"));
+            }
+        }, RawH3Origin.NoSettings, p => p with { InitialMaxStreamsBidi = 1 });
+        Against(origin, upstream =>
+        {
+            using var engine = new H2Engine();
+            H2Call held = engine.Send(upstream, "GET", "/held");
+            Until(() => origin.Peers() is [{ Requests.Count: 1 }], "the first request");
+            H2Call waits = engine.Send(upstream, "POST", "/waits", "content"u8.ToArray());
+            Pause.AtLeast(300);
+            origin.Do(peer =>
+            {
+                peer.Write(peer.Control!.Value, H3Wire.Value(H3.Goaway, 4), fin: false);
+                peer.Answer(0, "held"u8.ToArray());
+            });
+            held.Wait();
+            waits.Wait();
+            Assert.Equal((0, "held", 0, "2 /waits"), (held.Error, held.BodyText, waits.Error, waits.BodyText));
+        }, o => o with { TryDurationMs = 100 });
+    }
+
+    /// <summary>
+    /// (M5's client, C5) A server whose connections take no request and end is not dialled for ever: what only waited there counts an attempt each time, for no stream was ever opened, and fails when its try window is over.
+    /// </summary>
+    [Fact]
+    public void GivesUpAServerWhoseConnectionsTakeNothing()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH3Origin((_, _) => { }, RawH3Origin.NoSettings, p => p with { InitialMaxStreamsBidi = 0 },
+            connected: peer => peer.Write(peer.Control!.Value, H3Wire.Value(H3.Goaway, 0), fin: false));
+        Against(origin, upstream =>
+        {
+            using var engine = new H2Engine();
+            var clock = Stopwatch.StartNew();
+            H2Call call = Get(engine, upstream);
+            Assert.Equal(Econnreset, call.Error);
+            Assert.InRange(clock.ElapsedMilliseconds, 290, 5_000);
+            Assert.True(origin.Peers().Count > 1, "one connection alone was tried");
+        }, o => o with { TryDurationMs = 300 });
     }
 
     /// <summary>

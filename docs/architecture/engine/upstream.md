@@ -73,6 +73,9 @@ A request goes again on another connection only when it provably never left, whe
 (HTTP/2's REFUSED_STREAM, HTTP/3's H3_REQUEST_REJECTED, a GOAWAY), or when it is idempotent and a connection that had
 answered before closed without an octet of its answer.
 
+It may do so for `try_duration_ms`, five seconds, and they count from its first attempt: however long it waited for a connection or a stream before that,
+it was tried nowhere. A burst goes whole through a server that ends its connections after so many requests each.
+
 A dial that fails is told apart from a connection that failed with the request on it: its errno has `HTTPASM_ERROR_CONNECT`
 added, so `-(HTTPASM_ERROR_CONNECT + ECONNRESET)` is a server that closed inside the TLS handshake, and `-ECONNRESET` one that
 closed before its answer was whole. Nothing of the request was sent on a connection that never was, whatever its method.
@@ -97,7 +100,7 @@ they go by what the member's last connection heard, over HTTP/3 those in early d
 
 Three bounds hold against a server that never comes to an answer:
 
-- **Its word that it did not take a request counts three times.** The fourth ends the request with `-EAGAIN`: it may
+- **Its word that it did not take a request counts three times,** however long it takes to say so. The fourth ends the request with `-EAGAIN`: it may
   safely be sent again, whatever its method. The members that could not be reached are not counted, so a request still
   finds the one of a group that lives. An upload whose pieces went back to its caller ends so at the first such word, for
   only the caller can send its content again.

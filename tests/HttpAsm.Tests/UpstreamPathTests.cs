@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
@@ -501,6 +502,28 @@ public sealed unsafe class UpstreamPathTests
         {
             Assert.Equal(0, engine.Post(up, "GET", "/"));
             Assert.Equal("second member", engine.Wait(1)[0].Body);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) A member whose dial is refused at once each time, and whose rest is over before the next: the request fails as its window closes, try_duration_ms behind the first time, and no later one begins it anew.
+    /// </summary>
+    [Fact]
+    public void GivesUpAMemberRefusedAtOnceEachTime()
+    {
+        Platform.RequireLinuxX64();
+        using var engine = new PostEngine(workers: 1);
+        nint up = Upstream([(Multicast, 80)], o => o with { FailDurationMs = 50, TryDurationMs = 600 });
+        try
+        {
+            var clock = Stopwatch.StartNew();
+            Assert.Equal(0, engine.Post(up, "GET", "/"));
+            Assert.Equal(DialError.Of(-111), engine.Wait(1)[0].Error);      // ECONNREFUSED
+            Assert.InRange(clock.ElapsedMilliseconds, 500, 5_000);
         }
         finally
         {

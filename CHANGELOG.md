@@ -172,6 +172,12 @@ A server over HTTP/2 or HTTP/3 that retires a connection leaves out by its `GOAW
 that is written in less than 20 ms. Any other failed. Now the content is asked for the same once more, three times at the most, as by .NET's handler. One that cannot say it again fails the request with the refusal, where .NET's
 handler sends what is left: a gRPC call that streams its messages reaches its service without them. Not released yet.
 
+### Fixed: a request that had waited longer than five seconds was not sent again (2026-12-25)
+
+What no server processed may go again whatever its method, and the library sends it again itself. The five seconds that it has for that (`try_duration_ms` in the C ABI) were counted from the moment a worker took the request, so its wait for a connection
+or a stream used them up. Of a burst to a server that ends each connection after a number of requests, as nginx does after a thousand, every request that still waited after five seconds failed with the connection; and one that its server
+refused after holding it that long was asked for once, where it is asked for up to four times. The time counts from the first attempt now, and a server's word that it processed nothing is counted, not timed. In `HttpAsmHandler` and the C ABI. Not released yet.
+
 ### Fixed: answers, contents and connections that the `HttpClient` handler lost (2026-12-25)
 
 - **An answer that comes before the request's content has ended is kept.** Over HTTP/2 and HTTP/3 a server may answer whole and want no more of the content; Kestrel does wherever a handler returns without having read its request.

@@ -38,7 +38,9 @@
 ; idempotent (RFC 9110 9.2.2) and was sent on a reused connection that closed before any octet
 ; of the answer came (RFC 9112 9.3.1 allows a user agent to retry those). A failed dial rests its
 ; member for fail_ms, on every worker. While no member can take a request it waits, tried again
-; every HA_UP_TICK_MS (Caddy's lb_try_interval) until try_ms passed since its first attempt.
+; every HA_UP_TICK_MS (Caddy's lb_try_interval) until try_ms passed since its first attempt. (C5) How long it
+; had waited before that, for a connection or for a stream, does not count: an old request may go again as a new one may.
+; What a server says that it did not process goes again by a count, whatever time that takes (uh2_unserved).
 ;
 ; done() never runs inside httpasm_exchange_send: a failure found there (a write to a reused
 ; connection that fails at once) waits on worker.up_later and is delivered at the end of the
@@ -1912,7 +1914,7 @@ ha_up_posted:
     cmp     dword [rbx + worker.stopping], 0
     jne     .cancel
     mov     rax, [rbx + worker.now_ms]
-    mov     [r13 + usend.started], rax      ; try_ms counts from the worker's taking it
+    mov     [r13 + usend.started], rax      ; its wait counts from here; try_ms from its first attempt (up_dispatch, uh2_start)
     mov     rdi, rbx
     mov     rsi, [r13 + usend.upstream]
     call    ha_pool_find
@@ -2402,10 +2404,12 @@ up_dispatch:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 16                         ; a peek's octet
+    sub     rsp, 16                         ; a peek's octet; when its wait began, 8 above it
     mov     rbx, rdi                        ; pool
     mov     r12, rsi                        ; usend
     mov     r14, [rbx + upool.worker]
+    mov     rax, [r12 + usend.started]
+    mov     [rsp + 8], rax
     ; A retry (it was tried and lost a connection) starts nothing new once its window closed: it
     ; fails with the failure it met, as Caddy stops at lb_try_duration. Its first try always runs.
     cmp     dword [r12 + usend.attempts], 0
@@ -2426,6 +2430,13 @@ up_dispatch:
     test    eax, eax
     js      .none
     mov     r15d, eax
+    ; (C5) This may be its first attempt: its try window begins now. (Set before it is given away, for whoever takes it may end it at once;
+    ; where nobody does, .wait puts back what it was.)
+    cmp     dword [r12 + usend.attempts], 0
+    jne     .tried
+    mov     rax, [r14 + worker.now_ms]
+    mov     [r12 + usend.started], rax
+.tried:
     ; (C3a) An H2C member's requests are streams on its HTTP/2 connection - the one this worker keeps, or a new
     ; one dialled for it (ha_uh2_take answers as up_open does) - never an idle HTTP/1.1 connection's. (Step 4)
     ; So are a TLS member's while its connections may speak HTTP/2 (member_h2).
@@ -2533,6 +2544,8 @@ up_dispatch:
 .none:
     mov     r15d, edx                       ; 1: every member resting; 2: every one at max_conns
 .wait:
+    mov     rax, [rsp + 8]
+    mov     [r12 + usend.started], rax
     mov     rcx, [rbx + upool.upstream]
     mov     edx, [rcx + upstream.try_ms]
     cmp     r15d, 2

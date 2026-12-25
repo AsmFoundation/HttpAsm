@@ -316,6 +316,103 @@ public sealed class HttpClientErrorTests
         }
     }
 
+    /// <summary>
+    /// How old a request is says nothing against another connection for it, where no server processed it: .NET's handler counts how often it went, not how long it waited, and so does ours. (Until 2026-12-25 ours failed such a request once five seconds
+    /// had passed since it was sent.)
+    /// </summary>
+    /// <remarks>What happens to it after six seconds, each way at a server of its own, all of them at once. "waits": it waited for a stream, its server allowing one at a time, and the connection ends with a GOAWAY, as nginx's do after a thousand requests. "passed over": it was a stream itself, behind the
+    /// last one that the GOAWAY says was taken. "refused": its stream hears REFUSED_STREAM. "closed": over HTTP/1.1 it waited for the one connection it may have, and the server closes that as the request comes over it.</remarks>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task SendsAgainWhatNobodyProcessedHoweverOldItIs()
+    {
+        Platform.RequireLinuxX64();
+        string[] hows = ["waits", "passed over", "refused", "closed"];
+        SideBySideHandler[] handlers = [SideBySideHandler.DotNet, SideBySideHandler.Workers];                    // (the blocking engine speaks HTTP/1.1 alone, and looks at its own)
+        string[] told = await Task.WhenAll(hows.SelectMany(how => handlers.Select(which => Task.Run(() => AskAsync(how, which)))));
+        Assert.Equal(hows.SelectMany(how => handlers.Select(which => $"{how}, {which}: /held over 1, /late over {(how == "refused" ? 1 : 2)}")), told);
+    }
+
+    /// <summary>One way of <see cref="SendsAgainWhatNobodyProcessedHoweverOldItIs"/>, with one handler.</summary>
+    /// <param name="how">What happens to the request.</param>
+    /// <param name="which">The handler.</param>
+    /// <returns>What came of the request that was under way, and of the one that is asked again.</returns>
+    private static async Task<string> AskAsync(string how, SideBySideHandler which)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using RawH2Origin? streams = how == "closed" ? null : new RawH2Origin((peer, number) => ServeStreams(peer, number, arrived));
+        using RawUpstream? lines = how == "closed" ? new RawUpstream((socket, number) => ServeLines(socket, number, arrived)) : null;
+        using HttpClient client = SideBySide.Client(which, settings => settings.MaxConnectionsPerServer = how == "closed" ? 1 : int.MaxValue);
+        client.BaseAddress = new Uri($"http://127.0.0.1:{streams?.Port ?? lines!.Port}");
+        client.DefaultRequestVersion = how == "closed" ? HttpVersion.Version11 : HttpVersion.Version20;
+        client.DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact;
+        Assert.Equal("/first over 1", await client.GetStringAsync("/first", ct));
+        Task<string> held = client.GetStringAsync("/held", ct);
+        await arrived.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+        string late;
+        try
+        {
+            late = await client.GetStringAsync("/late", ct);
+        }
+        catch (HttpRequestException e)
+        {
+            late = e.Message;
+        }
+
+        return $"{how}, {which}: {await held}, {late}";
+
+        void ServeStreams(H2Peer peer, int number, TaskCompletionSource arrived)
+        {
+            peer.Handshake(how == "waits" ? [(3, 1)] : []);                 // SETTINGS_MAX_CONCURRENT_STREAMS
+            if (number == 1)
+            {
+                Answer(peer.Next());
+                H2Request held = peer.Next();
+                arrived.SetResult();
+                H2Request? late = how == "waits" ? null : peer.Next();
+                Pause.AtLeast(6_000);
+                if (how == "refused")
+                {
+                    peer.SendU32(H2Peer.RstStream, late!.Stream, H2Peer.RefusedStream);
+                }
+                else
+                {
+                    peer.SendGoAway(held.Stream, H2Peer.NoError);
+                }
+
+                Answer(held);
+            }
+
+            while (peer.ReadRequest() is { } request)
+            {
+                Answer(request);
+            }
+
+            void Answer(H2Request request) => peer.Respond(request.Stream, 200, Encoding.Latin1.GetBytes($"{request.Pseudo(":path")} over {number}"));
+        }
+
+        static void ServeLines(Socket socket, int number, TaskCompletionSource arrived)
+        {
+            while (RawUpstream.TryReadHead(socket, out string head, out _))
+            {
+                string path = head.Split(' ')[1];
+                if (path == "/held")
+                {
+                    arrived.SetResult();
+                    Pause.AtLeast(6_000);
+                }
+                else if (path == "/late" && number == 1)
+                {
+                    return;                                                 // (closed without a word)
+                }
+
+                string body = $"{path} over {number}";
+                socket.Send(Encoding.Latin1.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\n\r\n{body}"));
+            }
+        }
+    }
+
     /// <summary>A server that sends interim answers and no other: every handler gives it up once they come to more than a head may, 64 KiB, and says which limit it was.</summary>
     /// <returns>The test.</returns>
     [Fact]

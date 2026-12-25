@@ -1662,8 +1662,8 @@ ha_uh2_unstart:
 .end:
 
 ; -----------------------------------------------------------------------------
-; uh2_requeue: the requests waiting for a stream go elsewhere (uh2_retry: ha_up_dispatch places each again, counted
-;   as an attempt so its try window bounds it): no new stream may start on this connection. (C5) Where its server wants
+; uh2_requeue: the requests waiting for a stream go elsewhere (uh2_waited: ha_up_dispatch places each again): no new
+;   stream may start on this connection. (C5) Where its server wants
 ;   HTTP/1.1 (UH2F_LOWER) they end instead, with -HTTPASM_ERROR_HTTP11_REQUIRED.
 ;   In: rbx = conn, r12 = uh2. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -1687,7 +1687,7 @@ uh2_requeue:
     jnz     .lower
     mov     rdi, r14
     mov     edx, -ECONNRESET
-    call    uh2_retry
+    call    uh2_waited
     jmp     .each
 .lower:
     mov     rdi, rsi
@@ -1783,6 +1783,12 @@ uh2_start:
     ; does - resets every such stream with PROTOCOL_ERROR.)
     lea     rax, [rel s_scheme]
     lea     rcx, [rel s_http]
+    cmp     dword [r13 + usend.attempts], 0
+    jne     .tried
+    mov     rax, [rbx + conn.worker]        ; (C5) its first attempt, however long it waited for a stream: its try window begins
+    mov     rax, [rax + worker.now_ms]
+    mov     [r13 + usend.started], rax
+.tried:
     mov     r8d, 4
     test    dword [r12 + uh2.flags], UH2F_H3 | UH2F_SECURE  ; (C4a) QUIC is TLS 1.3 always
     jz      .scheme
@@ -4516,7 +4522,8 @@ uh2_fail_request:
 ; uh2_unserved: (C5) a request off every list of this connection, whose server said that it did not process it - REFUSED_STREAM
 ;   (RFC 9113 8.7), a GOAWAY whose last stream comes before it (6.8), HTTP/3's H3_REQUEST_REJECTED (RFC 9114 4.1.1) -: it goes
 ;   again (uh2_retry), whatever its method, UH2_UNSERVED_AGAIN times; the next such answer ends it with -EAGAIN, which says that it
-;   may safely be sent again, as httpasm_client_send's does. So does the try window, when it closes before that.
+;   may safely be sent again, as httpasm_client_send's does. The count alone decides: its try window begins anew each time, for a server that
+;   takes six seconds to say so says the same as one that takes none. (Until 2026-12-25 it had the first five in all.)
 ;   A count of its own: such a server leaves its member good, and nothing would space the repeats or end them but the try window. One
 ;   that refused every stream was asked 9,956 times in three seconds over one connection, one that sent GOAWAY(0) to every
 ;   connection got 1,411 of them. And usend.attempts would not do: it counts the members that could not be reached as well, and
@@ -4527,7 +4534,10 @@ global ha_uh2_unserved:function hidden
 align 16
 ha_uh2_unserved:
 uh2_unserved:
-    mov     edx, -EAGAIN                    ; (what the request hears if its try window closed first)
+    mov     edx, -EAGAIN
+    mov     rax, [rdi + upool.worker]
+    mov     rax, [rax + worker.now_ms]
+    mov     [rsi + usend.started], rax
     inc     dword [rsi + usend.unserved]
     cmp     dword [rsi + usend.unserved], UH2_UNSERVED_AGAIN
     jbe     uh2_retry                       ; (a tail call)
@@ -4576,6 +4586,23 @@ uh2_place:
 ;   In: rdi = usend. Out: eax = 1 or 0. Clobbers rcx; keeps rdi.
 ; -----------------------------------------------------------------------------
 align 16
+; -----------------------------------------------------------------------------
+; uh2_waited: (C5) a request that waited for a stream on a connection which takes no more goes elsewhere: no server ever saw it. Where the
+;   connection opened a stream at all, nothing is counted, and its try window begins with its first attempt, which is still to come: a server that ends
+;   its connections after so many requests, as nginx does after a thousand, moves a burst from one to the next for as long as it takes. A
+;   connection that opened none - its dial failed, or its server ended it at once - may never open one: an attempt, bounded by that window.
+;   In: rdi = pool, rsi = usend, r12 = the connection's block, edx = the error it reports if its window closed. Clobbers the caller-saved
+;   registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+uh2_waited:
+    cmp     dword [r12 + uh2.next_id], 1
+    jbe     uh2_retry                       ; (a tail call)
+    mov     rax, [rdi + upool.worker]
+    mov     rax, [rax + worker.now_ms]
+    mov     [rsi + usend.started], rax      ; (for one that was tried before, elsewhere)
+    jmp     uh2_place                       ; (a tail call)
+
 uh2_repeatable:
     xor     eax, eax
     test    dword [rdi + usend.stream], UST_UPLOAD
@@ -4693,7 +4720,7 @@ uh2_conn_end:
 ;   - the open streams fail with the error - or, under UF_NONE and UF_UNSENT, on a connection that answered before (it
 ;     was good: a close under a request, as with a kept-alive HTTP/1.1 connection), a stream with no head of its
 ;     answer whose method may be repeated goes again (uh2_retry, bounded by its try window);
-;   - the queue (never sent) goes again elsewhere, unless UH2_ABORT or (step 4) UH2_REFUSED: it fails too;
+;   - the queue (never sent) goes again elsewhere (uh2_waited), unless UH2_ABORT or (step 4) UH2_REFUSED: it fails too;
 ;   - a request waiting on the pool may take the closed connection's room (not under UH2_ABORT), (C4d) or one that waits on another
 ;     of the member's connections, by a dial of its own (uh2_room_made).
 ;   (C3a step 2) An open stream's failure goes through uh2_end: a streamed body's reader that waits on its caller
@@ -4821,7 +4848,7 @@ ha_uh2_fail:
     jae     .queue_fails                    ; (the worker's end, or - step 4 - a protocol it cannot speak)
     mov     rdi, r14
     mov     edx, ebp
-    call    uh2_retry
+    call    uh2_waited
     jmp     .queue
 .queue_fails:
     mov     rdi, rsi
