@@ -64,6 +64,28 @@ public sealed unsafe class UpstreamRaceWorkersTests
     }
 
     /// <summary>
+    /// (C5) ... but one request after the other keeps to the connection that the race left: the worker that has it told of it, though the posts that look for
+    /// it went to that worker alone when it was dialled.
+    /// </summary>
+    /// <param name="one">HTTPASM_UPSTREAM_ONE_WORKER.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void KeepsToTheRacesConnectionForOneAtATime(bool one)
+    {
+        Platform.RequireLinuxX64();
+        using RawH2Origin tcp = Tcp("http/1.1");
+        Race(tcp.Port, upstream =>
+        {
+            using var engine = new H2Engine(workers: 4);
+            H2Call[] calls = [.. Enumerable.Range(0, 10).Select(i => Get(engine, upstream, $"/{i}"))];
+            Assert.All(calls, c => Assert.Equal((0, 11), (c.Error, c.Version)));
+            Assert.Equal(1, tcp.Connections);
+            Assert.Single(calls.Select(c => c.Thread).Distinct());
+        }, o => one ? o with { Flags = o.Flags | UpstreamAbi.OneWorker } : o);
+    }
+
+    /// <summary>
     /// max_connections counts on the one worker, whole, while it carries everything; spread, each worker has its share of it, one at
     /// least: 8 connections of 8 allowed serve 24 requests at once, and 4 of the 2 allowed, one a worker. An upstream that was never kept on
     /// one worker allows each of them the whole: 24 connections, of the 32 its four workers may have.

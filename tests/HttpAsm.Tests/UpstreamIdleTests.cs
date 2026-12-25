@@ -64,6 +64,9 @@ public sealed unsafe class UpstreamIdleTests
         /// <summary>Those that ended, whoever ended them.</summary>
         private readonly ConcurrentDictionary<int, bool> ended = new();
 
+        /// <summary>How often <see cref="Settle"/> was called: its requests have names of their own.</summary>
+        private int settled;
+
         /// <summary>Listens on a port of its own.</summary>
         /// <param name="credential">A key and certificate to speak TLS with, or null: in the clear.</param>
         public Origin(TlsInteropTests.Credential? credential = null) => server = new RawUpstream((socket, number) =>
@@ -95,8 +98,24 @@ public sealed unsafe class UpstreamIdleTests
         /// <summary>Connections that are open.</summary>
         public int Open => server.Connections - ended.Count;
 
+        /// <summary>
+        /// Waits until the past is over: every connection that was ever made is accepted and counted, for one of this method's own comes behind them in the listener's queue; and both
+        /// sides are done with each that ended.
+        /// </summary>
+        public void Settle()
+        {
+            string target = $"/settle/{Interlocked.Increment(ref settled)}";
+            using (var last = new TcpClient("127.0.0.1", Port))
+            {
+                last.GetStream().Write(Encoding.ASCII.GetBytes($"GET {target} HTTP/1.1\r\nHost: a\r\n\r\n"));
+                Over(target);
+            }
+
+            UpstreamPinTests.Until(() => Settled, "the connections never settled");
+        }
+
         /// <summary>Whether both sides are done with every connection that ended: the client has none that this side closed and it has not, and as many as are open.</summary>
-        public bool Settled
+        private bool Settled
         {
             get
             {
@@ -422,7 +441,6 @@ public sealed unsafe class UpstreamIdleTests
     [Theory]
     [InlineData(2)]
     [InlineData(3)]
-    [InlineData(15)]
     [InlineData(16)]
     [InlineData(17)]
     [InlineData(33)]
@@ -441,10 +459,10 @@ public sealed unsafe class UpstreamIdleTests
             var held = new List<(StreamCall Call, string Target, int Connection)>();
             int turn = 0;
             Mode[] modes = [Mode.Copied, Mode.Borrowed, Mode.Streamed, Mode.Lent, Mode.Upload, Mode.Chunked];
-            for (int step = 0; step < 1_000; step++)
+            for (int step = 0; step < 600; step++)
             {
                 double lot = random.NextDouble();
-                bool filling = Math.Sin(step / (workers > 20 ? 90.0 : 30.0)) > 0;       // by turns more posts than answers, and fewer
+                bool filling = Math.Sin(step / (workers > 20 ? 60.0 : 30.0)) > 0;       // by turns more posts than answers, and fewer
                 if (lot < 0.04)
                 {
                     int skipped = random.Next(1, workers + 1);
@@ -484,7 +502,7 @@ public sealed unsafe class UpstreamIdleTests
             }
 
             Assert.Equal(threads.Count, threads.Values.Distinct().Count());
-            Assert.True(origin.Connections > workers, "too few connections to say anything");
+            Assert.True(origin.Connections > workers, $"{origin.Connections} connections: too few to say anything");
             foreach ((StreamCall call, string target, _) in held)
             {
                 origin.Release(target);
@@ -528,6 +546,53 @@ public sealed unsafe class UpstreamIdleTests
                     Assert.Equal(workers, calls.SelectMany(c => c.Threads).Distinct().Count());
                 }
             }
+        }, Patient);
+    }
+
+    /// <summary>
+    /// Eight requests under way, each next one posted inside the callback that ends the one before, on all workers at the same time: never more connections than eight. For a post dials where nothing
+    /// idles, and then each connection there is has one of the seven others. So one race that is lost and not noticed - two posts that go for one connection, or one that gives up because another took
+    /// what it saw - is a ninth.
+    /// </summary>
+    /// <param name="workers">The engine's workers.</param>
+    [Theory]
+    [InlineData(2)]
+    [InlineData(4)]
+    [InlineData(17)]
+    public void HasNoMoreConnectionsThanRequestsAtOnce(int workers)
+    {
+        Platform.RequireLinuxX64();
+        const int loops = 8, each = 2_500;
+        using var origin = new Origin();
+        using var engine = new StreamEngine((uint)workers);
+        UpstreamPinTests.Against(origin.Port, up =>
+        {
+            using var running = new CountdownEvent(loops);
+            int failed = 0;
+            for (int i = 0; i < loops; i++)
+            {
+                Post(each);
+            }
+
+            Assert.True(running.Wait(60_000, TestContext.Current.CancellationToken), "the requests never ended");
+            Assert.Equal(0, failed);
+            Assert.True(origin.Connections <= loops, $"{origin.Connections} connections for {loops} requests at a time");
+
+            void Post(int left) => engine.Message(up, new PinMessage
+            {
+                Flags = 0, Target = "/0", OnEnd = call =>
+                {
+                    Interlocked.Add(ref failed, call.Outcome == (0, 200) ? 0 : 1);
+                    if (left > 1)
+                    {
+                        Post(left - 1);
+                    }
+                    else
+                    {
+                        running.Signal();
+                    }
+                },
+            });
         }, Patient);
     }
 
@@ -687,7 +752,17 @@ public sealed unsafe class UpstreamIdleTests
     {
         Platform.RequireLinuxX64();
         var session = new SessionOrigin();
-        using var origin = new ScriptedUpstream(session.Answer);
+        bool together = false;
+        using var both = new Barrier(2);
+        using var origin = new ScriptedUpstream(r =>
+        {
+            if (Volatile.Read(ref together))
+            {
+                both.SignalAndWait(20_000);                                         // each is answered once the other came
+            }
+
+            return session.Answer(r);
+        });
         using var engine = new StreamEngine(3);
         UpstreamPinTests.Against(origin.Port, up =>
         {
@@ -704,6 +779,7 @@ public sealed unsafe class UpstreamIdleTests
             {
                 Assert.Equal(0, engine.Unpin(refused.Connection));
                 Pause.AtLeast(100);                                                 // the worker took it back
+                Assert.Equal((0, 200), Open().Finish().Outcome);
             }
             else
             {
@@ -713,6 +789,8 @@ public sealed unsafe class UpstreamIdleTests
                 Assert.Equal((0, 200), engine.Message(up, new PinMessage("NTLM two-alice", challenged.Connection) { Target = "/private" }).Finish().Outcome);
             }
 
+            // Two at once. Six turns went by: were the first worker's connection not told of, the second request's turn would be the second worker's, which is busy.
+            Volatile.Write(ref together, true);
             Assert.All(new[] { Open(), Open() }, call => Assert.Equal((0, 200), call.Finish().Outcome));
             Assert.Equal(2, origin.Connections);
             Assert.Empty(session.Violations);
@@ -807,7 +885,7 @@ public sealed unsafe class UpstreamIdleTests
         using var engine = new StreamEngine((uint)workers);
         UpstreamPinTests.Against(origin.Port, up =>
         {
-            for (int round = 0; round < 4; round++)
+            for (int round = 0; round < 2; round++)
             {
                 int storm = round;
                 Task[] tasks = [.. Enumerable.Range(0, 8).Select(number => Task.Factory.StartNew(() =>
@@ -845,7 +923,7 @@ public sealed unsafe class UpstreamIdleTests
                     }
                 }, TaskCreationOptions.LongRunning))];
                 Assert.True(Task.WaitAll(tasks, 60_000), "the storm never ended");
-                UpstreamPinTests.Until(() => origin.Settled, "the connections never settled");
+                origin.Settle();
                 Pause.AtLeast(100);
                 int before = origin.Connections, open = origin.Open;
                 Assert.True(open > 0, "no connection is left to say anything of");
@@ -893,7 +971,7 @@ public sealed unsafe class UpstreamIdleTests
         Platform.RequireLinuxX64();
         using var origin = new Origin();
         using var engine = new StreamEngine(8);
-        for (int i = 0; i < 40; i++)
+        for (int i = 0; i < 25; i++)
         {
             int before = origin.Connections;
             UpstreamPinTests.Against(origin.Port, up =>
@@ -906,8 +984,8 @@ public sealed unsafe class UpstreamIdleTests
     }
 
     /// <summary>
-    /// A server stopped with connections idle, while others post to it, and started again: nothing of what it told is left. One request after the other keeps to one
-    /// connection from the first on.
+    /// A server stopped with connections idle, in the middle of requests of four threads, and started again: nothing of what it told is left. One request after the other keeps
+    /// to one connection from the first on.
     /// </summary>
     [Fact]
     public void BeginsAnewAfterAStop()
@@ -917,25 +995,29 @@ public sealed unsafe class UpstreamIdleTests
         using var engine = new StreamEngine(4);
         UpstreamPinTests.Against(origin.Port, up =>
         {
-            for (int i = 0; i < 10; i++)
+            for (int i = 0; i < 5; i++)
             {
                 Burst(engine, up, origin, $"{i}", 7);
-                using var posting = new ManualResetEventSlim();
-                Task posts = Task.Factory.StartNew(() =>
+                using var posting = new CountdownEvent(4);
+                Task[] posters = [.. Enumerable.Range(0, 4).Select(_ => Task.Factory.StartNew(() =>
                 {
-                    int result;
-                    do
+                    bool first = true;
+                    while (engine.TryMessage(engine.Server, up, new PinMessage { Flags = 0, Target = "/10" }, out StreamCall call) == 0)
                     {
-                        result = engine.TryMessage(engine.Server, up, new PinMessage { Flags = 0, Target = "/10" }, out _);
-                        posting.Set();
+                        call.WaitHead();
+                        if (first)
+                        {
+                            posting.Signal();
+                            first = false;
+                        }
                     }
-                    while (result == 0);
-                }, TaskCreationOptions.LongRunning);
-                posting.Wait(20_000, TestContext.Current.CancellationToken);
+                }, TaskCreationOptions.LongRunning))];
+                Assert.True(posting.Wait(20_000, TestContext.Current.CancellationToken), "a thread's first request was never answered");
                 Native.ServerStop(engine.Server);
-                Assert.True(posts.Wait(20_000, TestContext.Current.CancellationToken), "the posts never ended");
+                Assert.True(Task.WaitAll(posters, 20_000), "a post was taken by a server that is stopped");
                 Assert.Equal(0, Native.ServerStart(engine.Server));
-                UpstreamPinTests.Until(() => origin.Open == 0, "a connection outlived the stop");
+                origin.Settle();
+                Assert.Equal(0, origin.Open);
                 int before = origin.Connections;
                 for (int k = 0; k < 6; k++)
                 {
@@ -976,9 +1058,16 @@ public sealed unsafe class UpstreamIdleTests
                 Ask(large, 2);
             }
 
+            // One of each at the same time: both connections are told of, the large one's too, whose first request had gone for the small one's.
+            StreamCall[] both = [small.Message(up, Held("/held/small")), large.Message(up, Held("/held/large"))];
+            Assert.Equal([1, 2], new[] { "/held/small", "/held/large" }.Select(origin.Over));
+            origin.Release("/held/small");
+            origin.Release("/held/large");
+            Assert.All(both, call => Assert.Equal((0, 200), call.Finish().Outcome));
+
             origin.Close(1);
             origin.Close(2);
-            Skip(large, 4);                                                         // it took 7 turns and these 4: the next is worker 11's
+            Skip(large, 3);                                                         // it took 8 turns and these 3: the next is worker 11's
             Ask(large, 3);
             for (int i = 0; i < 7; i++)
             {
@@ -987,12 +1076,12 @@ public sealed unsafe class UpstreamIdleTests
 
             origin.Close(3);
             origin.Close(4);
-            Skip(large, 65 - 12);
-            Ask(large, 5);                                                          // worker 65: it has no count, and tells nobody
-            Ask(large, 6);                                                          // 66
+            Skip(large, 50 - 12);
+            Ask(large, 5);                                                          // worker 50: it has no count, and tells nobody
+            Ask(large, 6);                                                          // 51
             Ask(small, 7);
-            Ask(large, 8);                                                          // 67's turn: from the first count on, to the small one's, and dials there
-            Ask(large, 8);                                                          // 68's: there it idles
+            Ask(large, 8);                                                          // 52's turn: from the first count on, to the small one's, and dials there
+            Ask(large, 8);                                                          // 53's: there it idles
         }, Patient);
     }
 

@@ -9,10 +9,10 @@
 ;   - An upstream has a count for each worker (struc uidle): how many connections to it idle there that no post has gone for yet.
 ;   - A post takes one off the first count that has any, from its turn on, around the end (ha_idle_claim), and its record says so (UST_CLAIMED). So each
 ;     goes for a connection of its own, however many come at once, and none dials while something idles. Where nothing does, it takes its turn.
-;   - A worker keeps for itself what it said (upool.told): its count, had no post taken anything off it. The requests that did arrive one by one, and
-;     each ends its own claim there (ha_idle_posted): so the worker takes none of them for a connection that it still has to tell of. It tells the
-;     difference between what idles and what it said, wherever that may have changed (ha_idle_tell): when an answer is whole, before the caller hears
-;     of it, for a program that asks one after the other posts its next request then (up_ending, ha_idle_soon); when a connection comes to idle
+;   - A worker keeps for itself what it said (upool.told): what its count would be, had no post taken anything off it. A request whose post did ends that
+;     claim when it arrives (ha_idle_posted), so one on its way is never taken for a connection that is still to be told of. The worker changes its
+;     count by the difference between what idles and what it said, wherever there may be one (ha_idle_tell): when an answer is whole, before its caller
+;     hears of it, for a program that asks one after the other posts its next request then (up_ending, ha_idle_soon); when a connection comes to idle
 ;     (up_idle) or closes (up_close); and when a request was placed (up_dispatch), which may have taken a connection that no post went for, or none.
 ;   - The counts are made when the first posted request comes to a worker. The requests of a gateway stay on the worker that read them
 ;     (httpasm_exchange_send), and a server's only worker needs to tell nobody: neither has any.
