@@ -9723,8 +9723,9 @@ int httpasm_socks_read(httpasm_socks *socks, const uint8_t *in, size_t length);
 /* reference[0..reference_length), a URI reference - what a Location, a Link or a page says -, resolved against
  * base[0..base_length), an absolute URI, into out: RFC 3986's transform (5.2.2), dot segments removed (5.2.4), its
  * fragment the reference's own. A reference with a scheme needs no base (NULL, 0). Returns the result's octets, not
- * NUL-terminated; -1 when neither text has a scheme, or one is 4 GiB or longer; -2 when capacity is less than
- * HTTPASM_URI_ROOM of the two lengths, whatever the result would have needed. out must not overlap the texts.
+ * NUL-terminated, and what lies behind them in out means nothing; -1 when neither text has a scheme, or one is 4 GiB or
+ * longer; -2 when capacity is less than HTTPASM_URI_ROOM of the two lengths, whatever the result would have needed. out
+ * must not overlap the texts.
  * What no grammar allows is read, never refused:
  *   - whitespace round the reference is no part of it;
  *   - an octet no URI may hold - a control, a space, one of < > \ ^ ` { | } and DQUOTE, anything past 0x7E - is
@@ -9789,7 +9790,8 @@ typedef struct httpasm_redirect {
     const uint8_t *uri;                 /* in: the URI the answered request was sent for, absolute, http or https,
                                            with the fragment the caller's own URI had: the next one inherits it */
     const uint8_t *location;            /* in: the answer's Location - the first, when it has several -, or NULL */
-    uint8_t *next;                      /* in: the room for the next URI; overlaps neither text */
+    uint8_t *next;                      /* in: the room for the next URI; overlaps neither text, and what lies behind
+                                           the URI in it means nothing */
     uint32_t uri_length;
     uint32_t location_length;
     uint32_t next_capacity;             /* in: HTTPASM_URI_ROOM(uri_length, location_length) at least */
