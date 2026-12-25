@@ -170,16 +170,16 @@ internal sealed class DecompressionHandler : HttpMessageHandlerStage
     /// <param name="response">The answer that the caller gets, its content changed.</param>
     internal void Undo(HttpRequestMessage request, HttpResponseMessage response)
     {
-        if (response.Content.Headers.NonValidated.TryGetValues(ContentEncodingName, out HeaderStringValues contentEncodings) && IsDecoded(request, response))
+        if (IsCoded(response) && response.Content.Headers.NonValidated.TryGetValues(ContentEncodingName, out HeaderStringValues contentEncodings) && IsDecoded(request, response))
         {
             Undo(response, contentEncodings);
         }
     }
 
-    /// <summary>Whether an answer names a coding of its content.</summary>
+    /// <summary>Whether an answer may name a coding of its content: one look at what its builder noted (<see cref="AnswerMessage.IsCoded"/>), and not at its headers.</summary>
     /// <param name="response">The answer.</param>
-    /// <returns>True where it has the field, whatever that says.</returns>
-    internal static bool IsCoded(HttpResponseMessage response) => response.Content.Headers.NonValidated.Contains(ContentEncodingName);
+    /// <returns>False where it has no Content-Encoding. True where it has one, whatever that says, and for a message that nobody noted anything of, whose headers <see cref="Undo(HttpRequestMessage, HttpResponseMessage)"/> reads.</returns>
+    internal static bool IsCoded(HttpResponseMessage response) => response is not AnswerMessage { IsCoded: false };
 
     /// <summary>.NET's rule for a request: every coding of the option that it does not name is added to its Accept-Encoding, behind what it names.</summary>
     /// <param name="headers">The request's own headers, changed.</param>

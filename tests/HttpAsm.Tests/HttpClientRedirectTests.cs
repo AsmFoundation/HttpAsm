@@ -1062,22 +1062,27 @@ public sealed class HttpClientRedirectTests
         });
         Assert.Equal(["/from"], run.Requests.Select(request => request.Target));
 
-        // The same over an engine from a script, where the moment between the two is certain.
-        using var between = new CancellationTokenSource();
-        using var engine = new ScriptedEngine(_ =>
+        // The same over an engine from a script, where the moment between the two is certain: through the stage as it is with credentials under it, and as it is without.
+        foreach (bool alone in (bool[])[true, false])
         {
-            between.Cancel();
-            return (302, "/to");
-        });
-        using var connection = new HttpConnectionHandler(engine, new HostResolver(), proxy: null, proxyCredentials: null);
-        var stages = new RedirectHandler(50, connection, disableAuthOnRedirect: false);
-        await Assert.ThrowsAsync<TaskCanceledException>(async () => await stages.SendAsync(new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.1/from"), async: true, between.Token));
-        Assert.Single(engine.Asked);
+            using var between = new CancellationTokenSource();
+            using var engine = new ScriptedEngine(_ =>
+            {
+                between.Cancel();
+                return (302, "/to");
+            });
+            using var connection = new HttpConnectionHandler(engine, new HostResolver(), proxy: null, proxyCredentials: null);
+            var redirects = new RedirectHandler(50, connection, disableAuthOnRedirect: false);
+            HttpMessageHandlerStage stages = alone ? redirects : new AnswerStage(connection, redirects, new DecompressionHandler(DecompressionMethods.All, chosen: false, redirects));
+            await Assert.ThrowsAsync<TaskCanceledException>(async () => await stages.SendAsync(new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.1/from"), async: true, between.Token));
+            Assert.Single(engine.Asked);
+        }
     }
 
     /// <summary>An engine that answers from a script, for what the stages do between two exchanges.</summary>
     /// <param name="answer">Says for a URI the status, and the Location or null.</param>
-    private sealed class ScriptedEngine(Func<Uri, (int Status, string? Location)> answer) : IClientEngine
+    /// <param name="content">The answers' content; null for none.</param>
+    private sealed class ScriptedEngine(Func<Uri, (int Status, string? Location)> answer, HttpContent? content = null) : IClientEngine
     {
         /// <summary>What answers.</summary>
         private readonly ScriptedStage stage = new(answer);
@@ -1097,8 +1102,12 @@ public sealed class HttpClientRedirectTests
         /// <param name="hop">Unused.</param>
         /// <param name="cancellationToken">Unused.</param>
         /// <returns>The answer.</returns>
-        public Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, RequestHop? hop, CancellationToken cancellationToken) =>
-            stage.SendAsync(request, async: true, cancellationToken).AsTask();
+        public async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, RequestHop? hop, CancellationToken cancellationToken)
+        {
+            HttpResponseMessage response = await stage.SendAsync(request, async: true, cancellationToken);
+            response.Content = content ?? response.Content;
+            return response;
+        }
 
         /// <summary>It holds nothing.</summary>
         public void Dispose()
@@ -1170,6 +1179,76 @@ public sealed class HttpClientRedirectTests
             SideBySide.Get("/from"), settings => settings.AutomaticDecompression = DecompressionMethods.GZip);
         Assert.Contains("its content: \"there, in full\"", run.Program, StringComparison.Ordinal);
         Assert.Equal(["gzip", "gzip"], run.Requests.Select(request => request.Header("Accept-Encoding")));
+    }
+
+    /// <summary>
+    /// An answer may be a redirect and coded at once: where the program gets it, its content is decoded as any answer's is - behind the last redirect that may be followed, without a Location, where none is followed -, and the one before it was
+    /// not. By .NET's rule, where a program chose the codings, and by ours, where nobody did.
+    /// </summary>
+    /// <param name="most">The setting; 0: none is followed.</param>
+    /// <param name="target">Where the first request goes.</param>
+    /// <param name="requests">What the server is asked for.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(1, "/from", "/from /again")]
+    [InlineData(50, "/nowhere", "/nowhere")]
+    [InlineData(0, "/from", "/from")]
+    public async Task DecodesARedirectThatIsTheCallers(int most, string target, string requests)
+    {
+        Platform.RequireLinuxX64();
+        UpstreamReply Coded(UpstreamRequest request)
+        {
+            byte[] coded = CodedContent.Code("gzip", Encoding.ASCII.GetBytes($"moved, says {request.Target}"));
+            string location = request.Target switch { "/from" => "Location: /again\r\n", "/again" => "Location: /to\r\n", _ => "" };
+            return new UpstreamReply([.. Encoding.ASCII.GetBytes($"HTTP/1.1 302 Found\r\n{location}Content-Encoding: gzip\r\nContent-Length: {coded.Length}\r\n\r\n"), .. coded]);
+        }
+
+        string last = requests.Split(' ')[^1];
+        SideBySideRun run = await SideBySide.AgreeAsync(Coded, SideBySide.Get(target), settings =>
+        {
+            settings.AllowAutoRedirect = most > 0;
+            settings.MaxAutomaticRedirections = Math.Max(most, 1);
+            settings.AutomaticDecompression = DecompressionMethods.GZip;
+        });
+        Assert.Equal(requests, string.Join(' ', run.Requests.Select(request => request.Target)));
+        Assert.Contains($"its content: \"moved, says {last}\"", run.Program, StringComparison.Ordinal);
+
+        foreach (HttpAsmClientEngine engine in new[] { HttpAsmClientEngine.Workers, HttpAsmClientEngine.Blocking })
+        {
+            using var upstream = new ScriptedUpstream(Coded);
+            using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Engine = engine, Workers = 1, MaxRedirects = most }));
+            using HttpResponseMessage response = await client.GetAsync($"http://127.0.0.1:{upstream.Port}{target}", Token);
+            Assert.Equal((HttpStatusCode.Found, $"moved, says {last}"), (response.StatusCode, await response.Content.ReadAsStringAsync(Token)));
+            Assert.Equal(requests, string.Join(' ', upstream.Requests.Select(request => request.Target)));
+            Assert.All(upstream.Requests, request => Assert.Contains("gzip", request.Header("Accept-Encoding"), StringComparison.Ordinal));
+            Assert.False(response.Content.Headers.NonValidated.Contains("Content-Encoding"));
+        }
+    }
+
+    /// <summary>
+    /// The stage asks an answer's builder whether it is coded (<see cref="AnswerMessage.IsCoded"/>); of a message that no builder of ours made it knows nothing, so it reads that one's headers: coded, it is decoded, and a plain one is left as
+    /// it is.
+    /// </summary>
+    /// <param name="coded">Whether the answer is coded.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LooksAtAMessageThatNobodyNoted(bool coded)
+    {
+        Platform.RequireLinuxX64();
+        var content = new ByteArrayContent(coded ? CodedContent.Code("gzip", "there"u8.ToArray()) : "there"u8.ToArray());
+        if (coded)
+        {
+            content.Headers.ContentEncoding.Add("gzip");
+        }
+
+        using var engine = new ScriptedEngine(_ => (200, null), content);
+        using var connection = new HttpConnectionHandler(engine, new HostResolver(), proxy: null, proxyCredentials: null);
+        var stage = new AnswerStage(connection, redirects: null, new DecompressionHandler(DecompressionMethods.All, chosen: false, connection));
+        using HttpResponseMessage response = await stage.SendAsync(new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.1/"), async: true, Token);
+        Assert.Equal("there", await response.Content.ReadAsStringAsync(Token));
+        Assert.Equal(!coded, ReferenceEquals(content, response.Content));
     }
 
     /// <summary>

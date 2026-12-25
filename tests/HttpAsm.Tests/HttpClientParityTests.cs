@@ -1,4 +1,6 @@
+using System.Net;
 using System.Net.Http;
+using System.Text;
 using HttpAsm.Net.Http;
 
 namespace HttpAsm.Tests;
@@ -34,6 +36,66 @@ public sealed class HttpClientParityTests
 
         Assert.Equal(200, (int)response.StatusCode);
         Assert.Equal("done", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+    }
+
+    /// <summary>Fields of answers: the eleven that .NET keeps with the content (but Content-Length, which every answer here has), and of the message's own some that it knows and some that it does not, with a number in the library and without.</summary>
+    private static readonly string[] s_fields =
+    [
+        "Allow: GET", "Content-Disposition: attachment", "Content-Encoding: nobodys", "Content-Language: en", "Content-Location: /x", "Content-MD5: AAECAwQFBgcICQoLDA0ODw==", "Content-Range: bytes 0-1/2",
+        "Content-Type: text/plain", "Expires: 0", "Last-Modified: Thu, 24 Dec 2026 10:00:00 GMT", "Age: 1", "ETag: \"1\"", "TE: trailers", "X-Frame-Options: DENY", "X-Request-ID: 1", "Content-Security-Policy: none",
+        "X-Forwarded-For: 10.0.0.1", "Early-Data: 1", "Purpose: none", "Nobodys-Field: 1",
+    ];
+
+    /// <summary>
+    /// (C5) An answer's fields stand among the message's headers or among its content's, where .NET's handler puts them, and under the names it shows: its own for a field that .NET knows, else the server's, letter for letter, whatever another
+    /// answer's server wrote before. (Until 2026-12-25 the first spelling a process met stayed for the fields that the library numbers and .NET does not know.)
+    /// </summary>
+    [Fact]
+    public async Task ShowsFieldsWhereAndAsDotNetDoes()
+    {
+        Platform.RequireLinuxX64();
+        SideBySideRun run = await SideBySide.AgreeAsync(request => UpstreamReply.Ok("ok", string.Join("\r\n", s_fields.Select(field =>
+        {
+            int colon = field.IndexOf(':', StringComparison.Ordinal);
+            string name = request.Target switch { "/lower" => field[..colon].ToLowerInvariant(), "/upper" => field[..colon].ToUpperInvariant(), _ => field[..colon] };
+            return name + field[colon..];
+        }))), async (client, origin) =>
+        {
+            var said = new StringBuilder();
+            foreach (string target in (string[])["/upper", "/lower", "/written", "/upper"])
+            {
+                using HttpResponseMessage response = await client.GetAsync(new Uri(origin, target), TestContext.Current.CancellationToken);
+                said.AppendLine(await SideBySide.DescribeAsync(response));
+            }
+
+            return said.ToString();
+        });
+        // (what the case is there for: both kinds of names were among them)
+        Assert.Equal(4, run.Program.Split("  X-Frame-Options: DENY").Length - 1);
+        Assert.Equal((2, 1, 1), (run.Program.Split("  X-FORWARDED-FOR:").Length - 1, run.Program.Split("  x-forwarded-for:").Length - 1, run.Program.Split("  X-Forwarded-For:").Length - 1));
+    }
+
+    /// <summary>(C5) HTTP/2 and HTTP/3 bring a field's name in small letters, or as a number of their own tables: the fields are sorted the same.</summary>
+    /// <param name="version">The version, exactly.</param>
+    [Theory]
+    [InlineData("1.1")]
+    [InlineData("2.0")]
+    [InlineData("3.0")]
+    public async Task SortsFieldsOverEveryProtocol(string version)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        (string, string)[] fields = [.. s_fields.Select(field => field.Split(": ", 2)).Where(field => field[0] != "TE").Select(field => (field[0].ToLowerInvariant(), field[1]))];
+        using var origin = new HttpClientHttp3Tests.Http3Origin(pki, exchange => _ = exchange.Respond(200, "ok", fields));
+        using HttpClient client = SideBySide.Client(SideBySideHandler.Workers, root: pki.Root);
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"https://localhost:{origin.Port}/") { Version = Version.Parse(version), VersionPolicy = HttpVersionPolicy.RequestVersionExact };
+        using HttpResponseMessage response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+        Assert.Equal((Version.Parse(version), HttpStatusCode.OK), (response.Version, response.StatusCode));
+        string[] ofContent = ["allow", "content-disposition", "content-encoding", "content-language", "content-length", "content-location", "content-md5", "content-range", "content-type", "expires", "last-modified"];
+        Assert.Equal(ofContent, response.Content.Headers.NonValidated.Select(field => field.Key.ToLowerInvariant()).Order(StringComparer.Ordinal));
+        string[] ofMessage = [.. fields.Select(field => field.Item1).Except(ofContent).Order(StringComparer.Ordinal)];
+        Assert.Equal(ofMessage, response.Headers.NonValidated.Select(field => field.Key.ToLowerInvariant()).Intersect(ofMessage).Order(StringComparer.Ordinal));
+        Assert.DoesNotContain(response.Headers.NonValidated, field => ofContent.Contains(field.Key.ToLowerInvariant()));
     }
 
     /// <summary>(C5) A field that a program gave several values goes out as one line, its values apart as .NET's handler writes them: a User-Agent's products by a space, cookies by "; ", all others by a comma.</summary>

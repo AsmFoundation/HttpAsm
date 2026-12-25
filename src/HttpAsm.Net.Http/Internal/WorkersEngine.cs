@@ -79,7 +79,7 @@ internal sealed partial class WorkersEngine : IClientEngine
 
     /// <summary>
     /// (C3e) The origins whose server chose HTTP/1.1 when offered h2 as well (<see cref="ProtocolKind.Either"/>, keyed by
-    /// that origin): their later requests of that kind go as <see cref="ProtocolKind.Http11"/> (<see cref="Route"/>).
+    /// that origin): their later requests of that kind go as <see cref="ProtocolKind.Http11"/> (<see cref="Route"/>), (C5) to the origin that stands beside each.
     /// .NET's own rule: SocketsHttpHandler stops offering h2 to an origin once its server chose HTTP/1.1 ("disable
     /// further HTTP2 attempts", its connection pool's downgrade), and offers http/1.1 alone after. Here it also spreads
     /// such an origin's HTTP/1.1 requests over the workers again: an Either upstream carries its origin on one worker
@@ -89,7 +89,7 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// <remarks>Never emptied while the engine lives, as .NET's pool never offers h2 again: a server that learns HTTP/2
     /// later is reached over it by a new handler (or by requests that must be HTTP/2). Bounded by the origins the
     /// application reaches - one entry each at most.</remarks>
-    private readonly ConcurrentDictionary<Origin, byte> _http11Chosen = new();
+    private readonly ConcurrentDictionary<Origin, Origin> _http11Chosen = new();
 
     /// <summary>A dial that takes longer fails (httpasm_upstream_options.connect_timeout_ms):
     /// <see cref="HttpAsmClientOptions.ConnectTimeout"/>, its infinite value as the field's largest (49 days) - the
@@ -407,9 +407,7 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// <see cref="HttpVersionPolicy.RequestVersionOrLower"/>, 1.1 under <see cref="HttpVersionPolicy.RequestVersionOrHigher"/>),
     /// so nothing that must be HTTP/2 is sent as HTTP/1.1 here.</remarks>
     internal Origin Route(Origin origin) =>
-        origin.Kind == ProtocolKind.Either && _http11Chosen.ContainsKey(origin)
-            ? origin with { Kind = ProtocolKind.Http11 }
-            : origin;
+        origin.Kind == ProtocolKind.Either && _http11Chosen.TryGetValue(origin, out var chosen) ? chosen : origin;
 
     /// <summary>(C3e) head()'s note of the server's choice: an answer in HTTP/1.x to a request whose server could have
     /// chosen h2 sends that origin's later requests as HTTP/1.1 (<see cref="Route"/>). Called on the worker; once per
@@ -419,7 +417,7 @@ internal sealed partial class WorkersEngine : IClientEngine
     private static void NoteChoice(Pending pending, byte version)
     {
         if (pending.Origin.Kind == ProtocolKind.Either && version < 20)
-            pending.Engine._http11Chosen.TryAdd(pending.Origin, 0);
+            pending.Engine._http11Chosen.TryAdd(pending.Origin, pending.Origin with { Kind = ProtocolKind.Http11 });
     }
 
     /// <summary>Reads a request's body whole - the content's own memory for the types that keep it, else a pooled copy
