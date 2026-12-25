@@ -22,8 +22,8 @@ is a fresh array for each request, whose pages the garbage collector gives back 
 pool that finds no work yields the CPU again and again before it sleeps, 14 to 590 times a MiB of a streamed answer. A third is the machine under a virtual one, which moves
 its memory and its CPUs about as it likes: a round of 2026-12-24's counts only where that machine was quiet too.
 
-Each run is of its day's code: the runs of 2026-12-23 are of commit e16d156a, those of 2026-12-24 of a0a273b6. Redirects, cookies, credentials, content
-codings and proxies came after all of them. A request that needs none of these costs no more for them: it runs 15,909 of the client's own
+Each run is of its day's code: the runs of 2026-12-23 are of commit e16d156a, those of 2026-12-24 of a0a273b6, that of 2026-12-25 of 4b4e33c8. Redirects, cookies, credentials, content
+codings and proxies came after the first two. A request that needs none of these costs no more for them: it runs 15,909 of the client's own
 instructions at 91561467, and ran 16,947 before the first of them (280b7e55), counted on 2026-12-25 with small answers over HTTP/1.1.
 
 ## HTTP/3
@@ -247,6 +247,29 @@ Large answers measured 0.480 under `Workers` and 0.665 under `Blocking` that day
 the worker kept its input between answers and the handler pooled large bodies (`Blocking`'s was not measured in the
 clear again). 1 MiB uploads, first 0.349 and 0.427, went to 1.026 and 1.034 once a request's body was lent to the
 worker rather than copied.
+
+## Under a limit on connections
+
+**2026-12-25.** A program may allow a server so many connections and no more: `MaxConnectionsPerOrigin`, which is `SocketsHttpHandler`'s `MaxConnectionsPerServer`.
+With 256 requests in flight for 128 octets and 128 for 64 KiB, HTTP/1.1 without TLS: `Workers` with eight of them on eight CPUs of the Xeon E5-2690 v2, the
+server on four others. The requests a second (`Workers` / `SocketsHttpHandler`), and the ratio of their CPU; medians of five windows of two seconds in which the
+machine under the virtual one was quiet:
+
+| Connections | 128 octets | CPU | 64 KiB | CPU |
+|---:|---:|---:|---:|---:|
+| 1 | 11,100 / 9,100 | **1.219** | 5,000 / 3,800 | **1.123** |
+| 2 | 20,900 / 17,800 | **1.335** | 10,100 / 8,500 | **1.140** |
+| 4 | 41,100 / 37,800 | **1.363** | 19,200 / 19,100 | 0.966 |
+| 8 | 73,900 / 75,200 | **1.123** | 24,900 / 31,200 | 0.765 |
+| 16 | 120,300 / 126,300 | 0.919 | 29,700 / 34,900 | 0.806 |
+| 32 | 161,800 / 137,200 | **1.138** | 41,500 / 43,400 | 0.887 |
+| 64 | 186,400 / 126,600 | **1.356** | 36,900 / 36,400 | 0.920 |
+| 256 | 186,500 / 134,500 | **1.302** | 32,500 / 34,700 | 0.855 |
+
+- **The handler counts, and every worker carries its part.** A request that finds no connection waits in the handler, and goes out from the worker whose answer has
+  just ended. One worker with all of them, which needs no count, brought 40,000 small answers a second at the most.
+- **With a connection or two for each worker** `SocketsHttpHandler` has the edge, by a fifth of the 64 KiB answers over eight connections.
+- **A limit that nobody reaches** costs a request 330 of the client's own instructions: 15,690 in the place of 15,360, where `SocketsHttpHandler` runs 17,190.
 
 ## What the figures say
 
