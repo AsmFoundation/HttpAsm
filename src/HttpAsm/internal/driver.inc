@@ -1536,7 +1536,7 @@ struc upstream
                                 ; server takes, by its last word over HTTP/2 and over HTTP/3, as the number's complement; 0: it named no
                                 ; limit. Any worker's to write and read, with plain 8-octet stores and loads (ha_uh2_limit_at)
 endstruc
-UP_LIMITS           equ 16      ; a member's octets there
+UP_FIELD_LIMITS     equ 16      ; a member's octets there
 ; (C5) Of each worker, how many of an upstream's connections idle there that no post has gone for yet (idle.asm): an octet each, for a post looks at
 ; sixteen at once. Whole cache lines of their own: many threads write them, and beside them lies nothing that they only read.
 struc uidle

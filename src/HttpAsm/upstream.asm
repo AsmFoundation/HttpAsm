@@ -278,7 +278,7 @@ httpasm_upstream_create:
     dec     ecx
     jnz     .unused
     mov     edi, r14d
-    mov     esi, 8 + UP_LIMITS
+    mov     esi, 8 + UP_FIELD_LIMITS
     call    calloc wrt ..plt
     mov     [r13 + upstream.down_until], rax
     test    rax, rax
@@ -591,7 +591,7 @@ httpasm_upstream_field_limit:
     jae     .out
     mov     rdx, [rdi + upstream.field_limits]
     mov     esi, esi                        ; (zero-extended)
-    shl     rsi, 4                          ; UP_LIMITS
+    shl     rsi, 4                          ; UP_FIELD_LIMITS
     mov     rax, [rdx + rsi]
     mov     rcx, [rdx + rsi + 8]
     cmp     rax, rcx
@@ -600,7 +600,7 @@ httpasm_upstream_field_limit:
 .out:
     ret
 .end:
-    times -(UP_LIMITS != 16) db 0           ; (an assembly-time check: emits nothing)
+    times -(UP_FIELD_LIMITS != 16) db 0     ; (an assembly-time check: emits nothing)
 
 ; -----------------------------------------------------------------------------
 ; ha_up_wipe: (C5) octets that held a secret, zeroed before their memory goes back.
