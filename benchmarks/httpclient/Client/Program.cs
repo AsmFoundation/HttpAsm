@@ -135,10 +135,12 @@ if (http3 && kind == "sockets" && !(OperatingSystem.IsLinux() && QuicConnection.
 }
 
 // (C5) What lies above the connection, set alike for both handlers, so that neither does work the other is spared. HTTPCLIENT_BENCH_DECOMPRESS=1: every
-// content coding undone. HTTPCLIENT_BENCH_CREDENTIALS=1: a user and a password for any server, sent ahead once a place asked for them
+// content coding undone; =default: so too, but by HttpAsmHandler's rule while nobody set its option, which asks for the codings in the request's head and
+// leaves its message alone (.NET's handler has no such rule: it is set as for 1). HTTPCLIENT_BENCH_CREDENTIALS=1: a user and a password for any server, sent ahead once a place asked for them
 // (PreAuthenticate). HTTPCLIENT_BENCH_PROXY=<uri>: every request through that proxy; without it neither handler asks the system for one.
 // Redirects are followed and cookies kept by both handlers' defaults.
-var decompress = Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_DECOMPRESS") == "1";
+var decompressByDefault = Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_DECOMPRESS") == "default";
+var decompress = decompressByDefault || Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_DECOMPRESS") == "1";
 var credentials = Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_CREDENTIALS") == "1" ? new NetworkCredential("bench", "a password of some length") : null;
 var proxy = Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_PROXY") is { Length: > 0 } p ? new WebProxy(p) : null;
 
@@ -222,7 +224,8 @@ SocketsHttpHandler Above(SocketsHttpHandler handler)
 }
 HttpAsmClientOptions AboveOurs(HttpAsmClientOptions options)
 {
-    options.Decompression = decompress ? DecompressionMethods.All : DecompressionMethods.None;
+    if (!decompressByDefault)
+        options.Decompression = decompress ? DecompressionMethods.All : DecompressionMethods.None;
     (options.Credentials, options.PreAuthenticate) = (credentials, credentials is not null);
     options.Proxy = proxy;
     return options;
