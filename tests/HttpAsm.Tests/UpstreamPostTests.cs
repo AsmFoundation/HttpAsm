@@ -22,6 +22,9 @@ public sealed class UpstreamPostTests
     /// <summary>-ECONNREFUSED: no member could take the request in its try window.</summary>
     private const int Econnrefused = -111;
 
+    /// <summary>-ETIMEDOUT: the time for an answer passed.</summary>
+    private const int Etimedout = -110;
+
     /// <summary>
     /// A server that never listens takes no way of delivering requests and nothing to serve them with: a handler, ring
     /// slots, a TLS or a QUIC configuration beside the flag is refused (-EINVAL), each a caller's mistake. Alone, it is
@@ -128,6 +131,53 @@ public sealed class UpstreamPostTests
         {
             Native.UpstreamDestroy(up);
         }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) Why no member took a request in its time is told, for one kind may be asked elsewhere at once and the other is only busy. A member that refused a dial and rests for longer than the request may wait is a dial that
+    /// failed (<see cref="DialError"/>): for the request whose dial it was, and for the next one, which finds the member resting and dials nothing. A member whose one connection is taken up by an answer that goes on is none: -ETIMEDOUT as
+    /// it is, and once the time for an answer has passed rather than the shorter one for finding a member.
+    /// </summary>
+    [Fact]
+    public void TellsARestingMemberFromAFullOne()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawUpstream((socket, _) =>
+        {
+            RawUpstream.ReadHead(socket);
+            socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n"u8);
+            for (int i = 0; i < 15; i++)
+            {
+                Pause.AtLeast(150);                                         // (each octet well within the time for an answer, all of them far beyond it)
+                socket.Send("."u8);
+            }
+
+            RawUpstream.WaitForClose(socket);
+        });
+        using var engine = new PostEngine(workers: 1);
+        nint resting = TestProxy.Upstream(ScriptedUpstream.ClosedPort(), o => o with { TryDurationMs = 100, FailDurationMs = 20_000 });
+        nint full = TestProxy.Upstream(origin.Port, o => o with { MaxConnections = 1, TryDurationMs = 100, ResponseTimeoutMs = 800 });
+        try
+        {
+            Assert.Equal(0, engine.Post(resting, "GET", "/"));
+            Assert.Equal((DialError.Of(Econnrefused), -1), Told(engine.Wait(1)[0]));
+            Assert.Equal(0, engine.Post(resting, "GET", "/"));
+            Assert.Equal((DialError.Of(Econnrefused), -1), Told(engine.Wait(1)[0]));    // (no dial of its own: what it is told is why the member rests)
+
+            Assert.Equal(0, engine.Post(full, "GET", "/long"));
+            Assert.Equal(0, engine.Post(full, "GET", "/waits"));
+            PostEngine.Done[] both = engine.Wait(2);
+            Assert.Equal((Etimedout, -1), Told(both[0]));                   // the one that waited, while the other's answer still came
+            Assert.Equal((0, 200), Told(both[1]));
+            Assert.Equal(new string('.', 15), both[1].Body);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(resting);
+            Native.UpstreamDestroy(full);
+        }
+
+        static (int Error, int Status) Told(PostEngine.Done done) => (done.Error, done.Status);
     }
 
     /// <summary>

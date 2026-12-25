@@ -1,0 +1,238 @@
+# The addresses tests/interop/sites.cs fetches with .NET's handler and with ours. One a line; "=" before one whose content is the same each time (its octets are compared), "!" before a server that our TLS refuses by its
+# rules, " | user:password" behind one that asks who is there. Chosen for what they are made of - servers, content networks, codings, redirects, certificates -, not for what they say.
+
+# -- pages that many people open: the large ones' own servers, and the content networks before the others
+https://www.google.com/
+https://google.com/
+http://google.com/
+https://www.youtube.com/
+https://www.facebook.com/
+https://www.instagram.com/
+https://www.wikipedia.org/
+https://en.wikipedia.org/wiki/Hypertext_Transfer_Protocol
+https://www.reddit.com/
+https://www.amazon.com/
+https://www.microsoft.com/
+https://learn.microsoft.com/en-us/dotnet/
+https://www.apple.com/
+https://www.netflix.com/
+https://www.linkedin.com/
+https://github.com/
+http://github.com/
+https://gitlab.com/
+https://stackoverflow.com/
+https://news.ycombinator.com/
+https://www.bbc.com/
+https://www.cnn.com/
+https://www.nytimes.com/
+https://www.theguardian.com/international
+https://www.spiegel.de/
+https://www.lemonde.fr/
+https://elpais.com/
+https://www.yahoo.co.jp/
+https://www.naver.com/
+https://www.baidu.com/
+https://www.ebay.com/
+https://www.paypal.com/
+https://www.adobe.com/
+https://www.oracle.com/
+https://www.ibm.com/
+https://www.intel.com/
+https://www.amd.com/en.html
+https://www.nvidia.com/en-us/
+https://www.cisco.com/
+https://www.shopify.com/
+https://medium.com/
+https://www.nature.com/
+https://arxiv.org/
+https://www.nasa.gov/
+https://www.gov.uk/
+https://european-union.europa.eu/index_en
+https://www.un.org/en/
+https://www.who.int/
+https://www.mit.edu/
+https://www.stanford.edu/
+https://www.cam.ac.uk/
+https://www.u-tokyo.ac.jp/en/
+
+# -- the servers' own homes, and other software's: nginx, Apache, IIS, Caddy, HAProxy, Varnish, Envoy, LiteSpeed, OpenResty, h2o and what people serve with them
+https://nginx.org/
+https://httpd.apache.org/
+https://www.apache.org/
+https://www.iis.net/
+https://caddyserver.com/
+https://www.haproxy.org/
+https://varnish-cache.org/
+https://www.envoyproxy.io/
+https://www.litespeedtech.com/
+https://openresty.org/en/
+https://h2o.examp1e.net/
+https://traefik.io/
+https://jetty.org/
+https://tomcat.apache.org/
+https://www.debian.org/
+https://ubuntu.com/
+https://archlinux.org/
+https://www.kernel.org/
+https://www.gnu.org/
+https://www.python.org/
+https://www.rust-lang.org/
+https://go.dev/
+https://nodejs.org/en
+https://www.php.net/
+https://www.ruby-lang.org/en/
+https://www.perl.org/
+https://dotnet.microsoft.com/en-us/
+https://www.nuget.org/
+https://pypi.org/
+https://crates.io/
+https://hub.docker.com/
+https://kubernetes.io/
+https://www.postgresql.org/
+https://www.sqlite.org/index.html
+https://redis.io/
+https://www.mozilla.org/en-US/
+https://wordpress.org/
+https://www.drupal.org/
+https://www.w3.org/
+https://www.rfc-editor.org/
+https://www.ietf.org/
+https://datatracker.ietf.org/
+https://www.iana.org/
+https://www.icann.org/
+https://curl.se/
+https://letsencrypt.org/
+https://www.cloudflare.com/
+https://www.fastly.com/
+https://www.akamai.com/
+https://aws.amazon.com/
+https://azure.microsoft.com/en-us/
+https://cloud.google.com/
+https://www.digitalocean.com/
+https://www.hetzner.com/
+
+# -- HTTP/3, where a server is known to speak it
+https://cloudflare-quic.com/
+https://quic.nginx.org/
+https://nghttp2.org/
+https://blog.cloudflare.com/
+https://http3check.net/
+https://quic.tech/
+
+# -- in the clear, some of it from another age
+http://example.com/
+http://example.org/
+http://neverssl.com/
+http://httpforever.com/
+http://info.cern.ch/
+http://www.columbia.edu/
+http://www.gnu.org/
+http://www.wikipedia.org/
+http://deb.debian.org/debian/dists/stable/Release
+
+# -- names and paths beyond ASCII, and redirects between their two spellings
+http://müller.de/
+https://www.münchen.de/
+https://www.köln.de/
+https://de.wikipedia.org/wiki/Straße
+https://ja.wikipedia.org/wiki/メインページ
+https://de.wikipedia.org/wiki/Stra%C3%9Fe
+
+# -- the same octets each time, through codings and content networks
+= https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.min.js
+= https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.production.min.js
+= https://unpkg.com/react@18.3.1/umd/react.production.min.js
+= https://unpkg.com/react@18.3.1/umd/react.development.js
+= https://code.jquery.com/jquery-3.7.1.min.js
+= https://ajax.googleapis.com/ajax/libs/jquery/3.7.1/jquery.min.js
+= https://raw.githubusercontent.com/dotnet/runtime/v10.0.0/README.md
+= https://raw.githubusercontent.com/dotnet/runtime/v10.0.0/src/libraries/System.Net.Http/src/System/Net/Http/SocketsHttpHandler/HttpConnectionPool.cs
+= https://www.rfc-editor.org/rfc/rfc9110.txt
+= https://www.rfc-editor.org/rfc/rfc9110.html
+= https://www.rfc-editor.org/rfc/rfc8878.txt
+= https://registry.npmjs.org/react/18.3.1
+= https://ftp.gnu.org/gnu/hello/hello-2.12.tar.gz
+= https://nginx.org/download/nginx-1.26.0.tar.gz
+= https://www.python.org/ftp/python/3.12.0/Python-3.12.0.tgz.asc
+https://pypi.org/simple/
+https://api.nuget.org/v3/index.json
+https://api.github.com/
+https://dot.net/v1/dotnet-install.sh
+https://aka.ms/dotnet-install.sh
+
+# -- W3C's place for HTTP's tests: redirects, chunks, both schemes a password answers (the page itself says "guest", "guest")
+https://jigsaw.w3.org/HTTP/ChunkedScript
+https://jigsaw.w3.org/HTTP/300/302.html
+https://jigsaw.w3.org/HTTP/Digest/ | guest:guest
+
+# -- httpbin and its kin: each says what it was asked. The names and passwords stand in the addresses
+https://httpbin.org/gzip
+https://httpbin.org/deflate
+https://httpbin.org/brotli
+https://httpbin.org/redirect/5
+https://httpbin.org/relative-redirect/3
+https://httpbin.org/absolute-redirect/3
+https://httpbin.org/redirect-to?url=https%3A%2F%2Fexample.com%2F
+https://httpbin.org/cookies/set/one/two
+https://httpbin.org/basic-auth/user/passwd | user:passwd
+https://httpbin.org/digest-auth/auth/user/passwd | user:passwd
+https://httpbin.org/digest-auth/auth/user/passwd/SHA-256 | user:passwd
+https://httpbin.org/digest-auth/auth/user/passwd/SHA-512 | user:passwd
+https://httpbin.org/digest-auth/auth-int/user/passwd | user:passwd
+https://httpbin.org/stream/20
+https://httpbin.org/stream-bytes/100000?chunk_size=7&seed=1
+https://httpbin.org/drip?numbytes=5&duration=1&delay=0
+= https://httpbin.org/encoding/utf8
+= https://httpbin.org/image/png
+= https://httpbin.org/range/70000
+https://httpbin.org/status/204
+https://httpbin.org/status/418
+https://httpbin.org/status/503
+https://nghttp2.org/httpbin/gzip
+https://nghttp2.org/httpbin/brotli
+https://nghttp2.org/httpbin/redirect/4
+https://nghttp2.org/httpbin/basic-auth/user/passwd | user:passwd
+https://nghttp2.org/httpbin/digest-auth/auth/user/passwd | user:passwd
+https://postman-echo.com/gzip
+https://postman-echo.com/deflate
+https://postman-echo.com/basic-auth | postman:password
+https://postman-echo.com/digest-auth | postman:password
+https://postman-echo.com/stream/5
+
+# -- certificates: the demonstration sites that every public CA keeps for each of its roots - one valid, one expired, one revoked (which neither handler asks about unless it is told to)
+https://valid.x1.test-certs.letsencrypt.org/
+https://expired.x1.test-certs.letsencrypt.org/
+https://revoked.x1.test-certs.letsencrypt.org/
+https://valid.x2.test-certs.letsencrypt.org/
+https://expired.x2.test-certs.letsencrypt.org/
+https://good.gtsr1.demosite.pki.goog/
+https://expired.gtsr1.demosite.pki.goog/
+https://revoked.gtsr1.demosite.pki.goog/
+https://good.gtsr4.demosite.pki.goog/
+https://good.sca1a.amazontrust.com/
+https://expired.sca1a.amazontrust.com/
+https://revoked.sca1a.amazontrust.com/
+https://good.sca4a.amazontrust.com/
+https://valid.r3.roots.globalsign.com/
+https://expired.r3.roots.globalsign.com/
+https://revoked.r3.roots.globalsign.com/
+https://valid.r6.roots.globalsign.com/
+https://digicert-tls-rsa4096-root-g5.chain-demos.digicert.com/
+https://digicert-tls-ecc-p384-root-g5.chain-demos.digicert.com/
+https://digicert-tls-ecc-p384-root-g5-expired.chain-demos.digicert.com/
+https://test-dv-rsa.ssl.com/
+https://expired-rsa-dv.ssl.com/
+https://test-dv-ecc.ssl.com/
+
+# -- certificates that no CA would show: badssl.com, a TLS 1.2 server without the extended master secret (RFC 7627), which RFC 9325 3.5 tells a client to refuse - .NET's takes it, ours does not
+! https://ecc256.badssl.com/
+! https://tls-v1-2.badssl.com:1012/
+! https://cbc.badssl.com/
+! https://incomplete-chain.badssl.com/
+https://wrong.host.badssl.com/
+https://self-signed.badssl.com/
+https://untrusted-root.badssl.com/
+https://rc4.badssl.com/
+https://dh480.badssl.com/
+https://tls-v1-0.badssl.com:1010/
+https://tls-v1-1.badssl.com:1011/

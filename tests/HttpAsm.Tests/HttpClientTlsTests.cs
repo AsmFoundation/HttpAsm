@@ -494,6 +494,41 @@ public sealed class HttpClientTlsTests
     }
 
     /// <summary>
+    /// (M5's client, C5) The same on a connection that was kept: a request that may be repeated goes again over a new one (RFC 9112 9.3.1), so a GET is answered there; an order fails and says how, for its server may have carried it out.
+    /// </summary>
+    /// <param name="engine">The engine.</param>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task AsksAgainWhereAKeptConnectionsAnswerDoesNotOpen(HttpAsmClientEngine engine)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        using var origin = new TlsOrigin(pki.Server, c =>
+        {
+            // Each connection's first request is answered, its second one with a record that no key opens.
+            string head = TlsOrigin.ReadHead(c.Stream)!;
+            TlsOrigin.ReadBody(c.Stream, head);
+            TlsOrigin.Answer(c.Stream, Encoding.ASCII.GetBytes($"connection {c.Number}"));
+            if (TlsOrigin.ReadHead(c.Stream) is { } second)
+            {
+                TlsOrigin.ReadBody(c.Stream, second);
+                c.Socket.Send(ForgedRecord());
+                RawUpstream.WaitForClose(c.Socket);
+            }
+        }, alpn: Http11);
+        using var client = Client(engine, pki.Root, connections: 1);
+        string address = $"https://localhost:{origin.Port}/";
+
+        Assert.Equal("connection 1", await client.GetStringAsync(address, TestContext.Current.CancellationToken));
+        Assert.Equal("connection 2", await client.GetStringAsync(address, TestContext.Current.CancellationToken));
+        var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.PostAsync(address, new StringContent("an order"), TestContext.Current.CancellationToken));
+
+        Assert.Contains("bad_record_mac (20)", failure.Message);
+        Assert.Equal((HttpRequestError.SecureConnectionError, 2), (failure.HttpRequestError, origin.Connections));
+    }
+
+    /// <summary>
     /// What an idle connection meets after its answer - application data no request asked for, a record that does not
     /// open, or the server's FIN without close_notify - ends it: the next request is answered on a new connection, one that
     /// may not be repeated too, for nothing of it was sent on the old.

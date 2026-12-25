@@ -89,8 +89,9 @@ HttpAsm is stricter:
 - **A user in the Location:** it follows, without the user.
 - **Content that cannot go again:** it throws; here the 3xx is handed back.
 
-One octet differs too: .NET reads a Location as text, so a Latin-1 `é` becomes `%C3%A9` there, where browsers
-and HttpAsm keep the octet that was sent.
+The next URI is written otherwise in two places. .NET reads a Location as text, so a Latin-1 `é` becomes `%C3%A9`
+there, where browsers and HttpAsm keep the octet that was sent. And it decodes an escape that need not be one
+(`%41` is `A`), which HttpAsm sends back as the server wrote it.
 
 ## What it costs
 

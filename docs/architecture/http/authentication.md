@@ -96,7 +96,8 @@ and whoever can change the server's answer can ask for Basic instead.
 
 Their challenges are read here, and their answers are not made: they are the operating system's to compute, in .NET
 through `NegotiateAuthentication`. They authenticate a connection rather than a request, so they need more of the upstream client than a
-header field: [a connection that the next message can name](../engine/upstream.md#a-connection-for-one-caller).
+header field: [a connection that the next message can name](../engine/upstream.md#a-connection-for-one-caller), and that nobody else
+gets before the server has proved who it is, as a Kerberos server does with its last word.
 
 **Over TLS a token can be bound to the connection,** so that nobody who lures a client to a server of his own can pass its token on. What it is bound to is a hash
 of the server's certificate (`tls-server-end-point`, RFC 5929 4), by the hash of the certificate's own signature, or SHA-256 where that is MD5 or SHA-1.

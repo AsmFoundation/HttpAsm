@@ -157,6 +157,12 @@ A refused server fails the request with the alert that ended the handshake in th
 no trusted root signs, `bad_certificate` for a certificate that names another host, `certificate_expired`. There is no
 option that accepts any certificate. [Validating certificates](certificates.md) has what the engine checks.
 
+**Some old servers that .NET's handler still talks to are refused.** HttpAsm speaks TLS 1.3, and TLS 1.2 as its rules stand
+today (RFC 9325): key exchange by ECDHE, AES-GCM or ChaCha20-Poly1305, and the extended master secret. A server that has
+nothing newer than CBC suites, or whose TLS library does not know the extended master secret (OpenSSL's does since 1.1.0, of
+August 2016), ends in `handshake_failure`, where .NET's handler goes by the system's OpenSSL and connects. No option changes that:
+[TLS 1.2](../architecture/tls/tls12.md) has the rules, each with its document.
+
 ## Response bodies
 
 `SendAsync` completes at the response's head, and the body follows as the caller reads it - the worker reads none of
@@ -236,7 +242,8 @@ Set or left alone, and each on purpose:
   declares none. A content that ends inside its first piece, and the whole declared body written at once, go in
   one post, as a kept content does.
 - **A content that writes more or fewer octets than it declared** fails its request with an
-  `HttpRequestException`, as .NET's handler fails it; so does a content that throws, its exception inside.
+  `HttpRequestException`, as .NET's handler fails it. What a content throws comes out of the request as it does there: an
+  `IOException` and an `InvalidOperationException` inside an `HttpRequestException`, any other as it was thrown.
 - **`Expect: 100-continue`** (`request.Headers.ExpectContinue = true`): under `Workers` the head goes first and the
   body once the server's 100 came or `Expect100ContinueTimeout` passed, as .NET's handler sends it - and a content
   that writes itself is serialized only then. A server that answers first (a 413, say) gets no body, and the

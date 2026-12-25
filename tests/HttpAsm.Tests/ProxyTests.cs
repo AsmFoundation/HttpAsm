@@ -525,7 +525,7 @@ public sealed class ProxyTests
 
     /// <summary>
     /// An upstream that fails is answered for: refused (every member resting past try_duration) and reset are 502, a
-    /// head that never comes is 504.
+    /// head that never comes is 504, and so is a connection that is not made in time.
     /// </summary>
     [Fact]
     public void MapsUpstreamFailures()
@@ -533,15 +533,17 @@ public sealed class ProxyTests
         Platform.RequireLinuxX64();
         using var silent = new ScriptedUpstream(_ => UpstreamReply.Quiet);
         using var rude = new ScriptedUpstream(_ => UpstreamReply.Hangup);
+        using var full = new FullListener();                                // (takes no more connections: a dial there waits)
         int closed = ScriptedUpstream.ClosedPort();
-        using var proxy = new TestProxy([("refused.test", closed), ("silent.test", silent.Port), ("rude.test", rude.Port)],
-            options: o => o with { TryDurationMs = 300, ResponseTimeoutMs = 300 });
+        using var proxy = new TestProxy([("refused.test", closed), ("silent.test", silent.Port), ("rude.test", rude.Port), ("full.test", full.Port)],
+            options: o => o with { ConnectTimeoutMs = 200, TryDurationMs = 300, ResponseTimeoutMs = 300 });
         using var server = new TestServer(Native.ProxyHandlerFunction, proxy.Pointer, workers: 1);
         using var connection = new RawConnection(server.Port);
 
         Assert.Equal(502, Get(connection, "refused.test").Status);
         Assert.Equal(504, Get(connection, "silent.test").Status);
         Assert.Equal(502, Get(connection, "rude.test").Status);
+        Assert.Equal(504, Get(connection, "full.test").Status);
     }
 
     /// <summary>

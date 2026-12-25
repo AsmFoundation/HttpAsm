@@ -219,7 +219,6 @@ ha_xxh64_update:
     lea     r12, [rsi + rdx]
     call    ha_coding_copy                  ; (keeps r8-r11)
     lea     rsi, [rbx + ha_xxh64_state.octets]
-    mov     dword [rbx + ha_xxh64_state.held], 0
     mov     rbp, r9
     mov     r9d, 32
     call    .lanes

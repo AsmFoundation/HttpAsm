@@ -30,6 +30,8 @@
  *   GET /hop/N        (C5) a redirect, 302, to /hop/N-1, N at most 100; /hop/0 answers 128 octets of 'x';
  *   GET /cookie       (C5) 128 octets of 'x', and a Set-Cookie "sid" to a client that brings none;
  *   GET /private      (C5) 128 octets of 'x' to a request with Basic credentials, whatever they are; 401 to any other;
+ *   GET /digest       (C5) the same by Digest: whatever the answer says lets a request in, and any other hears a challenge with SHA-256 and
+ *                     one nonce for everybody. It judges nothing: benchmarks/httpclient measures what a client spends on it;
  *   anything else     the small page. (C5) A target in absolute-form is asked for by its path: so this server is an
  *                     HTTP proxy's stand-in too, one that answers for every origin itself.
  *
@@ -539,6 +541,13 @@ static void handler(void *context, httpasm_exchange *exchange)
     if (target_starts(r, "/private", &n) && r->target_length == n) {
         static const httpasm_field ask = { (const uint8_t *)"www-authenticate", (const uint8_t *)"Basic realm=\"private\"", 16, 21, 0, 0, 0 };
         int known = has_field(r, "authorization", "Basic ");
+        httpasm_exchange_respond(exchange, known ? 200 : 401, &ask, !known, x64m, known ? 128 : 0);
+        return;
+    }
+    if (target_starts(r, "/digest", &n) && r->target_length == n) {
+        static const char challenge[] = "Digest realm=\"digest\", nonce=\"0123456789abcdef0123456789abcdef\", algorithm=SHA-256, qop=\"auth\"";
+        static const httpasm_field ask = { (const uint8_t *)"www-authenticate", (const uint8_t *)challenge, 16, sizeof challenge - 1, 0, 0, 0 };
+        int known = has_field(r, "authorization", "Digest ");
         httpasm_exchange_respond(exchange, known ? 200 : 401, &ask, !known, x64m, known ? 128 : 0);
         return;
     }
