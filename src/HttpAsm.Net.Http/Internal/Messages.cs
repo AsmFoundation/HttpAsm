@@ -219,7 +219,7 @@ internal sealed class RequestScratch
             // caller's: HTTPASM_ERROR_FRAMING_FIELD). Connection's "close" - HttpRequestHeaders.ConnectionClose - becomes
             // the writer's own close (HTTPASM_REQUEST_CLOSE, see CloseRequested); its other tokens name hop-by-hop
             // fields this client does not send, or an upgrade it does not make yet. Transfer-Encoding - chunked, from
-            // TransferEncodingChunked - goes: the writer frames a body by its length where that is known, and in chunks where it is not. Until
+            // TransferEncodingChunked - goes: the writer frames a body by its length where it is told one, and in chunks where it is not. Until
             // 2026-12-16 both were passed on, and the writer refused every such request.
             if (string.Equals(header.Key, "Connection", StringComparison.OrdinalIgnoreCase))
             {
@@ -763,6 +763,7 @@ internal sealed class PooledBodyContent : HttpContent
         /// <param name="disposing">True from <see cref="IDisposable.Dispose"/>.</param>
         protected override void Dispose(bool disposing)
         {
+            _disposed = true;
             if (disposing)
                 content.Release();
             base.Dispose(disposing);
@@ -771,11 +772,14 @@ internal sealed class PooledBodyContent : HttpContent
         /// <summary>The next octet's offset in the body.</summary>
         private long _position;
 
-        /// <summary>Always true: the body is read.</summary>
-        public override bool CanRead => true;
+        /// <summary>(C5) The stream was disposed.</summary>
+        private volatile bool _disposed;
 
-        /// <summary>Always true: the body is in memory, so any position is cheap.</summary>
-        public override bool CanSeek => true;
+        /// <summary>True until the stream is disposed.</summary>
+        public override bool CanRead => !_disposed;
+
+        /// <summary>True until the stream is disposed: the body is in memory, so any position is cheap.</summary>
+        public override bool CanSeek => !_disposed;
 
         /// <summary>Always false: a response's body is not written.</summary>
         public override bool CanWrite => false;
@@ -818,9 +822,14 @@ internal sealed class PooledBodyContent : HttpContent
         /// <param name="offset">Where in it.</param>
         /// <param name="count">The room there.</param>
         /// <returns>The octets copied; 0 at the end.</returns>
-        /// <exception cref="ArgumentOutOfRangeException">offset and count lie outside buffer.</exception>
+        /// <exception cref="ArgumentNullException"><paramref name="buffer"/> is null.</exception>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="offset"/> and <paramref name="count"/> lie outside it.</exception>
         /// <exception cref="ObjectDisposedException">The content was disposed.</exception>
-        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            ValidateBufferArguments(buffer, offset, count);
+            return Read(buffer.AsSpan(offset, count));
+        }
 
         /// <summary>Copies up to buffer's room from the position on, at once: nothing waits.</summary>
         /// <param name="buffer">Where the octets go.</param>
@@ -837,19 +846,37 @@ internal sealed class PooledBodyContent : HttpContent
         /// <param name="count">The room there.</param>
         /// <param name="cancellationToken">A token already cancelled ends the read before it starts.</param>
         /// <returns>The octets copied; 0 at the end.</returns>
-        /// <exception cref="ArgumentOutOfRangeException">offset and count lie outside buffer.</exception>
+        /// <exception cref="ArgumentNullException"><paramref name="buffer"/> is null.</exception>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="offset"/> and <paramref name="count"/> lie outside it.</exception>
         /// <exception cref="ObjectDisposedException">The content was disposed.</exception>
         /// <exception cref="OperationCanceledException">The token was cancelled (in the returned task).</exception>
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
-            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            ValidateBufferArguments(buffer, offset, count);
+            return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+        }
 
         /// <summary>Writes everything from the position on in one call - the whole body, for GetByteArrayAsync.</summary>
         /// <param name="destination">The target.</param>
-        /// <param name="bufferSize">Unused: the octets are in memory already.</param>
+        /// <param name="bufferSize">Checked and not used: the octets are in memory already.</param>
+        /// <param name="cancellationToken">Cancels the write.</param>
+        /// <returns>When written.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="destination"/> is null.</exception>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="bufferSize"/> is not positive.</exception>
+        /// <exception cref="NotSupportedException"><paramref name="destination"/> cannot be written.</exception>
+        /// <exception cref="ObjectDisposedException">The content was disposed, or <paramref name="destination"/> was.</exception>
+        public override Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
+        {
+            ValidateCopyToArguments(destination, bufferSize);               // (at once, as every stream does it: not in the task)
+            return CopyRestAsync(destination, cancellationToken);
+        }
+
+        /// <summary><see cref="CopyToAsync(Stream, int, CancellationToken)"/>, its arguments checked.</summary>
+        /// <param name="destination">The target.</param>
         /// <param name="cancellationToken">Cancels the write.</param>
         /// <returns>When written.</returns>
         /// <exception cref="ObjectDisposedException">The content was disposed.</exception>
-        public override async Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
+        private async Task CopyRestAsync(Stream destination, CancellationToken cancellationToken)
         {
             var rest = content.Enter()[(int)Math.Min(_position, content._length)..];
             try
@@ -865,10 +892,14 @@ internal sealed class PooledBodyContent : HttpContent
 
         /// <summary>Writes everything from the position on in one call.</summary>
         /// <param name="destination">The target.</param>
-        /// <param name="bufferSize">Unused.</param>
-        /// <exception cref="ObjectDisposedException">The content was disposed.</exception>
+        /// <param name="bufferSize">Checked and not used.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="destination"/> is null.</exception>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="bufferSize"/> is not positive.</exception>
+        /// <exception cref="NotSupportedException"><paramref name="destination"/> cannot be written.</exception>
+        /// <exception cref="ObjectDisposedException">The content was disposed, or <paramref name="destination"/> was.</exception>
         public override void CopyTo(Stream destination, int bufferSize)
         {
+            ValidateCopyToArguments(destination, bufferSize);
             var rest = content.Enter()[(int)Math.Min(_position, content._length)..];
             try
             {

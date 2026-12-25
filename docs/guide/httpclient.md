@@ -184,7 +184,8 @@ program that knows nothing of it. Once it is set, to whatever, .NET's rule holds
   one that is unknown or not set, and four at the most. The field then names what is left.
 - **A part of a content (206) is never decoded**, since a part of compressed octets decodes to nothing. A request for a range
   therefore asks for `identity`, unless it names codings itself.
-- **What it holds** while a content is read, for each of its codings: a buffer of 256 KiB at the most, and a decoder of 127 KiB.
+- **What it holds** while a content is read, for each of its codings: a buffer for what comes, 16 KiB where that is little at a time
+  and 256 KiB at the most, and a decoder of 127 KiB.
   br's and zstd's grow with the content, up to the window the server compressed it with: 22 MiB for br and 9 MiB for zstd at
   the most. Both go back at the content's end. The process keeps decoders of up to 1 MiB for the next answers, one for each
   processor, and frees those that two full garbage collections found unused.
@@ -238,6 +239,8 @@ with .NET's own handler. (The `Blocking` engine is another matter: there `SendAs
   worker whole, and a body in the clear with a Content-Length is received straight into it. A body that names no length
   is asked for 64 KiB first, and then for as much as its server keeps up with: one that waits for the server's next word,
   an event stream say, holds 16 KiB.
+- **A read into an empty buffer** (`ReadAsync(Memory<byte>.Empty)`) waits until there is something to read, or the end, and takes
+  nothing, as with .NET's handler: who carries many quiet streams needs a buffer only for one that has said something.
 - **HttpClient's own buffering** - `GetByteArrayAsync`, `GetStringAsync`, `ReadAsByteArrayAsync`, and `GetAsync` with
   its default `ResponseContentRead` - takes the body in reads of its length, up to 1 MiB each, each answered only once
   it is full: a 1 MiB answer is one hand-off from the worker. One without a length is asked for 64 KiB first and four

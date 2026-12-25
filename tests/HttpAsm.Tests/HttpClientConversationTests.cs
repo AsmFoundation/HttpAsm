@@ -55,6 +55,33 @@ public sealed class HttpClientConversationTests
         await said.Outcome.WaitAsync(TimeSpan.FromSeconds(10), Ends);
     }
 
+    /// <summary>A read into an empty buffer waits for the server's next word and takes nothing of it, where the words come in frames too (over HTTP/1.1: <see cref="HttpClientBodyStreamTests.WaitsWithAnEmptyBuffer"/>).</summary>
+    /// <param name="version">The version.</param>
+    /// <param name="ours">Our handler, or .NET's.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Ways))]
+    public async Task WaitWithAnEmptyBuffer(int version, bool ours)
+    {
+        await using Origin origin = await Origin.StartAsync(version, ours);
+        using HttpClient client = origin.Client(ours);
+        var said = new Spoken();
+        using HttpResponseMessage response = await client.SendAsync(origin.Post("/echo", said), HttpCompletionOption.ResponseHeadersRead, Ends);
+        await using Stream answer = await response.Content.ReadAsStreamAsync(Ends);
+        Assert.Equal("welcome", await HearAsync(answer, 7));
+        Task<int> waits = answer.ReadAsync(Memory<byte>.Empty, Ends).AsTask();
+        await Task.Delay(100, Ends);
+        Assert.False(waits.IsCompleted, "the server said nothing more, and the read was answered");
+        await said.SayAsync("hello"u8.ToArray());
+        Assert.Equal(0, await waits.WaitAsync(TimeSpan.FromSeconds(10), Ends));
+        Assert.Equal("h", await HearAsync(answer, 1));
+        Assert.Equal(0, await answer.ReadAsync(Memory<byte>.Empty, Ends).AsTask().WaitAsync(TimeSpan.FromSeconds(10), Ends));       // (four more octets are here)
+        Assert.Equal("ello", await HearAsync(answer, 4));
+        said.End();
+        Assert.Equal("bye", await new StreamReader(answer).ReadToEndAsync(Ends));
+        Assert.Equal(0, await answer.ReadAsync(Memory<byte>.Empty, Ends).AsTask().WaitAsync(TimeSpan.FromSeconds(10), Ends));
+    }
+
     /// <summary>A server that has heard enough answers whole and ends, with the content still open: the answer is as good as any, what is said after it goes nowhere and says so, and the connection carries the next request.</summary>
     /// <param name="version">The version.</param>
     /// <param name="ours">Our handler, or .NET's.</param>

@@ -99,7 +99,7 @@ public sealed class HttpClientMemoryTests
     /// (C5) An answer that waits for its server holds no more of the heap than a few octets need, however it is read: 600 of them at once, each with the beginning of its content there and the rest still to come - event streams, a slow server's lists,
     /// a gateway in front of either. In a process whose heap has a limit, 128 MiB here, as .NET gives itself one in every container that has one (three quarters of its memory).
     /// </summary>
-    /// <param name="how">How the program reads: "text" (GetStringAsync), "whole" (GetAsync, which takes the content into memory), "stream" (a little at a time), "copy" (into a stream of its own).</param>
+    /// <param name="how">How the program reads: "text" (GetStringAsync), "whole" (GetAsync, which takes the content into memory), "stream" (a little at a time), "copy" (into a stream of its own); "coded ..." a content in gzip.</param>
     /// <param name="which">Whose handler.</param>
     /// <returns>The test.</returns>
     [Theory]
@@ -111,23 +111,29 @@ public sealed class HttpClientMemoryTests
     [InlineData("stream", SideBySideHandler.Workers)]
     [InlineData("copy", SideBySideHandler.DotNet)]
     [InlineData("copy", SideBySideHandler.Workers)]
+    [InlineData("coded text", SideBySideHandler.DotNet)]
+    [InlineData("coded text", SideBySideHandler.Workers)]
+    [InlineData("coded stream", SideBySideHandler.Workers)]
+    [InlineData("coded copy", SideBySideHandler.Workers)]
     public async Task HoldsManyAnswersThatWait(string how, SideBySideHandler which)
     {
         Platform.RequireLinuxX64();
-        if (await ProxyChild.RunsElsewhereAsync(typeof(HttpClientMemoryTests), nameof(HoldsManyAnswersThatWait), $"{how} {which}", tests: 8, runtime: "DOTNET_GCHeapHardLimit=8000000") || ProxyChild.Case != $"{how} {which}")
+        if (await ProxyChild.RunsElsewhereAsync(typeof(HttpClientMemoryTests), nameof(HoldsManyAnswersThatWait), $"{how} {which}", tests: 12, runtime: "DOTNET_GCHeapHardLimit=8000000") || ProxyChild.Case != $"{how} {which}")
         {
             return;
         }
 
         const int count = 600;
         CancellationToken ct = TestContext.Current.CancellationToken;
-        using var origin = new WaitingOrigin(count, ct);
-        using HttpClient client = SideBySide.Client(which);
+        bool coded = how.StartsWith("coded ", StringComparison.Ordinal);
+        string way = coded ? how[6..] : how;
+        using var origin = new WaitingOrigin(count, coded, ct);
+        using HttpClient client = SideBySide.Client(which, settings => settings.AutomaticDecompression = DecompressionMethods.GZip);
         client.Timeout = TimeSpan.FromSeconds(100);
         string address = $"http://127.0.0.1:{origin.Port}/";
         async Task<string> ReadAsync()
         {
-            switch (how)
+            switch (way)
             {
                 case "whole":
                     using (HttpResponseMessage response = await client.GetAsync(address, ct))
@@ -139,7 +145,7 @@ public sealed class HttpClientMemoryTests
                     using (HttpResponseMessage response = await client.GetAsync(address, HttpCompletionOption.ResponseHeadersRead, ct))
                     {
                         await using Stream stream = await response.Content.ReadAsStreamAsync(ct);
-                        if (how == "stream")
+                        if (way == "stream")
                         {
                             return await new StreamReader(stream).ReadToEndAsync(ct);
                         }
@@ -160,7 +166,7 @@ public sealed class HttpClientMemoryTests
         await Task.Delay(1000, ct);                                         // (time for each to ask for the rest: whoever finds no memory for that has heard it by then)
         origin.Go();
         string[] got = await Task.WhenAll(all);
-        Assert.All(got, text => Assert.Equal(how == "copy" ? "12 octets" : "first, last.", text));
+        Assert.All(got, text => Assert.Equal(way == "copy" ? "12 octets" : "first, last.", text));
     }
 
     /// <summary>A server whose answers all wait in the middle of their content until every one of them does, and the test gives the word.</summary>
@@ -180,12 +186,14 @@ public sealed class HttpClientMemoryTests
 
         /// <summary>Starts it. It serves one request on each connection.</summary>
         /// <param name="count">How many requests come.</param>
+        /// <param name="coded">Whether the contents are sent in gzip.</param>
         /// <param name="ct">Ends it.</param>
-        public WaitingOrigin(int count, CancellationToken ct)
+        public WaitingOrigin(int count, bool coded, CancellationToken ct)
         {
             left = count;
             listener.Start(count);
-            byte[] first = [.. Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"), .. Chunk("first, "u8)], last = [.. Chunk("last."u8), .. "0\r\n\r\n"u8];
+            byte[][] parts = coded ? HttpClientBodyStreamTests.Coded("first, ", "last.") : ["first, "u8.ToArray(), "last."u8.ToArray()];
+            byte[] first = [.. Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\n{(coded ? "Content-Encoding: gzip\r\n" : "")}Transfer-Encoding: chunked\r\n\r\n"), .. Chunk(parts[0])], last = [.. Chunk(parts[1]), .. "0\r\n\r\n"u8];
             _ = Task.Run(async () =>
             {
                 while (true)
