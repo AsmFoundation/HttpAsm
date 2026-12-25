@@ -606,10 +606,11 @@ public sealed partial class HttpClientScenarioTests
 
             // (Without colons: the harness writes PORT for the server's own port, ":32961", which would be found in the middle of such a text's ":329616" now and then.)
             byte[] content = hasContent ? [.. CodedContent.Text(Pick(random, 0, 1, 15, 200, 3_000, 3_000, 70_000), random.Next()).Select(octet => octet == (byte)':' ? (byte)'=' : octet)] : [];
+            string coding = "";
             if (hasContent && random.Next(5) < 2)
             {
                 // (Not where nothing follows - to HEAD, with a 204 or a 304 -: .NET's handler takes the field away there with nothing decoded.)
-                string coding = Pick(random, "gzip", "deflate", "br");
+                coding = Pick(random, "gzip", "deflate", "br");
                 content = CodedContent.Code(coding, content);
                 lines.Add($"Content-Encoding: {coding}");
             }
@@ -624,7 +625,8 @@ public sealed partial class HttpClientScenarioTests
                 lines.Add("Transfer-Encoding: chunked");
                 if (hasContent)
                 {
-                    behind = framing == 8 ? "X-Behind: last\r\n" : "";
+                    // (Behind br and deflate .NET's handler may not get so far as to see it: HttpClientTrailerTests.ComeWithTheMessagesEndAndNotTheCodings.)
+                    behind = framing == 8 && coding is "" or "gzip" ? "X-Behind: last\r\n" : "";
                     body = [.. content.Length == 0 ? [] : CodedContent.Chunked(content, random.Next(1, 5_000)), .. Encoding.Latin1.GetBytes($"0\r\n{behind}\r\n")];
                 }
             }

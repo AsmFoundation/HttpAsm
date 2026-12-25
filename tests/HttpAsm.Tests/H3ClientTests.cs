@@ -333,7 +333,8 @@ public sealed class H3ClientTests
 
     /// <summary>
     /// A request the client refuses before anything is sent, the connection unchanged: a field it owns (Host: the
-    /// :authority is the request's; Content-Length: the body's), a field name that is no token, a field section past the
+    /// :authority is the request's; Content-Length: the body's), (M5's client, C5) a TE that asks for a transfer coding -
+    /// "trailers" goes, as HTTP/1.1's writer lets it -, a field name that is no token, a field section past the
     /// server's SETTINGS_MAX_FIELD_SECTION_SIZE (RFC 9114 4.2.2) once those settings came, a target of octets no
     /// :path may hold (the server's own request rule). A request of ours after each is answered.
     /// </summary>
@@ -350,6 +351,9 @@ public sealed class H3ClientTests
         Assert.Equal(0, client.Send("GET", "/").Result);                   // the server's SETTINGS come by now
         Assert.Equal(-(Rule + 24), client.Send("GET", "/", "", 0, ("Host", "elsewhere")).Result);       // FRAMING_FIELD
         Assert.Equal(-(Rule + 24), client.Send("POST", "/", "x", 0, ("Content-Length", "1")).Result);
+        Assert.Equal(-(Rule + 24), client.Send("GET", "/", "", 0, ("TE", "gzip")).Result);
+        ClientResult welcome = client.Send("GET", "/", "", 0, ("TE", "trailers"));
+        Assert.Equal((0, 200), (welcome.Result, welcome.Status));
         Assert.Equal(-(Rule + 10), client.Send("GET", "/", "", 0, ("bad name", "x")).Result);          // FIELD_NAME
         Assert.Equal(-(Rule + 13), client.Send("GET", "/", "", 0, ("x-big", new string('v', 1100))).Result);   // HEAD_TOO_LARGE
         Assert.Equal(-(Rule + 4), client.Send("GET", "/a b").Result);                                   // TARGET
