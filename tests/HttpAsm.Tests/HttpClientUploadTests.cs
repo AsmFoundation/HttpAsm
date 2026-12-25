@@ -414,6 +414,97 @@ public sealed class HttpClientUploadTests
     }
 
     /// <summary>
+    /// (C5) A content that knows no token - .NET's older way to write one has none, and most contents of programs' own are written so - is told by its next write that its request was cancelled, and the request ends with that, however long the content
+    /// would have gone on. Under the blocking engine, which has a content whole before it dials, none was told until 2026-12-25: .NET's own test of it (PostAsync_CancelDuringRequestContentSend_TaskCanceledQuickly) waited for two thousand million octets.
+    /// </summary>
+    /// <param name="which">Whose handler.</param>
+    /// <param name="awaited">By WriteAsync; else by Write.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.DotNet, true)]
+    [InlineData(SideBySideHandler.Workers, true)]
+    [InlineData(SideBySideHandler.Blocking, true)]
+    [InlineData(SideBySideHandler.DotNet, false)]
+    [InlineData(SideBySideHandler.Workers, false)]
+    [InlineData(SideBySideHandler.Blocking, false)]
+    public async Task EndsAContentThatKnowsNoToken(SideBySideHandler which, bool awaited)
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawUpstream((socket, _) => RawUpstream.WaitForClose(socket));
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        using HttpClient client = SideBySide.Client(which);
+        var content = new TalkingContent(awaited);
+        Task<HttpResponseMessage> sending = client.PostAsync($"http://127.0.0.1:{origin.Port}/", content, stop.Token);
+        await content.Begun.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        await stop.CancelAsync();
+        var clock = Stopwatch.StartNew();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => sending);
+        Assert.InRange(clock.ElapsedMilliseconds, 0, 5_000);
+        Assert.NotNull(await content.Ended.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+    }
+
+    /// <summary>A content that writes an octet every millisecond for twenty seconds, or until a write fails.</summary>
+    /// <param name="awaited">By WriteAsync; else by Write.</param>
+    private sealed class TalkingContent(bool awaited) : HttpContent
+    {
+        /// <summary>Completed with the first write.</summary>
+        private readonly TaskCompletionSource begun = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Completed with what a write failed with, or null after the twenty seconds.</summary>
+        private readonly TaskCompletionSource<Exception?> ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>The first octet was written.</summary>
+        public Task Begun => begun.Task;
+
+        /// <summary>It writes no more: what a write failed with; null: none did.</summary>
+        public Task<Exception?> Ended => ended.Task;
+
+        /// <summary>Writes.</summary>
+        /// <param name="stream">The handler's stream.</param>
+        /// <param name="context">Unused.</param>
+        /// <returns>The writing.</returns>
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            byte[] octet = new byte[1];
+            try
+            {
+                for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < 20_000;)
+                {
+                    if (awaited)
+                    {
+                        await stream.WriteAsync(octet);
+                        await stream.FlushAsync();
+                    }
+                    else
+                    {
+                        stream.Write(octet.AsSpan());
+                        stream.Flush();
+                    }
+
+                    begun.TrySetResult();
+                    await Task.Delay(1);
+                }
+
+                ended.TrySetResult(null);
+            }
+            catch (Exception e)
+            {
+                ended.TrySetResult(e);
+                throw;
+            }
+        }
+
+        /// <summary>Nobody knows its length.</summary>
+        /// <param name="length">0.</param>
+        /// <returns>False.</returns>
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+
+    /// <summary>
     /// (C5) A content that completes its serialization and goes on writing all the same, from a task of its own that nobody waited for, is refused with .NET's exception, whatever it writes and however large, and its request is what it was before.
     /// Until 2026-12-25 the workers' engine lent such a write to a worker behind the content's last piece, though it had let go of the request's handle, by which the worker gives a piece back; and the blocking engine, where the octets found no room,
     /// gave the array that it was sending from back to the pool.

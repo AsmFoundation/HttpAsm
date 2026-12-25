@@ -200,8 +200,9 @@ for it, five seconds at the most, and not for a server that is gone. Not release
   program wrote go along.
 - **With `HttpAsmClientEngine.Blocking`:** a content that disposes the stream it writes to (a `GZipStream` or a `StreamWriter` that was not told to leave it open) goes out whole, where it had gone out empty and nobody was told; an answer that
   is disposed while a copy of it still runs keeps its array to itself, where the copy could end with another answer's octets in it; an answer that finds no memory ends its connection, which had stayed open for as long as the process; an answer
-  that no array can hold is refused at its head, or where it passes 2 GB, with `HttpRequestError.ConfigurationLimitExceeded`, where the engine had read on for as long as the server sent; and an `IdleTimeout` or `ConnectionLifetime` of less
-  than a millisecond is a short one, where it had been none. Not released yet.
+  that no array can hold is refused at its head, or where it passes 2 GB, with `HttpRequestError.ConfigurationLimitExceeded`, where the engine had read on for as long as the server sent; an `IdleTimeout` or `ConnectionLifetime` of less
+  than a millisecond is a short one, where it had been none; and a content that knows no cancellation token, as most programs' own, hears with its next write that its request was cancelled or timed out, where the request had waited until all of it
+  was written. Not released yet.
 
 ### Fixed: decoded contents and cookies, for whoever built `main` on 25 December (2026-12-25)
 
