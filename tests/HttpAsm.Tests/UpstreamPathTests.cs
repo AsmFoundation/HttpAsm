@@ -531,7 +531,7 @@ public sealed unsafe class UpstreamPathTests
                 var clock = System.Diagnostics.Stopwatch.StartNew();
                 Assert.Equal(0, engine.Post(up, "GET", $"/{i}"));
                 var done = Assert.Single(engine.Wait(1));
-                Assert.Equal(atOnce ? -101 : -111, done.Error);              // -ENETUNREACH, -ECONNREFUSED
+                Assert.Equal(DialError.Of(atOnce ? -101 : -111), done.Error);   // -ENETUNREACH, -ECONNREFUSED
                 Assert.True(clock.ElapsedMilliseconds < 1_000, $"the failure took {clock.ElapsedMilliseconds} ms");
             }
         }
@@ -585,7 +585,7 @@ public sealed unsafe class UpstreamPathTests
         try
         {
             Assert.Equal(0, engine.Post(up, "GET", "/"));
-            Assert.Equal(Etimedout, engine.Wait(1)[0].Error);
+            Assert.Equal(DialError.Of(Etimedout), engine.Wait(1)[0].Error);
         }
         finally
         {
@@ -826,7 +826,7 @@ public sealed unsafe class UpstreamPathTests
             Assert.Equal(0, engine.Post(silent, "GET", "/times-out"));
             PostEngine.Done[] done = engine.Wait(2);
             Assert.Equal(Etimedout, done[0].Error);                         // the response timeout, first
-            Assert.Equal(Econnrefused, done[1].Error);                      // the waiting one, at its window's end
+            Assert.Equal(DialError.Of(Econnrefused), done[1].Error);        // the waiting one, at its window's end
         }
         finally
         {
@@ -847,7 +847,7 @@ public sealed unsafe class UpstreamPathTests
         nint up = TestProxy.Upstream(ScriptedUpstream.ClosedPort(), o => o with { TryDurationMs = 500, FailDurationMs = 10_000 });
         Assert.Equal(0, engine.Post(up, "GET", "/"));
         Native.UpstreamDestroy(up);                                         // no owner left: only the worker's pool
-        Assert.Equal(Econnrefused, engine.Wait(1)[0].Error);
+        Assert.Equal(DialError.Of(Econnrefused), engine.Wait(1)[0].Error);
     }
 
     /// <summary>

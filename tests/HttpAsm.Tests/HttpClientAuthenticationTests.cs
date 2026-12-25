@@ -409,6 +409,34 @@ public sealed partial class HttpClientAuthenticationTests
 
     // ---- the content, sent again
 
+    /// <summary>Names, passwords and targets longer than the first room of any buffer they pass through go whole, each scheme's as .NET's handler sends it; and so does a long name that has to be brought into Unicode's form C, which .NET's does not do.</summary>
+    /// <param name="challenge">The challenge.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("Basic realm=\"r\"")]
+    [InlineData("Digest realm=\"r\", nonce=\"n\", qop=\"auth\"")]
+    public async Task SendsLongCredentialsWhole(string challenge)
+    {
+        Platform.RequireLinuxX64();
+        foreach (int length in new[] { 255, 256, 257, 1023, 1024, 6000 })
+        {
+            string user = new('u', length), password = new('p', length);
+            SideBySideRun run = await AgreeAsync(() => r => r.Header("Authorization") is not { } authorization
+                ? Refused($"WWW-Authenticate: {challenge}\r\n")
+                : UpstreamReply.Ok(CredentialCheck.Wrong(authorization, challenge, user, password, r.Method, r.Target, r.Body) ?? "in"), (client, origin) => client.GetStringAsync(new Uri(origin, new string('t', length)), Ends), h => h.Credentials = new NetworkCredential(user, password));
+            Assert.Equal((length, "in"), (length, run.Program));
+        }
+
+        foreach (SideBySideHandler which in new[] { SideBySideHandler.Workers, SideBySideHandler.Blocking })
+        {
+            string typed = string.Concat(Enumerable.Repeat("e\u0301", 1000)), known = new('\u00E9', 1000), asks = challenge + ", charset=\"UTF-8\"";
+            SideBySideRun run = await SideBySide.RunAsync(which, () => r => r.Header("Authorization") is not { } authorization
+                ? Refused($"WWW-Authenticate: {asks}\r\n")
+                : UpstreamReply.Ok(CredentialCheck.Wrong(authorization, asks, known, known, r.Method, r.Target, r.Body) ?? "in"), (client, origin) => client.GetStringAsync(origin, Ends), h => h.Credentials = new NetworkCredential(typed, typed));
+            Assert.Equal((which, "in"), (which, run.Program));
+        }
+    }
+
     /// <summary>
     /// A request with content is sent whole again (PostRewindableContentUsingAuth_NoPreAuthenticate_Success), a content that can be read once fails there (PostNonRewindableContentUsingAuth_NoPreAuthenticate_ThrowsHttpRequestException), and goes where credentials are sent
     /// unasked (PostNonRewindableContentUsingAuth_PreAuthenticate_Success).
@@ -458,6 +486,62 @@ public sealed partial class HttpClientAuthenticationTests
     {
         /// <inheritdoc/>
         public override bool CanSeek => false;
+    }
+
+    /// <summary>
+    /// A content that can be read once gets past a challenge with a request that expects 100 (Continue): the server refuses the head alone, so nothing of the content was read, and it goes with the credentials, once. The blocking engine sends no expectation: its content went with
+    /// the refused request, and the next one fails, as it does without the expectation.
+    /// </summary>
+    /// <param name="challenge">The challenge.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("Basic realm=\"r\"")]
+    [InlineData("Digest realm=\"r\", nonce=\"n\", qop=\"auth\"")]
+    public async Task SendsWhatIsReadOnceWhereItsHeadIsRefusedFirst(string challenge)
+    {
+        Platform.RequireLinuxX64();
+        byte[] octets = [.. Enumerable.Range(0, 40_000).Select(i => (byte)(i * 13))];
+        string name = challenge.StartsWith("Basic", StringComparison.Ordinal) ? $"{Domain}\\{User}" : User;
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            var seen = new ConcurrentQueue<string>();
+            using var server = new RawUpstream((socket, _) =>
+            {
+                var reader = new RequestReader(socket);
+                while (reader.ReadHead())
+                {
+                    string? authorization = reader.Field("Authorization");
+                    socket.Send(Encoding.ASCII.GetBytes(authorization is null ? $"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: {challenge}\r\nContent-Length: 0\r\n\r\n" : "HTTP/1.1 100 Continue\r\n\r\n"));
+                    // null where the client closes its connection in place of sending it
+                    byte[]? content = reader.ReadBody();
+                    if (authorization is null)
+                    {
+                        seen.Enqueue(content is null ? "refused" : "refused with its content");
+                        continue;
+                    }
+
+                    seen.Enqueue(CredentialCheck.Wrong(authorization, challenge[(challenge.IndexOf(' ', StringComparison.Ordinal) + 1)..], name, Password, "POST", "/", content ?? [])
+                        ?? (content.AsSpan().SequenceEqual(octets) ? "in" : "in, with another content"));
+                    socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nin"u8);
+                }
+            });
+            using HttpClient client = SideBySide.Client(which, h => (h.Credentials, h.Expect100ContinueTimeout) = (Right(), TimeSpan.FromSeconds(20)));
+            using var request = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{server.Port}/") { Content = new StreamContent(new ReadOnce(octets)), Headers = { ExpectContinue = true } };
+            string[] expected = which == SideBySideHandler.Blocking ? ["refused with its content"] : ["in", "refused"];
+            if (which == SideBySideHandler.Blocking)
+            {
+                await Assert.ThrowsAsync<HttpRequestException>(() => client.SendAsync(request, Ends));
+            }
+            else
+            {
+                using HttpResponseMessage response = await client.SendAsync(request, Ends);
+                Assert.Equal((which, "in"), (which, await response.Content.ReadAsStringAsync(Ends)));
+            }
+
+            // (the refused connection's end may reach the server after all the rest)
+            SpinWait.SpinUntil(() => seen.Count >= expected.Length, 20_000);
+            Assert.Equal((which, string.Join(" ", expected)), (which, string.Join(" ", seen.Order(StringComparer.Ordinal))));
+        }
     }
 
     /// <summary>
@@ -940,6 +1024,58 @@ public sealed partial class HttpClientAuthenticationTests
     }
 
     // ---- the connection under it
+
+    /// <summary>A challenge over several lines, as old servers fold a long one: read as one value, for the folds are spaces to whoever reads an answer (RFC 9112 5.2; HttpClientHandlerTest's folded fields, this one among them).</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task ReadsAFoldedChallenge()
+    {
+        Platform.RequireLinuxX64();
+        const string Unfolded = "WWW-Authenticate: Digest realm=\"r\", nonce=\"n\", qop=\"auth\"\r\n", Folded = "WWW-Authenticate:\r\n Digest realm=\"r\",\r\n\tnonce=\"n\",\r\n   qop=\"auth\"\r\n";
+        SideBySideRun run = await AgreeAsync(() => r => IsRight(r, Unfolded) ? UpstreamReply.Ok("in") : Refused(Folded), SideBySide.Get("/"), h => h.Credentials = Right());
+        Assert.StartsWith("HTTP/1.1 200", run.Program, StringComparison.Ordinal);
+        Assert.Equal(2, run.Requests.Count);
+    }
+
+    /// <summary>A request given up anywhere between its first sending and the answer to its last one leaves its place to the next, which gets in - with one connection for all of them, so that whatever was not given back would hold every request after it.</summary>
+    /// <param name="which">Whose handler.</param>
+    /// <param name="scheme">What the server asks for.</param>
+    /// <param name="kept">With PreAuthenticate: what was taken before goes with the request that is given up.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.Workers, "Basic", false)]
+    [InlineData(SideBySideHandler.Workers, "Digest", false)]
+    [InlineData(SideBySideHandler.Workers, "Digest", true)]
+    [InlineData(SideBySideHandler.Blocking, "Basic", false)]
+    [InlineData(SideBySideHandler.Blocking, "Digest", false)]
+    [InlineData(SideBySideHandler.Blocking, "Digest", true)]
+    public async Task LeavesNothingBehindWhereItIsGivenUp(SideBySideHandler which, string scheme, bool kept)
+    {
+        Platform.RequireLinuxX64();
+        string fields = scheme == "Basic" ? "WWW-Authenticate: Basic realm=\"r\"\r\n" : "WWW-Authenticate: Digest realm=\"r\", nonce=\"n\", qop=\"auth\"\r\n";
+        SideBySideRun run = await SideBySide.RunAsync(which, () => r => Asks(fields)(r) with { DelayMs = r.Target == "/slow" ? 2 : 0 }, async (client, origin) =>
+        {
+            int ended = 0;
+            for (int i = 0; i < 120; i++)
+            {
+                using var cancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(i % 8));
+                try
+                {
+                    using HttpResponseMessage response = await client.PostAsync(new Uri(origin, "/slow"), new StringContent("content"), cancel.Token);
+                    Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                }
+                catch (OperationCanceledException)
+                {
+                    ended++;
+                }
+
+                Assert.Equal("in", await client.GetStringAsync(origin, Ends));
+            }
+
+            return ended >= 10 ? "enough" : $"{ended} given up: too few to say anything";
+        }, h => (h.Credentials, h.PreAuthenticate, h.MaxConnectionsPerServer) = (Right(), kept, 1));
+        Assert.Equal("enough", run.Program);
+    }
 
     /// <summary>
     /// However the refusal comes - closed with its connection, chunked, a piece at a time, longer than the handler reads for nothing -, the request is answered; and where its connection can live on, it serves the repeat.

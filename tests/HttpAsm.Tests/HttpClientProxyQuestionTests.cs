@@ -237,8 +237,7 @@ public sealed class HttpClientProxyQuestionTests
             "opens" or "opens at once" => "ok",
             "is refused" => "HttpRequestException: ProxyTunnelError, status 407",
             "closes" => "HttpRequestException: ResponseEnded",
-            "is given up" => nameof(TaskCanceledException),
-            "runs out of time" => "HttpRequestException: ConnectionError",
+            "is given up" or "runs out of time" => nameof(TaskCanceledException),
             _ => "HttpRequestException: Unknown",
         }, await sending.WaitAsync(TimeSpan.FromSeconds(20), ct));
         await ProxyCases.UntilAsync(() => !answers.Ends.IsEmpty, "the end told");
@@ -444,9 +443,9 @@ public sealed class HttpClientProxyQuestionTests
         var late = new TaskCompletionSource<byte[]?>(TaskCreationOptions.RunContinuationsAsynchronously);
         using WorkersEngine engine = Engine(change: options => options.ConnectTimeout = TimeSpan.FromMilliseconds(300));
         ProxyServer slow = Server(through, (question, _) => question.Status == 0 ? new((byte[]?)null) : new(late.Task));
-        var refused = await Assert.ThrowsAsync<HttpRequestException>(() => SendAsync(engine, slow));
-        Assert.Equal(HttpRequestError.ConnectionError, refused.HttpRequestError);
-        Assert.Contains("timed out (ETIMEDOUT)", refused.Message, StringComparison.Ordinal);
+        var tooLate = await Assert.ThrowsAsync<TaskCanceledException>(() => SendAsync(engine, slow));
+        Assert.IsType<TimeoutException>(tooLate.InnerException);
+        Assert.Contains("timed out (ETIMEDOUT)", tooLate.Message, StringComparison.Ordinal);
         byte[] value = "right"u8.ToArray();
         late.SetResult(value);
         await ProxyCases.UntilAsync(() => value.All(octet => octet == 0), "the late value wiped");

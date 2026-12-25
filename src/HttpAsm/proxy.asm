@@ -762,6 +762,8 @@ proxy_done:
     mov     esi, 504
     cmp     ecx, -ETIMEDOUT
     je      .status_only
+    cmp     ecx, -(HTTPASM_ERROR_CONNECT + ETIMEDOUT)
+    je      .status_only
     mov     esi, 503
     cmp     ecx, -ECANCELED
     je      .status_only

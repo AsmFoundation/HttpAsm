@@ -744,7 +744,7 @@ public sealed unsafe class UpstreamStreamTests
     /// whose read the other's final on_body lent (on the worker, during its end: the stack still open, the read never
     /// taken) too, the read then freed with the stack's last records (post_cancel); a request posted from there lands
     /// on the stack too and is ended there (head() with -ECANCELED, no stream); one posted after that finds the stack
-    /// closed and is refused.
+    /// closed and is refused, and so is an upload, which gets no handle.
     /// </summary>
     [Fact]
     public void TheStopEndsEveryStream()
@@ -764,7 +764,7 @@ public sealed unsafe class UpstreamStreamTests
             first.WaitHead();
             second.WaitHead();
             StreamCall? reposted = null;
-            int refused = 1, lent = 1;
+            int refused = 1, refusedUpload = 1, lent = 1;
             first.OnFinal = second.OnFinal = call =>
             {
                 StreamCall other = call == first ? second : first;
@@ -774,7 +774,11 @@ public sealed unsafe class UpstreamStreamTests
                 }
                 else
                 {
-                    reposted = engine.Post(up, "/late", pull: true, onCanceled: _ => refused = engine.PostOnly(up, "/later"));
+                    reposted = engine.Post(up, "/late", pull: true, onCanceled: _ =>
+                    {
+                        refused = engine.PostOnly(up, "/later");
+                        refusedUpload = engine.PostUploadRaw(engine.Server, up, "/later", 5, 0, UploadParts.All);
+                    });
                 }
             };
 
@@ -788,7 +792,8 @@ public sealed unsafe class UpstreamStreamTests
             Assert.NotNull(reposted);
             Assert.Equal(Ecanceled, reposted!.HeadError);
             Assert.Equal(0, reposted.Stream);
-            Assert.Equal(Ecanceled, refused);
+            Assert.Equal((Ecanceled, Ecanceled), (refused, refusedUpload));
+            Assert.Empty(reposted.Failures);                                // (a handle left behind by the refused upload)
         }
         finally
         {

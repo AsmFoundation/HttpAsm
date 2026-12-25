@@ -3,10 +3,10 @@
  * (httpasm_decoder_*, M5's client, C5) against Brotli 1.1.0, compiled in from its pinned release archive
  * (tests/tools.sh; never part of HttpAsm).
  *
- * The input: a configuration octet, then the octets, as tests/fuzz/brotli.c's: its low nibble picks the
- * reference encoder's quality for the round trip (0 to 11; more as 11; 10 and 11 only for inputs under 4
- * KiB, which they compress slowly), bits 4-5 its window (10, 16, 22 or 24 bits), bits 6-7 its mode
- * (generic, text, font; 3 generic). Every input requires:
+ * The input: a configuration octet, then the octets (so the inputs of tests/fuzz/brotli.c serve here as well).
+ * Its low nibble picks the reference encoder's quality for the round trip (0 to 11; more as 11; 10 and 11
+ * only for inputs under 4 KiB, which they compress slowly), bits 4-5 its window (10, 16, 22 or 24 bits),
+ * bits 6-7 its mode (generic, text, font; 3 generic). Every input requires:
  *   - the octets read as a br body: the same end as the reference's streaming decoder (coding_compare):
  *     whole, cut short or broken, a window too large told apart; and the same content before it, but that
  *     the reference keeps back what it had not handed on when it met a fault;
@@ -19,7 +19,8 @@
 #include <brotli/decode.h>
 #include <brotli/encode.h>
 
-/* brotli_end: a coding_reference, the Brotli library's streaming decoder. */
+/* brotli_end: a coding_reference, the Brotli library's streaming decoder. It asks for more input as soon as it has used all there is,
+ * also when the room is full and content waits: then it has more to give, and so its answer is told as HttpAsm tells it. */
 static coding_end brotli_end(const uint8_t *in, size_t n, uint8_t *out, int gzip)
 {
     (void)gzip;
@@ -28,6 +29,8 @@ static coding_end brotli_end(const uint8_t *in, size_t n, uint8_t *out, int gzip
     size_t in_left = n, out_left = FUZZ_OUT_MAX, total = 0;
     BrotliDecoderResult r = BrotliDecoderDecompressStream(s, &in_left, &in, &out_left, &out, &total);
     BrotliDecoderErrorCode error = BrotliDecoderGetErrorCode(s);
+    if (r == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT && out_left == 0 && BrotliDecoderHasMoreOutput(s))
+        r = BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT;
     BrotliDecoderDestroyInstance(s);
     coding_end end = { HTTPASM_DECODER_INPUT, total, 0, 0 };
     if (r == BROTLI_DECODER_RESULT_SUCCESS) {

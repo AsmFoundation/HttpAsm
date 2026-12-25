@@ -13,10 +13,9 @@ namespace HttpAsm.Net.Http.Stages;
 internal sealed class PreAuthCredential
 {
     /// <summary>Basic's credentials.</summary>
-    /// <param name="credential">The program's object. Its name and password are read each time they are sent, so a change of them counts at once.</param>
-    /// <param name="composed">Whether the server asked for Unicode's form C.</param>
-    /// <param name="authenticated">The path and query of the request that was let in: the space around it is what they are for.</param>
-    internal PreAuthCredential(NetworkCredential credential, bool composed, byte[] authenticated) => (Credential, Composed, Place) = (credential, composed, authenticated);
+    /// <param name="basic">What the request that was let in carried.</param>
+    /// <param name="authenticated">Its path and query: the space around it is what they are for.</param>
+    internal PreAuthCredential(BasicValue basic, byte[] authenticated) => (Credential, Basic, Place) = (basic.Credential, basic, authenticated);
 
     /// <summary>A Digest session.</summary>
     /// <param name="credential">The program's object it was made of.</param>
@@ -27,8 +26,8 @@ internal sealed class PreAuthCredential
     /// <summary>The program's object: what is kept is over once the program has another one for this place.</summary>
     internal NetworkCredential Credential { get; }
 
-    /// <summary>Basic: whether name and password go in Unicode's form C.</summary>
-    internal bool Composed { get; }
+    /// <summary>Basic's value, for any number of requests, many at once too: it is written anew into each. Null for Digest.</summary>
+    internal BasicValue? Basic { get; }
 
     /// <summary>The Digest session; null for Basic. Footgun: hold it (<see cref="DigestSession.TryHold"/>) before it is used: another request may
     /// be putting a newer one in its place.</summary>
@@ -81,7 +80,7 @@ internal sealed class PreAuthCredential
 /// request goes with it: where two overlap, the refusal of the wrong one puts the right one in front.
 /// </para>
 /// </remarks>
-internal sealed class PreAuthCredentialCache(ICredentials credentials, Uri? proxy)
+internal sealed class PreAuthCredentialCache(ICredentials credentials, Uri? proxy) : IDisposable
 {
     /// <summary>The most that one place keeps: past it, what was let in longest ago goes. Only an origin whose every directory has credentials of its
     /// own reaches it.</summary>
@@ -100,6 +99,27 @@ internal sealed class PreAuthCredentialCache(ICredentials credentials, Uri? prox
 
     /// <summary>Held by whoever replaces an array.</summary>
     private readonly Lock _gate = new();
+
+    /// <summary>Its handler was disposed: nothing is kept any more. Under the lock.</summary>
+    private bool _over;
+
+    /// <summary>
+    /// Its handler is disposed: every Digest session goes now, wiped, for each is as good as the password, and the garbage collector would find it at its own time only. A request on its way holds its own until it is answered, and what it
+    /// would keep then goes at once.
+    /// </summary>
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            _over = true;
+            foreach (var place in _cache.Values)
+            {
+                foreach (var credential in place)
+                    credential.Session?.Release();
+            }
+            _cache.Clear();
+        }
+    }
 
     /// <summary>The place a request goes to.</summary>
     /// <param name="request">The request; may be null for a proxy's, for a CONNECT belongs to none.</param>
@@ -151,11 +171,10 @@ internal sealed class PreAuthCredentialCache(ICredentials credentials, Uri? prox
 
     /// <summary>Keeps Basic's credentials that let a request in.</summary>
     /// <param name="request">The request; null for a CONNECT.</param>
-    /// <param name="credential">The credentials.</param>
-    /// <param name="composed">Whether the server asked for Unicode's form C.</param>
+    /// <param name="basic">What it carried.</param>
     /// <param name="instead">What had gone with the request unasked and was refused, or null: it goes.</param>
-    internal void Add(HttpRequestMessage? request, NetworkCredential credential, bool composed, PreAuthCredential? instead) =>
-        Add(OriginOf(request), new PreAuthCredential(credential, composed, proxy is not null ? [] : Encoding.ASCII.GetBytes(request!.RequestUri!.PathAndQuery)), instead);
+    internal void Add(HttpRequestMessage? request, BasicValue basic, PreAuthCredential? instead) =>
+        Add(OriginOf(request), new PreAuthCredential(basic, proxy is not null ? [] : Encoding.ASCII.GetBytes(request!.RequestUri!.PathAndQuery)), instead);
 
     /// <summary>Keeps a Digest session that let a request in.</summary>
     /// <param name="request">The request; null for a CONNECT.</param>
@@ -201,6 +220,11 @@ internal sealed class PreAuthCredentialCache(ICredentials credentials, Uri? prox
     {
         lock (_gate)
         {
+            if (_over)
+            {
+                credential.Session?.Release();
+                return;
+            }
             var before = _cache.TryGetValue(origin, out var kept) ? kept : [];
             var after = new List<PreAuthCredential>(before.Length + 1) { credential };
             foreach (var other in before)

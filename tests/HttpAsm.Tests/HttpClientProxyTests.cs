@@ -607,7 +607,7 @@ public sealed class HttpClientProxyTests
 
     /// <summary>
     /// A proxy that means harm, or is broken, costs a request its answer and no more: a head past the limit, interim answers without an end, a refusal whose content has no end, octets of no TLS where the server's handshake is due, a silence - each
-    /// ends the request, and in .NET's words but for the last, which is the connection's failure here and a cancellation there. A hundred interim answers are none of these.
+    /// ends the request, and in .NET's words. A hundred interim answers are none of these.
     /// </summary>
     /// <param name="which">Whose handler.</param>
     /// <param name="how">What it says to a CONNECT.</param>
@@ -625,7 +625,7 @@ public sealed class HttpClientProxyTests
     [InlineData(SideBySideHandler.DotNet, "a hundred interim answers", "1.1 200 GET / origin.test ")]
     [InlineData(SideBySideHandler.Workers, "a hundred interim answers", "1.1 200 GET / origin.test ")]
     [InlineData(SideBySideHandler.DotNet, "nothing", nameof(TaskCanceledException))]
-    [InlineData(SideBySideHandler.Workers, "nothing", "HttpRequestException: ConnectionError")]
+    [InlineData(SideBySideHandler.Workers, "nothing", nameof(TaskCanceledException))]
     public async Task HoldsOutAgainstAHostileProxy(SideBySideHandler which, string how, string outcome)
     {
         Platform.RequireLinuxX64();
@@ -1117,7 +1117,7 @@ public sealed class HttpClientProxyTests
         var over = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync("https://impostor.test/", ct));
         Assert.Contains($"failed the request to impostor.test:443 through the proxy http://127.0.0.1:{through.Port}: HttpAsm's TLS client refused the server", over.Message, StringComparison.Ordinal);
         var ended = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync("http://origin.test/", ct));
-        Assert.Contains($"failed the request through the proxy http://127.0.0.1:{through.Port}: the connection was reset", ended.Message, StringComparison.Ordinal);
+        Assert.Contains($"failed the request to origin.test through the proxy http://127.0.0.1:{through.Port}: the connection was reset", ended.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("secret", over.ToString() + ended, StringComparison.Ordinal);
         var refused = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync("https://origin.test/", ct));
         Assert.Contains($"to origin.test:443 through the proxy http://127.0.0.1:{through.Port}: it wants to know who asks (407 Proxy Authentication Required)", refused.Message, StringComparison.Ordinal);

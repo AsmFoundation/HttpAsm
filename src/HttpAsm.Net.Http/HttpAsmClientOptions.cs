@@ -380,8 +380,13 @@ public sealed class HttpAsmClientOptions
     /// handed back as it came, its Location the caller's to read. Past the limit the last 3xx answer is handed back, not an exception.
     /// </summary>
     /// <remarks>
+    /// <para>
+    /// Handed back too, whatever the limit: a redirect from https to http, one that names a user or another scheme than http and https, and one without a Location.
+    /// </para>
+    /// <para>
     /// Footgun: a server chooses where a redirect leads. In a program that fetches addresses other people give it, a stranger's answer
     /// can lead to one inside its network that no stranger can reach: set 0 there, and judge each Location before following it.
+    /// </para>
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set below 0.</exception>
     public int MaxRedirects
@@ -456,8 +461,19 @@ public sealed class HttpAsmClientOptions
     /// <see cref="CredentialCache"/> ties each credential to a place and a scheme.
     /// </summary>
     /// <remarks>
-    /// Footgun, .NET's own: a <see cref="NetworkCredential"/> given here directly is for any server that asks, whoever it is. Only
-    /// a <see cref="CredentialCache"/> is asked again after a redirect.
+    /// <para>
+    /// The strongest scheme is answered that the server offers and these have something for: Negotiate, NTLM, Digest, Basic, the names by which
+    /// <see cref="ICredentials.GetCredential"/> is asked. A 401 that comes again after the answer is the response. What was sent never shows in
+    /// <see cref="HttpResponseMessage.RequestMessage"/>, so a log of a request shows no password.
+    /// </para>
+    /// <para>
+    /// Footgun, .NET's own: a <see cref="NetworkCredential"/> given here directly is for any server that asks, whoever it is, and one that asks for
+    /// Basic is told the password. Only a <see cref="CredentialCache"/> is asked again after a redirect.
+    /// </para>
+    /// <para>
+    /// Footgun, .NET's own: NTLM and Negotiate prove who is at the other end of a connection, and any later request of the handler's may go over it. A
+    /// program that asks in the name of several users gives each a handler.
+    /// </para>
     /// </remarks>
     public ICredentials? Credentials { get; set; }
 
@@ -466,6 +482,17 @@ public sealed class HttpAsmClientOptions
     /// the 401 and the second request each time. False by default, as in .NET's handler; the first request to a place goes without
     /// either way.
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Basic's go with every request in and below the folder of the path that took them; Digest's, which .NET's handler never sends unasked, with every
+    /// request to the space that the server named, or to its whole origin. NTLM and Negotiate need no such setting: their connection stays the user's. A
+    /// request with an Authorization field of its own goes as it is, where .NET's handler writes over it.
+    /// </para>
+    /// <para>
+    /// What a program takes out of its <see cref="CredentialCache"/> is sent no more. An <see cref="ICredentials"/> of its own is asked at a challenge
+    /// alone, so what that one gave goes on being sent until a server refuses it.
+    /// </para>
+    /// </remarks>
     public bool PreAuthenticate { get; set; }
 
     /// <summary>

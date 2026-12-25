@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Json;
@@ -235,6 +236,39 @@ public sealed class HttpClientDecompressionTests
         using HttpClient client = Client(engine, wrap: inner => new Repeating(3, cloned, inner));
         Assert.Equal(content, await client.GetByteArrayAsync($"http://127.0.0.1:{server.Port}/", TestContext.Current.CancellationToken));
         Assert.Equal(3, server.Requests.Count);
+        Assert.All(server.Requests, request => Assert.Equal([Asked], request.All("Accept-Encoding")));
+    }
+
+    /// <summary>A request that brings a content asks for the codings as one without does, whichever way the content goes: whole, in one piece, in several, or chunked. (The workers engine writes the head in a
+    /// place of its own for each of the first three.)</summary>
+    /// <param name="engine">What carries the requests.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task AsksWithEveryKindOfContent(HttpAsmClientEngine engine)
+    {
+        Platform.RequireLinuxX64();
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] answer = CodedContent.Text(3000), small = CodedContent.Text(300), large = CodedContent.Text(2_500_000);
+        using var server = new ScriptedUpstream(_ => CodedContent.Answer(CodedContent.Code("zstd", answer), "Content-Encoding: zstd"));
+        using HttpClient client = Client(engine);
+        (HttpContent Content, byte[] Octets)[] sent =
+        [
+            (new ByteArrayContent(small), small),
+            (new StreamContent(new MemoryStream(small)), small),
+            (new StreamContent(new MemoryStream(large)), large),
+            // (A decoder's stream is one whose length nobody knows: the workers send its octets in chunks, the blocking engine reads it whole first.)
+            (new StreamContent(new GZipStream(new MemoryStream(CodedContent.Code("gzip", large)), CompressionMode.Decompress)), large),
+        ];
+        foreach ((HttpContent content, _) in sent)
+        {
+            using HttpResponseMessage response = await client.PostAsync($"http://127.0.0.1:{server.Port}/", content, ct);
+            Assert.Equal(answer, await response.Content.ReadAsByteArrayAsync(ct));
+        }
+
+        Assert.Equal(sent.Select(one => one.Octets), server.Requests.Select(request => request.Body));
+        Assert.Equal([null, null, null, engine == HttpAsmClientEngine.Workers ? "chunked" : null], server.Requests.Select(request => request.Header("Transfer-Encoding")));
         Assert.All(server.Requests, request => Assert.Equal([Asked], request.All("Accept-Encoding")));
     }
 

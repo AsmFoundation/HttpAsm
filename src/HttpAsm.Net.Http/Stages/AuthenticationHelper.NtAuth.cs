@@ -8,7 +8,6 @@ using System.Net.Security;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Authentication.ExtendedProtection;
-using System.Text;
 using HttpAsm.Net.Http.Internal;
 
 namespace HttpAsm.Net.Http.Stages;
@@ -309,13 +308,13 @@ internal static partial class AuthenticationHelper
         error == Errors.NotConnected
         || (error is ConnectionReset or BrokenPipe && request.Content is null && BlockingEngine.IsIdempotent(request.Method));
 
-    /// <summary>The next message of a conversation, as the field's value.</summary>
+    /// <summary>The next message of a conversation.</summary>
     /// <param name="authContext">The conversation.</param>
     /// <param name="scheme">Its scheme.</param>
     /// <param name="challengeData">What the server said, in Base64; null for nothing yet.</param>
     /// <param name="statusCode">What became of it.</param>
-    /// <returns>The value, for the hop to wipe; null where there is none to send: the conversation is over, or came to nothing.</returns>
-    internal static byte[]? GetMessage(NegotiateAuthentication authContext, AuthenticationType scheme, byte[]? challengeData, out NegotiateAuthenticationStatusCode statusCode)
+    /// <returns>What the field says; null where there is nothing to send: the conversation is over, or came to nothing.</returns>
+    internal static TokenValue? GetMessage(NegotiateAuthentication authContext, AuthenticationType scheme, byte[]? challengeData, out NegotiateAuthenticationStatusCode statusCode)
     {
         var incoming = Array.Empty<byte>();
         if (challengeData is { Length: > 0 })
@@ -340,15 +339,7 @@ internal static partial class AuthenticationHelper
             statusCode = NegotiateAuthenticationStatusCode.InvalidToken;
             return null;
         }
-        if (outgoing is not { Length: > 0 } || statusCode > NegotiateAuthenticationStatusCode.ContinueNeeded)
-            return null;
-        var name = NameOf(scheme);
-        var value = new byte[name.Length + 1 + Base64.GetMaxEncodedToUtf8Length(outgoing.Length)];
-        Encoding.ASCII.GetBytes(name, value);
-        value[name.Length] = (byte)' ';
-        // Footgun: the octets are not wiped, for they may be the conversation's own: .NET's NTLM keeps its first message, and hashes it into its last.
-        Base64.EncodeToUtf8(outgoing, value.AsSpan(name.Length + 1), out _, out _);
-        return value;
+        return outgoing is { Length: > 0 } && statusCode <= NegotiateAuthenticationStatusCode.ContinueNeeded ? new TokenValue(NameOf(scheme), outgoing) : null;
     }
 
     /// <summary>Reads an answer to its end, and drops it, so that its connection is free for the next message.</summary>

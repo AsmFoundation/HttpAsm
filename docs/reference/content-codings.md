@@ -149,7 +149,7 @@ int httpasm_decoder_decode(httpasm_decoder *d, httpasm_decoder_io *io);
  * HTTPASM_DECODER_ROOM more than it has, else what it has or less. What each coding begins with, and
  * the most it ever asks for:
  *   gzip, deflate   78,912 octets and no more
- *   br             119,616, and up to 25,178,944: a window of 16 MiB, and the tables of 768 prefix codes
+ *   br             119,616, and up to 23,081,792: a window of 16 MiB, and the tables of 768 prefix codes
  *   zstd           129,536, and up to  9,067,200: a window of 8 MiB, and room to gather a block
  * It asks for what the body's own header names, for content that may never come: a caller that will not
  * give a stranger so much compares, and gives the body up. */

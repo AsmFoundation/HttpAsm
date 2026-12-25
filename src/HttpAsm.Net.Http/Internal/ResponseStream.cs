@@ -197,7 +197,7 @@ internal abstract class StreamedBody : IValueTaskSource<int>
         if (Abandoned)
             return new ObjectDisposedException(nameof(StreamedContent), "The response's body was disposed before it was read to its end.");
         if (status == Ecanceled && token.IsCancellationRequested)
-            return new OperationCanceledException(token);
+            return Errors.Cancelled(token);
         // (What broke the body's rules - a chunk that does not read - is an invalid answer; all else that ends one is its end.)
         var kind = Errors.KindOf(status) is (HttpRequestError.InvalidResponse or HttpRequestError.ConfigurationLimitExceeded) and var told ? told : HttpRequestError.ResponseEnded;
         return new HttpIOException(kind, $"HttpAsm's client engine: the response's body failed: {Errors.Describe(status)}.");
@@ -673,7 +673,7 @@ internal sealed class StreamedContent(StreamedBody body) : HttpContent
             while ((n = hold.Body.Read(buffer, hold)) > 0)
             {
                 stream.Write(buffer, 0, n);
-                cancellationToken.ThrowIfCancellationRequested();
+                Errors.ThrowIfCancelled(cancellationToken);
             }
         }
         finally

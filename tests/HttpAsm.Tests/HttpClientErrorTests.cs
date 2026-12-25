@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
@@ -45,6 +46,119 @@ public sealed class HttpClientErrorTests
             Assert.Equal("HttpRequestException: ResponseEnded", run.Program);
             Assert.Equal(which == SideBySideHandler.DotNet ? 4 : 1, run.Requests.Count);
         }
+    }
+
+    /// <summary>
+    /// A server closes connections that idled for too long by its own clock, and says nothing: Apache after five seconds, as it is installed. The pool holds several then whose ends nobody has met, and a
+    /// request passes over them all - one that may not be repeated too, for nothing of it was sent over any. (Until 2026-12-25 the blocking engine failed a POST at the first such connection, and a GET at
+    /// the second.)
+    /// </summary>
+    /// <param name="reset">The server resets them, else it closes them.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PassesOverConnectionsThatTheServerClosed(bool reset)
+    {
+        Platform.RequireLinuxX64();
+        const int idle = 4;
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            using var over = new ManualResetEventSlim();
+            using RawUpstream origin = IdleAtOnce(idle, (socket, _) =>
+            {
+                over.Wait(10_000);
+                socket.LingerState = new LingerOption(reset, 0);
+            });
+            using HttpClient client = SideBySide.Client(which);
+            Uri uri = await FillAsync(client, origin, idle);
+            over.Set();
+            await Task.Delay(300, TestContext.Current.CancellationToken);       // (every end has arrived)
+            using HttpResponseMessage ordered = await client.PostAsync(uri, new StringContent("an order"), TestContext.Current.CancellationToken);
+            Assert.Equal((which, "connection 5"), (which, await ordered.Content.ReadAsStringAsync(TestContext.Current.CancellationToken)));
+            Assert.Equal((which, "connection 5"), (which, await client.GetStringAsync(uri, TestContext.Current.CancellationToken)));
+        }
+    }
+
+    /// <summary>
+    /// The same server a moment earlier: it closes each of them as the next request comes over it. That request may have been acted on, so one that may be repeated goes again, and finds a connection that
+    /// lives; an order is not placed twice. The blocking engine goes over a new connection at once; .NET's handler and the workers try what idles first.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task AsksAgainWhereAnIdleConnectionClosesUnderTheRequest()
+    {
+        Platform.RequireLinuxX64();
+        const int idle = 2;
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            foreach (bool order in new[] { false, true })
+            {
+                var heard = new ConcurrentQueue<string>();
+                using RawUpstream origin = IdleAtOnce(idle, (socket, connection) =>
+                {
+                    if (RawUpstream.TryReadHead(socket, out string head, out List<byte> rest))
+                    {
+                        heard.Enqueue(head[..head.IndexOf(' ', StringComparison.Ordinal)]);
+                        RawUpstream.Drain(socket, rest, RawUpstream.ContentLength(head));   // (octets nobody read would make a reset of the close)
+                    }
+                });
+                using HttpClient client = SideBySide.Client(which);
+                Uri uri = await FillAsync(client, origin, idle);
+                if (order)
+                {
+                    var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.PostAsync(uri, new StringContent("an order"), TestContext.Current.CancellationToken));
+                    Assert.Equal((which, HttpRequestError.ResponseEnded, "POST"), (which, failure.HttpRequestError, string.Join(" ", heard)));
+                }
+                else
+                {
+                    Assert.Equal((which, "connection 3"), (which, await client.GetStringAsync(uri, TestContext.Current.CancellationToken)));
+                    Assert.Equal((which, which == SideBySideHandler.Blocking ? 1 : idle), (which, heard.Count));
+                }
+            }
+        }
+    }
+
+    /// <summary>A server for <see cref="FillAsync"/>: its first connections each answer one request, all of them once every one has its own, and are then the test's to end; later ones answer whatever comes. Every
+    /// answer names its connection.</summary>
+    /// <param name="idle">How many first ones.</param>
+    /// <param name="then">What becomes of each behind its answer: the socket, which closes as this returns, and its number.</param>
+    /// <returns>The server.</returns>
+    private static RawUpstream IdleAtOnce(int idle, Action<Socket, int> then)
+    {
+        var together = new Barrier(idle);
+        return new RawUpstream((socket, connection) =>
+        {
+            while (RawUpstream.TryReadHead(socket, out string head, out List<byte> rest))
+            {
+                RawUpstream.Drain(socket, rest, RawUpstream.ContentLength(head));
+                if (connection <= idle)
+                {
+                    together.SignalAndWait(10_000);
+                }
+
+                string body = $"connection {connection}";
+                socket.Send(Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\n\r\n{body}"));
+                if (connection <= idle)
+                {
+                    then(socket, connection);
+                    return;
+                }
+            }
+        });
+    }
+
+    /// <summary>Has a client's pool hold the first connections of an <see cref="IdleAtOnce"/> server, all idle.</summary>
+    /// <param name="client">The client.</param>
+    /// <param name="origin">The server.</param>
+    /// <param name="idle">How many.</param>
+    /// <returns>The server's address.</returns>
+    private static async Task<Uri> FillAsync(HttpClient client, RawUpstream origin, int idle)
+    {
+        var uri = new Uri($"http://127.0.0.1:{origin.Port}/");
+        await Task.WhenAll(Enumerable.Range(0, idle).Select(_ => client.GetStringAsync(uri, TestContext.Current.CancellationToken)));
+        Assert.Equal(idle, origin.Connections);
+        return uri;
     }
 
     /// <summary>A server that says of a request each time that it did not process it (HTTP/2's REFUSED_STREAM, or a GOAWAY that takes no stream) is asked three times more, by .NET's handler and by
@@ -185,6 +299,61 @@ public sealed class HttpClientErrorTests
             var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync($"http://{host}/", TestContext.Current.CancellationToken));
             Assert.True(failure is { HttpRequestError: HttpRequestError.ConnectionError, InnerException: not null }, $"{which}: {failure}");
         }
+    }
+
+    /// <summary>A server that takes the connection and says nothing in the TLS handshake: once the program's ConnectTimeout passed the request ends as one that was cancelled, with a
+    /// <see cref="TimeoutException"/> inside by which programs tell it from a token of their own.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task TellsThatAConnectTookTooLong()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawUpstream((socket, _) => RawUpstream.WaitForClose(socket));
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            using HttpClient client = SideBySide.Client(which, dotnet => dotnet.ConnectTimeout = TimeSpan.FromMilliseconds(300));
+            var failure = await Assert.ThrowsAsync<TaskCanceledException>(() => client.GetStringAsync($"https://localhost:{origin.Port}/", TestContext.Current.CancellationToken));
+            Assert.True(failure.InnerException is TimeoutException && !TestContext.Current.CancellationToken.IsCancellationRequested, $"{which}: {failure}");
+        }
+    }
+
+    /// <summary>A server that closes the connection, or resets it, inside the TLS handshake: no answer broke off there, there was no connection to carry one.</summary>
+    /// <param name="reset">It resets rather than closes.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TellsThatAServerClosedInsideTheHandshake(bool reset)
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawUpstream((socket, _) =>
+        {
+            socket.Receive(new byte[4096]);                                 // the ClientHello
+            if (reset)
+            {
+                socket.LingerState = new LingerOption(true, 0);
+            }
+        });
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            using HttpClient client = SideBySide.Client(which);
+            var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync($"https://localhost:{origin.Port}/", TestContext.Current.CancellationToken));
+            Assert.True(failure.HttpRequestError == HttpRequestError.SecureConnectionError, $"{which}: {failure}");
+        }
+    }
+
+    /// <summary>ConnectTimeout bounds the connect, not the answer: one that comes after three times as long is read, by the engine too whose client keeps one bound for both.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task WaitsForAnAnswerLongerThanForAConnect()
+    {
+        Platform.RequireLinuxX64();
+        SideBySideRun run = await SideBySide.AgreeAsync(_ =>
+        {
+            Pause.AtLeast(900);
+            return UpstreamReply.Ok("late");
+        }, SideBySide.Get("/"), dotnet => dotnet.ConnectTimeout = TimeSpan.FromMilliseconds(300));
+        Assert.Contains("\"late\"", run.Program, StringComparison.Ordinal);
     }
 
     /// <summary>A server whose certificate nobody vouches for: the kind, and inside it the exception by which programs tell a certificate from a cable.</summary>

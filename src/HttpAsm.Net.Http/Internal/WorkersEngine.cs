@@ -99,6 +99,10 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// <summary>(C1) The handler's TLS options, for the setup made at the first https origin.</summary>
     private readonly HttpAsmTlsOptions _tlsOptions;
 
+    /// <summary>(C5) The handler's cookies (<see cref="HttpAsmClientOptions.Cookies"/>), null for none: each request is encoded with what is for it, and each
+    /// answer's Set-Cookie fields go there before its task completes, on the worker.</summary>
+    private readonly HttpAsmCookies? _cookies;
+
     /// <summary>(C1) An idle connection closes after this (httpasm_upstream_options.keepalive_ms):
     /// <see cref="HttpAsmClientOptions.IdleTimeout"/>, its infinite value as the field's largest (49 days) - the
     /// field's 0 would mean the upstream's own 5 s.</summary>
@@ -269,6 +273,7 @@ internal sealed partial class WorkersEngine : IClientEngine
     {
         _names = names ?? new HostResolver();
         _tlsOptions = options.Tls;
+        _cookies = options.Cookies;
         // The worker count is settled here rather than left to the server's default (the CPUs the process may run
         // on): the per-worker share of the connection limit needs it, and the server has no call that reports it.
         // .NET's count is the affinity mask too, and a container's CPU limit besides.
@@ -722,7 +727,7 @@ internal sealed partial class WorkersEngine : IClientEngine
                 throw new ObjectDisposedException(nameof(HttpAsmHandler));
             var upstream = UpstreamOf(origin, pending.Request);
             var scratch = t_scratch ??= new RequestScratch();
-            scratch.Encode(pending.Request, origin, length, _codings, pending.Hop);
+            scratch.Encode(pending.Request, origin, length, _codings, pending.Hop, _cookies);
             var fieldCount = scratch.FieldCount;
             Span<HttpAsmField> fields = fieldCount <= 64 ? stackalloc HttpAsmField[fieldCount] : new HttpAsmField[fieldCount];
             HttpAsmRequest native;
@@ -852,7 +857,7 @@ internal sealed partial class WorkersEngine : IClientEngine
     private unsafe int Post(Pending pending, ReadOnlyMemory<byte>? body, in MemoryHandle pin, nint upstream, nint context)
     {
         var scratch = t_scratch ??= new RequestScratch();
-        scratch.Encode(pending.Request, pending.Origin, body?.Length, _codings, pending.Hop);
+        scratch.Encode(pending.Request, pending.Origin, body?.Length, _codings, pending.Hop, _cookies);
         var fieldCount = scratch.FieldCount;
         Span<HttpAsmField> fields = fieldCount <= 64 ? stackalloc HttpAsmField[fieldCount] : new HttpAsmField[fieldCount];
         HttpAsmRequest native;
@@ -887,7 +892,7 @@ internal sealed partial class WorkersEngine : IClientEngine
     private unsafe int PostUpload(Pending pending, Origin origin, long? declared, nint upstream, out nint stream)
     {
         var scratch = t_scratch ??= new RequestScratch();
-        scratch.Encode(pending.Request, origin, null, _codings, pending.Hop);       // the library frames the head itself (its length, or chunked)
+        scratch.Encode(pending.Request, origin, null, _codings, pending.Hop, _cookies);       // the library frames the head itself (its length, or chunked)
         var fieldCount = scratch.FieldCount;
         Span<HttpAsmField> fields = fieldCount <= 64 ? stackalloc HttpAsmField[fieldCount] : new HttpAsmField[fieldCount];
         HttpAsmRequest native;
@@ -1258,7 +1263,7 @@ internal sealed partial class WorkersEngine : IClientEngine
             StreamedBody body = new PullBody(pending.Engine, stream, pending, length);
             pending.AddHandleReference();
             pending.Body = body;
-            pending.Completion?.TrySetResult(ResponseBuilder.Build(pending.Request, &response->Head, new StreamedContent(body)));
+            pending.Completion?.TrySetResult(ResponseBuilder.Build(pending.Request, &response->Head, new StreamedContent(body), pending.Engine._cookies));
         }
         catch (Exception e)
         {
@@ -1333,6 +1338,16 @@ internal sealed partial class WorkersEngine : IClientEngine
         }
     }
 
+    /// <summary>(C5) Where a request went, for the message of its failure: the server, and the proxy on the way to it. The proxy's part is what a program's owner needs first where a machine's settings chose it.</summary>
+    /// <param name="origin">The request's origin.</param>
+    /// <returns>"to www.example.org", or "to www.example.org through the proxy http://10.0.0.1:3128".</returns>
+    private static string WhereTo(Origin origin) => origin.Way switch
+    {
+        null => $"to {origin.Authority}",
+        { IsTunnel: true } way => way.ToString(),
+        { } way => $"to {origin.Authority} {way}",
+    };
+
     /// <summary>A request's whole outcome (a streamed post's head() without a stream): the response with
     /// its body copied out (pooled from <see cref="ResponseBuilder.PoolThreshold"/>), or the failure - a -ECANCELED
     /// the token asked for as a cancellation.</summary>
@@ -1344,16 +1359,18 @@ internal sealed partial class WorkersEngine : IClientEngine
         if (response is null)
         {
             pending.Failed(error);
+            // (whether the program gave its connects a time, which is what passed then where a dial ended with ETIMEDOUT)
+            var timed = pending.Engine._connectTimeoutMs != uint.MaxValue;
             if (error == Ecanceled && pending.Token.IsCancellationRequested)
                 pending.Completion?.TrySetCanceled(pending.Token);
             else if (ProxyErrors.Is(error))
-                pending.Completion?.TrySetException(ProxyErrors.Failure(error, pending.Origin.Way));
+                pending.Completion?.TrySetException(ProxyErrors.Failure(error, pending.Origin.Way, timed));
             else
-                pending.Completion?.TrySetException(Errors.Failure(error, pending.Origin.Way is not { } way ? "HttpAsm's client engine failed the request" : $"HttpAsm's client engine failed the request {way}"));
+                pending.Completion?.TrySetException(Errors.Failure(error, $"HttpAsm's client engine failed the request {WhereTo(pending.Origin)}", timed, quic: pending.Origin.Kind is ProtocolKind.Http3));
             return;
         }
         var content = ResponseBuilder.Content(new ReadOnlySpan<byte>(response->Body, checked((int)response->BodyLength)));
-        pending.Completion?.TrySetResult(ResponseBuilder.Build(pending.Request, &response->Head, content));
+        pending.Completion?.TrySetResult(ResponseBuilder.Build(pending.Request, &response->Head, content, pending.Engine._cookies));
     }
 
     /// <summary>

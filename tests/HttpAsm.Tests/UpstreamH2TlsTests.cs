@@ -742,7 +742,12 @@ public sealed unsafe class UpstreamH2TlsTests
             for (int i = 0; i < 3; i++)
             {
                 calls.Add(engine.Send(upstream, "GET", $"/{i}"));
-                Pause.AtLeast(100);                                 // (its dial over before the next comes)
+
+                // Its dial over before the next comes, which else shares it: the origin has refused the handshake, and the client
+                // had the time to hear so.
+                int refused = i + 1;
+                Assert.True(SpinWait.SpinUntil(() => origin.Protocols.Count(p => p == "(failed)") == refused, 10_000), $"handshake {refused} was not refused");
+                Pause.AtLeast(100);
             }
 
             Pause.AtLeast(200);

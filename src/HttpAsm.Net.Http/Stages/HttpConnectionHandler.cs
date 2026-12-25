@@ -78,6 +78,9 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
             if (hop.Http11)
                 origin = origin with { Kind = ProtocolKind.Http11 };
         }
+        // Asked for every sending, and not for the caller's first one alone (HttpAsmHandler): a redirect's next hop, the request that goes again with its credentials, one whose host's name took a while. The
+        // workers' engine posts a request at once and hears of its cancel behind that: the server would carry out what nobody waits for.
+        Errors.ThrowIfCancelled(cancellationToken);
         try
         {
             // (C5) A proxy that reads the request may answer 407, and is then told who asks: that is its credentials' matter, which send the request again
@@ -86,9 +89,9 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
                 ? KnownToProxyAsync(authentication, request, hop, origin, async, cancellationToken)
                 : engine.SendAsync(request, origin, hop, cancellationToken)).ConfigureAwait(false);
         }
-        catch (HttpRequestException)
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException { InnerException: TimeoutException })
         {
-            Forget(uri, origin.Way);
+            Forget(uri, origin.Way);                                        // (a connect whose time passed is a failed one, whatever .NET calls it)
             throw;
         }
     }
@@ -119,8 +122,12 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
     private sealed class Exchange(IClientEngine engine, Origin origin, RequestHop hop) : HttpMessageHandlerStage
     {
         /// <inheritdoc/>
-        internal override ValueTask<HttpResponseMessage> SendAsync(HttpRequestMessage request, bool async, CancellationToken cancellationToken) =>
-            new(engine.SendAsync(request, origin, hop, cancellationToken));
+        /// <exception cref="TaskCanceledException">The token was cancelled, while the program's credentials were asked perhaps: nothing was sent.</exception>
+        internal override ValueTask<HttpResponseMessage> SendAsync(HttpRequestMessage request, bool async, CancellationToken cancellationToken)
+        {
+            Errors.ThrowIfCancelled(cancellationToken);
+            return new(engine.SendAsync(request, origin, hop, cancellationToken));
+        }
     }
 
     /// <summary>(C1) Forgets the addresses that a failed request was sent by: they may be the cause (a server that moved), so the next request looks its

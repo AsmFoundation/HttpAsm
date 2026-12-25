@@ -1,4 +1,3 @@
-using System.Security.Cryptography;
 using HttpAsm.Net.Http.Internal;
 
 namespace HttpAsm.Net.Http.Stages;
@@ -14,8 +13,8 @@ namespace HttpAsm.Net.Http.Stages;
 /// redirect unless somebody thought of it, and stay in memory as strings that nobody can wipe.
 /// </para>
 /// <para>
-/// Who makes one ends it (<see cref="Dispose"/>), whatever became of the request: a connection that is still kept goes back to its pool, and the credentials are wiped. Not thread-safe, and it need not be: one sending at a time, and the engine
-/// writes here only before it completes that sending.
+/// Who makes one ends it (<see cref="Dispose"/>), whatever became of the request: a connection that is still kept goes back to its pool. No octet of a password is here to be wiped: a value is written into each head anew
+/// (<see cref="AuthorizationValue"/>). Not thread-safe, and it need not be: one sending at a time, and the engine writes here only before it completes that sending.
 /// </para>
 /// </remarks>
 internal sealed class RequestHop : IDisposable
@@ -27,12 +26,12 @@ internal sealed class RequestHop : IDisposable
     internal Origin? Place { get; set; }
 
     /// <summary>
-    /// The value of the Authorization field, for every sending from now on until another one is set (<see cref="Authorize"/>): it goes in the place of the field the program wrote, if it wrote one. Null: that one goes, or none.
+    /// What the Authorization field says, for every sending from now on until another one is set (<see cref="Authorize"/>): it goes in the place of the field the program wrote, if it wrote one. Null: that one goes, or none.
     /// </summary>
-    internal byte[]? Authorization { get; private set; }
+    internal AuthorizationValue? Authorization { get; private set; }
 
-    /// <summary>The same for a proxy that reads the request: Proxy-Authorization's value.</summary>
-    internal byte[]? ProxyAuthorization { get; private set; }
+    /// <summary>The same for a proxy that reads the request: Proxy-Authorization's.</summary>
+    internal AuthorizationValue? ProxyAuthorization { get; private set; }
 
     /// <summary>
     /// The connection that the next sending goes over, or over none at all; null: over any. That sending takes it (<see cref="Begin"/>), and names it for itself alone: the one after goes over any connection again unless this is set anew.
@@ -72,19 +71,15 @@ internal sealed class RequestHop : IDisposable
     /// </summary>
     internal bool ReadByProxy { get; set; }
 
-    /// <summary>Sets the credentials that the sendings from now on carry, or takes them away; the ones before are wiped.</summary>
+    /// <summary>Sets the credentials that the sendings from now on carry, or takes them away.</summary>
     /// <param name="proxy">True for the proxy's field, false for the origin's.</param>
-    /// <param name="value">The field's value, its scheme in front, which belongs to this object from now on; null: none.</param>
-    internal void Authorize(bool proxy, byte[]? value)
+    /// <param name="value">What the field says; null: none.</param>
+    internal void Authorize(bool proxy, AuthorizationValue? value)
     {
-        byte[]? before;
         if (proxy)
-            (before, ProxyAuthorization) = (ProxyAuthorization, value);
+            ProxyAuthorization = value;
         else
-            (before, Authorization) = (Authorization, value);
-        // (one that is set again, for the same credentials go with a second sending, stays)
-        if (!ReferenceEquals(before, value))
-            CryptographicOperations.ZeroMemory(before);
+            Authorization = value;
     }
 
     /// <summary>Whether a field that the program wrote gives way to one of ours: the two have the same name, and we have a value for it.</summary>
@@ -109,7 +104,7 @@ internal sealed class RequestHop : IDisposable
         return over;
     }
 
-    /// <summary>The request has its answer, or its failure: what is still kept goes back, and the credentials are wiped. A second call does nothing.</summary>
+    /// <summary>The request has its answer, or its failure: what is still kept goes back, and the credentials are let go. A second call does nothing.</summary>
     public void Dispose()
     {
         Kept?.Release();

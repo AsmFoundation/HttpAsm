@@ -782,6 +782,44 @@ public sealed class HttpClientProxyAuthenticationTests
         through.AssertNoFailures();
     }
 
+    /// <summary>
+    /// A redirect leads from a server behind the proxy to another one, through a tunnel or past the proxy: the proxy is told who asks wherever it stands between, and no server hears of it
+    /// (ProxiedRequest_HttpToHttpsRedirect_ProxyAuthNotSentToServer, ProxiedRequest_HttpToNoProxyRedirect_ProxyAuthNotSentToServer).
+    /// </summary>
+    /// <param name="which">Whose handler.</param>
+    /// <param name="tunnel">Whether the redirect leads through a tunnel; else to a server that is reached directly.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.DotNet, true)]
+    [InlineData(SideBySideHandler.Workers, true)]
+    [InlineData(SideBySideHandler.DotNet, false)]
+    [InlineData(SideBySideHandler.Workers, false)]
+    public async Task TellsNoServerBehindARedirect(SideBySideHandler which, bool tunnel)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki(["elsewhere.test"]);
+        var heard = new ConcurrentQueue<string>();
+        using TlsOrigin secure = ProxyCases.Https(pki, Hear);
+        using var direct = new ScriptedUpstream(Hear);
+        string to = tunnel ? "https://elsewhere.test/b" : $"http://127.0.0.1:{direct.Port}/b";
+        ProxyCases.Guard guard = ProxyCases.Asks("Digest");
+        using ScriptedProxy through = ProxyCases.Guarded(Judging(which, guard.Answer), secure.Port, _ => UpstreamReply.Raw($"HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n"));
+        var proxy = new AskedProxy(_ => new Uri($"http://127.0.0.1:{through.Port}"), uri => uri.Port == direct.Port) { Own = guard.Right };
+        using HttpClient client = ProxyCases.Client(which, proxy, pki.Root);
+        Assert.Equal("1.1 200 arrived", await ProxyCases.AskAsync(client, "http://origin.test/a"));
+        Assert.DoesNotContain("Authorization", Assert.Single(heard), StringComparison.OrdinalIgnoreCase);
+        Assert.Empty(guard.Violations);
+        // (the first request twice; then the tunnel, for which .NET's handler is asked anew)
+        Assert.Equal(!tunnel ? 2 : which == SideBySideHandler.DotNet ? 4 : 3, through.Heads.Count);
+        through.AssertNoFailures();
+
+        UpstreamReply Hear(UpstreamRequest request)
+        {
+            heard.Enqueue(request.Head);
+            return UpstreamReply.Ok("arrived");
+        }
+    }
+
     /// <summary>A place that is reached directly hears nothing of what the program tells its proxy, though the two were asked for by the same handler.</summary>
     /// <param name="which">Whose handler.</param>
     /// <returns>The test.</returns>

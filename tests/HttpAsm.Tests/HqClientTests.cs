@@ -411,7 +411,7 @@ public sealed class HqClientTests
         using HttpsClientConfig config = H3ClientTests.ClientConfig(protocols);
         using AsmClient client = H3ClientTests.Connect(server.Port, config, ipv6: ipv6);
         Assert.Equal(HttpsServerTests.Pattern(100_000), client.Send("GET", "/?n=100000").Body);
-        byte* connection = *(byte**)((byte*)client.Handle + 0x90);        // client.quic: the block, the connection first
+        byte* connection = client.QuicBlock;
         Assert.Equal(2, QuicCc.EcnState(connection));                      // EC_CAPABLE
         Assert.True(QuicCc.Received(connection, 2).Ect0 > 0, "no ECT(0) mark of the server's counted");
     }
@@ -441,7 +441,7 @@ public sealed class HqClientTests
         (AsmClient? made, int error) = AsmClient.ConnectQuic(server.Port, config, timeoutMs: timeoutMs);
         Assert.True(made is not null, $"connect: {error}");
         using AsmClient client = made;
-        byte* connection = *(byte**)((byte*)client.Handle + 0x90);
+        byte* connection = client.QuicBlock;
         Assert.Equal((0, 0), (QuicKeys.WritePhase(connection), QuicKeys.ReadPhase(connection)));
         Assert.Equal(0, client.UpdateKeys());
         Assert.Equal(1, QuicKeys.WritePhase(connection));
@@ -467,7 +467,7 @@ public sealed class HqClientTests
         (AsmClient? made, int error) = AsmClient.ConnectQuic(server.Port, config, timeoutMs: 300);
         Assert.True(made is not null, $"connect: {error}");
         using AsmClient client = made;
-        byte* connection = *(byte**)((byte*)client.Handle + 0x90);
+        byte* connection = client.QuicBlock;
         Assert.Equal(0, client.UpdateKeys());
         var watch = System.Diagnostics.Stopwatch.StartNew();
         Assert.Equal(-110, client.UpdateKeys());                            // -ETIMEDOUT

@@ -15,6 +15,9 @@ internal static class ProxyErrors
     /// convince.</summary>
     private const int Epipe = 32, Econnreset = 104, Eacces = 13;
 
+    /// <summary>Two more: a proxy that speaks a protocol over TLS that it was not asked in; and a connection, a tunnel or a handshake that took longer than a connect may.</summary>
+    private const int Eproto = 71, Etimedout = 110;
+
     /// <summary>Whether a failure lies between this client and the origin: only then has <see cref="Failure"/> a word to say about it.</summary>
     /// <param name="error">A code of the library's: 0, or below it.</param>
     /// <returns>True for a code with <see cref="Native.ErrorProxy"/> in it.</returns>
@@ -23,11 +26,13 @@ internal static class ProxyErrors
     /// <summary>The exception of a request whose way through a proxy failed.</summary>
     /// <param name="error">The library's code; <see cref="Is"/> says that it is one of these.</param>
     /// <param name="way">The way; null where the request did not keep it (the message then names no proxy).</param>
+    /// <param name="timed">Whether the program gave its connects a time (<see cref="HttpAsmClientOptions.ConnectTimeout"/>), which holds for the whole way.</param>
     /// <returns>An <see cref="HttpRequestException"/>: its <see cref="HttpRequestException.HttpRequestError"/> as .NET's handler sets it, the status
     /// with which the proxy refused a tunnel as its <see cref="HttpRequestException.StatusCode"/>, and inside it what .NET's has there. Or what the
     /// program's own credentials threw when they were asked for that proxy (<see cref="ProxyServer.Failure"/>), as it is: .NET's handler lets it out of
-    /// the request too, and a program that catches its vault's exception there goes on doing so.</returns>
-    internal static Exception Failure(int error, ProxyWay? way)
+    /// the request too, and a program that catches its vault's exception there goes on doing so. Or, where the program's ConnectTimeout passed, a
+    /// <see cref="TaskCanceledException"/> with a <see cref="TimeoutException"/> inside, as without a proxy (<see cref="Errors.Failure"/>).</returns>
+    internal static Exception Failure(int error, ProxyWay? way, bool timed)
     {
         HttpStatusCode? status = -error is >= Native.ErrorProxyStatus and < Native.ErrorProxySocks5 ? (HttpStatusCode)(-error - Native.ErrorProxyStatus)
             : -error == Native.ErrorProxy + Eacces ? HttpStatusCode.Unauthorized        // (.NET's handler says 401 there, of a proxy too)
@@ -36,6 +41,8 @@ internal static class ProxyErrors
             return thrown;
         var kind = KindOf(error, way);
         var text = $"HttpAsm's client engine found no way {(way is null ? "through the proxy" : way.ToString())}: {Describe(error)}.";
+        if (timed && -error == Native.ErrorProxy + Etimedout)
+            return new TaskCanceledException(text, new TimeoutException("No way through the proxy was open within the handler's ConnectTimeout."));
         // (A SOCKS server's refusal has an IOException inside: the type of .NET's is private to it, and this is what it derives from.)
         var inner = kind != HttpRequestError.ProxyTunnelError ? Errors.CauseOf(kind, error + Native.ErrorProxy, text)
             : status is null ? new IOException(text)
@@ -62,7 +69,9 @@ internal static class ProxyErrors
             (Epipe or Econnreset, { Proxy.ReadsRequests: false }) => HttpRequestError.ProxyTunnelError,
             (Epipe or Econnreset, { IsTunnel: false, Proxy.Tls: true }) => HttpRequestError.SecureConnectionError,
             (Epipe or Econnreset, { IsTunnel: false }) => HttpRequestError.ConnectionError,
-            _ => Errors.KindOf(code),
+            // A CONNECT that was not answered as one: the answer's own kinds. Every other errno is the dial's.
+            (Epipe or Econnreset or Eproto, _) => Errors.KindOf(code),
+            _ => Errors.KindOf(Errors.OfDial(code)),
         };
     }
 
