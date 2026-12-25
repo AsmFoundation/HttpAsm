@@ -314,12 +314,13 @@ internal sealed class ProxyHop(ScriptedProxy proxy, Stream stream, Socket socket
     /// <param name="piece">Octets a piece at most, each written by itself, or 0: as they come.</param>
     /// <param name="holdEvery">Each time so many of the client's octets came, nothing is read for 300 ms: a body longer than the client's socket holds (2.6 MB
     /// on the loopback) fills it then. 0: never.</param>
-    public void Relay(int port, int delayMs = 0, int piece = 0, int holdEvery = 0)
+    /// <param name="heard">Where every octet of the client's is kept too, or null. Whole once this returns.</param>
+    public void Relay(int port, int delayMs = 0, int piece = 0, int holdEvery = 0, Stream? heard = null)
     {
         var origin = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
         proxy.Keep(origin);
         origin.Connect(IPAddress.Loopback, port);
-        Relay(new NetworkStream(origin, ownsSocket: true), origin, delayMs, piece, holdEvery);
+        Relay(new NetworkStream(origin, ownsSocket: true), origin, delayMs, piece, holdEvery, heard);
     }
 
     /// <summary>The tunnel to an origin already connected to.</summary>
@@ -328,13 +329,14 @@ internal sealed class ProxyHop(ScriptedProxy proxy, Stream stream, Socket socket
     /// <param name="delayMs">How long each octet is on its way, each way.</param>
     /// <param name="piece">Octets a piece at most, or 0.</param>
     /// <param name="holdEvery">After how many of the client's octets it rests, or 0.</param>
-    private void Relay(NetworkStream origin, Socket under, int delayMs, int piece, int holdEvery)
+    /// <param name="heard">Where the client's octets are kept too, or null.</param>
+    private void Relay(NetworkStream origin, Socket under, int delayMs, int piece, int holdEvery, Stream? heard)
     {
         using (origin)
         {
             var back = new Thread(() => Guarded(() => Carry(origin, Stream, End, Reset, delayMs, piece))) { IsBackground = true };
             back.Start();
-            Carry(Stream, origin, () => under.Shutdown(SocketShutdown.Send), () => Abort(under), delayMs, piece, holdEvery);
+            Carry(Stream, origin, () => under.Shutdown(SocketShutdown.Send), () => Abort(under), delayMs, piece, holdEvery, heard);
             back.Join(TunnelAbi.Patience);
         }
     }
@@ -369,7 +371,8 @@ internal sealed class ProxyHop(ScriptedProxy proxy, Stream stream, Socket socket
     /// <param name="delayMs">How long an octet is on its way.</param>
     /// <param name="piece">Octets a piece at most, or 0.</param>
     /// <param name="holdEvery">After how many octets it reads nothing for 300 ms, or 0.</param>
-    private void Carry(Stream from, Stream to, Action end, Action reset, int delayMs, int piece, int holdEvery = 0)
+    /// <param name="heard">Where they are kept too, or null.</param>
+    private void Carry(Stream from, Stream to, Action end, Action reset, int delayMs, int piece, int holdEvery = 0, Stream? heard = null)
     {
         // A queue between two threads where there is a distance to cover: what is on its way holds nothing up behind it.
         using var way = new BlockingCollection<(long Due, byte[] Octets)>();
@@ -407,6 +410,7 @@ internal sealed class ProxyHop(ScriptedProxy proxy, Stream stream, Socket socket
             while (from.Read(buffer) is var n and > 0)
             {
                 taken += n;
+                heard?.Write(buffer, 0, n);
                 if (holdEvery > 0 && taken >= holdEvery)
                 {
                     taken = 0;
