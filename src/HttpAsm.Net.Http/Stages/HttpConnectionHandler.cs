@@ -2,8 +2,10 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 // (Changed since for HttpAsm: THIRD-PARTY-NOTICES.txt says where it comes from, the history how.)
 
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using System.Text;
 using HttpAsm.Net.Http.Interop;
 using HttpAsm.Net.Http.Internal;
 
@@ -16,15 +18,29 @@ namespace HttpAsm.Net.Http.Stages;
 /// </summary>
 /// <param name="engine">What carries the requests; the handler's, which disposes it.</param>
 /// <param name="names">(C1) The handler's kept host addresses.</param>
-/// <remarks>.NET's stage of this name hands a request to its pool manager; here the pools are the engine's, in assembly, and the
-/// stage keeps what the handler itself did until C5.</remarks>
-internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver names) : HttpMessageHandlerStage
+/// <param name="proxy">(C5) What stands between the handler and its servers, asked for each exchange; null for nothing.</param>
+/// <param name="proxyCredentials">(C5) What answers a proxy that asks who is there; null for nothing.</param>
+/// <remarks>.NET's stage of this name hands a request to its pool manager, which chooses the proxy and the pool; here the pools are the engine's, in
+/// assembly, and the choice and what the connections are kept apart by (<see cref="Origin"/>) are made here.</remarks>
+internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver names, IWebProxy? proxy, ICredentials? proxyCredentials) : HttpMessageHandlerStage, IDisposable
 {
+    /// <summary>(C5) Every proxy that was named so far, made at its first request and kept for as long as the handler lives: connections are kept apart by
+    /// the object. .NET's handler compares the URIs, which finds the same ones equal.</summary>
+    private readonly ConcurrentDictionary<Uri, ProxyServer> _proxies = new();
+
+    /// <summary>(C5) The handler is disposed: what its proxies took before is wiped (<see cref="ProxyAuthentication.Dispose"/>). Call it behind the engine's own disposal, after which no request can name a proxy that this would miss, and no
+    /// proxy can take anything more. The engine is not this stage's to dispose.</summary>
+    public void Dispose()
+    {
+        foreach (var known in _proxies.Values)
+            known.Authentication?.Dispose();
+    }
+
     /// <inheritdoc/>
     /// <remarks><paramref name="async"/> changes nothing yet: the engines are asynchronous at heart (the blocking one too: its
     /// exchange runs on the pool), and a synchronous caller waits for that.</remarks>
     internal override ValueTask<HttpResponseMessage> SendAsync(HttpRequestMessage request, bool async, CancellationToken cancellationToken) =>
-        new(SendCoreAsync(request, null, cancellationToken));
+        new(SendCoreAsync(request, null, async, cancellationToken));
 
     /// <summary>The same for a request that may be challenged and sent again: its credentials' stage (<see cref="AuthenticationHandler"/>) calls this one, for each sending.</summary>
     /// <param name="request">The request.</param>
@@ -35,25 +51,122 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
     /// <exception cref="HttpRequestException">As <see cref="SendCoreAsync"/>.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     internal ValueTask<HttpResponseMessage> SendAsync(HttpRequestMessage request, RequestHop hop, bool async, CancellationToken cancellationToken) =>
-        new(SendCoreAsync(request, hop, cancellationToken));
+        new(SendCoreAsync(request, hop, async, cancellationToken));
 
-    /// <summary>Finds a request's protocol and its origin and hands it to the engine: one exchange, whatever stage asked for it.</summary>
+    /// <summary>Finds a request's protocol, its proxy and its origin and hands it to the engine: one exchange, whatever stage asked for it - or (C5) more
+    /// than one, where a proxy that reads the request wants to know who asks.</summary>
     /// <param name="request">The request.</param>
-    /// <param name="hop">What answers a challenge, or null: a request that no credentials stand behind.</param>
+    /// <param name="hop">What answers a challenge, or null: a request that no credentials stand behind, but perhaps the proxy's.</param>
+    /// <param name="async">False for a caller that blocks its own thread until the answer.</param>
     /// <param name="cancellationToken">Cancels it.</param>
     /// <returns>The response.</returns>
-    /// <exception cref="InvalidOperationException">(An https request) A trusted root of the options is no anchor the library can use.</exception>
-    /// <exception cref="NotSupportedException">(C3c) A request that must be HTTP/2 or (C4d) HTTP/3 to the blocking engine (which speaks HTTP/1.1): the message names the fix.</exception>
+    /// <exception cref="InvalidOperationException">(An https request) A trusted root of the options is no anchor the library can use; or (C5) a proxy's URI
+    /// is relative.</exception>
+    /// <exception cref="NotSupportedException">(C3c) A request that must be HTTP/2 or (C4d) HTTP/3 to the blocking engine (which speaks HTTP/1.1), or (C5) one that
+    /// a proxy stands before, which that engine goes through none of, or a proxy of a scheme that nobody knows: the message names the fix.</exception>
     /// <exception cref="HttpRequestException">(C4d) Version 3.0 with no lower version allowed, in the clear
-    /// (<see cref="KindOf"/>); or the name did not resolve (or resolved to no IPv4 or IPv6 address), the
+    /// (<see cref="KindOf"/>) or (C5) through a proxy; or the name did not resolve (or resolved to no IPv4 or IPv6 address), the
     /// system's trust anchors did not load (an
-    /// https request), or the engine's exchange failed - a TLS failure with its alert named. (C1) A failure forgets the
+    /// https request), or the engine's exchange failed - a TLS failure with its alert named, (C5) a failure on the way through a proxy with the proxy
+    /// (<see cref="ProxyErrors"/>). (C1) A failure forgets the
     /// host's kept address, so the next request looks the name up again.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
-    private async Task<HttpResponseMessage> SendCoreAsync(HttpRequestMessage request, RequestHop? hop, CancellationToken cancellationToken)
+    private async Task<HttpResponseMessage> SendCoreAsync(HttpRequestMessage request, RequestHop? hop, bool async, CancellationToken cancellationToken)
     {
         // Absolute, and of a scheme the handler speaks: HttpAsmHandler judged the caller's URI, and a redirect names no other.
         var uri = request.RequestUri!;
+        // (C5) Chosen once for a place, however often credentials send the request there: a connection that waits for the next message is found on its own way
+        // alone, and .NET's handler asks a program's proxy no more often.
+        var origin = hop?.Place ?? await OriginOfAsync(request, uri, cancellationToken).ConfigureAwait(false);
+        if (hop is not null)
+        {
+            hop.Place = origin;
+            hop.ReadByProxy = origin.Way is { IsTunnel: false };
+            // (C5) A server that challenged with NTLM or Negotiate over HTTP/2 or HTTP/3 is answered over HTTP/1.1, where the policy allows that.
+            if (hop.Http11)
+                origin = origin with { Kind = ProtocolKind.Http11 };
+        }
+        // Asked for every sending, and not for the caller's first one alone (HttpAsmHandler): a redirect's next hop, the request that goes again with its credentials, one whose host's name took a while. The
+        // workers' engine posts a request at once and hears of its cancel behind that: the server would carry out what nobody waits for.
+        Errors.ThrowIfCancelled(cancellationToken);
+        try
+        {
+            // (C5) A proxy that reads the request may answer 407, and is then told who asks: that is its credentials' matter, which send the request again
+            // over the same way. (One await for both, so that a request without a proxy carries nothing of the other.)
+            return await (origin.Way is { IsTunnel: false, Proxy.Authentication: { } authentication }
+                ? KnownToProxyAsync(authentication, request, hop, origin, async, cancellationToken)
+                : engine.SendAsync(request, origin, hop, cancellationToken)).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException { InnerException: TimeoutException })
+        {
+            Forget(uri, origin.Way);                                        // (a connect whose time passed is a failed one, whatever .NET calls it)
+            throw;
+        }
+    }
+
+    /// <summary>(C5) Sends a request through a proxy that reads it and has credentials: as often as the proxy asks who is there, and they have an answer.</summary>
+    /// <param name="authentication">The proxy's credentials, and what it took of them before.</param>
+    /// <param name="request">The request.</param>
+    /// <param name="hop">The request's own, where credentials for its server stand behind it: the two share it, each with a field of its own. Null: one is made here, and wiped
+    /// before the answer goes out.</param>
+    /// <param name="origin">Where the request goes, and through which proxy.</param>
+    /// <param name="async">False for a caller that blocks its own thread until the answer.</param>
+    /// <param name="cancellationToken">Cancels it.</param>
+    /// <returns>The response: the server's, or the proxy's 407 where nothing can be said to it.</returns>
+    /// <exception cref="HttpRequestException">An exchange failed.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    private async Task<HttpResponseMessage> KnownToProxyAsync(ProxyAuthentication authentication, HttpRequestMessage request, RequestHop? hop, Origin origin, bool async,
+        CancellationToken cancellationToken)
+    {
+        using var own = hop is null ? new RequestHop() : null;
+        var shared = hop ?? own!;
+        return await authentication.SendAsync(request, shared, async, new Exchange(engine, origin, shared), cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>(C5) One exchange over a way that is chosen already: what a proxy's credentials send a request through, each time they send it.</summary>
+    /// <param name="engine">What carries it.</param>
+    /// <param name="origin">Where it goes, and through which proxy.</param>
+    /// <param name="hop">What the sendings share.</param>
+    private sealed class Exchange(IClientEngine engine, Origin origin, RequestHop hop) : HttpMessageHandlerStage
+    {
+        /// <inheritdoc/>
+        /// <exception cref="TaskCanceledException">The token was cancelled, while the program's credentials were asked perhaps: nothing was sent.</exception>
+        internal override ValueTask<HttpResponseMessage> SendAsync(HttpRequestMessage request, bool async, CancellationToken cancellationToken)
+        {
+            Errors.ThrowIfCancelled(cancellationToken);
+            return new(engine.SendAsync(request, origin, hop, cancellationToken));
+        }
+    }
+
+    /// <summary>(C1) Forgets the addresses that a failed request was sent by: they may be the cause (a server that moved), so the next request looks its
+    /// names up again.</summary>
+    /// <param name="uri">The request's URI.</param>
+    /// <param name="way">(C5) Its way through a proxy, or null.</param>
+    private void Forget(Uri uri, ProxyWay? way)
+    {
+        // The URI's name, the one looked up (a Host header's names the server, not where it is) - but not behind a proxy, which looks it up itself, except
+        // for one of SOCKS 4, which can only be told an address.
+        if (way is null or { Kind: Native.ProxySocks4 } && uri.HostNameType is not (UriHostNameType.IPv4 or UriHostNameType.IPv6))
+            names.Forget(uri.IdnHost);
+        if (way is { Proxy.HostIsAddress: false })
+            names.Forget(way.Proxy.Host);
+    }
+
+    /// <summary>
+    /// The origin a request goes to, everything that its connections are kept apart by: the address to dial, the protocol, the name its certificate must
+    /// carry, and (C5) the proxy that leads there. It is asked once for each place a request is sent to: what is said here once - the proxy a program
+    /// chose, an address that was looked up - may be said otherwise a moment later.
+    /// </summary>
+    /// <param name="request">The request.</param>
+    /// <param name="uri">Its URI, absolute.</param>
+    /// <param name="cancellationToken">Cancels a lookup.</param>
+    /// <returns>The origin, for <see cref="IClientEngine.SendAsync"/>.</returns>
+    /// <exception cref="InvalidOperationException">As <see cref="SendCoreAsync"/>.</exception>
+    /// <exception cref="NotSupportedException">As <see cref="SendCoreAsync"/>.</exception>
+    /// <exception cref="HttpRequestException">As <see cref="SendCoreAsync"/>, but for a failed exchange.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    private async ValueTask<Origin> OriginOfAsync(HttpRequestMessage request, Uri uri, CancellationToken cancellationToken)
+    {
         // (C3c) The protocol the request asks for, from its version and policy (KindOf). The blocking engine speaks
         // HTTP/1.1 alone: a request that may go lower goes as HTTP/1.1 there, and one that must be HTTP/2 or HTTP/3 is
         // refused with the fix named - never sent as something else.
@@ -65,10 +178,17 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
                 throw new NotSupportedException($"HttpAsmHandler's blocking engine speaks HTTP/1.1 alone; HTTP/{request.Version} with {request.VersionPolicy} allows nothing so low: use HttpAsmClientEngine.Workers.");
             kind = ProtocolKind.Http11;
         }
-        // (C5) A server that challenged with NTLM or Negotiate over HTTP/2 or HTTP/3 is answered over HTTP/1.1, where the policy allows that.
-        if (hop is { Http11: true })
-            kind = ProtocolKind.Http11;
-        var origin = (await ResolveAsync(uri, names, cancellationToken).ConfigureAwait(false)) with { Kind = kind };
+        // (C5) Behind a proxy it is the proxy that is dialled, HTTP/3 is out, and most proxies look the server's name up themselves.
+        var through = ProxyOf(uri);
+        if (through is not null)
+        {
+            if (!engine.GoesThroughProxies)
+                throw new NotSupportedException($"{uri.Scheme}://{uri.Authority} is behind the proxy {through.Name}, and HttpAsmHandler's blocking engine goes through none: use HttpAsmClientEngine.Workers, or set HttpAsmClientOptions.Proxy to null to go there directly.");
+            kind = KindBehind(kind, request);
+        }
+        var origin = (await (through is null
+            ? ResolveAsync(uri, names, cancellationToken)
+            : ThroughAsync(through, uri, kind, cancellationToken)).ConfigureAwait(false)) with { Kind = kind };
         // (C1) Over https, a request's own Host header names the server as .NET's handler takes it: the name sent
         // (SNI) and the one the certificate must carry - the connection still goes to the URI's address. Its port, if
         // any, is no part of the name; a header that does not read as a host leaves the URI's.
@@ -79,21 +199,173 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
                 Host = HostOf(named),
                 HostIsAddress = named.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6,
             };
-        // Asked for every sending, and not for the caller's first one alone (HttpAsmHandler): a redirect's next hop, the request that goes again with its credentials, one whose host's name took a while. The
-        // workers' engine posts a request at once and hears of its cancel behind that: the server would carry out what nobody waits for.
-        Errors.ThrowIfCancelled(cancellationToken);
+        return origin;
+    }
+
+    /// <summary>(C5) The proxy a request goes through, by .NET's own rules: the program's <see cref="IWebProxy"/>, or the system's, is asked for each
+    /// place.</summary>
+    /// <param name="uri">Where the request goes.</param>
+    /// <returns>The proxy, or null: directly.</returns>
+    /// <exception cref="InvalidOperationException">What it named is relative.</exception>
+    /// <exception cref="NotSupportedException">What it named has a scheme that no proxy is spoken to in.</exception>
+    /// <remarks>The lookup of .NET's HttpConnectionPoolManager.SendAsync, but for lists of proxies to be tried one after another: only Windows' and macOS'
+    /// settings make one, and no other assembly than .NET's own can. Footgun, .NET's own: a program's <see cref="IWebProxy"/> that throws means no
+    /// proxy, and the request goes to the server directly.</remarks>
+    private ProxyServer? ProxyOf(Uri uri)
+    {
+        if (proxy is null)
+            return null;
+
+        // Do proxy lookup.
+        Uri? proxyUri = null;
         try
         {
-            return await engine.SendAsync(request, origin, hop, cancellationToken).ConfigureAwait(false);
+            if (!proxy.IsBypassed(uri))
+                proxyUri = proxy.GetProxy(uri);
         }
-        catch (HttpRequestException) when (uri.HostNameType is not (UriHostNameType.IPv4 or UriHostNameType.IPv6))
+        catch (Exception)
         {
-            // (C1) The kept address may be the cause (a server that moved): the next request resolves the name again -
-            // the URI's name, the one looked up (a Host header's names the server, not where it is).
-            names.Forget(uri.IdnHost);
-            throw;
+            // Eat any exception from the IWebProxy and just treat it as no proxy.
+            // This matches the behavior of other handlers.
         }
+        return proxyUri is null ? null : _proxies.GetOrAdd(proxyUri, static (known, credentials) => new ProxyServer(known, credentials), proxyCredentials);
     }
+
+    /// <summary>
+    /// (C5) The protocols a request may be carried in where a proxy stands between: those of <see cref="KindOf"/> without HTTP/3, which runs over UDP, where
+    /// a proxy passes TCP on. So nothing is raced there, and no server's word about its HTTP/3 is listened to.
+    /// </summary>
+    /// <param name="kind">What the request may be carried in without a proxy.</param>
+    /// <param name="request">The request.</param>
+    /// <returns>The kind.</returns>
+    /// <exception cref="HttpRequestException">HTTP/3 with no lower version allowed: <see cref="HttpRequestError.VersionNegotiationError"/>, as .NET's
+    /// handler fails it.</exception>
+    private static ProtocolKind KindBehind(ProtocolKind kind, HttpRequestMessage request) => kind switch
+    {
+        ProtocolKind.Any => ProtocolKind.Either,
+        ProtocolKind.Http3Or2 => ProtocolKind.Http2,
+        ProtocolKind.Http3 => throw new HttpRequestException(HttpRequestError.VersionNegotiationError,
+            $"HTTP/{request.Version} with {request.VersionPolicy} goes through no proxy: HTTP/3 runs over UDP, and proxies pass TCP on. Allow a lower version (RequestVersionOrLower), or let the proxy be bypassed for this server."),
+        _ => kind,
+    };
+
+    /// <summary>
+    /// (C5) A request's origin where a proxy leads to it: the proxy's address and port are what is dialled, and what is spoken with the server stays what it
+    /// is without one. An http request is handed to an HTTP proxy as it is, every other one goes through a tunnel.
+    /// </summary>
+    /// <param name="through">The proxy.</param>
+    /// <param name="uri">The request's URI.</param>
+    /// <param name="kind">What it is carried in.</param>
+    /// <param name="cancellationToken">Cancels a lookup.</param>
+    /// <returns>The origin.</returns>
+    /// <exception cref="HttpRequestException">The proxy's name did not resolve; or a SOCKS proxy cannot be told where the request goes, or as whom
+    /// (<see cref="HttpRequestError.ProxyTunnelError"/>).</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    /// <remarks>
+    /// <para>
+    /// .NET's kinds of a pool (its GetConnectionKey), told by what is in the origin: directly (Http, Https) - no way; Proxy - a way without a tunnel, its key the
+    /// proxy alone; SslProxyTunnel, SocksTunnel and SslSocksTunnel - a tunnel, its key the proxy, the server, the name of its certificate and
+    /// (which .NET's has not, for it asks at each connection) the SOCKS user.
+    /// </para>
+    /// <para>
+    /// A request in the clear that must be HTTP/2 goes through a tunnel of an HTTP proxy, which reads HTTP/1.1 alone: gRPC's other clients do the same,
+    /// where .NET's handler fails it with <see cref="HttpRequestError.VersionNegotiationError"/>.
+    /// </para>
+    /// </remarks>
+    private async ValueTask<Origin> ThroughAsync(ProxyServer through, Uri uri, ProtocolKind kind, CancellationToken cancellationToken)
+    {
+        var address = await AddressOfAsync(through.Uri, names, cancellationToken).ConfigureAwait(false);
+        var host = HostOf(uri);
+        var authority = uri.IsDefaultPort ? host : $"{host}:{uri.Port}";
+        var tls = uri.Scheme == Uri.UriSchemeHttps;
+        if (through.ReadsRequests && !tls && kind == ProtocolKind.Http11)
+            return new Origin(address, through.Port, authority, Way: new ProxyWay(through));
+
+        // (No name in the DNS is as long; but .NET's Uri takes one.)
+        if (host.Length > WorkersEngine.TunnelTextMost)
+            throw NoTunnel($"the server's name has {host.Length} octets, and a proxy can be told {WorkersEngine.TunnelTextMost}");
+        string? user = null, password = null;
+        var told = host;
+        if (!through.ReadsRequests)
+        {
+            (user, password) = SocksUserOf(through);
+            if (through.Kind != Native.ProxySocks5)
+                told = await Socks4HostAsync(through, uri, cancellationToken).ConfigureAwait(false);
+        }
+        return new Origin(address, through.Port, authority, tls, host, uri.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6,
+                          Way: new ProxyWay(through, told, (ushort)uri.Port, user, password));
+    }
+
+    /// <summary>(C5) Who a SOCKS proxy is told asks: its credentials' word, asked for with every request, for a tunnel is opened without one - .NET's handler asks at
+    /// each connection -, so a name or a password that changed is used from the next request on.</summary>
+    /// <param name="through">The proxy.</param>
+    /// <returns>The user, null for none, and SOCKS 5's password.</returns>
+    /// <exception cref="HttpRequestException">The credentials threw, or named a user that SOCKS cannot be told:
+    /// <see cref="HttpRequestError.ProxyTunnelError"/>, as .NET's handler fails it.</exception>
+    private static (string? User, string? Password) SocksUserOf(ProxyServer through)
+    {
+        NetworkCredential? credential;
+        try
+        {
+            credential = through.Credentials?.GetCredential(through.Uri, through.Uri.Scheme);
+        }
+        catch (Exception e)
+        {
+            throw NoTunnel($"the credentials of the proxy {through.Name} threw when they were asked", e);
+        }
+        if (credential is null)
+            return default;
+        var user = credential.UserName;
+        // SOCKS 4 has a user, and no password.
+        var password = through.Kind == Native.ProxySocks5 ? credential.Password : "";
+        if (user.Length == 0)
+            return password.Length == 0 ? default : throw NoTunnel($"the credentials of the proxy {through.Name} have a password and no user name, which SOCKS 5 cannot be told");
+        if (Encoding.UTF8.GetByteCount(user) > WorkersEngine.TunnelTextMost || Encoding.UTF8.GetByteCount(password) > WorkersEngine.TunnelTextMost)
+            throw NoTunnel($"the credentials of the proxy {through.Name} have a user name or a password of more than {WorkersEngine.TunnelTextMost} octets, the most that SOCKS can be told");
+        if (through.Kind != Native.ProxySocks5 && user.Contains('\0'))
+            throw NoTunnel($"the credentials of the proxy {through.Name} have a user name with a NUL in it, which ends it for SOCKS 4");
+        return (user, password.Length == 0 ? null : password);
+    }
+
+    /// <summary>(C5) The server as a SOCKS 4 proxy is told it: an IPv4 address, looked up here, or for SOCKS 4a its name.</summary>
+    /// <param name="through">The proxy, of either version.</param>
+    /// <param name="uri">The request's URI.</param>
+    /// <param name="cancellationToken">Cancels the lookup.</param>
+    /// <returns>The host.</returns>
+    /// <exception cref="HttpRequestException">There is no IPv4 address to tell it: <see cref="HttpRequestError.ProxyTunnelError"/>, as .NET's
+    /// handler fails it.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    private async ValueTask<string> Socks4HostAsync(ProxyServer through, Uri uri, CancellationToken cancellationToken)
+    {
+        IPAddress address;
+        if (uri.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6)
+            address = await AddressOfAsync(uri, names, cancellationToken).ConfigureAwait(false);
+        else if (through.Kind == Native.ProxySocks4A)
+            return HostOf(uri);
+        else
+        {
+            try
+            {
+                address = await names.ResolveAsync(uri.IdnHost, cancellationToken).ConfigureAwait(false);
+            }
+            catch (HttpRequestException e)
+            {
+                throw NoTunnel($"the proxy {through.Name} can only be told an address ({through.Uri.Scheme}), and {uri.IdnHost} has none that is known here", e);
+            }
+        }
+        if (address.IsIPv4MappedToIPv6)
+            address = address.MapToIPv4();
+        return address.AddressFamily == AddressFamily.InterNetwork
+            ? address.ToString()
+            : throw NoTunnel($"the proxy {through.Name} reaches IPv4 addresses alone ({through.Uri.Scheme}), and {uri.IdnHost} has none: a socks5 proxy reaches it");
+    }
+
+    /// <summary>(C5) The failure of a tunnel that was never asked for.</summary>
+    /// <param name="why">Why, in words.</param>
+    /// <param name="inner">What it follows from, or null.</param>
+    /// <returns>The exception, for the caller to throw.</returns>
+    private static HttpRequestException NoTunnel(string why, Exception? inner = null) =>
+        new(HttpRequestError.ProxyTunnelError, $"HttpAsm's client engine opened no tunnel: {why}.", inner);
 
     /// <summary>
     /// (C3c) The protocols a request may be carried in, as .NET's <see cref="SocketsHttpHandler"/> tries them. HTTP/2: for a
@@ -154,16 +426,7 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     private static async ValueTask<Origin> ResolveAsync(Uri uri, HostResolver names, CancellationToken cancellationToken)
     {
-        IPAddress? address;
-        if (uri.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6)
-            // (2026-12-18, the owner's "one address type everywhere": IPv6 literals refused before.) DnsSafeHost is the
-            // literal without an IPv6 one's brackets but its zone still percent-encoded ("fe80::1%25eth0", read on .NET
-            // 10): unescaped, IPAddress takes the zone as the scope ("%eth0" by name, "%2" by index).
-            address = IPAddress.Parse(Uri.UnescapeDataString(uri.DnsSafeHost));
-        else
-            // (C1) Until 2026-12-16 every request looked its name up here (Dns.GetHostAddressesAsync): 83 us a request on
-            // worker1, 3.4 times SocketsHttpHandler's whole request - the cache keeps each answer a minute.
-            address = await names.ResolveAsync(uri.IdnHost, cancellationToken).ConfigureAwait(false);
+        var address = await AddressOfAsync(uri, names, cancellationToken).ConfigureAwait(false);
         var host = HostOf(uri);
         var authority = uri.IsDefaultPort ? host : $"{host}:{uri.Port}";
         // (C1) The TLS identity rides in the origin, so connections to two hosts at one address never share: each
@@ -171,6 +434,23 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
         return new Origin(address, (ushort)uri.Port, authority, uri.Scheme == Uri.UriSchemeHttps, host,
                           uri.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6);
     }
+
+    /// <summary>Where a URI's host is: the address it is, or the one that its name resolves to.</summary>
+    /// <param name="uri">An absolute URI: a request's, or (C5) a proxy's.</param>
+    /// <param name="names">(C1) The handler's kept host addresses.</param>
+    /// <param name="cancellationToken">Cancels the lookup.</param>
+    /// <returns>The address.</returns>
+    /// <exception cref="HttpRequestException">The name did not resolve, or resolved to no IPv4 or IPv6 address.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    private static ValueTask<IPAddress> AddressOfAsync(Uri uri, HostResolver names, CancellationToken cancellationToken) =>
+        uri.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6
+            // (2026-12-18, the owner's "one address type everywhere": IPv6 literals refused before.) DnsSafeHost is the
+            // literal without an IPv6 one's brackets but its zone still percent-encoded ("fe80::1%25eth0", read on .NET
+            // 10): unescaped, IPAddress takes the zone as the scope ("%eth0" by name, "%2" by index).
+            ? new(IPAddress.Parse(Uri.UnescapeDataString(uri.DnsSafeHost)))
+            // (C1) Until 2026-12-16 every request looked its name up here (Dns.GetHostAddressesAsync): 83 us a request on
+            // worker1, 3.4 times SocketsHttpHandler's whole request - the cache keeps each answer a minute.
+            : names.ResolveAsync(uri.IdnHost, cancellationToken);
 
     /// <summary>A URI's host as a request names it: a DNS name's A-labels (<see cref="Uri.IdnHost"/>), an IPv4 literal
     /// as written, and (2026-12-18) an IPv6 literal in brackets without its zone (<see cref="Uri.Host"/>) - what Host

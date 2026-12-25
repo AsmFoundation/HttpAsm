@@ -20,6 +20,12 @@ namespace HttpAsm.Net.Http.Stages;
 internal sealed class RequestHop : IDisposable
 {
     /// <summary>
+    /// Where the request goes, chosen at the first sending - the address, the protocol, the proxy that leads there - and kept for the others: <see cref="HttpConnectionHandler"/>'s alone. Chosen anew, a second sending might go
+    /// another way, where neither the connection of the answer before nor whoever asked in it would be found.
+    /// </summary>
+    internal Origin? Place { get; set; }
+
+    /// <summary>
     /// What the Authorization field says, for every sending from now on until another one is set (<see cref="Authorize"/>): it goes in the place of the field the program wrote, if it wrote one. Null: that one goes, or none.
     /// </summary>
     internal AuthorizationValue? Authorization { get; private set; }

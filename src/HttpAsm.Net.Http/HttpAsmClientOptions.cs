@@ -35,7 +35,9 @@ public sealed class HttpAsmClientOptions
     /// .NET's own handler opens by default.
     /// </summary>
     /// <remarks>Footgun: an HTTP/1.1 connection carries one request at a time, so a low limit queues requests behind
-    /// slow answers - the wait counts against the caller's timeout, not against <see cref="ConnectTimeout"/>.</remarks>
+    /// slow answers - the wait counts against the caller's timeout, not against <see cref="ConnectTimeout"/>. (C5) Behind an
+    /// HTTP proxy all http origins share the connections to it, and this is the limit of them together, as in .NET's handler; tunnels
+    /// (https origins, SOCKS) count for each origin.</remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set below 1.</exception>
     public int MaxConnectionsPerOrigin
     {
@@ -49,7 +51,8 @@ public sealed class HttpAsmClientOptions
     /// How long a new connection may take to be established before the request fails; default
     /// <see cref="Timeout.InfiniteTimeSpan"/>, leaving it to the caller's own timeout (an <see cref="HttpClient"/>'s
     /// 100 s by default), as .NET's handler does. (C4d) A QUIC handshake ends after ten seconds even so, as .NET's does:
-    /// an origin that must be HTTP/3 and answers nothing fails its request then.
+    /// an origin that must be HTTP/3 and answers nothing fails its request then. (C5) Through a proxy it covers the whole way: the connection to the
+    /// proxy, what the proxy asks and hears, the tunnel, and the server's TLS handshake in it.
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">Set to zero, to a negative span other than
     /// <see cref="Timeout.InfiniteTimeSpan"/>, or past <see cref="int.MaxValue"/> milliseconds.</exception>
@@ -497,8 +500,21 @@ public sealed class HttpAsmClientOptions
     /// <see cref="HttpClient.DefaultProxy"/>, which reads HTTP_PROXY, HTTPS_PROXY, ALL_PROXY and NO_PROXY - as for .NET's handler.
     /// A <see cref="WebProxy"/> brings its own credentials.
     /// </summary>
-    /// <remarks>The proxy is asked for each request, a redirect's too, where it leads (<see cref="IWebProxy.GetProxy"/>); its address
-    /// says how it is spoken to: http, https, socks4, socks4a or socks5.</remarks>
+    /// <remarks>
+    /// <para>
+    /// It is asked for each request, a redirect's too, where that one leads (<see cref="IWebProxy.IsBypassed"/>, then <see cref="IWebProxy.GetProxy"/>); the
+    /// address it names says how the proxy is spoken to: http, https, socks4, socks4a or socks5. The proxy looks the server's name up, not this
+    /// machine, except for socks4, which knows addresses alone. HTTP/3 goes through no proxy.
+    /// </para>
+    /// <para>
+    /// Footguns, .NET's own: an <see cref="IWebProxy"/> that throws means no proxy, and the request goes to the server directly; a user and a password in the
+    /// proxy's address are not read (set <see cref="IWebProxy.Credentials"/>). An http request that an HTTP proxy passes on can be read and
+    /// changed there; an https one cannot, for its TLS connection ends at the server.
+    /// </para>
+    /// <para>
+    /// <see cref="HttpAsmClientEngine.Blocking"/> goes through no proxy: a request that has one before it is refused there.
+    /// </para>
+    /// </remarks>
     public IWebProxy? Proxy
     {
         get => _proxyIsSet ? _proxy : HttpClient.DefaultProxy;
@@ -511,14 +527,15 @@ public sealed class HttpAsmClientOptions
     /// <summary>False until <see cref="Proxy"/> is set: the system's is looked up at the first request, not when options are made.</summary>
     private bool _proxyIsSet;
 
-    /// <summary>(C5) Whether a program chose <see cref="Proxy"/> itself, null included; <see cref="DefaultProxyCredentials"/> are for the
-    /// system's alone.</summary>
+    /// <summary>(C5) Whether a program chose <see cref="Proxy"/> itself, null included.</summary>
     internal bool ProxyIsSet => _proxyIsSet;
 
     /// <summary>
-    /// (C5) What answers the system's proxy when it asks who is there (407), where <see cref="Proxy"/> was left alone and the system's
-    /// settings name no user. A proxy set there brings its own (<see cref="IWebProxy.Credentials"/>), and these are not used.
+    /// (C5) What answers a proxy that asks who is there (407, or a SOCKS server's user name and password) and has no credentials of its own
+    /// (<see cref="IWebProxy.Credentials"/> null): the system's, whose settings seldom name a user, and one set as <see cref="Proxy"/> without any, as in .NET's
+    /// handler. Null, the default: nothing answers it.
     /// </summary>
+    /// <remarks>Read once, with the proxy's own, at the handler's first request.</remarks>
     public ICredentials? DefaultProxyCredentials { get; set; }
 
     /// <summary>(C3c) A keep-alive ping's window checked as .NET's handler checks its own - at least one second, or
@@ -617,7 +634,7 @@ public enum HttpAsmClientEngine
     /// <summary>
     /// The library's blocking HTTP/1.1 client, one per connection, each request's whole exchange one call on a .NET
     /// thread-pool thread: the cheapest when a process sends one request at a time - in C0, 1.33 times less CPU a
-    /// request than SocketsHttpHandler. HTTP/1.1 only, in the clear or over TLS; HTTP/2 and HTTP/3 are
+    /// request than SocketsHttpHandler. HTTP/1.1 only, in the clear or over TLS; HTTP/2 and HTTP/3, and (C5) the way through a proxy, are
     /// <see cref="Workers"/>' alone.
     /// </summary>
     /// <remarks>Footgun: every request in flight holds a thread-pool thread for its whole exchange, and the pool adds

@@ -43,7 +43,7 @@ internal unsafe struct HttpAsmRequest
 {
     /// <summary>The method's octets.</summary>
     public byte* Method;
-    /// <summary>The request-target (HTTP/1.1's origin form for the clients here).</summary>
+    /// <summary>The request-target: HTTP/1.1's origin form, or (C5) for a proxy a whole URI.</summary>
     public byte* Target;
     /// <summary>The authority, written as the Host field; null for none.</summary>
     public byte* Authority;
@@ -71,7 +71,7 @@ internal unsafe struct HttpAsmRequest
     public ushort MethodId;
     /// <summary>11.</summary>
     public byte Version;
-    /// <summary>HTTPASM_TARGET_ORIGIN.</summary>
+    /// <summary><see cref="Native.TargetOrigin"/>, or (C5) <see cref="Native.TargetAbsolute"/>.</summary>
     public byte TargetForm;
     /// <summary>Zero.</summary>
     public ushort Error;
@@ -130,10 +130,12 @@ internal unsafe struct HttpAsmResponseHead
     public ushort Error;
     /// <summary>Zero.</summary>
     public ushort Reserved1;
-    /// <summary>(C5) An upstream's answer to a request with <see cref="Native.RequestPin"/>: the connection it came over, pinned, which waits for the
-    /// request that names it once this answer is whole; 0: none waits.</summary>
+    /// <summary>(C5) A number whose meaning the callback says. An upstream's answer to a request with <see cref="Native.RequestPin"/>: the connection it
+    /// came over, pinned, which waits for the request that names it once this answer is whole; 0: none waits. In on_tunnel: the question
+    /// whose CONNECT this answers.</summary>
     public ulong Connection;
-    /// <summary>(C5) The library's own (<see cref="Native.UpstreamEndPoint"/> reads it).</summary>
+    /// <summary>(C5) The library's own, zero to everyone else: what <see cref="Native.UpstreamEndPoint"/> finds the answer's connection
+    /// by, valid during the callback alone.</summary>
     public ulong Library;
 }
 
@@ -370,9 +372,9 @@ internal unsafe struct HttpAsmUpstreamOptions
     public nint OnAlternative;
     /// <summary>(C4c) <see cref="OnAlternative"/>'s first argument; null with it.</summary>
     public nint AlternativeContext;
-    /// <summary>(C5) const httpasm_upstream_proxy *: how members that are proxies lead to the origin; null: they are the origin, as
-    /// every one is until the handler takes a proxy.</summary>
-    public nint Proxy;
+    /// <summary>(C5) How members that are proxies lead to the origin; null: they are the origin. Copied by create with what its pointers name,
+    /// but for its two TLS pointers.</summary>
+    public HttpAsmUpstreamProxy* Proxy;
 }
 
 /// <summary>
@@ -1038,6 +1040,7 @@ internal static unsafe partial class Native
         Check(StructAddress, sizeof(HttpAsmAddress), nameof(HttpAsmAddress));
         Check(StructUpstreamMember, sizeof(HttpAsmUpstreamMember), nameof(HttpAsmUpstreamMember));
         Check(StructUpstreamOptions, sizeof(HttpAsmUpstreamOptions), nameof(HttpAsmUpstreamOptions));
+        Check(StructUpstreamProxy, sizeof(HttpAsmUpstreamProxy), nameof(HttpAsmUpstreamProxy));
         Check(StructTlsClientConfig, sizeof(HttpAsmTlsClientConfig), nameof(HttpAsmTlsClientConfig));
         Check(StructTlsClientOptions, sizeof(HttpAsmTlsClientOptions), nameof(HttpAsmTlsClientOptions));
         Check(StructQuicConfig, sizeof(HttpAsmQuicConfig), nameof(HttpAsmQuicConfig));

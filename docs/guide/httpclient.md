@@ -7,9 +7,9 @@ as it is.
 > [!NOTE]
 > **Its phases so far.** HTTP/1.1 in the clear and over TLS 1.3 or 1.2, HTTP/2, and HTTP/3 over https, for the requests
 > that ask for them (below), to IPv4 and IPv6 addresses and to names that resolve to one (a name's IPv4 address first when
-> it has both); response bodies streamed as the caller reads them and decompressed on the way, request bodies sent whole or
-> streamed as they are written, connections pooled per origin; redirects followed, cookies kept and sent, a server that
-> asks who is there answered. Proxies come next: until then `Proxy` is not looked at, and every request goes to its origin directly. Linux x64
+> it has both), directly or through HTTP and SOCKS proxies; response bodies streamed as the caller reads them and decompressed on
+> the way, request bodies sent whole or streamed as they are written, connections pooled per origin; redirects followed, cookies
+> kept and sent, a server or a proxy that asks who is there answered. Linux x64
 > only: elsewhere the first request throws `PlatformNotSupportedException`, and building the handler still works
 > everywhere.
 
@@ -162,6 +162,71 @@ today (RFC 9325): key exchange by ECDHE, AES-GCM or ChaCha20-Poly1305, and the e
 nothing newer than CBC suites, or whose TLS library does not know the extended master secret (OpenSSL's does since 1.1.0, of
 August 2016), ends in `handshake_failure`, where .NET's handler goes by the system's OpenSSL and connects. No option changes that:
 [TLS 1.2](../architecture/tls/tls12.md) has the rules, each with its document.
+
+## Proxies
+
+```csharp
+var options = new HttpAsmClientOptions
+{
+    Proxy = new WebProxy("socks5://proxy.example.com:1080") { Credentials = new NetworkCredential("user", "password") },
+};
+using var client = new HttpClient(new HttpAsmHandler(options));
+```
+
+While nobody sets `Proxy`, the machine's settings decide, as for .NET's handler: `HttpClient.DefaultProxy`, which reads the
+`http_proxy`, `https_proxy`, `all_proxy` and `no_proxy` variables. `Proxy = null` goes to every server directly, whatever they
+say. An `IWebProxy` of your own is asked for every request: `IsBypassed`, then `GetProxy`.
+
+The address says how the proxy is spoken to:
+
+| The proxy | An `http` request | An `https` request |
+|---|---|---|
+| `http://`, `https://` | The proxy reads it and sends it on | Goes through a tunnel (CONNECT), with the server's own TLS inside it |
+| `socks5://`, `socks4a://` | Goes through a tunnel | The same |
+| `socks4://` | Goes through a tunnel, to an IPv4 address | The same |
+
+- **An `https://` proxy is spoken to over TLS,** and its certificate is judged as a server's is: by the system's roots or by
+  `TrustedRoots`, for the name in its address.
+- **The proxy looks the server's name up,** and this machine need not know it. A `socks4://` proxy can only be told an
+  address, so there the name is looked up here.
+- **HTTP versions.** HTTP/2 goes through a tunnel as it goes without a proxy. HTTP/3 goes through none, for it runs over UDP: a
+  request that may go lower does, at once, and one that may not fails (`VersionNegotiationError`).
+- **Connections.** All `http` servers behind an HTTP proxy share the connections to it, and `MaxConnectionsPerOrigin` counts
+  these together. A tunnel leads to one server, and its connections are counted for that one.
+- **`ConnectTimeout` covers the whole way:** the proxy, the tunnel, the server's TLS handshake.
+- **Credentials** are the proxy's own (`IWebProxy.Credentials`), or `DefaultProxyCredentials` where it has none. A SOCKS 5
+  proxy is told the name and the password if it wants them, a SOCKS 4 one the name. They are asked for with every request, so a
+  new password is used from the next one on.
+- **An HTTP proxy that wants to know who asks (407)** is answered with Negotiate, NTLM, Digest or Basic, the strongest of those it
+  offers that there are credentials for. They are looked up by the proxy's address, never by the server's. What it took once goes
+  with every later request and every later tunnel. A second refusal stands: it is the answer of a request that the proxy reads,
+  and the end of a tunnel. A request that the proxy reads is sent again with its content, so one whose content can be read
+  only once fails there unless the proxy took the credentials before, or the request has `ExpectContinue`. Set that for a
+  content of more than 64 KiB too, where it may be the first thing such a proxy sees: squid stops reading a content that it
+  refused there, and the request would wait until its timeout.
+- **When the way fails,** the exception says so as .NET's handler does. A proxy that would not open the tunnel is a
+  `ProxyTunnelError`, with its status in `StatusCode`; one that was not found, not reached or not trusted a
+  `NameResolutionError`, a `ConnectionError` or a `SecureConnectionError`. The message names the proxy. Such a request can
+  safely go again, whatever its method. What a proxy that reads the requests says for itself, a 502 say, is an answer like any
+  other.
+- **The `Blocking` engine goes through no proxy.** It refuses a request that has one before it (`NotSupportedException`): it does
+  not go around it.
+
+### Where the way through a proxy differs from .NET's handler
+
+| | `SocketsHttpHandler` (.NET 10) | `HttpAsmHandler`, and why | For the other way |
+|---|---|---|---|
+| HTTP/2 in the clear behind an HTTP proxy | Fails (`VersionNegotiationError`) | Goes through a tunnel, which carries anything. gRPC in the clear works | Allow a lower version |
+| A SOCKS address without a port | Fails (`ArgumentOutOfRangeException`) | Means 1080, SOCKS' own | Name the port |
+| SOCKS credentials that change | Are asked for at each new connection. The open ones go on as the old user's | Are asked for with every request, and a connection opened for one user never carries another's | - |
+| SOCKS credentials with neither a name nor a password | Are offered | Are none, for SOCKS has no empty name | - |
+| A 2xx to CONNECT that is not 200 | Is a refusal | Opens the tunnel (RFC 9110 9.3.6) | - |
+| A proxy that closes in place of answering a CONNECT | Is asked sixteen times | Is asked once: that was its answer | Send the request again |
+| The `User-Agent` in a CONNECT | Is the last request's, whatever server that went to | Is the first one's to this server | - |
+| A proxy that took the credentials before | Is asked without them again, and refuses each request and each new tunnel once | Gets them at once | - |
+| The proxy and the server both ask | What the proxy was told goes twice. One that counts (Digest) refuses the second | Each is told what is theirs, once | - |
+| A server that asks in NTLM, whose name only the proxy knows | Fails (`SocketException`) | Is named as the URI names it | Set the `Host` header |
+| A connect whose only request was cancelled | Goes on for five seconds | Ends at once | - |
 
 ## Response bodies
 
@@ -419,6 +484,8 @@ A server's cookies are read otherwise in places, by the RFC or as browsers read 
 | `Decompression` | gzip, deflate, br and zstd, by the handler's own rule ([Content codings](#content-codings)) | `AutomaticDecompression` (`None`) |
 | `Credentials` | none: a 401 is the response ([Credentials](#credentials)) | `Credentials` |
 | `PreAuthenticate` | false: Basic and Digest wait to be asked, each time | `PreAuthenticate` (Basic alone) |
+| `Proxy` | the machine's settings ([Proxies](#proxies)); null goes directly | `Proxy` and `UseProxy` |
+| `DefaultProxyCredentials` | none | `DefaultProxyCredentials` |
 | `MaxConnectionsPerOrigin` | unlimited | `MaxConnectionsPerServer` |
 | `ConnectTimeout` | infinite (the caller's timeout bounds it) | `ConnectTimeout` |
 | `IdleTimeout` | one minute | `PooledConnectionIdleTimeout` |
@@ -474,6 +541,7 @@ exception's message names the library's own code.
 | The name does not resolve | `HttpRequestException`: `NameResolutionError` | `SocketException` |
 | Nothing listens there, no route leads there | `HttpRequestException`: `ConnectionError` | `SocketException` |
 | `ConnectTimeout` passed | `TaskCanceledException` | `TimeoutException` |
+| A proxy opened no tunnel ([Proxies](#proxies)) | `HttpRequestException`: `ProxyTunnelError`, an HTTP proxy's status in `StatusCode` | `IOException` of a SOCKS one, else - |
 | The TLS handshake failed: the certificate, the alert, a server that closed in it | `HttpRequestException`: `SecureConnectionError` | `AuthenticationException` |
 | The connection ended before the answer did | `HttpRequestException`: `ResponseEnded` | `HttpIOException` |
 | What came is no HTTP | `HttpRequestException`: `InvalidResponse` | `HttpIOException` |
@@ -489,6 +557,14 @@ A response's stream throws the `HttpIOException` itself, with the same kind.
 - **`TrustedRoots` replaces the system's roots**: a handler trusting a private root fails every public site
   (`unknown_ca`). Use one handler per trust.
 - **`Blocking` with many requests waiting** starves (above).
+- **A machine's `http_proxy` holds for this handler too.** A program that says nothing of proxies sends its `http` requests to
+  whoever that variable names, to read and to change. Set `Proxy = null` where nothing may stand between.
+- **An `IWebProxy` that throws means no proxy,** as for .NET's handler: the request goes to the server directly. Where nothing may
+  go around the proxy, catch what can fail inside it, and return the proxy's address all the same.
+- **A user and a password in a proxy's address are not read** (`new WebProxy("socks5://user:password@...")`): set `Credentials`. The
+  machine's variables may hold them.
+- **`TrustedRoots` judges an `https://` proxy too.** A handler that trusts the servers' private root alone refuses a proxy with a
+  public certificate.
 - **A response never disposed holds its connection**, or its stream over HTTP/2 and HTTP/3: its body's rest waits unread, and
   the next request may wait for its place. The garbage collector gives it back once nothing of the response can be reached, as with
   .NET's own handler - but it runs when memory asks for it, not when connections run out. Dispose every response - a `using` - or read its
