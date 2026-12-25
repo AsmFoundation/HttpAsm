@@ -31,7 +31,7 @@ the same code serves the library's own loops, a host's loop and a test that hand
 | `tls/` | TLS 1.3 and 1.2: the record layers, the key schedules, the engines both ways, extensions, ECH, compression, delegated credentials, tickets and the replay filter, QUIC's mode |
 | `asn1/` | ASN.1, DER and PEM, keys, X.509 and its extensions, names, signatures, CRLs, OCSP, trust and CRL stores, path building and validation, service identity, Certificate Transparency, PKCS #12 and PKCS #7 |
 | `crypto/` | Hashes, MACs and KDFs, AES, GCM and CBC, ChaCha20-Poly1305, the curves, RSA, ML-KEM, HPKE, the legacy ciphers |
-| `compress/` | DEFLATE and zlib, Brotli, Zstandard, and their checksums |
+| `compress/` | DEFLATE and zlib, Brotli, Zstandard, the content codings' decoder, and their checksums |
 | `cpu/` | The CPU detection behind every tier |
 
 ## The library

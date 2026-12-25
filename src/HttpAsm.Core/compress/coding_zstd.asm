@@ -1037,7 +1037,7 @@ ha_coding_zstd:
     cmp     rcx, [rsp + cf.in_end]
     jbe     .data_there                     ; in the input, with as many octets behind it as the readers look ahead
 .data_gather:
-    lea     r8d, [rdx + CDZ_PEEK + 63]
+    lea     r8d, [rdx + CDZ_PEEK + 63]      ; (the readers look so far past its end, and use nothing of what lies there)
     and     r8d, -64
     cmp     r8d, [r13 + cdz.scratch_size]
     ja      .scratch_wanted
@@ -1726,6 +1726,8 @@ ha_coding_zstd:
     call    .stream_loaded
     jc      .streams_slow
 .one_turns:
+    ; as many turns as it has 8 octets, and no more than its literals allow. For a valid stream the octets decide, as a literal
+    ; takes 11 bits of them at the most; one with more bits than its literals take is refused in the end, having written none past them
     mov     rax, [rsp + 8 + cfz.stream_at]
     sub     rax, [rsp + 8 + cfz.stream_start]
     shr     rax, 3
@@ -1879,7 +1881,7 @@ ha_coding_zstd:
     shr     ecx, 1
     add     rcx, r14
     cmp     rcx, r15
-    jae     .tree_bad                       ; (none, or no octet left for the streams)
+    jae     .tree_bad                       ; (none, or no octet left for the streams, which would find that as well)
     xor     ecx, ecx
     lea     rdx, [r13 + cdz.weights]
 .tree_direct:
@@ -2294,7 +2296,7 @@ ha_coding_zstd:
     shr     r9d, 3
     add     r14, r9
     cmp     r14, rbx
-    ja      .counts_bad
+    ja      .counts_bad                     ; (or else what comes next would find no octet left)
     mov     eax, r12d
     mov     ecx, edi
     clc
