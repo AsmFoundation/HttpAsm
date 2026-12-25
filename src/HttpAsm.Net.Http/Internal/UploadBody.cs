@@ -42,6 +42,11 @@ namespace HttpAsm.Net.Http.Internal;
 /// worker to come round: on a busy machine for its turn on a processor, for every four octets of one of .NET's own stress program's contents.
 /// </para>
 /// <para>
+/// (C5) What it holds of the heap goes by what is on its way. A content that waits holds nothing: its piece leaves <see cref="Patience"/> ms after its first octet and goes back to the engine. One that writes a little at a time holds a small piece
+/// (<see cref="FirstPieceSize"/>), however much it wrote in all; until 2026-12-26 whatever came behind the first 64 KiB took a piece of 1 MiB, an octet as well, and a gateway with some hundred slow uploads held one for each. One whose server reads slowly holds
+/// its window, 4 MiB; so of large pieces there are only so many in the process (<see cref="UploadPiece.LargeMost"/>), and an upload that finds none goes on in small ones: a quarter of a megabyte, in more hand-offs.
+/// </para>
+/// <para>
 /// Threads: the content writes from its own (one writer at a time, as for any stream, and (C5) held to it: <see cref="OneWriter"/>); the worker gives pieces back on
 /// its thread (<see cref="Returned"/>) and ends the upload with the request's final status (<see cref="End"/>). The gate
 /// serializes the sends with that end - no piece is sent after the upload's final status, the library's rule - and a
@@ -82,6 +87,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// pass one (<see cref="Grow"/>; from then on the upload takes large pieces at once): a small body holds 64 KiB,
     /// not 1 MiB, while it is on its way - worker1's run c2g (2026-12-18) had 32 small uploads at once each hold a
     /// 1 MiB piece, and the pool churned. A body that ends inside its piece is still posted whole, grown or not.
+    /// (C5) They are small again behind one that left with no more in it than this (<see cref="Lend"/>).
     /// </summary>
     internal const int FirstPieceSize = 64 * 1024;
 
@@ -171,8 +177,8 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// length (<see cref="LendDirectAsync"/>) - so the content's end lends none (the writer's alone).</summary>
     private bool _lastLent;
 
-    /// <summary>This upload outgrew small pieces - a write did not fit one - so its next pieces are large at once (the
-    /// writer's alone).</summary>
+    /// <summary>The piece before left with more octets than a small one holds, so the next one is large at once, without a small one whose octets would be copied (the
+    /// writer's alone). (C5) Set as each piece leaves (<see cref="Lend"/>); until 2026-12-26 for good, once a write did not fit a small one.</summary>
     private bool _grown;
 
     /// <summary>A first write posted as the whole body (<see cref="LendWholeAsync"/>): completed with head()'s status
@@ -687,7 +693,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     }
 
     /// <summary>Copies what fits of the octets into the piece being filled, which is lent once full - a small piece
-    /// they would fill or pass grows first (<see cref="Grow"/>), so a small piece is never lent for being full.</summary>
+    /// they would fill or pass grows first (<see cref="Grow"/>), so a small piece is lent for being full only where (C5) there is no large one for it.</summary>
     /// <param name="octets">The octets (not empty); a piece is being filled.</param>
     /// <returns>How many were taken.</returns>
     /// <exception cref="HttpRequestException">They pass the declared length (nothing taken).</exception>
@@ -712,25 +718,25 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     }
 
     /// <summary>
-    /// Swaps the small piece being filled for a large one, its octets copied over (64 KiB at most, once an upload): the
-    /// same slot of the window, the small piece back to its pool. From then on the upload takes large pieces at once.
+    /// Swaps the small piece being filled for a large one, its octets copied over (64 KiB at most): the
+    /// same slot of the window, the small piece back to its pool. (C5) The pieces behind it are large at once for as long as they leave with more in them than a small one holds (<see cref="Lend"/>).
     /// </summary>
     /// <param name="small">The piece being filled (<see cref="_current"/>), small and never lent.</param>
-    /// <returns>The large piece, now <see cref="_current"/>.</returns>
+    /// <returns>The large piece, now <see cref="_current"/>; or (C5) the small one, where the process has as many large ones as it may.</returns>
     private UploadPiece Grow(UploadPiece small)
     {
-        var large = engine.RentPiece(large: true);
+        if (engine.RentLargePiece() is not { } large)
+            return small;
         small.Buffer.AsSpan(0, small.Filled).CopyTo(large.Buffer);
         large.Filled = small.Filled;
         engine.ReturnPiece(small);
         _current = large;
-        _grown = true;
         return large;
     }
 
     /// <summary>Waits for room in the window, then takes a piece.</summary>
     /// <param name="token">Cancels the wait.</param>
-    /// <param name="large">A large piece (<see cref="PieceSize"/>), or a small one (<see cref="FirstPieceSize"/>:
+    /// <param name="large">A large piece (<see cref="PieceSize"/>), if (C5) there is one, or a small one (<see cref="FirstPieceSize"/>:
     /// also for a piece whose buffer goes unused - a direct lend's, an empty last one).</param>
     /// <returns>An empty piece, its slot taken.</returns>
     /// <exception cref="OperationCanceledException">The request ended (the slot given back), by a cancel or its answer's end (<see cref="Over"/>).</exception>
@@ -751,7 +757,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
 
     /// <summary>A piece from the engine's pool for a slot already taken - unless the upload ended, which gives the slot
     /// back and refuses.</summary>
-    /// <param name="large">A large piece, or a small one.</param>
+    /// <param name="large">A large piece, if (C5) there is one, or a small one.</param>
     /// <returns>An empty piece.</returns>
     /// <exception cref="OperationCanceledException">The request ended, by a cancel or its answer's end (<see cref="Over"/>).</exception>
     /// <exception cref="IOException">The request ended, by a failure.</exception>
@@ -777,6 +783,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     {
         var piece = _current!;
         _current = null;
+        _grown = piece.Filled > FirstPieceSize;                             // (C5: a flush, or Patience, sent this one with little in it: the next one will hardly have more)
         int refused;
         lock (_gate)
         {
@@ -1141,8 +1148,44 @@ internal sealed unsafe class UploadPiece(int size) : IDisposable
     /// <summary>The octets, pinned for the piece's life.</summary>
     internal byte[] Buffer { get; } = GC.AllocateUninitializedArray<byte>(size, pinned: true);
 
+    /// <summary>(C5) The large pieces that this process has, in uploads' hands and kept for the next ones, whichever handler's.</summary>
+    private static int s_large;
+
+    /// <summary>(C5) Whether this one is among <see cref="s_large"/>.</summary>
+    private bool _counted;
+
+    /// <summary>
+    /// (C5) How many large pieces a process has at the most: an eighth of the memory that the collector may use - three quarters of a container's, or all of a machine's -, and 256 MiB. An upload has four of them only while its server takes octets more slowly than the
+    /// content writes them. Where more than some sixty such uploads go on at once, each has so small a share of the network that small pieces keep it busy.
+    /// </summary>
+    internal static readonly int LargeMost = (int)Math.Clamp(GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / 8 / UploadBody.PieceSize, UploadBody.Window, 256);
+
+    /// <summary>(C5) <see cref="s_large"/>, for tests.</summary>
+    internal static int LargeNow => Volatile.Read(ref s_large);
+
     /// <summary>A small piece (<see cref="UploadBody.FirstPieceSize"/>): an upload's first, grown before it fills.</summary>
     internal bool Small => Buffer.Length < UploadBody.PieceSize;
+
+    /// <summary>(C5) A new large piece, unless the process has <see cref="LargeMost"/> of them.</summary>
+    /// <returns>It, or null.</returns>
+    /// <exception cref="OutOfMemoryException">There is no memory for it.</exception>
+    internal static UploadPiece? TryLarge()
+    {
+        if (Interlocked.Increment(ref s_large) <= LargeMost)
+        {
+            try
+            {
+                return new UploadPiece(UploadBody.PieceSize) { _counted = true };
+            }
+            catch
+            {
+                Interlocked.Decrement(ref s_large);                         // (what was made of it is no piece, and the finalizer finds it not counted)
+                throw;
+            }
+        }
+        Interlocked.Decrement(ref s_large);
+        return null;
+    }
 
     /// <summary>Octets written into <see cref="Buffer"/> so far.</summary>
     internal int Filled { get; set; }
@@ -1172,6 +1215,10 @@ internal sealed unsafe class UploadPiece(int size) : IDisposable
     private void Free()
     {
         if (Interlocked.Exchange(ref _native, 0) is var native and not 0)
+        {
             NativeMemory.Free((void*)native);
+            if (_counted)
+                Interlocked.Decrement(ref s_large);                         // (its octets go with the next collection)
+        }
     }
 }

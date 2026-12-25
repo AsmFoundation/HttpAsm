@@ -995,19 +995,31 @@ internal sealed partial class WorkersEngine : IClientEngine
 
     /// <summary>(C2's uploads) A piece for an upload's writer: a kept one of the size asked, or a new one (a pinned
     /// buffer and its native piece).</summary>
-    /// <param name="large">A large piece (<see cref="UploadBody.PieceSize"/>), or a small one
+    /// <param name="large">A large piece (<see cref="UploadBody.PieceSize"/>), if (C5) there is one (<see cref="RentLargePiece"/>), or a small one
     /// (<see cref="UploadBody.FirstPieceSize"/>).</param>
     /// <returns>An empty piece.</returns>
     internal UploadPiece RentPiece(bool large)
     {
-        var pool = large ? _pieces : _smallPieces;
-        if (pool.TryDequeue(out var kept))
-        {
-            Interlocked.Decrement(ref large ? ref _pieceCount : ref _smallPieceCount);
-            kept.Filled = 0;
-            return kept;
-        }
-        return new UploadPiece(large ? UploadBody.PieceSize : UploadBody.FirstPieceSize);
+        if (large && RentLargePiece() is { } piece)
+            return piece;
+        return Kept(_smallPieces, ref _smallPieceCount) ?? new UploadPiece(UploadBody.FirstPieceSize);
+    }
+
+    /// <summary>(C5) A large piece for an upload's writer, a kept one or a new one, unless this process has as many as it may (<see cref="UploadPiece.LargeMost"/>): whoever gets none goes on with a small one.</summary>
+    /// <returns>An empty piece, or null.</returns>
+    internal UploadPiece? RentLargePiece() => Kept(_pieces, ref _pieceCount) ?? UploadPiece.TryLarge();
+
+    /// <summary>A piece that an upload gave back (<see cref="ReturnPiece"/>).</summary>
+    /// <param name="pool">Its size's pool.</param>
+    /// <param name="count">The pieces in it.</param>
+    /// <returns>It, empty; or null when there is none.</returns>
+    private static UploadPiece? Kept(ConcurrentQueue<UploadPiece> pool, ref int count)
+    {
+        if (!pool.TryDequeue(out var kept))
+            return null;
+        Interlocked.Decrement(ref count);
+        kept.Filled = 0;
+        return kept;
     }
 
     /// <summary>(C2's uploads) A piece back from an upload (given back by on_sent, or never lent): kept in its size's
