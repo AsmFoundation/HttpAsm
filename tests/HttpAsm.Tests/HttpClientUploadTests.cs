@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Net.Security;
@@ -496,9 +497,10 @@ public sealed class HttpClientUploadTests
         });
         using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1, Engine = engine }));
         int refused = 0;
-        for (int round = 0; refused == 0 || round < 4; round++)             // (two writes met in the first round of each run on the lab, hundreds of times)
+        var clock = Stopwatch.StartNew();
+        for (int round = 0; refused == 0 || round < 4; round++)             // (two writes met in the first round of each run on the lab, hundreds of times; on CI's runner fifty rounds went by once, in no time)
         {
-            Assert.True(round < 50, "no two writes ever met");
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(30), "no two writes ever met");
             var content = new CrossingContent(150, round);
             using (HttpResponseMessage response = await client.PostAsync($"http://127.0.0.1:{upstream.Port}/", content, TestContext.Current.CancellationToken))
             {

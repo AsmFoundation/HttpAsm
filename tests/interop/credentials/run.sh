@@ -203,11 +203,12 @@ server.max-keep-alive-requests = 65535
 # (each page an alias of its own: what follows an alias is appended to the file it names)
 alias.url = ( "/basic" => "$d/echo.sh", "/digest" => "$d/echo.sh", "/sha256" => "$d/echo.sh" )
 cgi.assign = ( "echo.sh" => "" )
+# (no nonce_secret: with one, 1.4.74, which Ubuntu 24.04 and CI's runner have, refuses every nonce that it made itself - curl's answers too, 60 of 60 on 2026-12-25; 1.4.79, Debian 13's, does not)
 auth.backend = "plain"
 auth.backend.plain.userfile = "$d/plain"
 auth.require = (
   "/basic" => ( "method" => "basic", "realm" => "r", "require" => "valid-user" ),
-  "/digest" => ( "method" => "digest", "realm" => "r", "require" => "valid-user", "nonce_secret" => "made up" ),
+  "/digest" => ( "method" => "digest", "realm" => "r", "require" => "valid-user" ),
   "/sha256" => ( "method" => "digest", "realm" => "r", "require" => "valid-user", "algorithm" => "SHA-256" )
 )
 END

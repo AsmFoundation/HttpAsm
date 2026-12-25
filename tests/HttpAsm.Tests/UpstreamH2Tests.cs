@@ -2548,6 +2548,7 @@ public sealed unsafe class UpstreamH2Tests
         {
             StreamCall[] calls = [.. Enumerable.Range(0, Count).Select(i => streams.Post(upstream, $"/s/{i}", pull: true))];
             int[] statuses = new int[Count];
+            bool over = false;
             var failures = new ConcurrentQueue<Exception>();
             Thread[] readers = [.. calls.Select((call, i) => new Thread(() =>
             {
@@ -2555,7 +2556,7 @@ public sealed unsafe class UpstreamH2Tests
                 {
                     call.WaitHead();
                     int status = 0;
-                    while (status == 0)
+                    while (status == 0 && !Volatile.Read(ref over))
                     {
                         (_, status) = call.Read(1000 + i * 500);
                         Thread.Sleep(1);                            // a slow reader (pacing whatever its length: no Pause)
@@ -2573,11 +2574,7 @@ public sealed unsafe class UpstreamH2Tests
                 reader.Start();
             }
 
-            foreach (Thread reader in readers)
-            {
-                Assert.True(reader.Join(60_000), "a reader never finished");
-            }
-
+            UpstreamPinTests.AwaitAll(readers, ref over, "the readers took too long");
             Assert.Empty(failures);
             for (int i = 0; i < Count; i++)
             {

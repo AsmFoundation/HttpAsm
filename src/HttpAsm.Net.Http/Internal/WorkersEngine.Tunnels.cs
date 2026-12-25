@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Net.Http;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -15,6 +16,9 @@ internal sealed partial class WorkersEngine
 {
     /// <summary>The most octets that a tunnel's texts have each: the origin's host, a SOCKS user's name and password.</summary>
     internal const int TunnelTextMost = 255;
+
+    /// <summary>What a field's value may be made of that is US-ASCII, as the library judges it (RFC 9110 5.5).</summary>
+    private static readonly SearchValues<char> s_inValue = SearchValues.Create([.. Enumerable.Range(' ', '~' - ' ' + 1).Select(c => (char)c), '\t']);
 
     /// <summary>Cancelled once every worker has ended (<see cref="End"/>), and not when the handler is disposed, whose requests go on and may need another tunnel: a program's credentials that still think about an answer then do so for nobody. Never
     /// disposed, for they may still hold its token.</summary>
@@ -84,7 +88,7 @@ internal sealed partial class WorkersEngine
         }
     }
 
-    /// <summary>A request's User-Agent for a CONNECT.</summary>
+    /// <summary>A request's User-Agent for a CONNECT: as the request's own field goes out, without the blanks around it (RequestScratch).</summary>
     /// <param name="request">The request.</param>
     /// <returns>Its octets, without the blanks around them, as the request itself has it (<see cref="RequestScratch"/>); null for a request without one, or with one that no request may have: that request is refused for it at its post,
     /// in words of its own, and its upstream then stands without.</returns>
@@ -92,8 +96,9 @@ internal sealed partial class WorkersEngine
     {
         if (!request.Headers.NonValidated.TryGetValues("User-Agent", out var values))
             return null;
-        var agent = values.ToString().Trim([' ', '\t']);
-        return agent.Length > 0 && !agent.AsSpan().ContainsAnyExceptInRange(' ', '~') ? Encoding.ASCII.GetBytes(agent) : null;
+        var agent = values.ToString().AsSpan().Trim(" \t");
+        // (a tab may stand inside a value, and is the one control character that may)
+        return agent.Length > 0 && agent.IndexOfAnyExcept(s_inValue) < 0 ? Encoding.ASCII.GetBytes(agent.ToString()) : null;
     }
 
     /// <summary>This engine as a callback's context, made at its first use: weak, so that a handler its owner forgot is not kept alive by it.</summary>

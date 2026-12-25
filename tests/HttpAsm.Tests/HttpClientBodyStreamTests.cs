@@ -101,9 +101,22 @@ public sealed class HttpClientBodyStreamTests
         using HttpResponseMessage response = await client.GetAsync($"http://127.0.0.1:{origin.Port}/", HttpCompletionOption.ResponseHeadersRead, Ends);
         await using Stream stream = await response.Content.ReadAsStreamAsync(Ends);
 
+        // (.NET's sockets may answer such a read for the event of octets that were read before it began, which a loop of a program's takes in its stride: it is asked once more then. CI, 2026-12-25.)
+        async Task<Task<int>> AskAsync()
+        {
+            Task<int> asked = Empty(stream, sync);
+            await Task.Delay(100, Ends);
+            if (which == SideBySideHandler.DotNet && asked.IsCompleted)
+            {
+                asked = Empty(stream, sync);
+                await Task.Delay(100, Ends);
+            }
+
+            return asked;
+        }
+
         // Nothing came yet: the read waits, and says 0 once something did.
-        Task<int> waits = Empty(stream, sync);
-        await Task.Delay(100, Ends);
+        Task<int> waits = await AskAsync();
         Assert.False(waits.IsCompleted, "nothing came, and the read was answered");
         word.Release();
         Assert.Equal(0, await waits.WaitAsync(TimeSpan.FromSeconds(20), Ends));
@@ -116,8 +129,7 @@ public sealed class HttpClientBodyStreamTests
         Assert.Equal("first, ", Encoding.ASCII.GetString(octets));
 
         // All of what came was read: it waits again.
-        waits = Empty(stream, sync);
-        await Task.Delay(100, Ends);
+        waits = await AskAsync();
         Assert.False(waits.IsCompleted, "everything that came was read, and the read was answered");
         word.Release();
         Assert.Equal(0, await waits.WaitAsync(TimeSpan.FromSeconds(20), Ends));

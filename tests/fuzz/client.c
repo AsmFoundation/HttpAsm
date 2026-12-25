@@ -310,7 +310,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 #endif
     if (r == 0) {
         FUZZ_CHECK(valid, "the client took an answer the parsers find incomplete or invalid");
-        FUZZ_CHECK(resp.head.status == h.status && resp.head.field_count == h.field_count && resp.head.flags == h.flags,
+        /* (M5's client, C5) A server that keeps a connection for one second ("Keep-Alive: timeout=1") leaves none for another request: the
+         * client takes KEEP_ALIVE from its answer, which the parser told. (Not where octets behind the answer ended the connection first.) */
+        uint32_t either = h.idle_seconds == 1 ? HTTPASM_RESPONSE_HEAD_KEEP_ALIVE : 0;
+        FUZZ_CHECK(resp.head.status == h.status && resp.head.field_count == h.field_count && (resp.head.flags | either) == (h.flags | either),
                    "status %u/%u, fields %u/%u, flags 0x%x/0x%x (client/parsers)", resp.head.status, h.status, resp.head.field_count,
                    h.field_count, resp.head.flags, h.flags);
         for (uint32_t i = 0; i < h.field_count; i++)

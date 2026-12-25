@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 
@@ -265,6 +266,36 @@ public sealed unsafe partial class UpstreamH3Tests
             Assert.Equal(["1 GET /first", "early 2 GET /one"], one.Requests());
             Assert.Equal(["1 GET /first", "early 2 GET /two", "early 2 GET /three"], other.Requests());
         }, Early), Early);
+    }
+
+    /// <summary>
+    /// (C5) A dial that offers a session, with requests in its early data, meets silence, and the request that began it is cancelled: it is given up five seconds later as any other (<see cref="GivesUpADialItsFirstRequestLeft"/>), and its
+    /// session is forgotten, for that may be what the server is silent about. What went early beside it goes again, over a dial that offers none.
+    /// </summary>
+    [Fact]
+    public void ForgetsTheSessionOfADialItsFirstRequestLeft()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new EarlyOrigin();
+        Against(origin.Origin, upstream =>
+        {
+            using var engine = new H2Engine();
+            First(origin, engine, upstream);
+            origin.Origin.Asleep = true;
+            H2Call first = engine.Send(upstream, "GET", "/left"), second = engine.Send(upstream, "GET", "/stays");
+            Pause.AtLeast(50);
+            var clock = Stopwatch.StartNew();
+            Assert.Equal(0, engine.Cancel(first));
+            first.Wait();
+            Assert.Equal(Ecanceled, first.Error);
+            Pause.AtLeast(5_500);
+            Assert.Equal(-1, second.Status);
+            origin.Origin.Asleep = false;                               // (it hears the two dials in one go: the one that was given up, and the next)
+            second.Wait();
+            Assert.Equal((0, "3 /stays"), (second.Error, second.BodyText));
+            Assert.False(Resumed(origin.Origin, 3));
+            Assert.InRange(clock.ElapsedMilliseconds, 5_500, 25_000);
+        }, o => Early(o) with { ConnectTimeoutMs = 60_000 });
     }
 
     /// <summary>Without the flag, and with it on a session whose tickets allow none, nothing goes early: the connection resumes all the

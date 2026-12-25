@@ -109,7 +109,7 @@ public sealed class HttpClientConversationTests
     }
 
     /// <summary>A content that waits for something of its own - its source, a message to come - hears by the token it was given that its request is over, answered to its end or given up. It would write into nothing next, and until then nobody else would
-    /// tell it: until 2026-12-25 ours let it wait.</summary>
+    /// tell it: until 2026-12-25 ours let it wait. (Not so with .NET's handler over HTTP/3, whose content waits on.)</summary>
     /// <param name="version">The version.</param>
     /// <param name="ours">Our handler, or .NET's.</param>
     /// <returns>The test.</returns>
@@ -126,6 +126,13 @@ public sealed class HttpClientConversationTests
             {
                 await using Stream answer = await response.Content.ReadAsStreamAsync(Ends);
                 Assert.Equal(whole ? "enough" : "welcome", whole ? await new StreamReader(answer).ReadToEndAsync(Ends) : await HearAsync(answer, 7));
+            }
+
+            if (!ours && version == 30)
+            {
+                await Task.Delay(1000, Ends);
+                Assert.False(waiting.Told.IsCompleted);
+                continue;
             }
 
             await waiting.Told.WaitAsync(TimeSpan.FromSeconds(10), Ends);

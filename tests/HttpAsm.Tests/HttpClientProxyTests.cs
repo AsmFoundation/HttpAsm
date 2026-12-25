@@ -450,6 +450,41 @@ public sealed class HttpClientProxyTests
         Assert.All(through.Heads, head => Assert.Equal(3, head.Split("\r\n").Length));
     }
 
+    /// <summary>The blanks around a User-Agent, which came with it out of a file perhaps, are no part of it (RFC 9110 5.5): the server reads it without them, and so does the proxy that a tunnel is asked of.</summary>
+    /// <param name="which">Whose handler.</param>
+    /// <param name="agent">What the program set.</param>
+    /// <param name="told">What both read.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.DotNet, "one ", "one")]
+    [InlineData(SideBySideHandler.Workers, "one ", "one")]
+    [InlineData(SideBySideHandler.DotNet, " one", "one")]
+    [InlineData(SideBySideHandler.Workers, " one", "one")]
+    [InlineData(SideBySideHandler.DotNet, "one\ttwo", "one\ttwo")]
+    [InlineData(SideBySideHandler.Workers, "one\ttwo", "one\ttwo")]
+    [InlineData(SideBySideHandler.Workers, "\t one/1.0 (a comment) \t ", "one/1.0 (a comment)")]
+    [InlineData(SideBySideHandler.Workers, " \t ", "")]
+    public async Task TellsAUserAgentWithoutTheBlanksAroundIt(SideBySideHandler which, string agent, string told)
+    {
+        Platform.RequireLinuxX64();
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var pki = new TlsTestPki(["origin.test"]);
+        using var origin = new TlsOrigin(pki.Server, connection =>
+        {
+            if (TlsOrigin.ReadHead(connection.Stream) is { } head)
+            {
+                TlsOrigin.Answer(connection.Stream, Encoding.Latin1.GetBytes(ProxyCases.Field(head, "User-Agent")));
+            }
+        });
+        using ScriptedProxy through = ScriptedProxy.Tunnels(origin.Port);
+        using HttpClient client = ProxyCases.Client(which, ProxyCases.At(through), pki.Root);
+        using var request = new HttpRequestMessage(HttpMethod.Get, "https://origin.test/");
+        Assert.True(request.Headers.TryAddWithoutValidation("User-Agent", agent));
+        using HttpResponseMessage response = await client.SendAsync(request, ct);
+        Assert.Equal(told, await response.Content.ReadAsStringAsync(ct));
+        Assert.Equal(told, ProxyCases.Field(Assert.Single(through.Heads), "User-Agent"));
+    }
+
     /// <summary>A User-Agent that no field may have is its request's failure, and is told to no proxy. The next request to that server goes through: ours in a tunnel that was asked for without one, .NET's handler with its own.</summary>
     /// <param name="which">Whose handler.</param>
     /// <param name="agent">The first request's.</param>
