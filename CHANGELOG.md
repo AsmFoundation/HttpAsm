@@ -35,7 +35,8 @@ library's now, and tests run .NET's handler beside this one. Where the two diffe
 - **Content codings, decoded in pieces** of any size on either side: `httpasm_decoder_init`, `_decode`, `_room`, `_wanted`, `_move` over gzip, zlib and raw DEFLATE, Brotli and Zstandard; `httpasm_coding` reads a
   coding's name, `httpasm_crc32` is gzip's checksum.
 - **References and redirects:** `httpasm_uri_resolve` (RFC 3986 5.2), `httpasm_redirect_next` and `httpasm_redirect_keeps` (RFC 9110 15.4: what the next request is, and which fields go along).
-- **Cookies** (RFC 6265): the store, `httpasm_cookies_*`, which any number of threads read without a lock; a Set-Cookie value read by itself, `httpasm_cookie_read`, and the rules it stands on.
+- **Cookies** (RFC 6265): the store, `httpasm_cookies_*`, which any number of threads read without a lock; a Set-Cookie value read by itself, `httpasm_cookie_read`, and the rules it stands on. No list of public
+  suffixes comes along: a program that lets strangers' servers set cookies names its own in `httpasm_cookies_options.public_suffix`, or a server at `shop.co.uk` can set one for all of `co.uk`.
 - **HTTP authentication:** challenges read and the strongest chosen (`httpasm_challenge_next`, `httpasm_auth_choose`), Basic (RFC 7617) and Digest (RFC 7616) with sessions that many threads count on in, and MD5.
 - **A connection that a request can keep,** for the schemes that authenticate one: `HTTPASM_REQUEST_PIN`, `httpasm_upstream_unpin` and `_unpin_close`; `httpasm_upstream_end_point` and `httpasm_tls_server_end_point`
   bind a token to its TLS connection (RFC 5929).
@@ -47,13 +48,18 @@ library's now, and tests run .NET's handler beside this one. Where the two diffe
   `httpasm_upstream_trailers` tells them of a streamed body, inside `on_body`'s call with status 1; an answer that comes whole has them in its response, as before.
 - **gRPC's client for .NET** (`Grpc.Net.Client`) works over the handler, with calls that stream both ways: it says in the trailers, and nowhere else, whether a call succeeded.
 - **`TE: trailers` goes out** in a request, over HTTP/1.1 with the `TE` option in `Connection` that belongs to it (`httpasm_h1_write_request`, and every client over it). It had been refused. Any other `TE` asks for a transfer
-  coding that no reader here takes: the writer refuses it, and the handler leaves it out. Not released yet.
+  coding that nothing here undoes: the writer refuses it, and the handler leaves it out. Not released yet.
 
 ### Fixed: a request's content and its answer waited for each other (2026-12-25)
 
 - **A content goes on beside its answer.** Over HTTP/2 and HTTP/3 a server may answer while it still reads. An answer's head had ended the request's content, so a server that sends back what it reads waited for the rest of it for
   good. `SendAsync` completes at the head, as with .NET's handler, and .NET's own kinds of content are sent first, for a program disposes them once it has the answer.
 - **A flush sends the request's head,** though nothing is written yet: who flushes then wants the server to speak first. It had sent nothing, and both sides waited. Not released yet.
+
+### Fixed: a body disposed between two reads seemed to have ended (2026-12-25)
+
+A streamed answer that one thread disposed while another read it could say 0, the end of a body, in the middle of it, over HTTP/1.1 with the workers engine: the end of the worker's own drain of the rest was told to
+the reader. It is an `ObjectDisposedException` now, as for every read after a disposal. Not released yet.
 
 ### Changed: a trailer section that speaks of the connection is refused (2026-12-25)
 
