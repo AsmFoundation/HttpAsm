@@ -8,7 +8,7 @@
 #     HTTPASM_CREDENTIALS    that folder, which HttpClientCredentialsInteropTests looks for;
 #     KRB5_CONFIG, KRB5CCNAME  the realm's, with a ticket of its user's in the cache;
 #   then stops every server and removes the folder. The status is COMMAND's; 2: something needed is missing or did not start.
-#   KEEP=1 leaves the folder, for a look at the servers' logs.
+#   KEEP=1 leaves the folder, for a look at the servers' logs. HTTPASM_REQUIRE_INTEROP=1 (CI): gss-ntlmssp must be there too; without it NTLM's cases are left out.
 #
 # In the test project's output folder:
 #   ../../../../interop/credentials/run.sh dotnet HttpAsm.Tests.dll -class HttpAsm.Tests.HttpClientCredentialsInteropTests
@@ -112,6 +112,9 @@ if ls /usr/lib/*/gssntlmssp/gssntlmssp.so /etc/gss/mech.d/*ntlmssp* > /dev/null 
   Require valid-user
 </Location>'
   touch "$d/has-ntlm"
+elif [ "${HTTPASM_REQUIRE_INTEROP:-0}" = 1 ]; then
+  # (cases that are left out look like cases that passed)
+  fail 'gss-ntlmssp is missing (HTTPASM_REQUIRE_INTEROP=1)'
 fi
 mkdir "$d/www"
 cat > "$d/apache.conf" << END

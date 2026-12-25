@@ -78,6 +78,14 @@ A request's own `Authorization` is looked for in the same way, over HTTP/1.1, HT
 There nothing may be left as soon as the request ended, though its connection lives on. The origin is another process, for it is meant to read the field. And the
 field is looked for in both forms it takes, as it is and in Huffman's code, in which HTTP/3 sends it.
 
-**What it found first was its own.** The dynamic linker binds a function at its first call, and saves every vector register on the stack while it
+**What .NET moves.** `HttpAsmHandler` is given its passwords by the program, and works them into what the server is told. .NET's garbage collector moves whatever lives
+and leaves the old octets where they were, where no wipe reaches them. So `HttpClientCredentialsMemoryTests` searches all that the process can write for every form of a
+password that the handler makes - as the server reads it, in Unicode's form C, with the name in front, in Base64, and Digest's hash of it, which is as good - while the
+collector is made to move all it can during each of 192 requests. Once they are answered nothing is found but a Digest session that is kept for the next one, and that goes with its handler.
+Its first run found dozens of copies of Basic's value, so the handler writes each request's head itself now, in memory that is never moved, and wipes it when it is sent.
+Later it found one more, in ICU: asked how long a password will be once its accents are put together, it writes the whole of it into memory of its own and frees that as it is.
+What the program holds itself, its `NetworkCredential`, and what .NET's own NTLM and Kerberos keep, is theirs.
+
+**What the first search found was its own.** The dynamic linker binds a function at its first call, and saves every vector register on the stack while it
 does. The test's proxy had just opened a record, and a register still held it. The library is linked with every function bound when it is
 loaded, so no call of its own goes that way.

@@ -94,7 +94,8 @@
 #      3.5.9 (tests/interop/curl/build.sh from tests/tools.sh's pins, its work dir cached).
 #      (M5's client, C5) And tests/interop/proxies/run.sh: HttpClient over HttpAsmHandler through
 #      squid, tinyproxy, microsocks and OpenSSH's ssh -D, .NET's own handler beside it, whose
-#      failures are printed and fail nothing.
+#      failures are printed and fail nothing. And tests/interop/credentials/run.sh: both handlers
+#      asked who is there by Apache in a Kerberos realm of its own, by gss-ntlmssp, lighttpd and nginx.
 #   4. tests/coverage/run.sh: the Coverage build (every block and branch edge marked by
 #      tests/coverage/instrument.cs), the same runs as step 3 against it, the report, and the
 #      gate: every marker of libhttpasm.so runs under the tests or is listed, with its reason,
@@ -378,6 +379,17 @@ jobs:
           HTTPASM_REQUIRE_INTEROP: "1"
           HTTPASM_MANAGED_NTLM: "1"
         run: bash tests/interop/proxies/run.sh
+
+      - name: Interop - HttpClient's credentials, over HttpAsmHandler and over .NET's own handler, with MIT's Kerberos, Apache, gss-ntlmssp, lighttpd and nginx (M5's client, C5)
+        # (Behind everything else, for gss-ntlmssp changes what GSS-API's NTLM and Negotiate do on the whole machine. Twice: with its NTLM, and with .NET's own. The KDC's
+        # own service finds no realm and does not run; the script has a realm of its own, on ports of its own.)
+        env:
+          HTTPASM_REQUIRE_INTEROP: "1"
+        working-directory: tests/HttpAsm.Tests/bin/Release/net10.0
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q krb5-kdc krb5-admin-server krb5-user libapache2-mod-auth-gssapi gss-ntlmssp
+          bash ../../../../interop/credentials/run.sh dotnet HttpAsm.Tests.dll -class HttpAsm.Tests.HttpClientCredentialsInteropTests
+          HTTPASM_MANAGED_NTLM=1 bash ../../../../interop/credentials/run.sh dotnet HttpAsm.Tests.dll -class HttpAsm.Tests.HttpClientCredentialsInteropTests
 
       - name: The cases' logs, when one failed
         # A failing case prints the first few hundred octets of what it said; its file has the rest, and the machine is gone in a minute
