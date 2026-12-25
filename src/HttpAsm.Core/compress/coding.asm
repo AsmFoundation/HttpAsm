@@ -267,8 +267,8 @@ httpasm_decoder_init:
 ;     HTTPASM_DECODER_DONE    the stream is whole. What is left of the input is not part of it
 ;     HTTPASM_DECODER_ROOM    the decoder needs httpasm_decoder_wanted octets of memory to go on (br, zstd): carry it
 ;                             into as many with httpasm_decoder_move, or give the stream up
-;     -HTTPASM_ERROR_CODING_* the stream is broken. Every octet before the fault was given out first, and the same
-;                             answer comes at every call after this one
+;     -HTTPASM_ERROR_CODING_* the stream is broken. Every octet before the fault was given out first (of zstd, every
+;                             block before the broken one), and the same answer comes at every call after this one
 ;   However the input and the room are cut into pieces, the octets are the same, and so is the end. Reads no octet past
 ;   the input and writes none past the room. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------

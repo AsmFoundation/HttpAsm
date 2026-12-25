@@ -747,6 +747,37 @@ public sealed class HttpClientRedirectTests
             uri is null ? null : $"{uri.Scheme}://{(uri.HostNameType == UriHostNameType.IPv6 ? uri.Host : uri.IdnHost)}{(uri.IsDefaultPort ? "" : $":{uri.Port}")}{uri.PathAndQuery}";
     }
 
+    /// <summary>
+    /// A host that has no name is no place to go to, so the redirect is the caller's, its content too, whichever octets the server wrote it in: where IDNA makes a "/" or an "@" of a letter, or nothing of all of
+    /// them, and where a label is too long for one. .NET's Uri parses such a host and throws once it is asked for its name, which is at the next hop: its handler fails there with what no caller of a client expects,
+    /// the redirect's answer already gone. (A percent-encoded one its Uri does not take, so that it hands that answer back too.)
+    /// </summary>
+    /// <param name="host">The host in its own letters: a "/" and an "@" as wide as CJK letters, a soft hyphen, and 60 letters that as an A-label would be more than 63.</param>
+    /// <param name="theirs">What .NET's handler throws for one in UTF-8.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("a\uFF0Fb.example", typeof(UriFormatException))]
+    [InlineData("a\uFF20b.example", typeof(UriFormatException))]
+    [InlineData("\u00AD", typeof(UriFormatException))]
+    [InlineData("üüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüü.example", typeof(HttpRequestException))]
+    public async Task HandsBackAHostThatHasNoName(string host, Type theirs)
+    {
+        Platform.RequireLinuxX64();
+        string raw = $"http://{Encoding.Latin1.GetString(Encoding.UTF8.GetBytes(host))}/to", encoded = $"http://{Uri.EscapeDataString(host)}/to";
+        await Assert.ThrowsAsync(theirs, () => TheirNextAsync("http://first.example/from", raw));
+        Assert.Null(await TheirNextAsync("http://first.example/from", encoded));
+        foreach (string location in (string[])[raw, encoded])
+        {
+            foreach (SideBySideHandler which in (SideBySideHandler[])[SideBySideHandler.Workers, SideBySideHandler.Blocking])
+            {
+                SideBySideRun run = await SideBySide.RunAsync(which, () => request => request.Target == "/from" ? Moved(302, location, content: "over there") : There(request), SideBySide.Get("/from"));
+                Assert.StartsWith("HTTP/1.1 302 ", run.Program, StringComparison.Ordinal);
+                Assert.EndsWith("its content: \"over there\"", run.Program, StringComparison.Ordinal);
+                Assert.Single(run.Requests);
+            }
+        }
+    }
+
     /// <summary>Where .NET's handler goes from a 302. It can be told where to connect: whatever host it asks for, it reaches a server of this test's. (Ours cannot, so its stage runs over one that answers from
     /// here, <see cref="ScriptedStage"/>.)</summary>
     /// <param name="from">The program's URI; its path is "/from".</param>

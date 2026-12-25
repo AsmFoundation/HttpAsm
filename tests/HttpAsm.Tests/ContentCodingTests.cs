@@ -1396,6 +1396,171 @@ public sealed unsafe class ContentCodingTests
         [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255, .. deflate, .. BitConverter.GetBytes(Crc32Tests.Reference(0, content)), .. BitConverter.GetBytes(content.Length)];
 
     /// <summary>
+    /// Contents of more than 4 GiB, out of bodies of 70 kilobytes to 31 megabytes. How far back a copy may reach, which distances mean a word of br's
+    /// dictionary, what a length and a checksum say of the whole: all of it hangs on how much content there was, and a count that began anew at
+    /// 2^32 would take a good body for a broken one, or give other octets. Behind that place each body has what would show it.
+    /// </summary>
+    /// <remarks>
+    /// Each content repeats one drawn period by copies from as far back as its format reaches, so what a decoder gives can be compared as it comes; the
+    /// references take the bodies' twins, which are the same but for the number of copies.
+    /// </remarks>
+    [Fact]
+    public void CountsPastFourGibibytes()
+    {
+        Platform.RequireLinuxX64();
+        const long Place = 1L << 32;
+        const int Room = 1 << 20;
+        var random = new Random(4_294);
+        byte[] Drawn(int count)
+        {
+            byte[] octets = new byte[count];
+            random.NextBytes(octets);
+            return octets;
+        }
+
+        // decodes a body by 8 KiB, one piece of which ends at the cut, and holds its content to one that begins with so many octets of a period again and again, and ends with the rest
+        static void Check(string name, uint coding, byte[] body, byte[] period, long plain, byte[] rest, int cut = 0)
+        {
+            byte[] expected = new byte[Room + period.Length];
+            for (int i = 0; i < expected.Length; i++)
+            {
+                expected[i] = period[i % period.Length];
+            }
+
+            long at = 0;
+            var behind = new List<byte>();
+            CodingEnd end = CodingDecoder.Decode(coding, body, from => from < cut - 8_192 ? Math.Min(cut - 8_192 - from, 8_192) : from < cut ? cut - from : 8_192, Room, taken: given =>
+            {
+                int same = (int)Math.Clamp(plain - at, 0, given.Length);
+                Assert.True(given[..same].SequenceEqual(expected.AsSpan((int)(at % period.Length), same)), $"{name}, cut at {cut}: other octets, at {at} or up to {same} behind it");
+                behind.AddRange(given[same..]);
+                at += given.Length;
+            });
+            Assert.True(end.Answer == Coding.Done && end.Used == body.Length, $"{name}, cut at {cut}: {end.Answer} after {at} octets, {end.Used} of {body.Length} used");
+            Assert.Equal(rest, behind.ToArray());
+        }
+
+        // gzip: 32 KiB as they are, then copies of 258 octets from 32 KiB back, eight of which take 15 octets of the body: so it is made longer by those 15 again and
+        // again. Its trailer has the length modulo 2^32
+        byte[] period = Drawn(1 << 15);
+        int[] lengths = new int[286], distances = new int[30];
+        (lengths[285], lengths['z'], lengths[256], distances[29]) = (1, 2, 2, 1);
+        (uint, int)[] literals = DeflateCraft.Canonical(lengths), backwards = DeflateCraft.Canonical(distances);
+        byte[] Copies(int count)
+        {
+            DeflateCraft craft = new DeflateCraft().Stored(period, false).Dynamic(true, lengths, distances);
+            for (int i = 0; i < count; i++)
+            {
+                craft.Match(literals, backwards, 258, 1 << 15);
+            }
+
+            return craft.Code(literals['z']).Code(literals[256]).ToArray();
+        }
+
+        int header = Copies(0).Length;                                      // (behind which the copies have begun, whatever bit they begin at)
+        byte[] few = Copies(32);
+        foreach (int cycles in new[] { 0, (int)((Place + 100_000) / (8 * 258)) })
+        {
+            using var body = new MemoryStream();
+            body.Write([0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255]);
+            body.Write(few, 0, header);
+            for (int i = 0; i < cycles; i++)
+            {
+                body.Write(few, header, 15);
+            }
+
+            body.Write(few, header, few.Length - header);
+            long plain = period.Length + (258L * (32 + (8L * cycles)));
+            byte[] rest = [.. period[..(int)(plain % period.Length)], (byte)'z'];
+            body.Write(BitConverter.GetBytes(Crc32Tests.Joined(Crc32Tests.Repeated(period, plain / period.Length), Crc32Tests.Reference(0, rest), rest.Length)));
+            body.Write(BitConverter.GetBytes((uint)(plain + 1)));
+            Assert.Equal(cycles != 0, plain > Place);
+            if (cycles == 0)
+            {
+                using var z = new GZipStream(new MemoryStream(body.ToArray()), CompressionMode.Decompress);
+                using var content = new MemoryStream();
+                z.CopyTo(content);
+                Assert.Equal(plain + 1, content.Length);
+            }
+
+            // one call ends 2,900 to 5,300 octets behind 2^32, in the caller's room: were the count to begin anew there, no more than those would be kept for the next one's copies.
+            // And one begins 15,700 to 18,100 octets before it, so that 2^32 falls among that call's first 32 KiB, which come through the window
+            foreach (long place in new[] { Place + 5_000, Place - 16_000 })
+            {
+                int cut = 10 + header + (15 * (int)Math.Min((place - period.Length) / (8 * 258), cycles + 3));     // (the twin has four times eight copies)
+                Check("gzip", Coding.Gzip, body.ToArray(), period, plain, [(byte)'z'], cut);
+            }
+        }
+
+        // br, a window of 64 KiB: as much as a distance reaches, 65,520 octets, as they are, then a copy from there in each meta-block, 16 MiB at the most. Behind 1,000 octets
+        // more than 2^32 a word of the dictionary, which is one octet farther back than anything there is, and a copy from the farthest place there is
+        period = Drawn((1 << 16) - 16);
+        const int Farthest = 16_371;                                        // (distances of code 43 begin at 49,149)
+        BrotliCraft Block(BrotliCraft craft, int length, bool last, int command)
+        {
+            craft.Meta(length, last).Number(1).Number(1).Number(1).Add(0, 6).Add(0, 2).Number(1).Number(1);
+            craft.Simple(256, 'x');
+            craft.Simple(704, command);
+            craft.Simple(64, 43);
+            return craft;
+        }
+
+        byte[] Brotli(long copies)
+        {
+            BrotliCraft craft = new BrotliCraft(16).Stored(period);
+            for (; copies != 0; copies -= Math.Min(copies, 1 << 24))
+            {
+                int length = (int)Math.Min(copies, 1 << 24);
+                Block(craft, length, false, 391).Add(length - 2_118, 24).Add(Farthest, 14);     // (391: no literals, a copy of 2,118 octets and 24 bits more)
+            }
+
+            return Block(craft, 22, true, 158).Add(Farthest + 1, 14).Add(Farthest, 14).ToArray();   // (158: 3 literals and a copy of 8 octets)
+        }
+
+        long many = Place + 1_000 - period.Length;
+        int least = (int)(many % period.Length) + period.Length;            // (so that the farthest place has the same octets)
+        byte[] reference = BrotliTests.Reference(Brotli(least), period.Length + least + 22) ?? [];
+        Assert.Equal(period.Length + least + 22, reference.Length);
+        Assert.All(reference[^19..^11], octet => Assert.InRange(octet, (byte)'A', (byte)'z'));
+        Check("br", Coding.Br, Brotli(least), period, period.Length + least, reference[^22..]);
+        Check("br", Coding.Br, Brotli(many), period, Place + 1_000, reference[^22..]);
+
+        // zstd, a window of 128 KiB: a block of so many octets as they are, then blocks of one copy each from as far back as the window reaches. The decoder's own window holds three such blocks and little
+        // more; a block of half as many in each of its first two laps leaves half a block's place there, so that it goes round where the content passes 2^32: there a copy from the lap before
+        // is judged by how much content there was. The frame says how long its content is, in eight octets, and has its checksum
+        period = Drawn(1 << 17);
+        byte[] thousand = Drawn(1_000), five = Drawn(5);
+        byte[] Copy(int length) => Compressed([.. RawLiterals([]), .. Sequences([new Sequence(0, length, period.Length + 3)])], last: false);
+        byte[] copy = Copy(period.Length), half = Copy(period.Length / 2);
+        byte[] behindIt = [.. thousand, .. five, .. period[1_005..1_105]];
+        foreach (int copies in new[] { 1, (int)(Place / period.Length) - 4 })                   // (the first block, two halves and two whole ones make four periods)
+        {
+            long plain = (copies + 4L) * period.Length;
+            using var frame = new MemoryStream();
+            frame.Write(Header((ulong)(plain + behindIt.Length), 17, checksum: true));
+            frame.Write([.. ZstdCraft.Raw(period, last: false), .. half, .. copy, .. copy, .. half]);
+            for (int i = 0; i < copies; i++)
+            {
+                frame.Write(copy);
+            }
+
+            frame.Write(ZstdCraft.Raw(thousand, last: false));
+            frame.Write(Compressed([.. RawLiterals(five), .. Sequences([new Sequence(5, 100, period.Length + 3)])]));
+            frame.Write(BitConverter.GetBytes((uint)ZstdTests.Xxh64Reference(behindIt, 0, period, copies + 4)));
+            if (copies == 1)
+            {
+                Assert.Equal([.. period, .. period, .. period, .. period, .. period, .. behindIt], SystemZstd.Decompress(frame.ToArray()) ?? []);
+            }
+
+            Check("zstd", Coding.Zstd, frame.ToArray(), period, plain, behindIt);
+        }
+
+        // and one that says 2^32 octets more than it has
+        CodingEnd less = CodingDecoder.Decode(Coding.Zstd, [.. Header((ulong)(Place + five.Length), 17), .. ZstdCraft.Raw(five)]);
+        Assert.Equal((Coding.BadCheck, five.Length), (less.Answer, less.Content.Length));
+    }
+
+    /// <summary>
     /// A member begins with nothing before it (RFC 1951 2: a distance may not go past the beginning of the output stream), though the content of
     /// the one before lies in the same window or room: a first copy, or one from an octet too far, is refused, after what came before it.
     /// </summary>
