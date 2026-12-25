@@ -116,7 +116,7 @@ HTTPASM_ERROR_TE_HTTP10             equ 20  ; Transfer-Encoding in an HTTP/1.0 m
 HTTPASM_ERROR_TE_NOT_CHUNKED        equ 21  ; chunked is missing or not the final coding
 HTTPASM_ERROR_TE_UNKNOWN            equ 22  ; a transfer coding HttpAsm does not implement: 501
 HTTPASM_ERROR_EXPECT                equ 23  ; an expectation other than 100-continue: 417
-HTTPASM_ERROR_FRAMING_FIELD         equ 24  ; a writer was given a field it owns (Content-Length, ...)
+HTTPASM_ERROR_FRAMING_FIELD         equ 24  ; a writer was given a field it owns (Content-Length, ...), or a TE but a request's "trailers"
 HTTPASM_ERROR_STATUS                equ 25  ; a status code outside 100-599, or a malformed status-line
 HTTPASM_ERROR_CHUNK                 equ 26  ; malformed chunked framing
 HTTPASM_ERROR_AUTHORITY             equ 27  ; a writer was given an authority with octets a Host may not hold

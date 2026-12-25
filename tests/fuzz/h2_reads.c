@@ -43,7 +43,7 @@
  *   - every request ends once, within WAIT_MS of the last thing that happened; no callback after that;
  *   - every octet delivered is the one the server sent at that place of that request's body; a plain read is answered with one octet at least,
  *     a fill read with its whole room, or with the body's end;
- *   - a request ends well with exactly what the server sent it, and ends badly only where the script did it something, or it was given up; a reader
+ *   - a request ends well with exactly what the server sent it, its trailers too, and ends badly only where the script did it something, or it was given up; a reader
  *     hears of a reset behind the octets that came before it (in reads that ask to be filled, behind those that were);
  *   - a server that waits for credit gets some within WAIT_MS, or hears that its stream or connection is over;
  *   - what a server sent comes to a reader that wants octets without anything more being sent (operation 8);
@@ -53,7 +53,7 @@
  *
  * Nondeterministic as h3_client.c is (threads, loopback timing): the corpus steers, the invariants judge.
  */
-#include "fuzz.h"
+#include "streamed.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -119,6 +119,7 @@ struct call {
     int dropped;                    /* given up: its end may be any, its octets fewer than the server sent */
     unsigned deliveries;            /* calls that brought octets */
     size_t received;
+    uint32_t trailers;              /* that came with its end */
     int owes;                       /* A_READ, A_RESUME, GIVING_UP */
     httpasm_upstream_stream *stream;    /* the answer's body on its way; NULL past the final call */
 };
@@ -171,6 +172,14 @@ static void take(struct call *c, const uint8_t *octets, size_t n)
     }
 }
 
+/* take_ours: c's trailers, which are the one that the server's sections have. Under calls_lock. */
+static void take_ours(struct call *c, const httpasm_field *fields, uint32_t count)
+{
+    FUZZ_CHECK(count == 0 || (count == 1 && fields->name_length == 3 && memcmp(fields->name, "x-t", 3) == 0 && fields->value_length == 1 && fields->value[0] == '1'),
+               "request %s: %u trailers, and not the server's one", c->path, count);
+    c->trailers = count;
+}
+
 /* end: c's final callback, once. Under calls_lock. */
 static void end(struct call *c, int error)
 {
@@ -209,6 +218,7 @@ static void whole(struct call *c, const httpasm_client_response *response, int e
     if (error == 0) {
         FUZZ_CHECK(response->head.status == 200, "request %s: status %u", c->path, response->head.status);
         take(c, response->body, response->body_length);
+        take_ours(c, response->trailers, response->trailer_count);
     }
     end(c, error);
 }
@@ -258,6 +268,9 @@ static int on_body(void *context, const uint8_t *octets, size_t length, int stat
     }
     take(c, octets, length);
     c->deliveries += length > 0;
+    const httpasm_field *trailers;
+    uint32_t count = take_trailers(c->stream, status, &trailers);
+    take_ours(c, trailers, count);
     if (status != 0) {
         end(c, status < 0 ? status : 0);
     } else if (c->kind != PUSHED) {
@@ -349,6 +362,7 @@ struct carried {
     size_t sent;                    /* the body's octets sent */
     size_t padding;                 /* and what padded them, which windows count too */
     int headed, ended;              /* its head went; its END_STREAM did */
+    int trailers;                   /* and that behind a trailer section of one field */
     int cut;                        /* reset by the script: what was sent before is its reader's all the same */
     int gone;                       /* reset, by either side, or past a GOAWAY: nothing more is sent */
     int excused;                    /* the script did it something: its request may fail, or go again */
@@ -815,7 +829,7 @@ static void run_script(struct connection *s, size_t *at, int *left)
             if (open) {
                 head(s, t, 0);
                 frame(s, NGHTTP2_HEADERS, NGHTTP2_FLAG_END_HEADERS | NGHTTP2_FLAG_END_STREAM, t->id, trailer, sizeof trailer);
-                t->ended = 1;
+                t->ended = t->trailers = 1;
             }
             break;
         case 7:
@@ -1007,14 +1021,14 @@ static void judge(const struct call *c)
                 continue;
             heard = 1;
             excused |= t->excused || s->excused;
-            whole_somewhere |= t->ended && t->sent == c->received;
+            whole_somewhere |= t->ended && t->sent == c->received && (uint32_t)t->trailers == c->trailers;
             sent = t->sent > sent ? t->sent : sent;
             cut = t->cut && !s->excused ? t : NULL;
         }
     }
     FUZZ_CHECK(c->received <= sent, "request %s: %zu octets of a body of %zu", c->path, c->received, sent);
     if (c->error == 0)
-        FUZZ_CHECK(whole_somewhere || c->dropped, "request %s ended well with %zu octets, and the server sent %zu", c->path, c->received, sent);
+        FUZZ_CHECK(whole_somewhere || c->dropped, "request %s ended well with %zu octets and %u trailers, and the server sent %zu, or not those", c->path, c->received, c->trailers, sent);
     else                                                    /* (one the server never heard was on its way to a connection that the script broke) */
         FUZZ_CHECK(excused || (!heard && broken), "request %s failed (%d) after %zu octets of %zu, and nothing was wrong", c->path, c->error, c->received, sent);
     if (cut != NULL && c->error != 0 && !c->dropped && c->kind != WHOLE)

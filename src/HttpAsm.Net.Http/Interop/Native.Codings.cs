@@ -27,6 +27,9 @@ internal static unsafe partial class Native
     /// <summary>(C5) httpasm_struct_size's id of <see cref="HttpAsmDecoderIo"/>.</summary>
     internal const uint StructDecoderIo = 106;
 
+    /// <summary>(C5) HTTPASM_FIELD_CONTENT_ENCODING (httpasm_fields.h).</summary>
+    internal const ushort FieldContentEncoding = 17;
+
     /// <summary>(C5) HTTPASM_CODING_*: what <see cref="Coding"/> answers and a decoder is begun with. 0 is none of them.</summary>
     internal const uint CodingGzip = 1, CodingDeflate = 2, CodingBr = 3, CodingZstd = 4;
 

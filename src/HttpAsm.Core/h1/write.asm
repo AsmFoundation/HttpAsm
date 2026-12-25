@@ -6,7 +6,7 @@
 ; The writers own the framing. A caller describes the body (its length, or none known) and the
 ; writer picks the fields and reports the choice. A caller's own Content-Length,
 ; Transfer-Encoding, Connection or (requests) Host field is refused (HTTPASM_ERROR_FRAMING_FIELD),
-; so a message can never carry two framings. Every input is checked before anything is written:
+; and so is a TE but a request's "trailers": a message can never carry two framings. Every input is checked before anything is written:
 ; a refusal leaves the output untouched.
 ;
 ; Rules, by registry row (specs/requirements.tsv):
@@ -28,6 +28,9 @@
 ;   - Field values are sent as valid field-value: no CTL but HTAB, no leading or trailing
 ;     whitespace (RFC9110-2.2-5#1).
 ;   - Requests put Host first (RFC9110-7.2-4#2) and carry exactly one framing.
+;   - (M5's client, C5) TE goes in a request alone and as "trailers" alone: any other t-coding offers a transfer coding, and
+;     the library's readers take none but chunked. The connection option it needs goes with it, so that the next hop keeps it
+;     to itself (RFC9110-10.1.4-6).
 ;   - (M5's client, C5) A request for an HTTP proxy (HTTPASM_REQUEST_ABSOLUTE) names its target whole:
 ;     "http://", the authority and an origin-form target (RFC9112-3.2.2-1), "*" as the authority alone
 ;     (3.2.4), Host all the same (RFC9112-3.2.2-6).
@@ -54,6 +57,10 @@ s_chunked:      db "Transfer-Encoding: chunked", 13, 10
 s_chunked_len   equ $ - s_chunked
 s_close:        db "Connection: close", 13, 10
 s_close_len     equ $ - s_close
+s_close_te:     db "Connection: close, TE", 13, 10 ; (M5's client, C5)
+s_close_te_len  equ $ - s_close_te
+s_te:           db "Connection: TE", 13, 10
+s_te_len        equ $ - s_te
 s_keep_alive:   db "Connection: keep-alive", 13, 10
 s_keep_alive_len equ $ - s_keep_alive
 s_expect:       db "Expect: 100-continue", 13, 10
@@ -206,10 +213,10 @@ wr_hex:
 ; fields[0..count) fit to send?
 ;   In: rdi = fields, esi = count, edx = WR_RESPONSE, WR_REQUEST, WR_TRAILER or WR_H2_RESPONSE.
 ;   Out: eax = 0, or HTTPASM_ERROR_FIELD_NAME (not a token), _FIELD_VALUE (a CTL, or whitespace
-;   at an end), _FRAMING_FIELD (an id the writer owns); ecx = 1 when a Date field is among
-;   them, (M4 step 7d) edx = 1 when an Alt-Svc field is (both meaningful with eax 0 alone: a
-;   writer leaves out its own of either then). Clobbers rsi, rdi, r8-r11, xmm0-xmm6 and the
-;   flags. Keeps rbx, rbp, r12-r15.
+;   at an end), _FRAMING_FIELD (an id the writer owns, or a TE but a request's "trailers"); ecx = 1 when a Date field is among
+;   them, (M4 step 7d) edx = 1 when an Alt-Svc field is, (M5's client, C5) plus 2 when a request's TE is (all meaningful with
+;   eax 0 alone: a writer leaves out its own of the first two then, and adds the option that TE needs). Clobbers rsi, rdi,
+;   r8-r11, xmm0-xmm6 and the flags. Keeps rbx, rbp, r12-r15.
 ;   One rule set for every version's responses: a field HTTP/1.1 would refuse to send is
 ;   refused in HTTP/2 too, so a handler cannot behave differently per version by accident.
 ; -----------------------------------------------------------------------------
@@ -225,7 +232,7 @@ wr_check_fields:
     mov     r12, rdi                        ; the record
     mov     r13d, esi                       ; the records left
     mov     r14d, edx                       ; the kind of message
-    xor     r15d, r15d                      ; bit 0: a Date field seen; (7d) bit 1: an Alt-Svc field
+    xor     r15d, r15d                      ; bit 0: a Date field seen; (7d) bit 1: an Alt-Svc field; (C5) bit 2: TE
 .field:
     test    r13d, r13d
     jz      .ok
@@ -256,11 +263,8 @@ wr_check_fields:
     je      .framing
     cmp     eax, HA_FIELD_PROXY_CONNECTION
     je      .framing
-    ; TE travels only in a request, together with "Connection: TE" (RFC 9110 10.1.4), and the
-    ; Connection field is the writer's. HttpAsm's client does not offer TE yet, so it is refused
-    ; in every kind of message.
     cmp     eax, HA_FIELD_TE
-    je      .framing
+    je      .te
     cmp     r14d, WR_RESPONSE
     je      .value
     cmp     r14d, WR_H2_RESPONSE
@@ -302,12 +306,29 @@ wr_check_fields:
     add     r12, httpasm_field_size
     dec     r13d
     jmp     .field
+.te:
+    ; (M5's client, C5) TE travels only in a request, together with "Connection: TE" (RFC 9110 10.1.4), which the request writer
+    ; adds (HTTP/2 and HTTP/3 have no such field and take this one value: RFC 9113 8.2.2, RFC 9114 4.2). "trailers" alone, its
+    ; letters' case aside: bit 5 makes a letter small and makes no other octet that letter.
+    cmp     r14d, WR_REQUEST
+    jne     .framing
+    cmp     dword [r12 + httpasm_field.value_length], 8
+    jne     .framing
+    mov     rax, [r12 + httpasm_field.value]
+    mov     rax, [rax]
+    mov     rcx, 0x2020202020202020
+    or      rax, rcx
+    mov     rcx, 'trailers'
+    cmp     rax, rcx
+    jne     .framing
+    or      r15d, 4
+    jmp     .next
 .ok:
     xor     eax, eax
     mov     ecx, r15d
     and     ecx, 1                          ; Date
     mov     edx, r15d
-    shr     edx, 1                          ; Alt-Svc
+    shr     edx, 1                          ; Alt-Svc, (C5) and TE above it
     jmp     .out
 .bad_name:
     mov     eax, HTTPASM_ERROR_FIELD_NAME
@@ -636,7 +657,8 @@ httpasm_h1_write_response:
 ;   A request's head, from the client's description in an httpasm_request: method, target,
 ;   authority (Host's value, sent first; may be empty), fields and field_count, and flags:
 ;   HTTPASM_REQUEST_CONTENT_LENGTH with content_length, or HTTPASM_REQUEST_CHUNKED (not both);
-;   HTTPASM_REQUEST_CLOSE adds Connection: close; HTTPASM_REQUEST_EXPECT_CONTINUE adds Expect,
+;   HTTPASM_REQUEST_CLOSE adds Connection: close, (C5) a TE field its own option (Connection: TE, or
+;   close, TE); HTTPASM_REQUEST_EXPECT_CONTINUE adds Expect,
 ;   but only to a request with content (chunked, or a Content-Length above 0): without content
 ;   the flag is ignored (RFC9110-10.1.1-11.1). (M5's client, C5) HTTPASM_REQUEST_ABSOLUTE writes a
 ;   target in origin-form or "*" as an http URI, the authority in it, which must then name a host;
@@ -817,6 +839,7 @@ httpasm_h1_write_request:
     call    wr_check_fields
     test    eax, eax
     jnz     .refused
+    mov     r15d, edx                       ; (C5) bit 1: a TE among them, which needs a connection option
 
     ; method SP target " HTTP/1.1" CRLF "Host: " authority CRLF
     mov     rsi, [r14 + httpasm_request.method]
@@ -872,13 +895,25 @@ httpasm_h1_write_request:
     call    wr_put
     jc      .full
 .request_no_chunked:
+    ; Connection, with what the request asks of it: the close, and (C5) the option that goes with a TE. Most ask for neither.
     test    dword [r14 + httpasm_request.flags], HTTPASM_REQUEST_CLOSE
-    jz      .request_no_close
+    jnz     .request_close
+    test    r15d, 2
+    jz      .request_connected
+    lea     rsi, [rel s_te]
+    mov     edx, s_te_len
+    jmp     .request_connection
+.request_close:
     lea     rsi, [rel s_close]
     mov     edx, s_close_len
+    test    r15d, 2
+    jz      .request_connection
+    lea     rsi, [rel s_close_te]
+    mov     edx, s_close_te_len
+.request_connection:
     call    wr_put
     jc      .full
-.request_no_close:
+.request_connected:
     ; Expect: 100-continue only ahead of content: a request with none must not carry it
     ; (RFC9110-10.1.1-11.1). The flag is dropped then, not refused: with no content there is
     ; nothing to wait for, so the request means the same without it.

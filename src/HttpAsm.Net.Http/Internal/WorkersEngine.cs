@@ -79,7 +79,7 @@ internal sealed partial class WorkersEngine : IClientEngine
 
     /// <summary>
     /// (C3e) The origins whose server chose HTTP/1.1 when offered h2 as well (<see cref="ProtocolKind.Either"/>, keyed by
-    /// that origin): their later requests of that kind go as <see cref="ProtocolKind.Http11"/> (<see cref="Route"/>).
+    /// that origin): their later requests of that kind go as <see cref="ProtocolKind.Http11"/> (<see cref="Route"/>), (C5) to the origin that stands beside each.
     /// .NET's own rule: SocketsHttpHandler stops offering h2 to an origin once its server chose HTTP/1.1 ("disable
     /// further HTTP2 attempts", its connection pool's downgrade), and offers http/1.1 alone after. Here it also spreads
     /// such an origin's HTTP/1.1 requests over the workers again: an Either upstream carries its origin on one worker
@@ -89,7 +89,7 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// <remarks>Never emptied while the engine lives, as .NET's pool never offers h2 again: a server that learns HTTP/2
     /// later is reached over it by a new handler (or by requests that must be HTTP/2). Bounded by the origins the
     /// application reaches - one entry each at most.</remarks>
-    private readonly ConcurrentDictionary<Origin, byte> _http11Chosen = new();
+    private readonly ConcurrentDictionary<Origin, Origin> _http11Chosen = new();
 
     /// <summary>A dial that takes longer fails (httpasm_upstream_options.connect_timeout_ms):
     /// <see cref="HttpAsmClientOptions.ConnectTimeout"/>, its infinite value as the field's largest (49 days) - the
@@ -286,10 +286,10 @@ internal sealed partial class WorkersEngine : IClientEngine
         // (C1) The pool's windows: a zero one means no reuse at all (_reuse), which the requests themselves carry.
         _reuse = options.ReusesConnections;
         _codings = options.AskedCodings;
-        _keepaliveMs = options.IdleTimeout == Timeout.InfiniteTimeSpan
+        _keepaliveMs = HttpAsmClientOptions.IsEndless(options.IdleTimeout)
             ? uint.MaxValue
             : (uint)Math.Max(1, (long)options.IdleTimeout.TotalMilliseconds);
-        _lifetimeMs = options.ConnectionLifetime == Timeout.InfiniteTimeSpan
+        _lifetimeMs = HttpAsmClientOptions.IsEndless(options.ConnectionLifetime)
             ? 0u
             : (uint)Math.Max(1, (long)options.ConnectionLifetime.TotalMilliseconds);
         // (C2) The drain's limits: a positive window of less than a millisecond still drains (rounded up); zero turns
@@ -317,10 +317,10 @@ internal sealed partial class WorkersEngine : IClientEngine
                    | (options.EnableEarlyData ? Native.UpstreamEarlyData : 0u);
         _h3ConnectTimeoutMs = HandshakeWindow(_connectTimeoutMs);
         _quicIdleMs = QuicIdleTimeout(_keepaliveMs);
-        _pingDelayMs = options.KeepAlivePingDelay == Timeout.InfiniteTimeSpan
+        _pingDelayMs = HttpAsmClientOptions.IsEndless(options.KeepAlivePingDelay)
             ? 0u
             : (uint)Math.Ceiling(options.KeepAlivePingDelay.TotalMilliseconds);
-        _pingTimeoutMs = options.KeepAlivePingTimeout == Timeout.InfiniteTimeSpan
+        _pingTimeoutMs = HttpAsmClientOptions.IsEndless(options.KeepAlivePingTimeout)
             ? uint.MaxValue
             : (uint)Math.Ceiling(options.KeepAlivePingTimeout.TotalMilliseconds);
         _server = StartServer(workers, options.IoBackend);
@@ -407,9 +407,7 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// <see cref="HttpVersionPolicy.RequestVersionOrLower"/>, 1.1 under <see cref="HttpVersionPolicy.RequestVersionOrHigher"/>),
     /// so nothing that must be HTTP/2 is sent as HTTP/1.1 here.</remarks>
     internal Origin Route(Origin origin) =>
-        origin.Kind == ProtocolKind.Either && _http11Chosen.ContainsKey(origin)
-            ? origin with { Kind = ProtocolKind.Http11 }
-            : origin;
+        origin.Kind == ProtocolKind.Either && _http11Chosen.TryGetValue(origin, out var chosen) ? chosen : origin;
 
     /// <summary>(C3e) head()'s note of the server's choice: an answer in HTTP/1.x to a request whose server could have
     /// chosen h2 sends that origin's later requests as HTTP/1.1 (<see cref="Route"/>). Called on the worker; once per
@@ -419,7 +417,7 @@ internal sealed partial class WorkersEngine : IClientEngine
     private static void NoteChoice(Pending pending, byte version)
     {
         if (pending.Origin.Kind == ProtocolKind.Either && version < 20)
-            pending.Engine._http11Chosen.TryAdd(pending.Origin, 0);
+            pending.Engine._http11Chosen.TryAdd(pending.Origin, pending.Origin with { Kind = ProtocolKind.Http11 });
     }
 
     /// <summary>Reads a request's body whole - the content's own memory for the types that keep it, else a pooled copy
@@ -442,6 +440,13 @@ internal sealed partial class WorkersEngine : IClientEngine
         using var body = await RequestBody.ReadAsync(content, cancellationToken).ConfigureAwait(false);
         return await PostAsync(request, origin, hop, body.Memory, cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>(C5) Whether a content is sent to its end before the program has the answer, though the server answered sooner: .NET's own kinds are, by its handler too (their HttpContent.AllowDuplex, which nobody else can read, is false). A program
+    /// disposes the file under a StreamContent once it has its answer, and a content that broke then would take the answer with it.</summary>
+    /// <param name="content">The content.</param>
+    /// <returns>True for those kinds and what derives from them; false for a content of a program's own, which may be written while the answer is read. Footgun, .NET's as well: a server that sends back a stream while it reads one, more than a window of it,
+    /// waits for its reader, whom a content of the first sort keeps waiting for the server.</returns>
+    private static bool IsSentFirst(HttpContent content) => content is ByteArrayContent or StreamContent or MultipartContent or ReadOnlyMemoryContent;
 
     /// <summary>
     /// (C2: the owner's pick of 2026-12-18, "The rest of C2": streamed uploads) Sends a request whose content streams
@@ -466,10 +471,11 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// <remarks>
     /// The request's GC handle has three references here: the send's (until its task completed and its token's
     /// registration is gone), the upload's (until its writer ended and every piece it lent came back: on_sent names
-    /// the context until then), and a streamed answer's (until its final status). The writer is never awaited after
-    /// the answer: a content stuck in its own code cannot hold the response back - its failure is observed, and its
-    /// later writes refused, once the request ended. (C5) Only the same content sent once more, as a redirect or a challenge
-    /// asks, waits for it: <see cref="s_writing"/>.
+    /// the context until then), and a streamed answer's (until its final status). A content of a program's own is never awaited after
+    /// the answer: stuck in its own code it cannot hold the response back - its failure is observed, and its
+    /// later writes refused, once the request ended - which, (C5) where the answer streams, is that body's end: over HTTP/2 and
+    /// HTTP/3 the content goes on beside it until then. .NET's own kinds are sent first (<see cref="IsSentFirst"/>), and the same
+    /// content sent once more, as a redirect or a challenge asks, waits for its last sending: <see cref="s_writing"/>.
     /// </remarks>
     private async Task<HttpResponseMessage> SendUploadAsync(HttpRequestMessage request, Origin origin, RequestHop? hop, HttpContent content,
         CancellationToken cancellationToken)
@@ -498,7 +504,21 @@ internal sealed partial class WorkersEngine : IClientEngine
         try
         {
             using (cancellationToken.UnsafeRegister(static state => ((Pending)state!).Cancel(), pending))
-                return await pending.Completion!.Task.ConfigureAwait(false);
+            {
+                var response = await pending.Completion!.Task.ConfigureAwait(false);
+                // (C5) A server over HTTP/2 or HTTP/3 may have answered while it still reads (an answer that came whole ended the content). Whoever wrote a content for that has the answer now.
+                if (!writing.IsCompleted && response.Content is StreamedContent && IsSentFirst(content))
+                {
+                    await writing.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                    if (upload.ContentFailure is not null || cancellationToken.IsCancellationRequested)
+                    {
+                        response.Dispose();
+                        Errors.ThrowIfCancelled(cancellationToken);
+                        await writing.ConfigureAwait(false);            // (the content's failure, which is told below)
+                    }
+                }
+                return response;
+            }
         }
         catch (Exception) when (upload.ContentFailure is { } failure && !cancellationToken.IsCancellationRequested)
         {
@@ -1252,8 +1272,9 @@ internal sealed partial class WorkersEngine : IClientEngine
                 if (pending.Hop is not null)
                     Keep(pending, pending.Hop, response);
             }
-            // (C2's uploads) The upload ends here: its last piece left (an answer), or it failed - no piece goes after.
-            pending.Upload?.End(stream == 0 ? error : 0);
+            // (C2's uploads) The upload ends here: its last piece left (an answer), or it failed - no piece goes after. (C5) But over HTTP/2 and HTTP/3 a server may answer while it still reads: beside an answer that streams
+            // the content goes on, until that body's final status (StreamedBody.Ended).
+            pending.Upload?.End(stream == 0 ? error : 0, goesOn: stream != 0);
             if (stream == 0)
             {
                 Answer(pending, response, error);
@@ -1264,7 +1285,10 @@ internal sealed partial class WorkersEngine : IClientEngine
             StreamedBody body = new PullBody(pending.Engine, stream, pending, length);
             pending.AddHandleReference();
             pending.Body = body;
-            pending.Completion?.TrySetResult(ResponseBuilder.Build(pending.Request, &response->Head, new StreamedContent(body), pending.Engine._cookies));
+            var content = new StreamedContent(body);
+            var answer = ResponseBuilder.Build(pending.Request, &response->Head, content, pending.Engine._cookies);
+            content.BelongsTo(answer);
+            pending.Completion?.TrySetResult(answer);
         }
         catch (Exception e)
         {
@@ -1371,7 +1395,10 @@ internal sealed partial class WorkersEngine : IClientEngine
             return;
         }
         var content = ResponseBuilder.Content(new ReadOnlySpan<byte>(response->Body, checked((int)response->BodyLength)));
-        pending.Completion?.TrySetResult(ResponseBuilder.Build(pending.Request, &response->Head, content, pending.Engine._cookies));
+        var answer = ResponseBuilder.Build(pending.Request, &response->Head, content, pending.Engine._cookies);
+        if (response->TrailerCount != 0)
+            Trailers.Add(answer, response->Trailers, response->TrailerCount);
+        pending.Completion?.TrySetResult(answer);
     }
 
     /// <summary>

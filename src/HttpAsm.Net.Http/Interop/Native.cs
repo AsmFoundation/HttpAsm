@@ -930,6 +930,15 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_drain")]
     internal static partial int UpstreamDrain(nint server, nint stream, nuint max, uint timeoutMs);
 
+    /// <summary>(C5) The trailer fields behind a streamed body, asked for inside on_body's call with status 1 and nowhere else: the stream is freed once that call returned, and a question that comes later reads freed
+    /// memory. Whoever keeps a field copies it there.</summary>
+    /// <param name="stream">The stream head() gave.</param>
+    /// <param name="count">How many came: 0 without any.</param>
+    /// <returns>The records, valid until on_body returns; null where none came, or before the body's end.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_trailers")]
+    [SuppressGCTransition]
+    internal static partial HttpAsmField* UpstreamTrailers(nint stream, uint* count);
+
     /// <summary>(C2: the owner's pick of 2026-12-18, "The rest of C2") HTTPASM_UPSTREAM_PIECE_LAST: the upload's body
     /// ends with this piece (any length, 0 too).</summary>
     internal const uint PieceLast = 1;

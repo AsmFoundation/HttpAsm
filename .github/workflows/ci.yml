@@ -232,6 +232,18 @@ jobs:
           grep -m1 'model name' /proc/cpuinfo
           echo "AVX-512: $(grep -m1 -o -w -E 'avx512[a-z_0-9]*' /proc/cpuinfo | sort -u | tr '\n' ' ')"
 
+      - &tools
+        name: The external test tools and the references (tests/tools.sh), cached by their pins
+        # Every job that runs tools.sh fetched some 25 archives from their hosts, each time: on 2026-12-25 one of the hosts answered
+        # 503 to one runner for two minutes, and a run of a commit that had just passed failed before its first test. tools.sh checks
+        # each file's pinned hash whatever way it came. Without the emulator's unpacked tree (250 MB: tools.sh unpacks it from its archive)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            tests/.tools
+            !tests/.tools/sde
+          key: tools-${{ hashFiles('tests/tools.sh') }}
+
       - &openssl
         name: The certificate compression interop peer's build (OpenSSL 3.5.9 with zlib, Brotli and zstd), cached by its pins
         # tests/interop/openssl/build.sh reuses a work dir whose stamp names the pinned archives'
@@ -302,12 +314,19 @@ jobs:
       - *checkout
       - *dotnet
       - *build
+      - *tools
       - *openssl
 
       - name: The archives that peers are built from, each pinned (tests/tools.sh)
         # nghttp3's, OpenSSL's, ngtcp2's and curl's: tests/interop/run.sh builds peers from them, and one whose archive is not there
         # fails the run. (The tests and the fuzzers fetch theirs themselves; until 2026-12-24 the tests ran first, on the same machine.)
         run: bash tests/tools.sh
+
+      - name: OpenSSL 3.5.9, built here when no cache holds it (tests/interop/openssl/build.sh)
+        # Seven of the peers stand on it. A cache belongs to the branch that made it, or to main for every branch: the first run on main
+        # behind a change of tools.sh finds none, and this job, which had only looked for what the tests' machine had built, failed there
+        # with "OpenSSL 3.5.9 is not built" (2026-12-25, a commit that had passed on its own branch)
+        run: bash tests/interop/openssl/build.sh
 
       - name: Interop peers - the system's (GnuTLS, nginx, h2o, nghttp and nghttpd; ninja for BoringSSL's bssl; NSS's certutil for the browsers' HTTP/3; msquic for .NET's)
         # (installing nginx and h2o starts their services on ports 80 and 443; the cases run their
@@ -360,6 +379,16 @@ jobs:
           HTTPASM_MANAGED_NTLM: "1"
         run: bash tests/interop/proxies/run.sh
 
+      - name: The cases' logs, when one failed
+        # A failing case prints the first few hundred octets of what it said; its file has the rest, and the machine is gone in a minute
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: interop-logs
+          path: ~/.cache/httpasm/interop/logs
+          if-no-files-found: ignore
+          retention-days: 3
+
   # The coverage gate, in two: every test against the marked build, each part's marks on a machine of its own, and the
   # job that judges them together.
   coverage:
@@ -377,6 +406,7 @@ jobs:
       - *checkout
       - *dotnet
       - *build
+      - *tools
       - *openssl
       - *xdp
 
@@ -462,6 +492,7 @@ jobs:
       - *checkout
       - *dotnet
       - *build
+      - *tools
 
       - name: Fuzzing tools - clang with libFuzzer
         # The runner image's clang may come without its sanitizer runtimes (libclang-rt-*-dev);

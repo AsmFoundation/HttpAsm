@@ -35,11 +35,37 @@ library's now, and tests run .NET's handler beside this one. Where the two diffe
 - **Content codings, decoded in pieces** of any size on either side: `httpasm_decoder_init`, `_decode`, `_room`, `_wanted`, `_move` over gzip, zlib and raw DEFLATE, Brotli and Zstandard; `httpasm_coding` reads a
   coding's name, `httpasm_crc32` is gzip's checksum.
 - **References and redirects:** `httpasm_uri_resolve` (RFC 3986 5.2), `httpasm_redirect_next` and `httpasm_redirect_keeps` (RFC 9110 15.4: what the next request is, and which fields go along).
-- **Cookies** (RFC 6265): the store, `httpasm_cookies_*`, which any number of threads read without a lock; a Set-Cookie value read by itself, `httpasm_cookie_read`, and the rules it stands on.
+- **Cookies** (RFC 6265): the store, `httpasm_cookies_*`, which any number of threads read without a lock; a Set-Cookie value read by itself, `httpasm_cookie_read`, and the rules it stands on. No list of public
+  suffixes comes along: a program that lets strangers' servers set cookies names its own in `httpasm_cookies_options.public_suffix`, or a server at `shop.co.uk` can set one for all of `co.uk`.
 - **HTTP authentication:** challenges read and the strongest chosen (`httpasm_challenge_next`, `httpasm_auth_choose`), Basic (RFC 7617) and Digest (RFC 7616) with sessions that many threads count on in, and MD5.
 - **A connection that a request can keep,** for the schemes that authenticate one: `HTTPASM_REQUEST_PIN`, `httpasm_upstream_unpin` and `_unpin_close`; `httpasm_upstream_end_point` and `httpasm_tls_server_end_point`
   bind a token to its TLS connection (RFC 5929).
 - **Upstreams behind a proxy:** an HTTP one, in the clear or over TLS, by CONNECT or in absolute-form, and SOCKS 4, 4a and 5; `httpasm_upstream_tunnel_authorize` answers a proxy that asks who is there. Not released yet.
+
+### Added: an answer's trailer fields, and gRPC over `HttpAsmHandler` (2026-12-25)
+
+- **`HttpResponseMessage.TrailingHeaders` holds the fields behind an answer's body** once a program has read the body to its end, over HTTP/1.1, HTTP/2 and HTTP/3. They had been left out. In the C ABI
+  `httpasm_upstream_trailers` tells them of a streamed body, inside `on_body`'s call with status 1; an answer that comes whole has them in its response, as before.
+- **gRPC's client for .NET** (`Grpc.Net.Client`) works over the handler, with calls that stream both ways: it says in the trailers, and nowhere else, whether a call succeeded.
+- **`TE: trailers` goes out** in a request, over HTTP/1.1 with the `TE` option in `Connection` that belongs to it (`httpasm_h1_write_request`, and every client over it). It had been refused. Any other `TE` asks for a transfer
+  coding that nothing here undoes: the writer refuses it, and the handler leaves it out. Not released yet.
+
+### Fixed: a request's content and its answer waited for each other (2026-12-25)
+
+- **A content goes on beside its answer.** Over HTTP/2 and HTTP/3 a server may answer while it still reads. An answer's head had ended the request's content, so a server that sends back what it reads waited for the rest of it for
+  good. `SendAsync` completes at the head, as with .NET's handler, and .NET's own kinds of content are sent first, for a program disposes them once it has the answer.
+- **A flush sends the request's head,** though nothing is written yet: who flushes then wants the server to speak first. It had sent nothing, and both sides waited. Not released yet.
+
+### Fixed: a body disposed between two reads seemed to have ended (2026-12-25)
+
+A streamed answer that one thread disposed while another read it could say 0, the end of a body, in the middle of it, over HTTP/1.1 with the workers engine: the end of the worker's own drain of the rest was told to
+the reader. It is an `ObjectDisposedException` now, as for every read after a disposal. Not released yet.
+
+### Changed: a trailer section that speaks of the connection is refused (2026-12-25)
+
+Over HTTP/2 and HTTP/3 a message with a connection-specific field (`Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`, `Upgrade`, a `TE` that is not `trailers`) is malformed wherever the field stands (RFC 9113
+8.2.2, RFC 9114 4.2). Behind the body it had been let in. `httpasm_h2_trailers` and `httpasm_h3_trailers` answer `-HTTPASM_ERROR_H2_CONNECTION_FIELD` now: the server answers such a request as any malformed one, and an answer with
+such a trailer fails. .NET's handler takes them. Not released yet.
 
 ### Added: a blocking client that another thread can stop (2026-12-24)
 
@@ -68,6 +94,11 @@ held the request, a thread of the pool and one of the origin's connections. Both
 - A content of no octets goes with its length, whatever the method (an empty `StringContent` with a DELETE), and a request without content says `Content-Length: 0` where HTTP itself does not define its method
   (`PROPFIND`, `QUERY`, one of the program's own): a server that wants a length answers 411 to one without. It had been said of POST, PUT and PATCH alone. In the C ABI a caller says so with
   `HTTPASM_REQUEST_CONTENT_LENGTH` in the request's flags, to `httpasm_client_send` and to the upstream's posts.
+- A method that HTTP knows goes out in capital letters, however a program wrote it: `new HttpMethod("post")` had gone out as `post`, which a server answers with 405 or 501. A Digest answer signs what goes out.
+- A request of a version that is none of HTTP's is a `NotSupportedException` before anything else is looked at (it had gone out as the next version below), and `TransferEncodingChunked` without a content is an
+  `HttpRequestException` (it had gone out without the field).
+- `IdleTimeout`, `ConnectionLifetime`, `KeepAlivePingDelay` and `KeepAlivePingTimeout` take spans of any length, and one of more than 24 days has no end: `TimeSpan.MaxValue`, which programs write for "never", had been
+  refused.
 - What a request's content throws while it writes itself comes out as it was thrown, but for an `IOException` and an `InvalidOperationException`, which stand inside an `HttpRequestException`. The workers engine had put
   everything into one, so a program's own exception was not caught where it had been. Not released yet.
 

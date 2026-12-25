@@ -152,6 +152,12 @@
 # sends new data before what it lost, so a receiver that holds less than it advertised stalls it for good, as our server
 # did until 2026-12-23. It needs dotnet and libmsquic (Microsoft's package of that name, or its folder in HTTPASM_MSQUIC).
 #
+# And (M5's client, C5) gRPC over the HttpClient handler, the peer "dotnet_grpc": the suite's own classes HttpClientGrpcTests
+# (grpc-dotnet's client on HttpAsmHandler against grpc-dotnet's server on Kestrel: every kind of call, failures, deadlines, cancels),
+# HttpClientTrailerTests (the fields behind an answer, beside .NET's handler) and HttpClientConversationTests (a server that answers
+# while the request's content still goes, beside .NET's handler too), run from the built suite where .NET finds a msquic:
+# their HTTP/3 cases need one on Kestrel's side, and .NET's handler's, and the suite's own runs have none.
+#
 # And (M5's client, C5) HTTP authentication, the peer "auth": httpasm-auth (tests/interop/auth.c: refused, it answers the strongest
 # challenge, then sends requests under one nonce) against servers that judge every answer by code of their own - Apache's
 # mod_auth_digest (MD5, qop=auth; it refuses a count that is not the next one, and proves with each answer that it knows the password
@@ -160,7 +166,7 @@
 #
 # Usage: tests/interop/run.sh [Release|Debug] [PEER...]   (PEER: curl openssl gnutls bssl rustls
 #   browsers nginx h2o quictls quicossl hqossl h3ossl nghttp aioquic aioquic_server ossl_server browsers_h3 curl_h3,
-#   (M5's client, C3d step 2, C4f, C4g, C5) up_h2 up_h3 up_proxy dotnet_h3 auth,
+#   (M5's client, C3d step 2, C4f, C4g, C5) up_h2 up_h3 up_proxy dotnet_h3 dotnet_grpc auth,
 #   default all; and schannel, only when named). HTTPASM_INTEROP_TLS (M3 step
 #   10c) names the versions whose cases run: "1.3 1.2" (default), "1.3" (each peer's peer_*
 #   function) or "1.2" (its tls12_*). HTTPASM_DOTNET_EXE: the schannel cases' dotnet.exe (default
@@ -184,7 +190,7 @@ if [ "${1:-}" = "Release" ] || [ "${1:-}" = "Debug" ]; then
 fi
 peers=("$@")
 [ "${#peers[@]}" -eq 0 ] && peers=(curl openssl gnutls bssl rustls browsers nginx h2o quictls quicossl hqossl h3ossl nghttp aioquic
-                                   aioquic_server ossl_server browsers_h3 curl_h3 up_h2 up_h3 up_proxy dotnet_h3 auth)
+                                   aioquic_server ossl_server browsers_h3 curl_h3 up_h2 up_h3 up_proxy dotnet_h3 dotnet_grpc auth)
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cache="${HTTPASM_CACHE:-$HOME/.cache/httpasm}"
 work="$cache/interop"
@@ -3045,6 +3051,31 @@ peer_dotnet_h3() {
 # tls12_dotnet_h3: nothing - QUIC is TLS 1.3's alone (RFC 9001 4.2).
 tls12_dotnet_h3() { :; }
 
+# ===== (M5's client, C5) gRPC over the HttpClient handler, and the trailers it lives by, over HTTP/3 too
+
+# peer_dotnet_grpc: the suite's three classes, from the built suite, a case each. A class that skipped anything found no msquic: that is
+# a peer which is not there, not a pass.
+peer_dotnet_grpc() {
+  local dotnet class log status suite="$here/tests/HttpAsm.Tests/bin/$config/net10.0/HttpAsm.Tests.dll"
+  dotnet="$(command -v dotnet || echo "$HOME/.dotnet/dotnet")"
+  [ -x "$dotnet" ] || { skip dotnet_grpc "no dotnet"; return; }
+  [ -f "$suite" ] || { skip dotnet_grpc "the suite is not built: dotnet build tests/HttpAsm.Tests -c $config"; return; }
+  for class in HttpClientGrpcTests HttpClientTrailerTests HttpClientConversationTests; do
+    log="$(logname "dotnet_grpc: $class")"
+    timeout 600 env ${HTTPASM_MSQUIC:+LD_LIBRARY_PATH="$HTTPASM_MSQUIC"} "$dotnet" "$suite" -class "HttpAsm.Tests.$class" > "$log" 2>&1
+    status=$?
+    if [ "$status" = 0 ] && ! grep -q "Skipped: 0," "$log"; then
+      skip "dotnet_grpc: $class" ".NET finds no msquic: Microsoft's package libmsquic, or the folder of its libmsquic.so.2 in HTTPASM_MSQUIC"
+    else
+      result "dotnet_grpc: $class - $(grep -o 'Total: [0-9]*' "$log" | tail -1 | tr -dc 0-9) cases, over HTTP/1.1, HTTP/2 and HTTP/3" "$status" \
+        "exit $status: $(grep -A3 '\[FAIL\]' "$log" | head -8 | tr '\n' ' ' | head -c 600)"
+    fi
+  done
+}
+
+# tls12_dotnet_grpc: nothing - what lies above TLS does not change with its version.
+tls12_dotnet_grpc() { :; }
+
 # ===== (M5's client, C5) httpasm-auth - the library's Basic and Digest (tests/interop/auth.c) - against Apache, lighttpd and nginx.
 
 # auth_case NAME EXPECT AUTH-ARGS...: httpasm-auth against the running server; passes when its output holds a line matching each of
@@ -3209,7 +3240,7 @@ tls12_auth() { :; }
 for p in "${peers[@]}"; do
   case "$p" in
     curl|openssl|gnutls|bssl|rustls|browsers|nginx|h2o|quictls|quicossl|hqossl|h3ossl|nghttp|aioquic|aioquic_server) ;;
-    ossl_server|schannel|browsers_h3|curl_h3|up_h2|up_h3|up_proxy|dotnet_h3|auth) ;;
+    ossl_server|schannel|browsers_h3|curl_h3|up_h2|up_h3|up_proxy|dotnet_h3|dotnet_grpc|auth) ;;
     *) echo "run.sh: unknown peer $p" >&2; exit 2 ;;
   esac
   # (10c) each peer's TLS 1.3 cases, then its TLS 1.2 cases, as HTTPASM_INTEROP_TLS names them -
