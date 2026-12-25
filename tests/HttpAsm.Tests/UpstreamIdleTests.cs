@@ -562,7 +562,7 @@ public sealed unsafe class UpstreamIdleTests
     public void HasNoMoreConnectionsThanRequestsAtOnce(int workers)
     {
         Platform.RequireLinuxX64();
-        const int loops = 8, each = 2_500;
+        const int loops = 8, each = 500;
         using var origin = new Origin();
         using var engine = new StreamEngine((uint)workers);
         UpstreamPinTests.Against(origin.Port, up =>

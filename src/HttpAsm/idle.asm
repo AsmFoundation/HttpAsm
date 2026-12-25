@@ -126,7 +126,7 @@ global ha_idle_posted:function hidden (ha_idle_posted.end - ha_idle_posted)
 align 16
 ha_idle_posted:
     cmp     qword [rdi + upool.tells_at], 0
-    je      .first
+    je      .first                          ; (known once, it stays: asking again would find the same)
 .known:
     test    dword [rsi + usend.stream], UST_CLAIMED
     jz      .out
@@ -146,7 +146,7 @@ ha_idle_posted:
     mov     r13, [rdi + upool.upstream]
     mov     rax, [r13 + upstream.idle]
     test    rax, rax
-    jnz     .made
+    jnz     .made                           ; (else this worker would make some too, and give them back below)
     ; The upstream's first: the counts, all 0, in cache lines of their own.
     mov     eax, [rdx + server.worker_count]
     add     eax, uidle.units + 63
@@ -244,7 +244,7 @@ ha_idle_tell:
     xor     ecx, ecx
 .left:
     cmp     ecx, eax
-    je      .out
+    je      .out                            ; all of them are claimed: there is nothing to take back, and no line to ask for
     lock cmpxchg [rdx], cl
     jne     .back                           ; a post took one off meanwhile: al is what the count is
     sub     ecx, eax
