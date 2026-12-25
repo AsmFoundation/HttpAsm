@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Net.Sockets;
 using System.Security.Cryptography.X509Certificates;
@@ -15,7 +16,7 @@ namespace HttpAsm.Tests;
 public sealed class TunnelLifeTests
 {
     /// <summary>Linux's errno's, less their sign.</summary>
-    private const int Econnrefused = 111, Econnreset = 104, Ecanceled = 125, Eproto = 71;
+    private const int Eacces = 13, Econnrefused = 111, Econnreset = 104, Ecanceled = 125, Eproto = 71;
 
     /// <summary>What a 200 to CONNECT looks like.</summary>
     private const string Opens = "HTTP/1.1 200 Connection established\r\n\r\n";
@@ -128,16 +129,19 @@ public sealed class TunnelLifeTests
     /// <summary>
     /// Behind the grant lie 40,000 octets more, in one write, on a connection whose input a refusal of 30,000 octets had made large before. An HTTP/2 origin may
     /// speak first: its SETTINGS are heard, and frames of a type nobody knows passed over, however many of them the tunnel's reader had taken with the
-    /// grant. Before TLS they are no server's: the handshake refuses them, and none is written past the layer's own input.
+    /// grant. Before TLS they are no server's: the handshake refuses them, and none is written past the layer's own input. It refuses a few words of HTTP/1.1's too, which came
+    /// with the grant and which nothing follows: it does not wait for a server that has spoken.
     /// </summary>
     /// <param name="tls">Whether the origin's TLS is expected behind the grant.</param>
+    /// <param name="few">Whether there are a few words instead.</param>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void TakesWhatLiesBehindTheGrant(bool tls)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void TakesWhatLiesBehindTheGrant(bool tls, bool few)
     {
         Platform.RequireLinuxX64();
-        byte[] behind =
+        byte[] behind = few ? "HTTP/1.1 408 Too Late\r\n\r\n"u8.ToArray() :
         [
             .. H2Peer.Frame(H2Peer.Settings, 0, 0, []), .. H2Peer.Frame(0x21, 0, 0, new byte[16_000]), .. H2Peer.Frame(0x21, 0, 0, new byte[16_000]),
             .. H2Peer.Frame(0x21, 0, 0, new byte[8_000]),
@@ -421,6 +425,55 @@ public sealed class TunnelLifeTests
 
         upload.WaitHead();
         Assert.Equal(-Econnreset, upload.HeadError);
+    }
+
+    /// <summary>
+    /// A close says goodbye to everybody who speaks TLS (RFC 9846 6.1): to the origin through the proxy's layer, then to the proxy itself, whose close_notify is the last record
+    /// of all. What the client sent is kept in front of the proxy, where an alert shows by its record's length: 19 octets, two of them its own, and 41 for one of the origin's, inside a
+    /// record of the proxy's.
+    /// </summary>
+    /// <param name="spoken">What the origin speaks.</param>
+    [Theory]
+    [InlineData(Spoken.Http1)]
+    [InlineData(Spoken.Tls)]
+    [InlineData(Spoken.Http2Tls)]
+    [InlineData(Spoken.Http2)]
+    public void SaysGoodbyeToTheOriginAndToTheProxy(Spoken spoken)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki(["proxy.test"]);
+        using var origin = new EchoOrigin(spoken);
+        using var proxy = ScriptedProxy.Tunnels(origin.Port, pki.Server);
+        using var sent = new MemoryStream();
+        using var over = new ManualResetEventSlim();
+        using var wire = new ScriptedProxy(hop =>
+        {
+            hop.Relay(proxy.Port, heard: sent);
+            over.Set();
+        });
+        using var any = new HttpsClientConfig();
+        using (var upstream = new TunnelUpstream { Proxies = [wire.Port], ProxyTls = any, Member = origin.Member, OriginTls = origin.Tls }.Open())
+        using (var engine = new H2Engine())
+        {
+            H2Call call = engine.Send(upstream.Pointer, "GET", "/");
+            call.Wait();
+            Assert.Equal((0, origin.Echo("GET", "/")), (call.Error, call.BodyText));
+        }
+
+        Assert.True(over.Wait(TunnelAbi.Patience, TestContext.Current.CancellationToken), "the connection stayed open");
+        byte[] octets = sent.ToArray();
+        var records = new List<(byte Type, int Length)>();
+        for (int at = 0; at < octets.Length; at += 5 + records[^1].Length)
+        {
+            records.Add((octets[at], BinaryPrimitives.ReadUInt16BigEndian(octets.AsSpan(at + 3))));
+        }
+
+        // (23: application_data, as which TLS 1.3 sends whatever it has sealed.)
+        (byte Type, int Length)[] last = spoken is Spoken.Tls or Spoken.Http2Tls ? [(23, 41), (23, 19)] : [(23, 19)];
+        Assert.Equal(last, records.TakeLast(last.Length));
+        wire.AssertNoFailures();
+        proxy.AssertNoFailures();
+        origin.AssertNoFailures();
     }
 
     /// <summary>
@@ -720,7 +773,8 @@ public sealed class TunnelLifeTests
 
     /// <summary>
     /// Several proxies to one origin, without HTTPASM_UPSTREAM_FAIL_FAST: one that is not there, or closes, rests, and the next takes the request; when all of them rest
-    /// it fails, and no code but a proxy's says so. A proxy that refuses is up: its word is final.
+    /// it fails, and no code but a proxy's says so. A proxy that refuses is up: its word is final. So is on_tunnel's about one that it would not
+    /// have: the next one is not asked.
     /// </summary>
     [Fact]
     public void TriesTheNextProxy()
@@ -754,6 +808,15 @@ public sealed class TunnelLifeTests
             Assert.Equal(-(TunnelAbi.ErrorStatus + 403), call.Error);
         }
 
+        using (var unproven = ScriptedProxy.Tunnels(origin.Port))
+        using (var upstream = new TunnelUpstream { Proxies = [unproven.Port, good.Port], Change = Patient, OnTunnel = _ => 0, OnOver = _ => 1 }.Open())
+        {
+            H2Call call = engine.Send(upstream.Pointer, "GET", "/");
+            call.Wait();
+            Assert.Equal((-(TunnelAbi.Error + Eacces), 1), (call.Error, unproven.Connections));
+        }
+
+        Assert.Equal(1, good.Connections);
         using (var upstream = new TunnelUpstream { Proxies = [ScriptedUpstream.ClosedPort(), closes.Port], Change = Patient }.Open())
         {
             H2Call call = engine.Send(upstream.Pointer, "GET", "/");
@@ -1017,7 +1080,8 @@ public sealed class TunnelLifeTests
     /// <summary>
     /// The kernel's round trip ends at the proxy, which here is next door whatever is behind it: it is not asked, and the origin's acknowledgment of our SETTINGS is
     /// timed instead. One that takes 30 ms makes the origin far, and its streams' windows are raised to 1 MiB; one that comes at once leaves them at 64 KiB:
-    /// at once, on a machine whose threads may be late, is right behind the grant, in the same write - it is there when our SETTINGS go.
+    /// at once, on a machine whose threads may be late, is right behind the grant, in the same write - it is there when our SETTINGS go. How long the origin then thinks
+    /// about its answer, here 30 ms, says nothing of the way to it.
     /// </summary>
     /// <param name="spoken">What the origin speaks.</param>
     /// <param name="far">Whether the acknowledgment takes its time.</param>
@@ -1034,6 +1098,7 @@ public sealed class TunnelLifeTests
         void Answer(H2Peer peer)
         {
             int s = peer.Next().Stream;                                                 // (its SETTINGS are read before, and acknowledged there)
+            Pause.AtLeast(30);
             peer.SendHeaders(s, false, (":status", "200"), ("content-length", $"{body.Length}"));
             peer.SendBody(s, body, true);
             peer.Sync();

@@ -74,7 +74,8 @@ internal unsafe struct HttpAsmRedirect
     public uint LocationLength;
     /// <summary>In: <see cref="Next"/>'s octets, <see cref="Native.UriRoom"/> at least.</summary>
     public uint NextCapacity;
-    /// <summary>In: <see cref="Native.RedirectContent"/> for a request with content, else 0.</summary>
+    /// <summary>In: whether the answered request had content, and whether that can go again (HTTPASM_REDIRECT_CONTENT, _CONTENT_ONCE). 0 here, always: it decides nothing but <see cref="RedirectNextFlags.Resend"/> and an answer that says "spent",
+    /// and the handler asks for neither - its message has its content or none, and whether an <see cref="HttpContent"/> can be read again is known only once it was tried.</summary>
     public uint Flags;
     /// <summary>In: the answer's status.</summary>
     public ushort Status;
@@ -114,10 +115,6 @@ internal static unsafe partial class Native
 
     /// <summary>HTTPASM_FIELD_LOCATION (httpasm_fields.h).</summary>
     internal const ushort FieldLocation = 37;
-
-    /// <summary>HTTPASM_REDIRECT_CONTENT: the answered request had content, be it empty. (HTTPASM_REDIRECT_CONTENT_ONCE, content that
-    /// cannot go twice, is not used: whether an <see cref="HttpContent"/> can be read again is known only once it was tried.)</summary>
-    internal const uint RedirectContent = 1;
 
     /// <summary>HTTPASM_URI_ROOM: the room that a next URI may need at most, whatever comes out.</summary>
     /// <param name="uriLength">The answered request's URI, octets.</param>

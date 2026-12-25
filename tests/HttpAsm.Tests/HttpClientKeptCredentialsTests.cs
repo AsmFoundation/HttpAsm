@@ -198,7 +198,7 @@ public sealed class HttpClientKeptCredentialsTests
     }
 
     /// <summary>A connection that waits, which counts what becomes of it.</summary>
-    private sealed class Waiting() : KeptConnection(default)
+    private sealed class Waiting() : KeptConnection(new Origin(IPAddress.Loopback, 80, "a.example"))
     {
         /// <summary>How often it was given back.</summary>
         public int Returned { get; private set; }
