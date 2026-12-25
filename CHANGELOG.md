@@ -197,7 +197,7 @@ for it, five seconds at the most, and not for a server that is gone. Not release
   stream", which no retry policy knows. A server that takes a request over HTTP/1.1 alone gets it so now for the same reason.
 - **A redirect to a host that has no name** (`http://a%EF%BC%8Fb.example/`, whose letter IDNA makes a slash of) leaves its 3xx answer to the program. It had ended the request with a `UriFormatException`.
 - **A server that writes its own name in another form** - `http://bücher.example/` where the request said `xn--bcher-kva.example`, `http://127.1/` from `127.0.0.1` - is the same origin: the `Cookie`, `Host`, `Referer` and `Origin` that the
-  program wrote go along.
+  program wrote go along, and a link-local address keeps its zone.
 - **With `HttpAsmClientEngine.Blocking`:** a content that disposes the stream it writes to (a `GZipStream` or a `StreamWriter` that was not told to leave it open) goes out whole, where it had gone out empty and nobody was told; an answer that
   is disposed while a copy of it still runs keeps its array to itself, where the copy could end with another answer's octets in it; an answer that finds no memory ends its connection, which had stayed open for as long as the process; an answer
   that no array can hold is refused at its head, or where it passes 2 GB, with `HttpRequestError.ConfigurationLimitExceeded`, where the engine had read on for as long as the server sent; an `IdleTimeout` or `ConnectionLifetime` of less

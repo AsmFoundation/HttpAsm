@@ -188,6 +188,12 @@ internal sealed class RedirectHandler : HttpMessageHandlerStage
                     && nextUri.Scheme == requestUri.Scheme && nextUri.Port == requestUri.Port && HttpConnectionHandler.HostOf(nextUri) == host)
                 {
                     next &= ~RedirectNextFlags.Crosses;
+                    if (requestUri.HostNameType == UriHostNameType.IPv6)
+                    {
+                        // The same address in another form: its zone was not put back, for the library had called it another place.
+                        redirect.NextFlags = next;
+                        nextUri = UriOf(buffer.Slice(length, (int)redirect.NextLength), redirect, requestUri);
+                    }
                 }
 
                 return nextUri;

@@ -859,6 +859,7 @@ public sealed class HttpClientRedirectTests
     [InlineData("http://[fe80::1%25eth0]/from", "/to", "http://[fe80::1%25eth0]/to", null)]
     [InlineData("http://[fe80::1%25eth0]:81/from#here", "to", "http://[fe80::1%25eth0]:81/to#here", "http://[fe80::1]:81/to#here")]
     [InlineData("http://[fe80::1%25eth0]/from", "http://[fe80::1]/to", "http://[fe80::1%25eth0]/to", "http://[fe80::1]/to")]
+    [InlineData("http://[fe80::1%25eth0]/from", "http://[FE80:0:0:0:0:0:0:1]:80/to", "http://[fe80::1%25eth0]/to", "http://[fe80::1]/to")]
     [InlineData("http://[fe80::1%25eth0]/from", "http://[fe80::2]/to", "http://[fe80::2]/to", null)]
     [InlineData("http://[fe80::1%25eth0]/from", "http://[fe80::1]:81/to", "http://[fe80::1]:81/to", null)]
     [InlineData("http://user:pw@a.example/from", "/to", "http://a.example/to", "http://user:pw@a.example/to")]
