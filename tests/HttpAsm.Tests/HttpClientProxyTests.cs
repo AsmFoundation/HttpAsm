@@ -451,14 +451,13 @@ public sealed class HttpClientProxyTests
     }
 
     /// <summary>A User-Agent that no field may have is its request's failure, and is told to no proxy. The next request to that server goes through: ours in a tunnel that was asked for without one, .NET's handler with its own.</summary>
-    /// <param name="which">Whose handler. (.NET's sends a value with a space at an end as it is, and ours refuses it: HttpClient's own setters cut them off.)</param>
+    /// <param name="which">Whose handler.</param>
     /// <param name="agent">The first request's.</param>
     /// <returns>The test.</returns>
     [Theory]
     [InlineData(SideBySideHandler.DotNet, "caf\u00e9")]
     [InlineData(SideBySideHandler.Workers, "caf\u00e9")]
-    [InlineData(SideBySideHandler.Workers, "one ")]
-    [InlineData(SideBySideHandler.Workers, " one")]
+    [InlineData(SideBySideHandler.Workers, "a\u007fb")]
     public async Task TellsNoProxyAUserAgentThatNoFieldMayHave(SideBySideHandler which, string agent)
     {
         Platform.RequireLinuxX64();
@@ -479,6 +478,36 @@ public sealed class HttpClientProxyTests
         Assert.Equal("GET /a origin.test ", await response.Content.ReadAsStringAsync(ct));
         Assert.Equal(which == SideBySideHandler.DotNet, Assert.Single(through.Heads).Contains("User-Agent: two", StringComparison.Ordinal));
         Assert.Equal(which == SideBySideHandler.DotNet, through.Heads.Any(head => head.Contains("User-Agent", StringComparison.OrdinalIgnoreCase)));
+    }
+
+    /// <summary>The blanks around a User-Agent are no part of it (RFC 9110 5.5), for the proxy as for the server behind it: both are told it without them, and an empty one is told to nobody but the server.</summary>
+    /// <param name="agent">As the program wrote it.</param>
+    /// <param name="told">What the proxy reads; null: that the program has none.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("one ", "one")]
+    [InlineData(" one", "one")]
+    [InlineData("\t one two \t", "one two")]
+    [InlineData(" ", null)]
+    public async Task TellsTheProxyAUserAgentWithoutTheBlanksAroundIt(string agent, string? told)
+    {
+        Platform.RequireLinuxX64();
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var pki = new TlsTestPki(["origin.test"]);
+        using var origin = new TlsOrigin(pki.Server, connection =>
+        {
+            if (TlsOrigin.ReadHead(connection.Stream) is { } head)
+            {
+                TlsOrigin.Answer(connection.Stream, Encoding.Latin1.GetBytes(Assert.Single(head.Split("\r\n"), line => line.StartsWith("User-Agent:", StringComparison.Ordinal))));
+            }
+        });
+        using ScriptedProxy through = ScriptedProxy.Tunnels(origin.Port);
+        using HttpClient client = ProxyCases.Client(SideBySideHandler.Workers, ProxyCases.At(through), pki.Root);
+        using var request = new HttpRequestMessage(HttpMethod.Get, "https://origin.test/");
+        Assert.True(request.Headers.TryAddWithoutValidation("User-Agent", agent));
+        using HttpResponseMessage response = await client.SendAsync(request, ct);
+        Assert.Equal($"User-Agent: {told}", await response.Content.ReadAsStringAsync(ct));
+        Assert.Equal(told is null ? [] : [$"User-Agent: {told}"], Assert.Single(through.Heads).Split("\r\n").Where(line => line.StartsWith("User-Agent", StringComparison.OrdinalIgnoreCase)));
     }
 
     /// <summary>The limit on connections is each server's own where they are tunnels: two https servers are reached at once through one proxy with one connection allowed.</summary>

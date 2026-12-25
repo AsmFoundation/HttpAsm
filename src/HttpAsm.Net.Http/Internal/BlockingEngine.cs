@@ -360,6 +360,10 @@ internal sealed class BlockingEngine : IClientEngine
                     continue;
                 }
             }
+            // (C5) A request that breaks a rule of HTTP - a control character in a field, an Upgrade - is refused before anything of it is sent, with the codes that an answer has which does. The one is the program's own mistake,
+            // and the other its server's, so the library's writer is asked which it was. (Until 2026-12-25 both were InvalidResponse here, where the workers' engine refuses the first.)
+            if (-result is >= Errors.Rule and < Errors.Rule + 0x1000 && scratch.IsRefused(closes))
+                throw new HttpRequestException($"HttpAsm's client refused the request: {Errors.Describe(result)}.");
             throw Errors.Failure(result, "HttpAsm's client failed the request");
         }
     }

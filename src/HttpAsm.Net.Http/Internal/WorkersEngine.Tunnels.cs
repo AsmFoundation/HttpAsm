@@ -86,14 +86,14 @@ internal sealed partial class WorkersEngine
 
     /// <summary>A request's User-Agent for a CONNECT.</summary>
     /// <param name="request">The request.</param>
-    /// <returns>Its octets; null for a request without one, or with one that no request may have: that request is refused for it at its post, in words
-    /// of its own, and its upstream then stands without.</returns>
+    /// <returns>Its octets, without the blanks around them, as the request itself has it (<see cref="RequestScratch"/>); null for a request without one, or with one that no request may have: that request is refused for it at its post,
+    /// in words of its own, and its upstream then stands without.</returns>
     private static byte[]? UserAgentOf(HttpRequestMessage request)
     {
         if (!request.Headers.NonValidated.TryGetValues("User-Agent", out var values))
             return null;
-        var agent = values.ToString();
-        return agent.Length > 0 && !agent.AsSpan().ContainsAnyExceptInRange(' ', '~') && agent[0] != ' ' && agent[^1] != ' ' ? Encoding.ASCII.GetBytes(agent) : null;
+        var agent = values.ToString().Trim([' ', '\t']);
+        return agent.Length > 0 && !agent.AsSpan().ContainsAnyExceptInRange(' ', '~') ? Encoding.ASCII.GetBytes(agent) : null;
     }
 
     /// <summary>This engine as a callback's context, made at its first use: weak, so that a handler its owner forgot is not kept alive by it.</summary>

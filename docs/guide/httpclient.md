@@ -460,7 +460,7 @@ exception's message names the library's own code.
 | The request names no absolute URI | `InvalidOperationException` | - |
 | It asks for a version or a scheme that is none of HTTP's, or for `TransferEncodingChunked` in HTTP/1.0; or it needs HTTP/2, HTTP/3 or a proxy, and the engine is `Blocking` | `NotSupportedException` | - |
 | It sets `TransferEncodingChunked` and has no content | `HttpRequestException`: `Unknown` | `InvalidOperationException` |
-| It cannot be sent: a character past US-ASCII or a control character in a field; a field `Upgrade`, `Keep-Alive` or `Proxy-Connection`; CONNECT | `HttpRequestException`: `Unknown` | - |
+| It cannot be sent: a character past US-ASCII or a control character in a field; a field `Upgrade`; CONNECT | `HttpRequestException`: `Unknown` | - |
 | HTTP/3 alone may carry it, and it goes over `http` or through a proxy | `HttpRequestException`: `VersionNegotiationError` | - |
 | The name does not resolve | `HttpRequestException`: `NameResolutionError` | `SocketException` |
 | Nothing listens there, no route leads there | `HttpRequestException`: `ConnectionError` | `SocketException` |

@@ -229,7 +229,7 @@ internal sealed class RequestScratch
                             CloseRequested = true;
                 continue;
             }
-            if (string.Equals(header.Key, "Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(header.Key, "Transfer-Encoding", StringComparison.OrdinalIgnoreCase) || SaysHowToKeep(header.Key))
                 continue;
             // (C5) TE says what a client takes in a transfer besides chunked. Trailer fields it does, and gRPC sends "te: trailers" with every call; a transfer coding (TE: gzip) nobody here would undo, so a program's wish for one goes no
             // further than here (the library refuses it: HTTPASM_ERROR_FRAMING_FIELD). The option that belongs into Connection is the writer's, over HTTP/1.1 alone.
@@ -281,7 +281,7 @@ internal sealed class RequestScratch
             foreach (var header in content.Headers.NonValidated)
             {
                 // The writer frames the body itself, from the octets it is given.
-                if (string.Equals(header.Key, "Content-Length", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(header.Key, "Content-Length", StringComparison.OrdinalIgnoreCase) || SaysHowToKeep(header.Key))
                     continue;
                 AddField(header.Key, header.Value, ", ");
             }
@@ -295,6 +295,18 @@ internal sealed class RequestScratch
             AddSecret("Proxy-Authorization"u8, hop.ProxyAuthorization);
         }
     }
+
+    /// <summary>
+    /// (C5) Whether a field is one in which HTTP/1.0's clients asked a server, or a proxy, to keep their connection. A program may set them still, and here they are left out: how long a connection is kept is this client's own matter
+    /// (<see cref="HttpAsmClientOptions.IdleTimeout"/>), what either says holds between the two ends of one connection and never for the request (RFC 9110 7.6.1), and HTTP/2 and HTTP/3 take a request that has one for a malformed one
+    /// (RFC 9113 8.2.2, RFC 9114 4.2).
+    /// </summary>
+    /// <remarks>The library refuses a request with either (HTTPASM_ERROR_FRAMING_FIELD), which a program's author reads once and mends. Behind HttpClient such a field often comes from a setting or another library, and .NET's handler sends it: until 2026-12-25 every
+    /// request with one failed here. Upgrade, the third that the library refuses, still fails its request: whoever asks for another protocol has to hear that there is none.</remarks>
+    /// <param name="name">The field's name.</param>
+    /// <returns>True for the two.</returns>
+    private static bool SaysHowToKeep(string name) =>
+        string.Equals(name, "Keep-Alive", StringComparison.OrdinalIgnoreCase) || string.Equals(name, "Proxy-Connection", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// (C5) Whether a field that is a comma-separated list has a word among its members, their case aside. A member with parameters behind the word ("trailers;q=1") is another one: no list that is asked here gives its words any.
@@ -356,6 +368,27 @@ internal sealed class RequestScratch
         if (_secrets != _used)
             CryptographicOperations.ZeroMemory(Text.AsSpan(_secrets, _used - _secrets));
         _secrets = _used;
+    }
+
+    /// <summary>(C5) Whether the library's writer refuses the request that lies here: asked once one failed by a rule of HTTP, to tell a request that breaks one, of which nothing was sent, from an answer that does.</summary>
+    /// <param name="close">As <see cref="Fill"/>'s.</param>
+    /// <returns>True where it does.</returns>
+    /// <remarks>It writes the head once more, into memory of its own: nothing for a request that goes well.</remarks>
+    internal unsafe bool IsRefused(bool close)
+    {
+        var fields = new HttpAsmField[FieldCount];
+        // (each line's colon, blank and end, and the writer's own lines, beside the octets that lie here)
+        var head = new byte[_used + 4 * FieldCount + 512];
+        HttpAsmRequest request;
+        fixed (byte* text = Text)
+        fixed (HttpAsmField* records = fields)
+        fixed (byte* written = head)
+        {
+            Fill(&request, records, text, close);
+            var length = Native.H1WriteRequest(written, (nuint)head.Length, &request);
+            CryptographicOperations.ZeroMemory(head);                       // (credentials may be among the fields)
+            return length < 0;
+        }
     }
 
     /// <summary>

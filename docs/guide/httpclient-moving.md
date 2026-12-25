@@ -76,8 +76,7 @@ Going back is the same line again. Only a program with a store of cookies of its
 
 | In your program | Over `HttpAsmHandler` |
 |---|---|
-| A `Keep-Alive` or `Proxy-Connection` field of your own | The request is refused, and nothing is sent. Take it out: connections are kept without it |
-| Options of your own in `Connection`, a `TE` that asks for more than `trailers` | Are left out, the fields that the options name go; `close` is obeyed |
+| A `Keep-Alive` or `Proxy-Connection` field of your own, options of your own in `Connection`, a `TE` that asks for more than `trailers` | Are left out. The fields that the options name go; `close` is obeyed |
 | A request of version 1.0 | Goes as one of 1.1 |
 | `TransferEncodingChunked = true` on a content that knows its length | Goes with its `Content-Length` |
 | A request whose head is larger than an HTTP/2 server says it takes | Is sent all the same. A server may close the connection for it, as Kestrel does, and then every request on it fails. .NET's handler fails that one request alone, as this one does over HTTP/3 |
