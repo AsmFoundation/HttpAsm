@@ -290,7 +290,8 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_unpin_close")]
     internal static partial int UpstreamUnpinClose(nint server, ulong connection);
 
-    /// <summary>What binds a token to the TLS connection an answer came over (RFC 5929's tls-server-end-point). Footgun: inside head() alone, for a request with <see cref="RequestPin"/>.</summary>
+    /// <summary>What binds a token to the TLS connection an answer came over (RFC 5929's tls-server-end-point). Footgun: inside the callback that brought the answer alone - head(), for a request with <see cref="RequestPin"/>, or
+    /// on_tunnel, whose refusal came over the connection with the proxy.</summary>
     /// <param name="answer">The answer.</param>
     /// <param name="output">Receives it: room for <see cref="EndPointMost"/> octets.</param>
     /// <returns>Its octets; 0: nothing binds.</returns>

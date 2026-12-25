@@ -12887,7 +12887,7 @@ The second was built. `System.Net.Cookie` would have saved two types and cost th
 - **The blocking engine could not end a request that had begun,** whether by a token or by `HttpClient.Timeout`: a server that said nothing held the first run of these tests for twenty minutes. The library's client has got a cancel for it since (d3d496ef).
 
 *.NET's own cases* (v10.0.16: `HttpClientHandlerTest.AutoRedirect.cs`, `.Cookies.cs`, what `RemoteServer.cs`, `IdnaProtocolTests.cs` and `SocketsHttpHandlerTest.cs` ask of redirects and cookies) were gone through one by one, and became cases of these tests. Left out: metrics and
-diagnostics (C6), and a redirect through a proxy (with the proxies' part).
+diagnostics (C6). A redirect that leads from behind a proxy elsewhere is the proxies' part's: `HttpClientProxyAuthenticationTests.TellsNoServerBehindARedirect`.
 
 *What it costs* is counted, not timed: seven others used the lab's machine all the while, so `httpclient.sh` learned to count the client's own instructions over its timed window (`COUNT=on`). One core, HTTP/1.1 in the clear, 32 requests in flight, on a Xeon E5-2690 v2
 (`benchmarks/results/2026-12-25-0003-httpclient.md`; from round to round within one or two in a hundred, the blocking engine's within six):
@@ -13253,3 +13253,84 @@ int httpasm_upstream_tunnel_authorize(httpasm_server *server, uint64_t tunnel, c
 - **Without a proxy** a dial and a post meet one compare each, and a TLS connection one at each read and write of its socket: measured before and after.
 - **Found on the way.** Our parser refuses a 2xx to CONNECT whose Content-Length it cannot read ("x", "5, 6"), where RFC 9112 6.3 has a client ignore the field: to be put right here. .NET's handler (release/10.0) opens a
   tunnel for a 200 alone, and sends no HTTP/2 in the clear through an HTTP proxy (VersionNegotiationError).
+
+**C5, proxies in the handler** (2026-12-24, branch `c5-h-proxies`). The section above gives a caller of the C ABI tunnels; the handler chooses for each request which way it goes, as .NET's does, and says what became of it in .NET's words. .NET's
+`HttpConnectionPoolManager` was there for two things and is gone: its choice of a proxy is `HttpConnectionHandler.ProxyOf`, what it keeps connections apart by is `Origin`. Its lists of proxies to be tried one after another are left out: only Windows' and macOS' settings
+make one, through a type that .NET keeps to itself.
+
+- **Which proxy.** `HttpAsmClientOptions.Proxy`, or, where the program set none, the process' `HttpClient.DefaultProxy`; read once, at the handler's first request, and the credentials with it: the proxy's own, else `DefaultProxyCredentials`, for a proxy that the program set
+  as well (.NET's line; our option's text had said "for the system's"). Then for each place a request is sent to, a redirect's too: `IsBypassed`, then `GetProxy`. What either throws counts as "no proxy": .NET's rule, and a footgun that the guide names. A `ProxyServer` is made
+  once for each address and lives as long as the handler.
+- **Which way.** A `ProxyWay` in the `Origin` says it, and is part of what connections are kept apart by:
+
+| The server | The proxy | The library's kind | Who shares its connections |
+|---|---|---|---|
+| http, HTTP/1.1 | http, https | FORWARD: the proxy reads the request, whose target is the whole URI | every such request that goes through this proxy, whatever server it names (`Origin.Pool`) |
+| http, HTTP/2 alone | http, https | CONNECT, then HTTP/2 by prior knowledge | this server's of this protocol |
+| https | http, https | CONNECT, then the server's own TLS, whose ALPN chooses | this server's, by protocol and by the name its certificate must carry |
+| either | socks5, socks4a | SOCKS5, SOCKS4A: the proxy is told the name | this server's and this user's |
+| either | socks4 | SOCKS4: the proxy is told an IPv4 address, looked up here | the same |
+
+- **HTTP/3 goes through no proxy** (it runs over UDP). A request that may go lower goes as one that asked for HTTP/2; nothing is raced, and no Alt-Svc is listened to. One that may not is refused as by .NET's (`VersionNegotiationError`), before the proxy is asked for anything.
+- **Names.** Only the proxy's own is looked up here; the server's is the proxy's to resolve, but for SOCKS 4. A request that failed makes the next one look up the proxy's name again.
+- **A program's own Host header** names the server to the server - in its field, in its TLS handshake, in its certificate - and never to the proxy: the request-line and CONNECT say where the URI leads. (The library alone takes a request-line's host from the authority, so
+  `RequestScratch.Encode` writes the whole URI itself in that one case.)
+- **Where a request goes is chosen once for each place** (`RequestHop.Place`), however often credentials send it there: a connection that waits for the next message of NTLM's or Negotiate's is found on its own way alone, and an `IWebProxy` asked again may say something
+  else. .NET's asks once for a place, too.
+- **A 407 comes in two places.** A proxy that reads the request answers it with one, and `ProxyAuthentication.SendAsync` sends it again, inside the loop that answers a server's 401: both write what they have to say on the request's hop, each in a field of its own. One that is
+  asked for a tunnel refuses the CONNECT, which no request ever sees, and `on_tunnel` asks. What the proxy took is kept for both together, by the proxy's address.
+- **The engine** (`WorkersEngine.Tunnels.cs`) makes one upstream for each way. A proxy with credentials gets `on_tunnel`, whose context is the engine by a weak handle: nothing of a proxy keeps a handler alive that its program forgot. A dial's first question is answered inside the
+  call where the answer is there at once; a refusal's is copied and asked on .NET's pool, without the flow of whoever sent the last request, for a program's credentials may take their time. The end of a dial that asked goes to whoever answered it (`ProxyAuthentication.TunnelOver`),
+  on the worker: it lets go of what was kept for the dial, and may refuse an open tunnel whose proxy did not prove itself. A judge that throws has refused it. Answers are given until the last worker has ended, not until the handler is disposed: a request on its way may finish
+  within the stop's grace, and its dial waits for that answer. A value that no field may have is refused by the library, and the dial is told that there is none. Every value is wiped once the library has it.
+- **The blocking engine** goes through no proxy. It refuses the request in words that name the proxy, the server and both ways out, and sends nothing: to go to the server directly is what the program, or its machine's settings, ruled out.
+
+**.NET's own tests of its proxies** (its `HttpClientHandlerTest.Proxy.cs`, `HttpClientHandlerTest.DefaultProxyCredentials.cs`, `SocksProxyTest.cs`, and what `SocketsHttpHandlerTest.cs` and `HttpConnectionKeyTest.cs` have of them), gone through name by name: each has its
+like in the classes below, where both handlers are held to it. Left out are `WinHttpHandler`'s (`Proxy_SslProxyUnsupported_Throws`), Windows' lists of proxies (`MultiProxy_PAC_Failover_Succeeds`), `WebRequest.DefaultWebProxy`'s, and `HttpEnvironmentProxyTest`: the class
+that reads the environment is .NET's own and chooses for both handlers, so one run through each is enough (`FindsTheSystemsProxyInTheEnvironment`). Its activities and metrics are C6's.
+
+**Against other people's proxies** (`tests/interop/proxies/run.sh`, on the lab, 2026-12-25): squid 6.13 (in the clear and over TLS, open, and asking in Basic, Digest, NTLM and Negotiate, the last two judged by Samba 4.22.11), tinyproxy 1.11.2, microsocks 1.0.5 and
+OpenSSH 10.0p2's `ssh -D` in SOCKS 4, 4a and 5; behind them nginx 1.26.3 and httpasm-serve. Files compared octet by octet, 640 requests at 32 at once, contents of up to 3 MB given back, over HTTP/1.1 and HTTP/2, in the clear and over TLS, and refusals by their names:
+182 of 182 cases with our handler, 150 of 155 with .NET's. With GSS-API's NTLM (gss-ntlmssp 1.2.0) in the place of .NET's own: 96 of 96 of squid's, .NET's 73 of 75. What it showed:
+
+- **Squid reads 65,535 octets of a content that it refuses, and no more,** though its 407 says that the connection stays; it never answers the next request there (seen with a raw socket: 65,000 octets do, 70,000 do not). So a larger content in the first request through such a
+  proxy ends with the request's own timeout, over either handler. A request whose content waits for the proxy's word (Expect: 100-continue) gets through, for the next one takes another connection; the guide says so. NTLM and Negotiate have to stay on theirs: there only a
+  connection that was let in before carries a large content. (curl sends NTLM's first message without the content; .NET's handler does not, nor does ours.) .NET's handler, which keeps nothing of a proxy's, meets this with each large content: two of its failures.
+- **tinyproxy closes with a refusal, and does not read on:** the reset may overtake the 407. .NET's other three failures are of requests that tinyproxy reads: an answer that ended too soon, twice, and a content whose connection broke.
+- **Squid's own NTLM helper, `ntlm_fake_auth`,** sends a challenge whose target name lies outside of the message. Ours takes that for no challenge and hands the 407 on; .NET's own NTLM throws `ArgumentOutOfRangeException` out of the request.
+
+What a program catches, held to .NET's handler case by case (`HttpClientProxyTests`, `HttpClientSocksTests`, `HttpClientProxyAuthenticationTests`):
+
+| What failed | `HttpRequestError` | Inside |
+|---|---|---|
+| CONNECT refused | `ProxyTunnelError`, the proxy's status as the exception's | - |
+| SOCKS refused, spoke no SOCKS, or closed; what it cannot be told | `ProxyTunnelError` | `IOException` |
+| what the program's credentials threw for a tunnel | none: their own exception, as it is | |
+| the tunnel opened, and the proxy did not prove that it knows the credentials | `UserAuthenticationError`, status 401 (.NET says so of a proxy too) | - |
+| the proxy's name; the proxy not there | `NameResolutionError`; `ConnectionError` | `SocketException` |
+| the proxy's TLS | `SecureConnectionError` | `AuthenticationException` |
+| CONNECT not answered, or in no HTTP | `ResponseEnded`; `InvalidResponse` | `HttpIOException` |
+| what goes on in the open tunnel | as without a proxy; the message names the way | |
+
+**Where it departs from .NET's handler,** each with the test that holds both to their text:
+
+| .NET 10's | Ours | Why |
+|---|---|---|
+| HTTP/2 in the clear through an HTTP proxy fails (`VersionNegotiationError`) | goes through a tunnel (`CarriesHttp2InTheClearThroughATunnel`) | the proxy reads HTTP/1.1 alone, and a tunnel carries anything: gRPC's other clients do the same |
+| a 200 opens a tunnel | any 2xx does (`TakesAnAnswerThatOpensTheTunnel`) | RFC 9110 9.3.6 |
+| CONNECT's User-Agent is the last request's, whoever's that was | the first one's to that server (`TellsTheProxyTheProgramsUserAgent`) | the library writes a CONNECT once for all its tunnels to a server |
+| a SOCKS proxy's credentials are asked for at each connection, and a changed user's requests go over the old one's | with every request, and users' connections are kept apart (`KeepsUsersApart`) | a connection opened as one user must not carry another's request |
+| a SOCKS address without a port fails (`ArgumentOutOfRangeException`) | means 1080 (`ReadsAMissingPortAsSocksOwn`) | SOCKS' registered port, as curl and Go read it |
+| credentials without name and password are offered as a user of no letters | are none (`TakesEmptyCredentialsForNone`) | RFC 1929 has no empty name, and `CredentialCache.DefaultCredentials` are such ones here |
+| connects first, then finds that the proxy cannot be told the name, the address or the user | does not connect (`FailsWhereNoTunnelOpens`) | the answer is known before |
+| a reset in CONNECT's place is `Unknown` | `ResponseEnded`, as a close is (`TellsWhatAProxyDidInsteadOfAnswering`) | the library tells a close and a reset alike, and both say that no answer came |
+| a CONNECT that the proxy closed on is sent sixteen times | once (the same) | a new connection's close is the proxy's word on the request |
+| an https proxy hears nothing of the protocol it is asked in | hears http/1.1 by ALPN (`SaysWhatItAsksAProxyIn`) | a proxy that speaks HTTP/2 too must know (RFC 7301) |
+| goes on with a dial for five seconds after its only request was cancelled | ends it at once (`EndsARequestThatWaitsBehindAProxy`) | nobody waits for it |
+| is refused by a proxy that wants credentials at each request it reads and at each tunnel | once for the handler's life (`SendsUnaskedWhatTheProxyTook`, `SharesItBetweenRequestsAndTunnels`) | whatever goes through a proxy is one space (RFC 7617 2.2) |
+| names "/" as Digest's uri in a CONNECT | names the CONNECT's own target (`LetsTheUserThrough`) | RFC 7616 3.4.6; curl does |
+| writes what it tells a proxy into the program's request, and sends it once more with what it tells the server | each sending has its own, and the program's request stays as it was (`AnswersTheProxyAndTheServer`, `PutsItsCredentialsInThePlaceOfTheProgramsField`) | a proxy that counts refuses the copy, and in the middle of a server's NTLM that ends the request |
+| looks a server's name up for NTLM though the proxy alone may know it: `SocketException` | takes the name as it stands then (`NamesAServerThatTheProxyAloneKnows`) | behind a proxy that is the rule and not a fault |
+| leaves what NTLM tells an https proxy unbound | binds it to the proxy's certificate (`BindsItsMessagesToTheProxysCertificate`) | as what it tells a server (RFC 5929) |
+| asks the program's credentials twice for one answer | once (`AsksForCredentialsByTheProxysAddress`) | they may ask a person |
+| a tunnel's request given up while the program's credentials think waits for them | ends at once (`IsGivenUpWhileTheCredentialsThink`) | the dial asks them, not the request |
