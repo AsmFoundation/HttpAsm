@@ -122,6 +122,11 @@ bursts keeps as many as its largest burst had requests.
   ends after five seconds all the same. That is nobody's failure: the requests that wait begin another, and none of them hears of it. .NET's handler has the
   same rule. Without it a server that takes a connection and then says nothing would hold every later request to it, wherever no window is set
   for a connect.
+- **A limit that has to hold is one worker's, or the caller's.** `max_connections` counts for each worker, and a request waits for a connection of its own worker's,
+  though another one's idles. So either one worker has the whole limit (`HTTPASM_UPSTREAM_ONE_WORKER`) and its one thread carries every request, or
+  the caller counts, and posts no request that would wait: a post finds the connection that idles, whichever worker has it, and whoever hears an answer's end
+  posts the next request there and then, from inside the callback. `HttpAsmHandler` counts so for HTTP/1.1. An upstream that races HTTP/3 and
+  finds its server at HTTP/1.1 spreads its requests over the workers by itself where that gives each 64 connections or more, and stays on the one otherwise.
 - **A stream the server stalls fails alone,** at its own response window; a connection silent through a whole window is
   taken for dead, and its waiting requests go to a new one.
 - **A reader that waits holds back its own stream:** a streamed body's window is granted back as its reader takes octets,

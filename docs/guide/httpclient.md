@@ -328,7 +328,7 @@ goes as one of 1.1, and one of any other version than these four is refused.
   asks a client for one connection.
 - **A server that chooses HTTP/1.1** when offered `h2` as well is spoken to in HTTP/1.1 from its first such answer on,
   offering `http/1.1` alone, as .NET's handler stops offering it `h2`; the origin's requests then spread over the
-  workers, as HTTP/1.1's do.
+  workers, as HTTP/1.1's do (under [a low limit on connections](#the-options) neither: one worker carries them, and offers both).
 - **Past the server's stream limit** (its `SETTINGS_MAX_CONCURRENT_STREAMS`) the requests wait for a stream on the
   open connection; with `EnableMultipleHttp2Connections` another connection opens for them, on the same worker, up to
   `MaxConnectionsPerOrigin`.
@@ -436,6 +436,11 @@ The handler copies the options when it is built: changing them afterwards change
   An `IdleTimeout` below the server's own avoids that moment.
 - **`IdleTimeout` or `ConnectionLifetime` at zero** reuses nothing: every request asks the server to close. `Timeout.InfiniteTimeSpan`
   sets either no end, and so does anything past 24 days, `TimeSpan.MaxValue` say. The two windows of the pings read them alike.
+- **`MaxConnectionsPerOrigin` counts the connections of all workers together.** Requests over HTTP/1.1 that come past it wait, and go
+  in the order they came. Where a request leaves the protocol to its server (`https`, and version 2.0 or 3.0 with
+  `RequestVersionOrLower`), a limit that gives each worker fewer than 64 connections, below 1,024 on a machine with 16 CPUs, has one
+  worker carry that server's requests: enough for HTTP/2, and a ceiling where the server chooses HTTP/1.1. Such a program asks for
+  1.1 if it needs the speed of all its CPUs.
 - **A server that no request came for in a while is forgotten,** once its connections closed: a program may reach as many in its
   life as it likes, and pays for those that it still asks. The next request there begins as the first one did.
 - **`MaxResponseDrainSize` or `ResponseDrainTimeout` at zero** drains nothing: a response disposed before its end

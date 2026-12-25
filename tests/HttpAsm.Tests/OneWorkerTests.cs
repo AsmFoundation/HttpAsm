@@ -214,7 +214,7 @@ public sealed class OneWorkerTests
 
 /// <summary>
 /// (C3e) The test classes that make HTTPASM_UPSTREAM_ONE_WORKER upstreams - OneWorkerTests, HttpClientHttp2Tests, whose
-/// handler sets the flag on every HTTP/2 upstream by default, and (C4d) UpstreamRaceWorkersTests and HttpClientHttp3Tests: run in turn, never beside
+/// handler sets the flag on every HTTP/2 upstream by default, (C5) HttpClientConnectionsTests, whose low limits set it, and (C4d) UpstreamRaceWorkersTests and HttpClientHttp3Tests: run in turn, never beside
 /// each other, so the turns OneWorkerTests' spread test reads are its own (the counter is the process's).
 /// </summary>
 [CollectionDefinition(nameof(OneWorkerCollection))]
