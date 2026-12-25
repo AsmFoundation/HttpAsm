@@ -170,12 +170,13 @@ public sealed unsafe class UpstreamH2Tests
     /// The request's fields as HTTP/2 has them (RFC 9113 8.2, 8.3): the four pseudo-fields first - :method, :scheme
     /// http, :authority from Host, :path -, every name lower-cased, Host and the one connection-specific field a head
     /// can hold left out (the writer's own Connection: close for HTTPASM_REQUEST_CLOSE: the writer refuses a caller's
-    /// Connection, Keep-Alive, Proxy-Connection, TE and Upgrade), the rest as given; and the client's preface: SETTINGS
+    /// Connection, Keep-Alive, Proxy-Connection and Upgrade), the rest as given, (M5's client, C5) TE: trailers with them and without
+    /// the connection option that HTTP/1.1 needs beside it; and the client's preface: SETTINGS
     /// with push off, its stream window - (C3a step 2) 65,536 octets: httpasm.h's one input (64 KiB) of a streamed body -
     /// and header list limit, and the connection window raised to 16 MiB.
     /// </summary>
     [Fact]
-    [Requirement("RFC9113-8.3.1-2.3.2#1", "RFC9113-8.3.1-2.3.3#1")]
+    [Requirement("RFC9113-8.3.1-2.3.2#1", "RFC9113-8.3.1-2.3.3#1", "RFC9113-8.2.2-2#1", "RFC9113-8.2.2-2#2")]
     public void SendsTheRequestsFieldsAsHttp2Has()
     {
         Platform.RequireLinuxX64();
@@ -195,14 +196,14 @@ public sealed unsafe class UpstreamH2Tests
         try
         {
             H2Call call = engine.Send(upstream, "OPTIONS", "/q?x=1", requestFlags: Abi.RequestClose, fields:
-                [("Accept", "text/plain"), ("X-Mixed-Case", "Value Kept")]);
+                [("Accept", "text/plain"), ("TE", "trailers"), ("X-Mixed-Case", "Value Kept")]);
             call.Wait();
             Assert.Equal(0, call.Error);
             Assert.Equal(204, call.Status);
             Assert.NotNull(request);
             Assert.Equal(
                 [":method: OPTIONS", ":scheme: http", ":authority: post.test", ":path: /q?x=1", "accept: text/plain",
-                 "x-mixed-case: Value Kept"],
+                 "te: trailers", "x-mixed-case: Value Kept"],
                 request!.Fields.Select(f => f.ToString()));
             Assert.Equal(0u, settings![2]);                         // ENABLE_PUSH off
             Assert.Equal(65536u, settings[4]);                      // INITIAL_WINDOW_SIZE: 64 KiB a stream (step 2)
@@ -2156,7 +2157,7 @@ public sealed unsafe class UpstreamH2Tests
             Assert.Equal(1, call.WaitEnd());
             Assert.Equal(body, call.Body);
             Assert.Equal(pull ? [(1000, 1)] : [(1000, 0), (0, 1)], call.Calls.Select(c => (c.Length, c.Status)));
-            Assert.Equal(["x-digest: abc"], call.Trailers);
+            Assert.Equal(["x-digest: abc"], call.Trailers!);
             origin.AssertNoFailures();
         }
         finally

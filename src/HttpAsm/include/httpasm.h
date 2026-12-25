@@ -151,7 +151,7 @@ typedef struct httpasm_request {
 #define HTTPASM_ERROR_TE_NOT_CHUNKED        21  /* chunked missing, repeated, or not final */
 #define HTTPASM_ERROR_TE_UNKNOWN            22  /* a coding not implemented yet: 501 */
 #define HTTPASM_ERROR_EXPECT                23  /* an expectation other than 100-continue: 417 */
-#define HTTPASM_ERROR_FRAMING_FIELD         24  /* a writer was given a field it owns */
+#define HTTPASM_ERROR_FRAMING_FIELD         24  /* a writer was given a field it owns, or a TE but a request's "trailers" */
 #define HTTPASM_ERROR_STATUS                25  /* a status outside 100-599, or a bad status-line */
 #define HTTPASM_ERROR_CHUNK                 26  /* malformed chunked framing */
 #define HTTPASM_ERROR_AUTHORITY             27  /* an authority with octets Host may not hold */
@@ -6777,7 +6777,11 @@ int64_t httpasm_h1_write_response(uint8_t *out, size_t cap, httpasm_response *re
  * Always HTTP/1.1. Returns the length, 0 if cap is too small, or -HTTPASM_ERROR_* (a
  * content_length past 2^63 - 1: -HTTPASM_ERROR_CONTENT_LENGTH, as for responses). (M5's client, C5) For an
  * HTTP proxy, HTTPASM_REQUEST_ABSOLUTE writes the target as an http URI, Host all the same (RFC 9112 3.2.2);
- * an authority that names no host is then -HTTPASM_ERROR_AUTHORITY. */
+ * an authority that names no host is then -HTTPASM_ERROR_AUTHORITY.
+ * (C5) A TE field goes as "trailers" alone, which tells the server that trailer fields are welcome (gRPC's servers want it), with
+ * the connection option it needs ("Connection: TE", or "close, TE": RFC 9110 10.1.4); requests over HTTP/2 and HTTP/3, which have no
+ * Connection field, carry TE alone. Any other value is -HTTPASM_ERROR_FRAMING_FIELD: it would offer a transfer coding, and nothing
+ * here reads one but chunked. */
 int64_t httpasm_h1_write_request(uint8_t *out, size_t cap, const httpasm_request *request);
 
 /* One chunk (len >= 1): hex size CRLF data CRLF. Returns the length, 0 if cap is too small, or

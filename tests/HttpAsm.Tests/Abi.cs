@@ -1320,7 +1320,7 @@ public enum ParseError
     /// <summary>An expectation other than 100-continue: 417.</summary>
     Expect = 23,
 
-    /// <summary>A writer was given a field it owns.</summary>
+    /// <summary>A writer was given a field it owns, or a TE but a request's "trailers".</summary>
     FramingField = 24,
 
     /// <summary>A status outside 100-599, or a bad status-line.</summary>

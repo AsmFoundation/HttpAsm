@@ -1758,8 +1758,10 @@ uh2_start:
     ; The regular fields, Host and the connection-specific ones left out. Of 8.2.2's list only two can be in the head:
     ; the writer's own Connection (close, for HTTPASM_REQUEST_CLOSE) and (C3b) its own Transfer-Encoding (chunked, for
     ; an upload of unknown length: HTTP/2's DATA frames carry the content, END_STREAM its end). The writer refuses a
-    ; request's Connection, Keep-Alive, Proxy-Connection, TE, Transfer-Encoding and Upgrade from its caller
-    ; (HTTPASM_ERROR_FRAMING_FIELD). An upload of known length keeps its Content-Length.
+    ; request's Connection, Keep-Alive, Proxy-Connection, Transfer-Encoding and Upgrade from its caller
+    ; (HTTPASM_ERROR_FRAMING_FIELD). (M5's client, C5) A TE is "trailers" and nothing else (the writer again): the one value that
+    ; HTTP/2 and HTTP/3 take (RFC9113-8.2.2-2, RFC9114-4.2-4), so it goes as any field, without its connection option. An upload of
+    ; known length keeps its Content-Length.
     mov     rbp, [r12 + uh2.rfields]
     mov     ecx, [rsp + ST_REQUEST + httpasm_request.field_count]
 .field:

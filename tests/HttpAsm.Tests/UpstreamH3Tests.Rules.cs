@@ -147,7 +147,7 @@ public sealed unsafe partial class UpstreamH3Tests
                 Assert.Equal(1, call.ReadToEnd(100));
                 Assert.Equal([1, 2, 3, 4, 5], call.Body);
                 Assert.Equal(1, call.WaitEnd());
-                Assert.Equal(["x-trailer: t"], call.Trailers);
+                Assert.Equal(["x-trailer: t"], call.Trailers!);
                 return;
             }
 
