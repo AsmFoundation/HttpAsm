@@ -231,7 +231,7 @@ internal sealed class RequestScratch
             }
             if (string.Equals(header.Key, "Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
                 continue;
-            // (C5) TE says what a client takes in a transfer besides chunked. Trailer fields it does, and gRPC sends "te: trailers" with every call; a transfer coding (TE: gzip) it could not read, so a program's wish for one goes no
+            // (C5) TE says what a client takes in a transfer besides chunked. Trailer fields it does, and gRPC sends "te: trailers" with every call; a transfer coding (TE: gzip) nobody here would undo, so a program's wish for one goes no
             // further than here (the library refuses it: HTTPASM_ERROR_FRAMING_FIELD). The option that belongs into Connection is the writer's, over HTTP/1.1 alone.
             if (string.Equals(header.Key, "TE", StringComparison.OrdinalIgnoreCase))
             {

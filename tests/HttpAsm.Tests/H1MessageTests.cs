@@ -843,7 +843,7 @@ public sealed class H1MessageTests
     /// The request writer owns Host, the framing, Expect (it writes "100-continue" from a flag)
     /// and Upgrade (HttpAsm's client does not switch protocols): a caller's field of any of
     /// these names is refused, never written beside the writer's own. (M5's client, C5) So is a TE that offers more than
-    /// trailers - a transfer coding, alone or beside them - or that is none: whatever server took it up would answer in a coding no reader here takes.
+    /// trailers - a transfer coding, alone or beside them - or that is none: whatever server took it up would answer in a coding that nothing here undoes.
     /// </summary>
     /// <param name="name">The field's name.</param>
     /// <param name="value">Its value.</param>
@@ -868,6 +868,8 @@ public sealed class H1MessageTests
     {
         Platform.RequireLinuxX64();
         Assert.Equal(-(long)ParseError.FramingField, H1Messages.WriteRequest("POST", "/", "h", [(name, value)], 0x2, 1).Result);
+        // (behind a TE that goes too: mutation testing had a writer that looked at no field after one)
+        Assert.Equal(-(long)ParseError.FramingField, H1Messages.WriteRequest("POST", "/", "h", [("TE", "trailers"), (name, value)], 0x2, 1).Result);
     }
 
     /// <summary>

@@ -1905,6 +1905,19 @@ internal sealed unsafe partial class StreamEngine : IDisposable
         }
     }
 
+    /// <summary>
+    /// (C5) Waits until the engine's worker - of one alone - has taken everything that was posted before: a request of its own goes behind all of it and is canceled at once, and a worker takes posts in their order, so that its end says
+    /// that the others were taken. For a test whose other side speaks next: a worker that loses its CPU between two pieces of a content, as on a busy machine, would find the answer and the rest of the pieces together, and take the answer first.
+    /// </summary>
+    /// <param name="upstream">An upstream whose connection stands. Its origin may see the request ("/behind") begin and be reset.</param>
+    public void WaitTaken(nint upstream)
+    {
+        StreamCall behind = Post(upstream, "/behind", pull: true);
+        Assert.Equal(0, behind.Cancel());
+        behind.WaitHead();
+        Assert.Equal(-125, behind.HeadError);                       // (ECANCELED: nothing else ended it)
+    }
+
     /// <summary>(C4b) Lets go of a call that is over - its final status heard, every piece of its back - before the engine
     /// does: its handle and the native memory it lent, for a test that watches the heap. Footgun: a callback still to come
     /// would find no call (<see cref="StreamCall.Orphans"/>).</summary>

@@ -372,6 +372,59 @@ public sealed class HttpClientTrailerTests
     }
 
     /// <summary>
+    /// A coded content's trailers come with the end of the message, not with the coding's own. A departure from .NET's handler, which reads a content in br no further than to that end, and one in deflate no further where the program reads its
+    /// stream: over HTTP/2 the trailers behind it never reach the program there, and over HTTP/1.1 only where they had come by then.
+    /// </summary>
+    /// <param name="version">The version.</param>
+    /// <param name="coding">The coding.</param>
+    /// <param name="byTheStream">The program reads the content's stream; else SendAsync reads the content whole.</param>
+    /// <param name="dotnet">.NET's handler reads on to the message's end as well.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(11, "gzip", true, true)]
+    [InlineData(11, "deflate", true, false)]
+    [InlineData(11, "deflate", false, true)]
+    [InlineData(11, "br", true, false)]
+    [InlineData(11, "br", false, false)]
+    [InlineData(20, "gzip", true, true)]
+    [InlineData(20, "deflate", true, false)]
+    [InlineData(20, "deflate", false, true)]
+    [InlineData(20, "br", true, false)]
+    [InlineData(20, "br", false, false)]
+    [InlineData(30, "gzip", true, true)]
+    [InlineData(30, "br", true, false)]
+    public async Task ComeWithTheMessagesEndAndNotTheCodings(int version, string coding, bool byTheStream, bool dotnet)
+    {
+        byte[] coded = CodedContent.Code(coding, CodedContent.Text(1000));
+        var end = new Gate();
+        await ForEachAsync(version, wire =>
+        {
+            wire.Send([.. wire.Head([("content-encoding", coding)]), .. wire.Content(coded)]);
+            end.Pass();
+            wire.End([], [("x-sound", "1")]);
+        }, async (which, client, origin) =>
+        {
+            Task<string> reading = ReadAsync(client, origin, new Version(version / 10, version % 10), byTheStream ? Reading.Stream : Reading.Buffered, () => { });
+            bool waits = which != SideBySideHandler.DotNet || dotnet;
+            if (waits)
+            {
+                await Task.Delay(50, Ends);
+                Assert.False(reading.IsCompleted, $"{which}: the content ended before its message did");
+                end.Open();
+            }
+
+            string told = await reading;
+            if (!waits)
+            {
+                end.Open();
+            }
+
+            Assert.StartsWith("1000 octets", told, StringComparison.Ordinal);
+            Assert.True(told.Contains("\nx-sound: 1\n", StringComparison.Ordinal) == waits, $"{which} told {told}");
+        });
+    }
+
+    /// <summary>
     /// An answer that the program gave up half read has none, though its end had come with the octets the program took: neither before it was disposed nor after. (Not over the blocking client, whose answers come whole.)
     /// </summary>
     /// <param name="version">The version.</param>
@@ -411,7 +464,7 @@ public sealed class HttpClientTrailerTests
 
     /// <summary>
     /// "TE: trailers" says that trailer fields are welcome, and gRPC sends it with every call: a server sees it over every version, as from .NET's handler. Two departures from that one, each a sender's duty. Over HTTP/1.1 the field comes with its
-    /// connection option (RFC 9110 10.1.4), which .NET's leaves to the program. And a transfer coding that a program names stays here over HTTP/1.1 too, for nothing could undo it: .NET's asks for it and hands over the content as it was coded.
+    /// connection option (RFC 9110 10.1.4), which .NET's leaves to the program. And a transfer coding that a program names stays here over HTTP/1.1 too, for neither handler undoes one (<see cref="AreAllThatATransferMayBeAskedFor"/>).
     /// </summary>
     /// <param name="version">The version.</param>
     /// <param name="value">What the program puts into the field.</param>
@@ -451,6 +504,20 @@ public sealed class HttpClientTrailerTests
             }
         });
         Assert.Empty(asked);
+    }
+
+    /// <summary>An answer in a transfer coding besides chunked is handed over as it was coded, by .NET's handler and by ours, and nothing but its Transfer-Encoding says so: why ours asks for none.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task AreAllThatATransferMayBeAskedFor()
+    {
+        byte[] coded = CodedContent.Code("gzip", CodedContent.Text(1000));
+        await ForEachAsync(11, wire => wire.Send([.. "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"u8, .. wire.Content(coded), .. "0\r\n\r\n"u8]), async (which, client, origin) =>
+        {
+            using HttpResponseMessage response = await client.GetAsync(origin, Ends);
+            Assert.True((await response.Content.ReadAsByteArrayAsync(Ends)).AsSpan().SequenceEqual(coded), $"{which}: the content is another");
+            Assert.Equal(["gzip", "chunked"], response.Headers.TransferEncoding.Select(coding => coding.Value));
+        });
     }
 
     /// <summary>

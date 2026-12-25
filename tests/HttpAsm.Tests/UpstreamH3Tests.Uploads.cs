@@ -761,6 +761,7 @@ public sealed unsafe partial class UpstreamH3Tests
                 Assert.Equal(0, call.Send(body.AsSpan(at, Math.Min(piece, length - at)), last: at + piece >= length));
             }
 
+            streams.WaitTaken(upstream);                            // (every piece went: one still on the worker's stack when the answer ends is canceled)
             Until(() => origin.Peers()[0].Raw(4).Length > 0, "the request");
             origin.Do(peer => peer.Answer(4, "early"u8.ToArray()));
             call.WaitHead();
@@ -769,7 +770,7 @@ public sealed unsafe partial class UpstreamH3Tests
             if (kept)
             {
                 Assert.Equal(Back(pieces), call.SentPieces);
-                Until(() => origin.Peers()[0].Ended(4), "the whole request");
+                Until(() => origin.Peers()[0].Ended(4), "the whole request", 60);
                 Assert.Equal(UpstreamH2Tests.Digest(body), UpstreamH2Tests.Digest(origin.Peers()[0].Request(4).Body));
             }
             else

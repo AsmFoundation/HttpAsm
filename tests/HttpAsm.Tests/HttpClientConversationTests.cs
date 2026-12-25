@@ -79,7 +79,7 @@ public sealed class HttpClientConversationTests
         Assert.Equal(1, origin.Connections);
     }
 
-    /// <summary>A content that fails while its answer is read ends both: whoever reads the answer hears of it, and so does the server.</summary>
+    /// <summary>A content that fails while its answer is read ends both: whoever reads the answer hears of it, and so does the server. (Not so with .NET's handler over HTTP/3, where the reader waits on.)</summary>
     /// <param name="version">The version.</param>
     /// <param name="ours">Our handler, or .NET's.</param>
     /// <returns>The test.</returns>
@@ -93,9 +93,16 @@ public sealed class HttpClientConversationTests
         using HttpResponseMessage response = await client.SendAsync(origin.Post("/wait", said), HttpCompletionOption.ResponseHeadersRead, Ends);
         await using Stream answer = await response.Content.ReadAsStreamAsync(Ends);
         Assert.Equal("welcome", await HearAsync(answer, 7));
-        ValueTask<int> waits = answer.ReadAsync(new byte[100], Ends);
+        Task<int> waits = answer.ReadAsync(new byte[100], Ends).AsTask();
         said.Fail(new InvalidDataException("the content has nothing more to say"));
-        Exception heard = await Assert.ThrowsAnyAsync<Exception>(async () => await waits.AsTask().WaitAsync(TimeSpan.FromSeconds(10), Ends));
+        if (!ours && version == 30)
+        {
+            await Task.Delay(1000, Ends);
+            Assert.False(waits.IsCompleted);
+            return;
+        }
+
+        Exception heard = await Assert.ThrowsAnyAsync<Exception>(() => waits.WaitAsync(TimeSpan.FromSeconds(10), Ends));
         Assert.True(heard is IOException or HttpRequestException or OperationCanceledException, heard.ToString());
         await origin.GivenUp.WaitAsync(TimeSpan.FromSeconds(10), Ends);
     }
