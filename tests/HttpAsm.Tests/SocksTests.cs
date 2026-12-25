@@ -70,16 +70,23 @@ public sealed class SocksTests
             }
         }
 
-        /// <summary>Takes the host's length away, its pointer staying: a name of no octets, as an empty string is one.</summary>
-        public void Empty() => At->HostLength = 0;
+        /// <summary>Makes the origin a name of no octets, as an empty string is one: a pointer that is not null, at the guard page, so
+        /// that whoever looks into it kills the run.</summary>
+        public void Empty()
+        {
+            At->Host = guard.AtPageEnd([]);
+            At->HostLength = 0;
+        }
 
         /// <summary>The message that is due, written into exactly its own room.</summary>
         /// <returns>The message; empty when none is due; null when it is refused.</returns>
         /// <exception cref="Xunit.Sdk.XunitException">One octet of room less is not refused, or moves the state; or with room to spare
-        /// something else is written.</exception>
+        /// something else is written; or an octet of the message is counted and not written.</exception>
         public byte[]? Write()
         {
-            byte[] roomy = new byte[TunnelAbi.SocksMessageMax];
+            // The two rooms hold different octets before: one that the function leaves as it found it differs between them below.
+            byte[] roomy = new byte[TunnelAbi.SocksMessageMax], exact;
+            roomy.AsSpan().Fill(0xAA);
             Socks before = *At;
             int length;
             fixed (byte* r = roomy)
@@ -98,7 +105,9 @@ public sealed class SocksTests
             byte* room = guard.AtPageEnd(new byte[length - 1]);
             Assert.Equal(-1, Native.SocksWrite(At, room, (nuint)(length - 1)));
             Assert.Equal(before.State, At->State);
-            room = guard.AtPageEnd(new byte[length]);
+            exact = new byte[length];
+            exact.AsSpan().Fill(0x55);
+            room = guard.AtPageEnd(exact);
             Assert.Equal(length, Native.SocksWrite(At, room, (nuint)length));
             Assert.Equal(after.State, At->State);
             byte[] message = new Span<byte>(room, length).ToArray();

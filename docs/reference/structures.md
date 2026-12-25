@@ -71,7 +71,10 @@ typedef struct httpasm_request {
 
 ```c
 #define HTTPASM_REQUEST_KEEP_ALIVE      0x0001  /* the connection persists after the response */
-#define HTTPASM_REQUEST_CONTENT_LENGTH  0x0002  /* content_length is the body's length */
+#define HTTPASM_REQUEST_CONTENT_LENGTH  0x0002  /* content_length is the body's length. (M5's client, C5) In a request that is sent -
+                                                   httpasm_client_send's, a post's - it says that there is content,
+                                                   if of no octets: "Content-Length: 0" goes with it whatever the method.
+                                                   The length itself is the call's own argument */
 #define HTTPASM_REQUEST_CHUNKED         0x0004  /* the body is chunked */
 #define HTTPASM_REQUEST_EXPECT_CONTINUE 0x0008  /* Expect: 100-continue (HTTP/1.1 and later) */
 #define HTTPASM_REQUEST_HOST            0x0010  /* a Host field was present */
@@ -145,7 +148,7 @@ typedef struct httpasm_request {
 #define HTTPASM_ERROR_TE_NOT_CHUNKED        21  /* chunked missing, repeated, or not final */
 #define HTTPASM_ERROR_TE_UNKNOWN            22  /* a coding not implemented yet: 501 */
 #define HTTPASM_ERROR_EXPECT                23  /* an expectation other than 100-continue: 417 */
-#define HTTPASM_ERROR_FRAMING_FIELD         24  /* a writer was given a field it owns */
+#define HTTPASM_ERROR_FRAMING_FIELD         24  /* a writer was given a field it owns, or a TE but a request's "trailers" */
 #define HTTPASM_ERROR_STATUS                25  /* a status outside 100-599, or a bad status-line */
 #define HTTPASM_ERROR_CHUNK                 26  /* malformed chunked framing */
 #define HTTPASM_ERROR_AUTHORITY             27  /* an authority with octets Host may not hold */

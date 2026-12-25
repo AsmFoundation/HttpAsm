@@ -150,7 +150,6 @@ RFC9110-9.3.2-2#2			app	which fields a HEAD answer carries is the handler's (the
 RFC9110-9.3.4-10#1			app	a rule for designing services
 RFC9110-9.3.7-4			app	what an OPTIONS answer says is the handler's
 RFC9110-9.3.8-*			app	TRACE is the handler's to answer, and what a request carries its caller's
-RFC9110-10.1.4-6			M5	the C ABI client sends no TE of its own; the HttpClient handler builds TE (and its connection option)
 RFC9110-10.1.5-5#*			app	the library generates no product token (no User-Agent, no Server): the caller's fields are the caller's
 RFC9110-10.2.4-1			option	the library adds no Server field; a handler may
 RFC9110-12.5.5-9.1.1			M6	a cache's rule about Vary: *

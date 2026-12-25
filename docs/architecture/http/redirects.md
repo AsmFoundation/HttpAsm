@@ -95,6 +95,17 @@ there, where browsers and HttpAsm keep the octet that was sent. And it decodes a
 
 ## What it costs
 
-A redirect resolved and judged, with the parts of the next request, takes 465 to 557 ns on one core of a Xeon
-Platinum 8269CY; .NET's `Uri`, used as its handler uses it, 1.6 to 1.9 microseconds and some 1,300 octets
-of garbage. It is no hot path, so the code is plain and has no SIMD versions.
+An answer judged, its Location resolved, and the next request's host, port and target known, beside .NET's `Uri` as its
+handler uses it, both called from C# (ns, medians, 2026-12-25, one core of a Xeon E5-2690 v2):
+
+| Location | HttpAsm | .NET |
+|---|---:|---:|
+| A path: `/login?next=%2Fshop` | 203 | 641 |
+| A relative one: `../4712/reviews` | 259 | 920 |
+| Another origin's, of 68 octets | 254 | 703 |
+| A sign-in's, of 765 octets | 469 | 7,285 |
+| A path, and the request's URI has a fragment | 210 | 1,601 |
+
+.NET's way leaves 312 to 1,704 octets on its heap, HttpAsm's none. Each text is gone over once to find its parts and
+once to write them, sixteen octets at a time where a look shows that none of them has to be encoded (SSE2, which every
+x86-64 CPU has).

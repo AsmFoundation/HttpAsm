@@ -92,6 +92,12 @@ public sealed class CookieStoreTests
             List<KeptCookie> expected = Model.List(uri, now), listed = Store.List(uri, now);
             Assert.Equal(expected, listed);
             Assert.Equal((uint)Model.Count, Store.Count);
+            if (uri is null)
+            {
+                // The store's own count of its Secure ones: did it say none while there is one, http could put a cookie before that one; and did it never come down to none, each Set-Cookie over http would cost a search.
+                Assert.Equal(expected.Count(c => (c.Flags & CookieFlags.Secure) != 0), SecureOnes(Store));
+            }
+
             return listed;
         }
 
@@ -992,11 +998,13 @@ public sealed class CookieStoreTests
     /// </summary>
     /// <remarks>It reads the key where src/HttpAsm/cookies.asm keeps it, and then the hash of the domain it finds in its bucket (struct ck: the buckets at 16, the mask at 24, the key at 32;
     /// struct cd: the hash at 8), so that a change of either's layout, or of the hash, fails here instead of leaving nothing tested.</remarks>
-    /// <param name="length">The second name's octets; the first has 16.</param>
+    /// <param name="length">The second name's octets, without those that both begin with; the first has 16.</param>
+    /// <param name="start">What both begin with: nothing, or eight octets, so that a look at a name's first eight alone would take the one for the other.</param>
     [Theory]
-    [InlineData(16)]
-    [InlineData(15)]
-    public unsafe void KeepsTwoNamesOfOneHashApart(int length)
+    [InlineData(16, "")]
+    [InlineData(15, "")]
+    [InlineData(16, "the-same")]
+    public unsafe void KeepsTwoNamesOfOneHashApart(int length, string start)
     {
         Platform.RequireLinuxX64();
         using var store = new CookieStore();
@@ -1007,20 +1015,22 @@ public sealed class CookieStoreTests
             return high ^ low;
         }
 
-        // The hash takes 8 octets a step: with one second word for the first name, the second name's follows from what the two first words came to, and is a name's now and then.
+        // The hash begins with the key and the name's length, and takes 8 octets a step: with one last word for the first name, the second name's follows from what the words before them came to, and is a name's
+        // now and then.
+        ulong Begin(int octets) => start.Length == 0 ? seed ^ (ulong)octets : Step(BitConverter.ToUInt64(Encoding.Latin1.GetBytes(start)), seed ^ (ulong)(start.Length + octets));
         var random = new Random(16 * length);
-        ulong first = NameWord(random), second = NameWord(random), state = Step(first, seed ^ 16), other, rest;
+        ulong first = NameWord(random), second = NameWord(random), state = Step(first, Begin(16)), begin = Begin(length), other, rest;
         const ulong Last = 0xFFUL << 56;
         do
         {
             other = NameWord(random);
-            ulong difference = state ^ Step(other, seed ^ (ulong)length);
+            ulong difference = state ^ Step(other, begin);
             second = length == 16 ? second : (second & ~Last) | (difference & Last);     // (15 octets: the 16th is the zero behind them)
             rest = second ^ difference;
         }
         while (!IsNameWord(rest, length - 8) || !IsNameWord(second, 8));
 
-        string one = Name(first, second)[..16], two = Name(other, rest)[..length];
+        string one = start + Name(first, second)[..16], two = start + Name(other, rest)[..length];
         Assert.Equal(SetCookieAnswer.Kept, store.Receive($"http://{one}/", "a=1"));
         ulong hash = Step(second, state);
         ulong* domain = ((ulong**)((ulong*)store.Handle)[2])[hash & ((uint*)store.Handle)[6]];
@@ -1106,6 +1116,97 @@ public sealed class CookieStoreTests
 
             Assert.Equal(3000u - (uint)(round * 1000), store.Count);
         }
+    }
+
+    /// <summary>
+    /// Who asks for a request's cookies waits for no writer, however long one has the store. The first call that names a time past an expiry does, for it sweeps; and once that is done nobody waits again. A store that
+    /// forgot that it had swept would give the same answers, and have every request of every thread wait in turn, from its first expiry on.
+    /// </summary>
+    /// <returns>A task that ends with the test.</returns>
+    [Fact]
+    public async Task LetsNoRequestWaitForAWriter()
+    {
+        Platform.RequireLinuxX64();
+        using var store = new CookieStore();
+        Assert.Equal(SetCookieAnswer.Kept, store.Receive("http://a.example/", "a=1; Max-Age=10"));
+        Assert.Equal(SetCookieAnswer.Kept, store.Receive("http://a.example/", "b=2; Max-Age=20"));
+        Assert.Equal(("a=1; b=2", true), await AskMeanwhile(store, LockWord, 9_999, 10_000));
+        Assert.Equal(("b=2", false), await AskMeanwhile(store, LockWord, 10_000, 100));     // (it has to wait: so what is held is the lock)
+        Assert.Equal(("b=2", true), await AskMeanwhile(store, LockWord, 19_999, 10_000));
+        Assert.Equal(("", false), await AskMeanwhile(store, LockWord, 20_000, 100));
+        Assert.Equal(("", true), await AskMeanwhile(store, LockWord, NativeCookie.Never, 10_000));
+    }
+
+    /// <summary>
+    /// However busy the writers are, a request gets its answer: a reader who has found a change under way each time it looked, 64 times, becomes one of the writers, and nothing changes under it any more. One that went on
+    /// looking would come to its answer by luck alone.
+    /// </summary>
+    /// <returns>A task that ends with the test.</returns>
+    [Fact]
+    public async Task AnswersThoughTheStoreNeverStandsStill()
+    {
+        Platform.RequireLinuxX64();
+        using var store = new CookieStore();
+        Assert.Equal(SetCookieAnswer.Kept, store.Receive("http://a.example/", "a=1"));
+        Assert.Equal(("a=1", true), await AskMeanwhile(store, VersionWord, 0, 10_000));
+        Assert.Equal((SetCookieAnswer.Kept, "a=2"), (store.Receive("http://a.example/", "a=2"), store.Write("http://a.example/")));     // (it gave the lock back)
+    }
+
+    /// <summary>Where the store says whether a change is under way, as 32-bit words from its start (src/HttpAsm/cookies.asm, struct ck): its version, odd then.</summary>
+    private const int VersionWord = 1;
+
+    /// <summary>Where it says that a writer has it: the lock.</summary>
+    private const int LockWord = 16;
+
+    /// <summary>Where it counts its Secure cookies.</summary>
+    private const int SecureWord = 17;
+
+    /// <summary>What another thread is told of a request to http://a.example/ while a word of the store is 1.</summary>
+    /// <param name="store">The store. No writer may be there.</param>
+    /// <param name="word"><see cref="LockWord"/>: a writer has the store; <see cref="VersionWord"/>: whenever a reader looks, a change is under way.</param>
+    /// <param name="now">The request's time, ms since 1970.</param>
+    /// <param name="patience">For how long that lasts, ms: for a request that should not wait for its end, longer than any machine lets a thread stand.</param>
+    /// <returns>The Cookie value, and whether it came before the word was put back.</returns>
+    private static async Task<(string Sent, bool AtOnce)> AskMeanwhile(CookieStore store, int word, long now, int patience)
+    {
+        int before = Exchange(store, word, 1);
+        Task<string> asks = Task.Factory.StartNew(() => store.Write("http://a.example/", now), TaskCreationOptions.LongRunning);
+        bool atOnce = await Task.WhenAny(asks, Task.Delay(patience, TestContext.Current.CancellationToken)) == asks;
+        Exchange(store, word, before);      // (before anything is judged: a thread that waits must not be left behind)
+        return (await asks, atOnce);
+    }
+
+    /// <summary>Puts a value where the store keeps a word of its own.</summary>
+    /// <param name="store">The store.</param>
+    /// <param name="word">The word, one of the three above.</param>
+    /// <param name="value">The value.</param>
+    /// <returns>What was there.</returns>
+    private static unsafe int Exchange(CookieStore store, int word, int value) => Interlocked.Exchange(ref ((int*)store.Handle)[word], value);
+
+    /// <summary>How many of its cookies the store takes for Secure ones.</summary>
+    /// <param name="store">The store.</param>
+    /// <returns>Its own count.</returns>
+    private static unsafe int SecureOnes(CookieStore store) => ((int*)store.Handle)[SecureWord];
+
+    /// <summary>
+    /// A value that takes the place of one of its size goes where that one lies: no block is taken for it, and no pointer changes that a reader follows. Most Set-Cookie fields are of that kind, and this is what makes
+    /// them cheap; a longer value gets a block of its own.
+    /// </summary>
+    /// <remarks>It reads how much of the store's memory has not been given out yet (src/HttpAsm/cookies.asm, struct ck: chunk_left at 144).</remarks>
+    [Fact]
+    public unsafe void RenewsACookieWhereItLies()
+    {
+        Platform.RequireLinuxX64();
+        using var store = new CookieStore();
+        long* left = (long*)store.Handle + 18;
+        string one = new('1', 100), two = new('2', 100), longer = new('3', 1000);
+        Assert.Equal(SetCookieAnswer.Kept, store.Receive("http://a.example/", $"a={one}"));
+        long before = *left;
+        Assert.Equal(SetCookieAnswer.Kept, store.Receive("http://a.example/", $"a={two}"));
+        Assert.Equal(($"a={two}", before), (store.Write("http://a.example/"), *left));
+        Assert.Equal(SetCookieAnswer.Kept, store.Receive("http://a.example/", $"a={longer}"));
+        Assert.Equal($"a={longer}", store.Write("http://a.example/"));
+        Assert.True(*left < before, "a longer value took no block: what this test reads is not what is left of the memory");
     }
 
     /// <summary>

@@ -35,7 +35,9 @@ public sealed class HttpAsmClientOptions
     /// .NET's own handler opens by default.
     /// </summary>
     /// <remarks>Footgun: an HTTP/1.1 connection carries one request at a time, so a low limit queues requests behind
-    /// slow answers - the wait counts against the caller's timeout, not against <see cref="ConnectTimeout"/>.</remarks>
+    /// slow answers - the wait counts against the caller's timeout, not against <see cref="ConnectTimeout"/>. (C5) Behind an
+    /// HTTP proxy all http origins share the connections to it, and this is the limit of them together, as in .NET's handler; tunnels
+    /// (https origins, SOCKS) count for each origin.</remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set below 1.</exception>
     public int MaxConnectionsPerOrigin
     {
@@ -49,7 +51,8 @@ public sealed class HttpAsmClientOptions
     /// How long a new connection may take to be established before the request fails; default
     /// <see cref="Timeout.InfiniteTimeSpan"/>, leaving it to the caller's own timeout (an <see cref="HttpClient"/>'s
     /// 100 s by default), as .NET's handler does. (C4d) A QUIC handshake ends after ten seconds even so, as .NET's does:
-    /// an origin that must be HTTP/3 and answers nothing fails its request then.
+    /// an origin that must be HTTP/3 and answers nothing fails its request then. (C5) Through a proxy it covers the whole way: the connection to the
+    /// proxy, what the proxy asks and hears, the tunnel, and the server's TLS handshake in it.
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">Set to zero, to a negative span other than
     /// <see cref="Timeout.InfiniteTimeSpan"/>, or past <see cref="int.MaxValue"/> milliseconds.</exception>
@@ -118,18 +121,18 @@ public sealed class HttpAsmClientOptions
     /// (C1) How long a connection may wait in the pool between requests before it is closed; default one minute, as
     /// .NET's <c>SocketsHttpHandler.PooledConnectionIdleTimeout</c>. <see cref="TimeSpan.Zero"/>: no connection is
     /// kept for another request (each request asks the server to close, <c>Connection: close</c>);
-    /// <see cref="Timeout.InfiniteTimeSpan"/>: kept until the server closes it or the handler is disposed.
+    /// <see cref="Timeout.InfiniteTimeSpan"/>, or anything past <see cref="int.MaxValue"/> milliseconds (24 days; <see cref="TimeSpan.MaxValue"/> is how programs write "never"): kept until the server closes it or the handler is disposed.
     /// </summary>
     /// <remarks>A connection the server closed while it idled is found closed before a request is sent on it (the
     /// request then goes on a new one), so a timeout longer than the server's own keep-alive costs a dial, never a
     /// request. (C4d) An HTTP/3 connection idles no longer than QUIC's idle timeout allows, the shorter of the server's and
     /// ours - which is this option's and a second, 30 seconds at least and ten minutes at most.</remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set to a negative span other than
-    /// <see cref="Timeout.InfiniteTimeSpan"/>, or past <see cref="int.MaxValue"/> milliseconds.</exception>
+    /// <see cref="Timeout.InfiniteTimeSpan"/>.</exception>
     public TimeSpan IdleTimeout
     {
         get => _idleTimeout;
-        set => _idleTimeout = Window(value);
+        set => _idleTimeout = PoolWindow(value);
     }
 
     private TimeSpan _idleTimeout = TimeSpan.FromMinutes(1);
@@ -137,16 +140,16 @@ public sealed class HttpAsmClientOptions
     /// <summary>
     /// (C1) How long a connection may be used from its dial: an older one is closed once its request is answered,
     /// never reused; default <see cref="Timeout.InfiniteTimeSpan"/>, as .NET's
-    /// <c>SocketsHttpHandler.PooledConnectionLifetime</c>. Set it to spread a long-lived client's requests over the
+    /// <c>SocketsHttpHandler.PooledConnectionLifetime</c>, and what anything past <see cref="int.MaxValue"/> milliseconds means too. Set it to spread a long-lived client's requests over the
     /// instances behind one address (a load balancer's), which a kept connection would otherwise never leave.
     /// <see cref="TimeSpan.Zero"/>: no connection is reused.
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">Set to a negative span other than
-    /// <see cref="Timeout.InfiniteTimeSpan"/>, or past <see cref="int.MaxValue"/> milliseconds.</exception>
+    /// <see cref="Timeout.InfiniteTimeSpan"/>.</exception>
     public TimeSpan ConnectionLifetime
     {
         get => _connectionLifetime;
-        set => _connectionLifetime = Window(value);
+        set => _connectionLifetime = PoolWindow(value);
     }
 
     private TimeSpan _connectionLifetime = Timeout.InfiniteTimeSpan;
@@ -280,7 +283,7 @@ public sealed class HttpAsmClientOptions
     /// <summary>
     /// (C3c) How long an HTTP/2 connection may stay silent - nothing at all read from it - before the workers engine
     /// sends a PING to learn whether it still lives; default <see cref="Timeout.InfiniteTimeSpan"/>, no pings, as
-    /// .NET's <c>SocketsHttpHandler.KeepAlivePingDelay</c>. A ping whose ACK does not come within
+    /// .NET's <c>SocketsHttpHandler.KeepAlivePingDelay</c>, and what anything past <see cref="int.MaxValue"/> milliseconds means too. A ping whose ACK does not come within
     /// <see cref="KeepAlivePingTimeout"/> breaks the connection, and <see cref="KeepAlivePingPolicy"/> says whether an
     /// idle connection pings too.
     /// </summary>
@@ -290,7 +293,7 @@ public sealed class HttpAsmClientOptions
     /// the server restarts the delay. HTTP/1.1 connections never ping.
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set below one second other than
-    /// <see cref="Timeout.InfiniteTimeSpan"/>, or past <see cref="int.MaxValue"/> milliseconds.</exception>
+    /// <see cref="Timeout.InfiniteTimeSpan"/>.</exception>
     public TimeSpan KeepAlivePingDelay
     {
         get => _keepAlivePingDelay;
@@ -302,7 +305,7 @@ public sealed class HttpAsmClientOptions
     /// <summary>
     /// (C3c) How long the workers engine waits for a keep-alive ping's ACK (<see cref="KeepAlivePingDelay"/>) before it
     /// takes the connection for broken; default 20 s, as .NET's <c>SocketsHttpHandler.KeepAlivePingTimeout</c>.
-    /// <see cref="Timeout.InfiniteTimeSpan"/>: about 49 days, the most the library's window holds - in practice the ACK
+    /// <see cref="Timeout.InfiniteTimeSpan"/>, or anything past <see cref="int.MaxValue"/> milliseconds: about 49 days, the most the library's window holds - in practice the ACK
     /// is awaited without end, and no other ping goes meanwhile.
     /// </summary>
     /// <remarks>
@@ -315,7 +318,7 @@ public sealed class HttpAsmClientOptions
     /// ended before the ACK still breaks when it does not come.
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set below one second other than
-    /// <see cref="Timeout.InfiniteTimeSpan"/>, or past <see cref="int.MaxValue"/> milliseconds.</exception>
+    /// <see cref="Timeout.InfiniteTimeSpan"/>.</exception>
     public TimeSpan KeepAlivePingTimeout
     {
         get => _keepAlivePingTimeout;
@@ -497,8 +500,21 @@ public sealed class HttpAsmClientOptions
     /// <see cref="HttpClient.DefaultProxy"/>, which reads HTTP_PROXY, HTTPS_PROXY, ALL_PROXY and NO_PROXY - as for .NET's handler.
     /// A <see cref="WebProxy"/> brings its own credentials.
     /// </summary>
-    /// <remarks>The proxy is asked for each request, a redirect's too, where it leads (<see cref="IWebProxy.GetProxy"/>); its address
-    /// says how it is spoken to: http, https, socks4, socks4a or socks5.</remarks>
+    /// <remarks>
+    /// <para>
+    /// It is asked for each request, a redirect's too, where that one leads (<see cref="IWebProxy.IsBypassed"/>, then <see cref="IWebProxy.GetProxy"/>); the
+    /// address it names says how the proxy is spoken to: http, https, socks4, socks4a or socks5. The proxy looks the server's name up, not this
+    /// machine, except for socks4, which knows addresses alone. HTTP/3 goes through no proxy.
+    /// </para>
+    /// <para>
+    /// Footguns, .NET's own: an <see cref="IWebProxy"/> that throws means no proxy, and the request goes to the server directly; a user and a password in the
+    /// proxy's address are not read (set <see cref="IWebProxy.Credentials"/>). An http request that an HTTP proxy passes on can be read and
+    /// changed there; an https one cannot, for its TLS connection ends at the server.
+    /// </para>
+    /// <para>
+    /// <see cref="HttpAsmClientEngine.Blocking"/> goes through no proxy: a request that has one before it is refused there.
+    /// </para>
+    /// </remarks>
     public IWebProxy? Proxy
     {
         get => _proxyIsSet ? _proxy : HttpClient.DefaultProxy;
@@ -511,26 +527,44 @@ public sealed class HttpAsmClientOptions
     /// <summary>False until <see cref="Proxy"/> is set: the system's is looked up at the first request, not when options are made.</summary>
     private bool _proxyIsSet;
 
-    /// <summary>(C5) Whether a program chose <see cref="Proxy"/> itself, null included; <see cref="DefaultProxyCredentials"/> are for the
-    /// system's alone.</summary>
+    /// <summary>(C5) Whether a program chose <see cref="Proxy"/> itself, null included.</summary>
     internal bool ProxyIsSet => _proxyIsSet;
 
     /// <summary>
-    /// (C5) What answers the system's proxy when it asks who is there (407), where <see cref="Proxy"/> was left alone and the system's
-    /// settings name no user. A proxy set there brings its own (<see cref="IWebProxy.Credentials"/>), and these are not used.
+    /// (C5) What answers a proxy that asks who is there (407, or a SOCKS server's user name and password) and has no credentials of its own
+    /// (<see cref="IWebProxy.Credentials"/> null): the system's, whose settings seldom name a user, and one set as <see cref="Proxy"/> without any, as in .NET's
+    /// handler. Null, the default: nothing answers it.
     /// </summary>
+    /// <remarks>Read once, with the proxy's own, at the handler's first request.</remarks>
     public ICredentials? DefaultProxyCredentials { get; set; }
 
     /// <summary>(C3c) A keep-alive ping's window checked as .NET's handler checks its own - at least one second, or
-    /// infinite - and within what the library's millisecond fields hold.</summary>
+    /// infinite. (C5: one that is longer than the library's millisecond fields hold is <see cref="IsEndless"/>; it was refused until 2026-12-25.)</summary>
     /// <param name="value">The span.</param>
     /// <returns><paramref name="value"/>.</returns>
-    /// <exception cref="ArgumentOutOfRangeException">Below one second other than infinite, or past
-    /// <see cref="int.MaxValue"/> milliseconds.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Below one second other than infinite.</exception>
     private static TimeSpan PingWindow(TimeSpan value) =>
-        value == Timeout.InfiniteTimeSpan || (value >= TimeSpan.FromSeconds(1) && value.TotalMilliseconds <= int.MaxValue)
+        value == Timeout.InfiniteTimeSpan || value >= TimeSpan.FromSeconds(1)
             ? value
             : throw new ArgumentOutOfRangeException(nameof(value), value, "at least one second, or Timeout.InfiniteTimeSpan");
+
+    /// <summary>(C1) One of the pool's two windows checked as .NET's handler checks them: zero, infinite, or any positive span. (C5: one that is longer than the library's millisecond fields hold is <see cref="IsEndless"/>; it was refused until
+    /// 2026-12-25.)</summary>
+    /// <param name="value">The span.</param>
+    /// <returns><paramref name="value"/>.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">Negative other than infinite.</exception>
+    private static TimeSpan PoolWindow(TimeSpan value) =>
+        value == Timeout.InfiniteTimeSpan || value >= TimeSpan.Zero
+            ? value
+            : throw new ArgumentOutOfRangeException(nameof(value), value, "zero, positive, or Timeout.InfiniteTimeSpan");
+
+    /// <summary>
+    /// (C5) Whether a window has no end that anybody would live to see: it is infinite, or longer than <see cref="int.MaxValue"/> milliseconds, 24 days, which is as far as .NET counts a wait and half of what the library's fields hold.
+    /// <see cref="TimeSpan.MaxValue"/> is how many programs write "never"; .NET's handler takes it for the pool's windows and the pings' (its other three it bounds as <see cref="Window"/> does), and so an engine reads it as infinite there.
+    /// </summary>
+    /// <param name="window">The option's value.</param>
+    /// <returns>True: the engine uses what the library's field has for "none".</returns>
+    internal static bool IsEndless(TimeSpan window) => window == Timeout.InfiniteTimeSpan || window.TotalMilliseconds > int.MaxValue;
 
     /// <summary>(C1) A window option's value checked: zero, infinite, or a positive span the library's millisecond
     /// fields hold.</summary>
@@ -617,7 +651,7 @@ public enum HttpAsmClientEngine
     /// <summary>
     /// The library's blocking HTTP/1.1 client, one per connection, each request's whole exchange one call on a .NET
     /// thread-pool thread: the cheapest when a process sends one request at a time - in C0, 1.33 times less CPU a
-    /// request than SocketsHttpHandler. HTTP/1.1 only, in the clear or over TLS; HTTP/2 and HTTP/3 are
+    /// request than SocketsHttpHandler. HTTP/1.1 only, in the clear or over TLS; HTTP/2 and HTTP/3, and (C5) the way through a proxy, are
     /// <see cref="Workers"/>' alone.
     /// </summary>
     /// <remarks>Footgun: every request in flight holds a thread-pool thread for its whole exchange, and the pool adds

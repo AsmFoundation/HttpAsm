@@ -92,6 +92,9 @@
 #      (their own QUIC stacks, each verifying the chain through an NSS database trusting the
 #      test CA: libnss3-tools' certutil) and curl 8.23.0 on ngtcp2 and nghttp3 over OpenSSL
 #      3.5.9 (tests/interop/curl/build.sh from tests/tools.sh's pins, its work dir cached).
+#      (M5's client, C5) And tests/interop/proxies/run.sh: HttpClient over HttpAsmHandler through
+#      squid, tinyproxy, microsocks and OpenSSH's ssh -D, .NET's own handler beside it, whose
+#      failures are printed and fail nothing.
 #   4. tests/coverage/run.sh: the Coverage build (every block and branch edge marked by
 #      tests/coverage/instrument.cs), the same runs as step 3 against it, the report, and the
 #      gate: every marker of libhttpasm.so runs under the tests or is listed, with its reason,
@@ -229,6 +232,18 @@ jobs:
           grep -m1 'model name' /proc/cpuinfo
           echo "AVX-512: $(grep -m1 -o -w -E 'avx512[a-z_0-9]*' /proc/cpuinfo | sort -u | tr '\n' ' ')"
 
+      - &tools
+        name: The external test tools and the references (tests/tools.sh), cached by their pins
+        # Every job that runs tools.sh fetched some 25 archives from their hosts, each time: on 2026-12-25 one of the hosts answered
+        # 503 to one runner for two minutes, and a run of a commit that had just passed failed before its first test. tools.sh checks
+        # each file's pinned hash whatever way it came. Without the emulator's unpacked tree (250 MB: tools.sh unpacks it from its archive)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            tests/.tools
+            !tests/.tools/sde
+          key: tools-${{ hashFiles('tests/tools.sh') }}
+
       - &openssl
         name: The certificate compression interop peer's build (OpenSSL 3.5.9 with zlib, Brotli and zstd), cached by its pins
         # tests/interop/openssl/build.sh reuses a work dir whose stamp names the pinned archives'
@@ -299,12 +314,19 @@ jobs:
       - *checkout
       - *dotnet
       - *build
+      - *tools
       - *openssl
 
       - name: The archives that peers are built from, each pinned (tests/tools.sh)
         # nghttp3's, OpenSSL's, ngtcp2's and curl's: tests/interop/run.sh builds peers from them, and one whose archive is not there
         # fails the run. (The tests and the fuzzers fetch theirs themselves; until 2026-12-24 the tests ran first, on the same machine.)
         run: bash tests/tools.sh
+
+      - name: OpenSSL 3.5.9, built here when no cache holds it (tests/interop/openssl/build.sh)
+        # Seven of the peers stand on it. A cache belongs to the branch that made it, or to main for every branch: the first run on main
+        # behind a change of tools.sh finds none, and this job, which had only looked for what the tests' machine had built, failed there
+        # with "OpenSSL 3.5.9 is not built" (2026-12-25, a commit that had passed on its own branch)
+        run: bash tests/interop/openssl/build.sh
 
       - name: Interop peers - the system's (GnuTLS, nginx, h2o, nghttp and nghttpd; ninja for BoringSSL's bssl; NSS's certutil for the browsers' HTTP/3; msquic for .NET's)
         # (installing nginx and h2o starts their services on ports 80 and 443; the cases run their
@@ -315,8 +337,13 @@ jobs:
         # nghttp2-server's nghttpd, one of the HTTP/2 servers httpasm-upget - the upstream client - is run against; (C4g)
         # libmsquic, .NET's QUIC, from Microsoft's own repository, which the runner's image has; (C5) apache2, lighttpd and
         # squid, whose Digest judges ours (their services, where the ports are free, stay as they are: the cases run their own), and squid,
-        # tinyproxy and microsocks, the proxies that httpasm-upget goes through (OpenSSH, the fourth, is in the image)
-        run: sudo apt-get update -q && sudo apt-get install -y -q gnutls-bin nginx h2o ninja-build nghttp2-client nghttp2-server libnss3-tools libmsquic apache2 lighttpd squid tinyproxy microsocks
+        # tinyproxy and microsocks, the proxies that httpasm-upget and HttpClient go through (OpenSSH, the fourth, is in the image); winbind for its
+        # ntlm_auth, which judges NTLM and Negotiate for squid by a password of its command line and needs no winbindd (without what it recommends:
+        # that would put winbind into the machine's own logins)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gnutls-bin nginx h2o ninja-build nghttp2-client nghttp2-server libnss3-tools libmsquic apache2 lighttpd squid tinyproxy microsocks
+          sudo apt-get install -y -q --no-install-recommends winbind
 
       - name: Interop peers' builds (BoringSSL's bssl, rustls's examples, Playwright's browsers), cached by their pins
         # tests/interop/run.sh builds each only when its output is missing; the cache keeps them,
@@ -345,6 +372,23 @@ jobs:
           HTTPASM_REQUIRE_INTEROP: "1"
         run: bash tests/interop/run.sh Release
 
+      - name: Interop - HttpClient over HttpAsmHandler, and over .NET's own handler, through squid, tinyproxy, microsocks and OpenSSH's ssh -D (M5's client, C5)
+        # (HTTPASM_MANAGED_NTLM: the messages of NTLM and Negotiate are .NET's own code here, whatever mechanisms GSS-API has on the runner)
+        env:
+          HTTPASM_REQUIRE_INTEROP: "1"
+          HTTPASM_MANAGED_NTLM: "1"
+        run: bash tests/interop/proxies/run.sh
+
+      - name: The cases' logs, when one failed
+        # A failing case prints the first few hundred octets of what it said; its file has the rest, and the machine is gone in a minute
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: interop-logs
+          path: ~/.cache/httpasm/interop/logs
+          if-no-files-found: ignore
+          retention-days: 3
+
   # The coverage gate, in two: every test against the marked build, each part's marks on a machine of its own, and the
   # job that judges them together.
   coverage:
@@ -362,6 +406,7 @@ jobs:
       - *checkout
       - *dotnet
       - *build
+      - *tools
       - *openssl
       - *xdp
 
@@ -447,6 +492,7 @@ jobs:
       - *checkout
       - *dotnet
       - *build
+      - *tools
 
       - name: Fuzzing tools - clang with libFuzzer
         # The runner image's clang may come without its sanitizer runtimes (libclang-rt-*-dev);

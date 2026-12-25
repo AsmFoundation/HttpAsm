@@ -26,8 +26,8 @@ namespace HttpAsm.Net.Http;
 /// the one that opens first answers (the owner's pick of 2026-12-22).
 /// (C5) What lies above the connection is there too: an answer's content codings are undone, gzip, deflate, Brotli and Zstandard
 /// (<see cref="HttpAsmClientOptions.Decompression"/>), redirects are followed (<see cref="HttpAsmClientOptions.MaxRedirects"/>), cookies kept and sent
-/// (<see cref="HttpAsmClientOptions.Cookies"/>), and a server's challenge is answered (<see cref="HttpAsmClientOptions.Credentials"/>).
-/// Proxies come with C5's last part: until then <see cref="HttpAsmClientOptions.Proxy"/> is not looked at, and every request goes to its origin directly.
+/// (<see cref="HttpAsmClientOptions.Cookies"/>), and a server's challenge is answered (<see cref="HttpAsmClientOptions.Credentials"/>), as a proxy's is.
+/// The servers are reached through the proxies that <see cref="HttpAsmClientOptions.Proxy"/> or the machine's settings name, over HTTP and SOCKS.
 /// </para>
 /// <para>
 /// Two engines carry the requests (<see cref="HttpAsmClientOptions.Engine"/>): HttpAsm's own event loops by default,
@@ -60,6 +60,9 @@ public sealed class HttpAsmHandler : HttpMessageHandler
 
     /// <summary>(C5) The credentials' stage, which keeps what is as good as a password; null without credentials.</summary>
     private AuthenticationHandler? _authentication;
+
+    /// <summary>(C5) The connection's stage, which keeps the same of its proxies; null until the first request.</summary>
+    private HttpConnectionHandler? _connection;
 
     /// <summary>Guards the engine's creation and <see cref="_disposed"/>.</summary>
     private readonly Lock _gate = new();
@@ -157,14 +160,24 @@ public sealed class HttpAsmHandler : HttpMessageHandler
     }
 
     /// <summary>(C5) Why no stage could send a request, asked before any of them sees it (a redirect resolves its Location against
-    /// this URI); null for one that can go.</summary>
+    /// this URI); null for one that can go. The questions, their order and their answers are .NET's (its SocketsHttpHandler.ValidateAndNormalizeRequest).</summary>
     /// <param name="request">The caller's request.</param>
-    /// <returns>An <see cref="InvalidOperationException"/> for a request without a URI, or with a relative one; a
+    /// <returns>A <see cref="NotSupportedException"/> for a version that is none of HTTP's, and for 1.0 with a chunked content; an <see cref="HttpRequestException"/> with an <see cref="InvalidOperationException"/> inside for one that says it
+    /// is chunked and has no content; an <see cref="InvalidOperationException"/> for a request without a URI, or with a relative one; a
     /// <see cref="NotSupportedException"/> for a scheme other than http and https; or null. The asynchronous send fails its task with
     /// it, as .NET's handler does, and the synchronous one throws it.</returns>
     private static Exception? Refusal(HttpRequestMessage request)
     {
         // (An exception that nobody threw has no stack trace of its own: this one's says where the request was judged.)
+        var version = request.Version;
+        if (version != HttpVersion.Version11 && version != HttpVersion.Version20 && version != HttpVersion.Version30 && version != HttpVersion.Version10)
+            return ExceptionDispatchInfo.SetCurrentStackTrace(new NotSupportedException($"There is no HTTP/{version}: set HttpRequestMessage.Version to 1.1, 2.0 or 3.0 (1.0 goes out as 1.1), and VersionPolicy to what else may carry the request."));
+        // Two contents contradict what this field says of them: none at all, which nothing could be sent of in chunks, and any at all in HTTP/1.0, which knows no chunks.
+        if ((request.Content is null || version == HttpVersion.Version10) && request.Headers.TransferEncodingChunked == true)
+            return request.Content is null
+                ? ExceptionDispatchInfo.SetCurrentStackTrace(new HttpRequestException("The request cannot be sent: Headers.TransferEncodingChunked is set and there is no Content.",
+                    ExceptionDispatchInfo.SetCurrentStackTrace(new InvalidOperationException("A request without content has no transfer coding: leave Headers.TransferEncodingChunked unset, or set Content."))))
+                : ExceptionDispatchInfo.SetCurrentStackTrace(new NotSupportedException("HTTP/1.0 has no chunked transfer coding: set Version to 1.1, or leave Headers.TransferEncodingChunked unset."));
         if (request.RequestUri is not { } uri)
             return ExceptionDispatchInfo.SetCurrentStackTrace(new InvalidOperationException("The request has no URI: set RequestUri, or the HttpClient's BaseAddress."));
         if (!uri.IsAbsoluteUri)
@@ -193,6 +206,10 @@ public sealed class HttpAsmHandler : HttpMessageHandler
                 throw new PlatformNotSupportedException(
                     $"HttpAsmHandler runs on Linux x64 only (libhttpasm.so); this is {RuntimeInformation.OSDescription} on {RuntimeInformation.ProcessArchitecture}: use SocketsHttpHandler here.");
             Native.CheckLayouts();
+            // (C5) The proxy and its credentials are read once, as .NET's handler reads them, and before the engine is made: a program's own proxy may
+            // throw here, and an engine that nobody was given would never be disposed. The system's proxy is the one it has now.
+            var proxy = _options.Proxy;
+            var proxyCredentials = proxy is null ? null : proxy.Credentials ?? _options.DefaultProxyCredentials;
             // The options' setter admits only the enum's two values, so the last arm never runs.
             IClientEngine engine = _options.Engine switch
             {
@@ -202,19 +219,25 @@ public sealed class HttpAsmHandler : HttpMessageHandler
             };
             _engine = engine;
             // Innermost first; .NET's order (HttpMessageHandlerStage's remarks). Each part of C5 puts its stage in its place here.
-            var connection = new HttpConnectionHandler(engine, _names);
+            var connection = _connection = new HttpConnectionHandler(engine, _names, proxy, proxyCredentials);
             HttpMessageHandlerStage stages = connection;
             // -- credentials: around the connection, so that each hop of a redirect is challenged and answered on its own
             if (_options.Credentials is { } credentials)
                 stages = _authentication = new AuthenticationHandler(connection, credentials, _options.PreAuthenticate);
 
             // -- redirects: around the credentials
+            RedirectHandler? redirects = null;
             if (_options.MaxRedirects > 0)
-                stages = new RedirectHandler(_options.MaxRedirects, stages, disableAuthOnRedirect: _options.Credentials is not (null or CredentialCache));
+                stages = redirects = new RedirectHandler(_options.MaxRedirects, stages, disableAuthOnRedirect: _options.Credentials is not (null or CredentialCache));
 
             // -- content codings: outermost, so that what a redirect or a challenge carried is never decoded
+            DecompressionHandler? codings = null;
             if ((_options.Decompression & DecompressionHandler.Known) != 0)
-                stages = new DecompressionHandler(_options.Decompression, _options.DecompressionIsSet, stages);
+                stages = codings = new DecompressionHandler(_options.Decompression, _options.DecompressionIsSet, stages);
+
+            // -- and where no credentials stand between, one stage for both, which costs a request that needs neither one look
+            if (_options.Credentials is null && (redirects is not null || codings is not null))
+                stages = new AnswerStage(connection, redirects, codings);
 
             Volatile.Write(ref _stages, stages);
             return stages;
@@ -229,15 +252,18 @@ public sealed class HttpAsmHandler : HttpMessageHandler
         {
             IClientEngine? engine;
             AuthenticationHandler? authentication;
+            HttpConnectionHandler? connection;
             lock (_gate)
             {
                 if (_disposed)
                     return;
                 _disposed = true;
-                (engine, authentication) = (_engine, _authentication);
+                (engine, authentication, connection) = (_engine, _authentication, _connection);
             }
+            // The engine first: the last requests end with it, and nothing is taken by a server or a proxy any more.
             engine?.Dispose();
             authentication?.Dispose();
+            connection?.Dispose();
         }
         base.Dispose(disposing);
     }

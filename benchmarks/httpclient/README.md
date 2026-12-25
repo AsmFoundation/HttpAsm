@@ -36,7 +36,8 @@ cost; `redirect` is sent on once, `cookie` sends one cookie, `private` sends cre
 `unasked` is `small` with credentials that nobody asks for.
 Both handlers are set alike for each (`HTTPCLIENT_BENCH_DECOMPRESS`, `_CREDENTIALS`, `_PROXY`), whatever either does by default. The texts are made at the start (python3, gzip, brotli
 and zstd), or come from a folder made before (`FILES`). .NET 10 has no Zstandard: leave `sockets` out there. `DECOMPRESS=default` leaves `HttpAsmHandler`'s own setting for codings alone
-instead of setting it: they are undone then too, by the rule it has while nobody set anything.
+instead of setting it: they are undone then too, by the rule it has while nobody set anything. `PROXY=default` leaves the proxy to both handlers, which ask the system's for each request
+then; with both set, `small-asked` is what a request costs a program that set nothing at all.
 
 C0's reports of 2026-12-14 also have `netsockets`, a third engine (.NET's sockets doing the I/O, HttpAsm's HTTP/1.1
 writer and parser framing each buffer), which cost more than `SocketsHttpHandler` in every scenario and was removed by
@@ -129,6 +130,9 @@ See the dated reports in `benchmarks/results/`; the findings are recorded in doc
 
 What the content codings' stage costs (C5) is `2026-12-25-0141`: an answer that is not coded and one that is, in each coding, by the handler's own rule and by the option, and the rival sizes of its buffers and of the
 decoders it keeps. It was counted (`COUNT=on`) beside others' work: read its instructions, not its times.
+
+What proxies cost (C5) is `2026-12-25-0406`: a request without one, one that an HTTP proxy reads, one in a kept tunnel, and a connection a request over https, directly, by CONNECT through squid and in SOCKS 5
+through microsocks. Counted likewise. `PROXY=http://127.0.0.1:3128 PROXY_NAME=squid` sends every kind's requests through a proxy that runs already.
 
 C4g's reports of 2026-12-23 are several runs each, one file a question, each with what its kinds' labels were and what else its machine
 did: the runs of record on a quiet virtual machine (`-1646`: HTTP/3 on one core and on four, HTTP/2, HTTP/1.1) and on a busy host (`-1843`), and the

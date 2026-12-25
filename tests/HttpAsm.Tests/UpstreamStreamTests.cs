@@ -2010,6 +2010,10 @@ internal sealed unsafe partial class StreamCall
     /// <param name="response">The answer, or null: a failure.</param>
     partial void Answered(ClientResponse* response);
 
+    /// <summary>(C5) on_body, before anything is recorded: UpstreamTrailerTests.cs has it, and asks each call of every test for its trailers.</summary>
+    /// <param name="status">The call's status.</param>
+    partial void Told(int status);
+
     /// <summary>Callbacks that found no call behind their context (its handle freed): never expected.</summary>
     private static int orphans;
 
@@ -2498,6 +2502,7 @@ internal sealed unsafe partial class StreamCall
         int answer = 0;
         try
         {
+            call.Told(status);
             int index;
             lock (call.calls)
             {

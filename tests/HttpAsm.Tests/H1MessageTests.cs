@@ -783,6 +783,8 @@ public sealed class H1MessageTests
                 (o, c) => H1Messages.WriteRequestInto((byte*)o, c, "POST", "/upload?x=1", "example.com:8080", [("Accept", "*/*")],
                     contentLength | expect | close, 10)),
             ("a chunked PUT", (o, c) => H1Messages.WriteRequestInto((byte*)o, c, "PUT", "/", "h", flags: chunked)),
+            ("(M5's client, C5) a GET with TE: the output ending inside the option it needs", (o, c) => H1Messages.WriteRequestInto((byte*)o, c, "GET", "/", "h", [("TE", "trailers")])),
+            ("(C5) the same on its connection's last request", (o, c) => H1Messages.WriteRequestInto((byte*)o, c, "GET", "/", "h", [("TE", "trailers")], close)),
             ("(M5's client, C5) a GET for a proxy", (o, c) => H1Messages.WriteRequestInto((byte*)o, c, "GET", "/x", "h:81", flags: Abi.RequestAbsolute)),
             ("(C5) an OPTIONS of the server whole, for a proxy", (o, c) => H1Messages.WriteRequestInto((byte*)o, c, "OPTIONS", "*", "h", flags: Abi.RequestAbsolute)),
             ("a chunk of 0xabc octets", (o, c) => WriteChunk(o, c, 0xabc)),
@@ -840,7 +842,8 @@ public sealed class H1MessageTests
     /// <summary>
     /// The request writer owns Host, the framing, Expect (it writes "100-continue" from a flag)
     /// and Upgrade (HttpAsm's client does not switch protocols): a caller's field of any of
-    /// these names is refused, never written beside the writer's own.
+    /// these names is refused, never written beside the writer's own. (M5's client, C5) So is a TE that offers more than
+    /// trailers - a transfer coding, alone or beside them - or that is none: whatever server took it up would answer in a coding no reader here takes.
     /// </summary>
     /// <param name="name">The field's name.</param>
     /// <param name="value">Its value.</param>
@@ -853,11 +856,49 @@ public sealed class H1MessageTests
     [InlineData("Connection", "close")]
     [InlineData("Keep-Alive", "timeout=5")]
     [InlineData("Proxy-Connection", "keep-alive")]
-    [InlineData("TE", "trailers")]
+    [InlineData("TE", "gzip")]
+    [InlineData("te", "trailers, deflate;q=0.5")]
+    [InlineData("TE", "trailers;q=1")]
+    [InlineData("TE", "trailer")]
+    [InlineData("TE", "trailery")]
+    [InlineData("TE", "xrailers")]
+    [InlineData("TE", "Trailerss")]
+    [InlineData("TE", "")]
     public void RefusesFieldsTheRequestWriterOwns(string name, string value)
     {
         Platform.RequireLinuxX64();
         Assert.Equal(-(long)ParseError.FramingField, H1Messages.WriteRequest("POST", "/", "h", [(name, value)], 0x2, 1).Result);
+    }
+
+    /// <summary>
+    /// (M5's client, C5) "TE: trailers" goes out as the caller wrote it, and with it the connection option that a sender of TE has to send (RFC 9110 10.1.4), in one Connection field with a close; what the writer wrote, the request
+    /// parser reads back. A request without TE has no Connection field for it, and one that names it twice has the option once.
+    /// </summary>
+    /// <param name="name">The field's name.</param>
+    /// <param name="value">Its value.</param>
+    /// <param name="close">The connection's last request.</param>
+    /// <param name="expected">The Connection field.</param>
+    [Theory]
+    [InlineData("te", "trailers", false, "TE")]
+    [InlineData("TE", "Trailers", false, "TE")]
+    [InlineData("Te", "TRAILERS", true, "close, TE")]
+    [InlineData("Alt-Svc", "trailers", true, "close")]
+    [Requirement("RFC9110-10.1.4-6")]
+    public void SendsTeWithItsConnectionOption(string name, string value, bool close, string expected)
+    {
+        Platform.RequireLinuxX64();
+        var (result, text) = H1Messages.WriteRequest("GET", "/", "h", [("Accept", "*/*"), (name, value), ("X-Last", "1")], close ? Abi.RequestClose : 0);
+        Assert.Equal($"GET / HTTP/1.1\r\nHost: h\r\nConnection: {expected}\r\nAccept: */*\r\n{name}: {value}\r\nX-Last: 1\r\n\r\n", text);
+        Assert.Equal(text.Length, result);
+        ParsedRequest read = H1Parsing.Parse(text);
+        Assert.Equal(text.Length, read.Result);
+        Assert.Equal(name.Equals("te", StringComparison.OrdinalIgnoreCase), (read.Flags & Abi.RequestTeTrailers) != 0);
+        Assert.Equal(close, (read.Flags & Abi.RequestClose) != 0);
+
+        // (Date and Alt-Svc are what an answer's writer looks for in the same place)
+        Assert.DoesNotContain("Connection", H1Messages.WriteRequest("GET", "/", "h", [("Date", "today"), ("Alt-Svc", "clear")]).Text);
+        string twice = H1Messages.WriteRequest("GET", "/", "h", [("TE", "trailers"), ("TE", "trailers")]).Text;
+        Assert.Equal("GET / HTTP/1.1\r\nHost: h\r\nConnection: TE\r\nTE: trailers\r\nTE: trailers\r\n\r\n", twice);
     }
 
     /// <summary>
@@ -873,6 +914,7 @@ public sealed class H1MessageTests
     [InlineData("Upgrade")]
     [InlineData("Content-Length")]
     [InlineData("Transfer-Encoding")]
+    [InlineData("TE")]
     [Requirement("RFC9110-6.5.1-2")]
     public unsafe void RefusesTrailersThatFrameOrRoute(string name)
     {

@@ -383,6 +383,11 @@ What a client's Basic and Digest cost beside the code of .NET's own handler for 
 core, in paired rounds; each case's two results are compared before it is timed (its head says what each case is and how to
 run it). The run: [results/2026-12-24-1315-credentials.md](results/2026-12-24-1315-credentials.md).
 
+### Cookies and redirects against .NET's: `cookies/cookies.sh`
+
+What a client pays for the Cookie field of a request, for a Set-Cookie value and for finding out where a redirect leads, beside .NET's `CookieContainer` and `Uri`, all called from C#; and the cookie store built twice more, with
+readers that take a lock. One thread and four, 21 paired rounds, every contender's answers compared before anything is timed ([cookies/README.md](cookies/README.md)). The run: [results/2026-12-25-0533-cookies.md](results/2026-12-25-0533-cookies.md).
+
 ### Content codings against .NET's: `codings.cs`
 
 What undoing gzip, br and zstd costs a client beside what .NET's own handler puts around a body - `GZipStream` and

@@ -40,7 +40,6 @@ RFC7616-6.1-p2			spec	what the registration of a hash algorithm must say
 RFC7616-*	server		app	a server's side of Digest: HttpAsm's server hands authentication to its application, as RFC 9110 11 leaves it there
 RFC7617-2-p5			app	a server owes the realm; this client answers a Basic challenge without one all the same (BasicAuthTests.AnswersWhateverElseAChallengeSays)
 RFC7617-4-p3			app	whether an origin that asks for Basic is reached over https is the caller's; httpasm.h says at httpasm_basic_write what a field in the clear gives away
-RFC4559-6-p4			C5	being built: the proxy's Proxy-Support field is asked for by the handler (the part "credentials", stage 2)
 RFC1928-3-p14#1			M6	not met: the client offers no GSSAPI (RFC 1961), which takes a security library under it; it offers "no authentication" and user name/password, as .NET's handler does. A server that takes neither chooses X'FF', and the dial ends by that name (HTTPASM_ERROR_PROXY_SOCKS_METHOD: SocksTests.TellsEveryVerdict)
 RFC1928-4-p1			design	neither method the client offers has an encapsulation (no authentication; user name and password): there is nothing to wrap a request in
 RFC1928-*	server		option	a SOCKS server's rule: the library is a server's client alone

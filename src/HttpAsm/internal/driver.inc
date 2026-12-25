@@ -1756,7 +1756,8 @@ struc usend
                                 ; it at once
     .h2_conn:           resq 1  ; the connection it is on, or 0 (detached too)
     .h2_head:           resq 1  ; the final head's kept section (its records, then their strings: uh2_keep), or 0
-    .h2_trailers:       resq 1  ; the trailers' kept section, or 0
+    .h2_trailers:       resq 1  ; the trailers' kept section, or 0; (C5) a streamed body's too, until its end was told
+                                ; (httpasm_upstream_trailers)
     .h2_body:           resq 1  ; the answer's body, grown as DATA comes (realloc), or 0; (step 2) a streamed body's
                                 ; input: UH2_HOLD octets made on the first held, more once they are not enough (uh2_hold)
     .h2_body_length:    resq 1  ; the body's octets so far (a streamed body's: every one that came, taken or held -
@@ -1781,7 +1782,7 @@ struc usend
     .h2_recv_window:    resd 1  ; DATA octets the server may still send on it
     .h2_unacked:        resd 1  ; DATA octets taken and not granted again (WINDOW_UPDATE)
     .h2_flags:          resd 1  ; UH2S_*
-    .h2_trailer_count:  resd 1
+    .h2_trailer_count:  resd 1  ; its records
     .h2_end:            resd 1  ; (step 2) a detached stream's end: 1, or its failure (-errno, -HTTPASM_ERROR_*) - its
                                 ; reader hears it after what the stream holds (the response below stays 8-aligned)
     .h2_window:         resd 1  ; (C4h) the receive window it keeps, the one it began with or what it grew to: a WINDOW_UPDATE

@@ -14,7 +14,7 @@ namespace HttpAsm.Net.Http.Stages;
 /// dials by itself and for several requests at once: <see cref="AnswerTunnelAsync"/>.
 /// </para>
 /// </remarks>
-internal sealed class ProxyAuthentication
+internal sealed class ProxyAuthentication : IDisposable
 {
     /// <summary>What the proxy took last, for every request and every CONNECT after it: whatever goes through a proxy is one space.</summary>
     private readonly PreAuthCredentialCache _kept;
@@ -31,6 +31,13 @@ internal sealed class ProxyAuthentication
         _kept = new PreAuthCredentialCache(credentials, proxy);
         _tunnels = new TunnelAuthentication(proxy, credentials, _kept);
     }
+
+    /// <summary>The handler is disposed: what the proxy took is wiped now rather than whenever the garbage collector finds it, for a Digest session is as good as the password. A request or a dial that is still on its way holds its own until it
+    /// is over, and nothing is kept after this.</summary>
+    public void Dispose() => _kept.Dispose();
+
+    /// <summary>The dials through this proxy that something is kept of: a test's look at whether all of them were let go (<see cref="TunnelAuthentication.Dials"/>).</summary>
+    internal int Dials => _tunnels.Dials;
 
     /// <summary>The proxy's URI.</summary>
     internal Uri Proxy { get; }
@@ -60,7 +67,7 @@ internal sealed class ProxyAuthentication
     /// <returns>The value, for the caller to wipe once the engine has it; null: none, and a refusal stands.</returns>
     /// <remarks>
     /// For a dial's first CONNECT (<see cref="TunnelQuestion.Refused"/> 0) it answers at once and from what it knows, asking no
-    /// <see cref="ICredentials"/>, so the engine's own thread may call it. After a refusal it may take its time - a program's
+    /// <see cref="ICredentials"/>, and after a refusal other than 407 at once that there is nothing to say, so the engine's own thread may call it. After a 407 it may take its time - a program's
     /// credentials may ask a person, Kerberos a server -: call it from the pool. The dial's window runs on meanwhile
     /// (<see cref="HttpAsmClientOptions.ConnectTimeout"/>). Every question must come here, though its dial may be over by then: what is kept for the dial is let go by it. What the program's
     /// <see cref="ICredentials"/> throws comes out of the task.
@@ -85,7 +92,7 @@ internal sealed class ProxyAuthentication
 /// <param name="Refused">The number of the question before it, whose CONNECT the proxy refused; 0 for a dial's first. NTLM's and Negotiate's
 /// second message is made from the state of the first, and two dials may be on their way at once: this says which of them it is. What is kept by
 /// this number is let go when the dial is over (<see cref="ProxyAuthentication.TunnelOver"/>).</param>
-/// <param name="Status">The refusal's status; 0 without one. Only a 407 asks for credentials.</param>
+/// <param name="Status">The refusal's status; 0 without one. Only a 407 asks for credentials. After any other the question is asked for its number alone, by which the dial's end will name what is kept: its answer is null, and nobody looks at it.</param>
 /// <param name="Challenges">The refusal's Proxy-Authenticate values, each field's octets, in their order; empty without any.</param>
 /// <param name="SameConnection">Whether the CONNECT goes over the connection that the refusal came by. What a scheme proves for a connection
 /// (NTLM) is worth nothing on the next one.</param>
