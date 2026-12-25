@@ -13507,7 +13507,9 @@ make one, through a type that .NET keeps to itself.
 - **Where a request goes is chosen once for each place** (`RequestHop.Place`), however often credentials send it there: a connection that waits for the next message of NTLM's or Negotiate's is found on its own way alone, and an `IWebProxy` asked again may say something
   else. .NET's asks once for a place, too.
 - **A 407 comes in two places.** A proxy that reads the request answers it with one, and `ProxyAuthentication.SendAsync` sends it again, inside the loop that answers a server's 401: both write what they have to say on the request's hop, each in a field of its own. One that is
-  asked for a tunnel refuses the CONNECT, which no request ever sees, and `on_tunnel` asks. What the proxy took is kept for both together, by the proxy's address.
+  asked for a tunnel refuses the CONNECT, which no request ever sees, and `on_tunnel` asks. What the proxy took is kept for both together, by the proxy's address. It is as good as the password, so it goes with the handler: `Dispose` wipes it (until 8b7561f8 a Digest session with a proxy outlived its handler;
+  `LeavesNoPasswordBehind` looks for the octets in the whole process' memory). A SOCKS proxy's user and password are in the library's upstream, which says them at each connection: they are there for the handler's life, and are wiped as it is freed. (.NET's strings of a
+  password, the program's own `NetworkCredential` first, nobody can wipe.)
 - **The engine** (`WorkersEngine.Tunnels.cs`) makes one upstream for each way. A proxy with credentials gets `on_tunnel`, whose context is the engine by a weak handle: nothing of a proxy keeps a handler alive that its program forgot. A dial's first question is answered inside the
   call where the answer is there at once; a refusal's is copied and asked on .NET's pool, without the flow of whoever sent the last request, for a program's credentials may take their time. The end of a dial that asked goes to whoever answered it (`ProxyAuthentication.TunnelOver`),
   on the worker: it lets go of what was kept for the dial, and may refuse an open tunnel whose proxy did not prove itself. A judge that throws has refused it. Answers are given until the last worker has ended, not until the handler is disposed: a request on its way may finish
@@ -13539,6 +13541,7 @@ What a program catches, held to .NET's handler case by case (`HttpClientProxyTes
 | the proxy's name; the proxy not there | `NameResolutionError`; `ConnectionError` | `SocketException` |
 | the proxy's TLS | `SecureConnectionError` | `AuthenticationException` |
 | CONNECT not answered, or in no HTTP | `ResponseEnded`; `InvalidResponse` | `HttpIOException` |
+| no way was open within `ConnectTimeout`, which holds for the whole of it | none: a `TaskCanceledException` | `TimeoutException` |
 | what goes on in the open tunnel | as without a proxy; the message names the way | |
 
 **Where it departs from .NET's handler,** each with the test that holds both to their text:
