@@ -332,7 +332,8 @@ public sealed class UpstreamPostTests
     /// <summary>
     /// A posted body leaves framed as an exchange's would (up_prepare, which httpasm_exchange_send shares): its
     /// Content-Length from its length, its octets after the head; a POST, PUT or PATCH without one says
-    /// Content-Length: 0 (RFC 9110 8.6: methods that define content), a GET none.
+    /// Content-Length: 0 (RFC 9110 8.6: methods that define content), a GET none - and (C5) any method says it whose
+    /// caller says that there is content, of no octets (HTTPASM_REQUEST_CONTENT_LENGTH).
     /// </summary>
     [Fact]
     public void FramesAPostedBodyAsAnExchangesWould()
@@ -351,7 +352,8 @@ public sealed class UpstreamPostTests
             Assert.Equal(0, engine.Post(up, "PUT", "/put"));
             Assert.Equal(0, engine.Post(up, "PATCH", "/patch"));
             Assert.Equal(0, engine.Post(up, "GET", "/get"));
-            Assert.All(engine.Wait(3), d => Assert.Equal(200, d.Status));
+            Assert.Equal(0, engine.PostFlagged(up, "DELETE", "/delete", Abi.RequestContentLength));
+            Assert.All(engine.Wait(4), d => Assert.Equal(200, d.Status));
             UpstreamRequest[] seen = [.. upstream.Requests];
             Assert.Equal("11", seen[0].Header("Content-Length"));
             Assert.Equal("0", seen[1].Header("Content-Length"));
@@ -359,6 +361,7 @@ public sealed class UpstreamPostTests
             Assert.Equal("0", seen.Single(r => r.Target == "/put").Header("Content-Length"));
             Assert.Equal("0", seen.Single(r => r.Target == "/patch").Header("Content-Length"));
             Assert.Null(seen.Single(r => r.Target == "/get").Header("Content-Length"));
+            Assert.Equal("0", seen.Single(r => r.Target == "/delete").Header("Content-Length"));
         }
         finally
         {
@@ -584,8 +587,8 @@ internal sealed unsafe class PostEngine : IDisposable
     public int PostLent(nint upstream, string method, string target, byte[]? body, params (string Name, string Value)[] fields) =>
         PostCore(Server, upstream, method, target, body, (nuint)(body?.Length ?? 0), 0, fields, lent: true);
 
-    /// <summary>Posts a bodyless request with the request flags given (HTTPASM_REQUEST_*: the writer keeps only
-    /// HTTPASM_REQUEST_CLOSE of a caller's).</summary>
+    /// <summary>Posts a bodyless request with the request flags given (HTTPASM_REQUEST_*: of a caller's the writer keeps
+    /// HTTPASM_REQUEST_CLOSE and HTTPASM_REQUEST_CONTENT_LENGTH, and an expectation where there is content).</summary>
     /// <param name="upstream">The upstream.</param>
     /// <param name="method">The method.</param>
     /// <param name="target">The target.</param>

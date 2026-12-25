@@ -159,7 +159,8 @@ internal sealed class PreAuthCredentialCache(ICredentials credentials, Uri? prox
             return true;
         try
         {
-            return ReferenceEquals(cache.GetCredential(place, credential.Scheme), credential.Credential);
+            // (By the interface, by which a challenge asks: a class of the program's own that derives from CredentialCache may answer there and nowhere else.)
+            return ReferenceEquals(((ICredentials)cache).GetCredential(place, credential.Scheme), credential.Credential);
         }
         catch (InvalidOperationException)
         {

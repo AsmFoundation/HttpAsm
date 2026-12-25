@@ -57,6 +57,51 @@ public sealed class HttpClientParityTests
         Assert.Contains("  x-mine: 1, 2\n", run.Server, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// (C5) What a request says of a content that is not there, or has no octets, as .NET's handler says it: an empty one its length, whatever the method; none at all "Content-Length: 0" where the method defines content or is one that
+    /// the standard does not have, which may, and nothing where it is GET, HEAD, OPTIONS or DELETE. Until 2026-12-25 ours said nothing for an empty content of DELETE's, nor for any method of a program's own.
+    /// </summary>
+    /// <param name="method">The method.</param>
+    /// <param name="content">The content, or null.</param>
+    /// <param name="length">What the server reads.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("GET", null, null)]
+    [InlineData("GET", "", "0")]
+    [InlineData("HEAD", null, null)]
+    [InlineData("OPTIONS", null, null)]
+    [InlineData("OPTIONS", "", "0")]
+    [InlineData("DELETE", null, null)]
+    [InlineData("DELETE", "", "0")]
+    [InlineData("DELETE", "why", "3")]
+    [InlineData("POST", null, "0")]
+    [InlineData("PUT", "", "0")]
+    [InlineData("PATCH", null, "0")]
+    [InlineData("PROPFIND", null, "0")]
+    [InlineData("QUERY", null, "0")]
+    [InlineData("QUERY", "", "0")]
+    [InlineData("a-method", null, "0")]
+    public async Task SaysTheLengthOfNoContent(string method, string? content, string? length)
+    {
+        Platform.RequireLinuxX64();
+        SideBySideRun run = await SideBySide.AgreeAsync(_ => UpstreamReply.Ok("ok"),
+            SideBySide.Send(origin => new HttpRequestMessage(new HttpMethod(method), origin) { Content = content is null ? null : new StringContent(content) }));
+        Assert.Equal(length, run.Requests[0].Header("Content-Length"));
+    }
+
+    /// <summary>(C5) A TRACE has no content by its definition (RFC 9110 9.3.8), so ours says nothing of one (8.6: "SHOULD NOT"), where .NET's handler says "Content-Length: 0".</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task SaysNothingOfATracesContent()
+    {
+        Platform.RequireLinuxX64();
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            SideBySideRun run = await SideBySide.RunAsync(which, () => _ => UpstreamReply.Ok("ok"), SideBySide.Send(origin => new HttpRequestMessage(HttpMethod.Trace, origin)));
+            Assert.Equal((which, which == SideBySideHandler.DotNet ? "0" : null), (which, run.Requests[0].Header("Content-Length")));
+        }
+    }
+
     /// <summary>A HEAD request: the answer's Content-Length kept among the content's headers, no body read.</summary>
     /// <param name="engine">The engine.</param>
     [Theory]

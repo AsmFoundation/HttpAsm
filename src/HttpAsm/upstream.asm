@@ -743,7 +743,8 @@ httpasm_exchange_send:
 ; up_prepare: a request's record, framed and serialized once - the part httpasm_exchange_send and
 ;   (M5's client, C0) httpasm_upstream_post share, so a posted request leaves with exactly the
 ;   octets an exchange's would. The request is framed as httpasm_client_send frames it
-;   (Content-Length from length, or 0 for POST, PUT and PATCH; of the caller's flags only those r8d
+;   (Content-Length from length, or 0 for POST, PUT and PATCH, and where the caller's flags say
+;   HTTPASM_REQUEST_CONTENT_LENGTH; of the caller's flags only those r8d
 ;   names kept) and written with its body into one block, so the caller's request and body
 ;   may go once this returns, and a retry on another connection sends the very same octets.
 ;   (C2: Expect: 100-continue) A post keeps HTTPASM_REQUEST_EXPECT_CONTINUE: when the writer wrote
@@ -759,7 +760,8 @@ httpasm_exchange_send:
 ;   In: rdi = request, rsi = body (the caller checked it: not NULL when length is not 0),
 ;       rdx = length, ecx = 1 to borrow the body, 0 to copy it, (C2) 2 for an upload's head alone;
 ;       r8d = the caller's flags kept: HTTPASM_REQUEST_CLOSE (an exchange's), and
-;       HTTPASM_REQUEST_EXPECT_CONTINUE too (a post's); (C5) r9 = upstream.forward.
+;       HTTPASM_REQUEST_EXPECT_CONTINUE and _CONTENT_LENGTH too (a post's: UP_POST_FLAGS; an upload's without the
+;       second, whose length is an argument); (C5) r9 = upstream.forward.
 ;   Out: rax = the record - .bytes, .length, .head, .method, .close, .hold, .body and .body_length set; .next,
 ;   .error, .attempts, .upstream and .worker 0; .exchange, .done, .context and .started left for
 ;   the caller - or a negative rax: -(HTTPASM_ERROR_RULE + a rule) (the writer refused the request) or -ENOMEM,
@@ -821,6 +823,8 @@ up_prepare:
 .framing:
     test    r14, r14
     jnz     .with_length
+    test    dword [rsp + PRE_REQUEST + httpasm_request.flags], HTTPASM_REQUEST_CONTENT_LENGTH
+    jnz     .with_length                    ; (M5's client, C5) content of no octets, or a method that the caller knows better
     cmp     eax, HTTPASM_METHOD_POST        ; methods that define content get Content-Length: 0
     je      .with_length                    ; (RFC9110-8.6-5#1); others send none (8.6-5#2)
     cmp     eax, HTTPASM_METHOD_PUT
@@ -1045,6 +1049,7 @@ up_prepare:
 ;   Footgun: the server must outlive the call - httpasm_server_destroy frees the workers this
 ;   reads and pushes onto (httpasm.h: stop, let every poster return, then destroy).
 ; -----------------------------------------------------------------------------
+UP_POST_FLAGS equ HTTPASM_REQUEST_CLOSE | HTTPASM_REQUEST_EXPECT_CONTINUE | HTTPASM_REQUEST_CONTENT_LENGTH  ; a post's own flags that up_prepare keeps
 PST_FRAME   equ 8       ; six pushes + 8: aligned for the calls
 PST_MODE    equ 0       ; (C1's write side) the frame's one slot: 1 the body borrowed, 0 copied
 PST_CONTEXT equ PST_FRAME + 56      ; the 7th argument, past the pushes and the return address
@@ -1113,7 +1118,7 @@ httpasm_upstream_post:
     mov     rsi, r13
     mov     rdx, r14
     mov     ecx, [rsp + PST_MODE]           ; borrowed (httpasm_upstream_post_borrowed) or copied
-    mov     r8d, HTTPASM_REQUEST_CLOSE | HTTPASM_REQUEST_EXPECT_CONTINUE  ; (C2) a post's expectation kept
+    mov     r8d, UP_POST_FLAGS
     mov     r9, [rbp + upstream.forward]    ; (C5)
     call    up_prepare
     test    rax, rax
@@ -1362,7 +1367,7 @@ httpasm_upstream_post_streamed:
     mov     ecx, r15d
     shr     ecx, 1
     and     ecx, 1                          ; up_prepare's mode: 1 lent (HTTPASM_UPSTREAM_STREAM_LENT), 0 copied
-    mov     r8d, HTTPASM_REQUEST_CLOSE | HTTPASM_REQUEST_EXPECT_CONTINUE  ; (C2) a post's expectation kept
+    mov     r8d, UP_POST_FLAGS
     mov     r9, [rbp + upstream.forward]    ; (C5)
     call    up_prepare
     test    rax, rax
