@@ -13849,6 +13849,37 @@ the bundle as a file of its own. .NET's handler trusted a server under it, OpenS
   changes the cost alone (two lived at first: no test had a bundle past the bound, and two links of one led to the same root); the fault program, whose scenario has a link now, with `fstat` and `readlinkat` failed in turn; and `tests/interop/roots/run.sh`, which lays a copy of the machine's folder over it in a namespace of
   its own and asks four servers, each under another root, over .NET's handler and ours with either engine, for nine settings of the variables: both trust the same.
 
+**C5, .NET's own tests** (2026-12-25; 033495d5, f2ef04d9 and what followed them). What .NET's handler does is written down in its own tests, down to the exception of a cut connection. They run over ours (`tests/dotnet-suite`), with .NET's own handler beside it as the
+control: a test that .NET's passes and ours does not is a fault, or has its reason in `verdicts.tsv`.
+
+- **Why these tests.** .NET's team keeps them in a shared folder (`Common/tests/System/Net/Http`) and names no handler in them, for they run over `SocketsHttpHandler`, WinHTTP's and the phones'. With those of `System.Net.Http/tests/FunctionalTests` they are 118 classes, of which .NET's handler passes 4,313 tests here.
+  Our own tests hold both handlers side by side as well, but ask what we thought of; these ask what .NET's team met in ten years.
+- **How ours gets under them.** The tests stand in `System.Net.Http.Functional.Tests` and write `SocketsHttpHandler` without a namespace. C# looks in the innermost one first, so `Shims.cs` has classes of that name there. Not a line of theirs is changed, and none is copied into this repository: they are compiled out of a clone at
+  the tag of the runtime, held to its commit.
+- **A shim must not be clever.** A setting that we lack throws by its name at the first request (`NotThereYet`), so that what is missing is told apart from what is broken. Two things stand in for what we lack, since hundreds of tests need them to say anything else: a SOCKS proxy in the test's process for `ConnectCallback` (`Relay.cs`),
+  and trust in one root for "accept any certificate" (`Certificates.cs`).
+- **The judge lies too, and each time against us.** Of the 183 tests that the first whole run over one worker left open some hundred were the relay's: it closed its connections when the handler was disposed, and many of .NET's tests dispose their client before they read the answer. Some thirty were the test servers',
+  which took a `WINDOW_UPDATE` for a frame that nobody expected; 15 had a machine's own address or port in their names, so that no other machine's list knew them. None of it showed over .NET's handler, for which these servers were written. So `servers.py` changes them in five places, for both handlers: a reserved setting in HTTP/3's
+  SETTINGS, HPACK's and QPACK's compression, names in capitals over HTTP/2 and HTTP/3, and a client's credit, all of which no RFC lets a server refuse or asks of a client.
+- **A reason names its failure.** The first lines of `verdicts.tsv` went by a test's name alone, and a second fault in the same test hid behind them. Each has the words now that its failure must have. That showed two at once: a cancelled request over the blocking engine waited for its content, and had stood under
+  "that engine reads a content whole"; and one reason was wrong, a certificate's callback under "refused before anything is dialled".
+- **The ways through the handler** are names: `httpasm` (one worker: most of the tests' servers take one connection), `httpasm-N`, `httpasm-uring[-N]`, `httpasm-blocking`. One worker passes 3,605, sixteen 3,604, one on io_uring 3,603; the three apart are .NET's own dice (a server of theirs draws HTTP/1.0 one time in ten; an answer comes whole with its
+  head, or not). The blocking engine passes 1,906 of the 2,370 that ask for nothing it has not.
+- **The outer loop is part of it.** Its name says "external servers", and half of its methods never ask one; the other half ask .NET's own test server, whose source is in the clone (`server/`).
+- **Which exception.** Many of these tests want no more than that one came. `Heard.cs` writes down which: of 584 tests with exceptions a program catches the same over both handlers with 550. Of the other 34 ten are more exact with ours, ten are a connect that took too long, whose exception names no token where .NET's names one that no program has,
+  and the rest are the relay's or an order.
+- **What passes and proves nothing.** A handler that sends nothing and fails every request (`httpasm-broken`) passes 505 of the 2,310 tests that ask for HTTP/1.1 or for no version and pass over ours. 390 of them were given no exception: they look at a message, a setting or a content, and need no answer. 100 were given exceptions, the same ones by .NET's handler and by ours. 15 were given others by ours, and are among those that `Heard.cs` told apart.
+- **On CI** (`dotnet-suite`, three machines: one worker, four on io_uring, the blocking engine). The control is a file there (`control.tsv`), not a run: it says the same each time (two runs of .NET's handler over all tests differed in none), and would take the time twice. What fails without a reason is run up to ten times more, over both handlers, and is
+  red only where it fails again and never over .NET's. Turned down: a list of tests that may fail, which grows and which nobody reads; and trying again without the control, by which a race of ours that shows one time in ten would pass. On GitHub's runners the three took 24, 26 and 24 minutes.
+
+*Left for C6, by what these tests want:* 148 a `101`, 48 `MaxResponseHeadersLength`, 37 `PlaintextStreamFilter`, 24 `ConnectCallback` itself, 57 what goes with a certificate, 14 CONNECT, 10 version 1.0; and 11 that are ours to mend: a content that writes synchronously alone, under `HttpClient.Send`, and what becomes of an upload whose answer ended first.
+
+*Other projects looked at,* and what for: grpc-dotnet's functional tests run likewise since the same day (below); .NET's `HttpStress` is worth running, Kestrel's interop tests after it; YARP's, SignalR's and `ClientWebSocket`'s want the `101` first. `Microsoft.Extensions.Http`, `Http.Resilience` and Azure's clients test what lies above a
+handler.
+
+*Traps.* xunit prints "began" and "ended" from another thread than the test's, so a line of a test's own may stand at its neighbour: `InOrder.cs` sets the switch that reports on the test's thread. xunit's console runs what fits any of `-class` and `-method`: with both, the whole class. A .NET host made by `Host.CreateDefaultBuilder` watches the folder it is
+started in with all below it: a minute on a busy disk. NuGet takes the next version up where the one asked for is on no feed: two packages are named for that. And a report that begins with a pattern of classes compares log by log: a class' inner loop held to the control's inner and outer ones had 655 tests "absent" once.
+
 **C5, the handler read again** (2026-12-25, 0a16a22c to 3a0ba049). Two readers who had written none of it: somebody who read `HttpAsm.Net.Http` from its first line to its last for what no test asks, and .NET's own tests of its
 handler, run over ours (`tests/dotnet-suite`). `CHANGELOG.md` has what each finding was for a program, its commit what showed it and what the mend is. What they have in common is worth more than the list.
 

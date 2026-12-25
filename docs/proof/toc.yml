@@ -8,6 +8,8 @@
   href: generated.md
 - name: Conformance suites
   href: conformance.md
+- name: .NET's own tests
+  href: dotnet-tests.md
 - name: Interop
   href: interop.md
 - name: Fuzzing

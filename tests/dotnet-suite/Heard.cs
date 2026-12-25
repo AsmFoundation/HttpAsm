@@ -7,7 +7,8 @@
 //
 //     [HEARD] System.Net.Http.HttpRequestException(ConnectionError) < System.Net.Sockets.SocketException(ConnectionRefused)
 //
-// the exception, in brackets what says which kind of it, and behind each "<" the one inside. Both handlers' builds have it, and compare.py names the tests that pass over both and heard different things.
+// the exception, in brackets what says which kind of it, and behind each "<" the one inside. The same goes for xunit's Record, by which every test of a cancellation takes its exception. Both handlers' builds have it, and compare.py
+// names the tests that pass over both and heard different things.
 // What it does not see: exceptions that a test catches by itself or ignores, and the shared helper AssertExtensions, which most tests ask about arguments alone.
 // =============================================================================
 using System.IO;
@@ -86,7 +87,7 @@ namespace System.Net.Http.Functional.Tests
         /// <typeparam name="T">Its type, as the test asked for it.</typeparam>
         /// <param name="heard">The exception.</param>
         /// <returns>It.</returns>
-        private static T Tell<T>(T heard) where T : Exception
+        internal static T Tell<T>(T heard) where T : Exception
         {
             var line = new StringBuilder("[HEARD]");
             for (Exception e = heard; e is not null; e = e.InnerException)
@@ -101,12 +102,23 @@ namespace System.Net.Http.Functional.Tests
                     HttpIOException broken => $"({broken.HttpRequestError})",
                     SocketException socket => $"({socket.SocketErrorCode})",
                     ArgumentException argument => $"({argument.ParamName})",
+                    // (whether it names a token that was cancelled: a program asks whether that is its own)
+                    OperationCanceledException canceled => canceled.CancellationToken.IsCancellationRequested ? "(its token)" : "(no token)",
                     _ => "",
                 });
             }
             Console.WriteLine(line);
             return heard;
         }
+    }
+
+    /// <summary>xunit's recorder in the tests' namespace, as far as they ask it: it tells what it recorded.</summary>
+    public static class Record
+    {
+        /// <summary>xunit's: runs code that is awaited, and catches what it throws.</summary>
+        /// <param name="testCode">The code.</param>
+        /// <returns>The exception; null where none came.</returns>
+        public static async Task<Exception> ExceptionAsync(Func<Task> testCode) => await Xunit.Record.ExceptionAsync(testCode) is { } heard ? Assert.Tell(heard) : null;
     }
 }
 

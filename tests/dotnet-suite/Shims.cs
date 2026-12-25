@@ -40,6 +40,9 @@ namespace System.Net.Http.Functional.Tests
         /// <summary>HTTPASM_SUITE_ENGINE=blocking runs everything over the blocking engine, which speaks HTTP/1.1 alone.</summary>
         private static readonly HttpAsmClientEngine s_engine = Environment.GetEnvironmentVariable("HTTPASM_SUITE_ENGINE") == "blocking" ? HttpAsmClientEngine.Blocking : HttpAsmClientEngine.Workers;
 
+        /// <summary>HTTPASM_SUITE_IO=uring has the workers wait on io_uring, as a program may ask for it; epoll, the default, where the kernel has none.</summary>
+        private static readonly HttpAsmIoBackend s_backend = Environment.GetEnvironmentVariable("HTTPASM_SUITE_IO") == "uring" ? HttpAsmIoBackend.IoUring : HttpAsmIoBackend.Epoll;
+
         /// <summary>HTTPASM_SUITE_ENGINE=broken puts <see cref="Broken"/> in HttpAsm's place.</summary>
         private static readonly bool s_broken = Environment.GetEnvironmentVariable("HTTPASM_SUITE_ENGINE") == "broken";
 
@@ -61,7 +64,7 @@ namespace System.Net.Http.Functional.Tests
         /// <summary>What stands for <see cref="ConnectCallback"/>, made with the handler; null without one.</summary>
         private Relay _relay;
 
-        /// <summary>The request that was sent last, for <see cref="_relay"/>.</summary>
+        /// <summary>The request that was sent last, for <see cref="_relay"/>; none where there is no relay, for a test may look whether anybody holds its requests still (grpc-dotnet's do).</summary>
         private volatile HttpRequestMessage _last;
 
         /// <summary>Whether the test disposed this handler.</summary>
@@ -248,10 +251,11 @@ namespace System.Net.Http.Functional.Tests
         }
 
         /// <summary>The handler, made of the settings as they are at the first request.</summary>
+        /// <param name="first">That request, where the handler is not there yet: one that has to go over HTTP/3 goes without the test's own way to connect, which .NET's handler asks for TCP's connections alone and no proxy could stand for.</param>
         /// <returns>What calls it.</returns>
         /// <exception cref="ObjectDisposedException">The test disposed the handler.</exception>
         /// <exception cref="NotThereYet">The test set what HttpAsm does not have.</exception>
-        private HttpMessageInvoker Invoker()
+        private HttpMessageInvoker Invoker(HttpRequestMessage first)
         {
             lock (_gate)
             {
@@ -262,11 +266,12 @@ namespace System.Net.Http.Functional.Tests
                     options.Tls = TlsOf();
                     options.Workers = s_workers;
                     options.Engine = s_engine;
+                    options.IoBackend = s_backend;
                     if (ConnectCallback is not null && _options.Proxy is not null)
                         _missing.Add("ConnectCallback on the way to a proxy");
                     if (_missing.Count > 0)
                         throw new NotThereYet(string.Join(", ", _missing));
-                    if (ConnectCallback is not null)
+                    if (ConnectCallback is not null && !(first.Version == HttpVersion.Version30 && first.VersionPolicy != HttpVersionPolicy.RequestVersionOrLower))
                     {
                         _relay = new Relay(ConnectCallback, () => _last);
                         options.Proxy = new WebProxy(_relay.Address);
@@ -340,8 +345,9 @@ namespace System.Net.Http.Functional.Tests
         /// <returns>The answer.</returns>
         internal HttpResponseMessage Forward(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            var invoker = Invoker();
-            _last = request;
+            var invoker = Invoker(request);
+            if (_relay is not null)
+                _last = request;
             CarryIn();
             try
             {
@@ -359,8 +365,9 @@ namespace System.Net.Http.Functional.Tests
         /// <returns>The answer.</returns>
         internal async Task<HttpResponseMessage> ForwardAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            var invoker = Invoker();
-            _last = request;
+            var invoker = Invoker(request);
+            if (_relay is not null)
+                _last = request;
             CarryIn();
             try
             {

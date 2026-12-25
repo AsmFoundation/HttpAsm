@@ -3,7 +3,7 @@
 For an application whose `HttpClient` runs over .NET's own handler today. One line changes. What behaves otherwise after it is on this
 page, so that nobody has to find it in production.
 
-HttpAsm's tests ask both handlers the same, and .NET's own tests run over this one too. Where the two differ, it is written here with
+HttpAsm's tests ask both handlers the same, and [.NET's own tests](../proof/dotnet-tests.md) run over this one too. Where the two differ, it is written here with
 its reason.
 
 ## The change

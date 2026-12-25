@@ -12,6 +12,9 @@ These servers were written with one client in mind and rely on what it happens t
     Http2LoopbackConnection.cs, Http3LoopbackStream.cs
                                 send an answer's field names as a test wrote them, "Set-Cookie". Over HTTP/2 and HTTP/3 a name has no upper-case letters, and an answer that has some is malformed (RFC 9113, 8.2.1; RFC 9114, 4.2):
                                 HttpAsm's client refuses it, .NET's takes it. The copies send lower case.
+    Http2LoopbackConnection.cs  takes a client's WINDOW_UPDATE for a frame that a test did not expect, unless the test said that it passes over them. When a client gives credit is its own affair (RFC 9113, 6.9): .NET's does so once
+                                an eighth of a window was read, HttpAsm's with a read, for what that has room for. The copy passes over them all, behind the first that opens the connection's window, but in a process with
+                                HTTPASM_SUITE_WINDOWS=seen: run.sh has it for the two classes whose tests count them.
 
 The copies are what both handlers are tested with, so .NET's own goes through the same changes. Three of its tests do not pass any more, and are compared with nothing: they look for an upper-case letter in a field's name over HTTP/2 or HTTP/3. Every text that is changed has to be in its file exactly as often as said here: a newer .NET that moved it stops the build and does not
 pass by unnoticed."""
@@ -58,6 +61,16 @@ CHANGES = {
             return (HeadersFrame)frame;
 ''', 1),
         ('HPackEncoder.EncodeHeader(headerData.Name, headerData.Value,', 'HPackEncoder.EncodeHeader(headerData.Name.ToLowerInvariant(), headerData.Value,', 1),
+        ('''            Assert.Equal(FrameType.WindowUpdate, receivedFrame.Type);
+            Assert.Equal(FrameFlags.None, receivedFrame.Flags);
+            Assert.Equal(0, receivedFrame.StreamId);
+            return clientSettingsFrame;
+''', '''            Assert.Equal(FrameType.WindowUpdate, receivedFrame.Type);
+            Assert.Equal(FrameFlags.None, receivedFrame.Flags);
+            Assert.Equal(0, receivedFrame.StreamId);
+            _ignoreWindowUpdates |= Environment.GetEnvironmentVariable("HTTPASM_SUITE_WINDOWS") != "seen";
+            return clientSettingsFrame;
+''', 1),
         ('''        private static HttpHeaderData GetHeaderForIndex(int index)
         {
             return s_staticTable[index - 1];

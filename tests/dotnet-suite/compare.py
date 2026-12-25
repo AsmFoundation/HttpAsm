@@ -13,8 +13,8 @@
     compare.py vacuous RESULTS PATTERN HANDLER       the tests that pass over HANDLER and .NET's own and over a handler that fails every request (httpasm-broken) as well: what they prove is which exception came, and no more
     compare.py control RESULTS                       control.tsv anew, out of the last results of .NET's own handler, on standard output
     compare.py open RESULTS VERDICTS PATTERN HANDLER for each log with a test that has no reason its name, a tab, and the methods of those tests: what run.sh runs again
-    compare.py again RESULTS VERDICTS PATTERN HANDLER TIMES
-                                                     what came of that, TIMES times over both handlers: a test that failed again over HANDLER and never over .NET's is a fault, any other is told and no more
+    compare.py failed LOG METHOD...                  nothing but the exit status: 0 when each of the methods has a case in the log that does not pass
+    compare.py again RESULTS VERDICTS PATTERN HANDLER what came of that over both handlers: a test that failed again over HANDLER and never over .NET's is a fault, any other is told and no more
 
 What .NET's own handler passes is read from its results beside HANDLER's. Where it did not run - on CI, whose time it would double - control.tsv beside this file has it: how many cases of each method pass, and the few that do not by
 their names. `run.sh` with HANDLERS=dotnet and then `compare.py control` make it anew, when the tag of the clone moves.
@@ -27,11 +27,12 @@ failure's words are searched with ("hung" for a test that hung), with tabs betwe
     inside     the test looks at .NET's own insides (its private fields, its meters, the exact frames its handler sends), which no other handler can satisfy
     shim       the test is of the class SocketsHttpHandler itself, which HttpAsm has none of: that its settings cannot be changed any more, say
     blocking   the blocking engine does not do it, and its documentation says so (HttpAsmClientEngine.Blocking): looked at for the handler httpasm-blocking alone, and before the other lines
-    workers    it is so with more than one worker, on purpose: looked at for httpasm-N alone, and before the other lines
+    workers    it is so with more than one worker, on purpose: looked at for httpasm-N and httpasm-uring-N alone, and before the other lines
 
 Two failures need no line, for their exception names what is missing: NotThereYet (Shims.cs), of a test that asked for a setting HttpAsm has not, is of the kind "later"; and the blocking engine's own refusal of HTTP/2, HTTP/3 and
-proxies is of the kind "blocking". Where every class was compared, a line that fits no difference any more is reported too, so that the file cannot grow old. Exit status: 0 when every difference has a reason, 1 when one has none."""
+proxies is of the kind "blocking". Where every class was compared, a line whose tests ran and fit no difference any more is reported too, so that the file cannot grow old. Exit status: 0 when every difference has a reason, 1 when one has none."""
 import collections
+import itertools
 import os
 import re
 import sys
@@ -42,7 +43,8 @@ ENDED = re.compile(r'^\s+' + NAME + r' \[FINISHED\] Time: (?P<time>[0-9.,]+)s\s*
 FAILED = re.compile(r'^\s+' + NAME + r' \[FAIL\]\s*$')
 SKIPPED = re.compile(r'^\s+' + NAME + r' \[SKIP\]\s*$')
 COLOR = re.compile(r'\x1b\[[0-9;]*m')
-RANDOM = re.compile(r'\[45, 45, [^\]]*\]')  # in a case's name: the first octets of a multipart content, two hyphens and a boundary that is drawn anew each time
+RANDOM = re.compile('\\[\\d+, \\d+, \\d+, \\d+, \\d+, \u00b7{3}\\]')  # in a case's name, the first five octets of an array of the test's: a multipart content's boundary, or a content, drawn anew each time
+OWN = re.compile(r'fe80::[0-9a-f:]+%\w+')  # in a case's name, an address that a machine has on one of its networks and no other machine has
 
 CONTROL = 'dotnet'                       # the folder of .NET's own handler's results
 BROKEN = 'httpasm-broken'                # and that of the one that fails every request (Shims.cs, Broken)
@@ -77,8 +79,9 @@ def read(path):
 
     Returns:
         A dictionary from a test's full name to (outcome, words, seconds, heard). An outcome is pass, fail, skip or hung; the words are the lines of a failure, or of why a test was skipped; heard are the exceptions that its
-        assertions were given, as Heard.cs writes them. A test that began and never ended is left out: run.sh has named it, on a line of its own. What is another one in each run is told alike in the names: a boundary (RANDOM), and
-        the port of the server beside the tests, whose addresses "[SERVERS] A B C", a line of run.sh's, has in the order of the names below. Cases whose names are then equal count as one, which passes when all of them do.
+        assertions were given, as Heard.cs writes them. A test that began and never ended is left out: run.sh has named it, on a line of its own. What is another one in each run or on each machine is told alike in the names: a test's own
+        octets (RANDOM), a machine's own address (OWN), and the port of the server beside the tests, whose addresses "[SERVERS] A B C", a line of run.sh's, has in the order of the names below; inside a query it is written with a "%3A".
+        Cases whose names are then equal count as one, which passes when all of them do.
     """
     tests, words, current, running, servers = {}, None, None, None, {}
     for line in lines_of(path):
@@ -86,8 +89,8 @@ def read(path):
             servers = dict(zip(line.split()[1:], ('http11.server', 'https11.server', 'https20.server')))
             continue
         for address, name in servers.items():
-            line = line.replace(address, name)
-        line = RANDOM.sub('[a boundary]', line)
+            line = line.replace(address, name).replace(address.replace(':', '%3A'), name)
+        line = OWN.sub('link-local', RANDOM.sub('[octets]', line))
         for pattern, outcome in ((FAILED, 'fail'), (SKIPPED, 'skip')):
             found = pattern.match(line)
             if found:
@@ -295,7 +298,7 @@ class Verdicts:
             if kind not in KINDS or len(words) > 1:
                 raise ValueError(f'{path}:{number}: a pattern, a kind ({", ".join(KINDS)}), a reason and perhaps what the failure says, with tabs between')
             entry = {'number': number, 'pattern': re.compile(pattern), 'kind': kind, 'reason': reason, 'words': re.compile(words[0]) if words else None, 'used': 0}
-            if kind == 'blocking' and handler == 'httpasm-blocking' or kind == 'workers' and re.fullmatch(r'httpasm-\d+', handler):
+            if kind == 'blocking' and handler == 'httpasm-blocking' or kind == 'workers' and re.fullmatch(r'httpasm(-uring)?-\d+', handler):
                 first.append(entry)
             elif kind not in ('blocking', 'workers'):
                 self.lines.append(entry)
@@ -388,7 +391,7 @@ def report(results, verdicts, pattern, handler):
         print(f'  Not run over {handler}: {sum(left.values())} tests that {CONTROL} passes, of {sum(map(bool, left.values()))} classes or their outer loop')
     if pattern == '.':
         for line in judge.lines:
-            if not line['used']:
+            if not line['used'] and any(line['pattern'].search(name) for name in mine):
                 print(f"  verdicts.tsv:{line['number']} fits nothing any more: {line['pattern'].pattern}")
     slow = [(mine[n][2], theirs[n][2], n) for n in mine if beside and mine[n][0] == 'pass' and theirs.get(n, ('',))[0] == 'pass' and mine[n][2] > theirs[n][2] + 1.5]
     if slow:
@@ -466,8 +469,21 @@ def unexplained(results, verdicts, pattern, handler):
     return {name: (log, words) for name, words, verdict, log in differences(results, Verdicts(verdicts, handler), pattern, handler)[2] if verdict is None}
 
 
-def again(results, verdicts, pattern, handler, times):
-    """Prints what became of each difference without a reason when its method was run again, over the handler and over .NET's own (run.sh, AGAIN: the folders HANDLER.again1 to HANDLER.againTIMES, and dotnet.again1 on).
+def failed(path, names):
+    """Whether each of some methods has failed in a log.
+
+    Args:
+        path: The log.
+        names: The methods, with their class.
+
+    Returns:
+        True when each has a case that does not pass; one of which nothing was run has none.
+    """
+    return set(names) <= {name.split('(')[0] for name, test in read(path).items() if test[0] != 'pass'}
+
+
+def again(results, verdicts, pattern, handler):
+    """Prints what became of each difference without a reason when its method was run again, over the handler and over .NET's own (run.sh, AGAIN: the folders HANDLER.again1, HANDLER.again2 ... and dotnet.again1 ...).
 
     A handler's fault and a test that fails now and then by itself look the same the first time. They are told apart by more of the same: a test that fails again over the handler, and in as many tries never over .NET's own, is the
     handler's. One that never fails again was a moment of the machine's, or a race that no ten tries show: it is told, on CI as a warning that everybody sees, for the second time it comes is no chance any more.
@@ -477,19 +493,25 @@ def again(results, verdicts, pattern, handler, times):
         verdicts: The path of the reasons.
         pattern: Which classes (all_of).
         handler: The folder of the handler under test.
-        times: How often.
 
     Returns:
         How many are faults.
     """
-    faults = 0
-    tries = {folder: [{name: test for tests in all_of(os.path.join(results, f'{folder}.again{n}')).values() for name, test in tests.items()} for n in range(1, times + 1)] for folder in (handler, CONTROL)}
+    faults, tries = 0, {}
+    for folder in (handler, CONTROL):
+        count = itertools.takewhile(os.path.isdir, (os.path.join(results, f'{folder}.again{n}') for n in itertools.count(1)))
+        tries[folder] = [all_of(path) for path in count]
     for name, (log, words) in sorted(unexplained(results, verdicts, pattern, handler).items()):
-        # (a case that was not run has no name: its method says enough)
-        ours, theirs = (sum(any(test[0] != 'pass' for other, test in tests.items() if other == name or words == 'not run' and other.split('(')[0] == name.split('(')[0]) for tests in tries[folder]) for folder in (handler, CONTROL))
-        fault = ours > 0 and theirs == 0
+        times, bad = {}, {}
+        for folder, logs in tries.items():
+            # (a log stops being tried when it has failed again; and a case that was not run has no name: its method says enough)
+            made = [tests[log] for tests in logs if log in tests]
+            times[folder] = len(made)
+            bad[folder] = sum(any(test[0] != 'pass' for other, test in tests.items() if other == name or words == 'not run' and other.split('(')[0] == name.split('(')[0]) for tests in made)
+        fault = bad[handler] > 0 and bad[CONTROL] == 0
         faults += fault
-        text = f"{name}: {'a fault' if fault else 'not told from chance'}: it failed, and in {times} more tries {ours} times over {handler}, {theirs} times over {CONTROL}. {words[:300]}"
+        text = (f"{name}: {'a fault' if fault else 'not told from chance'}: it failed, and again in {bad[handler]} of {times[handler]} more tries over {handler}, "
+                f"over {CONTROL} in {bad[CONTROL]} of {times[CONTROL]}. {words[:300]}")
         print(f"::{'error' if fault else 'warning'} title=.NET's own tests::{text}" if os.environ.get('GITHUB_ACTIONS') else text)
     return faults
 
@@ -613,8 +635,10 @@ def main(arguments):
             logs[log].add(name.split('(')[0])
         for log, names in sorted(logs.items()):
             print(f"{log}\t{' '.join(sorted(names))}")
-    elif verb == 'again' and len(rest) == 5:
-        return 1 if again(*rest[:4], int(rest[4])) else 0
+    elif verb == 'failed' and len(rest) >= 2:
+        return 0 if failed(rest[0], rest[1:]) else 1
+    elif verb == 'again' and len(rest) == 4:
+        return 1 if again(*rest) else 0
     else:
         print(__doc__, file=sys.stderr)
         return 2
