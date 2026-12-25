@@ -12995,7 +12995,7 @@ the draft that is to follow RFC 6265 (draft-ietf-httpbis-rfc6265bis-22, 2025-12-
 *Where a Location leads.* `httpasm_uri_resolve` is RFC 3986 5.2, into a room of three times the two texts' octets and four: one pass over each text finds its parts, another writes them. The RFC's examples decide what a
 reference means. What no grammar allows is read, never refused, each reading chosen between .NET, the browsers and the RFC:
 
-- **An octet no URI holds is percent-encoded by itself.** Browsers do so, and the server gets back the octets it sent. .NET reads a field as Latin-1 text and writes a `Uri`'s characters in UTF-8, so an `E9` becomes
+- **An octet no URI holds is percent-encoded by itself.** Browsers do so - but for a few that they leave, a `|` in a path and more of its kind in a query, which .NET's `Uri` encodes too -, and the server gets back the octets it sent. .NET reads a field as Latin-1 text and writes a `Uri`'s characters in UTF-8, so an `E9` becomes
   `%C3%A9`: a resource that a Latin-1 server does not have. UTF-8 in a Location comes out the same everywhere.
 - **A `%` that starts no escape becomes `%25`,** as RFC 3986 2.4 has it and .NET's `Uri` does. Browsers send it as it is, which no request-target may hold.
 - **Reserved characters stay** (`[`, `]`, a second `#`): RFC 3986 2.2 says that an encoded one names another resource.

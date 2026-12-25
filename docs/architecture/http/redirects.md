@@ -21,7 +21,7 @@ octets are, but for its host's (see [below](#what-is-not-followed)):
 
 | In a Location | Becomes | Why |
 |---|---|---|
-| A space, a control character, one of `<>\^{}` or a pipe, a backtick, a double quote, any octet past 0x7E | Percent-encoded, each octet by itself | As browsers do. A Latin-1 `é` becomes `%E9`, the octet that was sent |
+| A space, a control character, one of `<>\^{}` or a pipe, a backtick, a double quote, any octet past 0x7E | Percent-encoded, each octet by itself | No URI holds them, and .NET's `Uri` encodes them too. Browsers leave a few: a pipe in a path; `\^{}`, a pipe and a backtick in a query. A Latin-1 `é` becomes `%E9`, as in a browser: the octet that was sent |
 | A `%` that starts no escape | `%25` | RFC 3986 2.4, and .NET's `Uri`. Browsers send it as it is, which no request-target may hold |
 | `[`, `]`, a second `#` | Stays | They are reserved: encoding one would name another resource (RFC 3986 2.2) |
 | `\` before the query, in an http or https URI | `/` | As browsers read it: `\\host\path` is an authority and a path |
