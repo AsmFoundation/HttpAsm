@@ -5,7 +5,7 @@ using System.Text.Json.Serialization;
 namespace HttpAsm.Net.Http;
 
 /// <summary>
-/// (M5's client, C5) One cookie as <see cref="HttpAsmCookies"/> tells it and takes it: all that a store knows of one, so that what was saved and loaded again behaves as
+/// One cookie as <see cref="HttpAsmCookies"/> tells it and takes it: all that a store knows of one, so that what was saved and loaded again behaves as
 /// it did. A copy: changing one (<c>cookie with { Value = "..." }</c>) changes nothing in a store until it is added there.
 /// </summary>
 /// <param name="Name">Its name: with <paramref name="Domain"/> and <see cref="Path"/> what a store knows it by. "a" and "A" are two cookies.</param>
@@ -80,7 +80,7 @@ public sealed record HttpAsmCookie(string Name, string Value, string Domain)
 }
 
 /// <summary>
-/// (M5's client, C5) A cookie's SameSite attribute (<see cref="HttpAsmCookie.SameSite"/>). In JSON it has these names, so that a saved cookie reads as a server
+/// A cookie's SameSite attribute (<see cref="HttpAsmCookie.SameSite"/>). In JSON it has these names, so that a saved cookie reads as a server
 /// wrote it.
 /// </summary>
 [JsonConverter(typeof(JsonStringEnumConverter<HttpAsmSameSite>))]

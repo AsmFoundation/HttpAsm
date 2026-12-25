@@ -12,7 +12,7 @@ using HttpAsm.Net.Http.Stages;
 namespace HttpAsm.Net.Http;
 
 /// <summary>
-/// (M5's client, C5) The cookies a handler keeps, by RFC 6265, in HttpAsm's own store: what <see cref="HttpAsmClientOptions.Cookies"/> holds. The handler puts there
+/// The cookies a handler keeps, by RFC 6265, in HttpAsm's own store: what <see cref="HttpAsmClientOptions.Cookies"/> holds. The handler puts there
 /// what every answer sets, a redirect's and a 401's too, and sends with each request what is for it. A program that keeps a reference reads a session's cookie there, sets one of
 /// its own, clears them, saves and loads them - at any moment and from any thread, whatever the handler does meanwhile. One store may serve several handlers at once.
 /// </summary>
@@ -41,7 +41,7 @@ namespace HttpAsm.Net.Http;
 /// There is nothing to dispose: a store holds memory of the library's, some 8 KiB and its cookies, from its first cookie until neither a program nor a handler holds it.
 /// </para>
 /// <para>
-/// The owner's pick of 2026-12-24, "Ours alone": .NET's <see cref="System.Net.CookieContainer"/> is not taken in its place - on .NET 10 it kept 20 of 50 cookies one site set, where RFC 6265 6.1
+/// .NET's <see cref="System.Net.CookieContainer"/> is not taken in its place: on .NET 10 it kept 20 of 50 cookies one site set, where RFC 6265 6.1
 /// asks for 50 or more, and let an answer over http replace a Secure cookie.
 /// </para>
 /// </remarks>
@@ -84,7 +84,8 @@ public sealed class HttpAsmCookies : IEnumerable<HttpAsmCookie>
     private readonly int _capacity = 3000;
 
     /// <summary>As many are kept of one domain; past it that domain's goes that was not used for longest. 180 by default, as browsers have it.</summary>
-    /// <remarks>Without a limit of its own one site could push out every other's.</remarks>
+    /// <remarks>Without it one server's cookies could push out every other's. Footgun: a domain and each name below it are counted apart, so a server with many names, <c>a.b.c.example</c> and the domains above it, still can, as with .NET's
+    /// CookieContainer. A program that keeps sessions and asks strangers' servers too uses two stores.</remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set below 1.</exception>
     public int PerDomainCapacity
     {

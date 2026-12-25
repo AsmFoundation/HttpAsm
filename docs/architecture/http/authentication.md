@@ -61,7 +61,8 @@ count, the method and the target. Whoever listens sees no password, and can use 
 
 The target is the request's own, as its first line has it: a path, the whole URI through a proxy that reads the requests, and for a
 tunnel (CONNECT) the origin's host and port, `www.example.org:443`. The caller names it, and a proxy that compares the two refuses
-any other.
+any other. (To a proxy that reads the requests HttpAsm's `HttpClient` handler names the path alone, as .NET's handler does. Squid
+takes it.)
 
 ### A session
 

@@ -10095,13 +10095,15 @@ int64_t httpasm_cookies_list(httpasm_cookies *cookies, const httpasm_cookie_requ
                              size_t size, uint32_t *count);
 
 /* ------------------------------------------------------------------------------------------
- * Upstreams (phase G): an asynchronous HTTP/1.1 client inside the server's own workers. A
- * handler sends its exchange's request to an upstream (httpasm_exchange_send) and returns; the
- * worker that read the request drives the upstream connection in its own loop and, when the
- * answer is whole, calls the caller's done() on that same worker, where httpasm_exchange_respond
- * answers the exchange at once: no other thread, no post, no wake. Connections to each member
- * are kept alive and reused per worker; a member whose dial fails rests, and requests go to the
- * others. Linux, like the server.
+ * Upstreams (phase G): an asynchronous HTTP client inside the server's own workers, over
+ * HTTP/1.1, HTTP/2 and HTTP/3 as each member speaks it, in the clear or over TLS, straight or
+ * through a proxy. A handler sends its exchange's request to an upstream (httpasm_exchange_send)
+ * and returns; the worker that read the request drives the upstream connection in its own loop
+ * and, when the answer is whole, calls the caller's done() on that same worker, where
+ * httpasm_exchange_respond answers the exchange at once: no other thread, no post, no wake. Any
+ * other thread posts its request (httpasm_upstream_post and what follows it), and a worker sends
+ * it the same way. Connections to each member are kept alive and reused per worker; a member
+ * whose dial fails rests, and requests go to the others. Linux, like the server.
  * ------------------------------------------------------------------------------------------ */
 
 typedef struct httpasm_upstream httpasm_upstream;   /* opaque; read-only once created */

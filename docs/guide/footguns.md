@@ -1,7 +1,8 @@
 # Footguns
 
-`httpasm.h` marks 79 behaviors that could surprise a caller with `Footgun:`, beside the calls they belong to (see the
-[Reference](../reference/index.md)). These are the ones most programs meet.
+`httpasm.h` marks every behavior that could surprise a caller with `Footgun:`, beside the call it belongs to (see the
+[Reference](../reference/index.md)). These are the ones most programs meet. Those of the .NET packages stand on their pages:
+[HttpClient](httpclient.md#footguns) and [ASP.NET Core](aspnetcore.md).
 
 ## The server
 
@@ -40,6 +41,12 @@
 - **A tunnel's value may be good once.** An upstream behind a proxy sends its options' `Proxy-Authorization` with every CONNECT, which Basic allows and
   Digest does not: a scheme that never says the same twice belongs in `on_tunnel`.
 - **`on_tunnel` runs on a worker, whose other connections wait meanwhile.** Return 1 and answer from another thread when the value takes time.
+- **A redirect takes a field of your own along,** to whatever origin a server names. `httpasm_redirect_keeps` knows the fields that are
+  secrets by their definition, and no `X-Api-Key`: hold it back when `HTTPASM_NEXT_CROSSES` is set.
+- **A cookie store knows no public suffixes** but those of one label. Without the `public_suffix` function a server at `a.co.uk` can set a
+  cookie that `b.co.uk` is sent.
+- **Basic hides nothing,** and a Digest session is as good as the password: wipe the text once it is sent, and the session
+  (`httpasm_digest_wipe`) once no request needs it any more.
 
 ## QUIC
 

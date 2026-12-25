@@ -3,9 +3,8 @@
     HttpAsm.Net.Http: an HttpClient handler (System.Net.Http.HttpMessageHandler) whose connections,
     TLS and protocols are HttpAsm's (docs/DESIGN.md, section 7, "M5's client"). Options of its own,
     not SocketsHttpHandler's mirrored (the owner's pick, 2026-12-12). Linux x64 only, like
-    libhttpasm.so: elsewhere the first request fails, naming the fix.
-    Phase C0 (now): the engines measured against SocketsHttpHandler; the fastest becomes the
-    default. Not released: no package is pushed until the owner decides.
+    libhttpasm.so: elsewhere the first request fails, naming the fix. Not released: no package is
+    pushed until the owner decides.
   -->
   <PropertyGroup>
     <!-- net10.0: what CI installs and what WSL's ~/.dotnet holds, as the server's project. -->
@@ -19,8 +18,8 @@
          missing comment fails the build. -->
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <PackageId>HttpAsm.Net.Http</PackageId>
-    <Description>An HttpClient handler whose HTTP/1.1, TLS and connections are x86-64 assembly (HttpAsm), Linux x64.</Description>
-    <PackageTags>httpclient;http;tls;assembly</PackageTags>
+    <Description>An HttpClient handler whose HTTP/1.1, HTTP/2, HTTP/3, QUIC, TLS and connections are x86-64 assembly (HttpAsm), with redirects, cookies, credentials, proxies and content codings as an application has them from SocketsHttpHandler. Linux x64.</Description>
+    <PackageTags>httpclient;http;http2;http3;quic;tls;assembly</PackageTags>
     <!-- Files of Stages/ began as copies of .NET's (MIT); the notice goes into the package too. -->
     <PackageLicenseExpression>Apache-2.0 AND MIT</PackageLicenseExpression>
   </PropertyGroup>

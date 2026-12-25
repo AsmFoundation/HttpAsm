@@ -18,8 +18,8 @@
          missing comment fails the build. -->
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <PackageId>HttpAsm.Extensions.Http</PackageId>
-    <Description>UseHttpAsm for IHttpClientFactory: named and typed HttpClients carried by HttpAsmHandler, whose HTTP/1.1, TLS and connections are x86-64 assembly (HttpAsm), Linux x64.</Description>
-    <PackageTags>httpclient;httpclientfactory;http;tls;assembly</PackageTags>
+    <Description>UseHttpAsm for IHttpClientFactory: named and typed HttpClients carried by HttpAsmHandler, whose HTTP/1.1, HTTP/2, HTTP/3, QUIC, TLS and connections are x86-64 assembly (HttpAsm). Linux x64.</Description>
+    <PackageTags>httpclient;httpclientfactory;http;http2;http3;quic;tls;assembly</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <!-- The first version of net10.0's line, the least the extension needs (ConfigurePrimaryHttpMessageHandler with
