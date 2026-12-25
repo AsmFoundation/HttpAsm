@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
@@ -120,6 +121,7 @@ public sealed class HttpClientRedirectTests
         Assert.Equal(["shop.example", "own=1", "https://a.example/page", "https://a.example", "s3cret"],
             (string?[])[second.Header("Host"), second.Header("Cookie"), second.Header("Referer"), second.Header("Origin"), second.Header("X-Api-Key")]);
         Assert.Equal([null, null], (string?[])[second.Header("Authorization"), second.Header("Proxy-Authorization")]);
+        Assert.Equal("long", second.Header(LongName));
         Assert.Equal(status == 307 ? "text/plain; charset=utf-8" : null, second.Header("Content-Type"));
     }
 
@@ -149,6 +151,9 @@ public sealed class HttpClientRedirectTests
         Assert.Equal("a=1", Encoding.ASCII.GetString(second.Body));
     }
 
+    /// <summary>A field name of 100 letters, longer than any known one.</summary>
+    private static readonly string LongName = "X-" + new string('N', 98);
+
     /// <summary>A POST with a field of each kind.</summary>
     /// <param name="uri">Where it goes.</param>
     /// <returns>The request.</returns>
@@ -162,6 +167,7 @@ public sealed class HttpClientRedirectTests
         request.Headers.Add("Cookie", "own=1");
         request.Headers.Add("Origin", "https://a.example");
         request.Headers.Add("X-Api-Key", "s3cret");
+        request.Headers.Add(LongName, "long");
         request.Headers.Add("Accept", ["text/html", "*/*"]);
         request.Headers.Add("If-None-Match", "\"tag\"");
         request.Content.Headers.Add("Content-Language", "en");
@@ -843,6 +849,37 @@ public sealed class HttpClientRedirectTests
         Assert.Equal($"/to?{query}", run.Requests[1].Target);
     }
 
+    /// <summary>
+    /// The room that a long redirect takes from the pool goes back there: a server whose Locations are long costs no garbage. (Over a stage from a script nothing leaves the test's thread, and to one thread the
+    /// pool gives the array that it gave back last, unless a collection came between: so once in a hundred tries is enough.)
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task GivesALongRedirectsRoomBack()
+    {
+        Platform.RequireLinuxX64();
+        string location = "/to?" + new string('x', 10_000);                         // (some 30,000 octets of room, for each may become three)
+        var stages = new RedirectHandler(50, new ScriptedStage(uri => uri.AbsolutePath == "/from" ? (302, location) : (200, null)), disableAuthOnRedirect: false);
+        bool cameBack = false;
+        for (int i = 0; i < 100 && !cameBack; i++)
+        {
+            byte[] room = ArrayPool<byte>.Shared.Rent(32_768);
+            room[0] = 0;
+            ArrayPool<byte>.Shared.Return(room);
+            ValueTask<HttpResponseMessage> sending = stages.SendAsync(new HttpRequestMessage(HttpMethod.Get, "http://a.example/from"), async: true, Token);
+            Assert.True(sending.IsCompletedSuccessfully);
+            byte[] next = ArrayPool<byte>.Shared.Rent(32_768);
+            ArrayPool<byte>.Shared.Return(next);
+
+            // (the request's URI, and the next one behind it: this is the array that was used)
+            cameBack = room.AsSpan().StartsWith("http://a.example/fromhttp://a.example/to?xxx"u8) && ReferenceEquals(room, next);
+            using HttpResponseMessage answer = await sending;
+            Assert.Equal(HttpStatusCode.OK, answer.StatusCode);
+        }
+
+        Assert.True(cameBack, "the array that a redirect used was never there again");
+    }
+
     // ------------------------------------------------------------------------------------------------- when not
 
     /// <summary>Answers that lead nowhere are the caller's as they came: a redirect without a Location, or with an empty one; and any other status, whatever its Location says.</summary>
@@ -876,8 +913,11 @@ public sealed class HttpClientRedirectTests
         Platform.RequireLinuxX64();
         foreach (SideBySideHandler which in SideBySide.Every)
         {
-            SideBySideRun run = await SideBySide.RunAsync(which, () => request => request.Target == "/from" ? Moved(302, "/to\xC3\xA9", "Location: /other\xE9\r\n") : There(request), SideBySide.Get("/from"));
-            Assert.Equal((which, "/to%C3%A9"), (which, run.Requests.ElementAtOrDefault(1)?.Target));
+            foreach ((string first, string next) in ((string, string)[])[("/to\xC3\xA9", "/to%C3%A9"), ("/to", "/to")])
+            {
+                SideBySideRun run = await SideBySide.RunAsync(which, () => request => request.Target == "/from" ? Moved(302, first, "Location: /other\xE9\r\n") : There(request), SideBySide.Get("/from"));
+                Assert.Equal((which, next), (which, run.Requests.ElementAtOrDefault(1)?.Target));
+            }
         }
     }
 
