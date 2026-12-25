@@ -318,6 +318,13 @@ public sealed class HttpClientAuthenticationVersionsTests
                 Assert.Equal((which, which == SideBySideHandler.DotNet ? "HttpRequestException" : "1.1 200 in"), (which, await AskAsync(client, origin.Uri, "2.0", content: content)));
             }
 
+            // A content that has not ended when the reset comes hears of it at its next write, and that is no failure of its own: it goes again as well, be it one write or many.
+            for (int i = 0; i < 10; i++)
+            {
+                using HttpContent content = i % 2 == 0 ? new StreamContent(new MemoryStream(new byte[3 << 20])) : new Watched(new byte[3 << 20]);
+                Assert.Equal((which, i, which == SideBySideHandler.DotNet ? "HttpRequestException" : "1.1 200 in"), (which, i, await AskAsync(client, origin.Uri, "2.0", content: content)));
+            }
+
             Assert.Empty(guard.Violations);
             Assert.Equal((which, "HttpRequestException"), (which, await AskAsync(client, origin.Uri, "2.0", HttpVersionPolicy.RequestVersionExact)));
         }

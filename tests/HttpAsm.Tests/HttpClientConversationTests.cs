@@ -79,6 +79,34 @@ public sealed class HttpClientConversationTests
         Assert.Equal(1, origin.Connections);
     }
 
+    /// <summary>
+    /// The same server, and a content of .NET's own kinds, which is sent before the program has the answer: that the server wants no more of it takes nothing from the answer, which came whole and which a client MUST NOT discard for it (RFC 9113 8.1,
+    /// RFC 9114 4.1). It is no failure of the content's, though the content hears of it - by the exception that every HttpContent makes of its stream's.
+    /// </summary>
+    /// <param name="version">The version.</param>
+    /// <param name="ours">Our handler, or .NET's.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Ways))]
+    public async Task HearAnAnswerThatEndsBeforeDotNetsOwnContents(int version, bool ours)
+    {
+        await using Origin origin = await Origin.StartAsync(version, ours);
+        using HttpClient client = origin.Client(ours);
+        byte[] octets = UpstreamH2Tests.Pattern(20 * 5000);
+        foreach (HttpCompletionOption option in Enum.GetValues<HttpCompletionOption>())
+        {
+            foreach (bool parts in (bool[])[false, true])
+            {
+                using var slow = new Slow(octets, int.MaxValue);
+                HttpContent content = new StreamContent(slow);
+                using HttpResponseMessage response = await client.SendAsync(origin.Post("/enough", parts ? new MultipartContent { content } : content), option, Ends);
+                Assert.Equal("enough", await response.Content.ReadAsStringAsync(Ends));
+            }
+        }
+
+        Assert.Equal(1, origin.Connections);
+    }
+
     /// <summary>A content that fails while its answer is read ends both: whoever reads the answer hears of it, and so does the server. (Not so with .NET's handler over HTTP/3, where the reader waits on.)</summary>
     /// <param name="version">The version.</param>
     /// <param name="ours">Our handler, or .NET's.</param>

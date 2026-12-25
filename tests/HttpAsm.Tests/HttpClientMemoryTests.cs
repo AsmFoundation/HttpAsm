@@ -1,4 +1,6 @@
 using System.Net;
+using System.Net.Sockets;
+using System.Text;
 using HttpAsm.Net.Http;
 
 namespace HttpAsm.Tests;
@@ -58,5 +60,47 @@ public sealed class HttpClientMemoryTests
         }
 
         Assert.True(smallest < 100_000, $"the heap grew by {smallest} octets at least in each round of 50 bodies given up");
+    }
+
+    /// <summary>
+    /// (C5) An answer that .NET has no memory for fails its request, and takes its connection with it: the blocking engine's client holds all of that answer in native memory, and nobody else knows of it. (Until 2026-12-25 it stayed for as long as the process, socket and
+    /// answer: with the one program that has no memory to lose.) In a process of its own, whose heap has a limit.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task EndsAConnectionWhoseAnswerFindsNoMemory()
+    {
+        Platform.RequireLinuxX64();
+        if (await ProxyChild.RunsElsewhereAsync(typeof(HttpClientMemoryTests), nameof(EndsAConnectionWhoseAnswerFindsNoMemory), runtime: "DOTNET_GCHeapHardLimit=C000000"))      // 192 MiB
+        {
+            return;
+        }
+
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const int length = 130 << 20;                                       // (its array is one of 256 MiB: the pool rents powers of two)
+        using var closed = new SemaphoreSlim(0);
+        using var origin = new RawUpstream((socket, _) =>
+        {
+            byte[] piece = new byte[1 << 16];
+            while (RawUpstream.TryReadHead(socket, out string head, out List<byte> _rest))
+            {
+                int octets = head.StartsWith("GET /small ", StringComparison.Ordinal) ? 2 : length;
+                socket.Send(Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {octets}\r\n\r\n"));
+                for (int left = octets; left > 0; left -= piece.Length)
+                {
+                    socket.Send(piece, Math.Min(left, piece.Length), SocketFlags.None);
+                }
+            }
+
+            closed.Release();
+        });
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Engine = HttpAsmClientEngine.Blocking, MaxConnectionsPerOrigin = 1 })) { BaseAddress = new Uri($"http://127.0.0.1:{origin.Port}") };
+        Assert.Equal(2, (await client.GetByteArrayAsync("/small", ct)).Length);
+        await Assert.ThrowsAsync<OutOfMemoryException>(() => client.GetAsync("/large", HttpCompletionOption.ResponseHeadersRead, ct));
+        Assert.True(await closed.WaitAsync(10_000, ct), "its connection is open still, and the answer in the library's memory");
+
+        // The place of that connection is free, and the handler goes on.
+        Assert.Equal(2, (await client.GetByteArrayAsync("/small", ct)).Length);
+        Assert.Equal(2, origin.Connections);
     }
 }
