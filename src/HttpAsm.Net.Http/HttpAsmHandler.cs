@@ -26,8 +26,8 @@ namespace HttpAsm.Net.Http;
 /// the one that opens first answers (the owner's pick of 2026-12-22).
 /// (C5) What lies above the connection is there too: an answer's content codings are undone, gzip, deflate, Brotli and Zstandard
 /// (<see cref="HttpAsmClientOptions.Decompression"/>), redirects are followed (<see cref="HttpAsmClientOptions.MaxRedirects"/>), cookies kept and sent
-/// (<see cref="HttpAsmClientOptions.Cookies"/>), and a server's challenge is answered (<see cref="HttpAsmClientOptions.Credentials"/>).
-/// Proxies come with C5's last part: until then <see cref="HttpAsmClientOptions.Proxy"/> is not looked at, and every request goes to its origin directly.
+/// (<see cref="HttpAsmClientOptions.Cookies"/>), and a server's challenge is answered (<see cref="HttpAsmClientOptions.Credentials"/>), as a proxy's is.
+/// The servers are reached through the proxies that <see cref="HttpAsmClientOptions.Proxy"/> or the machine's settings name, over HTTP and SOCKS.
 /// </para>
 /// <para>
 /// Two engines carry the requests (<see cref="HttpAsmClientOptions.Engine"/>): HttpAsm's own event loops by default,
@@ -60,6 +60,9 @@ public sealed class HttpAsmHandler : HttpMessageHandler
 
     /// <summary>(C5) The credentials' stage, which keeps what is as good as a password; null without credentials.</summary>
     private AuthenticationHandler? _authentication;
+
+    /// <summary>(C5) The connection's stage, which keeps the same of its proxies; null until the first request.</summary>
+    private HttpConnectionHandler? _connection;
 
     /// <summary>Guards the engine's creation and <see cref="_disposed"/>.</summary>
     private readonly Lock _gate = new();
@@ -193,6 +196,10 @@ public sealed class HttpAsmHandler : HttpMessageHandler
                 throw new PlatformNotSupportedException(
                     $"HttpAsmHandler runs on Linux x64 only (libhttpasm.so); this is {RuntimeInformation.OSDescription} on {RuntimeInformation.ProcessArchitecture}: use SocketsHttpHandler here.");
             Native.CheckLayouts();
+            // (C5) The proxy and its credentials are read once, as .NET's handler reads them, and before the engine is made: a program's own proxy may
+            // throw here, and an engine that nobody was given would never be disposed. The system's proxy is the one it has now.
+            var proxy = _options.Proxy;
+            var proxyCredentials = proxy is null ? null : proxy.Credentials ?? _options.DefaultProxyCredentials;
             // The options' setter admits only the enum's two values, so the last arm never runs.
             IClientEngine engine = _options.Engine switch
             {
@@ -202,7 +209,7 @@ public sealed class HttpAsmHandler : HttpMessageHandler
             };
             _engine = engine;
             // Innermost first; .NET's order (HttpMessageHandlerStage's remarks). Each part of C5 puts its stage in its place here.
-            var connection = new HttpConnectionHandler(engine, _names);
+            var connection = _connection = new HttpConnectionHandler(engine, _names, proxy, proxyCredentials);
             HttpMessageHandlerStage stages = connection;
             // -- credentials: around the connection, so that each hop of a redirect is challenged and answered on its own
             if (_options.Credentials is { } credentials)
@@ -229,15 +236,18 @@ public sealed class HttpAsmHandler : HttpMessageHandler
         {
             IClientEngine? engine;
             AuthenticationHandler? authentication;
+            HttpConnectionHandler? connection;
             lock (_gate)
             {
                 if (_disposed)
                     return;
                 _disposed = true;
-                (engine, authentication) = (_engine, _authentication);
+                (engine, authentication, connection) = (_engine, _authentication, _connection);
             }
+            // The engine first: the last requests end with it, and nothing is taken by a server or a proxy any more.
             engine?.Dispose();
             authentication?.Dispose();
+            connection?.Dispose();
         }
         base.Dispose(disposing);
     }

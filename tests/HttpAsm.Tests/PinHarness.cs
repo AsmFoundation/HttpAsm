@@ -204,6 +204,11 @@ internal sealed unsafe partial class StreamCall
                 HttpField f = response->Head.Fields[i];
                 Lines.Add(Encoding.Latin1.GetString(f.Name, (int)f.NameLength) + ": " + Encoding.Latin1.GetString(f.Value, (int)f.ValueLength));
             }
+
+            if (Stream == 0)
+            {
+                Trailers = Texts(response->Trailers, response->TrailerCount);
+            }
         }
     }
 }

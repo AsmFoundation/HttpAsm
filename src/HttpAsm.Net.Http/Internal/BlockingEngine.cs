@@ -27,6 +27,10 @@ internal interface IClientEngine : IDisposable
     /// engine does; the blocking one speaks HTTP/1.1 alone, so the handler sends a request that may go lower as HTTP/1.1
     /// there and refuses one that must be HTTP/2 or HTTP/3.</summary>
     bool SpeaksHttp2 { get; }
+
+    /// <summary>(C5) Whether the engine reaches an origin through a proxy: the workers engine does; for the blocking one the handler refuses
+    /// such a request, and never sends it to the origin directly, which the program or its machine's settings ruled out.</summary>
+    bool GoesThroughProxies { get; }
 }
 
 /// <summary>
@@ -129,6 +133,10 @@ internal sealed class BlockingEngine : IClientEngine
     /// <remarks>(C3c) False: the library's blocking client is one HTTP/1.1 connection, as C0 decided ("HTTP/2 and HTTP/3
     /// come to Workers alone").</remarks>
     public bool SpeaksHttp2 => false;
+
+    /// <inheritdoc/>
+    /// <remarks>(C5) False: the library's blocking client knows no proxies (httpasm_client_connect dials the origin).</remarks>
+    public bool GoesThroughProxies => false;
 
     /// <inheritdoc/>
     /// <exception cref="ObjectDisposedException">The engine was disposed before the request took a connection.</exception>
@@ -312,6 +320,8 @@ internal sealed class BlockingEngine : IClientEngine
                 // A large body into a pooled array its content gives back once read (ResponseBuilder.Content).
                 var copy = ResponseBuilder.Content(new ReadOnlySpan<byte>(answer.Body, checked((int)answer.BodyLength)));
                 var response = ResponseBuilder.Build(request, &answer.Head, copy, pool.Cookies);
+                if (answer.TrailerCount != 0)
+                    Trailers.Add(response, answer.Trailers, answer.TrailerCount);
                 // (C1) A request that asked to close (no reuse) leaves its client closed whatever the answer said: the
                 // library closes the socket after it, and a client kept would answer the next request -ENOTCONN.
                 // (C5) Nor is one kept, for anybody, whose token was cancelled: the callback may have come behind the answer, and a cancelled client is so for good - the next request's would fail by it.
@@ -635,7 +645,7 @@ internal sealed class BlockingEngine : IClientEngine
             }
             // What the opening needs and may throw for is made before the client is: nobody has a client yet whom an exception would lose it for.
             if (_origin.Tls)
-                _engine.TlsSetup().OptionsFor(_origin);
+                _engine.TlsSetup().OptionsFor(_origin.Host, _origin.HostIsAddress);
             var client = Native.ClientCreate();
             return client != 0
                 ? new Lease(client, client, false, now)
@@ -657,7 +667,7 @@ internal sealed class BlockingEngine : IClientEngine
             else
             {
                 var tls = _engine.TlsSetup();                               // (made by Rent, and the options with it: nothing of this throws)
-                opened = Native.ClientOpen(client, &address, _connectTimeout, tls.Config, tls.OptionsFor(_origin));
+                opened = Native.ClientOpen(client, &address, _connectTimeout, tls.Config, tls.OptionsFor(_origin.Host, _origin.HostIsAddress));
             }
             // (C5) The library keeps the connect's bound for every later wait. Until 2026-12-25 it stayed, and an answer that took longer than a connect may failed its request.
             if (opened == 0 && Timed)
@@ -753,7 +763,7 @@ internal sealed class BlockingEngine : IClientEngine
 internal static class Errors
 {
     /// <summary>HTTPASM_ERROR_RULE: a rule broken by a response or a refused request, as -(this + the rule).</summary>
-    private const int Rule = 0x3000;
+    internal const int Rule = 0x3000;
 
     /// <summary>(C5) EAGAIN: over HTTP/2 or HTTP/3 the server said every time that it had not processed the request (REFUSED_STREAM, a GOAWAY, H3_REQUEST_REJECTED).</summary>
     private const int Unprocessed = 11;
@@ -793,6 +803,7 @@ internal static class Errors
         >= Native.ErrorTlsAlert and < Native.ErrorTlsAlert + 2 * Native.ErrorTlsPeer => TlsFailure(-code - Native.ErrorTlsAlert),
         Native.ErrorHttp11Required => "the server takes this request over HTTP/1.1 alone (HTTP_1_1_REQUIRED), and its version policy allows nothing so low: use HttpVersionPolicy.RequestVersionOrLower",
         >= Rule and < Rule + 0x1000 => $"an HTTP rule was broken (HTTPASM_ERROR {-code - Rule})",
+        >= Native.ErrorProxy and < 2 * Native.ErrorProxy => $"the way through the proxy failed: {ProxyErrors.Describe(code)}",
         _ => $"error {code}",
     };
 
@@ -817,15 +828,21 @@ internal static class Errors
         var kind = KindOf(code);
         if (quic && kind == HttpRequestError.SecureConnectionError && !IsTlsFailure(code))
             kind = HttpRequestError.ConnectionError;
-        Exception? inner = kind switch
-        {
-            HttpRequestError.ConnectionError => new SocketException((int)SocketErrorOf(code)),
-            HttpRequestError.SecureConnectionError => new AuthenticationException(text),
-            HttpRequestError.ResponseEnded or HttpRequestError.InvalidResponse or HttpRequestError.HttpProtocolError => new HttpIOException(kind, text),
-            _ => null,
-        };
-        return new HttpRequestException(kind, text, inner);
+        return new HttpRequestException(kind, text, CauseOf(kind, code, text));
     }
+
+    /// <summary>What .NET's handler has inside the exception of a request that failed so: a program that looks there for the socket's word, or for TLS's, finds it over either handler.</summary>
+    /// <param name="kind">The kind of failure.</param>
+    /// <param name="code">The library's negative code, the way through a proxy taken off it.</param>
+    /// <param name="text">The outer exception's message, which this one repeats: the library tells no more.</param>
+    /// <returns>The exception, not thrown yet; null for a kind that .NET's has nothing inside of.</returns>
+    internal static Exception? CauseOf(HttpRequestError kind, int code, string text) => kind switch
+    {
+        HttpRequestError.ConnectionError => new SocketException((int)SocketErrorOf(code)),
+        HttpRequestError.SecureConnectionError => new AuthenticationException(text),
+        HttpRequestError.ResponseEnded or HttpRequestError.InvalidResponse or HttpRequestError.HttpProtocolError => new HttpIOException(kind, text),
+        _ => null,
+    };
 
     /// <summary>
     /// (C5) What a request under way, or a read, ends with whose token was cancelled: a <see cref="TaskCanceledException"/> wherever it was, as .NET's handler has it, for there are programs that catch it by this name.
@@ -863,7 +880,7 @@ internal static class Errors
     };
 
     /// <summary>The errno of a failed connect as .NET names it, for the <see cref="SocketException"/> that a program may look for.</summary>
-    /// <param name="code">One of <see cref="KindOf"/>'s connection errors.</param>
+    /// <param name="code">One of <see cref="KindOf"/>'s connection errors, or the reset of a connection that nothing was asked over yet (<see cref="ProxyErrors"/>).</param>
     /// <returns>Its name.</returns>
     private static SocketError SocketErrorOf(int code) => (-code & 0xFFF) switch                 // (without Native.ErrorConnect)
     {

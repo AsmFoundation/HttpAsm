@@ -281,13 +281,14 @@ public sealed class TunnelTests
         origin.AssertNoFailures();
     }
 
-    /// <summary>The proxy's answer cut at every octet, and in as many pieces as it has: the tunnel opens, and nothing behind the head is lost.</summary>
+    /// <summary>The proxy's answer cut at every octet, and in as many pieces as it has: the tunnel opens, and nothing behind the head is lost. The
+    /// interim head is the longer of the two: a search for the second's end that began where the first's was looked for last would miss it.</summary>
     [Fact]
     public void ReadsTheAnswerHoweverItIsCut()
     {
         Platform.RequireLinuxX64();
         using var origin = new EchoOrigin(Spoken.Http2);
-        byte[] answer = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 Fine\r\nVia: 1.1 p\r\n\r\n"u8.ToArray();
+        byte[] answer = "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\nHTTP/1.1 200 Fine\r\nVia: 1.1 p\r\n\r\n"u8.ToArray();
         int next = 0;
         using var proxy = new ScriptedProxy(hop =>
         {
@@ -781,6 +782,37 @@ public sealed class TunnelTests
         }
 
         Assert.Equal(theirs.Requests.Select(r => $"{r.Method} {r.Target} {r.Header("Host")}"), seen[..4].Select(r => $"{r.Method} {r.Target} {r.Header("Host")}"));
+    }
+
+    /// <summary>
+    /// The line of credentials has room behind any head, one that fills its own to the last octet among them, and the content behind both: a
+    /// request's block is as long as the three. What lies past a block is the allocator's, which looks at it when the block is freed, and ends
+    /// the process over an octet that is not its own. So these are heads around the room that a head gets first (1,024 octets: upstream.asm's
+    /// HA_UP_HEAD_ROOM) and around the one after it, each with sixteen lines, whose blocks end at every distance from what is the allocator's.
+    /// Heap=checked: CI runs it again under glibc's checked allocator (tests/run-linux.sh's run_heap), which sees such an octet behind any block.
+    /// </summary>
+    [Fact]
+    [Trait("Heap", "checked")]
+    public void HasRoomForTheLineBehindAnyHead()
+    {
+        Platform.RequireLinuxX64();
+        using var proxy = new ScriptedUpstream(r => UpstreamReply.Ok($"{r.Target} {r.Header("Proxy-Authorization")} {Encoding.Latin1.GetString(r.Body)}"));
+        for (int more = 0; more < 16; more++)
+        {
+            string credentials = "Basic " + new string('k', 8 + more);
+            using var upstream = new TunnelUpstream { Kind = TunnelAbi.Forward, Host = null, Port = 0, Proxies = [proxy.Port], Authorization = credentials }.Open();
+            using var engine = new H2Engine();
+            foreach (int octets in new[] { 1023, 1024, 1025, 2047, 2048, 2049 })
+            {
+                const string WithoutThePath = "POST http://one.test HTTP/1.1\r\nHost: one.test\r\nContent-Length: 1\r\n\r\n";
+                string path = "/" + new string('p', octets - WithoutThePath.Length - 1);
+
+                // (The content's one octet is even: the allocator's own lowest bit there says that this block is in use.)
+                H2Call call = engine.Send(upstream.Pointer, "POST", path, [(byte)'B'], authority: "one.test");
+                call.Wait();
+                Assert.Equal((0, $"http://one.test{path} {credentials} B"), (call.Error, call.BodyText));
+            }
+        }
     }
 
     /// <summary>What such a proxy says for itself is an answer like any: a 407 comes with its fields to the request, on a connection that goes

@@ -38,13 +38,18 @@ internal readonly ref struct SecretText
     /// <param name="room">The caller's room.</param>
     /// <param name="octets">Receives the octets.</param>
     /// <returns>False for a text that has no form of Unicode's, half of a surrogate pair in it: it goes as it is then.</returns>
+    /// <remarks>
+    /// Footgun: never ask <see cref="StringNormalizationExtensions.GetNormalizedLength"/> how long it will be. ICU, which does the work, then composes the text into memory of its own to count it, and frees that as it is; it does so too where the room it gets
+    /// is shorter than the text, or than what the text decomposes to on the way. (Until 2026-12-25 the length was asked for: HttpClientCredentialsMemoryTests found the copy.)
+    /// </remarks>
     private static bool TryCompose(ReadOnlySpan<char> text, Span<byte> room, out Span<byte> octets)
     {
         octets = default;
         scoped Span<char> characters = default;
         try
         {
-            var most = text.GetNormalizedLength(NormalizationForm.FormC);
+            // A character's form C is three times as long at the most, its form D, by way of which ICU comes there, four times (Unicode's FAQ on normalization).
+            var most = checked(4 * text.Length);
             characters = most <= OnStack ? stackalloc char[OnStack] : GC.AllocateUninitializedArray<char>(most, pinned: true);
             if (!text.TryNormalize(characters, out var written, NormalizationForm.FormC))
                 return false;

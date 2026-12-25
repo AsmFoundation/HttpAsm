@@ -18,7 +18,7 @@ and calls it through one C ABI.
 | QUIC | versions 1 and 2, both roles, as a connection any program can drive: streams, datagrams, migration, path MTU discovery, loss recovery, CUBIC, NewReno, HyStart++, Careful Resume |
 | Certificates | X.509 validation and path building, server identity, CRLs, OCSP, fetching, Certificate Transparency, PKCS #12 |
 | Codecs | HTTP/1.1's parser and writers, HPACK, QPACK, HTTP/3's frames - each usable alone |
-| .NET | an ASP.NET Core server that replaces Kestrel (its first phase: cleartext HTTP/1.1 and HTTP/2); an `HttpClient` handler over HTTP/1.1, HTTP/2 and HTTP/3 - redirects, cookies, credentials and content codings as an application expects them -, and its `IHttpClientFactory` integration ([HttpClient](httpclient.md)) |
+| .NET | an ASP.NET Core server that replaces Kestrel (its first phase: cleartext HTTP/1.1 and HTTP/2); an `HttpClient` handler over HTTP/1.1, HTTP/2 and HTTP/3 - redirects, cookies, credentials, proxies and content codings as an application expects them -, and its `IHttpClientFactory` integration ([HttpClient](httpclient.md)) |
 
 ## What is not
 
@@ -27,7 +27,6 @@ and calls it through one C ABI.
   clear by prior knowledge or over TLS by ALPN; the blocking client speaks HTTP/1.1 and HTTP/3.
 - **Streaming bodies:** a server reads a request's body whole before its handler runs, within `max_body`.
 - **A host's own event loop driving HttpAsm's** through one waitable descriptor: designed, not built.
-- **The `HttpClient` handler's last part above the wire:** proxies.
 - **Multipath QUIC, HTTP/3's extensions** (priorities, WebSocket, datagrams): not built, and not in milestone 4,
   which brought QUIC and HTTP/3.
 

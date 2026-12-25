@@ -16,7 +16,9 @@
 #   CLIENT_CPU=, SERVER_CPU=   time: the CPU of the client's worker, and the server's; by default the last two that this process may use. A list (0-3,8) for rows with more workers
 #   SERVER_WORKERS=1   the server's workers
 #   PORT=21433         the first of two ports
-#   KINDS="..."        only these rows: MODE/INFLIGHT[/close][/auth][/pin][/workers=N], cost.c's words
+#   KINDS="..."        only these rows: MODE/INFLIGHT[/close][/auth][/pin][/workers=N][/forward|/connect|/connects|/socks5], cost.c's words. The last four are ways through a proxy: of
+#                      httpasm-serve's own, or of relay.c's, which serves one connection at a time - so one in flight over HTTP/1.1, and no bound over HTTP/2.
+#   KINDS=proxies      (C5) the rows that say what a proxy costs: a request and a dial, each without one and then through each kind of it
 # Needs Linux on x64, the .NET SDK, cc and openssl; count: valgrind.
 # Exit status: 0; 1 when something did not build, start or answer as it should; 2 for a wrong call.
 # =============================================================================
@@ -29,6 +31,7 @@ case "$step" in count|time) ;; *) sed -n '2,22p' "$0"; exit 2 ;; esac
 work="$here/benchmarks/.build/cost"; port="${PORT:-21433}"
 mkdir -p "$work"
 export NuGetAudit=false
+[ "${KINDS:-}" = proxies ] && KINDS="h1/1 h1/1/forward h1/1/connect h1s/1 h1s/1/connect h1s/1/connects h2c/32 h2c/32/connect h2s/32 h2s/32/connect h1/1/close h1/1/close/forward h1/1/close/connect h1/1/close/socks5 h1s/1/close h1s/1/close/connect h1s/1/close/connects"
 
 # library NAME COMMIT: that commit's library, header and client program in $work/NAME. What was built from the same commit before is kept; "here" is built anew.
 library() {
@@ -66,16 +69,34 @@ mapfile -t cpus < <(taskset -pc $$ | sed 's/.*: //' | tr ',' '\n' | awk -F- '{ f
 server_cpu="${SERVER_CPU:-${cpus[-1]}}"; client_cpu="${CLIENT_CPU:-${cpus[-2]:-${cpus[-1]}}}"
 taskset -c "$server_cpu" "$work/serve" --port "$port" --workers "${SERVER_WORKERS:-1}" > "$work/serve1.log" 2>&1 & one=$!
 taskset -c "$server_cpu" "$work/serve" --port $((port + 1)) --workers "${SERVER_WORKERS:-1}" --cert "$work/cert.pem" --key "$work/key.pem" --h3 on --flight 4096 > "$work/serve2.log" 2>&1 & two=$!
-trap 'kill $one $two 2>/dev/null; wait $one $two 2>/dev/null' EXIT
+relays=()
+trap 'kill $one $two "${relays[@]}" 2>/dev/null; wait $one $two "${relays[@]}" 2>/dev/null' EXIT
 for _ in $(seq 100); do grep -q listening "$work/serve1.log" && grep -q listening "$work/serve2.log" && break; sleep 0.1; done
 kill -0 $one 2>/dev/null && kill -0 $two 2>/dev/null || { cat "$work/serve1.log" "$work/serve2.log" >&2; exit 1; }
 
+# (C5) The proxies, where a row wants them: relay.c's, each a process of its own that goes to one of the two servers, on this tree's library. through[WAY,ORIGIN] is its port.
+declare -A through
+relay() { # WAY ORIGIN ARGUMENTS...
+  local way=$1 origin=$2; shift 2
+  taskset -c "$server_cpu" "$work/relay" "$@" > "$work/relay-$way-$origin.txt" 2>> "$work/errors.txt" & relays+=($!)
+  for _ in $(seq 100); do [ -s "$work/relay-$way-$origin.txt" ] && break; sleep 0.1; done
+  through[$way,$origin]=$(cat "$work/relay-$way-$origin.txt")
+  [ -n "${through[$way,$origin]}" ] || { echo "cost.sh: no proxy" >&2; exit 1; }
+}
+case "${KINDS:-}" in *connect*|*socks5*)
+  cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I "$ours/include" benchmarks/upstream/relay.c -L "$ours" -l:libhttpasm.so -Wl,-rpath,"$ours" -lpthread -o "$work/relay" || exit 1
+  for origin in "$port" $((port + 1)); do
+    relay connect "$origin" http "$origin"; relay connects "$origin" http "$origin" "$work/cert.pem" "$work/key.pem"; relay socks5 "$origin" socks5 "$origin"
+  done ;;
+esac
+
 # run NAME KIND TOTAL [PREFIX...]: the client of a library sends that many requests of a kind; its line (wall and CPU, microseconds a request, and connections), or a dash where the library cannot.
 run() {
-  local name=$1 kind=$2 total=$3 mode inflight at; shift 3
+  local name=$1 kind=$2 total=$3 mode inflight at word more=(); shift 3
   IFS=/ read -r -a words <<< "$kind"; mode=${words[0]}; inflight=${words[1]}
   case $mode in h1|h2c) at=$port ;; *) at=$((port + 1)) ;; esac
-  "$@" "$work/$name/cost" "$at" "$total" "$inflight" "$mode" "${words[@]:2}"
+  for word in "${words[@]:2}"; do case $word in connect|connects|socks5) more+=("$word=${through[$word,$at]}") ;; *) more+=("$word") ;; esac; done
+  "$@" "$work/$name/cost" "$at" "$total" "$inflight" "$mode" "${more[@]}"
 }
 status=0
 if [ "$step" = count ]; then

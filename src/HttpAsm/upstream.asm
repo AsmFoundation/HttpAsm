@@ -1556,6 +1556,49 @@ httpasm_upstream_drain:
 .end:
 
 ; -----------------------------------------------------------------------------
+; const httpasm_field *httpasm_upstream_trailers(const httpasm_upstream_stream *stream, uint32_t *count)
+;   (M5's client, C5) The trailer fields behind a streamed body, for on_body's call with status 1 (httpasm.h). UST_FINAL, set on every way
+;   to that call before it is made, tells it from the calls before: a chunked body's trailers may be parsed while octets of it
+;   still wait for their reader (UST_WHOLE), and are not told sooner than its end.
+;   HTTP/1.1: up_parse's records, in conn.fields behind the head's. Their text lies in the connection's input, which nothing moves any more
+;   once the answer was found whole: no read is made of the socket, so nothing is compacted. A failed body has left its
+;   connection (stream_finish: .stream_conn 0).
+;   HTTP/2 and HTTP/3: the block the section was kept in (.h2_trailers), the stream's until uh2_release, which runs after that call - and
+;   before a failure's.
+;   In: rdi = stream, or NULL (none), rsi = count, or NULL. Out: rax = the records, or 0; *count = how many, or 0.
+;   Clobbers rcx, rdx and the flags.
+; -----------------------------------------------------------------------------
+global httpasm_upstream_trailers:function (httpasm_upstream_trailers.end - httpasm_upstream_trailers)
+align 16
+httpasm_upstream_trailers:
+    test    rdi, rdi
+    jz      .none
+    test    dword [rdi + usend.stream], UST_FINAL
+    jz      .none                           ; not its end yet
+    mov     rax, [rdi + usend.h2_trailers]
+    mov     ecx, [rdi + usend.h2_trailer_count]
+    mov     rdx, [rdi + usend.stream_conn]
+    test    rdx, rdx
+    jz      .counted                        ; a stream of HTTP/2's or HTTP/3's, or a failure
+    mov     ecx, [rdx + UPX + upx.response + httpasm_client_response.trailer_count]
+    mov     eax, [rdx + UPX + upx.response + httpasm_client_response.head + httpasm_response_head.field_count]
+    shl     rax, 5                          ; httpasm_field_size: 32
+    add     rax, [rdx + conn.fields]
+.counted:
+    test    ecx, ecx
+    jnz     .told                           ; (HTTP/2 keeps a section of no fields too: none, like no section)
+.none:
+    xor     eax, eax
+    xor     ecx, ecx
+.told:
+    test    rsi, rsi
+    jz      .out
+    mov     [rsi], ecx
+.out:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; int httpasm_upstream_post_upload(httpasm_server *server, httpasm_upstream *upstream, const httpasm_request *request,
 ;     size_t length, uint32_t flags, httpasm_upstream_head head, httpasm_upstream_body on_body,
 ;     httpasm_upstream_sent on_sent, void *context, httpasm_upstream_stream **stream)

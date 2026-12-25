@@ -355,8 +355,6 @@ public sealed partial class HttpClientScenarioTests
         {
             string text = DigestValue().Replace(run.ToString().Replace("Location: HTTP://", "Location: http://", StringComparison.Ordinal), m => string.Join(", ", CredentialCheck.Parameters(m.Groups["value"].Value)
                 .OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => p.Key is "cnonce" or "response" ? p.Key : $"{p.Key}={p.Value}")));
-            // Until ours gives the program an answer's trailers, which it does over neither engine (2026-12-25): this line goes with that.
-            text = text.Replace("behind it: X-Behind: last", "behind it: ", StringComparison.Ordinal);
             return asks.Any(ask => ask.Content == Kind.Unknown) ? Framing().Replace(text, "") : text;
         }
 

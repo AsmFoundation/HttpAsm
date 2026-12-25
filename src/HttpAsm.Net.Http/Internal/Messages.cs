@@ -18,9 +18,9 @@ namespace HttpAsm.Net.Http.Internal;
 /// differ (each connection's certificate was judged for its own host); <see cref="IPAddress"/>'s equality holds an IPv6
 /// address's scope, so two interfaces' link-local addresses never share either.
 /// </summary>
-/// <param name="Address">The address, IPv4 or IPv6 (the engines give the library <see cref="HttpAsmAddress.From"/> of
-/// it and <paramref name="Port"/>).</param>
-/// <param name="Port">The port, host byte order.</param>
+/// <param name="Address">The address that is dialled, IPv4 or IPv6 (the engines give the library <see cref="HttpAsmAddress.From"/> of
+/// it and <paramref name="Port"/>): the origin's, or (C5) with a <paramref name="Way"/> the proxy's.</param>
+/// <param name="Port">Its port, host byte order.</param>
 /// <param name="Authority">The Host field's value: the URI's host, and its port when it is not the scheme's
 /// default.</param>
 /// <param name="Tls">(C1) An https origin: its connections shake hands first, and the server's certificate is judged
@@ -30,8 +30,15 @@ namespace HttpAsm.Net.Http.Internal;
 /// (RFC 6066 3), and the certificate must name the address itself.</param>
 /// <param name="Kind">(C3c) The protocol the request asked for (<see cref="ProtocolKind"/>): part of the key, so the
 /// requests of each kind have connections of their own, as .NET's handler keeps its HTTP/1.1 and HTTP/2 ones apart.</param>
+/// <param name="Way">(C5) How it is reached through a proxy; null: directly. Part of the key: connections through two proxies, or as two SOCKS users,
+/// never mix, nor with direct ones.</param>
 internal readonly record struct Origin(IPAddress Address, ushort Port, string Authority, bool Tls = false, string Host = "",
-                                       bool HostIsAddress = false, ProtocolKind Kind = ProtocolKind.Http11);
+                                       bool HostIsAddress = false, ProtocolKind Kind = ProtocolKind.Http11, ProxyWay? Way = null)
+{
+    /// <summary>(C5) What its connections are kept by: the origin itself, but behind a proxy that reads the requests, whose connections carry those
+    /// to every http origin: there <see cref="Authority"/> is left out, and the proxy remains.</summary>
+    internal Origin Pool => Way is { IsTunnel: false } ? this with { Authority = "" } : this;
+}
 
 /// <summary>
 /// (C3c) The protocols a request may be carried in, chosen from its version and policy as .NET's
@@ -96,6 +103,9 @@ internal sealed class RequestScratch
 
     private int _method, _methodLength, _target, _targetLength, _authority, _authorityLength;
 
+    /// <summary>(C5) The target's form (HTTPASM_TARGET_*): the origin's, but where <see cref="Encode"/> wrote a whole URI.</summary>
+    private byte _targetForm;
+
     /// <summary>(C5) Where a hop's credentials begin in <see cref="Text"/>, the last of what is used there; <see cref="_used"/> without any. What <see cref="Wipe"/> wipes.</summary>
     private int _secrets;
 
@@ -121,7 +131,8 @@ internal sealed class RequestScratch
     /// <summary>
     /// Encodes a request: its method, its URI's path and query as the target, the origin's authority, its headers
     /// and its content's headers as fields (Host and Content-Length left to the writer, which takes them from the
-    /// authority and the body's length).
+    /// authority and the body's length). (C5) For a proxy that reads the request the library writes the whole URI into the
+    /// request-line, from that authority; only where the program set a Host header of its own is the URI written here.
     /// </summary>
     /// <param name="request">The request; its <see cref="HttpRequestMessage.RequestUri"/> absolute.</param>
     /// <param name="origin">Where it goes.</param>
@@ -146,10 +157,22 @@ internal sealed class RequestScratch
         var method = request.Method.Method;
         (_method, _methodLength) = Append(method);
         MethodId = MethodIdOf(request.Method);
-        (_target, _targetLength) = Append(request.RequestUri!.PathAndQuery);
         // (C1) The request's own Host header, when set (HttpRequestHeaders.Host: virtual hosting by address), is the Host
         // field, as .NET's handler sends it; else the origin's authority. (Until 2026-12-16 the header was dropped.)
-        (_authority, _authorityLength) = Append(request.Headers.Host is { Length: > 0 } host ? host : origin.Authority);
+        var asked = request.Headers.Host is { Length: > 0 } host ? host : null;
+        _target = _used;
+        _targetForm = Native.TargetOrigin;
+        if (asked is not null && origin.Way is { IsTunnel: false })
+        {
+            // (C5) The proxy goes where the request-line says (RFC 9112 3.2.2), and that is the URI's host: the library alone would put the program's
+            // Host there, and the request would go to a server that nobody named.
+            _targetForm = Native.TargetAbsolute;
+            Append("http://");
+            Append(origin.Authority);
+        }
+        Append(request.RequestUri!.PathAndQuery);
+        _targetLength = _used - _target;
+        (_authority, _authorityLength) = Append(asked ?? origin.Authority);
         // Several values of one field go as one line, comma-separated (RFC 9110 5.3), but Cookie's, which RFC 6265
         // 5.4 joins with "; ".
         CloseRequested = false;
@@ -177,6 +200,14 @@ internal sealed class RequestScratch
             }
             if (string.Equals(header.Key, "Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
                 continue;
+            // (C5) TE says what a client takes in a transfer besides chunked. Trailer fields it does, and gRPC sends "te: trailers" with every call; a transfer coding (TE: gzip) it could not read, so a program's wish for one goes no
+            // further than here (the library refuses it: HTTPASM_ERROR_FRAMING_FIELD). The option that belongs into Connection is the writer's, over HTTP/1.1 alone.
+            if (string.Equals(header.Key, "TE", StringComparison.OrdinalIgnoreCase))
+            {
+                if (Names(header.Value, "trailers"))
+                    AddField(header.Key, "trailers");
+                continue;
+            }
             if (hop is not null && hop.Replaces(header.Key))
                 continue;
             // (C1) Expect: 100-continue (HttpRequestHeaders.ExpectContinue) is the writer's too (its own flag writes it,
@@ -232,6 +263,21 @@ internal sealed class RequestScratch
             AddSecret("Authorization"u8, hop.Authorization);
             AddSecret("Proxy-Authorization"u8, hop.ProxyAuthorization);
         }
+    }
+
+    /// <summary>
+    /// (C5) Whether a field that is a comma-separated list has a word among its members, their case aside. A member with parameters behind the word ("trailers;q=1") is another one: no list that is asked here gives its words any.
+    /// </summary>
+    /// <param name="values">The field's values, each a list or a part of one.</param>
+    /// <param name="word">The word.</param>
+    /// <returns>True where one of them is the word.</returns>
+    private static bool Names(HeaderStringValues values, string word)
+    {
+        foreach (var value in values)
+            foreach (var member in value.Split(','))
+                if (member.AsSpan().Trim().Equals(word, StringComparison.OrdinalIgnoreCase))
+                    return true;
+        return false;
     }
 
     /// <summary>(C5) Appends a hop's credentials as a field, written here and nowhere before.</summary>
@@ -303,7 +349,7 @@ internal sealed class RequestScratch
         request->AuthorityLength = (uint)_authorityLength;
         request->MethodId = MethodId;
         request->Version = 11;
-        request->TargetForm = Native.TargetOrigin;
+        request->TargetForm = _targetForm;
         for (var i = 0; i < FieldCount; i++)
         {
             var f = _fields[i];

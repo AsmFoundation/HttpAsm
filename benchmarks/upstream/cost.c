@@ -1,14 +1,17 @@
 /*
  * cost.c - requests of one kind through the asynchronous upstream client, for cost.sh, which says what one costs.
  *
- * cost PORT TOTAL INFLIGHT MODE [close] [auth] [pin] [workers=N]: TOTAL GETs of /bytes/128 (tests/interop/serve.c's) to 127.0.0.1:PORT with
- * httpasm_upstream_post, INFLIGHT at once. Each done() posts the next, so with one worker that one carries them all and no other thread wakes it, and with
- * more of them every worker posts to every other.
+ * cost PORT TOTAL INFLIGHT MODE [close] [auth] [pin] [workers=N] [forward | connect=PROXY | connects=PROXY | socks5=PROXY]: TOTAL GETs of /bytes/128
+ * (tests/interop/serve.c's) to 127.0.0.1:PORT with httpasm_upstream_post, INFLIGHT at once. Each done() posts the next, so with one worker that one carries
+ * them all and no other thread wakes it, and with more of them every worker posts to every other.
  *   MODE   h1 (HTTP/1.1 in the clear), h1s (over TLS), h2c (HTTP/2 by prior knowledge), h2s (over TLS), h3
  *   close  each asks for the connection to be closed: over HTTP/1.1 every one is a dial
  *   auth   each brings an Authorization field, "Bearer " and 128 letters
  *   pin    each has HTTPASM_REQUEST_PIN
  *   workers=N  the client's workers: 1 by default
+ *   forward         (C5) the server at PORT is an HTTP proxy that reads each request and answers for its origin, as serve.c does for any: h1 alone
+ *   connect=PROXY   (C5) through a tunnel to the server, which the HTTP proxy at that port opens (relay.c); connects=PROXY: over TLS to the proxy itself
+ *   socks5=PROXY    (C5) the same by a SOCKS 5 server that asks for a user name and a password
  * It prints the wall and the process's CPU time, microseconds a request, and how many connections are open at the end. The server's certificate is not
  * judged: a fixed one is no part of the question.
  * Exit status: 0 when every answer was a 200 with 128 octets; 1 when one was not, or nothing began; 2 for a wrong call; 3 where this library cannot send
@@ -97,15 +100,22 @@ int main(int argc, char **argv)
     long total = atol(argv[2]), inflight = atol(argv[3]);
     const char *mode = argv[4];
     int close = 0, auth = 0, pin = 0, workers = 1;
+    const char *way = NULL;                         /* the way through a proxy, with its port behind a "=" */
     for (int i = 5; i < argc; i++) {
         close |= strcmp(argv[i], "close") == 0;
         auth |= strcmp(argv[i], "auth") == 0;
         pin |= strcmp(argv[i], "pin") == 0;
         if (strncmp(argv[i], "workers=", 8) == 0)
             workers = atoi(argv[i] + 8);
+        else if (strcmp(argv[i], "forward") == 0 || strchr(argv[i], '=') != NULL)
+            way = argv[i];
     }
 #ifndef HTTPASM_REQUEST_PIN
     if (pin)
+        return 3;
+#endif
+#ifndef HTTPASM_ERROR_PROXY
+    if (way != NULL)
         return 3;
 #endif
     if (total < 1 || inflight < 1 || inflight > total || workers < 1 || (mode[0] != 'h'))
@@ -143,6 +153,40 @@ int main(int argc, char **argv)
         uo.quic = three ? &quic : NULL;
         uo.tls_options = &options;
     }
+#ifdef HTTPASM_ERROR_PROXY
+    static httpasm_upstream_proxy proxy;
+    if (way != NULL) {
+        const char *port = strchr(way, '=');
+        if (port == NULL) {
+            proxy.kind = HTTPASM_UPSTREAM_PROXY_FORWARD;
+        } else {
+            /* What is dialled is the proxy; where the tunnel leads, the server, stands in the options. */
+            proxy.kind = way[0] == 's' ? HTTPASM_UPSTREAM_PROXY_SOCKS5 : HTTPASM_UPSTREAM_PROXY_CONNECT;
+            proxy.host = (const uint8_t *)"localhost";
+            proxy.host_length = 9;
+            proxy.port = member.address.port;
+            member.address.port = (uint16_t)atoi(port + 1);
+        }
+        if (proxy.kind == HTTPASM_UPSTREAM_PROXY_SOCKS5) {
+            proxy.user = (const uint8_t *)"user";
+            proxy.user_length = 4;
+            proxy.password = (const uint8_t *)"password";
+            proxy.password_length = 8;
+        }
+        if (strncmp(way, "connects=", 9) == 0) {
+            static httpasm_tls13_client_config proxys;
+            static uint8_t none[64];
+            proxys.random = httpasm_tls_random;
+            proxys.time = httpasm_tls_time;
+            proxys.alpn = (const uint8_t *)"\x08http/1.1";
+            proxys.alpn_length = 9;
+            if (httpasm_tls13_client_config_init(&proxys, NULL, NULL, 0, none, sizeof none) != 0)
+                return 1;
+            proxy.tls = &proxys;
+        }
+        uo.proxy = &proxy;
+    }
+#endif
     int error = 0;
     upstream = httpasm_upstream_create(&uo, &error);
     httpasm_server_options o;

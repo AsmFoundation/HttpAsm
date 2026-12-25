@@ -21,6 +21,7 @@ outside the suite:
 - **`cost.sh`** with **`cost.c`**: what one request costs the client, this tree's library beside those of other commits, over HTTP/1.1,
   HTTP/2 and HTTP/3, on an open connection and as a dial. `count` tells instructions, exact on a busy machine too; `time` tells
   microseconds in paired rounds. For a change to a path that every request takes: whoever needs nothing of it should not pay for it.
+  `KINDS=proxies` tells what a proxy costs (**`relay.c`** is one): a request and a dial without one, and through each kind of it.
 
 ```sh
 # the library (any host), then the smoke test in a container (Git Bash shown; cygpath -wa makes Docker paths)

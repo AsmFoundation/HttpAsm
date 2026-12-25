@@ -10,7 +10,7 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
-### Added: redirects, cookies, credentials and content codings in the `HttpClient` handler (2026-12-25)
+### Added: redirects, cookies, credentials, proxies and content codings in the `HttpClient` handler (2026-12-25)
 
 `HttpAsmHandler` does above the connection what an application expects of .NET's handler. Each part began as .NET's own code (dotnet/runtime v10.0.16, MIT: `THIRD-PARTY-NOTICES.txt`); what computes in it is the
 library's now, and tests run .NET's handler beside this one. Where the two differ it is on purpose, and [the guide](docs/guide/httpclient.md) says where, and why.
@@ -23,20 +23,49 @@ library's now, and tests run .NET's handler beside this one. Where the two diffe
   `JsonSerializer`. `Cookies = null` keeps none.
 - **A server that asks who is there is answered** (`Credentials`, `PreAuthenticate`): Basic, Digest with MD5, SHA-256 and SHA-512/256, NTLM and Negotiate. With `PreAuthenticate` a Digest session goes on, where .NET's
   handler is refused before every request. No credentials show in the program's request, and no octet of a password stays in memory while an answer is waited for.
+- **Proxies are gone through:** the one that the machine's settings name (`http_proxy` and its like), or `Proxy`, in HTTP, HTTPS, SOCKS 4, 4a or 5. An HTTP proxy reads `http` requests and passes them on; every other
+  one goes through a tunnel, over HTTP/2 too. A proxy that asks who is there is answered (`IWebProxy.Credentials`, `DefaultProxyCredentials`). HTTP/3 goes through none, and neither does `HttpAsmClientEngine.Blocking`,
+  which refuses a request that has one before it.
 - `SocketsHttpHandlerOptions` has the same settings under .NET's names and with .NET's defaults, for an application that moves over: `new HttpAsmHandler(new SocketsHttpHandlerOptions { AllowAutoRedirect = false })`.
-- **An application that moves up** sees three defaults change with this: redirects are followed, cookies are kept, and compressed answers come decoded. `MaxRedirects = 0`, `Cookies = null` and
-  `Decompression = DecompressionMethods.None` are what was. Not released yet.
+- **An application that moves up** sees four defaults change with this: redirects are followed, cookies are kept, compressed answers come decoded, and the machine's proxy is gone through. `MaxRedirects = 0`,
+  `Cookies = null`, `Decompression = DecompressionMethods.None` and `Proxy = null` are what was. Not released yet.
 
 ### Added: what computes them, in the library's C ABI (2026-12-25)
 
 - **Content codings, decoded in pieces** of any size on either side: `httpasm_decoder_init`, `_decode`, `_room`, `_wanted`, `_move` over gzip, zlib and raw DEFLATE, Brotli and Zstandard; `httpasm_coding` reads a
   coding's name, `httpasm_crc32` is gzip's checksum.
 - **References and redirects:** `httpasm_uri_resolve` (RFC 3986 5.2), `httpasm_redirect_next` and `httpasm_redirect_keeps` (RFC 9110 15.4: what the next request is, and which fields go along).
-- **Cookies** (RFC 6265): the store, `httpasm_cookies_*`, which any number of threads read without a lock; a Set-Cookie value read by itself, `httpasm_cookie_read`, and the rules it stands on.
+- **Cookies** (RFC 6265): the store, `httpasm_cookies_*`, which any number of threads read without a lock; a Set-Cookie value read by itself, `httpasm_cookie_read`, and the rules it stands on. No list of public
+  suffixes comes along: a program that lets strangers' servers set cookies names its own in `httpasm_cookies_options.public_suffix`, or a server at `shop.co.uk` can set one for all of `co.uk`.
 - **HTTP authentication:** challenges read and the strongest chosen (`httpasm_challenge_next`, `httpasm_auth_choose`), Basic (RFC 7617) and Digest (RFC 7616) with sessions that many threads count on in, and MD5.
 - **A connection that a request can keep,** for the schemes that authenticate one: `HTTPASM_REQUEST_PIN`, `httpasm_upstream_unpin` and `_unpin_close`; `httpasm_upstream_end_point` and `httpasm_tls_server_end_point`
   bind a token to its TLS connection (RFC 5929).
 - **Upstreams behind a proxy:** an HTTP one, in the clear or over TLS, by CONNECT or in absolute-form, and SOCKS 4, 4a and 5; `httpasm_upstream_tunnel_authorize` answers a proxy that asks who is there. Not released yet.
+
+### Added: an answer's trailer fields, and gRPC over `HttpAsmHandler` (2026-12-25)
+
+- **`HttpResponseMessage.TrailingHeaders` holds the fields behind an answer's body** once a program has read the body to its end, over HTTP/1.1, HTTP/2 and HTTP/3. They had been left out. In the C ABI
+  `httpasm_upstream_trailers` tells them of a streamed body, inside `on_body`'s call with status 1; an answer that comes whole has them in its response, as before.
+- **gRPC's client for .NET** (`Grpc.Net.Client`) works over the handler, with calls that stream both ways: it says in the trailers, and nowhere else, whether a call succeeded.
+- **`TE: trailers` goes out** in a request, over HTTP/1.1 with the `TE` option in `Connection` that belongs to it (`httpasm_h1_write_request`, and every client over it). It had been refused. Any other `TE` asks for a transfer
+  coding that nothing here undoes: the writer refuses it, and the handler leaves it out. Not released yet.
+
+### Fixed: a request's content and its answer waited for each other (2026-12-25)
+
+- **A content goes on beside its answer.** Over HTTP/2 and HTTP/3 a server may answer while it still reads. An answer's head had ended the request's content, so a server that sends back what it reads waited for the rest of it for
+  good. `SendAsync` completes at the head, as with .NET's handler, and .NET's own kinds of content are sent first, for a program disposes them once it has the answer.
+- **A flush sends the request's head,** though nothing is written yet: who flushes then wants the server to speak first. It had sent nothing, and both sides waited. Not released yet.
+
+### Fixed: a body disposed between two reads seemed to have ended (2026-12-25)
+
+A streamed answer that one thread disposed while another read it could say 0, the end of a body, in the middle of it, over HTTP/1.1 with the workers engine: the end of the worker's own drain of the rest was told to
+the reader. It is an `ObjectDisposedException` now, as for every read after a disposal. Not released yet.
+
+### Changed: a trailer section that speaks of the connection is refused (2026-12-25)
+
+Over HTTP/2 and HTTP/3 a message with a connection-specific field (`Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`, `Upgrade`, a `TE` that is not `trailers`) is malformed wherever the field stands (RFC 9113
+8.2.2, RFC 9114 4.2). Behind the body it had been let in. `httpasm_h2_trailers` and `httpasm_h3_trailers` answer `-HTTPASM_ERROR_H2_CONNECTION_FIELD` now: the server answers such a request as any malformed one, and an answer with
+such a trailer fails. .NET's handler takes them. Not released yet.
 
 ### Added: a blocking client that another thread can stop (2026-12-24)
 

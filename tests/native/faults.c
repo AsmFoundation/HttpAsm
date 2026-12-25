@@ -4585,7 +4585,9 @@ static void hung_dump(int sig)
  * pid, or -1. The parent's stdio is flushed first, so a child's exit() cannot print it again.
  * The child ends with exit(), not _exit(): the coverage build's library writes the markers it
  * ran from its .fini_array (tests/coverage/coverage_rt.asm), which _exit skips, and with _exit
- * every error path this program exists to reach was missing from the coverage report. */
+ * every error path this program exists to reach was missing from the coverage report. (2026-12-25) That
+ * is a step by its own name: on a machine whose disk others kept busy the writing took more than the alarm's
+ * 20 s, and the children counted as hung in the scenario's last step. */
 static pid_t spawn(void (*setup)(long), long arg)
 {
     fflush(NULL);
@@ -4594,7 +4596,9 @@ static pid_t spawn(void (*setup)(long), long arg)
         signal(SIGALRM, hung_dump);             /* (where it hung, before the alarm ends it) */
         alarm(20);
         setup(arg);
-        exit(scenario());
+        int result = scenario();
+        step_enter("none any more: the child ends (a coverage build writes its marks then, to a disk that may be busy)");
+        exit(result);
     }
     return pid;
 }

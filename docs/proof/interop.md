@@ -57,6 +57,13 @@ connection and tinyproxy by closing it. And each proxy's refusals must be told a
 allowed, an origin that is not there, a proxy's certificate for another name or under no anchor. 58 cases, curl's own five among them, which prove
 the setup.
 
+**`HttpClient` through the same proxies:** `tests/interop/proxies/run.sh` sends `HttpClient` through these four programs to nginx and `httpasm-serve`, once over
+`HttpAsmHandler` and once over .NET's own handler. Squid asks who is there in Basic, Digest, NTLM and Negotiate as well; Samba's `ntlm_auth` judges the last two.
+The cases: files compared octet by octet, 640 requests at 32 at once, contents of up to 3 MB given back, over HTTP/1.1 and HTTP/2, in the clear and over TLS,
+and every refusal told as what it is. On 2026-12-25 all 182 cases passed over `HttpAsmHandler`, and 150 of 155 over .NET's handler: two large contents to a squid
+that wanted credentials ended with the request's timeout, and three requests that tinyproxy read itself ended early. In CI every case over `HttpAsmHandler` must
+pass.
+
 **Post-handshake authentication over HTTP/2:** OpenSSL's `s_server`, the system's 3.0 and 3.5.9, asks for a client
 certificate after the handshake, once after choosing `h2` and once after `http/1.1`. Our client refuses the request
 after `h2`, as RFC 9113 9.2.3 requires, and answers it after `http/1.1`.

@@ -1,0 +1,134 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    .NET's own tests of its HttpClient handlers (dotnet/runtime, MIT), compiled as they are out of a clone at the tag of the runtime they run on, over HttpAsmHandler
+    (HANDLER=httpasm: Shims.cs) or over .NET's own handler (HANDLER=dotnet: the control). run.sh gets the clone, builds both and compares them; nothing here is built by
+    the solution or by CI's other jobs, and none of .NET's files is copied into this repository.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <!-- The clone: run.sh names it. -->
+    <Runtime Condition="'$(Runtime)' == ''">$(MSBuildThisFileDirectory)../../refs/dotnet/</Runtime>
+    <Libraries>$(Runtime)src/libraries/</Libraries>
+    <CommonPath>$(Libraries)Common/src/</CommonPath>
+    <CommonTestPath>$(Libraries)Common/tests/</CommonTestPath>
+    <FunctionalTests>$(Libraries)System.Net.Http/tests/FunctionalTests/</FunctionalTests>
+    <HandlerUnderTest Condition="'$(HandlerUnderTest)' == ''">httpasm</HandlerUnderTest>
+    <AssemblyName>HttpAsm.DotNetSuite.$(HandlerUnderTest)</AssemblyName>
+    <RootNamespace>HttpAsm.DotNetSuite</RootNamespace>
+    <BaseIntermediateOutputPath>obj/$(HandlerUnderTest)/</BaseIntermediateOutputPath>
+    <OutputPath>bin/$(HandlerUnderTest)/</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <DefineConstants>$(DefineConstants);SYSNETHTTP_NO_OPENSSL;HTTP3</DefineConstants>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>preview</LangVersion>
+    <EnablePreviewFeatures>true</EnablePreviewFeatures>
+    <GenerateRuntimeConfigurationFiles>true</GenerateRuntimeConfigurationFiles>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <!-- .NET's sources are held to .NET's own rules, not to this repository's. -->
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <WarningLevel>0</WarningLevel>
+    <EnableNETAnalyzers>false</EnableNETAnalyzers>
+    <RunAnalyzers>false</RunAnalyzers>
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+    <NuGetAudit>false</NuGetAudit>
+    <!-- Where .NET's engineering packages are: they are on no other feed. -->
+    <RestoreAdditionalProjectSources>https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet-eng/nuget/v3/index.json</RestoreAdditionalProjectSources>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The versions that the clone's eng/Version.Details.props names at this tag. -->
+    <PackageReference Include="xunit.core" Version="2.9.3" ExcludeAssets="build" />
+    <PackageReference Include="Microsoft.DotNet.XUnitAssert" Version="2.9.3-beta.26561.107" />
+    <PackageReference Include="Microsoft.DotNet.XUnitExtensions" Version="10.0.0-beta.26561.107" />
+    <PackageReference Include="Microsoft.DotNet.RemoteExecutor" Version="10.0.0-beta.26561.107" />
+    <PackageReference Include="Microsoft.DotNet.XUnitConsoleRunner" Version="2.9.3-beta.26561.107" ExcludeAssets="all" />
+    <PackageReference Include="System.DirectoryServices.Protocols" Version="10.0.0" />
+    <ProjectReference Include="utilities/TestUtilities.csproj" />
+    <ProjectReference Include="../../src/HttpAsm.Net.Http/HttpAsm.Net.Http.csproj" />
+  </ItemGroup>
+
+  <!-- This suite's own: the list of its classes, the certificates, and for HttpAsm the two handlers under .NET's names. -->
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Compile Include="Certificates.cs" />
+    <Compile Include="Shims.cs;Relay.cs" Condition="'$(HandlerUnderTest)' == 'httpasm'" />
+  </ItemGroup>
+
+  <!-- What .NET's tests stand on (the list of its own System.Net.Http.Functional.Tests.csproj, for Linux). -->
+  <ItemGroup>
+    <Compile Include="$(CommonPath)DisableRuntimeMarshalling.cs" />
+    <Compile Include="$(CommonPath)Interop/Unix/Interop.Libraries.cs" />
+    <Compile Include="$(CommonPath)Interop/Linux/Interop.Libraries.cs" />
+    <Compile Include="$(CommonPath)Interop/Unix/System.Net.Security.Native/Interop.NetSecurityNative.IsNtlmInstalled.cs" />
+    <Compile Include="$(CommonPath)System/Net/Logging/NetEventSource.Common.cs" />
+    <Compile Include="$(CommonPath)System/IO/DelegatingStream.cs" />
+    <Compile Include="$(CommonPath)System/Net/ArrayBuffer.cs" />
+    <Compile Include="$(CommonPath)System/Net/MultiArrayBuffer.cs" />
+    <Compile Include="$(CommonPath)System/Net/StreamBuffer.cs" />
+    <Compile Include="$(CommonPath)System/Net/Security/MD4.cs" />
+    <Compile Include="$(CommonPath)System/Net/Security/RC4.cs" />
+    <Compile Include="$(CommonTestPath)System/Buffers/NativeMemoryManager.cs" />
+    <Compile Include="$(CommonTestPath)System/Diagnostics/Tracing/TestEventListener.cs" />
+    <Compile Include="$(CommonTestPath)System/Diagnostics/Tracing/ConsoleEventListener.cs" />
+    <Compile Include="$(CommonTestPath)System/IO/ByteLoggingStream.cs" />
+    <Compile Include="$(CommonTestPath)System/IO/ConnectedStreams.cs" />
+    <Compile Include="$(CommonTestPath)System/IO/DelegateDelegatingStream.cs" />
+    <Compile Include="$(CommonTestPath)System/IO/DelegateStream.cs" />
+    <Compile Include="$(CommonTestPath)System/IO/CallTrackingStream.cs" />
+    <Compile Include="$(CommonTestPath)StreamConformanceTests/System/IO/*.cs" />
+    <Compile Include="$(CommonTestPath)System/Security/Cryptography/X509Certificates/CertificateAuthority.cs" />
+    <Compile Include="$(CommonTestPath)System/Security/Cryptography/X509Certificates/RevocationResponder.cs" />
+    <Compile Include="$(CommonTestPath)System/Threading/TrackingSynchronizationContext.cs" />
+    <Compile Include="$(CommonTestPath)System/Threading/Tasks/GetStateMachineData.cs" />
+    <Compile Include="$(CommonTestPath)System/Threading/Tasks/TaskTimeoutExtensions.cs" />
+    <Compile Include="$(CommonTestPath)TestUtilities/System/DisableParallelization.cs" />
+    <Compile Include="$(CommonTestPath)System/Net/ActivityRecorder.cs" />
+    <Compile Include="$(CommonTestPath)System/Net/Capability.Security.cs" />
+    <Compile Include="$(CommonTestPath)System/Net/Capability.Security.Unix.cs" />
+    <Compile Include="$(CommonTestPath)System/Net/Configuration.cs" />
+    <Compile Include="$(CommonTestPath)System/Net/Configuration.Certificates.Dynamic.cs" />
+    <Compile Include="$(CommonTestPath)System/Net/Configuration.Http.cs" />
+    <Compile Include="$(CommonTestPath)System/Net/Configuration.Security.cs" />
+    <Compile Include="$(CommonTestPath)System/Net/Configuration.Sockets.cs" />
+    <Compile Include="$(CommonTestPath)System/Net/EventSourceTestLogging.cs" />
+    <Compile Include="$(CommonTestPath)System/Net/HttpsTestServer.cs" />
+    <Compile Include="$(CommonTestPath)System/Net/RemoteExecutorExtensions.cs" />
+    <Compile Include="$(CommonTestPath)System/Net/RemoteServerQuery.cs" />
+    <Compile Include="$(CommonTestPath)System/Net/SslProtocolSupport.cs" />
+    <Compile Include="$(CommonTestPath)System/Net/TestWebProxies.cs" />
+    <Compile Include="$(CommonTestPath)System/Net/VerboseTestLogging.cs" />
+    <Compile Include="$(CommonTestPath)System/Net/Security/FakeNtlmServer.cs" />
+    <Compile Include="$(CommonTestPath)System/Net/Security/FakeNegotiateServer.cs" />
+  </ItemGroup>
+
+  <!-- Four files of .NET's test servers, compiled from a copy in which they understand a client that is not .NET's own (servers.py says what is changed and why). -->
+  <PropertyGroup>
+    <ServersPath>$(MSBuildThisFileDirectory)obj/$(HandlerUnderTest)/servers/</ServersPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <ChangedServer Include="Http2LoopbackConnection.cs;Http3LoopbackConnection.cs;Http3LoopbackStream.cs;QPackTestDecoder.cs" />
+  </ItemGroup>
+  <Target Name="ChangeServers" BeforeTargets="CoreCompile" Inputs="servers.py;@(ChangedServer->'$(CommonTestPath)System/Net/Http/%(Identity)')" Outputs="@(ChangedServer->'$(ServersPath)%(Identity)')">
+    <Exec Command="python3 -X utf8 servers.py &quot;$(CommonTestPath)System/Net/Http/&quot; &quot;$(ServersPath)&quot;" WorkingDirectory="$(MSBuildThisFileDirectory)" />
+  </Target>
+
+  <!--
+    The tests themselves: every file of the two folders, but for those of other platforms and of .NET's classes that no handler takes part in (contents, messages, methods). run.sh leaves out .NET's telemetry.
+  -->
+  <ItemGroup>
+    <Compile Include="$(CommonTestPath)System/Net/Http/*.cs"
+             Exclude="$(CommonTestPath)System/Net/Http/HttpMessageHandlerLoopbackServer.cs;@(ChangedServer->'$(CommonTestPath)System/Net/Http/%(Identity)')" />
+    <Compile Include="@(ChangedServer->'$(ServersPath)%(Identity)')" />
+    <Compile Include="$(FunctionalTests)*.cs"
+             Exclude="$(FunctionalTests)AndroidKeyStoreHelper.cs;$(FunctionalTests)AssemblyInfo.cs;$(FunctionalTests)ImpersonatedAuthTests.cs;$(FunctionalTests)NtAuthTests.Windows.cs;
+                      $(FunctionalTests)MultiInterface*.cs;$(FunctionalTests)ByteArrayContentTest.cs;$(FunctionalTests)DelegatingHandlerTest.cs;$(FunctionalTests)FormUrlEncodedContentTest.cs;
+                      $(FunctionalTests)HPackTest.cs;$(FunctionalTests)HttpContentTest.cs;$(FunctionalTests)HttpMethodTest.cs;$(FunctionalTests)HttpRequestMessageTest.cs;
+                      $(FunctionalTests)HttpResponseMessageTest.cs;$(FunctionalTests)MessageProcessingHandlerTest.cs;$(FunctionalTests)MultipartContentTest.cs;
+                      $(FunctionalTests)MultipartFormDataContentTest.cs;$(FunctionalTests)ReadOnlyMemoryContentTest.cs;$(FunctionalTests)StringContentTest.cs;$(FunctionalTests)StreamContentTest.cs;
+                      $(FunctionalTests)HttpMessageInvokerTest.cs" />
+    <EmbeddedResource Include="$(FunctionalTests)SelectedSitesTest.txt" LogicalName="SelectedSitesTest.txt" />
+  </ItemGroup>
+</Project>
