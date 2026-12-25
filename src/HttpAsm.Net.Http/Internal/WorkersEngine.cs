@@ -129,8 +129,14 @@ internal sealed partial class WorkersEngine : IClientEngine
     private readonly Lock _tlsGate = new();
 
     /// <summary>(C2) A pulled body's read-ahead buffer: what one round trip through the worker brings for the reads
-    /// smaller than it.</summary>
+    /// smaller than it. (C5) The largest of three; which one a read takes is the body's to say (<see cref="PullBody"/>).</summary>
     internal const int AheadSize = 256 * 1024;
+
+    /// <summary>(C5) The one that a body of unknown length begins with: more than most of those have, so that they come in one round trip as before, and small enough for thousands that wait at once.</summary>
+    internal const int AheadFirst = 64 * 1024;
+
+    /// <summary>(C5) The one that a read waits with once its body brings little at a time.</summary>
+    internal const int AheadIdle = 16 * 1024;
 
     /// <summary>(C2's uploads) Large pieces (<see cref="UploadBody.PieceSize"/>) given back by uploads, for the next ones
     /// (at most <see cref="PiecesKept"/>).</summary>
@@ -237,25 +243,32 @@ internal sealed partial class WorkersEngine : IClientEngine
     private readonly uint _pingTimeoutMs;
 
     /// <summary>(C2) Read-ahead buffers given back by bodies that ended, pinned (the POH), at most
-    /// <see cref="AheadKept"/> kept.</summary>
-    private readonly ConcurrentQueue<ReadAheadBuffer> _ahead = new();
+    /// <see cref="AheadKept"/> kept (C5: of each size, by <see cref="AheadKind"/>).</summary>
+    private readonly ConcurrentQueue<ReadAheadBuffer>[] _ahead = [new(), new(), new()];
 
     /// <summary>(C2) How many read-ahead buffers the engine keeps for the next bodies.</summary>
     private const int AheadKept = 64;
 
-    /// <summary>(C2) Buffers in <see cref="_ahead"/>, counted beside the queue.</summary>
-    private int _aheadCount;
+    /// <summary>(C2) Buffers in <see cref="_ahead"/>, counted beside the queues.</summary>
+    private readonly int[] _aheadCount = new int[3];
+
+    /// <summary>(C5) Which of the three sizes has room for so many octets.</summary>
+    /// <param name="octets">The octets; more than <see cref="AheadSize"/> are as many as those.</param>
+    /// <returns>0 for <see cref="AheadIdle"/>, 1 for <see cref="AheadFirst"/>, 2 for <see cref="AheadSize"/>.</returns>
+    internal static int AheadKind(int octets) => octets <= AheadIdle ? 0 : octets <= AheadFirst ? 1 : 2;
 
     /// <summary>(C2) A read-ahead buffer: a kept one, or a new pinned one (no GCHandle per read).</summary>
-    /// <returns>A buffer of <see cref="AheadSize"/> octets, with none in it.</returns>
-    internal ReadAheadBuffer RentAhead()
+    /// <param name="octets">(C5) How many octets it is to have room for (<see cref="AheadKind"/>).</param>
+    /// <returns>A buffer of the smallest size that has, with nothing in it.</returns>
+    internal ReadAheadBuffer RentAhead(int octets)
     {
-        if (_ahead.TryDequeue(out var kept))
+        var kind = AheadKind(octets);
+        if (_ahead[kind].TryDequeue(out var kept))
         {
-            Interlocked.Decrement(ref _aheadCount);
+            Interlocked.Decrement(ref _aheadCount[kind]);
             return kept;
         }
-        return new ReadAheadBuffer(AheadSize);
+        return new ReadAheadBuffer(kind == 0 ? AheadIdle : kind == 1 ? AheadFirst : AheadSize);
     }
 
     /// <summary>(C2) A body that ended, or (C5) was given up, gives its read-ahead buffer back (kept up to <see cref="AheadKept"/>;
@@ -264,10 +277,11 @@ internal sealed partial class WorkersEngine : IClientEngine
     internal void ReturnAhead(ReadAheadBuffer buffer)
     {
         buffer.Filled(0);                                                   // (whoever gets it next finds nothing in it that came for another)
-        if (Interlocked.Increment(ref _aheadCount) <= AheadKept)
-            _ahead.Enqueue(buffer);
+        var kind = AheadKind(buffer.Whole.Length);
+        if (Interlocked.Increment(ref _aheadCount[kind]) <= AheadKept)
+            _ahead[kind].Enqueue(buffer);
         else
-            Interlocked.Decrement(ref _aheadCount);
+            Interlocked.Decrement(ref _aheadCount[kind]);
     }
 
     /// <summary>The engine: its server created and started.</summary>

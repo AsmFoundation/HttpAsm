@@ -233,12 +233,15 @@ other differences: [Content codings](httpclient-moving.md#content-codings).
 it ahead of the caller, so a reader that waits leaves the rest in the server's sending and the kernel's buffers, as
 with .NET's own handler. (The `Blocking` engine is another matter: there `SendAsync` completes once the whole answer is in memory.)
 
-- **Reads of the response's stream** smaller than 256 KiB go through a 256 KiB read-ahead: one hand-off from the
-  worker for each 256 KiB, then the reads after it are answered from what it brought. A larger read is lent to the
-  worker whole, and a body in the clear with a Content-Length is received straight into it.
+- **Reads of the response's stream** smaller than 256 KiB go through a read-ahead of up to 256 KiB: one hand-off from
+  the worker for each 256 KiB, then the reads after it are answered from what it brought. A larger read is lent to the
+  worker whole, and a body in the clear with a Content-Length is received straight into it. A body that names no length
+  is asked for 64 KiB first, and then for as much as its server keeps up with: one that waits for the server's next word,
+  an event stream say, holds 16 KiB.
 - **HttpClient's own buffering** - `GetByteArrayAsync`, `GetStringAsync`, `ReadAsByteArrayAsync`, and `GetAsync` with
   its default `ResponseContentRead` - takes the body in reads of its length, up to 1 MiB each, each answered only once
-  it is full: a 1 MiB answer is one hand-off from the worker.
+  it is full: a 1 MiB answer is one hand-off from the worker. One without a length is asked for 64 KiB first and four
+  times as much each time, so its first megabyte is three.
 - **A response disposed before its end is drained**: its worker reads the rest and drops it, then keeps the
   connection for the next request - unless more is left than `MaxResponseDrainSize` (known at once from a
   Content-Length; then the connection closes at once), the drain takes longer than `ResponseDrainTimeout`, or the

@@ -298,7 +298,8 @@ internal sealed class BodyHold(StreamedBody body)
 /// nothing is read between reads, so a reader that waits leaves the server's sending waiting in TCP and holds no
 /// queue. A read smaller than <see cref="WorkersEngine.AheadSize"/> lends the engine's pinned buffer of that size
 /// instead and is answered from it, as are the reads after it until it is drained - one round trip through the worker
-/// per 256 KiB (worker1: 1.2x less CPU than SocketsHttpHandler on a streamed answer); a larger read lends its own.
+/// per 256 KiB (worker1: 1.2x less CPU than SocketsHttpHandler on a streamed answer); a larger read lends its own. (C5) Of a body whose
+/// length nobody knows less is asked for until more comes (<see cref="Next"/>): it may stand open for hours with a read that waits.
 /// HttpClient's own buffering (GetByteArrayAsync and GetStringAsync call the stream's CopyToAsync, a buffered GetAsync
 /// the content's SerializeToStreamAsync) takes the rest in fill reads (HTTPASM_UPSTREAM_READ_FILL): one buffer of the
 /// body's length, at most <see cref="FillPiece"/>, answered once full or at the end - one hand-off per buffer, as
@@ -327,6 +328,9 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
 
     /// <summary>(C5) The body was given up with octets in the read-ahead buffer: whoever reads on all the same hears that, and not that the body is over.</summary>
     private bool _cut;
+
+    /// <summary>(C5) What the last read asked for - 0 before the first -, and what it brought: the next one's size goes by them (<see cref="Wanted"/>).</summary>
+    private int _asked, _came;
 
     /// <summary>A read is lent to the worker and not answered yet.</summary>
     private bool _reading;
@@ -393,15 +397,57 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
         var ahead = Interlocked.Exchange(ref _ahead, null);
         if (ahead is { Left: > 0 })
             return new(Serve(ahead, buffer.Span, hold));
-        if (buffer.Length < WorkersEngine.AheadSize)
-            return ReadAhead(ahead, buffer, hold, token);
+        var wanted = Wanted();
+        if (buffer.Length < wanted)
+            return ReadAhead(Sized(ahead, wanted), buffer, hold, token);
         if (ahead is not null)
-            PutBack(ahead);
+            Engine.ReturnAhead(ahead);                                  // (the reader's own is large enough)
         return Lend(buffer, hold, token);
     }
 
+    /// <summary>
+    /// (C5) How many octets the next read asks the worker for. A body of known length: all of it, up to <see cref="WorkersEngine.AheadSize"/>, for it is on its way. Any other's first read asks for <see cref="WorkersEngine.AheadFirst"/>, more than most
+    /// of those have, and each later one goes by what the last one brought (<see cref="Next"/>).
+    /// </summary>
+    /// <returns>The octets: <see cref="WorkersEngine.AheadIdle"/>, <see cref="WorkersEngine.AheadFirst"/> or <see cref="WorkersEngine.AheadSize"/>, or something between them where the reader's own buffers were used.</returns>
+    private int Wanted() => _length switch
+    {
+        null => _asked == 0 ? WorkersEngine.AheadFirst : Next(_asked, _came, WorkersEngine.AheadSize),
+        <= WorkersEngine.AheadIdle => WorkersEngine.AheadIdle,
+        <= WorkersEngine.AheadFirst => WorkersEngine.AheadFirst,
+        _ => WorkersEngine.AheadSize,
+    };
+
+    /// <summary>
+    /// (C5) What to ask for after a read of a body whose length nobody knows: four times as much where that one came back full, for there is more; and only <see cref="WorkersEngine.AheadIdle"/> where less than that came, for then the reader keeps up with
+    /// its server, and the next read may wait for hours, its buffer with it - an event stream, a gRPC call.
+    /// </summary>
+    /// <param name="asked">What that read asked for.</param>
+    /// <param name="came">What it brought.</param>
+    /// <param name="most">The most there is to ask for.</param>
+    /// <returns>The octets.</returns>
+    /// <remarks>Until 2026-12-25 each read asked for the most there is, 256 KiB, and HttpClient's own for 1 MiB. 400 answers without a length that waited for their server at the same time had .NET's heap at its end in a container of 512 MB, which gives
+    /// it three quarters of that; and it counts what was asked for, not what came.</remarks>
+    private static int Next(int asked, int came, int most) =>
+        came >= asked ? (int)Math.Min(asked * 4L, most) : came < WorkersEngine.AheadIdle ? WorkersEngine.AheadIdle : asked;
+
+    /// <summary>(C5) A read-ahead buffer with room for what the next read wants: the one the caller has where it is of that size, else that one goes back and another comes.</summary>
+    /// <param name="ahead">The caller's, with nothing left in it; null: it has none.</param>
+    /// <param name="wanted">The octets (<see cref="Wanted"/>).</param>
+    /// <returns>The buffer, the caller's.</returns>
+    private ReadAheadBuffer Sized(ReadAheadBuffer? ahead, int wanted)
+    {
+        if (ahead is not null)
+        {
+            if (WorkersEngine.AheadKind(wanted) == WorkersEngine.AheadKind(ahead.Whole.Length))
+                return ahead;
+            Engine.ReturnAhead(ahead);
+        }
+        return Engine.RentAhead(wanted);
+    }
+
     /// <summary>A small read with read-ahead: the read-ahead buffer is lent whole, then the read is answered from it.</summary>
-    /// <param name="ahead">(C5) The buffer, this read's now, with nothing left in it; null where the body has none, or somebody else has it.</param>
+    /// <param name="ahead">(C5) The buffer, this read's now, with nothing left in it.</param>
     /// <param name="buffer">The reader's buffer.</param>
     /// <param name="hold">The caller's hold, for the lent read (what is read ahead is this body's own, given up or not).</param>
     /// <param name="token">The read's token.</param>
@@ -410,9 +456,8 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
     /// <exception cref="ObjectDisposedException">The body was disposed meanwhile.</exception>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<int> ReadAhead(ReadAheadBuffer? ahead, Memory<byte> buffer, BodyHold hold, CancellationToken token)
+    private async ValueTask<int> ReadAhead(ReadAheadBuffer ahead, Memory<byte> buffer, BodyHold hold, CancellationToken token)
     {
-        ahead ??= Engine.RentAhead();
         try
         {
             ahead.Filled(await Lend(ahead.Whole, hold, token, own: true).ConfigureAwait(false));
@@ -505,6 +550,7 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
             Source.Reset();
             version = Source.Version;
             _reading = true;
+            _asked = buffer.Length;
             refused = Engine.ReadStream(Stream, (byte*)pin.Pointer, buffer.Length, flags);
             if (refused != 0)
                 _reading = false;
@@ -568,9 +614,10 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
         var ahead = Interlocked.Exchange(ref _ahead, null);
         if (ahead is { Left: > 0 })
             return Serve(ahead, buffer, hold);
-        if (buffer.Length < WorkersEngine.AheadSize)
+        var wanted = Wanted();
+        if (buffer.Length < wanted)
         {
-            ahead ??= Engine.RentAhead();
+            ahead = Sized(ahead, wanted);
             try
             {
                 ahead.Filled(LendBlocking(ahead.Whole.Span, hold, own: true));
@@ -583,7 +630,7 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
             return Serve(ahead, buffer, hold);
         }
         if (ahead is not null)
-            PutBack(ahead);
+            Engine.ReturnAhead(ahead);                                  // (the reader's own is large enough)
         return LendBlocking(buffer, hold, own: false);
     }
 
@@ -608,6 +655,7 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
                 Source.Reset();
                 version = Source.Version;
                 _reading = true;
+                _asked = buffer.Length;
                 refused = Engine.ReadStream(Stream, p, buffer.Length, 0);
                 if (refused != 0)
                     _reading = false;
@@ -625,7 +673,8 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
     /// <summary>
     /// Writes the rest of the body to a stream: what the read-ahead buffer holds first, then one pooled buffer lent again and again and written on. Into a buffer of HttpClient's
     /// (GetByteArrayAsync, GetStringAsync, a buffered GetAsync) or a plain <see cref="MemoryStream"/> by fill reads, each answered once full or at the body's end, of the body's length and at most
-    /// <see cref="FillPiece"/>: a 1 MiB answer is one hand-off from the worker. Into any other stream by reads that are answered with what came.
+    /// <see cref="FillPiece"/>: a 1 MiB answer is one hand-off from the worker. Into any other stream by reads that are answered with what came. (C5) Where nobody knows the length the buffer begins with <see cref="WorkersEngine.AheadFirst"/>, and
+    /// another one takes its place as more comes (<see cref="Next"/>).
     /// </summary>
     /// <remarks>Until 2026-12-24 every copy went by fill reads. A program that copied an event stream to a client of its own, or a slow download to a file, was given nothing until a megabyte had come or the
     /// answer ended; .NET's handler hands on what comes. Nobody sees the octets of a buffer before the last one came, so there the fewer hand-offs cost nothing.</remarks>
@@ -664,7 +713,7 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
         var type = destination.GetType();
         var buffers = type == typeof(MemoryStream) || type.DeclaringType == typeof(HttpContent);
         var most = buffers ? FillPiece : WorkersEngine.AheadSize;
-        var size = (int)Math.Clamp(_length ?? most, 1, most);
+        var size = (int)Math.Clamp(_length ?? WorkersEngine.AheadFirst, 1, most);
         var buffer = ArrayPool<byte>.Shared.Rent(size);
         try
         {
@@ -672,7 +721,16 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
             // The worker holds the buffer until its read is answered, and never after - the pool gets it back only once the
             // last read was answered.
             while ((n = await Lend(buffer.AsMemory(0, size), hold, token, buffers ? Native.ReadFill : 0, own: true).ConfigureAwait(false)) > 0)
+            {
                 await destination.WriteAsync(buffer.AsMemory(0, n), token).ConfigureAwait(false);
+                if (_length is null && !_ended && Next(size, n, most) is var next && next != size)
+                {
+                    // (The old one first, for the new one may find no memory; and the array that is given back below is the one that is there.)
+                    ArrayPool<byte>.Shared.Return(buffer);
+                    buffer = [];
+                    buffer = ArrayPool<byte>.Shared.Rent(size = next);
+                }
+            }
             hold.Ended();
             hold.Tell();
         }
@@ -714,6 +772,7 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
             throw Failure(_status, token);
         if (_status == 1)
             _ended = true;
+        _came = length;
         return length;
     }
 }
