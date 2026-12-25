@@ -2294,7 +2294,7 @@ extern ha_up_input_grow     ; (rdi = conn) -> eax 0, -EMSGSIZE or -ENOMEM: input
 extern ha_up_quiet          ; (rdi = conn, C_READ_PAUSED): stream_quiet - it waits for nothing, a hang-up told once
 extern ha_up_tls_layer      ; (rdi = conn, rsi = configuration, rdx = options) -> eax 0, -ENOMEM, -EINVAL: a TLS layer on top, its hello due
 extern ha_up_tls_shake      ; (rdi = conn) -> eax 0 the top layer's handshake ended, 1 it waits, 2 it failed: esi = error, edx = UF_*
-extern ha_up_wipe           ; (rdi = octets, or 0, rsi = count): zeroed; rdi kept; clobbers rax, rcx
+extern ha_up_wipe           ; (rdi = octets, never NULL, rsi = count): zeroed; rdi kept; clobbers rax, rcx
 extern ha_request_secret    ; (rdi = httpasm_request) -> eax UST_SECRET when it brings credentials of its caller's, or 0
 ; and pinned.asm's connections
 extern ha_up_assign         ; (rdi = conn, off every list, found open, rsi = usend): up_assign - it carries the request

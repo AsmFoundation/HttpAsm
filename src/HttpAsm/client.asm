@@ -1058,9 +1058,11 @@ httpasm_client_send:
     mov     esi, [rsp + S_REQUEST + httpasm_request.method_length]
     call    ha_method_lookup
     mov     [rsp + S_REQUEST + httpasm_request.method_id], ax
-    and     dword [rsp + S_REQUEST + httpasm_request.flags], HTTPASM_REQUEST_CLOSE | HTTPASM_REQUEST_EXPECT_CONTINUE
+    and     dword [rsp + S_REQUEST + httpasm_request.flags], HTTPASM_REQUEST_CLOSE | HTTPASM_REQUEST_EXPECT_CONTINUE | HTTPASM_REQUEST_CONTENT_LENGTH
     test    r14, r14
     jnz     .with_length
+    test    dword [rsp + S_REQUEST + httpasm_request.flags], HTTPASM_REQUEST_CONTENT_LENGTH
+    jnz     .with_length                    ; (M5's client, C5) content of no octets, or a method that the caller knows better
     cmp     eax, HTTPASM_METHOD_POST        ; methods that define content get Content-Length: 0
     je      .with_length                    ; (RFC9110-8.6-5#1); others send none (8.6-5#2)
     cmp     eax, HTTPASM_METHOD_PUT

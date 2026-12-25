@@ -80,7 +80,10 @@ typedef struct httpasm_request {
 } httpasm_request;
 
 #define HTTPASM_REQUEST_KEEP_ALIVE      0x0001  /* the connection persists after the response */
-#define HTTPASM_REQUEST_CONTENT_LENGTH  0x0002  /* content_length is the body's length */
+#define HTTPASM_REQUEST_CONTENT_LENGTH  0x0002  /* content_length is the body's length. (M5's client, C5) In a request that is sent -
+                                                   httpasm_client_send's, a post's - it says that there is content,
+                                                   if of no octets: "Content-Length: 0" goes with it whatever the method.
+                                                   The length itself is the call's own argument */
 #define HTTPASM_REQUEST_CHUNKED         0x0004  /* the body is chunked */
 #define HTTPASM_REQUEST_EXPECT_CONTINUE 0x0008  /* Expect: 100-continue (HTTP/1.1 and later) */
 #define HTTPASM_REQUEST_HOST            0x0010  /* a Host field was present */
@@ -9138,9 +9141,9 @@ int httpasm_client_open(httpasm_client *client, const httpasm_address *address, 
  * the cancel would wait to see begin. */
 int httpasm_client_cancel(httpasm_client *client);
 
-/* Sends a request (method, target, authority as Host, fields; flags HTTPASM_REQUEST_CLOSE or
- * _EXPECT_CONTINUE; the framing is the client's: Content-Length when there is a body or the
- * method defines one) and reads the final response whole: 1xx skipped, the body by its framing
+/* Sends a request (method, target, authority as Host, fields; flags HTTPASM_REQUEST_CLOSE,
+ * _EXPECT_CONTINUE or _CONTENT_LENGTH; the framing is the client's: Content-Length when there is a body, or
+ * the method defines one, or that last flag says so) and reads the final response whole: 1xx skipped, the body by its framing
  * (chunked decoded, trailers apart, or until the close). 0; -(HTTPASM_ERROR_RULE + the rule's
  * HTTPASM_ERROR_*) for a request the writer refuses (nothing sent) or an invalid response
  * (connection closed; a trailer section's rule too, and the limits of HTTPASM_CLIENT_FIELDS:
@@ -10683,7 +10686,7 @@ int httpasm_exchange_send(httpasm_exchange *exchange, httpasm_upstream *upstream
  * started, or stopped - or the worker in turn already ended: nothing posted, done never called); -(HTTPASM_ERROR_RULE + a rule) (the
  * writer refused the request: nothing posted, done never called); -ENOMEM.
  * (C2: the owner's pick of 2026-12-18, "The rest of C2") HTTPASM_REQUEST_EXPECT_CONTINUE in the request's flags -
- * the only flag kept besides HTTPASM_REQUEST_CLOSE - with content (a length above 0; for an upload, unknown or above
+ * kept as HTTPASM_REQUEST_CLOSE is, and (C5) _CONTENT_LENGTH, no other but _PIN - with content (a length above 0; for an upload, unknown or above
  * 0): the head leaves alone, with Expect: 100-continue, and the body follows once the server's 100 (Continue) came
  * or the upstream's expect_timeout_ms passed, as .NET's handler sends it. A final answer that comes first is the
  * request's answer: the body is never sent, and the connection closes after the answer (the server may still wait

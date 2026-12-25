@@ -603,6 +603,10 @@ public sealed class ClientTests
         Assert.Equal("POST /c  0", client.Send("POST", "/c").Text);           // a POST names its empty body
         Assert.Equal("PUT /p  0", client.Send("PUT", "/p").Text);             // so do PUT and PATCH (RFC9110-8.6-5#1)
         Assert.Equal("PATCH /q  0", client.Send("PATCH", "/q").Text);
+        Assert.Equal("DELETE /r  -", client.Send("DELETE", "/r").Text);         // no other does by itself (8.6-5#2),
+        Assert.Equal("DELETE /r  0", client.Send("DELETE", "/r", "", Abi.RequestContentLength).Text);   // but at its caller's word: there is content, of no octets
+        Assert.Equal("REPORT /s  0", client.Send("REPORT", "/s", "", Abi.RequestContentLength).Text);
+        Assert.Equal("REPORT /s xy 2", client.Send("REPORT", "/s", "xy", Abi.RequestContentLength).Text);
         Assert.Equal("POST /g line\r\n 6", client.Send("POST", "/g", "line\r\n").Text);   // a final CRLF counts in the length
         ClientResult head = client.Send("HEAD", "/d");
         Assert.Equal(200, head.Status);
