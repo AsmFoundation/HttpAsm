@@ -8,8 +8,8 @@ as it is.
 > **Its phases so far.** HTTP/1.1 in the clear and over TLS 1.3 or 1.2, HTTP/2, and HTTP/3 over https, for the requests
 > that ask for them (below), to IPv4 and IPv6 addresses and to names that resolve to one (a name's IPv4 address first when
 > it has both); response bodies streamed as the caller reads them and decompressed on the way, request bodies sent whole or
-> streamed as they are written, connections pooled per origin. Redirects, cookies, credentials and proxies come next; a
-> request that needs one is refused with an exception naming what is missing, never served some other way. Linux x64
+> streamed as they are written, connections pooled per origin, a server that asks who is there answered. Redirects, cookies and
+> proxies come next; a request that needs one is refused with an exception naming what is missing, never served some other way. Linux x64
 > only: elsewhere the first request throws `PlatformNotSupportedException`, and building the handler still works
 > everywhere.
 
@@ -237,9 +237,76 @@ Set or left alone, and each on purpose:
   `HttpRequestException`, as .NET's handler fails it; so does a content that throws, its exception inside.
 - **`Expect: 100-continue`** (`request.Headers.ExpectContinue = true`): under `Workers` the head goes first and the
   body once the server's 100 came or `Expect100ContinueTimeout` passed, as .NET's handler sends it - and a content
-  that writes itself is serialized only then. A server that answers first (a 401, a 413) gets no body, and the
-  content is never serialized: the answer is the response, and the connection closes after it. `Blocking` sends
-  no expectation: its bodies go with their heads.
+  that writes itself is serialized only then. A server that answers first (a 413, say) gets no body, and the
+  content is never serialized: the answer is the response, and the connection closes after it. After a 401 that the
+  handler has [credentials](#credentials) for, the request goes again, and its content with it; only a server that asks by
+  NTLM or Negotiate is sent it each time, for its connection has to go on. `Blocking` sends no expectation: its bodies go with
+  their heads.
+
+## Credentials
+
+A server that asks who is there (401) is answered once the handler has `Credentials`; without any, the 401 is the response. A
+`CredentialCache` says what is for which server, and by which scheme:
+
+```csharp
+var options = new HttpAsmClientOptions
+{
+    Credentials = new CredentialCache
+    {
+        { new Uri("https://reports.example.com/"), "Digest", new NetworkCredential("ada", password) },
+        { new Uri("https://intranet.example.com/"), "Negotiate", CredentialCache.DefaultNetworkCredentials },
+    },
+    PreAuthenticate = true,
+};
+using var client = new HttpClient(new HttpAsmHandler(options));
+```
+
+Of the schemes that a server offers, the strongest that you have something for is answered, in .NET's order:
+
+| Scheme | What the server is told | What it is good for |
+|---|---|---|
+| `Negotiate` | a Kerberos ticket, or NTLM's messages | the requests over one connection, HTTP/1.1 alone |
+| `NTLM` | that you know the password, in three messages | the same |
+| `Digest` | a hash of the password, the request and a number that the server chose: MD5, SHA-256 or SHA-512/256 | one request |
+| `Basic` | the name and the password, readable for whoever sees the request | one request |
+
+- **A 401 that comes again after the answer is the response:** the server does not want these. An `ICredentials` of your own is
+  asked for one scheme after the other, the strongest first, until it has something.
+- **`PreAuthenticate` saves the refusals.** With Basic and Digest each request is refused once and sent again, unless the handler may
+  send what a place took before. Basic's then go with every request in and below the folder of the path that took them, Digest's
+  with every request to the space that the server named, or to its whole origin where it named none.
+- **NTLM and Negotiate prove who is at the other end of a connection.** The handler keeps one for the messages, and over TLS binds
+  them to the server's certificate; from then on that connection is the user's, and the requests over it need no word about
+  credentials. The messages are .NET's (`NegotiateAuthentication`). Kerberos takes the machine's GSS-API library, and a password
+  or the ticket that `kinit` left (`CredentialCache.DefaultNetworkCredentials`). NTLM takes the package `gss-ntlmssp`, or .NET's own,
+  which the switch `System.Net.Security.UseManagedNtlm` turns on.
+- **Over HTTP/2 and HTTP/3,** where a connection carries many requests at once, those two do not exist. A server that offers Digest
+  or Basic beside them is answered with that. One that offers nothing else is asked again over HTTP/1.1, if the request's version
+  policy allows it (`RequestVersionOrLower`).
+- **Your request stays yours.** `response.RequestMessage` shows the fields that you wrote, never the credentials that the handler
+  sent. An `Authorization` field of your own goes as it is; after a 401 the handler's goes in its place.
+- **The content goes again** with each repeat, whole. One that can be read only once - a `StreamContent` over a network stream -
+  fails there with an `HttpRequestException`. Two things help: `PreAuthenticate`, once a request without content was let in; and, with
+  Basic and Digest over `Workers`, `ExpectContinue`, for the server then refuses the head alone and the content goes once.
+- **After a redirect** only a `CredentialCache` is asked. A `NetworkCredential` by itself names no place, and is not sent to wherever
+  a server points.
+
+### Where the answer to a 401 differs from .NET's handler
+
+| | `SocketsHttpHandler` (.NET 10) | `HttpAsmHandler`, and why | For the other way |
+|---|---|---|---|
+| The credentials that the handler sent | stay in `RequestMessage.Headers` | are never there: a log of a request shows no password | - |
+| `PreAuthenticate` with Digest | each request is refused first | a session goes on, counting in the server's number: a round trip less | leave it off |
+| `PreAuthenticate`, and an `Authorization` of the request's own | is overwritten | goes; the handler's only after a 401 | no field of your own |
+| The paths that get Basic's unasked | begin with the same letters: what `/some/page` took goes to `/something` and to `/SOME/` too | lie in or below the folder, as RFC 7617 has it: the neighbour may be somebody else's | - |
+| What you took out of the `CredentialCache` | is sent until a server refuses it | is sent no more | - |
+| Several Digest challenges in one answer | the first is answered | the strongest is | - |
+| A Digest challenge that nobody can answer, before a Basic one | the 401 is the response | Basic is answered | - |
+| A name with a colon, by Basic | is sent, and the server reads another name | is not: the 401 is the response | no colon |
+| Names and passwords where the server asks for UTF-8 | go as they were typed | go in Unicode's form C (RFC 7617): é is one letter, whatever keyboard made it | - |
+| Digest over the content (`auth-int`) | covers the content read as text, which is wrong for anything else | covers the octets that are sent | - |
+| NTLM or Negotiate offered over HTTP/2 or HTTP/3 | the 401 is the response, whatever else is offered | see above | - |
+| A server that closes its connection in the middle of NTLM or Negotiate | the last message goes out all the same, and fails with some other error | `HttpRequestException` that says so (`UserAuthenticationError`) | - |
 
 ## The options
 
@@ -264,6 +331,8 @@ Set or left alone, and each on purpose:
 | `KeepAlivePingTimeout` | 20 seconds | `KeepAlivePingTimeout` |
 | `KeepAlivePingPolicy` | `Always` | `KeepAlivePingPolicy` |
 | `Decompression` | gzip, deflate, br and zstd, by the handler's own rule ([Content codings](#content-codings)) | `AutomaticDecompression` (`None`) |
+| `Credentials` | none: a 401 is the response ([Credentials](#credentials)) | `Credentials` |
+| `PreAuthenticate` | false: Basic and Digest wait to be asked, each time | `PreAuthenticate` (Basic alone) |
 
 The handler copies the options when it is built: changing them afterwards changes no handler.
 
@@ -326,6 +395,11 @@ A response's stream throws the `HttpIOException` itself, with the same kind.
 - **`EnableEarlyData` lets a stranger repeat a GET.** Whoever watches the network can record a connection's first packets and send them to the
   server again, which may answer the request twice, or later than it was meant. Turn it on only for origins where a repeated GET changes
   nothing that matters.
+- **A `NetworkCredential` given to `Credentials` by itself is for every server that asks,** and a server that asks for Basic is told
+  the password. A `CredentialCache` names the place and the scheme.
+- **Basic over `http` is a password in the clear,** and the handler sends it there as over `https`, as .NET's does.
+- **One handler, one user.** A connection that NTLM or Negotiate opened speaks for its user, and any later request of the handler's
+  may go over it. In an application that asks in the name of many users, give each a handler.
 - **An `Accept-Encoding` of your own turns decoding off** while `Decompression` is left alone. A
   `DefaultRequestHeaders.AcceptEncoding` that a program had for another handler brings compressed octets: take it out, or
   set `Decompression`.

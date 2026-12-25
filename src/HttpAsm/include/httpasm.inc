@@ -809,6 +809,7 @@ extern httpasm_upstream_alternative ; int (upstream, member, httpasm_alt_svc *, 
 extern httpasm_upstream_network_changed ; void (upstream): (C4c) alternatives that do not persist, and every failure, forgotten
 extern httpasm_upstream_tunnel_authorize ; int (server, uint64_t tunnel, value, length): (C5) on_tunnel's answer, from any thread
 extern httpasm_upstream_unpin       ; int (server, uint64_t connection): (C5) a pinned connection back to its pool, from any thread
+extern httpasm_upstream_unpin_close ; int (server, uint64_t connection): (C5) a pinned connection closed instead, from any thread
 extern httpasm_upstream_end_point   ; int (httpasm_client_response *answer, uint8_t out[64]): (C5) what binds a token to its TLS; 0: nothing
 extern httpasm_exchange_send        ; int (exchange, upstream, request, body, length, done, context)
 extern httpasm_upstream_post        ; int (server, upstream, request, body, length, done, context): from any thread (M5's client)

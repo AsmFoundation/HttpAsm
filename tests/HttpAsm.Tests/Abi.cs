@@ -1184,8 +1184,8 @@ internal static class Abi
     /// which an attacker may replay - the handler's to refuse (425) or act on.</summary>
     public const uint RequestEarlyData = 0x0100;
 
-    /// <summary>HTTPASM_REQUEST_PIN (M5's client, C5): a post whose answer, when it is a challenge of NTLM's or Negotiate's, pins its
-    /// connection.</summary>
+    /// <summary>HTTPASM_REQUEST_PIN (M5's client, C5): a post whose answer, when it is a challenge of NTLM's or Negotiate's or has the server's last
+    /// word in one, pins its connection.</summary>
     public const uint RequestPin = 0x0400;
 
     /// <summary>HTTPASM_REQUEST_ABSOLUTE (M5's client, C5): the request writer names the target whole, for an HTTP proxy.</summary>

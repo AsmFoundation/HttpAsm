@@ -1572,12 +1572,13 @@ struc uanswer
     .octets:                    ; the value: a secret (ha_tunnel_answer_free wipes it)
 endstruc
 UANSWER_WORKER      equ 24      ; a number's lowest bits: the index of the worker that asked
-; (C5) An unpin on its way to the worker (httpasm_upstream_unpin): a record on the posts' stack too, told by its mark. Its number is made
-; as a question's is, with the top bit set: a question's never has it, so neither is ever taken for the other (pinned.asm).
+; (C5) An unpin on its way to the worker (httpasm_upstream_unpin, _unpin_close): a record on the posts' stack too, told by its mark. Its number is
+; made as a question's is, with the top bit set: a question's never has it, so neither is ever taken for the other (pinned.asm).
 struc unpin
     .next:              resq 1
     .number:            resq 1
     .mark:              resq 1  ; HA_POST_UNPIN
+    .close:             resq 1  ; 1: the connection closes; 0: it goes back to its pool
 endstruc
 UNPIN_TOP           equ 63      ; that bit
 ; (C4e) One member's keeping place, every worker's: TLS sessions and address tokens, each used once, the newest first. All are of the
@@ -2111,7 +2112,7 @@ UST_RELAYED         equ 131072  ; (C4e) it carries Early-Data (an intermediary's
 UST_SECRET          equ 262144  ; (C5) a secret is in its head (.bytes, .head): a proxy's credentials (ha_tunnel_line), or the caller's
                                 ; own (ha_request_secret). HA_FREE_OCTETS wipes it, and whoever writes that head anew for HTTP/2 or HTTP/3
                                 ; wipes that (uh2.secret, uh3s.secret). Set before the record is known to another thread; gone with the wipe
-UST_PIN             equ 524288  ; (C5) HTTPASM_REQUEST_PIN: a session challenge that answers it pins its connection (pinned.asm)
+UST_PIN             equ 524288  ; (C5) HTTPASM_REQUEST_PIN: a session challenge, or a server's last word, that answers it pins its connection (pinned.asm)
 UST_PIN_SHIFT       equ 9       ; from the request's flag
     times -(HTTPASM_REQUEST_PIN << UST_PIN_SHIFT != UST_PIN) db 0   ; (an assembly-time check: emits nothing)
 ; HA_FREE_OCTETS record: (C5) a request's octets (usend.bytes) go, wiped before where a secret is among them - every free of theirs is this

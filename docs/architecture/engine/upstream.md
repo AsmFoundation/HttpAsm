@@ -103,8 +103,10 @@ request asks for it with `HTTPASM_REQUEST_PIN`:
    a number. Once the answer is whole the connection waits, in the worker's care and on no list that a request is placed from.
 2. **The next message names that number,** and goes over that connection or over none. It never goes elsewhere, for a second token means nothing to a
    connection that did not see the first. A connection that is gone is an error of its own, and nothing was sent.
-3. **Any other answer pins nothing,** and the connection goes back to its pool. So it does when the caller gives it back
-   (`httpasm_upstream_unpin`), having no answer to the challenge.
+3. **The server's last word pins too:** a token of one of the two schemes under any other status. With it the server proves who it is, as Kerberos has it, and
+   nobody else's request may go over the connection before its caller has judged that. The caller gives the connection back (`httpasm_upstream_unpin`), or, when
+   the proof is wrong, closes it (`httpasm_upstream_unpin_close`).
+4. **Any other answer pins nothing,** and the connection goes back to its pool. So it does when the caller gives it back, having no answer to a challenge.
 
 The number is the worker's place and a count that never comes twice, so one that is over names nothing, rather than some later connection. There is no
 handle to free. A caller that forgets has forgotten a number: the wait ends by itself when the server closes, when the worker stops, when the

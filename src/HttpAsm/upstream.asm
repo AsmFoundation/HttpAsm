@@ -6274,13 +6274,6 @@ up_fail:
     mov     r14, [rbx + UPX + upx.send]
     mov     r15, [rbx + UPX + upx.pool]
     mov     qword [rbx + UPX + upx.send], 0
-    cmp     r13d, UF_NONE
-    je      .closing
-    test    r14, r14
-    jz      .kind
-    cmp     qword [r14 + usend.pin], 0
-    jne     .named
-.kind:
     cmp     r13d, UF_DIAL
     jne     .closing
     DIAL_ERROR r12d
@@ -6302,6 +6295,8 @@ up_fail:
     jz      .out
     test    r13d, r13d
     jz      .give_up
+    cmp     qword [r14 + usend.pin], 0
+    jne     .named
     inc     dword [r14 + usend.attempts]    ; a retry: up_dispatch judges its window
     mov     [r14 + usend.error], r12d       ; (the failure it reports if the window closed)
     mov     rdi, r15
@@ -6314,11 +6309,10 @@ up_fail:
     call    up_fail_request
     jmp     .out
 .named:
-    xor     r13d, r13d                      ; UF_NONE
-    cmp     qword [rbx + UPX + upx.written], 0
-    jne     .closing
+    cmp     qword [rbx + UPX + upx.written], 0  ; (a closed connection's memory stays to the turn's end)
+    jne     .give_up
     mov     r12d, -ENOTCONN
-    jmp     .closing
+    jmp     .give_up
 .out:
     pop     r15
     pop     r14

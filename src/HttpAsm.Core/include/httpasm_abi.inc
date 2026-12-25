@@ -70,8 +70,8 @@ HTTPASM_REQUEST_EARLY_DATA      equ 0x0100  ; (HTTPS, M2 step 5) the request's h
                                             ; data: replayable (RFC 8470: 425 unless harmless twice)
 HTTPASM_REQUEST_PUSHED          equ 0x0200  ; (M4 step 8) a request the server promised itself (server push:
                                             ; httpasm_exchange_push) - its exchange answers a PUSH_PROMISE
-HTTPASM_REQUEST_PIN             equ 0x0400  ; (M5's client, C5) an upstream's request: a session challenge that answers it pins its
-                                            ; connection to the caller
+HTTPASM_REQUEST_PIN             equ 0x0400  ; (M5's client, C5) an upstream's request: a session challenge that answers it, or the
+                                            ; server's last word, pins its connection to the caller
 HTTPASM_REQUEST_ABSOLUTE        equ 0x0800  ; (M5's client, C5) httpasm_h1_write_request: the target as an http URI, for an HTTP
                                             ; proxy (RFC 9112 3.2.2)
 

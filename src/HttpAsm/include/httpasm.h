@@ -98,7 +98,8 @@ typedef struct httpasm_request {
  * view alone. */
 #define HTTPASM_REQUEST_PUSHED          0x0200
 /* (M5's client, C5) For a post to an upstream alone, which no parser sets: when its answer is a challenge of NTLM or
- * Negotiate, the connection is pinned, for the request that answers it ("Pinned connections"). */
+ * Negotiate, or has the server's last word in one, the connection is pinned, for the request that answers it, or until
+ * the caller has judged it ("Pinned connections"). */
 #define HTTPASM_REQUEST_PIN             0x0400
 /* (M5's client, C5) For httpasm_h1_write_request alone, which no parser sets: the request goes to an HTTP
  * proxy, whose request-line names the whole URI (RFC 9112 3.2.2). A target in origin-form is written behind
@@ -332,7 +333,7 @@ typedef struct httpasm_response_head {
     uint16_t reserved1;
     uint64_t connection;            /* (M5's client, C5) an upstream's answer to a request with HTTPASM_REQUEST_PIN: the
                                        connection it came over, pinned: it waits, once this answer is whole, for the
-                                       request that names it ("Pinned connections"). 0: none waits. For on_tunnel: the
+                                       request that names it, or an unpin ("Pinned connections"). 0: none waits. For on_tunnel: the
                                        number of the question whose CONNECT it answers */
     uint64_t library;               /* (C5) the library's own (httpasm_upstream_end_point) */
 } httpasm_response_head;
@@ -10558,8 +10559,14 @@ void httpasm_upstream_network_changed(httpasm_upstream *upstream);
  *      one more challenge. It goes over that connection, or over none: done() hears -ENOTCONN when the connection is
  *      gone, -EBUSY when the answer that named it is not whole yet, and nothing was sent. It never goes elsewhere, for a
  *      second token means nothing to a connection that did not see the first.
- *   4. Any other answer pins nothing: its connection goes back to its pool, as ever. Who has no answer to a challenge
- *      gives the connection back with httpasm_upstream_unpin.
+ *   4. The server's last word pins too: an answer with a token of one of the two in its WWW-Authenticate or its
+ *      Proxy-Authenticate, whatever its status. With it the server proves that it is who it says (Kerberos' mutual
+ *      authentication), and nobody else's request goes over the connection before that was judged. So whoever gets a number
+ *      has to let go of it. The proof is right, or there is no answer to a challenge: httpasm_upstream_unpin gives
+ *      the connection back. The proof is wrong, or the conversation breaks off in its middle: httpasm_upstream_unpin_close
+ *      closes it. Both from the head on, inside the callback too.
+ *   5. Any other answer pins nothing, one that only offers the two schemes under another status either: its connection
+ *      goes back to its pool, as ever.
  *
  * The head's connection is 0, and the next message goes wherever a request goes, when the answer closes its connection,
  * when the request asked for that (HTTPASM_REQUEST_CLOSE), over HTTP/2 and HTTP/3, and while the server stops. A
@@ -10568,7 +10575,8 @@ void httpasm_upstream_network_changed(httpasm_upstream *upstream);
  * worker's next turn after the upstream's last owner released it, and after response_timeout_ms or two minutes, whichever
  * is less; lifetime_ms does not end it.
  * A request that expects 100 (Continue) and hears such a challenge instead sends its content all the same, whatever its
- * length, for the connection to live on; after any other final answer the content stays, and the connection closes.
+ * length, for the connection to live on; after any other final answer, a last word too, the content stays, and the
+ * connection closes.
  *
  * Footgun: a connection that was authenticated speaks for its user with every later request, and it goes back to a pool
  * that all the upstream's requests share. So they must all be that user's. Where they are not, send the last message
@@ -10580,6 +10588,13 @@ void httpasm_upstream_network_changed(httpasm_upstream *upstream);
  * connections closed); -ENOMEM (the connection closes when its wait ends). Footgun: the server must outlive the call, as
  * for a post. */
 int httpasm_upstream_unpin(httpasm_server *server, uint64_t connection);
+
+/* Closes a pinned connection instead, from any thread: at once where it waits, when that is whole where its answer is still on
+ * its way - its reader hears nothing of it. For a server whose last word does not prove who it is, and for a
+ * conversation that nobody goes on with: given back, the connection would be the next request's, which would take that
+ * server's word for granted, or be a stranger among somebody's messages. Whoever waits for room has its place. Returns
+ * and footgun: as httpasm_upstream_unpin. */
+int httpasm_upstream_unpin_close(httpasm_server *server, uint64_t connection);
 
 /* What binds a token to the TLS connection an answer came over (httpasm_tls_server_end_point, of the certificate its
  * server showed), inside the callback that brought it: done() or head() for a request with HTTPASM_REQUEST_PIN, pinned

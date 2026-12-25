@@ -434,14 +434,6 @@ internal sealed class WorkersEngine : IClientEngine
     }
 
     /// <summary>
-    /// (C5) The contents that still write themselves though their request has its answer: a server may answer over HTTP/2 or HTTP/3 before it has read all of an upload, and the answer does not wait for the content (<see cref="SendUploadAsync"/>). A
-    /// repeat with credentials, or a redirect, would then have one content write itself twice at once, a stream's octets shared out between the two; so the next sending waits here for the one before.
-    /// </summary>
-    /// <remarks>Weak: neither a content nor its task is kept alive by it. A content whose writing never ends - it waits for something of its own that never comes - holds its next sending until that one's token is cancelled, as it holds the first
-    /// one in .NET's handler.</remarks>
-    private static readonly ConditionalWeakTable<HttpContent, Task> s_writing = new();
-
-    /// <summary>
     /// (C2: the owner's pick of 2026-12-18, "The rest of C2": streamed uploads) Sends a request whose content streams
     /// as it writes itself: the content's own serialization writes into an <see cref="UploadBody"/>, which posts the
     /// request when it must stream - its first piece full, or a flush (httpasm_upstream_post_upload: framed by the
@@ -466,20 +458,22 @@ internal sealed class WorkersEngine : IClientEngine
     /// registration is gone), the upload's (until its writer ended and every piece it lent came back: on_sent names
     /// the context until then), and a streamed answer's (until its final status). The writer is never awaited after
     /// the answer: a content stuck in its own code cannot hold the response back - its failure is observed, and its
-    /// later writes refused, once the request ended.
+    /// later writes refused, once the request ended. (C5) Only the same content sent once more, as a redirect or a challenge
+    /// asks, waits for it: <see cref="s_writing"/>.
     /// </remarks>
     private async Task<HttpResponseMessage> SendUploadAsync(HttpRequestMessage request, Origin origin, RequestHop? hop, HttpContent content,
         CancellationToken cancellationToken)
     {
+        // (C5) The same content once more: its last sending may still be in the program's stream (s_writing). However that one ended,
+        // it is over; what it threw was observed there.
+        if (s_writing.TryGetValue(content, out var last) && !last.IsCompleted)
+        {
+            await last.WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            cancellationToken.ThrowIfCancellationRequested();
+        }
         // The fast refusal; a disposal after it reaches the upload's post (PostUploadNow, PostWholeNow), which refuses too.
         if (Volatile.Read(ref _disposed) != 0)
             throw new ObjectDisposedException(nameof(HttpAsmHandler));
-        if (s_writing.TryGetValue(content, out var before) && !before.IsCompleted)
-        {
-            // How it ended is told already, to whoever sent it; the token alone ends this wait with an exception.
-            await before.WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            cancellationToken.ThrowIfCancellationRequested();
-        }
         var declared = content.Headers.ContentLength;
         var pending = new Pending(this, request, origin, hop, cancellationToken);
         var handle = GCHandle.Alloc(pending);
@@ -512,13 +506,23 @@ internal sealed class WorkersEngine : IClientEngine
             // The writer's failure, if any, is observed whenever it comes - never awaited here (see the remarks).
             _ = writing.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
                 TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-            // (C5) But whoever sends this content again waits for it.
             if (!writing.IsCompleted)
-                s_writing.AddOrUpdate(content, writing);
+                s_writing.AddOrUpdate(content, writing);        // (before the caller has the answer, and with it a reason to send this content again)
             pending.Sent();
         }
         return await SendUploadAsync(request, origin with { Kind = ProtocolKind.Http11 }, hop, content, cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// (C5) The contents whose request had its answer, or its failure, while they were still writing themselves, each with that writing's end. Over HTTP/2 and HTTP/3 an answer may come before the content's end. It
+    /// ends the upload, but not the content's own code, which runs until its next write is refused: in a read of the program's stream, say. Sent once more meanwhile, as a redirect (307, 308) and a
+    /// challenge ask, the content would read that stream from two places at once, and the server get a mix of both (HttpClientRedirectTests.ReadsAContentFromOnePlaceAtATime found the two there on 2026-12-24).
+    /// </summary>
+    /// <remarks>
+    /// .NET's handler waits for the end of its own contents before it hands any answer over, and for a program's own type not at all; here the answer never waits, and the second sending always does, as long
+    /// as the caller's token allows. Weak: an entry goes with its content. Nearly every content has ended when its answer comes, and has none.
+    /// </remarks>
+    private static readonly ConditionalWeakTable<HttpContent, Task> s_writing = new();
 
     /// <summary>Posts a request to a worker and waits for its head() (done()'s place in a streamed post).</summary>
     /// <param name="request">The request.</param>
@@ -1550,5 +1554,8 @@ internal sealed class WorkersEngine : IClientEngine
 
         /// <inheritdoc/>
         protected override void GiveBack() => engine.Unpin(number);
+
+        /// <inheritdoc/>
+        protected override void Drop() => engine.Unpin(number);
     }
 }

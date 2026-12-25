@@ -25,8 +25,8 @@ namespace HttpAsm.Net.Http;
 /// reads them. A request that HTTP/3 or a lower version may carry finds out which from the first: both are dialled, and
 /// the one that opens first answers (the owner's pick of 2026-12-22).
 /// (C5) An answer's content codings are undone: gzip, deflate, Brotli and Zstandard
-/// (<see cref="HttpAsmClientOptions.Decompression"/>).
-/// Everything else - redirects, cookies, credentials, proxies - comes with the later phases and is refused
+/// (<see cref="HttpAsmClientOptions.Decompression"/>). A server that asks who is there is answered (<see cref="HttpAsmClientOptions.Credentials"/>).
+/// Everything else - redirects, cookies, proxies - comes with the later phases and is refused
 /// until then with an exception naming the phase, never served some other way (the owner's rule for the server, kept
 /// for the client).
 /// </para>
@@ -58,6 +58,9 @@ public sealed class HttpAsmHandler : HttpMessageHandler
 
     /// <summary>(C5) The outermost stage a request goes through, made with the engine; null until then.</summary>
     private HttpMessageHandlerStage? _stages;
+
+    /// <summary>(C5) The credentials' stage, which keeps what is as good as a password; null without credentials.</summary>
+    private AuthenticationHandler? _authentication;
 
     /// <summary>Guards the engine's creation and <see cref="_disposed"/>.</summary>
     private readonly Lock _gate = new();
@@ -204,7 +207,7 @@ public sealed class HttpAsmHandler : HttpMessageHandler
             HttpMessageHandlerStage stages = connection;
             // -- credentials: around the connection, so that each hop of a redirect is challenged and answered on its own
             if (_options.Credentials is { } credentials)
-                stages = new AuthenticationHandler(connection, credentials, _options.PreAuthenticate);
+                stages = _authentication = new AuthenticationHandler(connection, credentials, _options.PreAuthenticate);
 
             // -- redirects: around the credentials
 
@@ -224,14 +227,16 @@ public sealed class HttpAsmHandler : HttpMessageHandler
         if (disposing)
         {
             IClientEngine? engine;
+            AuthenticationHandler? authentication;
             lock (_gate)
             {
                 if (_disposed)
                     return;
                 _disposed = true;
-                engine = _engine;
+                (engine, authentication) = (_engine, _authentication);
             }
             engine?.Dispose();
+            authentication?.Dispose();
         }
         base.Dispose(disposing);
     }

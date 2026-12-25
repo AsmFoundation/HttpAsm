@@ -60,8 +60,10 @@ A search finds only what it looks for, and a secret can stay behind in another f
 between two blocks, is worth as much as the password it came from. So `tests/native/residue` runs each function of
 [HTTP's Basic and Digest](../architecture/http/authentication.md) twice, with two passwords of one length at one address, on
 one painted stretch of stack and from the same registers. Whatever differs afterwards, in any octet of the stack or in any
-register, was made of the password. Nothing may differ but the response itself, which goes over the network. Two controls,
-one that forgets its frame and one that forgets a vector register, must be seen first.
+register, was made of the password. Nothing may differ but the response itself, which goes over the network. The writers of a request's
+head, for HTTP/1.1, HTTP/2 and HTTP/3, run the same way with two `Authorization` fields: nothing may differ on their stack, nor in what an encoder remembers for
+the requests to come, for these fields never enter a table (RFC 7541 7.1.3, RFC 9204 7.1.3), not even as a hash. Three controls must be seen first:
+a function that forgets its frame, one that forgets a vector register, and an encoder that remembers a field that is no credential's.
 
 What the clients keep on the heap is checked whole. `tests/native/leftovers` gives the upstream client a proxy's credentials in every way there is - for
 CONNECT, for SOCKS, in requests to a proxy that reads them, from a callback - and then searches everything the process can read and write, freed blocks and

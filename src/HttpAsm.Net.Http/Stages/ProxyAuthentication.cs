@@ -7,29 +7,36 @@ namespace HttpAsm.Net.Http.Stages;
 /// that what the proxy took once need not be found out again. <see cref="HttpConnectionHandler"/> asks it, for it knows which proxy a request
 /// goes through; how a challenge is read and answered is one thing for proxies and origins, <c>AuthenticationHelper</c>'s.
 /// </summary>
-/// <param name="proxy">The proxy's URI: what its credentials are looked up by, never the origin's.</param>
-/// <param name="credentials">The proxy's credentials: <see cref="IWebProxy.Credentials"/>, or the options' for the system's proxy.</param>
 /// <remarks>
 /// <para>
 /// A proxy asks in two places. One that reads the requests (an http origin) answers a request with 407, an answer as any other:
 /// <see cref="SendAsync"/>. One that is asked for a tunnel (an https origin) refuses the CONNECT, which no request ever sees, for the engine
 /// dials by itself and for several requests at once: <see cref="AnswerTunnelAsync"/>.
 /// </para>
-/// <para>
-/// The seam between two parts of C5, written before either: it answers nothing yet - a 407 goes to the caller and a refused tunnel stays
-/// refused, as for a proxy without credentials.
-/// </para>
 /// </remarks>
-internal sealed class ProxyAuthentication(Uri proxy, ICredentials credentials)
+internal sealed class ProxyAuthentication
 {
+    /// <summary>What the proxy took last, for every request and every CONNECT after it: whatever goes through a proxy is one space.</summary>
+    private readonly PreAuthCredentialCache _kept;
+
+    /// <summary>The CONNECTs' credentials.</summary>
+    private readonly TunnelAuthentication _tunnels;
+
+    /// <summary>A proxy's, for as long as the handler lives.</summary>
+    /// <param name="proxy">The proxy's URI: what its credentials are looked up by, never the origin's.</param>
+    /// <param name="credentials">The proxy's credentials: <see cref="IWebProxy.Credentials"/>, or the options' for the system's proxy.</param>
+    internal ProxyAuthentication(Uri proxy, ICredentials credentials)
+    {
+        (Proxy, Credentials) = (proxy, credentials);
+        _kept = new PreAuthCredentialCache(credentials, proxy);
+        _tunnels = new TunnelAuthentication(proxy, credentials, _kept);
+    }
+
     /// <summary>The proxy's URI.</summary>
-    internal Uri Proxy { get; } = proxy;
+    internal Uri Proxy { get; }
 
     /// <summary>Its credentials.</summary>
-    internal ICredentials Credentials { get; } = credentials;
-
-    /// <summary>What the proxy took last, for every request and every CONNECT after it: whatever goes through a proxy is one space.</summary>
-    private readonly PreAuthCredentialCache _kept = new(credentials, proxy: true);
+    internal ICredentials Credentials { get; }
 
     /// <summary>Sends a request through a proxy that reads it, and answers the proxy's 407 where the credentials can: .NET's
     /// SendWithProxyAuthAsync.</summary>
@@ -55,9 +62,10 @@ internal sealed class ProxyAuthentication(Uri proxy, ICredentials credentials)
     /// For a dial's first CONNECT (<see cref="TunnelQuestion.Refused"/> 0) it answers at once and from what it knows, asking no
     /// <see cref="ICredentials"/>, so the engine's own thread may call it. After a refusal it may take its time - a program's
     /// credentials may ask a person, Kerberos a server -: call it from the pool. The dial's window runs on meanwhile
-    /// (<see cref="HttpAsmClientOptions.ConnectTimeout"/>).
+    /// (<see cref="HttpAsmClientOptions.ConnectTimeout"/>). Every question must come here, though its dial may be over by then: what is kept for the dial is let go by it. What the program's
+    /// <see cref="ICredentials"/> throws comes out of the task.
     /// </remarks>
-    internal ValueTask<byte[]?> AnswerTunnelAsync(TunnelQuestion question, CancellationToken cancellationToken) => new((byte[]?)null);
+    internal ValueTask<byte[]?> AnswerTunnelAsync(TunnelQuestion question, CancellationToken cancellationToken) => _tunnels.AnswerAsync(question, cancellationToken);
 
     /// <summary>The way of a dial that asked (<see cref="AnswerTunnelAsync"/>) is over: its tunnel is open, or there will be none. Said once for each such dial, whatever
     /// ended it, so what was kept by its last question's number is let go here.</summary>
@@ -65,7 +73,7 @@ internal sealed class ProxyAuthentication(Uri proxy, ICredentials credentials)
     /// <returns>Whether the tunnel may be used. False where the proxy's last word does not prove what its scheme says it proves: Negotiate's last message, which .NET's handler checks
     /// too, and drops the connection. Without meaning where there is no tunnel (<see cref="TunnelEnd.Status"/> 0).</returns>
     /// <remarks>Called on the engine's own thread, which waits: it computes, and asks nobody.</remarks>
-    internal bool TunnelOver(TunnelEnd end) => true;
+    internal bool TunnelOver(TunnelEnd end) => _tunnels.Over(end);
 }
 
 /// <summary>

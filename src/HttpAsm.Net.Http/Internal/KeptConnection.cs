@@ -35,6 +35,19 @@ internal abstract class KeptConnection(Origin origin)
             GiveBack();
     }
 
+    /// <summary>
+    /// Closes the connection instead: its server waits on it for a message that nobody will send, or failed to prove who it is. Given back, it would be the next request's, a stranger in the middle of a conversation, or one that takes the
+    /// server's word for granted. After <see cref="Take"/>, or a second time, it does nothing.
+    /// </summary>
+    internal void Close()
+    {
+        if (Take())
+            Drop();
+    }
+
+    /// <summary>The engine's part of <see cref="Close"/>, under the same rules as <see cref="GiveBack"/>. An answer that still comes over the connection comes to its end first: the program may be reading it.</summary>
+    protected abstract void Drop();
+
     /// <summary>The engine's part of <see cref="Release"/>, called once at most. It may come after the engine was disposed, and must not throw then: the connection is closed already, or closes here.</summary>
     protected abstract void GiveBack();
 }
