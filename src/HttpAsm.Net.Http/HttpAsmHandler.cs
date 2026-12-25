@@ -160,14 +160,24 @@ public sealed class HttpAsmHandler : HttpMessageHandler
     }
 
     /// <summary>(C5) Why no stage could send a request, asked before any of them sees it (a redirect resolves its Location against
-    /// this URI); null for one that can go.</summary>
+    /// this URI); null for one that can go. The questions, their order and their answers are .NET's (its SocketsHttpHandler.ValidateAndNormalizeRequest).</summary>
     /// <param name="request">The caller's request.</param>
-    /// <returns>An <see cref="InvalidOperationException"/> for a request without a URI, or with a relative one; a
+    /// <returns>A <see cref="NotSupportedException"/> for a version that is none of HTTP's, and for 1.0 with a chunked content; an <see cref="HttpRequestException"/> with an <see cref="InvalidOperationException"/> inside for one that says it
+    /// is chunked and has no content; an <see cref="InvalidOperationException"/> for a request without a URI, or with a relative one; a
     /// <see cref="NotSupportedException"/> for a scheme other than http and https; or null. The asynchronous send fails its task with
     /// it, as .NET's handler does, and the synchronous one throws it.</returns>
     private static Exception? Refusal(HttpRequestMessage request)
     {
         // (An exception that nobody threw has no stack trace of its own: this one's says where the request was judged.)
+        var version = request.Version;
+        if (version != HttpVersion.Version11 && version != HttpVersion.Version20 && version != HttpVersion.Version30 && version != HttpVersion.Version10)
+            return ExceptionDispatchInfo.SetCurrentStackTrace(new NotSupportedException($"There is no HTTP/{version}: set HttpRequestMessage.Version to 1.1, 2.0 or 3.0 (1.0 goes out as 1.1), and VersionPolicy to what else may carry the request."));
+        // Two contents contradict what this field says of them: none at all, which nothing could be sent of in chunks, and any at all in HTTP/1.0, which knows no chunks.
+        if ((request.Content is null || version == HttpVersion.Version10) && request.Headers.TransferEncodingChunked == true)
+            return request.Content is null
+                ? ExceptionDispatchInfo.SetCurrentStackTrace(new HttpRequestException("The request cannot be sent: Headers.TransferEncodingChunked is set and there is no Content.",
+                    ExceptionDispatchInfo.SetCurrentStackTrace(new InvalidOperationException("A request without content has no transfer coding: leave Headers.TransferEncodingChunked unset, or set Content."))))
+                : ExceptionDispatchInfo.SetCurrentStackTrace(new NotSupportedException("HTTP/1.0 has no chunked transfer coding: set Version to 1.1, or leave Headers.TransferEncodingChunked unset."));
         if (request.RequestUri is not { } uri)
             return ExceptionDispatchInfo.SetCurrentStackTrace(new InvalidOperationException("The request has no URI: set RequestUri, or the HttpClient's BaseAddress."));
         if (!uri.IsAbsoluteUri)
@@ -216,12 +226,18 @@ public sealed class HttpAsmHandler : HttpMessageHandler
                 stages = _authentication = new AuthenticationHandler(connection, credentials, _options.PreAuthenticate);
 
             // -- redirects: around the credentials
+            RedirectHandler? redirects = null;
             if (_options.MaxRedirects > 0)
-                stages = new RedirectHandler(_options.MaxRedirects, stages, disableAuthOnRedirect: _options.Credentials is not (null or CredentialCache));
+                stages = redirects = new RedirectHandler(_options.MaxRedirects, stages, disableAuthOnRedirect: _options.Credentials is not (null or CredentialCache));
 
             // -- content codings: outermost, so that what a redirect or a challenge carried is never decoded
+            DecompressionHandler? codings = null;
             if ((_options.Decompression & DecompressionHandler.Known) != 0)
-                stages = new DecompressionHandler(_options.Decompression, _options.DecompressionIsSet, stages);
+                stages = codings = new DecompressionHandler(_options.Decompression, _options.DecompressionIsSet, stages);
+
+            // -- and where no credentials stand between, one stage for both, which costs a request that needs neither one look
+            if (_options.Credentials is null && (redirects is not null || codings is not null))
+                stages = new AnswerStage(connection, redirects, codings);
 
             Volatile.Write(ref _stages, stages);
             return stages;

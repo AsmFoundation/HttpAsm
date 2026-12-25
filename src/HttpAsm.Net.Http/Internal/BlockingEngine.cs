@@ -96,7 +96,7 @@ internal sealed class BlockingEngine : IClientEngine
         // next request or the engine's end.
         var shortest = Timeout.InfiniteTimeSpan;
         foreach (var window in (ReadOnlySpan<TimeSpan>)[options.IdleTimeout, options.ConnectionLifetime])
-            if (window != Timeout.InfiniteTimeSpan && (shortest == Timeout.InfiniteTimeSpan || window < shortest))
+            if (!HttpAsmClientOptions.IsEndless(window) && (shortest == Timeout.InfiniteTimeSpan || window < shortest))
                 shortest = window;
         if (options.ReusesConnections && shortest != Timeout.InfiniteTimeSpan)
         {
