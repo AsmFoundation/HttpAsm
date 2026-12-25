@@ -141,7 +141,7 @@ internal sealed class BlockingEngine : IClientEngine
     {
         return hop?.Begin() is PinnedClient pinned ? OverAsync() : SendAsync(request, origin, hop, null, cancellationToken);
 
-        // (C5) The client that waited for this request goes back where no exchange took it: the content could not be read again, or the token was cancelled.
+        // (C5) The client that waited for this request is closed where no exchange took it - the content could not be read again, the token was cancelled -, for its server may wait for this very message.
         async Task<HttpResponseMessage> OverAsync()
         {
             try
@@ -150,7 +150,7 @@ internal sealed class BlockingEngine : IClientEngine
             }
             finally
             {
-                pinned.Release();
+                pinned.Close();
             }
         }
     }
@@ -159,7 +159,7 @@ internal sealed class BlockingEngine : IClientEngine
     /// <param name="request">The request.</param>
     /// <param name="origin">Its origin.</param>
     /// <param name="hop">(C5) What answers a challenge, begun (<see cref="RequestHop.Begin"/>), or null.</param>
-    /// <param name="pinned">(C5) The client that waited; the caller gives it back where no exchange took it. Null: any.</param>
+    /// <param name="pinned">(C5) The client that waited; the caller closes it where no exchange took it. Null: any.</param>
     /// <param name="cancellationToken">Cancels it.</param>
     /// <returns>The response.</returns>
     /// <exception cref="ObjectDisposedException">The engine was disposed before the request took a connection.</exception>
