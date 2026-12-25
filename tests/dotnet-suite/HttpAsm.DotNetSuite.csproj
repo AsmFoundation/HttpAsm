@@ -46,15 +46,24 @@
     <PackageReference Include="Microsoft.DotNet.RemoteExecutor" Version="10.0.0-beta.26561.107" />
     <PackageReference Include="Microsoft.DotNet.XUnitConsoleRunner" Version="2.9.3-beta.26561.107" ExcludeAssets="all" />
     <PackageReference Include="System.DirectoryServices.Protocols" Version="10.0.0" />
+    <!-- Two that RemoteExecutor asks for in versions that no feed has: NuGet would take the next one that is there today. -->
+    <PackageReference Include="Microsoft.Diagnostics.NETCore.Client" Version="0.2.731102" />
+    <PackageReference Include="Microsoft.Diagnostics.Runtime" Version="4.1.745802" />
     <ProjectReference Include="utilities/TestUtilities.csproj" />
     <ProjectReference Include="../../src/HttpAsm.Net.Http/HttpAsm.Net.Http.csproj" />
   </ItemGroup>
 
-  <!-- This suite's own: the list of its classes, the certificates, and for HttpAsm the two handlers under .NET's names. -->
+  <!-- This suite's own: the list of its classes, the certificates, what tells which exceptions came, xunit's framework with its messages in order, and for HttpAsm the two handlers under .NET's names. -->
   <ItemGroup>
     <Compile Include="Program.cs" />
     <Compile Include="Certificates.cs" />
+    <Compile Include="Heard.cs" />
+    <Compile Include="InOrder.cs" />
     <Compile Include="Shims.cs;Relay.cs" Condition="'$(HandlerUnderTest)' == 'httpasm'" />
+    <AssemblyAttribute Include="Xunit.TestFramework">
+      <_Parameter1>HttpAsm.DotNetSuite.InOrder</_Parameter1>
+      <_Parameter2>$(AssemblyName)</_Parameter2>
+    </AssemblyAttribute>
   </ItemGroup>
 
   <!-- What .NET's tests stand on (the list of its own System.Net.Http.Functional.Tests.csproj, for Linux). -->

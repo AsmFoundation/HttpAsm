@@ -1,20 +1,22 @@
-# Why a test that .NET's own handler passes does not pass over HttpAsmHandler. PATTERN <tab> KIND <tab> REASON; compare.py says what the kinds are. The first line that fits a test's full name counts.
+# Why a test that .NET's own handler passes does not pass over HttpAsmHandler. PATTERN <tab> KIND <tab> REASON [<tab> WHAT THE FAILURE SAYS]; compare.py says what the kinds are. The first line that fits a test counts.
 \.Http1RawResponseStream|_ConnectionUpgrade_Test\.|101SwitchingProtocolsResponse	later	101 (Switching Protocols): the stream both ways that an upgraded connection becomes, as WebSockets need it
 _Connect_Test\.|Http2ExtendedConnect_Test\.	later	CONNECT asked by the program itself, over HTTP/1.1 or as RFC 8441 has it over HTTP/2
 ConnectCallback_(NoAlpn|SslStream|DerivedSslStream|ConnectionPrefix|UseUnixDomainSocket|UseNamedPipe|UseMemoryBuffer|ExceptionDuringCallback|Reentrant)	later	ConnectCallback: a connection that the program opens (the other tests that set it are run through a relay, Relay.cs)
 Http2Connection_DroppedWhenDowngradingToHttp11WhenAtMaxConnections|ReadAheadTaskOnConnectionReuse_ExceptionsAreObserved|RequestsCanceled_NoConnectionAttemptForCanceledRequests|ConnectCallback_MultipleRequests	later	ConnectCallback, whose stream or whose exception the test looks at
-(RequestVersion10|Http10Response_ConnectionIsReusedFor10And11|Send_Http10WithTransferEncodingChunked)	later	a request with Version 1.0, which goes out as HTTP/1.1
+(RequestVersion10|Http10Response_ConnectionIsReusedFor10And11|Send_Http10WithTransferEncodingChunked|PostAsync_ExpectContinue_Success\(expectContinue: True, version: 1\.0\))	later	a request with Version 1.0, which goes out as HTTP/1.1
 InvalidCertificates_CertificateValidationDisabled|UseCallback_|Proxy_Https_Succeeds|ServerCertificateValidationCallback|_CallbackThrowsException|_CallbackReturnsFailure|NoCallback_	later	a certificate that the program judges itself, by a callback
 InitialHttp2StreamWindowSize	later	InitialHttp2StreamWindowSize
 InitialHttp2MaxConcurrentStreams_Limits	later	InitialHttp2MaxConcurrentStreams
 MaxResponseHeadersLength_Http.*_ThrowsException	later	MaxResponseHeadersLength, whose value the exception names
 PostAsync_ManyDifferentRequestHeaders_SentCorrectly	later	a request's own options in Connection
 ServerAdvertisedMaxHeaderListSize_IsHonoredByClient	later	a request whose head is larger than the server's SETTINGS_MAX_HEADER_LIST_SIZE is not held back
+PostScenarioTest\.Post(RewindableContentUsingAuth_NoPreAuthenticate|NonRewindableContentUsingAuth_PreAuthenticate)_Success	later	TransferEncodingChunked = true on a content that knows its length, which goes with its Content-Length	Expected: True Actual: +False
 InvalidCharactersInResponseHeader_ReplacedWithSpaces|SendAsync_ResponseHeaderWithDangerous	departure	an answer with CR, LF or NUL inside a field's value is refused; .NET's handler puts spaces in their place (RFC 9110, 5.5, allows both)
 SendAsync_RequestWithLatin1HeaderValue_Succeeds	departure	a control character in a request's field or cookie is refused (RFC 9110, 5.5); .NET's handler sends all but CR, LF and NUL
 Authentication_Succeeds\(authenticateHeader: .(Digest realm=withoutquotes|Digest realm=..testrealm.. nonce=|Basic something, Digest something)	departure	a challenge without quotes, with a comma missing, or with a scheme before Basic that nobody can answer is answered, as browsers do
 ResponseHeaders_ExtraWhitespace_Trimmed|Cookies_Http11\.GetAsync_ReceiveMultipleSetCookieHeaders_CookieAdded	departure	an answer with blanks between a field's name and its colon is refused (RFC 9112, 5.1)
 GetAsync_ResponseHasNormalLineEndings_Success|GetAsync_ReasonPhraseHasLF	departure	an answer whose lines end with LF alone is refused (RFC 9112, 2.2: a recipient may take it)
+GetAsync_Chunked_VaryingSizeChunks_ReceivedCorrectly\(.*lineEnding: "\\n"	departure	a chunked content whose lines end with LF alone is refused (RFC 9112, 2.2, lets a recipient take that in the lines of the head alone)
 SendAsync_InvalidCharactersInHeader_Throw|DangerousControlHeaderValue_Throws|SecureConnectionError$|ContentLength_DoesNotMatchRequestContentLength_Throws	departure	a request that cannot be sent is refused before anything is dialled, and the test's server waits for a connection
 ExpectContinueTrue_NoContent_StillSendsHeader	departure	a request without content does not ask for a 100 (RFC 9110, 10.1.1)
 ResponseUnknownVersion1X_Success	departure	a server's HTTP/1.7 is HTTP/1.1 to the program (RFC 9110, 2.5)
@@ -22,11 +24,18 @@ GetAsync_ReceiveInvalidSetCookieHeader_ValidCookiesAdded	departure	a cookie whos
 RetryUntilLimitExceeded|GetAsyncOnNewConnection_RetryOnConnectionClosed	departure	a request goes again once, and only where its connection had answered another one before: a new connection that closes without a word is the answer
 SendMoreThanStreamLimitRequestsConcurrently_LastWaits	departure	a content writes its first octets while its request still waits for a connection or a stream
 Http2Connection_Should_(Not_)?Wrap_HttpContent	departure	a content that fails before it wrote anything ends its request before anything is dialled, and the test's server waits for a connection
-LargeUriAndHeaders_Works	departure	a field's name of ten million octets goes over HTTP/1.1 alone
+LargeUriAndHeaders_Works	departure	over HTTP/2 and HTTP/3 the names of a request's fields have 64 KiB together; the test's has ten million octets
 DisposeTargetStream_ThrowsObjectDisposedException	departure	a content may dispose the stream it writes to, as a StreamWriter around it does: the request goes on
 (ContentLength|SingleChunk|MultiChunk)ResponseStreamConformanceTests\.ArgumentValidation|ReadAsStreamAsync_(Empty|Handler).*WellBehavedResponseStream	departure	a content that came whole with its head is a stream over memory, which can seek, as the one of a buffered answer does with .NET's
+Http1ResponseWithKeepAlive_ConnectionNotReused.*shouldReuseConnection: True	departure	an answer in HTTP/1.0 that says nothing of its connection ends it (RFC 9112, 9.3); .NET's handler tries it again (the test's server draws its version, so this comes one time in ten)	Unexpected EOF trying to read request header
+TrailingHeaders_Test\.GetAsync_(TrailingHeadersReceived\(emptyContent: True|UseResponseHeadersReadOption_TrailingHeadersReceived\()(, )?includeContentLength: True\)	departure	an answer over HTTP/2 or HTTP/3 whose octets are not as many as its Content-Length says is malformed, and a client must not accept one (RFC 9113, 8.1.1; RFC 9114, 4.1.2)
 SocksProxyTest_.*\.TestExceptionalAsync	inside	the text of .NET's own SOCKS exceptions, word for word
 ZeroByteRead_IssuesZeroByteReadOnUnderlyingStream	inside	the reads that .NET's handler makes from its own connection's stream
 BadRttPingResponse_RequestShouldFail|GoAwayFrame_AbortAllPendingStreams_StreamFailWithExpectedException	inside	the pings by which .NET's handler finds its HTTP/2 window
 AppContextSetData_SetDefaultMaxConnectionsPerServer|_CustomPendingConnectionTimeout	inside	.NET's switches for its own defaults
 _SetAfterUse_Throws|_AfterRequest_ThrowsException|AfterDisposeSendAsync_GettersUsable_SettersThrow|_InvalidValue_ThrowsArgumentOutOfRangeException	shim	the shim's settings are plain properties
+HttpVersion: [23]\.0	blocking	HTTP/2 and HTTP/3: that engine speaks HTTP/1.1 alone, and says so	expected [23]\.0, saw 1\.1
+SendAsync_CorrectVersionSelected_(Loopback|External)Server	blocking	HTTP/2 and HTTP/3: that engine speaks HTTP/1.1 alone, and says so	Expected: 2\.0 Actual: +1\.1|Actual: +typeof\(System\.NotSupportedException\)
+PostAsyncExpect100Continue_FailsAfterContentSendStarted_Throws	blocking	a request's content is read whole before anything is sent, and no 100 is waited for	^hung$
+PostAsync_ExpectContinue_Success\(expectContinue: True, version: (1\.1|2\.0)	blocking	a request's content is read whole before anything is sent, and no 100 is waited for	Not found: ""Expect": "100-continue""
+GetAsync_UseResponseHeadersReadOption_TrailingHeadersReceived|SendAsync_ReadFromSlowStreamingServer_PartialDataReturned|_ResponseDrain_Test\..*_KillsConnection	blocking	an answer is read whole before the program has it: nothing of it is left on its connection, which goes on	^hung$
