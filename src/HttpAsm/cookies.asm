@@ -314,7 +314,8 @@ ck_hash:
     mov     rdi, [rdi + rdx * 8]
 %%domain:
 %if %0
-    ; What was loaded is believed once the version still stands: rdi is a domain of this bucket then, or its end.
+    ; What was loaded is believed once the version still stands: rdi is a domain of this bucket then, or its end. (ck_gather looks again when it has
+    ; all of its lists, and that would do. But a walk that ends at the first change follows no writer from block to block.)
     cmp     r11d, [rbx + ck.version]
     jne     %1
 %endif
@@ -1519,8 +1520,10 @@ ck_match:
     mov     r8d, [rdi + co.path_length]
     mov     ecx, [rdi + co.pair_length]
     mov     r9d, [rdi + co.flags]
+    ; From here on: a cookie, and lengths that are its block's. (The look at the end, .none's, finds every change too; by then the lengths of two cookies
+    ; that had this block one after the other, mixed, would have led past its end, and past the store's memory: tests/native/cookies.c.)
     cmp     r11d, [rbx + ck.version]
-    jne     .stale                          ; from here on: a cookie, and lengths that are its block's
+    jne     .stale
     ; its list goes on with the next, or is over: the last list takes its place
     test    rdx, rdx
     jz      .list_over

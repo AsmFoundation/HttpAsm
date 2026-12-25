@@ -42,6 +42,8 @@ public sealed class CookieContainerTests
         { "the first attribute of a name counts, not the last", "http://a.example/ a=1; Path=/x; Path=/", "http://a.example/", "a=1", "" },
         { "Secure with a value is none", "https://a.example/ a=1; Secure=yes", "http://a.example/", "", "a=1" },
         { "RFC 2965's Version, sent back with what goes with it", "http://a.example/ a=1; Version=1; Path=/", "http://a.example/", "a=1", "$Version=1; a=1; $Path=/" },
+        { "... and its Port, which keeps the cookie to that port", "http://a.example/ a=1; Port=\"80\"", "http://a.example/", "a=1", "$Version=1; a=1; $Port=\"80\"" },
+        { "... so that another port of the host does not get it", "http://a.example/ a=1; Port=\"80\"", "http://a.example:81/", "a=1", "" },
         { "a control character stays", "http://a.example/ a=1\u00012", "http://a.example/", "", "a=1\u00012" },
         // ---- lifetimes
         { "Expires and Max-Age: the first of the two counts, not Max-Age", "http://a.example/ a=1; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=100", "http://a.example/", "a=1", "" },
@@ -88,7 +90,8 @@ public sealed class CookieContainerTests
             Receive(container, one[..space], one[(space + 1)..]);
         }
 
-        Assert.True(ours == store.Write(next, now), $"{what}: ours is \"{store.Write(next, now)}\"");
+        string asked = next.Replace(":81/", "/", StringComparison.Ordinal);     // (the store is told a host, never its port: RFC 6265 8.5)
+        Assert.True(ours == store.Write(asked, now), $"{what}: ours is \"{store.Write(asked, now)}\"");
         Assert.True(theirs == container.GetCookieHeader(new Uri(next)), $"{what}: the container's is \"{container.GetCookieHeader(new Uri(next))}\"");
     }
 
