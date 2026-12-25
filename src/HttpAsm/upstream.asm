@@ -501,20 +501,17 @@ upstream_free:
     ret
 
 ; -----------------------------------------------------------------------------
-; ha_up_wipe: (C5) octets that held a secret, zeroed before their memory goes back. None (rdi 0): nothing.
-;   In: rdi = the octets, or 0, rsi = their count. Keeps rdi. Clobbers rax, rcx.
+; ha_up_wipe: (C5) octets that held a secret, zeroed before their memory goes back.
+;   In: rdi = the octets (never NULL: whoever may have none has looked), rsi = their count, 0 for none. Keeps rdi. Clobbers rax, rcx.
 ; -----------------------------------------------------------------------------
 global ha_up_wipe:function hidden (ha_up_wipe.end - ha_up_wipe)
 align 16
 ha_up_wipe:
-    test    rdi, rdi
-    jz      .out
     push    rdi
     xor     eax, eax
     mov     rcx, rsi
     rep     stosb
     pop     rdi
-.out:
     ret
 .end:
 
