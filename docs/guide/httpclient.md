@@ -342,9 +342,20 @@ goes as one of 1.1, and one of any other version than these four is refused.
 
 Every server's certificate chain is validated by HttpAsm's engine: it must reach a trusted root, and the certificate
 must name the request's host - its DNS name, which is also sent as the server name, or its address for an address
-literal. By default the trusted roots are the system's: the distribution's bundle, or the files and directories the
-`SSL_CERT_FILE` and `SSL_CERT_DIR` environment variables name. `TrustedRoots` replaces them - it never adds to them, so a handler that
-trusts a private root fails every public site (`unknown_ca`), and each trust wants a handler of its own:
+literal. Which roots are trusted is read once, at the handler's first `https` request:
+
+| A root | Is trusted |
+|---|---|
+| in the distribution's bundle, on Debian `/etc/ssl/certs/ca-certificates.crt` | by default |
+| in the file that `SSL_CERT_FILE` names | in the place of the bundle's |
+| in a folder that `SSL_CERT_DIR` names, whatever its file is called | besides |
+| in `TrustedRoots` | in the place of all others |
+
+Footgun: a private root that lies in `/etc/ssl/certs` as a file of its own, as a container's mount leaves it, is not in the bundle, and not
+trusted. .NET's handler reads that folder too. Make the bundle anew (`update-ca-certificates`), or set `SSL_CERT_DIR=/etc/ssl/certs`.
+
+`TrustedRoots` never adds to the system's roots, so a handler that trusts a private one fails every public site (`unknown_ca`), and each
+trust wants a handler of its own:
 
 ```csharp
 var options = new HttpAsmClientOptions
@@ -355,8 +366,8 @@ using var client = new HttpClient(new HttpAsmHandler(options));
 ```
 
 A refused server fails the request with the alert that ended the handshake in the message - `unknown_ca` for a chain
-no trusted root signs, `bad_certificate` for a certificate that names another host, `certificate_expired`. There is no
-option that accepts any certificate. Whether one was revoked is not asked, as .NET's handler does not ask unless it is told to.
+that no trusted root signs, or that misses a certificate between, `bad_certificate` for a certificate that does not name the host,
+`certificate_expired`. There is no option that accepts any certificate. Whether one was revoked is not asked, as .NET's handler does not ask unless it is told to.
 [Validating certificates](certificates.md) has what the engine checks.
 
 **A server reached by its address:** put the address in the URI and the name in the request's `Host` header
@@ -439,7 +450,7 @@ exception's message names the library's own code.
 | The request names no absolute URI | `InvalidOperationException` | - |
 | It asks for a version or a scheme that is none of HTTP's, or for `TransferEncodingChunked` in HTTP/1.0; or it needs HTTP/2, HTTP/3 or a proxy, and the engine is `Blocking` | `NotSupportedException` | - |
 | It sets `TransferEncodingChunked` and has no content | `HttpRequestException`: `Unknown` | `InvalidOperationException` |
-| It cannot be sent: a character past US-ASCII or a control character in a field, `Upgrade`, `Proxy-Connection`, CONNECT | `HttpRequestException`: `Unknown` | - |
+| It cannot be sent: a character past US-ASCII or a control character in a field; a field `Upgrade`, `Keep-Alive` or `Proxy-Connection`; CONNECT | `HttpRequestException`: `Unknown` | - |
 | HTTP/3 alone may carry it, and it goes over `http` or through a proxy | `HttpRequestException`: `VersionNegotiationError` | - |
 | The name does not resolve | `HttpRequestException`: `NameResolutionError` | `SocketException` |
 | Nothing listens there, no route leads there | `HttpRequestException`: `ConnectionError` | `SocketException` |
@@ -449,7 +460,7 @@ exception's message names the library's own code.
 | The server closed its connection in the middle of NTLM or Negotiate, or did not prove who it is itself | `HttpRequestException`: `UserAuthenticationError` | - |
 | The connection ended before the answer did | `HttpRequestException`: `ResponseEnded` | `HttpIOException` |
 | What came is no HTTP, or has [a form that is refused](httpclient-moving.md#messages) | `HttpRequestException`: `InvalidResponse` | `HttpIOException` |
-| A head of more than 64 KiB or 128 fields, or 64 KiB of interim answers (1xx) | `HttpRequestException`: `ConfigurationLimitExceeded` | - |
+| A head of more than 64 KiB or 128 fields (255 over HTTP/2 and HTTP/3), or 64 KiB of interim answers (1xx) | `HttpRequestException`: `ConfigurationLimitExceeded` | - |
 | The server said four times that it did not take the request; or it left a keep-alive ping unanswered | `HttpRequestException`: `HttpProtocolError` | `HttpIOException` |
 
 A response's stream throws the `HttpIOException` itself, with the same kind.

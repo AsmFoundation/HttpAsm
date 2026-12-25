@@ -25,12 +25,17 @@ public sealed class HttpAsmTlsOptions
     /// <summary>
     /// The root certificates a server's chain must reach, in place of the system's - as .NET's
     /// <see cref="X509ChainTrustMode.CustomRootTrust"/> replaces them, never added to them; null, the default: the
-    /// system's trust anchors, the distribution's CA bundle (<c>/etc/ssl/certs/ca-certificates.crt</c> and its kin in
-    /// Go's order), or the files and directories the <c>SSL_CERT_FILE</c> and <c>SSL_CERT_DIR</c> environment
-    /// variables name when set - read once per handler, at its first https request.
+    /// system's trust anchors - the distribution's CA bundle (<c>/etc/ssl/certs/ca-certificates.crt</c> and its kin in
+    /// Go's order), or the file that the <c>SSL_CERT_FILE</c> environment variable names in its place, and every file in the
+    /// folders that <c>SSL_CERT_DIR</c> names -, read once per handler, at its first https request.
     /// </summary>
-    /// <remarks>Footgun: an application that sets roots for a private service trusts nothing else through this
-    /// handler - a public site's certificate then fails (unknown_ca). Use one handler per trust.</remarks>
+    /// <remarks>
+    /// <para>Footgun: an application that sets roots for a private service trusts nothing else through this
+    /// handler - a public site's certificate then fails (unknown_ca). Use one handler per trust.</para>
+    /// <para>Footgun: a root that lies beside the bundle, as a file of its own in <c>/etc/ssl/certs</c> or in .NET's store of the user
+    /// (<c>dotnet dev-certs https --trust</c>), is not read, where .NET's handler reads it: make the bundle anew
+    /// (<c>update-ca-certificates</c>), or name its folder in <c>SSL_CERT_DIR</c>.</para>
+    /// </remarks>
     public X509Certificate2Collection? TrustedRoots { get; set; }
 
     /// <summary>

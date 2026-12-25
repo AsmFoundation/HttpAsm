@@ -49,9 +49,10 @@ sent the alert - it refused something of the client's - rather than the client's
 |---|---|---|
 | `PlatformNotSupportedException` at the first request | the program runs on something else than Linux x64 | .NET's handler where `HttpAsmHandler.IsSupported` is false ([The change](httpclient-moving.md#the-change)) |
 | `SecureConnectionError`, `handshake_failure`, where .NET's handler connects | a server with nothing newer than TLS 1.2 with CBC suites, or without the extended master secret | the server; see [HTTPS](httpclient.md#https) |
-| `SecureConnectionError`, `unknown_ca` | the chain ends at a root that nobody here trusts, or misses an intermediate; or `TrustedRoots` took the place of the system's roots | the root into the system's bundle, or into `TrustedRoots`; the server's chain |
+| `SecureConnectionError`, `unknown_ca` | the chain ends at a root that nobody here trusts, or misses an intermediate; or the root lies beside the system's bundle and not in it, as one mounted into `/etc/ssl/certs`; or `TrustedRoots` took the place of the system's roots | the root into the system's bundle, or into `TrustedRoots`; `SSL_CERT_DIR=/etc/ssl/certs`; the server's chain |
+| `SecureConnectionError`, `bad_certificate`, where .NET's handler connects | the certificate names the host in its subject alone, or is signed with SHA-1 | a certificate with a `subjectAltName`, signed with SHA-256 |
 | `InvalidResponse` from a server that other clients read, "an HTTP rule was broken" | its answer has a form that HttpAsm refuses: lines ended by LF alone, a blank before a colon, a control character in a value, two lengths that differ | the server, or what stands before it: see [Messages](httpclient-moving.md#messages) |
-| "refused the request: an HTTP rule was broken", and the server saw nothing | the request cannot be sent: a control character in a field, an `Upgrade`, a `Proxy-Connection`, a CONNECT | take it out; see [What is not there yet](httpclient-moving.md#what-is-not-there-yet) |
+| "refused the request: an HTTP rule was broken", and the server saw nothing | the request cannot be sent: a control character in a field, an `Upgrade`, a `Keep-Alive`, a `Proxy-Connection`, a CONNECT | take it out; see [What is not there yet](httpclient-moving.md#what-is-not-there-yet) |
 | `ResponseEnded` now and then, for a POST | the server closed an idle connection just as the request came. A POST is not sent twice, for the server may have acted on it | `IdleTimeout` below the server's own |
 | Requests wait, though the server is quick | responses that nobody read to the end or disposed hold their connections, up to `MaxConnectionsPerOrigin` or the server's stream limit | `using` around every response |
 | A server is not reached, though its name has another address that answers | one address of a name is asked, and no second one | see [What is not there yet](httpclient-moving.md#what-is-not-there-yet) |
@@ -67,7 +68,7 @@ sent the alert - it refused something of the client's - rather than the client's
 | NTLM works at first, and no more after some three hundred connections | `gss-ntlmssp` 1.2.0 keeps three of the process' 1,024 thread keys with every password it is given | .NET's own NTLM (the switch above) |
 | A 401 over HTTP/2 or HTTP/3 alone | the server offers NTLM or Negotiate and nothing else, and the request may not go lower | `HttpVersionPolicy.RequestVersionOrLower` |
 | `UserAuthenticationError` | the server closed its connection in the middle of NTLM or Negotiate, or let the request in without proving who it is itself: the message says which | see what stands between you and the server: one that shares its connections breaks both schemes, and one that answers in the server's name fails here on purpose |
-| `ConfigurationLimitExceeded` for a small answer | `MaxResponseContentBufferSize` counts what the answer decodes to; or its head has more than 64 KiB, or more than 128 fields | raise it, or read the stream; the head's limits stand |
+| `ConfigurationLimitExceeded` for a small answer | `MaxResponseContentBufferSize` counts what the answer decodes to; or its head has more than 64 KiB, or more than 128 fields (255 over HTTP/2 and HTTP/3) | raise it, or read the stream; the head's limits stand |
 
 ### Proxies
 

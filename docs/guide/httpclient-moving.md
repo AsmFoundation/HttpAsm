@@ -29,35 +29,62 @@ Going back is the same line again. Only a program with a store of cookies of its
 
 1. **Where does it run?** On Linux x64 with .NET 10 or later, on any x86-64 processor. The oldest kernel that its tests ran on is 5.15,
    and the only C library glibc: nobody has tried it on Alpine, which has musl.
-2. **Does it use something of the next section?** Traces and metrics are the ones that no compiler finds.
+2. **Does it use something of the next section?** A setting that is missing does not compile. That traces and metrics are
+   missing, nobody tells you.
 3. **Does it talk to old servers?** One that has nothing newer than TLS 1.2 with CBC suites is refused
    ([HTTPS](httpclient.md#https)).
 4. **How many handlers does it make, and with how many threads?** Each handler has worker threads of its own, one for each CPU the
    process may use. Give a client that sends little fewer `Workers`.
 5. **Does a name of a server's have several addresses?** Only one of them is asked. Where another one is to take over when it dies, the name
    has to change, or a balancer stand before them.
-6. **What if it has a fault?** It is native code inside your process, and what goes wrong there may end the process, where managed code would
+6. **Does it trust a private root?** One in the machine's bundle is found. One beside it is not, as a container's mount into `/etc/ssl/certs`
+   leaves it ([HTTPS](httpclient.md#https)).
+7. **What if it has a fault?** It is native code inside your process, and what goes wrong there may end the process, where managed code would
    throw. What stands against that is on the pages under [Proof](../proof/index.md).
 
 ## What is not there yet
 
+### What a program is told
+
 | In your program | Over `HttpAsmHandler` |
 |---|---|
-| Client certificates, a certificate callback, a choice of TLS versions or suites (`SslOptions`; `HttpClientHandler`'s `ClientCertificates`, `ServerCertificateCustomValidationCallback`, `SslProtocols`) | No such setting. TLS 1.3 and 1.2 are spoken, and `Tls.TrustedRoots` trusts a root of your own |
-| `ConnectCallback`, `PlaintextStreamFilter`: a Unix socket, a connection of your own | No such setting |
 | Metrics (`http.client.request.duration` and the others of the meter `System.Net.Http`, `MeterFactory`) and traces (the activity `System.Net.Http.HttpRequestOut`, `ActivityHeadersPropagator`) | None are made, and no `traceparent` goes to the server: a trace ends at this client, and OpenTelemetry's instrumentation of `HttpClient`, which reads these, shows nothing. A `DelegatingHandler` in front of the handler can do both |
 | The event source `System.Net.Http`, which `dotnet-trace` and `dotnet-counters` read | `HttpClient`'s own events and counters go on: requests that began, ended and failed. Those of connections, of heads and of the queue are missing |
+
+### Reaching a server
+
+| In your program | Over `HttpAsmHandler` |
+|---|---|
+| `ConnectCallback`, `PlaintextStreamFilter`: a Unix socket, a connection of your own | No such setting |
 | `ClientWebSocket` over the handler, and any other request with `Upgrade` | Is refused, and nothing is sent |
 | CONNECT as a request of your own | Is refused likewise |
 | A server's name with several addresses, of which one may be dead | The first IPv4 address alone is asked, or the first IPv6 one where there is no other, and the request fails where that one does not answer. .NET's handler tries each. The address is kept for a minute, and looked up again after a failure |
 | TLS sessions, resumed over TCP | Each new connection makes a whole handshake. HTTP/3's connections resume |
-| `MaxResponseHeadersLength` | A head may have 64 KiB, .NET's default, and 128 fields |
-| `InitialHttp2StreamWindowSize`; of .NET 11 `InitialHttp2MaxConcurrentStreams` and `ShouldEvictConnection` | No such settings. A window grows while a server waits for it |
-| A request whose head is larger than an HTTP/2 or HTTP/3 server says it takes | Is sent all the same, and the server judges it. .NET's handler fails it here |
-| `RequestHeaderEncodingSelector`, `ResponseHeaderEncodingSelector` | Without them .NET's handler sends ASCII and reads Latin-1, and so does this one |
+| Thousands of servers asked by one handler, as a crawler does | A few KB of each stay in memory until the handler is disposed. .NET's handler lets go of a server that nobody asked for a while |
+
+### HTTPS
+
+| In your program | Over `HttpAsmHandler` |
+|---|---|
+| Client certificates, a certificate callback, a choice of TLS versions or suites (`SslOptions`; `HttpClientHandler`'s `ClientCertificates`, `ServerCertificateCustomValidationCallback`, `SslProtocols`) | No such setting. TLS 1.3 and 1.2 are spoken, and `Tls.TrustedRoots` trusts a root of your own |
+| A server that does not send its intermediate certificate | The request fails (`unknown_ca`). .NET's handler fetches what is missing. The server has to send it; or trust the intermediate itself, which is enough here |
+| A trusted root that is not in the machine's bundle: a file beside it in `/etc/ssl/certs`, where a container mounts one, or one in .NET's own store of the user, where `dotnet dev-certs https --trust` puts its certificate | Is not seen (`unknown_ca`) until `SSL_CERT_DIR` names its folder: `/etc/ssl/certs`, or for the development certificate `~/.aspnet/dev-certs/trust` ([HTTPS](httpclient.md#https)) |
+| `SSL_CERT_FILE` with a root of your own | That root alone is trusted. .NET's handler goes on reading `/etc/ssl/certs`, and so does this one with `SSL_CERT_DIR=/etc/ssl/certs` |
+| A root that comes while the program runs | Is trusted by a new handler. .NET's looks again within minutes |
+
+### Requests and answers
+
+| In your program | Over `HttpAsmHandler` |
+|---|---|
+| A `Keep-Alive` or `Proxy-Connection` field of your own | The request is refused, and nothing is sent. Take it out: connections are kept without it |
+| Options of your own in `Connection`, a `TE` that asks for more than `trailers` | Are left out, the fields that the options name go; `close` is obeyed |
 | A request of version 1.0 | Goes as one of 1.1 |
-| Options of your own in `Connection` | Are left out, the fields that they name go; `close` is obeyed. A `Proxy-Connection` field is refused |
 | `TransferEncodingChunked = true` on a content that knows its length | Goes with its `Content-Length` |
+| A request whose head is larger than an HTTP/2 server says it takes | Is sent all the same. A server may close the connection for it, as Kestrel does, and then every request on it fails. .NET's handler fails that one request alone, as this one does over HTTP/3 |
+| `RequestHeaderEncodingSelector`, `ResponseHeaderEncodingSelector` | Without them .NET's handler sends ASCII and reads Latin-1, and so does this one |
+| `MaxResponseHeadersLength` | A head may have 64 KiB, .NET's default, and 128 fields, over HTTP/2 and HTTP/3 255 |
+| A request over HTTP/2 or HTTP/3 with more than 250 fields, or with more than 64 KiB of names alone | Fails (`ConfigurationLimitExceeded`), and nothing is sent. Over HTTP/1.1 it goes |
+| `InitialHttp2StreamWindowSize`; of .NET 11 `InitialHttp2MaxConcurrentStreams` and `ShouldEvictConnection` | No such settings. A window grows while a server waits for it |
 | The `TransportContext` that a content of your own is asked to write with | Is null, for the content may be written before there is a connection |
 | grpc-dotnet's client-side load balancing, a channel's `State` and `ConnectAsync` | Refused by grpc-dotnet, which allows them over .NET's handler alone. Calls and streams work ([Response bodies](httpclient.md#response-bodies)) |
 
@@ -70,10 +97,20 @@ Each on purpose; where no reason stands beside one, it is that more works this w
 | | `SocketsHttpHandler` (.NET 10) | `HttpAsmHandler`, and why | The other way |
 |---|---|---|---|
 | A server that closes the connection in place of an answer | A request without content goes again, a POST too, up to three times more. One with content fails (`ResponseEnded`) | One whose method can be repeated (GET, HEAD, PUT, DELETE, OPTIONS, TRACE) goes again where the connection had carried an answer before, unless its content streams. Any other fails: the server may have done what it asks for | Send it again |
+| An answer in HTTP/1.0 without `Connection: keep-alive` | Its connection is used again | Its connection is closed, as HTTP/1.0 has it (RFC 9112 9.3) | The server says it |
 | Whether a server has HTTP/3, for a request that may use it | Is known once an answer says so (`Alt-Svc`) | Is found out by the first request, which tries QUIC beside TCP | Version 2.0 or 1.1 with `RequestVersionOrLower` |
 | `Expect: 100-continue` on a request without content | Is sent | Is not: there is nothing to wait with | - |
 | `HttpClient.Send`, the synchronous one, for HTTP/2 or HTTP/3 | `NotSupportedException` | Is sent, as any other | - |
 | .NET's own switches: `System.Net.SocketsHttpHandler.Http3Support` and the others, the `DOTNET_SYSTEM_NET_HTTP_*` variables | Are obeyed | Are not read | The request's version and policy |
+
+### Certificates
+
+| | `SocketsHttpHandler` (.NET 10) | `HttpAsmHandler`, and why | The other way |
+|---|---|---|---|
+| A certificate that names its host in its subject alone, as `openssl req -x509 -subj /CN=...` makes one | Is taken | Is refused, `bad_certificate`: that name must not be used (RFC 9110 4.3.4) | One with a `subjectAltName` |
+| A certificate signed with SHA-1 | Is taken | Is refused, `bad_certificate`: SHA-1 no longer protects a signature | One signed with SHA-256 |
+| A server's certificate whose key usage allows no signature | Is taken | Is refused, `unsupported_certificate` (RFC 9846 4.5.1.2) | One with `digitalSignature` |
+| An intermediate that is trusted, its root not | Is not enough | Is enough | - |
 
 ### Messages
 
@@ -82,11 +119,13 @@ An answer that two readers could read two ways is refused, for that is how one a
 
 | | `SocketsHttpHandler` (.NET 10) | `HttpAsmHandler`, and why |
 |---|---|---|
-| CR, LF or NUL inside a field's value | Become blanks | The answer is refused (RFC 9110 5.5 allows both) |
+| CR or NUL inside a field's value, LF too over HTTP/2 and HTTP/3 | Become blanks | The answer is refused (RFC 9110 5.5 allows both) |
+| Another control character there | Is told as it came | The answer is refused, as Go and Node do |
 | A blank between a field's name and its colon | Is passed over | The answer is refused (RFC 9112 5.1) |
 | Lines that end with LF alone | Are read | The answer is refused (RFC 9112 2.2 allows both) |
 | Two `Content-Length` fields that differ | One of them is believed | The answer is refused (RFC 9112 6.3) |
-| More than 128 fields | Are read | The answer is refused (`ConfigurationLimitExceeded`) |
+| A content over HTTP/2 or HTTP/3 of another length than its `Content-Length` says | Is handed over | The answer is refused (RFC 9113 8.1.1, RFC 9114 4.1.2) |
+| More than 128 fields, over HTTP/2 and HTTP/3 more than 255 | Are read | The answer is refused (`ConfigurationLimitExceeded`) |
 | A later version of HTTP/1, `HTTP/1.7` | Is told as 1.7 | Is told as 1.1, which it is read as (RFC 9110 2.5) |
 | A control character in a request's field or cookie | Goes out, but for CR, LF and NUL | The request is refused, and nothing is sent |
 
