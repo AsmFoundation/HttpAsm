@@ -408,7 +408,11 @@ public sealed class RedirectTests
             Assert.Equal(-2, Native.RedirectNext(&redirect));
             Assert.All(room, o => Assert.Equal(0, o));
             redirect.NextCapacity++;
-            Assert.Equal((int)RedirectAnswer.Follow, Native.RedirectNext(&redirect));
+            // ... and a call answers for its own URI: "http:" names no host, whatever the call right before it has left on the stack, where it had found one.
+            int named = Native.RedirectNext(&redirect);
+            redirect.UriLength = 5;
+            int unnamed = Native.RedirectNext(&redirect);
+            Assert.Equal(((int)RedirectAnswer.Follow, -1), (named, unnamed));
         }
     }
 
