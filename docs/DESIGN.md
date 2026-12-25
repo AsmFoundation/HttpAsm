@@ -12777,7 +12777,8 @@ it does for a reader is on the page `docs/architecture/codecs/content-codings.md
 - **zstd's limits are RFC 9659's:** a window over 8 MiB is refused, not followed, since a sender must not use one and a receiver need not hold one. An offset past Window_Size is refused as well (RFC 8878 3.1.1.4), which
   the reference takes as long as its buffer happens to reach so far.
 - **gzip and deflate behave as .NET's do where the RFCs are silent,** found by reading release/10.0 and trying it: what follows the last member and begins no other is left and is no fault; "deflate" is raw when its
-  first octet's low four bits are not 8. Not taken over: .NET's streams end quietly at a body cut short, and its handler undoes only the last of several codings. The decoder says that a body is not whole, and the
+  first octet's low four bits are not 8. (Both octets of the magic decide what begins another member. At first 0x1F alone did, and 0x1F 0x00 behind a member was an error, against `httpasm.h`'s own words and .NET's stream: found by a second
+  reader on 25 December. .NET's answer hangs on whether one read brought both octets; ours must not, so the 0x1F counts as used whether or not it came in an earlier call.) Not taken over: .NET's streams end quietly at a body cut short, and its handler undoes only the last of several codings. The decoder says that a body is not whole, and the
   handler decides ("C5, content codings in the handler").
 - **The CRC-32 folds by PCLMULQDQ (v2), 64 octets a step, and copies in the same pass;** tables of eight below 64 octets and at v1. A version with VPCLMULQDQ was not built: the fold is eight
   multiplications for 64 octets, one a cycle since Broadwell, of the 1.6 to 4 cycles an octet that a page takes; twice as fast would not show.
@@ -12817,6 +12818,11 @@ the empty bodies we know, none costs more than those maps.
 - A zstd decoder carried to another block after its window had gone round left octets behind. The laps of its ring end where the next block may not fit, at another place each time, and the move took the last lap's end for the end of
   both. No error, other content, and only a checksum would have told. It came up after 122,460 inputs of the fuzzer, whose random pieces carry the decoder now and then; `CarriesAWindowThatWentRound` carries it before every call.
 - A decoder begun in a block larger than it asked for said it could be carried into the least one, and would have written past that one's end.
+- A zstd decoder that had been given more memory to gather a block in parted it anew for the next frame, as it should, but its move still gave each part what the earlier frame had asked for. Behind a frame of 128 KiB blocks, in the middle of
+  one with a window of 64 KiB, `httpasm_decoder_move` into as many octets as `httpasm_decoder_wanted` said wrote up to 130 KB past them. A reader who had written none of the code found it; the fuzzers carry a decoder at any time, and had not
+  come upon two such frames. The handler moves a decoder only where it asks, and never met it. `CarriesAFrameThatGathersLessThanTheOneBefore` makes the two frames.
+- br asked for 23,343,936 octets where `httpasm.h` names 23,081,792 as the most: in a block of just so many, which another body had grown, a stream of the largest window took all but the tables' first part for that window, and behind more than
+  16 MiB of content nothing of it could go to the tables any more. A window never has more now than the largest needs (`CDB_WINDOW_MOST`). The end of `HoldsAsMuchAsAStreamCanMakeIt` holds it. The handler keeps no block of more than 1 MiB.
 - A body cut short inside an entry of two joined symbols gave one octet less than zlib, though the literal was all there.
 - A test that failed once in three runs was itself wrong: it carried br's decoder into the least block it could live in, and its content was other octets in every run, so that its codes took more memory in some. What a test draws
   comes from a fixed seed.

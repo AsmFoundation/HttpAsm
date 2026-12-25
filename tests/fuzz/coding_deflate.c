@@ -39,6 +39,10 @@ static coding_end zlib_end(const uint8_t *in, size_t n, uint8_t *out, int gzip)
             end.used = n - s.avail_in;
             if (!gzip || s.avail_in == 0 || *s.next_in != 0x1F)
                 break;
+            if (s.avail_in > 1 && s.next_in[1] != 0x8B) {                       /* (no member after all: httpasm.h) */
+                end.used++;
+                break;
+            }
             FUZZ_CHECK(inflateReset(&s) == Z_OK, "inflateReset failed");        /* (another member) */
             end.answer = HTTPASM_DECODER_INPUT;
             end.used = 0;

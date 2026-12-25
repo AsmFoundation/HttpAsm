@@ -35,7 +35,7 @@ enum { CODING_TIERS = 3 };
 typedef struct coding_end {
     int answer;     /* HTTPASM_DECODER_DONE, _INPUT (cut short), _OUTPUT (more than FUZZ_OUT_MAX octets) or an error, negated */
     size_t length;  /* the octets of content before it */
-    size_t used;    /* with HTTPASM_DECODER_DONE: the octets of the body; else nothing */
+    size_t used;    /* with HTTPASM_DECODER_DONE: the octets of the body, and of a 0x1F behind it that began no other member; else nothing */
     size_t room;    /* coding_decode's: the octets of the decoder's last block */
 } coding_end;
 

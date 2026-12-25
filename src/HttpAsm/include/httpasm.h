@@ -6354,13 +6354,16 @@ int httpasm_decoder_init(httpasm_decoder *d, size_t room, uint32_t coding);
  *   gzip     members back to back, each with its optional fields, the header's CRC-16 and the
  *            content's CRC-32 and length checked. Octets behind a member that do not begin another
  *            are not part of the body, and are left (RFC 1952 has no rule for them; other decoders
- *            pass over them as well).
+ *            pass over them as well). Of 0x1F and an octet other than 0x8B the first is used, for it
+ *            may have come in a call before.
  *   deflate  the ZLIB format, its header and its Adler-32 checked; or raw DEFLATE, which some servers
  *            send under this name (RFC 9110 8.4.1.2), told apart by the first octet, whose low four
  *            bits are 8 in a ZLIB header.
  *   br       one stream, its window 16 MiB at the most.
  *   zstd     frames back to back, skippable ones passed over, each frame's window 8 MiB at the most
- *            (RFC 9659 3), its content's checksum and length checked where it gives them.
+ *            (RFC 9659 3), its content's checksum and length checked where it gives them. Behind a
+ *            whole frame an octet that can begin no other (all but 0x28 and 0x50 to 0x5F) ends the
+ *            body and is left; one that can has to be another's.
  * After HTTPASM_DECODER_DONE a gzip member or a zstd frame may follow in a later call, so a caller
  * that has more input gives it; for br and deflate, whose streams are whole then, every later call
  * answers so again and uses nothing.
