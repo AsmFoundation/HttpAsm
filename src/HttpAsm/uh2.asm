@@ -1742,6 +1742,12 @@ uh2_start:
     push    r15
     sub     rsp, ST_FRAME
     mov     r13, rdi
+    cmp     dword [r13 + usend.attempts], 0
+    jne     .tried
+    mov     rax, [rbx + conn.worker]        ; (C5) its first attempt, however long it waited for a stream: its try window begins
+    mov     rax, [rax + worker.now_ms]
+    mov     [r13 + usend.started], rax
+.tried:
     mov     eax, -EOPNOTSUPP
     cmp     dword [r13 + usend.method], HTTPASM_METHOD_CONNECT
     je      .out
@@ -1783,12 +1789,6 @@ uh2_start:
     ; does - resets every such stream with PROTOCOL_ERROR.)
     lea     rax, [rel s_scheme]
     lea     rcx, [rel s_http]
-    cmp     dword [r13 + usend.attempts], 0
-    jne     .tried
-    mov     rax, [rbx + conn.worker]        ; (C5) its first attempt, however long it waited for a stream: its try window begins
-    mov     rax, [rax + worker.now_ms]
-    mov     [r13 + usend.started], rax
-.tried:
     mov     r8d, 4
     test    dword [r12 + uh2.flags], UH2F_H3 | UH2F_SECURE  ; (C4a) QUIC is TLS 1.3 always
     jz      .scheme
@@ -4546,6 +4546,23 @@ uh2_unserved:
     jmp     uh2_fail_request                ; (a tail call)
 
 ; -----------------------------------------------------------------------------
+; uh2_waited: (C5) a request that waited for a stream on a connection which takes no more goes elsewhere: no server ever saw it. Where the
+;   connection opened a stream at all, nothing is counted, and its try window begins with its first attempt, which is still to come: a server that ends
+;   its connections after so many requests, as nginx does after a thousand, moves a burst from one to the next for as long as it takes. A
+;   connection that opened none - its dial failed, or its server ended it at once - may never open one: an attempt, bounded by that window.
+;   In: rdi = pool, rsi = usend, r12 = the connection's block, edx = the error it reports if its window closed. Clobbers the caller-saved
+;   registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+uh2_waited:
+    cmp     dword [r12 + uh2.next_id], 1
+    jbe     uh2_retry                       ; (a tail call)
+    mov     rax, [rdi + upool.worker]
+    mov     rax, [rax + worker.now_ms]
+    mov     [rsi + usend.started], rax      ; (for one that was tried before, elsewhere)
+    jmp     uh2_place                       ; (a tail call)
+
+; -----------------------------------------------------------------------------
 ; uh2_retry: a request off every list of this connection goes again: its HTTP/2 state goes, it counts an attempt (so
 ;   up_dispatch's try window bounds it, failing it with this error once passed), and it is placed anew
 ;   (ha_up_dispatch: this member's next connection, or another member).
@@ -4586,23 +4603,6 @@ uh2_place:
 ;   In: rdi = usend. Out: eax = 1 or 0. Clobbers rcx; keeps rdi.
 ; -----------------------------------------------------------------------------
 align 16
-; -----------------------------------------------------------------------------
-; uh2_waited: (C5) a request that waited for a stream on a connection which takes no more goes elsewhere: no server ever saw it. Where the
-;   connection opened a stream at all, nothing is counted, and its try window begins with its first attempt, which is still to come: a server that ends
-;   its connections after so many requests, as nginx does after a thousand, moves a burst from one to the next for as long as it takes. A
-;   connection that opened none - its dial failed, or its server ended it at once - may never open one: an attempt, bounded by that window.
-;   In: rdi = pool, rsi = usend, r12 = the connection's block, edx = the error it reports if its window closed. Clobbers the caller-saved
-;   registers. Keeps rbx, rbp, r12-r15.
-; -----------------------------------------------------------------------------
-align 16
-uh2_waited:
-    cmp     dword [r12 + uh2.next_id], 1
-    jbe     uh2_retry                       ; (a tail call)
-    mov     rax, [rdi + upool.worker]
-    mov     rax, [rax + worker.now_ms]
-    mov     [rsi + usend.started], rax      ; (for one that was tried before, elsewhere)
-    jmp     uh2_place                       ; (a tail call)
-
 uh2_repeatable:
     xor     eax, eax
     test    dword [rdi + usend.stream], UST_UPLOAD

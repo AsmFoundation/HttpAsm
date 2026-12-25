@@ -2945,12 +2945,12 @@ uh3_reset:
     mov     rsi, r15
     cmp     r13, HTTPASM_H3_REQUEST_REJECTED
     je      .rejected
-    mov     edx, -ECONNRESET
-    call    ha_uh2_retry                    ; (to TCP, once: nothing to count)
-    jmp     .out
     mov     rax, [rdi + upool.worker]       ; (C5) its try window begins anew there, however long this server took to say so
     mov     rax, [rax + worker.now_ms]
     mov     [rsi + usend.started], rax
+    mov     edx, -ECONNRESET
+    call    ha_uh2_retry                    ; (to TCP, once: nothing to count)
+    jmp     .out
 .rejected:
     call    ha_uh2_unserved
     jmp     .out
@@ -3657,12 +3657,12 @@ uh3_section:
     mov     rsi, [rsp + SE_USEND]
     lock or dword [rsi + usend.stream], UST_LOWER
     mov     rdi, [rbx + UPX + upx.pool]
-    mov     edx, -ECONNRESET
-    call    ha_uh2_retry
-    jmp     .gone
     mov     rax, [rdi + upool.worker]       ; (C5) its try window begins anew there, however long this server took to say so
     mov     rax, [rax + worker.now_ms]
     mov     [rsi + usend.started], rax
+    mov     edx, -ECONNRESET
+    call    ha_uh2_retry
+    jmp     .gone
 .malformed_block:
     ; eax = -rule: the request answers -(HTTPASM_ERROR_RULE + rule)
     mov     [rsp + SE_COUNT], eax
