@@ -56,6 +56,10 @@ the owner's pick that day.
 Each kind's figures come with where its CPU went (`getrusage` around the window): how busy the one CPU was, the
 kernel's share, and per request the minor page faults and the context switches.
 
+`COUNT=on` adds the instructions a request takes, the client's own and the kernel's, which `perf stat` counts over the timed window alone. It is for a machine
+that others use too: there a request's CPU time swings from round to round, and its instructions hardly do. They say who does less, not who is faster by how much.
+`WARMUP=10` with it: under load .NET's compiler needs longer than the usual two seconds to settle. `PERF="sudo -n perf"` where the machine lets root alone count.
+
 ## Running it
 
 ```sh
