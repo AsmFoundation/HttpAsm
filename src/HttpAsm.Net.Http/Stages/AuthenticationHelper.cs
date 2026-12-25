@@ -17,8 +17,12 @@ namespace HttpAsm.Net.Http.Stages;
 /// <para>
 /// Two loops, one in the other, as in .NET's handler; they run for the origin and, further in, for a proxy that reads the request. Basic and
 /// Digest answer for one request, which may go over any connection: <see cref="SendWithAuthAsync"/>. NTLM and Negotiate answer for a
-/// connection, in several messages that must all go over it: <see cref="SendWithNtAuthAsync"/>, which sends for the outer loop, so that a
+/// connection, in several messages that must all go over it: <see cref="SendWithNtAuthAsync"/>, which every refusal goes through first, so that a
 /// server that asks for one after the other gets both.
+/// </para>
+/// <para>
+/// Most requests are refused by nobody, and theirs is one sending in one asynchronous method, the outer loop: each one around it costs a request some thousand instructions, though it does nothing but wait.
+/// (Until 2026-12-25 the inner loop sent for the outer one, as in .NET's handler, and a third method ended the hop.)
 /// </para>
 /// <para>
 /// Footgun: a repeat sends the request's content again, whole. A content that can be read once (a <see cref="StreamContent"/> over a stream
@@ -273,7 +277,7 @@ internal static partial class AuthenticationHelper
     /// wrong.
     /// </summary>
     /// <param name="request">The request.</param>
-    /// <param name="hop">What its sendings share; its credentials are this method's to set.</param>
+    /// <param name="hop">What its sendings share; its credentials are this method's to set. An origin's was made for this call, which ends it, whatever became of the request; a proxy's is somebody else's still.</param>
     /// <param name="authUri">What the program's credentials are looked up by: the request's URI, or the proxy's.</param>
     /// <param name="async">False for a caller that blocks its own thread.</param>
     /// <param name="credentials">The program's credentials.</param>
@@ -310,10 +314,15 @@ internal static partial class AuthenticationHelper
                 }
             }
 
-            (response, var challenge) = await SendWithNtAuthAsync(request, hop, authUri, async, credentials, isProxyAuth, inner, cancellationToken).ConfigureAwait(false);
-            // What came with an answer that let the request in: Digest's next nonce, and its proof.
-            if (digest is not null && !IsAuthenticationChallenge(response, isProxyAuth))
-                preAuthCredentials!.Learn(request, preAuthCredential!, digest.ReadInformation(GetInformation(response, isProxyAuth)));
+            response = await InnerSendAsync(request, hop, async, inner, cancellationToken).ConfigureAwait(false);
+            if (!IsAuthenticationChallenge(response, isProxyAuth))
+            {
+                // What came with an answer that let the request in: Digest's next nonce, and its proof.
+                if (digest is not null)
+                    preAuthCredentials!.Learn(request, preAuthCredential!, digest.ReadInformation(GetInformation(response, isProxyAuth)));
+                return response;
+            }
+            (response, var challenge) = await SendWithNtAuthAsync(request, response, hop, authUri, async, credentials, isProxyAuth, inner, cancellationToken).ConfigureAwait(false);
 
             switch (challenge.AuthenticationType)
             {
@@ -343,9 +352,13 @@ internal static partial class AuthenticationHelper
                             break;
                         response.Dispose();
                         response = null;
-                        (response, challenge) = await SendWithNtAuthAsync(request, hop, authUri, async, credentials, isProxyAuth, inner, cancellationToken).ConfigureAwait(false);
-                        if (preAuthCredentials is not null && !IsAuthenticationChallenge(response, isProxyAuth))
-                            preAuthCredentials.Add(request, credential, digest.ReadInformation(GetInformation(response, isProxyAuth)), instead: preAuthCredential);
+                        response = await InnerSendAsync(request, hop, async, inner, cancellationToken).ConfigureAwait(false);
+                        if (!IsAuthenticationChallenge(response, isProxyAuth))
+                        {
+                            preAuthCredentials?.Add(request, credential, digest.ReadInformation(GetInformation(response, isProxyAuth)), instead: preAuthCredential);
+                            break;
+                        }
+                        (response, challenge) = await SendWithNtAuthAsync(request, response, hop, authUri, async, credentials, isProxyAuth, inner, cancellationToken).ConfigureAwait(false);
                     }
                     break;
 
@@ -363,10 +376,12 @@ internal static partial class AuthenticationHelper
                         hop.Authorize(isProxyAuth, basic);
                         response.Dispose();
                         response = null;
-                        (response, _) = await SendWithNtAuthAsync(request, hop, authUri, async, credentials, isProxyAuth, inner, cancellationToken).ConfigureAwait(false);
+                        response = await InnerSendAsync(request, hop, async, inner, cancellationToken).ConfigureAwait(false);
                         // remove previously cached (failing) creds, and keep these
-                        if (preAuthCredentials is not null && !IsAuthenticationChallenge(response, isProxyAuth))
-                            preAuthCredentials.Add(request, basic, instead: preAuthCredential);
+                        if (!IsAuthenticationChallenge(response, isProxyAuth))
+                            preAuthCredentials?.Add(request, basic, instead: preAuthCredential);
+                        else
+                            (response, _) = await SendWithNtAuthAsync(request, response, hop, authUri, async, credentials, isProxyAuth, inner, cancellationToken).ConfigureAwait(false);
                     }
                     break;
             }
@@ -385,6 +400,9 @@ internal static partial class AuthenticationHelper
             // Whatever this hop sends next is another matter: a proxy's loop runs once for each message of the origin's.
             hop.Authorize(isProxyAuth, null);
             digest?.Dispose();
+            // An origin's sends nothing more: a connection that waited for a message nobody sent goes back.
+            if (!isProxyAuth)
+                hop.Dispose();
         }
     }
 
@@ -407,7 +425,6 @@ internal static partial class AuthenticationHelper
 
     /// <summary>Sends a request to its origin, and answers the origin's 401.</summary>
     /// <param name="request">The request.</param>
-    /// <param name="hop">What its sendings share.</param>
     /// <param name="async">False for a caller that blocks its own thread.</param>
     /// <param name="credentials">The program's credentials.</param>
     /// <param name="preAuthCredentials">What origins took before, with <see cref="HttpAsmClientOptions.PreAuthenticate"/>; null without.</param>
@@ -416,7 +433,7 @@ internal static partial class AuthenticationHelper
     /// <returns>The answer; the last 401 where nothing better is to be had.</returns>
     /// <exception cref="HttpRequestException">A sending failed.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
-    public static ValueTask<HttpResponseMessage> SendWithRequestAuthAsync(HttpRequestMessage request, RequestHop hop, bool async, ICredentials credentials,
+    public static ValueTask<HttpResponseMessage> SendWithRequestAuthAsync(HttpRequestMessage request, bool async, ICredentials credentials,
         PreAuthCredentialCache? preAuthCredentials, HttpConnectionHandler connection, CancellationToken cancellationToken) =>
-        SendWithAuthAsync(request, hop, request.RequestUri!, async, credentials, preAuthCredentials, isProxyAuth: false, connection, cancellationToken);
+        SendWithAuthAsync(request, new RequestHop(), request.RequestUri!, async, credentials, preAuthCredentials, isProxyAuth: false, connection, cancellationToken);
 }

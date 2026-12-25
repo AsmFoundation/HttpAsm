@@ -619,6 +619,50 @@ public sealed partial class HttpClientAuthenticationTests
         }
     }
 
+    /// <summary>A content that writes something else each time, as one that has the time in it.</summary>
+    private sealed class Changing : HttpContent
+    {
+        /// <summary>How often it was written.</summary>
+        private int times;
+
+        /// <inheritdoc/>
+        protected override Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context) => stream.WriteAsync(Encoding.ASCII.GetBytes($"written {++times} times")).AsTask();
+
+        /// <inheritdoc/>
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Where a session is kept whose server wants contents covered, a request's first sending is covered already. A content that can be read once is sent then, though it was read for its digest before: it is kept in memory meanwhile. And one that writes something else each
+    /// time is sent as it was when it was hashed.
+    /// </summary>
+    /// <param name="which">Whose handler. (.NET's keeps no session.)</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.Workers)]
+    [InlineData(SideBySideHandler.Blocking)]
+    public async Task CoversAContentThatIsReadOnce(SideBySideHandler which)
+    {
+        Platform.RequireLinuxX64();
+        const string Fields = "WWW-Authenticate: Digest realm=\"r\", nonce=\"n\", qop=\"auth-int\"\r\n";
+        byte[] octets = [.. Enumerable.Range(0, 70_000).Select(i => (byte)(i * 7))];
+        SideBySideRun run = await SideBySide.RunAsync(which, () => Asks(Fields), async (client, origin) =>
+        {
+            Assert.Equal("in", await client.GetStringAsync(origin, Ends));
+            using HttpResponseMessage once = await client.PostAsync(origin, new StreamContent(new ReadOnce(octets)), Ends);
+            using HttpResponseMessage changing = await client.PostAsync(origin, new Changing(), Ends);
+            return $"{(int)once.StatusCode} {(int)changing.StatusCode}";
+        }, h => (h.Credentials, h.PreAuthenticate) = (Right(), true));
+        Assert.Equal("200 200", run.Program);
+        Assert.Equal(["GET", "GET", "POST", "POST"], run.Requests.Select(r => r.Method));
+        Assert.Equal(octets, run.Requests[2].Body);
+        Assert.Equal("written 1 times"u8.ToArray(), run.Requests[3].Body);
+    }
+
     // ---- what goes unasked: PreAuthenticate
 
     /// <summary>A program's credentials by place: the server's port is known only once it listens, so the cache is filled by the program.</summary>

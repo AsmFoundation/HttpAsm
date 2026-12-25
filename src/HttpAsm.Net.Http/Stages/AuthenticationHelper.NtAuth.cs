@@ -103,10 +103,11 @@ internal static partial class AuthenticationHelper
         request.Version.Major < 2 || request.VersionPolicy == HttpVersionPolicy.RequestVersionOrLower;
 
     /// <summary>
-    /// Sends a request and answers a challenge of NTLM's or Negotiate's to it: message after message over the connection that the challenge came by, the request
+    /// Goes on from a refusal, and answers a challenge of NTLM's or Negotiate's in it: message after message over the connection that the challenge came by, the request
     /// whole with each, until the server lets it in or has no more to say.
     /// </summary>
     /// <param name="request">The request.</param>
+    /// <param name="response">The refusal (<see cref="IsAuthenticationChallenge"/>); this method's from now on.</param>
     /// <param name="hop">What its sendings share.</param>
     /// <param name="authUri">What the program's credentials are looked up by: the request's URI, or the proxy's.</param>
     /// <param name="async">False for a caller that blocks its own thread.</param>
@@ -122,14 +123,17 @@ internal static partial class AuthenticationHelper
     /// Over HTTP/2 and HTTP/3 neither scheme exists. .NET's handler gives such a 401 to the program, whatever else it offers; here Digest and Basic are answered
     /// where they are offered beside, and where nothing else is, the request is asked again over HTTP/1.1, if its version policy leaves that open.
     /// </remarks>
-    private static async Task<(HttpResponseMessage Response, AuthenticationChallenge Challenge)> SendWithNtAuthAsync(HttpRequestMessage request, RequestHop hop, Uri authUri, bool async,
-        ICredentials credentials, bool isProxyAuth, HttpMessageHandlerStage inner, CancellationToken cancellationToken)
+    private static async Task<(HttpResponseMessage Response, AuthenticationChallenge Challenge)> SendWithNtAuthAsync(HttpRequestMessage request, HttpResponseMessage response, RequestHop hop, Uri authUri,
+        bool async, ICredentials credentials, bool isProxyAuth, HttpMessageHandlerStage inner, CancellationToken cancellationToken)
     {
         for (var attempt = 0; ; attempt++)
         {
-            var response = await InnerSendAsync(request, hop, async, inner, cancellationToken).ConfigureAwait(false);
-            if (!IsAuthenticationChallenge(response, isProxyAuth))
-                return (response, default);
+            if (attempt > 0)
+            {
+                response = await InnerSendAsync(request, hop, async, inner, cancellationToken).ConfigureAwait(false);
+                if (!IsAuthenticationChallenge(response, isProxyAuth))
+                    return (response, default);
+            }
             AuthenticationChallenge challenge;
             try
             {

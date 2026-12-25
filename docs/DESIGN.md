@@ -13357,7 +13357,8 @@ last answer kept, and why the last sending failed. A redirect's next hop gets a 
 The program's `ICredentials` is asked scheme by scheme, the strongest first, each once (.NET's asks twice).
 
 *Kept for the next request* (`PreAuthCredentialCache`), with `PreAuthenticate` for origins and always for a proxy: Basic with the space around the path that took it, Digest sessions with the space the challenge named. Read without a lock, replaced whole. Where the program's credentials are a
-`CredentialCache`, it is asked at each request whether it still has that object for that place. A session goes on with the server's next nonce, ends at a wrong proof, and all of them are wiped when the handler is disposed. Of several that cover a request those of the closest space go: the longest
+`CredentialCache`, it is asked at each request whether it still has that object for that place. A session goes on with the server's next nonce, ends at a wrong proof, and all of them are wiped when the handler is disposed. A server has
+sixty-four at the most, the oldest goes; a thousand servers have some, and at the next one all are asked once more. Of several that cover a request those of the closest space go: the longest
 path for Basic, as with .NET's handler, the longest that its domain names for Digest. The newest went at first, and a mutant of that order asked for a test that showed what was wrong with it: with an `ICredentials` of the program's own, a site whose one folder has users of its own refused a request at
 every change of place, for as long as anybody read it.
 

@@ -21,22 +21,8 @@ internal sealed class AuthenticationHandler(HttpConnectionHandler connection, IC
     internal override ValueTask<HttpResponseMessage> SendAsync(HttpRequestMessage request, bool async, CancellationToken cancellationToken) =>
         request.Options.TryGetValue(RequestMarks.CredentialsWithheld, out var withheld) && withheld
             ? connection.SendAsync(request, async, cancellationToken)
-            : SendCoreAsync(request, async, cancellationToken);
+            : AuthenticationHelper.SendWithRequestAuthAsync(request, async, credentials, _preAuthCredentials, connection, cancellationToken);
 
     /// <summary>The handler is disposed: what origins took before is wiped now rather than whenever the garbage collector finds it.</summary>
     public void Dispose() => _preAuthCredentials?.Dispose();
-
-    /// <summary>One hop of a request, with credentials.</summary>
-    /// <param name="request">The request.</param>
-    /// <param name="async">False for a caller that blocks its own thread.</param>
-    /// <param name="cancellationToken">Cancels it.</param>
-    /// <returns>The answer.</returns>
-    /// <exception cref="HttpRequestException">A sending failed.</exception>
-    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
-    private async ValueTask<HttpResponseMessage> SendCoreAsync(HttpRequestMessage request, bool async, CancellationToken cancellationToken)
-    {
-        // Ended with the request, whatever became of it: a connection that waited for a message nobody sent goes back, the credentials are wiped.
-        using var hop = new RequestHop();
-        return await AuthenticationHelper.SendWithRequestAuthAsync(request, hop, async, credentials, _preAuthCredentials, connection, cancellationToken).ConfigureAwait(false);
-    }
 }
