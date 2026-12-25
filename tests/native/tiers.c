@@ -3907,6 +3907,261 @@ static int quic_tiers(long randoms)
     return 0;
 }
 
+/* ---- httpasm_crc32 (compress/crc32.asm, M5's client, C5) -----------------------------------------
+ * v1 reads tables, v2 and up fold by carry-less multiplication (when the CPU has it). */
+
+/* crc32_oracle: the CRC-32 of p[0..n) continued from crc, one bit after another as RFC 1952 8 defines it (the polynomial's
+ * bits reversed, the register and the answer complemented): nothing of the library's tables or constants in it. */
+static uint32_t crc32_oracle(uint32_t crc, const uint8_t *p, size_t n)
+{
+    crc = ~crc;
+    for (size_t i = 0; i < n; i++) {
+        crc ^= p[i];
+        for (int bit = 0; bit < 8; bit++)
+            crc = crc >> 1 ^ (0xEDB88320u & (0u - (crc & 1)));
+    }
+    return ~crc;
+}
+
+/* crc32_tiers: every length up to 700 octets - several of the folding's 64-octet steps, every number of its 16-octet ones, every
+ * tail - and `randoms` random ones up to 16 KiB, each continued from a random checksum and ending at the guard page, at every
+ * tier; and in two calls cut anywhere, the second at another tier, for a checksum begun by one version is another's to go on
+ * with. Returns 0 when every answer is the oracle's, 1 at the first that is not. */
+static int crc32_tiers(long randoms)
+{
+    long checked = 0;
+    for (long i = -701; i < randoms; i++) {
+        size_t n = i < 0 ? (size_t)(i + 701) : (size_t)(rng() % (rng() % 4 == 0 ? 16384 : 1500)), cut = (size_t)(rng() % (n + 1));
+        uint8_t *p = page_end - n;
+        for (size_t k = 0; k < n; k++)
+            p[k] = (uint8_t)rng();
+        uint32_t from = rng() % 4 == 0 ? 0 : (uint32_t)rng(), expected = crc32_oracle(from, p, n);
+        for (size_t t = 0; t < TIERS; t++) {
+            uint64_t features = httpasm_cpu_limit(caps[t]);
+            uint32_t whole = httpasm_crc32(from, p, n), begun = httpasm_crc32(from, p, cut);
+            httpasm_cpu_limit(caps[(t + 1) % TIERS]);
+            uint32_t two = httpasm_crc32(begun, p + cut, n - cut);
+            if (whole != expected || two != expected) {
+                fprintf(stderr, "httpasm_crc32 at %s (features %#llx) over %zu octets from %#x: expected %#x, got %#x, and %#x cut at %zu\n",
+                        cap_names[t], (unsigned long long)features, n, from, expected, whole, two, cut);
+                return 1;
+            }
+            checked++;
+        }
+    }
+    printf("httpasm_crc32: %ld checksums, every tier agrees with the oracle\n", checked);
+    return 0;
+}
+
+/* ---- httpasm_decoder_* (compress/coding*.asm, M5's client, C5) -------------------------------------
+ * The loops that read symbols have a version with BMI2 (SHLX, SHRX, BZHI), a stored block's copies one with AVX2 (v3), and
+ * gzip's checksum one with PCLMULQDQ (v2). The contents are made here and compressed by the library's own encoders, whose
+ * tests hold them to the reference libraries; what those encoders never write (Brotli's literal contexts) comes in a body of
+ * Google's. */
+
+/* The most octets of a content, and of a body; a block's: more than httpasm.h says that any body can make a decoder want. */
+enum { CODING_CONTENT = 1 << 18, CODING_BODY = CODING_CONTENT + PAGE, CODING_BLOCK = 24 << 20 };
+
+/* Where coding_check's pieces of body, its rooms and the decoder's two blocks end: an inaccessible page after each. */
+static uint8_t *coding_in_end, *coding_out_end, *coding_block_end[2];
+
+/* coding_place: a new mapping of room octets -> its end, an inaccessible page. Memory is taken only where it is touched. Ends
+ * the program with 2 when there is none to be had. */
+static uint8_t *coding_place(size_t room)
+{
+    uint8_t *map = mmap(NULL, room + PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (map == MAP_FAILED || mprotect(map + room, PAGE, PROT_NONE) != 0) {
+        perror("tiers: a guarded place for the decoder");
+        exit(2);
+    }
+    return map + room;
+}
+
+/* coding_content: fills p[0..n) with octets that compress as a page's do: words of a list, the first ones more often, numbers,
+ * copies of what stood up to 100,000 octets before, runs, and now and then octets no code makes shorter. */
+static void coding_content(uint8_t *p, size_t n)
+{
+    static const char *const words[] = { " the", "<div class=\"", "\">", "</div>\n", " of", " and", "function(", ");\n", "return ", "\"name\":", ",\"id\":",
+                                         " information", "https://www.", ".com/", " International", "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D", "0123456789", " = ", "{", "}" };
+    for (size_t at = 0; at < n;) {
+        uint64_t r = rng();
+        size_t left = n - at, length = 1 + (size_t)(r >> 8) % 40;
+        unsigned kind = (unsigned)(r % 32);
+        if (kind == 0) {                                                /* noise, sometimes enough of it for a stored block */
+            length = (r >> 16) % 8 == 0 ? 3000 : length;
+            for (size_t k = 0; k < length && k < left; k++)
+                p[at + k] = (uint8_t)rng();
+        } else if (kind == 1) {                                         /* a run of one octet */
+            length = 1 + (size_t)(r >> 8) % 700;
+            memset(p + at, (int)(r >> 24 & 0xFF), length < left ? length : left);
+        } else if (kind < 12 && at > 0) {                               /* a copy, which may overlap itself */
+            size_t back = 1 + (size_t)(r >> 16) % (kind == 2 ? 100000 : kind < 6 ? 5000 : 300);
+            if (back > at)
+                back = at;
+            length = 3 + (size_t)(r >> 40) % (kind == 3 ? 900 : 30);
+            for (size_t k = 0; k < length && k < left; k++)
+                p[at + k] = p[at + k - back];
+        } else {
+            size_t of = sizeof words / sizeof words[0], pick = (size_t)(r >> 16) % of * ((size_t)(r >> 32) % of) / of;
+            length = strlen(words[pick]);
+            memcpy(p + at, words[pick], length < left ? length : left);
+        }
+        at += length < left ? length : left;
+    }
+}
+
+/* coding_check: one body through the decoder.
+ *   coding, body, n  the coding and the body;  content, length  what it must give
+ *   tier   below TIERS: the body in one piece into a room of its content's length, at that tier. TIERS: in random pieces into
+ *          random rooms, every call at another tier, for each version must leave the decoder as every other expects it.
+ * Returns 0; 1, after a report, for another answer or content, or octets left over. */
+static int coding_check(uint32_t coding, const uint8_t *body, size_t n, const uint8_t *content, size_t length, size_t tier)
+{
+    size_t room = httpasm_decoder_room(coding), at = 0, got = 0;
+    unsigned block = 0;
+    uint64_t features = tier < TIERS ? httpasm_cpu_limit(caps[tier]) : 0;
+    httpasm_decoder *d = (httpasm_decoder *)(coding_block_end[block] - room);
+    int answer = httpasm_decoder_init(d, room, coding);
+    while (answer != HTTPASM_DECODER_DONE) {
+        size_t give = n - at, take = length - got;
+        if (tier == TIERS) {
+            size_t some = (size_t)(rng() % (rng() % 4 == 0 ? 30000 : 200)), more = (size_t)(rng() % (rng() % 4 == 0 ? 60000 : 400));
+            give = some < give ? some : give;
+            take = more < take ? more : take;
+            features = httpasm_cpu_limit(caps[rng() % TIERS]);
+        }
+        httpasm_decoder_io io = { memcpy(coding_in_end - give, body + at, give), give, coding_out_end - take, take };
+        answer = httpasm_decoder_decode(d, &io);
+        size_t gave = take - io.out_left;
+        at += give - io.in_left;
+        if (memcmp(coding_out_end - take, content + got, gave) != 0) {
+            fprintf(stderr, "httpasm_decoder_decode, coding %u, at %s (features %#llx): other content among octets %zu to %zu of %zu\n", coding,
+                    tier < TIERS ? cap_names[tier] : "every tier", (unsigned long long)features, got, got + gave, length);
+            return 1;
+        }
+        got += gave;
+        if (answer == HTTPASM_DECODER_ROOM) {                           /* br and zstd: a larger window, which their header names */
+            size_t wanted = httpasm_decoder_wanted(d);
+            httpasm_decoder *to = (httpasm_decoder *)(coding_block_end[block ^ 1] - wanted);
+            if (wanted > CODING_BLOCK || httpasm_decoder_move(to, wanted, d) != 0) {
+                fprintf(stderr, "httpasm_decoder_wanted, coding %u: %zu octets, and no move into them\n", coding, wanted);
+                return 1;
+            }
+            d = to;
+            block ^= 1;
+        } else if (answer < 0 || (answer == HTTPASM_DECODER_INPUT && at == n)) {
+            break;                                                      /* (broken, or cut short: neither is true) */
+        }
+    }
+    if (answer != HTTPASM_DECODER_DONE || at != n || got != length) {
+        fprintf(stderr, "httpasm_decoder_decode, coding %u, at %s (features %#llx): %d after %zu of %zu octets, %zu of the body's %zu used\n", coding,
+                tier < TIERS ? cap_names[tier] : "every tier", (unsigned long long)features, answer, got, length, at, n);
+        return 1;
+    }
+    return 0;
+}
+
+/* A br body with several codes for its literals, chosen by the two octets before each: what Google's encoder makes of text at quality 11
+ * (the fuzzer coding_brotli's seed page-q11); its content's length and CRC-32. */
+static const char coding_contexts[] =
+    "1ba41a208cc2b6ed318b91a33c6acfffa6eafe97e9b974213748697d4ac712b9e0023e7ddc1355161aa255c954a93ac5b1ed241b234fc0fb99aeb74d"
+    "4dd379bbfaf43413588dd2d57fc93ea2bf3f405085ed0b92235d5586aaeb93e7608e7759570423ff7ea127e07f250ceb7011c2f8904744a7e3f8d539"
+    "9575023c48e49c8b60dcf1f18ca15d8ad4ecfb915ae5ec66366039b43d544f4ecffe52ad734f67c728e6ebbdfba6cff77594f930b454fdf8fafab13f"
+    "ebf12b850a978b1b3bdb75c462814e52d65f6e9e43700d839632ffc6fd818da1b763a13fffa8c671330cb9a954a7b8188fd21ad96bb4499f7ab35898"
+    "d418c7b55be467de97c544854225f8e08c1b8804eaf57b67043ff10438161c8d12c79815cea25e1f6d6608bcad5b17bd1d71ce3fbb18c1f998650d07"
+    "bde84c109938574a92dad6c351440693a562845182d77facdd31046c03a6cf19a9e0257f5ab701bd176601ab3eff523f3c568ea68cd000f600efe789"
+    "b3de13264541d5849255d07620acddb3f127d9a3fa2d3aff3e953ea38f095112cf6497367cb1c69c1a8305a6539c5d6be5cbbc27f2b5e842455d4f39"
+    "bd4a031e7bc7c2673ee0ba4f8209f9ed4e849777139609353fbde976b5a309f289e9eaf096e560133f121cb7a2f9719502138180961f976e1c11ce7b"
+    "e26088a1b6d72ad0111a6e1f22b931a9d6ec616569d82ca92052a433d132ea931d88fd812ed89b217a6c1fabc8cee757f645202191f488e43ee17111"
+    "7c74afd6587b9f121e4b3c1ad96afe75aabcc1ea217e26cba5c95459b381372925732828c7adf6c30724c2bdf17f3cf5c592438af6e3677e89f297b4"
+    "6ba7c2fa07821c50b1ae4518a5d1f36d3d10eb12679ab293776813916683b831871d8df91f5c1beab9c9a276c76c60cf328e8c5b4f65709f257e141d"
+    "625289cef9b0de97cec77c535bcaee9cd22c020728dd74b0c0aff4bb86f617c23d2f9c6c53b301b1fabe7326cf217db430c5ed77046a26acb094157c"
+    "e43c5750a5b46fbe6819c8abdb8710c0b8f94120aa1762a23fe673017f38b1cd072a0c0e3a19bc693b7547e84fdcaabd933e7a632bde700163ce7d54"
+    "531322e91b2deec31f04fea2c0f777ee756d8f2031e2d396f041ef693c2491bbd7aa7ae7cdaec48a1f6d5d3d0a364f8776b06fc3ab986c62bb6bb254"
+    "21ef1be33d06ed8317e79af5de7bfa7db492e9570b3c79b82dbf5d2c97df29c6c3ef1699f065e1b340ed83f86b8548fe7a41377fa3e8017fb3c0d50f"
+    "b46b4d757ce45ee0f7a9d3009f6613beccac05a6123f264dfe18abf96b14f0afe096be53a6ef04202cbf0d387c6607f83a7563e0dbec491002f96386"
+    "cd5f13837f85a7f4dd32da13806af96dd8c3a769852f8398efbc027ec65cf1275fbb8ca04b2b41972602491981249f40922190240a24d102997bd602"
+    "99715b81244020c75c09249d058a360245b302455302456981224ba0481128e20a14b1042a7743a7daf0b6cadb34bf55df7c8beaf3ad7702cb2d51ef"
+    "e8dde843ead872f91f0905e8c4e9ffd964059a23c00f3a8d913e246be036ed25482be60c46a303ab89c0a916df42997235a42540abd61a743b8dee80"
+    "ada6d7482f04c03a02841730adce809647709a294b97066d69f06ce9565d00551290ee00ac1241780746e702fb410be034b185a5eab1112f0416b6ca"
+    "42e43512eb805501888e06a302c0aa36e0548945a5d15a040ddba2d661013f2800a43a02ebd620ade6008c6a0c563744c7e1e170d90cd659dcaa35a0"
+    "ea08f4610160151644c506d34e0b60550938eba6ff01";
+enum { CODING_CONTEXTS_LENGTH = 6821 };
+#define CODING_CONTEXTS_CRC32 0x3ab08ab0u
+
+/* coding_tiers: `randoms` contents of up to 256 KiB, most of them under 12 KiB, each as gzip, both kinds of deflate, br and zstd, every
+ * body whole at every tier and once more in pieces that change the tier; then the body with literal contexts. Returns 0 when
+ * every one gave its content back, 1 at the first that did not. */
+static int coding_tiers(long randoms)
+{
+    static uint8_t content[CODING_CONTENT], body[CODING_BODY], contexts[2048];
+    enum { ZLIB_HEAD = 2, ZLIB_TAIL = 4, GZIP_HEAD = 10 };
+    long checked = 0;
+    coding_in_end = coding_place(CODING_BODY);
+    coding_out_end = coding_place(CODING_CONTENT);
+    coding_block_end[0] = coding_place(CODING_BLOCK);
+    coding_block_end[1] = coding_place(CODING_BLOCK);
+    for (long i = 0; i < randoms; i++) {
+        size_t n = (size_t)(rng() % (rng() % 16 == 0 ? CODING_CONTENT : rng() % 4 == 0 ? 100 : 12000));
+        coding_content(content, n);
+        for (int kind = 0; kind < 5; kind++) {
+            httpasm_cpu_limit(HTTPASM_CPU_ALL);
+            uint32_t coding = kind == 0 ? HTTPASM_CODING_GZIP : kind < 3 ? HTTPASM_CODING_DEFLATE : kind == 3 ? HTTPASM_CODING_BR : HTTPASM_CODING_ZSTD;
+            uint8_t *start = body;
+            int64_t length;
+            if (kind == 0) {                                            /* gzip: the ZLIB stream's DEFLATE blocks in a member of RFC 1952's */
+                static const uint8_t head[GZIP_HEAD] = { 0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255 };
+                length = httpasm_zlib_compress(body + GZIP_HEAD - ZLIB_HEAD, CODING_BODY - GZIP_HEAD - 8, content, n);
+                memcpy(body, head, GZIP_HEAD);
+                length += GZIP_HEAD - ZLIB_HEAD - ZLIB_TAIL;
+                uint32_t tail[2] = { crc32_oracle(0, content, n), (uint32_t)n };
+                memcpy(body + length, tail, 8);
+                length += 8;
+            } else if (kind == 1) {
+                length = httpasm_zlib_compress(body, CODING_BODY, content, n);
+            } else if (kind == 2) {                                     /* raw DEFLATE, which begins with no ZLIB header */
+                length = httpasm_zlib_compress(body, CODING_BODY, content, n) - ZLIB_HEAD - ZLIB_TAIL;
+                start = body + ZLIB_HEAD;
+                if ((start[0] & 0x0F) == 8)                             /* (a first block that looks like one is read as one) */
+                    continue;
+            } else {
+                length = kind == 3 ? httpasm_brotli_compress(body, CODING_BODY, content, n) : httpasm_zstd_compress(body, CODING_BODY, content, n);
+            }
+            if (length < 0) {
+                fprintf(stderr, "coding %u: %zu octets of content not compressed: %lld\n", coding, n, (long long)length);
+                return 1;
+            }
+            for (size_t t = 0; t <= TIERS; t++) {
+                if (coding_check(coding, start, (size_t)length, content, n, t))
+                    return 1;
+                checked++;
+            }
+        }
+    }
+    /* What it holds is not here in plain: the first tier's answer is held to the content's checksum, and the others to that. */
+    size_t length = hex_octets(coding_contexts, contexts), n = 0;
+    httpasm_cpu_limit(caps[0]);
+    httpasm_decoder *d = (httpasm_decoder *)(coding_block_end[0] - CODING_BLOCK);
+    httpasm_decoder_io io = { contexts, length, content, sizeof content };
+    int answer = httpasm_decoder_init(d, CODING_BLOCK, HTTPASM_CODING_BR);
+    if (answer == 0)
+        answer = httpasm_decoder_decode(d, &io);
+    n = sizeof content - io.out_left;
+    if (answer != HTTPASM_DECODER_DONE || n != CODING_CONTEXTS_LENGTH || crc32_oracle(0, content, n) != CODING_CONTEXTS_CRC32) {
+        fprintf(stderr, "the body with literal contexts at v1: %d, %zu octets, CRC-32 %#x\n", answer, n, crc32_oracle(0, content, n));
+        return 1;
+    }
+    for (long i = 0; i < 20; i++) {
+        for (size_t t = 0; t <= TIERS; t++) {
+            if (coding_check(HTTPASM_CODING_BR, contexts, length, content, n, t))
+                return 1;
+            checked++;
+        }
+    }
+    printf("httpasm_decoder_decode: %ld bodies of gzip, deflate, br and zstd, whole at every tier and in pieces across them, every one its content\n", checked);
+    return 0;
+}
+
 /* main: sets up the guard page, prints the tiers this CPU (or SDE) gives, and runs every
  * routine's comparison. Returns 0, 1 on a mismatch, or 2 on a usage or setup error. */
 int main(int argc, char **argv)
@@ -4000,6 +4255,10 @@ int main(int argc, char **argv)
         failed = hpack_tiers(randoms / 4);
     if (!failed)
         failed = quic_tiers(randoms / 200);
+    if (!failed)
+        failed = crc32_tiers(randoms / 100);
+    if (!failed)
+        failed = coding_tiers(randoms / 500);
 
     httpasm_cpu_limit(HTTPASM_CPU_ALL);
     (void)start_features;

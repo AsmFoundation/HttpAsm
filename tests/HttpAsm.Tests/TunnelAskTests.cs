@@ -856,7 +856,9 @@ public sealed class TunnelAskTests
         using var proxy = new ScriptedProxy(hop =>
         {
             hop.ReadHead();
-            hop.Send($"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 299 Odd\r\nProxy-Authentication-Info: nextnonce=\"n\"\r\nX-Proof: {(proves ? "right" : "wrong")}\r\nContent-Length: 7\r\n\r\n");
+            // (Octets behind the head of the one who is turned away: the fields must be told where they still lie.)
+            hop.Send($"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 299 Odd\r\nProxy-Authentication-Info: nextnonce=\"n\"\r\nX-Proof: {(proves ? "right" : "wrong")}\r\nContent-Length: 7\r\n\r\n"
+                + (proves ? "" : new string('x', 500)));
             if (proves)
             {
                 hop.Relay(origin.Port);

@@ -8,8 +8,6 @@ using System.Net.Security;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Authentication.ExtendedProtection;
-using System.Security.Cryptography;
-using System.Text;
 using HttpAsm.Net.Http.Internal;
 
 namespace HttpAsm.Net.Http.Stages;
@@ -188,32 +186,28 @@ internal static partial class AuthenticationHelper
     {
         var scheme = challenge.AuthenticationType;
         var held = response;
+        // Whether the server has said something on the connection that waits, and hears nothing of it yet.
+        var owed = false;
         try
         {
-            using var binding = hop.EndPoint is { } endPoint ? new EndPointBinding(endPoint) : null;
-            var authClientOptions = new NegotiateAuthenticationClientOptions
-            {
-                Package = NameOf(scheme),
-                Credential = challenge.Credential,
-                TargetName = "HTTP/" + await GetServiceHostAsync(request, authUri, isProxyAuth, cancellationToken).ConfigureAwait(false),
-                // When connecting to proxy server don't enforce the integrity to avoid
-                // compatibility issues. The assumption is that the proxy server comes
-                // from a trusted source.
-                RequiredProtectionLevel = isProxyAuth ? ProtectionLevel.None : ProtectionLevel.Sign,
-                Binding = binding,
-            };
-            using var authContext = new NegotiateAuthentication(authClientOptions);
+            var (authContext, binding) = await ConverseAsync(challenge, request, authUri, isProxyAuth, hop.EndPoint, cancellationToken).ConfigureAwait(false);
+            using var bound = binding;                                      // (disposed after the conversation, which it must outlive)
+            using var ends = authContext;
             var challengeData = challenge.ChallengeData;
-            hop.Converses = true;
             for (var message = 0; ; message++)
             {
-                if (GetMessage(authContext, scheme, challengeData, out _) is not { } token)
+                owed = challengeData is { Length: > 0 };
+                // The scheme's name alone in the middle of a conversation: the server has forgotten it, or wants nothing more to do with it. (.NET's handler asks its NTLM all the same, which throws at a challenge without octets.)
+                if ((message > 0 && !owed) || GetMessage(authContext, scheme, challengeData, out _) is not { } token)
                 {
-                    // Response indicated denial even after login, or no message can be made (no ticket, no library to make it): stop processing and
-                    // return current response. (Its connection, if it waits, goes back with the hop.)
+                    // Response indicated denial even after login, or no message can be made (no ticket, no library to make it, a challenge that is
+                    // none): stop processing and return current response.
                     held = null;
                     return response;
                 }
+
+                // (after NTLM's last message nothing more is said over the connection: a handler that keeps none lets it close then)
+                hop.Converses = !authContext.IsAuthenticated;
 
                 // The challenge's connection is this message's, once the challenge was read to its end.
                 hop.Connection = hop.Kept;
@@ -240,6 +234,7 @@ internal static partial class AuthenticationHelper
                     return null;
                 }
                 held = response;
+                owed = false;
 
                 if (authContext.IsAuthenticated
                     || !TryGetChallengeDataForScheme(scheme, GetResponseAuthenticationHeaderValues(response, isProxyAuth), isProxyAuth, out challengeData))
@@ -250,8 +245,13 @@ internal static partial class AuthenticationHelper
                     // Tail response for Negotiate on successful authentication. Validate it before we proceed.
                     _ = GetMessage(authContext, scheme, challengeData, out var statusCode);
                     if (statusCode > NegotiateAuthenticationStatusCode.ContinueNeeded)
+                    {
+                        // Nothing more goes over that connection: the next request there would be answered with no proof asked for.
+                        hop.Kept?.Close();
+                        hop.Kept = null;
                         throw new HttpRequestException(HttpRequestError.UserAuthenticationError,
                             $"The server let the request in, but failed to prove who it is itself: its last {NameOf(scheme)} message does not hold ({statusCode}).", null, HttpStatusCode.Unauthorized);
+                    }
                     break;
                 }
             }
@@ -261,8 +261,42 @@ internal static partial class AuthenticationHelper
         finally
         {
             hop.Converses = false;
+            if (owed)
+            {
+                // The server waits for a message that will not come - there is none, or the request was cancelled -, and would take whatever came next for it.
+                hop.Connection?.Close();
+                hop.Kept?.Close();
+                hop.Connection = hop.Kept = null;
+            }
             held?.Dispose();
         }
+    }
+
+    /// <summary>Begins a conversation of NTLM's or Negotiate's.</summary>
+    /// <param name="challenge">The challenge, with the credentials for it.</param>
+    /// <param name="request">The request, whose Host field names the service; null for a CONNECT.</param>
+    /// <param name="authUri">Who asks: the request's URI, or the proxy's.</param>
+    /// <param name="isProxyAuth">True where a proxy asks.</param>
+    /// <param name="endPoint">What binds the messages to the TLS connection (<see cref="RequestHop.EndPoint"/>), or null.</param>
+    /// <param name="cancellationToken">Cancels the lookup of the service's name.</param>
+    /// <returns>The conversation, and what it is bound with, or null: both the caller's to dispose, the binding not before the last message.</returns>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    internal static async ValueTask<(NegotiateAuthentication Conversation, IDisposable? Binding)> ConverseAsync(AuthenticationChallenge challenge, HttpRequestMessage? request, Uri authUri, bool isProxyAuth,
+        byte[]? endPoint, CancellationToken cancellationToken)
+    {
+        var service = await GetServiceHostAsync(request, authUri, isProxyAuth, cancellationToken).ConfigureAwait(false);
+        var binding = endPoint is null ? null : new EndPointBinding(endPoint);
+        return (new NegotiateAuthentication(new NegotiateAuthenticationClientOptions
+        {
+            Package = NameOf(challenge.AuthenticationType),
+            Credential = challenge.Credential,
+            TargetName = "HTTP/" + service,
+            // When connecting to proxy server don't enforce the integrity to avoid
+            // compatibility issues. The assumption is that the proxy server comes
+            // from a trusted source.
+            RequiredProtectionLevel = isProxyAuth ? ProtectionLevel.None : ProtectionLevel.Sign,
+            Binding = binding,
+        }), binding);
     }
 
     /// <summary>Whether a sending that failed may be made again as if it had never been: the server cannot have acted on it.</summary>
@@ -274,13 +308,13 @@ internal static partial class AuthenticationHelper
         error == Errors.NotConnected
         || (error is ConnectionReset or BrokenPipe && request.Content is null && BlockingEngine.IsIdempotent(request.Method));
 
-    /// <summary>The next message of a conversation, as the field's value.</summary>
+    /// <summary>The next message of a conversation.</summary>
     /// <param name="authContext">The conversation.</param>
     /// <param name="scheme">Its scheme.</param>
     /// <param name="challengeData">What the server said, in Base64; null for nothing yet.</param>
     /// <param name="statusCode">What became of it.</param>
-    /// <returns>The value, for the hop to wipe; null where there is none to send: the conversation is over, or came to nothing.</returns>
-    private static byte[]? GetMessage(NegotiateAuthentication authContext, AuthenticationType scheme, byte[]? challengeData, out NegotiateAuthenticationStatusCode statusCode)
+    /// <returns>What the field says; null where there is nothing to send: the conversation is over, or came to nothing.</returns>
+    internal static TokenValue? GetMessage(NegotiateAuthentication authContext, AuthenticationType scheme, byte[]? challengeData, out NegotiateAuthenticationStatusCode statusCode)
     {
         var incoming = Array.Empty<byte>();
         if (challengeData is { Length: > 0 })
@@ -293,15 +327,19 @@ internal static partial class AuthenticationHelper
             }
             incoming = incoming[..length];
         }
-        if (authContext.GetOutgoingBlob(incoming, out statusCode) is not { Length: > 0 } outgoing || statusCode > NegotiateAuthenticationStatusCode.ContinueNeeded)
+        byte[]? outgoing;
+        try
+        {
+            outgoing = authContext.GetOutgoingBlob(incoming, out statusCode);
+        }
+        catch (Exception) when (incoming.Length > 0)
+        {
+            // A token cut short makes .NET's own NTLM read past its end (ArgumentOutOfRangeException), and .NET's handler lets that out to the program. What a
+            // server sends is its fault, whatever it does to the reader.
+            statusCode = NegotiateAuthenticationStatusCode.InvalidToken;
             return null;
-        var name = NameOf(scheme);
-        var value = new byte[name.Length + 1 + Base64.GetMaxEncodedToUtf8Length(outgoing.Length)];
-        Encoding.ASCII.GetBytes(name, value);
-        value[name.Length] = (byte)' ';
-        Base64.EncodeToUtf8(outgoing, value.AsSpan(name.Length + 1), out _, out _);
-        CryptographicOperations.ZeroMemory(outgoing);
-        return value;
+        }
+        return outgoing is { Length: > 0 } && statusCode <= NegotiateAuthenticationStatusCode.ContinueNeeded ? new TokenValue(NameOf(scheme), outgoing) : null;
     }
 
     /// <summary>Reads an answer to its end, and drops it, so that its connection is free for the next message.</summary>
@@ -319,20 +357,20 @@ internal static partial class AuthenticationHelper
     }
 
     /// <summary>The host by which Kerberos knows the service that asks (its SPN, after "HTTP/").</summary>
-    /// <param name="request">The request.</param>
+    /// <param name="request">The request; null for a proxy's CONNECT.</param>
     /// <param name="authUri">Who asks: the request's URI, or the proxy's.</param>
     /// <param name="isProxyAuth">True for a proxy.</param>
     /// <param name="cancellationToken">Cancels the lookup.</param>
     /// <returns>The request's own Host field as it stands; else the URI's host by the name that its address record has, for a service is registered by that one and not by an
     /// alias (CNAME); an address as it is.</returns>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
-    private static async ValueTask<string> GetServiceHostAsync(HttpRequestMessage request, Uri authUri, bool isProxyAuth, CancellationToken cancellationToken)
+    private static async ValueTask<string> GetServiceHostAsync(HttpRequestMessage? request, Uri authUri, bool isProxyAuth, CancellationToken cancellationToken)
     {
         // Calculate SPN (Service Principal Name) using the host name of the request.
         // Use the request's 'Host' header if available. Otherwise, use the request uri.
         // Ignore the 'Host' header if this is proxy authentication since we need to use
         // the host name of the proxy itself for SPN calculation.
-        if (!isProxyAuth && request.Headers.Host is { } named)
+        if (!isProxyAuth && request?.Headers.Host is { } named)
         {
             // Use the host name without any normalization.
             return named;

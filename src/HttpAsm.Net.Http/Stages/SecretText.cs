@@ -1,52 +1,54 @@
-using System.Buffers;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 
 namespace HttpAsm.Net.Http.Stages;
 
 /// <summary>
-/// (C5) A user name or a password as UTF-8, for the length of a call: in memory that is wiped before anybody else gets it. The string it is made
+/// (C5) A user name or a password as UTF-8, for the length of a call: in memory that is wiped at its end, and that the garbage collector does not move meanwhile, for that would leave a copy behind. The string it is made
 /// of is the program's (<see cref="System.Net.NetworkCredential.Password"/>), and nothing here can wipe that one.
 /// </summary>
 /// <remarks>UTF-8 whether or not the server asks for it: the one charset the RFCs define, and what .NET's handler sends.</remarks>
 internal readonly ref struct SecretText
 {
-    /// <summary>The rented array; its first octets are the text.</summary>
-    private readonly byte[] _array;
+    /// <summary>The octets of its stack that a caller lends (stackalloc): enough for nearly every name and password. A longer one gets an array of its own.</summary>
+    internal const int OnStack = 256;
 
-    /// <summary>How many of them.</summary>
-    private readonly int _length;
+    /// <summary>The text, in the caller's room or in an array.</summary>
+    private readonly Span<byte> _octets;
 
     /// <summary>The text's octets.</summary>
-    internal ReadOnlySpan<byte> Octets => _array.AsSpan(0, _length);
+    internal ReadOnlySpan<byte> Octets => _octets;
 
     /// <summary>Copies a text.</summary>
     /// <param name="text">It. Half of a surrogate pair becomes U+FFFD, as .NET's handler sends it.</param>
     /// <param name="composed">Whether it is brought into Unicode's form C first: an "e" and an accent after it are one character then, as other keyboards type it.</param>
-    internal SecretText(string text, bool composed)
+    /// <param name="room">Room on the caller's stack, <see cref="OnStack"/> octets, for this text alone: <see cref="Dispose"/> wipes it.</param>
+    internal SecretText(string text, bool composed, Span<byte> room)
     {
         // Text in US-ASCII is in form C already.
-        if (composed && !Ascii.IsValid(text) && TryCompose(text, out _array!, out _length))
+        if (composed && !Ascii.IsValid(text) && TryCompose(text, room, out _octets))
             return;
-        (_array, _length) = Encode(text);
+        _octets = Encode(text, room);
     }
 
     /// <summary>A text in Unicode's form C, by way of characters that are wiped as the octets are: <see cref="string.Normalize()"/> would leave
     /// one more password behind as a string.</summary>
     /// <param name="text">It.</param>
-    /// <param name="array">Receives the octets, in a rented array.</param>
-    /// <param name="length">Receives how many.</param>
+    /// <param name="room">The caller's room.</param>
+    /// <param name="octets">Receives the octets.</param>
     /// <returns>False for a text that has no form of Unicode's, half of a surrogate pair in it: it goes as it is then.</returns>
-    private static bool TryCompose(ReadOnlySpan<char> text, out byte[]? array, out int length)
+    private static bool TryCompose(ReadOnlySpan<char> text, Span<byte> room, out Span<byte> octets)
     {
-        (array, length) = (null, 0);
-        char[]? characters = null;
+        octets = default;
+        scoped Span<char> characters = default;
         try
         {
-            characters = ArrayPool<char>.Shared.Rent(text.GetNormalizedLength(NormalizationForm.FormC));
+            var most = text.GetNormalizedLength(NormalizationForm.FormC);
+            characters = most <= OnStack ? stackalloc char[OnStack] : GC.AllocateUninitializedArray<char>(most, pinned: true);
             if (!text.TryNormalize(characters, out var written, NormalizationForm.FormC))
                 return false;
-            (array, length) = Encode(characters.AsSpan(0, written));
+            octets = Encode(characters[..written], room);
             return true;
         }
         catch (ArgumentException)
@@ -55,24 +57,22 @@ internal readonly ref struct SecretText
         }
         finally
         {
-            if (characters is not null)
-                ArrayPool<char>.Shared.Return(characters, clearArray: true);
+            CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(characters));
         }
     }
 
-    /// <summary>Characters as UTF-8, in a rented array.</summary>
+    /// <summary>Characters as UTF-8.</summary>
     /// <param name="text">The characters.</param>
-    /// <returns>The array, and how much of it is used.</returns>
-    private static (byte[] Array, int Length) Encode(ReadOnlySpan<char> text)
+    /// <param name="room">Where to, if they fit.</param>
+    /// <returns>The octets: in the room, or in an array that is never moved.</returns>
+    private static Span<byte> Encode(scoped ReadOnlySpan<char> text, Span<byte> room)
     {
-        var array = ArrayPool<byte>.Shared.Rent(Encoding.UTF8.GetByteCount(text));
-        return (array, Encoding.UTF8.GetBytes(text, array));
+        var length = Encoding.UTF8.GetByteCount(text);
+        if (length > room.Length)
+            room = GC.AllocateUninitializedArray<byte>(length, pinned: true);
+        return room[..Encoding.UTF8.GetBytes(text, room)];
     }
 
-    /// <summary>Wipes the text and gives its memory back. Footgun: once alone, as every struct that gives something back.</summary>
-    public void Dispose()
-    {
-        CryptographicOperations.ZeroMemory(_array.AsSpan(0, _length));
-        ArrayPool<byte>.Shared.Return(_array);
-    }
+    /// <summary>Wipes the text.</summary>
+    public void Dispose() => CryptographicOperations.ZeroMemory(_octets);
 }

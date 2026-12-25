@@ -27,6 +27,7 @@
  * kept_call - the chain validated, then the leaf entry's two SCTs judged (an RSA log's and a P-256 log's verification
  * under ha_tls_peer_validate's frame) - and httpasm_tls13_peer_ct after, with a result and without. (M3 step 9c) The
  * same world in TLS 1.2 (tls_ct.h's tls12): the client's whole side and the server's, each receive under kept_call.
+ * (M5's client, C5) The content codings' decoder: a body of each coding in pieces, until every answer it has was met.
  * (M5's client, C5) An upstream behind a proxy (tunnel_calls): SOCKS' messages and answers, create with all that each kind may name, its
  * refusals, a request to a proxy that reads it, posted, on_tunnel's answer, and the release. The blocking client in two steps
  * (client_calls): made, opened in vain, cancelled, closed; and opened to a server whose answer to its TLS hello is no TLS.
@@ -421,6 +422,81 @@ static int tls12_calls(void)
     return tc_failed;
 }
 
+/* coding_calls: the content codings' entry points under kept_call (M5's client, C5), at v1 and at the best tier, whose loops use
+ * other registers: a name, a checksum, and a body of each coding, made by the library's own encoders of 200,000 octets - more
+ * than br and zstd begin with a window for - and decoded in pieces of 50 and of 1,000 octets into rooms of 700, so that every
+ * answer is met: more input, a full room, a larger block and the move into it, the end; then the same body with octets in its
+ * middle changed, whose answer is an error once what came before is given out. Returns the failures. */
+static int coding_calls(void)
+{
+    enum { CONTENT = 200000, BODY = CONTENT + 4096, BLOCK = 4 << 20, ROOM = 700, GZIP_HEAD = 10, ZLIB_HEAD = 2, ZLIB_TAIL = 4 };
+    static uint8_t content[CONTENT], body[BODY], blocks[2][BLOCK] __attribute__((aligned(64))), room[ROOM];
+    static const uint64_t tiers[2] = { HTTPASM_CPU_CAP_V1, HTTPASM_CPU_ALL };
+    static const char *const names[] = { "", "gzip", "deflate", "br", "zstd" };
+    int failed = 0;
+    uint32_t state = 1;
+    for (size_t i = 0; i < CONTENT; i++) {          /* some letters more often than others, and half of it what stood 1,000 octets before */
+        state = state * 1103515245u + 12345u;
+        content[i] = i % 1000 < 500 && i >= 1000 ? content[i - 1000] : (uint8_t)"etaoin s"[(state >> 16 & 7) & (state >> 20 & 7)];
+    }
+    for (int t = 0; t < 2; t++) {
+        httpasm_cpu_limit(tiers[t]);
+        uint64_t name_args[KEPT_ARGS] = { (uint64_t)"x-GZIP", 6 };
+        check("httpasm_coding", (const void *)httpasm_coding, name_args, HTTPASM_CODING_GZIP);
+        uint64_t nine_args[KEPT_ARGS] = { 0, (uint64_t)"123456789", 9 };
+        check("httpasm_crc32, nine octets", (const void *)httpasm_crc32, nine_args, 0xCBF43926);
+        uint64_t crc_args[KEPT_ARGS] = { 0, (uint64_t)content, CONTENT };
+        uint32_t crc = (uint32_t)kept("httpasm_crc32", (const void *)httpasm_crc32, crc_args, &failed);
+        for (uint32_t coding = HTTPASM_CODING_GZIP; coding <= HTTPASM_CODING_ZSTD; coding++) {
+            int64_t length;
+            if (coding == HTTPASM_CODING_GZIP) {    /* the ZLIB stream's blocks between a member's header and its trailer */
+                static const uint8_t head[GZIP_HEAD] = { 0x1F, 0x8B, 8 };
+                length = httpasm_zlib_compress(body + GZIP_HEAD - ZLIB_HEAD, BODY - GZIP_HEAD, content, CONTENT) - ZLIB_HEAD - ZLIB_TAIL + GZIP_HEAD;
+                memcpy(body, head, GZIP_HEAD);
+                uint32_t tail[2] = { crc, CONTENT };
+                memcpy(body + length, tail, sizeof tail);
+                length += (int64_t)sizeof tail;
+            } else {
+                length = coding == HTTPASM_CODING_DEFLATE ? httpasm_zlib_compress(body, BODY, content, CONTENT)
+                       : coding == HTTPASM_CODING_BR      ? httpasm_brotli_compress(body, BODY, content, CONTENT)
+                                                          : httpasm_zstd_compress(body, BODY, content, CONTENT);
+            }
+            for (int broken = 0; broken < 2; broken++) {
+                if (broken)
+                    memset(body + length / 2, 0xFF, 64);
+                unsigned which = 0, answers = 0, calls = 0;
+                size_t at = 0;
+                int answer;
+                uint64_t init_args[KEPT_ARGS] = { (uint64_t)blocks[0], httpasm_decoder_room(coding), coding };
+                check("httpasm_decoder_init", (const void *)httpasm_decoder_init, init_args, 0);
+                do {
+                    size_t left = (size_t)length - at, piece = ++calls % 2 == 0 ? 1000 : 50, give = left < piece ? left : piece;
+                    httpasm_decoder_io io = { body + at, give, room, ROOM };
+                    uint64_t decode_args[KEPT_ARGS] = { (uint64_t)blocks[which], (uint64_t)&io };
+                    answer = (int)kept("httpasm_decoder_decode", (const void *)httpasm_decoder_decode, decode_args, &failed);
+                    at += give - io.in_left;
+                    answers |= 1u << (answer < 0 ? 4 : answer);
+                    if (answer == HTTPASM_DECODER_ROOM) {
+                        size_t wanted = httpasm_decoder_wanted((const httpasm_decoder *)blocks[which]);
+                        uint64_t move_args[KEPT_ARGS] = { (uint64_t)blocks[which ^ 1], wanted, (uint64_t)blocks[which] };
+                        check("httpasm_decoder_move", (const void *)httpasm_decoder_move, move_args, wanted <= BLOCK ? 0 : -1);
+                        which ^= 1;
+                    }
+                } while (answer == HTTPASM_DECODER_OUTPUT || answer == HTTPASM_DECODER_ROOM || (answer == HTTPASM_DECODER_INPUT && at < (size_t)length));
+                unsigned wanted = 1u << HTTPASM_DECODER_INPUT | 1u << HTTPASM_DECODER_OUTPUT | 1u << (broken ? 4 : HTTPASM_DECODER_DONE)
+                                | (coding >= HTTPASM_CODING_BR ? 1u << HTTPASM_DECODER_ROOM : 0);
+                if (answers != wanted) {
+                    printf("registers: FAILED: a %s body of %s gave the answers 0x%x, 0x%x expected (a bit each, errors bit 4)\n",
+                           broken ? "broken" : "whole", names[coding], answers, wanted);
+                    failed++;
+                }
+            }
+        }
+    }
+    httpasm_cpu_limit(HTTPASM_CPU_ALL);
+    return failed;
+}
+
 /* tunnel_done: a posted request's done(): its error told to whoever waits. context: the waiter's error, a semaphore behind it. */
 struct tunnel_end {
     int error;
@@ -637,6 +713,8 @@ static int client_calls(void)
     uint64_t open_args[KEPT_ARGS] = { (uint64_t)client, (uint64_t)&address, 3000 };
     uint64_t send_args[KEPT_ARGS] = { (uint64_t)client, (uint64_t)&request, 0, 0, (uint64_t)&response };
     uint64_t client_args[KEPT_ARGS] = { (uint64_t)client };
+    uint64_t timeout_args[KEPT_ARGS] = { (uint64_t)client, 1000 };
+    check("httpasm_client_timeout, without a connection", (const void *)httpasm_client_timeout, timeout_args, (int64_t)(uint32_t)-ENOTCONN);
     check("httpasm_client_open, where nobody listens", (const void *)httpasm_client_open, open_args, (int64_t)(uint32_t)-ECONNREFUSED);
     check("httpasm_client_open, again", (const void *)httpasm_client_open, open_args, (int64_t)(uint32_t)-EISCONN);
     check("httpasm_client_send, without a connection", (const void *)httpasm_client_send, send_args, (int64_t)(uint32_t)-ENOTCONN);
@@ -724,6 +802,7 @@ int main(void)
     failures += ct_calls();
     failures += tls_ct_calls();
     failures += tls12_calls();
+    failures += coding_calls();
     failures += tunnel_calls();
     failures += client_calls();
 

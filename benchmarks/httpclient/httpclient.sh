@@ -79,6 +79,9 @@
 # as HttpAsmHandler's own have: at the library's 256 the server bounded the 1 MiB answers, not the client (worker1,
 # 2026-12-23, one core: HttpAsmHandler's worker busy 0.65 of its CPU at 172 answers a second, and 0.93 at 202 with 1,024;
 # four cores: 148 and 242, .NET's handler 165 and 188).
+# DECOMPRESS (C5, 2026-12-24; default 1): how HttpAsmHandler is told to undo content codings where a scenario has them (gzip, br, small-asked and the
+# rest: scenario_args): 1, by its setting, as SocketsHttpHandler is told; default, by leaving that setting alone, which undoes them too, by the rule the
+# handler has while nobody set anything. SocketsHttpHandler undoes nothing unasked, so it is set in both.
 # The server: httpasm-serve (tests/interop/serve.c) in the clear, built here against the worktree's
 # Release library, its workers on SERVER_CPUS: four CPUs against the client's one, so it is never the
 # limit.
@@ -323,6 +326,9 @@ scenario_args() {
     gzip|br|zstd|deflate) echo "/coded/$1/json-1m 4 1048576 0 keep 0 0 bytes none decompress" ;;
     gzip-16k|br-16k|zstd-16k) echo "/coded/${1%-16k}/json-16k 32 16384 0 keep 0 0 bytes none decompress" ;;
     plain-json) echo "/coded/identity/json-1m 4 1048576" ;;
+    # small and plain-json again with the codings asked for, of a server that sends none: what asking and looking costs an answer that is not coded.
+    small-asked) echo "/bytes/128 32 128 0 keep 0 0 bytes none decompress" ;;
+    plain-json-asked) echo "/coded/identity/json-1m 4 1048576 0 keep 0 0 bytes none decompress" ;;
     # redirect: every request sent on once. cookie: one cookie kept, sent with every request. private: credentials sent ahead.
     redirect) echo "/hop/1 32 128" ;;
     cookie) echo "/cookie 32 128" ;;
@@ -362,7 +368,7 @@ for round in $(seq "$rounds"); do
       expectflag=""
       [ "${expect:-}" = expect ] && expectflag=1
       decompressflag=""; credentialsflag=""; proxyurl=""
-      case "${above:-}" in decompress) decompressflag=1 ;; credentials) credentialsflag=1 ;; proxy) proxyurl="http://$host:$port" ;; esac
+      case "${above:-}" in decompress) decompressflag="${DECOMPRESS:-1}" ;; credentials) credentialsflag=1 ;; proxy) proxyurl="http://$host:$port" ;; esac
       line="$(HTTPCLIENT_BENCH_DECOMPRESS="$decompressflag" HTTPCLIENT_BENCH_CREDENTIALS="$credentialsflag" HTTPCLIENT_BENCH_PROXY="$proxyurl" HTTPCLIENT_BENCH_CLOSE="$closeflag" HTTPCLIENT_BENCH_EXPECT="$expectflag" HTTPCLIENT_BENCH_UPLOAD="${upload:-0}" HTTPCLIENT_BENCH_READ="${readsize:-0}" \
         HTTPCLIENT_BENCH_READ_DELAY_MS="${readdelay:-0}" HTTPCLIENT_BENCH_UPLOAD_CONTENT="${content:-bytes}" "${keep[@]}" "$dotnet" "$dll" "$kind" "$scheme://$host:$port$path" \
         "$inflight" "$seconds" "$expected" "$warmup" 2> "$work/err")" || code=$?
@@ -398,7 +404,7 @@ done
   echo
   for scenario in $scenarios; do
     unit="us/request"; scale=1000000; per=requests
-    case "$scenario" in large|upload|stream-16k|stream-64k|streams|slow-reader|gzip|br|zstd|deflate|plain-json) unit="ns/octet"; scale=1000000000; per=octets ;; esac
+    case "$scenario" in large|upload|stream-16k|stream-64k|streams|slow-reader|gzip|br|zstd|deflate|plain-json|plain-json-asked) unit="ns/octet"; scale=1000000000; per=octets ;; esac
     echo "## $scenario ($unit of the client's CPU)"
     echo
     echo "| round | kind | requests/s | cost | ratio (sockets / kind) |"

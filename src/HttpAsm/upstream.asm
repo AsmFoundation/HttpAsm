@@ -2493,6 +2493,7 @@ up_dispatch:
     je      .whose
     sub     esi, HTTPASM_ERROR_PROXY        ; (C5) the proxy could not be reached, whatever the origin
 .whose:
+    DIAL_ERROR esi
     call    up_fail_request
     jmp     .out
 .none:
@@ -2530,7 +2531,8 @@ up_dispatch:
     je      .refusal
     sub     esi, HTTPASM_ERROR_PROXY        ; (C5) no proxy would take it
 .refusal:
-    mov     eax, -ETIMEDOUT
+    DIAL_ERROR esi
+    mov     eax, -ETIMEDOUT                 ; (every member that lives is full: no dial failed)
     cmp     r15d, 2
     cmove   esi, eax
     mov     rdi, r12
@@ -6251,6 +6253,7 @@ drive_client:
 ; fails with the error (UF_NONE). (C3a) An HTTP/2 connection's failure - a dial, a timeout - is
 ; ha_uh2_fail's: its requests are its streams and its queue, each judged there.
 ; (C5) A request that named this connection fails with it, and never goes again: -ENOTCONN when nothing of it had left.
+; (C5) A dial's errno is told with HTTPASM_ERROR_CONNECT.
 ;   In: rdi = conn, esi = the error (-errno or one of HTTPASM_ERROR_RULE's, _TLS_ALERT's or _PROXY's), edx = the kind.
 ;   Clobbers the caller-saved registers. (C5: ha_up_fail to tunnel.asm.)
 ; -----------------------------------------------------------------------------
@@ -6271,15 +6274,9 @@ up_fail:
     mov     r14, [rbx + UPX + upx.send]
     mov     r15, [rbx + UPX + upx.pool]
     mov     qword [rbx + UPX + upx.send], 0
-    cmp     r13d, UF_NONE
-    je      .closing
-    test    r14, r14
-    jz      .kind
-    cmp     qword [r14 + usend.pin], 0
-    jne     .named
-.kind:
     cmp     r13d, UF_DIAL
     jne     .closing
+    DIAL_ERROR r12d
     ; (C1) HTTPASM_UPSTREAM_FAIL_FAST: the request fails with the dial's error, and no member rests
     mov     rax, [r15 + upool.upstream]
     test    dword [rax + upstream.flags], HTTPASM_UPSTREAM_FAIL_FAST
@@ -6298,6 +6295,8 @@ up_fail:
     jz      .out
     test    r13d, r13d
     jz      .give_up
+    cmp     qword [r14 + usend.pin], 0
+    jne     .named
     inc     dword [r14 + usend.attempts]    ; a retry: up_dispatch judges its window
     mov     [r14 + usend.error], r12d       ; (the failure it reports if the window closed)
     mov     rdi, r15
@@ -6310,11 +6309,10 @@ up_fail:
     call    up_fail_request
     jmp     .out
 .named:
-    xor     r13d, r13d                      ; UF_NONE
-    cmp     qword [rbx + UPX + upx.written], 0
-    jne     .closing
+    cmp     qword [rbx + UPX + upx.written], 0  ; (a closed connection's memory stays to the turn's end)
+    jne     .give_up
     mov     r12d, -ENOTCONN
-    jmp     .closing
+    jmp     .give_up
 .out:
     pop     r15
     pop     r14

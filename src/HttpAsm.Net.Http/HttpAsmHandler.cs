@@ -58,6 +58,9 @@ public sealed class HttpAsmHandler : HttpMessageHandler
     /// <summary>(C5) The outermost stage a request goes through, made with the engine; null until then.</summary>
     private HttpMessageHandlerStage? _stages;
 
+    /// <summary>(C5) The credentials' stage, which keeps what is as good as a password; null without credentials.</summary>
+    private AuthenticationHandler? _authentication;
+
     /// <summary>Guards the engine's creation and <see cref="_disposed"/>.</summary>
     private readonly Lock _gate = new();
 
@@ -203,7 +206,7 @@ public sealed class HttpAsmHandler : HttpMessageHandler
             HttpMessageHandlerStage stages = connection;
             // -- credentials: around the connection, so that each hop of a redirect is challenged and answered on its own
             if (_options.Credentials is { } credentials)
-                stages = new AuthenticationHandler(connection, credentials, _options.PreAuthenticate);
+                stages = _authentication = new AuthenticationHandler(connection, credentials, _options.PreAuthenticate);
 
             // -- redirects: around the credentials
             if (_options.MaxRedirects > 0)
@@ -225,14 +228,16 @@ public sealed class HttpAsmHandler : HttpMessageHandler
         if (disposing)
         {
             IClientEngine? engine;
+            AuthenticationHandler? authentication;
             lock (_gate)
             {
                 if (_disposed)
                     return;
                 _disposed = true;
-                engine = _engine;
+                (engine, authentication) = (_engine, _authentication);
             }
             engine?.Dispose();
+            authentication?.Dispose();
         }
         base.Dispose(disposing);
     }

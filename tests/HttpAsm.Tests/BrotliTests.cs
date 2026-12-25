@@ -452,7 +452,7 @@ public sealed unsafe class BrotliTests
     /// <param name="transform">The transform's ID (0 to 120).</param>
     /// <param name="output">The octets the transform makes (MLEN).</param>
     /// <returns>The stream.</returns>
-    private static byte[] DictionaryReference(int length, int ndbits, int index, int transform, int output)
+    internal static byte[] DictionaryReference(int length, int ndbits, int index, int transform, int output)
     {
         long distance = ((long)transform << ndbits | (uint)index) + 1;
         int hcode = 0;

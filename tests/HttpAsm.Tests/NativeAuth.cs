@@ -244,6 +244,13 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_unpin")]
     internal static partial int UpstreamUnpin(nint server, ulong connection);
 
+    /// <summary>int httpasm_upstream_unpin_close(server, connection): closes a pinned connection instead, from any thread: at once, or at its answer's end.</summary>
+    /// <param name="server">The server whose worker holds it.</param>
+    /// <param name="connection">The number an answer's head named.</param>
+    /// <returns>0, -EINVAL, -ECANCELED or -ENOMEM.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_unpin_close")]
+    internal static partial int UpstreamUnpinClose(nint server, ulong connection);
+
     /// <summary>int httpasm_upstream_end_point(answer, out[64]): what binds a token to the TLS connection an answer came over. Inside the
     /// callback that brought the answer alone.</summary>
     /// <param name="answer">The answer, or null.</param>

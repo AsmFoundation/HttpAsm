@@ -10,6 +10,34 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Added: redirects, cookies, credentials and content codings in the `HttpClient` handler (2026-12-25)
+
+`HttpAsmHandler` does above the connection what an application expects of .NET's handler. Each part began as .NET's own code (dotnet/runtime v10.0.16, MIT: `THIRD-PARTY-NOTICES.txt`); what computes in it is the
+library's now, and tests run .NET's handler beside this one. Where the two differ it is on purpose, and [the guide](docs/guide/httpclient.md) says where, and why.
+
+- **Compressed answers are read as text:** gzip, deflate, Brotli and Zstandard, asked for and undone where nobody says otherwise (.NET's handler does so once it is told). A request that names its own
+  `Accept-Encoding` gets its answer as it came. `HttpAsmClientOptions.Decompression` sets the codings, and .NET's rule with them.
+- **Redirects are followed,** 50 at the most (`MaxRedirects`; 0: none). A `Host`, `Cookie`, `Referer` or `Origin` that the program wrote stays at its origin, and a Location with a user before its host is the program's
+  to judge.
+- **Cookies are kept and sent,** in a store of its own: `HttpAsmCookies`, a collection of `HttpAsmCookie` records that a program reads by URI (`cookies[uri, "sid"]`), changes from any thread, and saves with
+  `JsonSerializer`. `Cookies = null` keeps none.
+- **A server that asks who is there is answered** (`Credentials`, `PreAuthenticate`): Basic, Digest with MD5, SHA-256 and SHA-512/256, NTLM and Negotiate. With `PreAuthenticate` a Digest session goes on, where .NET's
+  handler is refused before every request. No credentials show in the program's request, and no octet of a password stays in memory while an answer is waited for.
+- `SocketsHttpHandlerOptions` has the same settings under .NET's names and with .NET's defaults, for an application that moves over: `new HttpAsmHandler(new SocketsHttpHandlerOptions { AllowAutoRedirect = false })`.
+- **An application that moves up** sees three defaults change with this: redirects are followed, cookies are kept, and compressed answers come decoded. `MaxRedirects = 0`, `Cookies = null` and
+  `Decompression = DecompressionMethods.None` are what was. Not released yet.
+
+### Added: what computes them, in the library's C ABI (2026-12-25)
+
+- **Content codings, decoded in pieces** of any size on either side: `httpasm_decoder_init`, `_decode`, `_room`, `_wanted`, `_move` over gzip, zlib and raw DEFLATE, Brotli and Zstandard; `httpasm_coding` reads a
+  coding's name, `httpasm_crc32` is gzip's checksum.
+- **References and redirects:** `httpasm_uri_resolve` (RFC 3986 5.2), `httpasm_redirect_next` and `httpasm_redirect_keeps` (RFC 9110 15.4: what the next request is, and which fields go along).
+- **Cookies** (RFC 6265): the store, `httpasm_cookies_*`, which any number of threads read without a lock; a Set-Cookie value read by itself, `httpasm_cookie_read`, and the rules it stands on.
+- **HTTP authentication:** challenges read and the strongest chosen (`httpasm_challenge_next`, `httpasm_auth_choose`), Basic (RFC 7617) and Digest (RFC 7616) with sessions that many threads count on in, and MD5.
+- **A connection that a request can keep,** for the schemes that authenticate one: `HTTPASM_REQUEST_PIN`, `httpasm_upstream_unpin` and `_unpin_close`; `httpasm_upstream_end_point` and `httpasm_tls_server_end_point`
+  bind a token to its TLS connection (RFC 5929).
+- **Upstreams behind a proxy:** an HTTP one, in the clear or over TLS, by CONNECT or in absolute-form, and SOCKS 4, 4a and 5; `httpasm_upstream_tunnel_authorize` answers a proxy that asks who is there. Not released yet.
+
 ### Added: a blocking client that another thread can stop (2026-12-24)
 
 A call of the blocking client over TCP ended when its server answered, closed, or let the client's own time limits pass; nothing else could end it. `httpasm_client_cancel`, called from any
@@ -34,6 +62,27 @@ held the request, a thread of the pool and one of the origin's connections. Both
 - A copy of a content to a stream of the program's writes what came as it comes. It had gathered a megabyte first, so an event stream passed on stood still.
 - A `User-Agent` of several products, as .NET's typed `UserAgent` property holds it, goes out with spaces between them. It had gone out with commas, "a/1, (b), c/2".
 - A host name longer than any name is fails its request with an `HttpRequestException`. The resolver's `ArgumentOutOfRangeException` had come out. Not released yet.
+
+### Changed: a blocking client says when nothing was sent (2026-12-25)
+
+`httpasm_client_send` looks at its connection before it sends anything, and told of one that the server had closed meanwhile with `-ECONNRESET`: the code of a connection that breaks under the request,
+which the server may have acted on. It answers `-ENOTCONN` now, for a FIN, a reset and TLS's close_notify, and over HTTP/3 for the requests that never went out on a connection that ended.
+
+- So `-ENOTCONN` and `-EPROTO` on a connection that had answered mean that a new one may have the request, whatever its method; `-ECONNRESET`, `-EPIPE` and a TLS failure mean that only a request that
+  may be repeated goes again. A TLS failure met before a connection's first answer keeps its code: a server that refuses the client's certificate says so behind the handshake.
+- `HttpAsmHandler` over `HttpAsmClientEngine.Blocking` passes over such connections now, as many as there are. It had failed a POST at the first connection that the server's own keep-alive timeout had
+  closed, and a GET at the second. The workers engine never did. Not released yet.
+
+### Changed: a failed dial says that it was one (2026-12-25)
+
+An asynchronous upstream told its requests of a dial that failed with the errno alone, so `-ETIMEDOUT` was a connect that took too long as well as an answer, and `-ECONNRESET` a server that closed
+inside the TLS handshake as well as one that closed under a request. A dial's errno has `HTTPASM_ERROR_CONNECT` added now, and nothing of the request was sent on it.
+
+- `-ECONNREFUSED`, for a request no member could take in time, is `-(HTTPASM_ERROR_CONNECT + ECONNREFUSED)`. A TLS alert's code and a proxy's stay as they are, and so do the blocking client's connects.
+- `HttpAsmHandler` tells such failures as .NET's handler does: `SecureConnectionError` for a server that closes inside the handshake, a `TaskCanceledException` with a `TimeoutException` inside once
+  `ConnectTimeout` passed. They had been `ResponseEnded` and `ConnectionError`. A keep-alive ping that nobody answers is an `HttpProtocolError`; it had been a `ConnectionError`.
+- `httpasm_client_timeout` gives a connected blocking client's waits a bound of their own. `HttpAsmHandler` over `HttpAsmClientEngine.Blocking` needed it: `ConnectTimeout` had bounded every wait for
+  an answer too. Not released yet.
 
 ### Fixed: a server could keep a client asking, or reading, for as long as it liked (2026-12-25)
 

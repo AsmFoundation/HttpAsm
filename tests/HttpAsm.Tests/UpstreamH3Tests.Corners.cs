@@ -446,7 +446,7 @@ public sealed unsafe partial class UpstreamH3Tests
         server.Start();
         using var client = new H3UpstreamConfig();
         using var engine = new H2Engine();
-        Assert.Equal(Econnrefused, Once(engine, client.Upstream(((IPEndPoint)socket.LocalEndPoint!).Port)));
+        Assert.Equal(DialError.Of(Econnrefused), Once(engine, client.Upstream(((IPEndPoint)socket.LocalEndPoint!).Port)));
         server.Join();
         Assert.True(made > 0, "no Version Negotiation was made");
     }

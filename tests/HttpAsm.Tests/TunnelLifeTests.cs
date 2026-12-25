@@ -355,15 +355,15 @@ public sealed class TunnelLifeTests
             hop.Send(Opens);
             var spoil = new Thread(() =>
             {
-                asked.Wait(TunnelAbi.Patience);
-                Pause.AtLeast(200);
                 try
                 {
+                    asked.Wait(TunnelAbi.Patience);
+                    Pause.AtLeast(200);
                     hop.Socket.Send([23, 3, 3, 0, 32, .. new byte[32]]);                // a record that opens under no key
                 }
                 catch (Exception e) when (e is SocketException or ObjectDisposedException)
                 {
-                    // the client went
+                    // the client went, or the test, failed before it released this
                 }
             }) { IsBackground = true };
             spoil.Start();
@@ -783,6 +783,55 @@ public sealed class TunnelLifeTests
         Assert.Equal(2, proxy.Connections);
         proxy.AssertNoFailures();
         origin.AssertNoFailures();
+    }
+
+    /// <summary>
+    /// A request that went to the origin once and goes again, and whose second tunnel the proxy refuses: it hears of that way, with HTTPASM_ERROR_PROXY in the code, though the
+    /// origin has seen it. What the bit promises holds - it may go another way, whatever its method -, for the client sent it again by no other right: the origin said that it had not
+    /// processed it (a POST behind GOAWAY's last stream, RFC 9113 8.7), or the method may be repeated (a GET whose kept connection closed before any answer, RFC 9110 9.2.2).
+    /// </summary>
+    /// <param name="spoken">What the origin speaks.</param>
+    /// <param name="method">The method of the request that goes twice.</param>
+    [Theory]
+    [InlineData(Spoken.Http1, "GET")]
+    [InlineData(Spoken.Http2, "POST")]
+    [Requirement("RFC9113-8.7-4")]
+    public void TellsOfTheLastWayWhenARequestGoesAgain(Spoken spoken, string method)
+    {
+        Platform.RequireLinuxX64();
+        using var clear = spoken == Spoken.Http1 ? new ScriptedUpstream(r => r.Index == 2 ? UpstreamReply.Hangup : UpstreamReply.Ok("kept")) : null;
+        using var h2 = spoken == Spoken.Http2 ? new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            int first = peer.Next().Stream;
+            peer.Respond(first, 200, "kept"u8.ToArray());
+            Assert.True(peer.Next().Stream > first);
+            peer.SendGoAway(first, H2Peer.NoError);
+            peer.WaitForClose();
+        }) : null;
+        using var proxy = new ScriptedProxy(hop =>
+        {
+            hop.ReadHead();
+            if (hop.Number > 1)
+            {
+                hop.Send("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+                return;
+            }
+
+            hop.Send(Opens);
+            hop.Relay(clear?.Port ?? h2!.Port);
+        });
+        using var upstream = new TunnelUpstream { Proxies = [proxy.Port], Member = spoken == Spoken.Http1 ? UpstreamAbi.MemberPlain : UpstreamAbi.MemberH2c }.Open();
+        using var engine = new H2Engine();
+        H2Call kept = engine.Send(upstream.Pointer, "GET", "/first");
+        kept.Wait();
+        Assert.Equal((0, "kept"), (kept.Error, kept.BodyText));
+        H2Call again = engine.Send(upstream.Pointer, method, "/again", method == "POST" ? "x"u8.ToArray() : null);
+        again.Wait();
+        Assert.Equal(-(TunnelAbi.ErrorStatus + 403), again.Error);
+        Assert.Equal((2, 1), (proxy.Connections, clear?.Connections ?? h2!.Connections));
+        proxy.AssertNoFailures();
+        h2?.AssertNoFailures();
     }
 
     /// <summary>An origin that chooses http/1.1 where h2 was offered too: the requests that waited for one dial go each its own way, through tunnels of their

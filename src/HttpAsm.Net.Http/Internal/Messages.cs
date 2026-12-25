@@ -81,8 +81,9 @@ internal enum ProtocolKind : byte
 /// </remarks>
 internal sealed class RequestScratch
 {
-    /// <summary>The method's, target's, authority's and every field's octets, back to back.</summary>
-    internal byte[] Text = new byte[1024];
+    /// <summary>The method's, target's, authority's and every field's octets, back to back. (C5) In memory that the garbage collector never moves: a hop's credentials are written here, and moving them would leave a copy
+    /// behind that nobody wipes. So it grows by <see cref="Reserve"/> alone.</summary>
+    internal byte[] Text { get; private set; } = GC.AllocateUninitializedArray<byte>(1024, pinned: true);
 
     /// <summary>Octets used in <see cref="Text"/>.</summary>
     private int _used;
@@ -224,38 +225,50 @@ internal sealed class RequestScratch
             }
         }
         BodyLength = bodyLength;
-        // (C5) Last, so that nothing appended after them can move the buffer and leave a copy of them in the one before.
+        // (C5) Last, so that what Wipe has to wipe is the buffer's end.
         _secrets = _used;
         if (hop is not null)
-            AddSecrets(hop.Authorization, hop.ProxyAuthorization);
+        {
+            AddSecret("Authorization"u8, hop.Authorization);
+            AddSecret("Proxy-Authorization"u8, hop.ProxyAuthorization);
+        }
     }
 
-    /// <summary>(C5) Appends a hop's credentials as fields, with the room for all of it made first: a buffer that grew between two of them would leave the first in memory that nobody wipes.</summary>
-    /// <param name="authorization">Authorization's value, or null.</param>
-    /// <param name="proxyAuthorization">Proxy-Authorization's, or null.</param>
-    private void AddSecrets(byte[]? authorization, byte[]? proxyAuthorization)
+    /// <summary>(C5) Appends a hop's credentials as a field, written here and nowhere before.</summary>
+    /// <param name="name">The field's name.</param>
+    /// <param name="value">What it says; null, or one that has no value after all: no such field.</param>
+    private void AddSecret(ReadOnlySpan<byte> name, AuthorizationValue? value)
     {
-        var name = "Authorization"u8;
-        var proxyName = "Proxy-Authorization"u8;
-        var room = _used + (authorization is null ? 0 : name.Length + authorization.Length)
-                         + (proxyAuthorization is null ? 0 : proxyName.Length + proxyAuthorization.Length);
-        if (room > Text.Length)
-            Array.Resize(ref Text, Math.Max(Text.Length * 2, room));
-        Add(name, authorization);
-        Add(proxyName, proxyAuthorization);
-
-        // One field, where it has a value.
-        void Add(ReadOnlySpan<byte> field, byte[]? value)
+        if (value is null)
+            return;
+        Reserve(name.Length);
+        var length = value.Write(Text.AsSpan(_used + name.Length), out var most);
+        if (length == 0)
         {
-            if (value is null)
-                return;
-            if (FieldCount == _fields.Length)
-                Array.Resize(ref _fields, _fields.Length * 2);
-            field.CopyTo(Text.AsSpan(_used));
-            value.CopyTo(Text, _used + field.Length);
-            _fields[FieldCount++] = (_used, field.Length, _used + field.Length, value.Length);
-            _used += field.Length + value.Length;
+            Reserve(name.Length + most);
+            length = value.Write(Text.AsSpan(_used + name.Length), out _);
         }
+        if (length <= 0)
+            return;
+        if (FieldCount == _fields.Length)
+            Array.Resize(ref _fields, _fields.Length * 2);
+        name.CopyTo(Text.AsSpan(_used));
+        _fields[FieldCount++] = (_used, name.Length, _used + name.Length, length);
+        _used += name.Length + length;
+    }
+
+    /// <summary>Makes room in <see cref="Text"/> behind what it holds.</summary>
+    /// <param name="octets">How much will be written next.</param>
+    private void Reserve(int octets)
+    {
+        if (_used + octets <= Text.Length)
+            return;
+        var text = GC.AllocateUninitializedArray<byte>(Math.Max(Text.Length * 2, _used + octets), pinned: true);
+        var held = Text.AsSpan(0, _used);
+        held.CopyTo(text);
+        // (C5) One of two secrets may be in it already.
+        CryptographicOperations.ZeroMemory(held);
+        Text = text;
     }
 
     /// <summary>
@@ -381,7 +394,7 @@ internal sealed class RequestScratch
                 return;
             }
             // Once more with the room it asked for - which may be too little by then: another thread may have added a cookie.
-            Array.Resize(ref Text, Math.Max(Text.Length * 2, _used + length));
+            Reserve(length);
         }
     }
 
@@ -414,8 +427,7 @@ internal sealed class RequestScratch
     {
         if (!Ascii.IsValid(s))
             throw new HttpRequestException("Request headers must contain only ASCII characters.");
-        if (_used + s.Length > Text.Length)
-            Array.Resize(ref Text, Math.Max(Text.Length * 2, _used + s.Length));
+        Reserve(s.Length);
         var offset = _used;
         _used += Encoding.ASCII.GetBytes(s, 0, s.Length, Text, offset);
         return (offset, s.Length);

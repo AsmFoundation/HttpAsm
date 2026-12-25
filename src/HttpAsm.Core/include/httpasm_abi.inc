@@ -70,8 +70,8 @@ HTTPASM_REQUEST_EARLY_DATA      equ 0x0100  ; (HTTPS, M2 step 5) the request's h
                                             ; data: replayable (RFC 8470: 425 unless harmless twice)
 HTTPASM_REQUEST_PUSHED          equ 0x0200  ; (M4 step 8) a request the server promised itself (server push:
                                             ; httpasm_exchange_push) - its exchange answers a PUSH_PROMISE
-HTTPASM_REQUEST_PIN             equ 0x0400  ; (M5's client, C5) an upstream's request: a session challenge that answers it pins its
-                                            ; connection to the caller
+HTTPASM_REQUEST_PIN             equ 0x0400  ; (M5's client, C5) an upstream's request: a session challenge that answers it, or the
+                                            ; server's last word, pins its connection to the caller
 HTTPASM_REQUEST_ABSOLUTE        equ 0x0800  ; (M5's client, C5) httpasm_h1_write_request: the target as an http URI, for an HTTP
                                             ; proxy (RFC 9112 3.2.2)
 
@@ -165,6 +165,10 @@ HTTPASM_ERROR_TLS_PEER              equ 0x0100
 ; step 7d). Above every errno (Linux's stay below 4096), apart from the TLS codes (0x1000 to
 ; 0x11FF) and the fetch's (0x2001 on), so no code is two things.
 HTTPASM_ERROR_RULE                  equ 0x3000
+
+; (M5's client, C5) No connection to the origin came of an asynchronous upstream's dial: added to the errno that says why, which without
+; it is that of a connection that was open. Nothing of the request went out on it.
+HTTPASM_ERROR_CONNECT               equ 0x8000
 
 ; (M5's client, C5) A proxy between the client and the origin failed, or refused to connect: HTTPASM_ERROR_PROXY added to
 ; the errno, the TLS code or the rule that says how; or what the proxy itself said, each kind of answer with a base
