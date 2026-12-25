@@ -476,8 +476,8 @@ public sealed class HttpClientForgettingTests
     }
 
     /// <summary>
-    /// A place that was forgotten costs nothing, in the C library's memory and in .NET's: what many of them left behind is less than a tenth of what one of them takes as long as it is known. Judged by the middle one of the last five rounds, as <see cref="HeapRounds"/> judges the one heap
-    /// by seven: the runtime takes and gives back as it likes, and what leaks does so in every round.
+    /// A place that was forgotten costs nothing, in the C library's memory and in .NET's: what each of many left behind is less than a tenth of what one of them takes as long as it is known. Judged by the floor under the rounds: the least that was in use behind one of the last three, against
+    /// the least behind one of the first three. What the runtime takes for a while and gives back - a hundred thousand octets on a busy machine, as much as two thousand places may leave - lies above that floor; what leaks raises it with every place, and the longer it goes on the plainer it shows.
     /// </summary>
     /// <param name="way">The way.</param>
     /// <param name="engine">The engine.</param>
@@ -487,11 +487,13 @@ public sealed class HttpClientForgettingTests
     public async Task KeepsNothingOfAPlace(string way, HttpAsmClientEngine engine)
     {
         Platform.RequireLinuxX64();
-        int many = way is "directly" or "read by a proxy" ? 2000 : 400;
+        int many = way is "directly" or "read by a proxy" ? 500 : 150;
         using var walk = new Walk(way, engine);
-        async Task<(long Native, long Managed)> AfterAsync(int from)
+        var native = new List<long>();
+        var managed = new List<long>();
+        for (int round = 0; round < 60; round++)
         {
-            for (int place = from; place < from + many; place++)
+            for (int place = round * many; place < (round + 1) * many; place++)
             {
                 await walk.AskAsync(place, close: true);
             }
@@ -503,26 +505,22 @@ public sealed class HttpClientForgettingTests
                 GC.WaitForPendingFinalizers();
             }
 
-            return ((long)Native.HeapInUse(), GC.GetTotalMemory(true));
-        }
+            // (The first round is .NET's, which compiles what it runs.)
+            if (round == 0)
+            {
+                continue;
+            }
 
-        // (The first round is .NET's, which compiles what it runs.)
-        await AfterAsync(0);
-        (long native, long managed) = await AfterAsync(many);
-        var left = new List<(double Native, double Managed)>();
-        for (int round = 2; round < 32; round++)
-        {
-            (long nativeLater, long managedLater) = await AfterAsync(round * many);
-            left.Add(((nativeLater - native) / (double)many, (managedLater - managed) / (double)many));
-            (native, managed) = (nativeLater, managedLater);
-            if (left.Count >= 5 && Middle(one => one.Native) < 50 && Middle(one => one.Managed) < 50)
+            native.Add((long)Native.HeapInUse());
+            managed.Add(GC.GetTotalMemory(true));
+            if (native.Count >= 6 && LeftOfEach(native) < 50 && LeftOfEach(managed) < 50)
             {
                 return;
             }
         }
 
-        double Middle(Func<(double Native, double Managed), double> of) => left[^5..].Select(of).Order().ElementAt(2);
-        Assert.Fail(string.Create(CultureInfo.InvariantCulture, $"octets left of each of {many} places, round by round (the C library's and .NET's): {string.Join(' ', left.Select(one => $"{one.Native:0}+{one.Managed:0}"))}"));
+        double LeftOfEach(List<long> rounds) => (rounds[^3..].Min() - rounds[..3].Min()) / (double)((rounds.Count - 3) * many);
+        Assert.Fail(string.Create(CultureInfo.InvariantCulture, $"left of each place: {LeftOfEach(native):0} octets of the C library's and {LeftOfEach(managed):0} of .NET's. In use behind each round of {many}: {string.Join(' ', native.Zip(managed, (c, net) => $"{c}+{net}"))}"));
     }
 
     /// <summary>Nobody has to make a handler look: it does so by itself, as often as .NET's does, and begins again with the next place when it had nothing left to look at.</summary>
