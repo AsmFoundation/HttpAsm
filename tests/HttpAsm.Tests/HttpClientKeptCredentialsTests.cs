@@ -110,6 +110,35 @@ public sealed class HttpClientKeptCredentialsTests
         Assert.Equal(Enumerable.Range(0, 70).Select(i => i >= 6), requests.Select(request => cache.GetCredential(request) is not null));
     }
 
+    /// <summary>
+    /// A program that goes from server to server, each of which takes its password, fills no process either: a thousand of them are kept, and at the next one all are forgotten, their sessions wiped, and asked for again; and so at every thousandth. What else one of the thousand takes makes none of them go.
+    /// </summary>
+    [Fact]
+    public void KeepsSoManyServersAndNoMore()
+    {
+        Platform.RequireLinuxX64();
+        using var cache = new PreAuthCredentialCache(User, proxy: null);
+        HttpRequestMessage[] requests = [.. Enumerable.Range(0, 2_003).Select(i => new HttpRequestMessage(HttpMethod.Get, $"http://{i}.example/x"))];
+        void Keep(HttpRequestMessage request) => cache.Add(request, BasicValue.For(new NetworkCredential("u", "p"), composed: false)!, instead: null);
+        Session session = Digest("realm=\"r\", nonce=\"1\"");
+        cache.Add(requests[0], User, session, instead: null);
+        foreach (HttpRequestMessage request in requests[1..1_000])
+        {
+            Keep(request);
+        }
+
+        Keep(requests[7]);
+        Assert.All(requests[..1_000], request => Assert.NotNull(cache.GetCredential(request)));
+        Assert.True(IsThere(session));
+        foreach (HttpRequestMessage request in requests[1_000..])
+        {
+            Keep(request);
+        }
+
+        Assert.Equal(Enumerable.Range(0, 2_003).Select(i => i >= 2_000), requests.Select(request => cache.GetCredential(request) is not null));
+        Assert.False(IsThere(session));
+    }
+
     /// <summary>Once its handler is disposed nothing is kept: what was there goes, and what a request that was on its way still brings goes at once.</summary>
     [Fact]
     public void KeepsNothingOnceItsHandlerIsDisposed()
@@ -461,26 +490,41 @@ public sealed class HttpClientKeptCredentialsTests
     /// <summary>Where some memory is.</summary>
     /// <param name="octets">It.</param>
     /// <returns>Its address at this moment.</returns>
+    /// <remarks>Never part of its caller: there the compiler takes the address of an object for a number like any other, computes it once, and finds it the same after the garbage collector moved the object.</remarks>
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static unsafe nint Address(ReadOnlySpan<byte> octets) => (nint)Unsafe.AsPointer(ref MemoryMarshal.GetReference(octets));
 
-    /// <summary>The garbage collector moves whatever it may, holes having been made for it.</summary>
+    /// <summary>
+    /// The garbage collector moves whatever it may, holes having been made for it: until it has moved an array as any other, which it does the first time or one of the next, by what else the process does meanwhile. (A stretch of memory of which nearly everything lives it leaves
+    /// where it is. Until 2026-12-25 it was asked once, and one run found the array where it had been.)
+    /// </summary>
     private static void MoveAll()
     {
-        GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
-        GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+        for (int i = 0; i < 200; i++)
+        {
+            for (int hole = 0; hole < 10_000; hole++)
+            {
+                _ = new byte[100];
+            }
+
+            byte[] any = new byte[5000];
+            nint place = Address(any);
+            GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+            GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+            if (Address(any) != place)
+            {
+                return;
+            }
+        }
+
+        Assert.Fail("the garbage collector moved nothing in 200 times");
     }
 
-    /// <summary>What a password is written into stays where it is, however long it is: memory that the garbage collector moves would leave a copy behind that nobody wipes. An array as every other is moved meanwhile.</summary>
+    /// <summary>What a password is written into stays where it is, however long it is: memory that the garbage collector moves would leave a copy behind that nobody wipes. An array as every other is moved meanwhile (<see cref="MoveAll"/>).</summary>
     [Fact]
     public void KeepsPasswordsWhereTheyAre()
     {
         Platform.RequireLinuxX64();
-        for (int i = 0; i < 10_000; i++)
-        {
-            _ = new byte[100];
-        }
-
-        byte[] any = new byte[5000];
         using var secret = new SecretText(new string('p', 5000), composed: false, stackalloc byte[SecretText.OnStack]);
         using var composed = new SecretText(new string('é', 5000), composed: true, stackalloc byte[SecretText.OnStack]);
         byte[] value = BasicValue.For(new NetworkCredential("u", new string('p', 5000)), composed: false)!.ToArray()!;
@@ -491,11 +535,10 @@ public sealed class HttpClientKeptCredentialsTests
         using HttpRequestMessage request = To("/x");
         byte[] first = scratch.Text;
         scratch.Encode(request, new Origin(IPAddress.Loopback, 80, "a.example"), null, null, hop, null);
-        nint[] places = [Address(secret.Octets), Address(composed.Octets), Address(value), Address(scratch.Text), Address(any)];
+        nint[] places = [Address(secret.Octets), Address(composed.Octets), Address(value), Address(scratch.Text)];
         MoveAll();
-        Assert.Equal([places[0], places[1], places[2], places[3]], [Address(secret.Octets), Address(composed.Octets), Address(value), Address(scratch.Text)]);
+        Assert.Equal(places, (nint[])[Address(secret.Octets), Address(composed.Octets), Address(value), Address(scratch.Text)]);
         Assert.Equal(small, Address(first));
-        Assert.NotEqual(places[4], Address(any));
         scratch.Wipe();
     }
 }

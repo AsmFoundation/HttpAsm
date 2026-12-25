@@ -13407,7 +13407,8 @@ int httpasm_tls_server_end_point(const uint8_t *certificate, size_t length, uint
 
 *The stage* (`AuthenticationHandler`) stands directly around the connection's, and only while the program gave credentials. Its loops are .NET's, by name and order (`AuthenticationHelper`): the outer one answers for a request (Basic, Digest), the inner one for a
 connection (NTLM, Negotiate), and both run once more, further in, for a proxy that reads requests. All sendings of one request to one place share a **hop** (`RequestHop`): what its credentials are, which connection the next sending must go over, which one the
-last answer kept, and why the last sending failed. A redirect's next hop gets a new one, so nothing meant for one place reaches another.
+last answer kept, and why the last sending failed. A redirect's next hop gets a new one, so nothing meant for one place reaches another. A request that nobody refuses waits in one asynchronous method for all that lies above the wire: the outer loop's, which sends, sees that
+nothing was refused, and asks the stage of the redirects and the codings (`AnswerStage`, which stands around whatever is an `IAnswerSource`) whether the answer needs more. Only a refusal enters the inner loop.
 
 - **A parameter, not a mark on the request.** .NET's handler writes the credentials into `request.Headers`; from there they show in every log of `RequestMessage`, and its redirects' stage has to take them out again. A mark in `request.Options` would cost each request a dictionary and let the
   program read them. A handler without credentials passes null and pays for nothing.
@@ -13431,7 +13432,8 @@ last answer kept, and why the last sending failed. A redirect's next hop gets a 
 The program's `ICredentials` is asked scheme by scheme, the strongest first, each once (.NET's asks twice).
 
 *Kept for the next request* (`PreAuthCredentialCache`), with `PreAuthenticate` for origins and always for a proxy: Basic with the space around the path that took it, Digest sessions with the space the challenge named. Read without a lock, replaced whole. Where the program's credentials are a
-`CredentialCache`, it is asked at each request whether it still has that object for that place. A session goes on with the server's next nonce, ends at a wrong proof, and all of them are wiped when the handler is disposed. Of several that cover a request those of the closest space go: the longest
+`CredentialCache`, it is asked at each request whether it still has that object for that place. A session goes on with the server's next nonce, ends at a wrong proof, and all of them are wiped when the handler is disposed. A server has
+sixty-four at the most, the oldest goes; a thousand servers have some, and at the next one all are asked once more. Of several that cover a request those of the closest space go: the longest
 path for Basic, as with .NET's handler, the longest that its domain names for Digest. The newest went at first, and a mutant of that order asked for a test that showed what was wrong with it: with an `ICredentials` of the program's own, a site whose one folder has users of its own refused a request at
 every change of place, for as long as anybody read it.
 
@@ -13491,6 +13493,23 @@ take Windows or somebody's server on the internet. The judges are written from t
 code over all three messages, the service's name, the binding to the TLS connection). A request is given up at every moment of its conversation, and nothing may ever come where it may not (`LeavesNothingBehindWhereItIsGivenUp`: made strict, it found the row "closed" of the table above).
 From outside (`tests/interop/credentials/run.sh`, `HttpClientCredentialsInteropTests`): an MIT Kerberos realm of its own, Apache's mod_auth_gssapi, mod_auth_digest and mod_auth_basic, gss-ntlmssp's NTLM, lighttpd's Digest and nginx's Basic, with .NET's handler and curl beside; among them a server whose
 last word is wrong, over whose connection nothing more goes.
+
+*What it costs,* counted (`httpclient.sh` with `COUNT=on`: the client's own instructions a request, one core of the lab's Xeon E5-2690 v2, HTTP/1.1, 32 requests in flight, answers of 128 octets; `benchmarks/results/2026-12-25-0736-httpclient.md`, the code of 3f1bb270, and `2026-12-25-0400-httpclient.md`, that of
+e028a8ca, for "at first"). Each figure is the least of its four rounds, .NET's the least of both files: the rest of the team built and tested on that machine meanwhile, and a round in which .NET's compiler had not come to its end yet counted up to seven times as much.
+
+| A request | .NET's handler | `Workers` | `Blocking` | `Workers` at first |
+|---|---:|---:|---:|---:|
+| without credentials | 17,075 | 15,331 | 15,194 | 19,488 |
+| with some that nobody asks for | 20,236 | 17,194 | 17,850 | 24,469 |
+| with Basic, sent along (`PreAuthenticate`) | 23,362 | 19,866 | 19,866 | 26,491 |
+| with Basic, refused first | 40,837 | 36,002 | 37,868 | 45,732 |
+| with Digest by SHA-256 under `PreAuthenticate`, where .NET's is refused first all the same | 85,548 | 33,374 | 33,642 | 40,115 |
+| with Digest, refused first | 85,316 | 66,342 | 65,665 | 74,022 |
+
+- **Credentials that nobody asks for cost 1,900 instructions a request,** .NET's 3,200, and 5,000 at first: the chain was built as .NET's is, and three asynchronous methods waited for each answer - the hop's end, the loop of Basic and Digest, the loop of NTLM and Negotiate. Each is some 1,050 instructions for
+  nothing but the wait (by the redirects' part's profile). The first of these rows lost its own two the same way (the redirects' and the codings' stages), so all of the table fell.
+- **A refusal costs a second request and some 5,300 instructions,** .NET's 6,700.
+- **A kept Digest session costs a request 13,500 more than Basic sent along,** where .NET's handler, refused before every request, pays 62,000.
 
 **C5, proxies: the design** (2026-12-24, before its code). Between a worker and an origin may stand an HTTP proxy, in the clear or over TLS, or a SOCKS one. A member is what is dialled, so here it is the proxy, and its
 flags go on saying what is spoken with the origin. How the one leads to the other is a pointer in the options. `tunnel.asm` has all of it, between a dial's connect and what follows the connect today.

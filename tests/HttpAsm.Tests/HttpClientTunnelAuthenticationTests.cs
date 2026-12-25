@@ -162,6 +162,36 @@ public sealed class HttpClientTunnelAuthenticationTests
         }
     }
 
+    /// <summary>What is said twice in one dial and what is not: an answer whose nonce had grown old meanwhile is given once more, in the new one, and not a third time, for a proxy that says so again would say it for good. Basic that went unasked and is refused is not said
+    /// again, since nothing but the same would be: the proxy's password is another one now.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task SaysTheSameNoMoreThanItHelps()
+    {
+        Platform.RequireLinuxX64();
+        static Func<UpstreamRequest, UpstreamReply> GrowsOld(int times)
+        {
+            int nonce = 0;
+            return r => r.Header("Proxy-Authorization") is not null && nonce > times
+                ? UpstreamReply.Raw("HTTP/1.1 200 OK\r\n\r\n")
+                : UpstreamReply.Raw($"HTTP/1.1 407 Who?\r\nProxy-Authenticate: Digest realm=\"r\", nonce=\"{++nonce}\", qop=\"auth\"{(nonce > 1 ? ", stale=true" : "")}\r\nContent-Length: 0\r\n\r\n");
+        }
+
+        foreach ((int times, bool lets) in new[] { (0, true), (1, true), (2, false), (9, false) })
+        {
+            (bool open, List<string?> sent) = await DialAsync(With(), GrowsOld(times));
+            Assert.Equal((times, lets), (times, open));
+            // each answer in the nonce of the refusal before it
+            Assert.Equal([null, .. Enumerable.Range(1, Math.Min(times + 1, 2)).Select(nonce => $"nonce=\"{nonce}\"")], sent.Select(value => value is null ? null : value.Split(", ").Single(part => part.StartsWith("nonce=", StringComparison.Ordinal))));
+        }
+
+        string password = "one";
+        ProxyAuthentication authentication = With(new NetworkCredential("testusername", password));
+        Assert.Equal((true, 2), (await DialAsync(authentication, Basic(() => password))) is var (first, asked) ? (first, asked.Count) : default);
+        password = "two";
+        Assert.Equal((false, 1), (await DialAsync(authentication, Basic(() => password))) is var (second, unasked) ? (second, unasked.Count) : default);
+    }
+
     /// <summary>A program whose password for the proxy changes: the old one is sent, refused, and the new one takes its place. Credentials taken out of a <see cref="CredentialCache"/> go no more.</summary>
     /// <returns>The test.</returns>
     [Fact]

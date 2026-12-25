@@ -22,7 +22,7 @@ namespace HttpAsm.Net.Http.Stages;
 /// </remarks>
 internal abstract class AuthorizationValue
 {
-    /// <summary>The octets of the stack that <see cref="ToArray"/> tries first. Most values are a few hundred long; Kerberos' tokens may be thousands.</summary>
+    /// <summary>The octets of the stack that a value is tried in first, where it is no head's yet (<see cref="TryWrite"/>). Most values are a few hundred long; Kerberos' tokens may be thousands.</summary>
     private const int OnStack = 1024;
 
     /// <summary>Writes the value, its scheme in front.</summary>
@@ -35,16 +35,34 @@ internal abstract class AuthorizationValue
     /// <returns>It, in an array that is never moved, for whoever gets it to wipe; null where there is none.</returns>
     internal byte[]? ToArray()
     {
-        Span<byte> room = stackalloc byte[OnStack];
+        if (!TryWrite(stackalloc byte[OnStack], out var written))
+            return null;
+        var value = GC.AllocateUninitializedArray<byte>(written.Length, pinned: true);
+        written.CopyTo(value);
+        CryptographicOperations.ZeroMemory(written);
+        return value;
+    }
+
+    /// <summary>Whether there is a value: it is written once for nothing, and wiped.</summary>
+    /// <returns>False where the field would be left out.</returns>
+    protected bool IsThere()
+    {
+        var there = TryWrite(stackalloc byte[OnStack], out var written);
+        CryptographicOperations.ZeroMemory(written);
+        return there;
+    }
+
+    /// <summary>Writes the value wherever it fits.</summary>
+    /// <param name="room">Room on the caller's stack.</param>
+    /// <param name="written">Receives the value, for the caller to wipe: in the room, or in an array that is never moved.</param>
+    /// <returns>False where there is none.</returns>
+    private bool TryWrite(Span<byte> room, out Span<byte> written)
+    {
         int length;
         while ((length = Write(room, out var most)) == 0)
             room = GC.AllocateUninitializedArray<byte>(most, pinned: true);
-        if (length < 0)
-            return null;
-        var value = GC.AllocateUninitializedArray<byte>(length, pinned: true);
-        room[..length].CopyTo(value);
-        CryptographicOperations.ZeroMemory(room[..length]);
-        return value;
+        written = length < 0 ? default : room[..length];
+        return length > 0;
     }
 }
 
@@ -61,9 +79,7 @@ internal sealed class BasicValue(NetworkCredential credential, bool composed) : 
     {
         // (the library says so when it writes the value: once for nothing, at a challenge alone, rather than a rule of our own beside its)
         var value = new BasicValue(credential, composed);
-        var octets = value.ToArray();
-        CryptographicOperations.ZeroMemory(octets);
-        return octets is null ? null : value;
+        return value.IsThere() ? value : null;
     }
 
     /// <summary>The program's object: whoever has another one now has other credentials.</summary>

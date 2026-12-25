@@ -22,7 +22,7 @@ namespace HttpAsm.Net.Http.Stages;
 /// <param name="proxyCredentials">(C5) What answers a proxy that asks who is there; null for nothing.</param>
 /// <remarks>.NET's stage of this name hands a request to its pool manager, which chooses the proxy and the pool; here the pools are the engine's, in
 /// assembly, and the choice and what the connections are kept apart by (<see cref="Origin"/>) are made here.</remarks>
-internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver names, IWebProxy? proxy, ICredentials? proxyCredentials) : HttpMessageHandlerStage, IDisposable
+internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver names, IWebProxy? proxy, ICredentials? proxyCredentials) : HttpMessageHandlerStage, IAnswerSource, IDisposable
 {
     /// <summary>(C5) Every proxy that was named so far, made at its first request and kept for as long as the handler lives: connections are kept apart by
     /// the object. .NET's handler compares the URIs, which finds the same ones equal.</summary>
@@ -65,7 +65,7 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
     /// <returns>The response.</returns>
     /// <exception cref="HttpRequestException">As <see cref="SendCoreAsync"/>.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
-    internal ValueTask<HttpResponseMessage> SendAsync(HttpRequestMessage request, AnswerStage above, bool async, CancellationToken cancellationToken) =>
+    public ValueTask<HttpResponseMessage> SendAsync(HttpRequestMessage request, AnswerStage above, bool async, CancellationToken cancellationToken) =>
         new(SendCoreAsync(request, null, above, async, cancellationToken));
 
     /// <summary>The same for a request that may be challenged and sent again: its credentials' stage (<see cref="AuthenticationHandler"/>) calls this one, for each sending.</summary>

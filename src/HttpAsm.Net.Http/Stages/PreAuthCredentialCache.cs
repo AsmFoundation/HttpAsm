@@ -94,6 +94,10 @@ internal sealed class PreAuthCredentialCache(ICredentials credentials, Uri? prox
     /// own reaches it.</summary>
     private const int Most = 64;
 
+    /// <summary>The most places that anything is kept of: at the next one all of them are forgotten, and each is asked for its credentials once more. A program reaches it that goes from server to server with one password, and its handler lives as long as it does.
+    /// (.NET's keeps them with an origin's connections, and forgets them when those have been idle for a while.)</summary>
+    private const int MostPlaces = 1000;
+
     /// <summary>What tells places apart: the origin as the URI has it, and the Host field by which a request may name another server at the same
     /// address, whose passwords are none of this one's.</summary>
     /// <param name="Scheme">http or https.</param>
@@ -104,6 +108,9 @@ internal sealed class PreAuthCredentialCache(ICredentials credentials, Uri? prox
 
     /// <summary>What is kept.</summary>
     private readonly ConcurrentDictionary<Origin, PreAuthCredential[]> _cache = new();
+
+    /// <summary>How many places have something: what every request looks at first, for most handlers' servers never took anything, and what <see cref="MostPlaces"/> bounds. (The dictionary's own count takes all of its locks.) Written under the lock.</summary>
+    private volatile int _places;
 
     /// <summary>Held by whoever replaces an array.</summary>
     private readonly Lock _gate = new();
@@ -120,13 +127,20 @@ internal sealed class PreAuthCredentialCache(ICredentials credentials, Uri? prox
         lock (_gate)
         {
             _over = true;
-            foreach (var place in _cache.Values)
-            {
-                foreach (var credential in place)
-                    credential.Session?.Release();
-            }
-            _cache.Clear();
+            Forget();
         }
+    }
+
+    /// <summary>Drops all that is kept, each session wiped once the last request in it has its answer. Under the lock.</summary>
+    private void Forget()
+    {
+        foreach (var place in _cache.Values)
+        {
+            foreach (var credential in place)
+                credential.Session?.Release();
+        }
+        _cache.Clear();
+        _places = 0;
     }
 
     /// <summary>The place a request goes to.</summary>
@@ -141,7 +155,7 @@ internal sealed class PreAuthCredentialCache(ICredentials credentials, Uri? prox
     /// refused it. (.NET's handler writes over it.)</returns>
     internal PreAuthCredential? GetCredential(HttpRequestMessage? request)
     {
-        if (!_cache.TryGetValue(OriginOf(request), out var kept)
+        if (_places == 0 || !_cache.TryGetValue(OriginOf(request), out var kept)
             || (request is not null && request.Headers.NonValidated.Contains(proxy is not null ? "Proxy-Authorization" : "Authorization")))
             return null;
         if (proxy is not null)
@@ -235,7 +249,14 @@ internal sealed class PreAuthCredentialCache(ICredentials credentials, Uri? prox
                 credential.Session?.Release();
                 return;
             }
-            var before = _cache.TryGetValue(origin, out var kept) ? kept : [];
+            if (!_cache.TryGetValue(origin, out var before))
+            {
+                // All at once rather than the oldest alone: that needs no order kept for a bound that hardly any program meets, and costs a place no more than one refusal in a thousand new servers.
+                if (_places == MostPlaces)
+                    Forget();
+                _places++;
+                before = [];
+            }
             var after = new List<PreAuthCredential>(before.Length + 1) { credential };
             foreach (var other in before)
             {
