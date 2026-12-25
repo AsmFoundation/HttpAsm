@@ -124,6 +124,11 @@ internal sealed unsafe partial class StreamEngine
     /// <returns>Its result.</returns>
     public int Unpin(ulong connection) => Native.UpstreamUnpin(Server, connection);
 
+    /// <summary>httpasm_upstream_unpin_close on this engine's server.</summary>
+    /// <param name="connection">The number.</param>
+    /// <returns>Its result.</returns>
+    public int UnpinClose(ulong connection) => Native.UpstreamUnpinClose(Server, connection);
+
     /// <summary>Runs an action on the worker, between two of its turns' posts: a request to a port that refuses it, whose done() runs it.</summary>
     /// <param name="act">The action: it may hold the worker for a while.</param>
     /// <param name="nowhere">An upstream on a closed port, FAIL_FAST.</param>
@@ -188,12 +193,13 @@ internal sealed unsafe partial class StreamCall
 /// <summary>
 /// An origin's side of a scheme that authenticates connections, in NTLM's shape and with none of its cryptography: "NTLM one-NAME" is answered 401 with
 /// "NTLM challenge-NAME", "NTLM two-NAME" on the same connection opens it for NAME, and from then on every request there is NAME's. It keeps a record
-/// of whatever may never happen: a message on a connection that did not see the one before, or a stranger's request between two.
+/// of whatever may never happen: a message on a connection that did not see the one before, a stranger's request between two, or anybody's behind a
+/// proof (<see cref="Proves"/>) that its caller had not judged, or not believed.
 /// </summary>
 internal sealed class SessionOrigin
 {
     /// <summary>What a connection has seen.</summary>
-    /// <param name="Stage">0: nothing; 1: message one; 2: it is open.</param>
+    /// <param name="Stage">0: nothing; 1: message one; 2: it is open; 3: it is, and nobody has judged its proof yet; 4: that was not believed.</param>
     /// <param name="Name">Whose.</param>
     private sealed record State(int Stage, string Name);
 
@@ -209,6 +215,24 @@ internal sealed class SessionOrigin
     /// <summary>It is a proxy: it refuses with 407 and Proxy-Authenticate.</summary>
     public bool IsProxy { get; init; }
 
+    /// <summary>The answer that opens a connection has one more token, "NTLM proof-NAME", as a Kerberos server proves with its last word that it is who it
+    /// says. Nothing may come over that connection until <see cref="Judge"/> was called.</summary>
+    public bool Proves { get; init; }
+
+    /// <summary>The caller has judged a proof: said here before the library hears of it.</summary>
+    /// <param name="name">Whose exchange it was.</param>
+    /// <param name="believed">It was right: the connection is anybody's now. Else nothing may ever come over it again.</param>
+    public void Judge(string name, bool believed)
+    {
+        foreach ((int connection, State state) in states)
+        {
+            if (state == new State(3, name))
+            {
+                states[connection] = new State(believed ? 2 : 4, name);
+            }
+        }
+    }
+
     /// <summary>The answer to one request, by the connection it came on.</summary>
     /// <param name="r">The request.</param>
     /// <returns>The answer; the connection stays open.</returns>
@@ -222,6 +246,11 @@ internal sealed class SessionOrigin
     public string Text(int connection, string? authorization, string target)
     {
         State state = states.GetValueOrDefault(connection) ?? new State(0, "");
+        if (state.Stage > 2)
+        {
+            Violations.Enqueue($"connection {connection}: a request to {target} behind {state.Name}'s proof, {(state.Stage == 3 ? "which nobody had judged" : "which was not believed")}");
+        }
+
         if (authorization?.StartsWith("NTLM one-", StringComparison.Ordinal) == true)
         {
             string name = authorization["NTLM one-".Length..];
@@ -243,20 +272,22 @@ internal sealed class SessionOrigin
                 return Refuse("NTLM");
             }
 
-            states[connection] = state = new State(2, name);
+            states[connection] = state = new State(Proves ? 3 : 2, name);
+            return Say($"in {name}{Body}", Proves ? $"{(IsProxy ? "Proxy" : "WWW")}-Authenticate: NTLM proof-{name}\r\n" : "");
         }
         else if (state.Stage == 1)
         {
             Violations.Enqueue($"connection {connection}: a request to {target} in the middle of {state.Name}'s exchange");
         }
 
-        return state.Stage == 2 ? Say($"in {state.Name}{Body}") : target == "/open" ? Say("open") : Refuse("NTLM");
+        return state.Stage >= 2 ? Say($"in {state.Name}{Body}") : target == "/open" ? Say("open") : Refuse("NTLM");
     }
 
     /// <summary>A 200 with this body.</summary>
     /// <param name="body">It.</param>
+    /// <param name="fields">Field lines of its own, each with its CRLF, or "".</param>
     /// <returns>Its octets.</returns>
-    private static string Say(string body) => $"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\n\r\n{body}";
+    private static string Say(string body, string fields = "") => $"HTTP/1.1 200 OK\r\n{fields}Content-Length: {body.Length}\r\n\r\n{body}";
 
     /// <summary>A 401, or a proxy's 407, with this challenge.</summary>
     /// <param name="challenge">It.</param>

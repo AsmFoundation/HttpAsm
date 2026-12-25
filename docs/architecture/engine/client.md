@@ -21,20 +21,24 @@ answer stays valid until the next call on the client.
 
 - **Unsolicited octets are never read as an answer** (RFC 9112 9.2). Octets after an answer close the
   connection once it is returned; octets that came while idle fail the next send with `-EPROTO`, and an idle
-  connection the server closed fails it with `-ECONNRESET` - before anything is sent, so that request can
-  safely be retried on a new connection.
+  connection the server closed fails it with `-ENOTCONN` - before anything is sent, so that request can
+  safely be retried on a new connection, whatever its method. `-ECONNRESET` is a connection that ended under a
+  request, which the server may have acted on.
 - **Over TLS** the idle check takes what a server may send while idle (session tickets, saved for
   `httpasm_client_session`; key updates). A body delimited by the close ends only at close_notify: a FIN
   without it is a truncation (RFC 9112 9.8).
 
 ## Bounds
 
-`timeout_ms` bounds the connect and each later wait, not their sum. `httpasm_client_limit` adds two bounds
-to every later send: `max_response` octets of input (a Content-Length past it fails at once) and `total_ms`
+`timeout_ms` bounds the connect and each later wait, not their sum; `httpasm_client_timeout` gives the later ones a bound of
+their own, or none. `httpasm_client_limit` adds two bounds to every later send: `max_response` octets of input (a Content-Length past it fails at once) and `total_ms`
 for the whole send, writing and reading together. Under `total_ms` every wait is a poll for the time left,
 sends never block, and an interrupted or empty call is made again: only the time ends a send.
 
-**Footgun:** without them, the server sets the cost - the input grows as long as octets come, and a server
+One bound needs no asking: the interim answers (1xx) before one final answer may come to 64 KiB together, as much as a
+head may, and past that the call answers `HTTPASM_ERROR_HEAD_TOO_LARGE`.
+
+**Footgun:** without the two, the server sets the cost - the input grows as long as octets come, and a server
 sending one octet per wait holds a send as long as it likes. A client talking to a server it does not trust
 wants both; the fetcher sets both (see [Fetching](../certificates/online.md)).
 

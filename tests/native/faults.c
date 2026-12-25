@@ -828,6 +828,14 @@ static void forward_done(void *context, httpasm_exchange *exchange, const httpas
         httpasm_exchange_respond(exchange, 502, NULL, 0, NULL, 0);
 }
 
+/* own_credentials: (M5's client, C5) an Authorization (RFC 7617 2's example, nobody's). A request that has one is wiped wherever its octets are
+ * freed, by instructions that no other request runs. Three of the scenario's have it: one that a handler sends (forward), one whose HTTP/2 output
+ * grows, so that it moves to a block of its own and the old one is wiped (h2c_steps: output_reserve), and one whose lent body's rest is
+ * copied when the answer comes first (origin_lent: uh2_stream_head). (Nobody writes it: httpasm_request.fields is no pointer to const.) */
+static httpasm_field own_credentials = {
+    (const uint8_t *)"Authorization", (const uint8_t *)"Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==", 13, 34, 0, 0, 0
+};
+
 /* forward: /forward's handling - the exchange's request sent upstream as a GET of /big (its 256 KiB answer relayed by
  * forward_done), every allocation of the send (the record and its block, the worker's pool and its arrays, the timer
  * heap, the connection) failed in turn by the sweeps; a refused send is answered 502 at once, as a handler must. */
@@ -841,6 +849,8 @@ static void forward(httpasm_exchange *exchange)
     request.target_length = 4;
     request.authority = (const uint8_t *)"a";
     request.authority_length = 1;
+    request.fields = &own_credentials;
+    request.field_count = 1;
     if (httpasm_exchange_send(exchange, forward_upstream, &request, NULL, 0, forward_done, NULL) != 0)
         httpasm_exchange_respond(exchange, 502, NULL, 0, NULL, 0);
 }
@@ -1897,7 +1907,8 @@ static int session_steps(httpasm_server *client, httpasm_upstream *upstream)
  *   - /large-head, its 64 KB head in a HEADERS and CONTINUATION frames, gathered (uh2_gather's growths), and /huge (2 MiB:
  *     the body in one block of its content-length, the stream's window raised to 1 MiB and granted at half);
  *   - a POST of 200,000 octets to /echo: the body's DATA frames within the server's windows (the output growing for
- *     them: uh2_send_data under uh2_start and uh2_pump), the echo read back;
+ *     them: uh2_send_data under uh2_start and uh2_pump; (C5) with credentials of the request's own in it, so that it moves to a
+ *     block of its own and the old one is wiped: output_reserve), the echo read back;
  *   - /huge streamed - pushed (each DATA frame's octets to on_body where they lie), then pulled in 64 KiB reads (the
  *     octets that come between reads held in the stream's input: uh2_hold's first block; granted back as read).
  * Every allocation and system call on the way - the server's own HTTP/2 included - fails in turn under the sweeps.
@@ -1937,6 +1948,8 @@ static int h2c_steps(uint16_t port, int run, httpasm_server *client)
         if (echo_body[0] == 0)
             memset(echo_body, 'e', sizeof echo_body);
         httpasm_request post = request_of("POST", "/echo", 0);
+        post.fields = &own_credentials;
+        post.field_count = 1;
         result = post_expect(client, h2c, &post, echo_body, sizeof echo_body, 0, 200, sizeof echo_body);
     }
     step_enter("the H2C member: /huge streamed, pushed and then pulled in 64 KiB reads (held between them)");
@@ -2574,7 +2587,7 @@ static int origin_held(httpasm_server *client)
     return result;
 }
 
-/* origin_lent: the lent script's connection: a POST of "/" posted streamed with its 100,000 octets lent
+/* origin_lent: the lent script's connection: a POST of "/", (C5) with credentials of its own, posted streamed with its 100,000 octets lent
  * (HTTPASM_UPSTREAM_STREAM_LENT), answered before they all left. Returns 0 when the answer was 200 with its 2 octets,
  * ended whole, else 16. */
 static int origin_lent(httpasm_server *client)
@@ -2586,6 +2599,8 @@ static int origin_lent(httpasm_server *client)
     if (upstream != NULL) {
         struct stream_outcome o = STREAM_OUTCOME;
         httpasm_request post = request_of("POST", "/", 0);
+        post.fields = &own_credentials;
+        post.field_count = 1;
         if (httpasm_upstream_post_streamed(client, upstream, &post, body, sizeof body, HTTPASM_UPSTREAM_STREAM_LENT,
                                            stream_head, stream_body, &o) == 0) {
             int end = stream_wait_final(&o, 0);
@@ -3200,7 +3215,7 @@ static int h3_origin_upload(httpasm_server *client, httpasm_upstream *upstream)
 
 /* h3_origin_race: (C4c) a raced member on the scripted origin's port, where TCP is refused at once, so HTTP/3's side is the only
  * one that can open; and so is each request that must leave it. In turn: a GET the origin sends lower, whose TCP dial is refused
- * (ha_race_lower: -ECONNREFUSED is its end); a GET answered on the same connection, which the origin then closes; and, the
+ * (ha_race_lower: a dial's ECONNREFUSED is its end); a GET answered on the same connection, which the origin then closes; and, the
  * origin gone (*running cleared, its thread joined), a GET whose dial is HTTP/3's alone - it worked last time -, refused, and
  * TCP's after it, refused too (ha_race_failed). Every allocation of these dials fails in turn, the TCP side's among them:
  * this process's own failures, which must neither count against the origin nor lose a request. Returns 0 when each ended so,
@@ -3210,14 +3225,14 @@ static int h3_origin_race(httpasm_server *client, httpasm_upstream *upstream, pt
     httpasm_request get = request_of("GET", "/", 0);
     atomic_store(&h3_origin.wait, 1);
     atomic_store(&h3_origin.how, H3O_LOWER);
-    int result = post_expect(client, upstream, &get, NULL, 0, -ECONNREFUSED, 0, 0);
+    int result = post_expect(client, upstream, &get, NULL, 0, -(HTTPASM_ERROR_CONNECT + ECONNREFUSED), 0, 0);
     atomic_store(&h3_origin.how, H3O_CLOSE);
     if (result == 0)
         result = post_expect(client, upstream, &get, NULL, 0, 0, 200, 2);
     h3_origin_stop(thread);
     *running = 0;
     if (result == 0)
-        result = post_expect(client, upstream, &get, NULL, 0, -ECONNREFUSED, 0, 0);
+        result = post_expect(client, upstream, &get, NULL, 0, -(HTTPASM_ERROR_CONNECT + ECONNREFUSED), 0, 0);
     return result;
 }
 

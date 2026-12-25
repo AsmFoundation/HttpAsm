@@ -53,7 +53,7 @@ struc cf
     .out_start:     resq 1      ; the caller's room as it came,
     .out:           resq 1      ;  where the next octet goes in it,
     .out_end:       resq 1      ;  its end
-    .starved:       resd 1      ; 1: the input ended inside something
+    .starved:       resd 1      ; (all but zstd) 1: the input ended inside something, while there was content to hand on
     .pad:           resd 1
 endstruc
 
@@ -95,8 +95,8 @@ endstruc
 
 ; -----------------------------------------------------------------------------
 ; CD_TURN: (br, zstd) the label .turn of a part's body, where every piece of work ends: what stands decoded in the window
-; goes to the caller, as far as its room does; with more than that it leaves by .full, and by .hungry when the input
-; ended inside something. Else it goes on behind the macro, all of the window handed on.
+; goes to the caller, as far as its room does; with more than that it leaves by .full. Else it goes on behind the macro,
+; all of the window handed on.
 ; -----------------------------------------------------------------------------
 %macro CD_TURN 0
 .turn:
@@ -118,8 +118,6 @@ endstruc
     call    ha_coding_copy
     jmp     .turn
 .handed:
-    cmp     dword [rsp + cf.starved], 0
-    jne     .hungry
 %endmacro
 
 ; -----------------------------------------------------------------------------

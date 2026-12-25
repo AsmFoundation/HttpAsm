@@ -61,8 +61,8 @@ internal sealed class RequestBody : Stream
     /// <param name="content">The request's content.</param>
     /// <param name="cancellationToken">Cancels the content's serialization.</param>
     /// <returns>The body, whole.</returns>
-    /// <exception cref="HttpRequestException">The content failed to serialize (.NET wraps its I/O failures so), its
-    /// body is larger than an array can hold, or it wrote other than the octets its Content-Length declared - refused
+    /// <exception cref="HttpRequestException">The content failed to serialize - (C5) a stream that was read already and cannot be read again, for a second sending, among the reasons: .NET's handler wraps
+    /// an InvalidOperationException and an I/O failure so -, its body is larger than an array can hold, or it wrote other than the octets its Content-Length declared - refused
     /// before anything is sent, as SocketsHttpHandler refuses it.</exception>
     /// <exception cref="OperationCanceledException">The token was canceled during the serialization.</exception>
     internal static async ValueTask<RequestBody> ReadAsync(HttpContent content, CancellationToken cancellationToken)
@@ -77,10 +77,12 @@ internal sealed class RequestBody : Stream
                 throw new HttpRequestException($"The request's content wrote {body.BodyLength} octets, but its Content-Length declared {declared}.");
             return body;
         }
-        catch
+        catch (Exception e)
         {
             // The array would otherwise stay rented: nobody else holds the body.
             body.Dispose();
+            if (e is InvalidOperationException or IOException)
+                throw new HttpRequestException($"The request's content failed: {e.Message}", e);
             throw;
         }
     }
@@ -166,7 +168,7 @@ internal sealed class RequestBody : Stream
     /// <exception cref="HttpRequestException">The body would pass <see cref="Array.MaxLength"/> octets.</exception>
     public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
-        cancellationToken.ThrowIfCancellationRequested();
+        Errors.ThrowIfCancelled(cancellationToken);
         Take(buffer);
         return ValueTask.CompletedTask;
     }
@@ -182,7 +184,7 @@ internal sealed class RequestBody : Stream
     /// <exception cref="HttpRequestException">The body would pass <see cref="Array.MaxLength"/> octets.</exception>
     public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
+        Errors.ThrowIfCancelled(cancellationToken);
         Take(buffer.AsMemory(offset, count));
         return Task.CompletedTask;
     }

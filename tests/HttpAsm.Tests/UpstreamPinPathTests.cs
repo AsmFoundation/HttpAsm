@@ -21,10 +21,13 @@ public sealed unsafe class UpstreamPinPathTests
     /// <param name="credential">Its key and certificate.</param>
     /// <param name="session">What it says.</param>
     /// <param name="then">Runs after each answer: the connection's TLS, and which answer on it that was; null: nothing.</param>
+    /// <param name="tls12">Speaks TLS 1.2 alone, and names no protocol: the client's HTTP/1.1 is what is left then.</param>
     /// <returns>It.</returns>
-    private static RawUpstream OverTls(TlsInteropTests.Credential credential, SessionOrigin session, Action<TlsBridge, int>? then = null) => new((socket, number) =>
+    private static RawUpstream OverTls(TlsInteropTests.Credential credential, SessionOrigin session, Action<TlsBridge, int>? then = null, bool tls12 = false) => new((socket, number) =>
     {
-        using var tls = new TlsBridge(socket, UpstreamH2TlsTests.Engine(credential, "http/1.1"));
+        using var tls = new TlsBridge(socket, tls12
+            ? new TlsServerHarness(credential.Key, [credential.Certificate], flags: TlsEngine.Tls12Only, libraryRandom: true)
+            : UpstreamH2TlsTests.Engine(credential, "http/1.1"));
         var reader = new RequestReader(tls.Inner);
         for (int index = 1; tls.Connected && reader.ReadHead(); index++)
         {
@@ -63,20 +66,23 @@ public sealed unsafe class UpstreamPinPathTests
     /// certificate, for the answer that pins and for the one that does not. A request that asked for no pin hears none.
     /// </summary>
     /// <param name="kind">The certificate's key.</param>
+    /// <param name="tls12">Over TLS 1.2, whose Certificate message has another form.</param>
     [Theory]
-    [InlineData("p256")]
-    [InlineData("p384")]
-    [InlineData("p521")]
-    [InlineData("rsa2048")]
-    [InlineData("ed25519")]
-    public void BindsATokenToItsTls(string kind)
+    [InlineData("p256", false)]
+    [InlineData("p384", false)]
+    [InlineData("p521", false)]
+    [InlineData("rsa2048", false)]
+    [InlineData("ed25519", false)]
+    [InlineData("p256", true)]
+    [InlineData("rsa2048", true)]
+    public void BindsATokenToItsTls(string kind, bool tls12)
     {
         Platform.RequireLinuxX64();
         TlsInteropTests.Credential credential = TlsClientTests.Credential(kind);
         byte[] expected = EndPointTests.Of(credential.Certificate);
         Assert.Equal(kind == "ed25519", expected.Length == 0);
         var session = new SessionOrigin();
-        using RawUpstream origin = OverTls(credential, session);
+        using RawUpstream origin = OverTls(credential, session, tls12: tls12);
         AgainstTls(origin.Port, (engine, up) =>
         {
             StreamCall refused = engine.Message(up, new PinMessage()).Finish();

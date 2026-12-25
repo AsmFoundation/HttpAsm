@@ -501,10 +501,8 @@ align 16
     bzhi    eax, ebx, eax
     shr     ecx, 16
     add     ecx, eax
-    mov     ecx, [r13 + cdf.dist + rcx * 4]
-    test    ecx, CDF_E_OTHER
-    jz      %%distance
-    jmp     .bad
+    mov     ecx, [r13 + cdf.dist + rcx * 4] ; (a distance always: a code that has second tables is whole, and symbols 30
+    jmp     %%distance                      ;  and 31 are only in the fixed one, which has none)
 %endmacro
 
 ; CDF_LOOP_V1 joined: the same loop for processors without BMI2: the shifts' counts in cl, the lowest bits by a table
@@ -667,10 +665,8 @@ align 16
     and     eax, ebx
     shr     ecx, 16
     add     ecx, eax
-    mov     ecx, [r13 + cdf.dist + rcx * 4]
-    test    ecx, CDF_E_OTHER
-    jz      %%distance
-    jmp     .bad
+    mov     ecx, [r13 + cdf.dist + rcx * 4] ; (a distance always, as in the other loop)
+    jmp     %%distance
 %endmacro
 
 ; -----------------------------------------------------------------------------
@@ -1238,9 +1234,10 @@ align 32
     test    eax, CDF_E_LITERAL
     jz      .c_no_table
 .c_literal:
+    mov     r9d, eax
     movzx   ecx, al
     sub     edx, ecx
-    jb      .starved
+    jb      .c_short
     shr     rsi, cl
     mov     rbx, rsi
     mov     ebp, edx
@@ -1262,9 +1259,10 @@ align 32
     mov     ebp, edx
     jmp     .block_done
 .c_match:
+    mov     r9d, eax                        ; (a literal may come first: written once the distance is there)
     movzx   ecx, al
     sub     edx, ecx
-    jb      .starved
+    jb      .c_short
     mov     rdi, rsi
     shr     rsi, cl
     lea     r8, [rel cdf_masks]
@@ -1272,7 +1270,6 @@ align 32
     movzx   ecx, ah
     and     ecx, 31
     shr     rdi, cl
-    mov     r9d, eax                        ; (a literal may come first: written once the distance is there)
     shr     eax, 24
     lea     edi, [rdi + rax + 3]
     mov     [rsp + cdff.scratch], edi         ; the length
@@ -1282,7 +1279,7 @@ align 32
     jz      .c_distance
     movzx   ecx, al
     sub     edx, ecx
-    jb      .starved
+    jb      .c_short
     cmp     eax, CDF_E_NONE
     jae     .c_distance_none
     shr     rsi, cl
@@ -1294,12 +1291,8 @@ align 32
     and     edi, esi
     shr     eax, 16
     add     eax, edi
-    mov     eax, [r13 + cdf.dist + rax * 4]
-    test    eax, CDF_E_OTHER
-    jz      .c_distance
-    movzx   ecx, al
-    sub     edx, ecx
-    jb      .starved
+    mov     eax, [r13 + cdf.dist + rax * 4] ; (a distance always, as in the loops)
+    jmp     .c_distance
 .c_distance_none:
     ; (a literal joined to such a match is one of the octets before the fault)
     call    .c_literal_first
@@ -1307,7 +1300,7 @@ align 32
 .c_distance:
     movzx   ecx, al
     sub     edx, ecx
-    jb      .starved
+    jb      .c_short
     mov     rdi, rsi
     shr     rsi, cl
     and     rdi, [r8 + rcx * 8]
@@ -1326,6 +1319,25 @@ align 32
     mov     rdi, r12
     rep     movsb                           ; (octet by octet: what a match that reaches into itself means)
     mov     r12, rdi
+    jmp     .symbols
+.c_short:
+    ; the input ends inside what an entry stands for, r9d. If that is two symbols, the first is a literal, which may be
+    ; all there: it goes out, so that a body cut short gives all the content it has
+    mov     eax, CDF_E_LITERAL
+    mov     ecx, CDF_E_PAIR
+    test    r9d, CDF_E_OTHER
+    cmovnz  eax, ecx
+    test    r9d, eax
+    jz      .starved
+    shr     r9d, 16
+    movzx   eax, r9b
+    movzx   ecx, byte [r13 + cdf.lens + rax]        ; (what its code's length was read to)
+    cmp     ebp, ecx
+    jb      .starved
+    sub     ebp, ecx
+    shr     rbx, cl
+    mov     [r12], al
+    inc     r12
     jmp     .symbols
 ; .c_literal_first: r9d = a match's entry -> the literal joined before it written, if there is one. Clobbers rcx, r9.
 .c_literal_first:
@@ -1679,7 +1691,7 @@ align 32
 ;   For all literals whose codes have one length the entries after them are the same but for the literal's octet:
 ;   so they are made once for each length, before any entry changes, and then written for each literal.
 ; -----------------------------------------------------------------------------
-CDF_JOIN_LEAST  equ 3                       ; a literal's code shorter than this stays as it is: such literals
+%define CDF_JOIN_LEAST 3                    ; a literal's code shorter than this stays as it is: such literals (%define: a %rep asks)
                                             ;  come in runs, and theirs would be the most entries
 CDF_JOIN_ROOM   equ 4 << (CDF_ROOT - CDF_JOIN_LEAST + 1)
 .join:

@@ -10,8 +10,9 @@ namespace HttpAsm.Tests;
 
 /// <summary>
 /// (M5's client, C5) Pinned connections (httpasm.h): the connection over which a challenge of NTLM's or Negotiate's came waits for the one request that
-/// names it. What pins and what does not; that nobody else's request ever goes there; every way the wait can end, seen by the worker or found when the
-/// request comes; what a request hears that names a connection which is gone, busy or another upstream's; content held for the server's word, which such
+/// names it, and one over which the server's last word came until its caller has judged that. What pins and what does not; that nobody else's request
+/// ever goes there; every way the wait can end, seen by the worker or found when the request comes, or by the caller, who gives the connection back or
+/// closes it; what a request hears that names a connection which is gone, busy or another upstream's; content held for the server's word, which such
 /// a challenge releases. <see cref="UpstreamPinPathTests"/> has the ways a connection can lead: TLS, HTTP/2, HTTP/3, a proxy.
 /// </summary>
 public sealed unsafe class UpstreamPinTests
@@ -122,9 +123,9 @@ public sealed unsafe class UpstreamPinTests
     }
 
     /// <summary>
-    /// What pins is a challenge that a message can follow, and nothing else: a 401's WWW-Authenticate, or a 407's Proxy-Authenticate, that offers one of the
-    /// two schemes - among others, in any field line, in any case - and an answer that leaves its connection open. A request that comes afterwards and names
-    /// nothing says what became of the connection: it goes there, or it does not.
+    /// What pins is a challenge that a message can follow: a 401's WWW-Authenticate, or a 407's Proxy-Authenticate, that offers one of the
+    /// two schemes - among others, in any field line, in any case - and an answer that leaves its connection open. Under any other status, or in the other
+    /// field, the name of a scheme is no challenge.
     /// </summary>
     /// <param name="answer">The answer, a CRLF written as |.</param>
     /// <param name="after">What becomes of its connection.</param>
@@ -138,18 +139,48 @@ public sealed unsafe class UpstreamPinTests
     [InlineData("HTTP/1.1 407 P|Proxy-Authenticate: Negotiate|Content-Length: 2||no", After.Pinned)]
     [InlineData("HTTP/1.0 401 U|WWW-Authenticate: NTLM|Connection: keep-alive|Content-Length: 2||no", After.Pinned)]
     [InlineData("HTTP/1.1 102 P||HTTP/1.1 401 U|WWW-Authenticate: NTLM|Content-Length: 2||no", After.Pinned)]
-    [InlineData("HTTP/1.1 200 K|WWW-Authenticate: Negotiate oRQwEqADCgEB|Content-Length: 2||no", After.Idle)]
+    [InlineData("HTTP/1.1 200 K|WWW-Authenticate: Negotiate|Content-Length: 2||no", After.Idle)]
     [InlineData("HTTP/1.1 403 F|WWW-Authenticate: NTLM|Content-Length: 2||no", After.Idle)]
+    [InlineData("HTTP/1.1 403 F|Proxy-Authenticate: NTLM|Content-Length: 2||no", After.Idle)]
     [InlineData("HTTP/1.1 401 U|Proxy-Authenticate: NTLM|Content-Length: 2||no", After.Idle)]
     [InlineData("HTTP/1.1 407 P|WWW-Authenticate: NTLM|Content-Length: 2||no", After.Idle)]
     [InlineData("HTTP/1.1 401 U|WWW-Authenticate: Basic realm=\"NTLM\"|Content-Length: 2||no", After.Idle)]
+    [InlineData("HTTP/1.1 401 U|WWW-Authenticate: Digest realm=\"x\", nonce=\"y\", qop=\"auth\"|Content-Length: 2||no", After.Idle)]
     [InlineData("HTTP/1.1 401 U|WWW-Authenticate: NTLMv2|Content-Length: 2||no", After.Idle)]
     [InlineData("HTTP/1.1 401 U|Content-Length: 2||no", After.Idle)]
     [InlineData("HTTP/1.1 401 U|WWW-Authenticate: NTLM|Connection: close|Content-Length: 2||no", After.Closed)]
     [InlineData("HTTP/1.0 401 U|WWW-Authenticate: NTLM|Content-Length: 2||no", After.Closed)]
     [InlineData("HTTP/1.1 401 U|WWW-Authenticate: NTLM|Content-Length: 2||no and more", After.Closed)]
     [InlineData("HTTP/1.1 401 U|WWW-Authenticate: NTLM||no", After.Closed)]
-    public void PinsAChallengeThatAMessageCanFollow(string answer, After after)
+    public void PinsAChallengeThatAMessageCanFollow(string answer, After after) => Becomes(answer, after);
+
+    /// <summary>
+    /// The server's last word pins too, for its caller to judge before anybody else's request goes over the connection: a token of one of the two schemes in either
+    /// field, whatever the status, a challenge of another scheme's beside it or a body that never comes. An offer without a token, or one with parameters, says nothing
+    /// to judge; a token of another scheme's, or in another field, is not theirs.
+    /// </summary>
+    /// <param name="answer">The answer, a CRLF written as |.</param>
+    /// <param name="after">What becomes of its connection.</param>
+    [Theory]
+    [InlineData("HTTP/1.1 200 K|WWW-Authenticate: Negotiate oRQwEqADCgEB|Content-Length: 2||no", After.Pinned)]
+    [InlineData("HTTP/1.1 200 K|WWW-Authenticate: negotiate   oRQwEqADCgEB==|Content-Length: 2||no", After.Pinned)]
+    [InlineData("HTTP/1.1 200 K|WWW-Authenticate: Basic realm=\"x\", Negotiate oRQwEqADCgEB|Content-Length: 2||no", After.Pinned)]
+    [InlineData("HTTP/1.1 403 F|WWW-Authenticate: NTLM TlRMTVNTUAAC|Transfer-Encoding: chunked||2|no|0||", After.Pinned)]
+    [InlineData("HTTP/1.1 304 N|WWW-Authenticate: Negotiate oRQwEqADCgEB|Content-Length: 2||", After.Pinned)]
+    [InlineData("HTTP/1.1 200 K|Proxy-Authenticate: Negotiate oRQwEqADCgEB|Content-Length: 2||no", After.Pinned)]
+    [InlineData("HTTP/1.1 200 K|WWW-Authenticate: Negotiate|Proxy-Authenticate: NTLM TlRMTVNTUAAC|Content-Length: 2||no", After.Pinned)]
+    [InlineData("HTTP/1.1 401 U|WWW-Authenticate: Basic realm=\"x\"|Proxy-Authenticate: Negotiate oRQwEqADCgEB|Content-Length: 2||no", After.Pinned)]
+    [InlineData("HTTP/1.1 407 P|WWW-Authenticate: Negotiate oRQwEqADCgEB|Content-Length: 2||no", After.Pinned)]
+    [InlineData("HTTP/1.1 200 K|WWW-Authenticate: Negotiate a=\"b\"|Content-Length: 2||no", After.Idle)]
+    [InlineData("HTTP/1.1 200 K|WWW-Authenticate: Bearer oRQwEqADCgEB|Content-Length: 2||no", After.Idle)]
+    [InlineData("HTTP/1.1 200 K|Authentication-Info: Negotiate oRQwEqADCgEB|Content-Length: 2||no", After.Idle)]
+    [InlineData("HTTP/1.1 200 K|WWW-Authenticate: Negotiate oRQwEqADCgEB|Connection: close|Content-Length: 2||no", After.Closed)]
+    public void PinsTheServersLastWord(string answer, After after) => Becomes(answer, after);
+
+    /// <summary>What becomes of the connection an answer came over. A request that comes afterwards and names nothing says it: it goes there, or it does not.</summary>
+    /// <param name="answer">The answer, a CRLF written as |; its body is "no", or none.</param>
+    /// <param name="after">What it has to be.</param>
+    private static void Becomes(string answer, After after)
     {
         Platform.RequireLinuxX64();
         bool untilClose = !answer.Contains("Content-Length", StringComparison.Ordinal) && !answer.Contains("chunked", StringComparison.Ordinal);
@@ -160,7 +191,7 @@ public sealed unsafe class UpstreamPinTests
         {
             StreamCall first = engine.Message(up, new PinMessage()).Finish();
             Assert.Equal(0, first.HeadError);
-            Assert.Equal(answer.Contains("Content-Length: 0", StringComparison.Ordinal) ? "" : "no", first.Text);
+            Assert.Equal(answer.EndsWith("||", StringComparison.Ordinal) && !answer.Contains("chunked", StringComparison.Ordinal) ? "" : "no", first.Text);
             Assert.Equal(after == After.Pinned, first.Connection != 0);
             Assert.Equal((0, 200), engine.Message(up, new PinMessage { Target = "/next" }).Finish().Outcome);
             Assert.Equal(after == After.Idle ? 1 : 2, origin.Requests.Last().Connection);
@@ -191,6 +222,9 @@ public sealed unsafe class UpstreamPinTests
     [InlineData("HTTP/1.1 401 U|WWW-Authenticate: NTLM||begone", "", 0u, After.Closed, false)]
     [InlineData("HTTP/1.1 401 U|WWW-Authenticate: NTLM|Content-Length: 6||be", "gone", Abi.RequestClose, After.Closed, false)]
     [InlineData("HTTP/1.1 401 U|WWW-Authenticate: Digest realm=\"NTLM\"|Content-Length: 6||be", "gone", 0u, After.Idle, false)]
+    [InlineData("HTTP/1.1 200 K|WWW-Authenticate: Negotiate oRQwEqADCgEB|Content-Length: 6||be", "gone", 0u, After.Pinned, true)]
+    [InlineData("HTTP/1.1 200 K|WWW-Authenticate: Negotiate oRQwEqADCgEB|Content-Length: 6||be", "gone", Abi.RequestClose, After.Closed, false)]
+    [InlineData("HTTP/1.1 200 K|WWW-Authenticate: Negotiate|Content-Length: 6||be", "gone", 0u, After.Idle, false)]
     public void SaysInTheHeadWhetherItWaits(string head, string rest, uint flags, After after, bool named)
     {
         Platform.RequireLinuxX64();
@@ -213,7 +247,7 @@ public sealed unsafe class UpstreamPinTests
         {
             StreamCall call = engine.Message(up, new PinMessage(Mode: Mode.Streamed) { Flags = Abi.RequestPin | flags });
             call.WaitHead();
-            Assert.Equal((0, 401), call.Outcome);
+            Assert.Equal((0, head.StartsWith("HTTP/1.1 200", StringComparison.Ordinal) ? 200 : 401), call.Outcome);
             Assert.NotEqual(0, call.Stream);
             Assert.Equal(named, call.Connection != 0);
             heard.Open();
@@ -405,23 +439,25 @@ public sealed unsafe class UpstreamPinTests
     }
 
     /// <summary>
-    /// A pinned connection that goes leaves its place to whoever waits for room, at once and before whoever comes later: when it is given back, when it is
-    /// found closed by the request that names it, and when the worker sees it close.
+    /// A pinned connection that goes leaves its place to whoever waits for room, at once and before whoever comes later: when it is given back, when its caller
+    /// closes it, when it is found closed by the request that names it, and when the worker sees it close.
     /// </summary>
     /// <param name="how">How it goes.</param>
     [Theory]
     [InlineData("given back")]
+    [InlineData("closed by its caller")]
     [InlineData("found closed")]
     [InlineData("seen to close")]
     public void LeavesItsPlaceToWhoeverWaited(string how)
     {
         Platform.RequireLinuxX64();
+        bool callers = how is "given back" or "closed by its caller";
         using var answered = new ManualResetEventSlim();
         using var acted = new ManualResetEventSlim();
         using var origin = new StreamOrigin((socket, request) =>
         {
             socket.Send(Encoding.ASCII.GetBytes(request.Target == "/" ? Challenge : "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"));
-            if (request.Target != "/" || how == "given back")
+            if (request.Target != "/" || callers)
             {
                 return Next.Serve;
             }
@@ -437,9 +473,9 @@ public sealed unsafe class UpstreamPinTests
             StreamCall? waited = null, named = null, later = null;
             void Rest(ulong connection)
             {
-                if (how == "given back")
+                if (callers)
                 {
-                    Assert.Equal(0, engine.Unpin(connection));
+                    Assert.Equal(0, how == "given back" ? engine.Unpin(connection) : engine.UnpinClose(connection));
                 }
                 else if (how == "found closed")
                 {
@@ -456,7 +492,7 @@ public sealed unsafe class UpstreamPinTests
                     // On the worker, which takes what is posted here in this order, once the connection waits.
                     waited = engine.Message(up, new PinMessage { Flags = 0, Target = "/waited" });
                     answered.Set();
-                    if (how != "given back")
+                    if (!callers)
                     {
                         acted.Wait(20_000);
                     }
@@ -556,6 +592,57 @@ public sealed unsafe class UpstreamPinTests
             Assert.Equal((0, 200), engine.Message(up, new PinMessage { Target = "/after" }).Finish().Outcome);
             Assert.Equal(["/", "/after"], origin.Requests.Select(r => r.Target));
         });
+    }
+
+    /// <summary>
+    /// A connection that waits goes as soon as its server ends it, though nobody names it: its place is somebody's who waits for one. After a whole answer, and
+    /// after one whose reader came later than its last octets, so that nothing was listened for on the connection when the answer ended.
+    /// </summary>
+    /// <param name="mode">How the message is posted.</param>
+    [Theory]
+    [InlineData(Mode.Copied)]
+    [InlineData(Mode.Streamed)]
+    public void GoesWithItsServer(Mode mode)
+    {
+        Platform.RequireLinuxX64();
+        Gate heard = new(), sent = new(), over = new();
+        using var origin = new StreamOrigin((socket, request) =>
+        {
+            if (request.Target == "/waits")
+            {
+                socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nafter"u8);
+                return Next.Serve;
+            }
+
+            socket.Send(Encoding.ASCII.GetBytes(ChallengeHead));
+            heard.Pass();
+            socket.Send(Encoding.ASCII.GetBytes(ChallengeRest));
+            sent.Open();
+            over.Pass();
+            socket.Shutdown(SocketShutdown.Send);
+            return Next.Hold;
+        });
+        using var engine = new StreamEngine(1);
+        Against(origin.Port, up =>
+        {
+            StreamCall refused = engine.Message(up, new PinMessage(Mode: mode));
+            if (mode == Mode.Streamed)
+            {
+                refused.WaitHead();
+            }
+
+            heard.Open();
+            sent.Pass();
+            Pause.AtLeast(50);                                                      // (the octets are in the client's socket before anybody asks for them)
+            Assert.Equal((0, 401), refused.Finish().Outcome);
+            Assert.NotEqual(0ul, refused.Connection);
+            StreamCall waits = engine.Message(up, new PinMessage { Flags = 0, Target = "/waits" });
+            var clock = Stopwatch.StartNew();
+            over.Open();
+            Assert.Equal((0, 200), waits.Finish().Outcome);
+            Assert.InRange(clock.ElapsedMilliseconds, 0, 9_000);                    // (the wait's own end is response_timeout_ms away)
+            Assert.Equal(2, origin.Requests.Last().Connection);
+        }, o => o with { MaxConnections = 1, ResponseTimeoutMs = 15_000 });
     }
 
     /// <summary>
@@ -752,10 +839,13 @@ public sealed unsafe class UpstreamPinTests
 
     /// <summary>
     /// Given back while its answer is still on its way, a connection is anybody's once that answer is whole. Until then its number is over already, and
-    /// so is its exchange.
+    /// so is its exchange. One that its caller closes meanwhile closes then, and the answer comes whole all the same.
     /// </summary>
-    [Fact]
-    public void GoesBackAtItsAnswersEndWhenItIsGivenBackBefore()
+    /// <param name="closed">Its caller closes it.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void GoesBackAtItsAnswersEndWhenItIsGivenBackBefore(bool closed)
     {
         Platform.RequireLinuxX64();
         var gate = new Gate();
@@ -778,13 +868,63 @@ public sealed unsafe class UpstreamPinTests
             StreamCall refused = engine.Message(up, new PinMessage(Mode: Mode.Streamed));
             refused.WaitHead();
             Assert.NotEqual(0ul, refused.Connection);
-            Assert.Equal(0, engine.Unpin(refused.Connection));
+            Assert.Equal(0, closed ? engine.UnpinClose(refused.Connection) : engine.Unpin(refused.Connection));
             // (The unpin went first onto the worker's stack: this one's answer says that it was taken.)
             Assert.Equal((Enotconn, -1), engine.Message(up, new PinMessage(Connection: refused.Connection)).Finish().Outcome);
             gate.Open();
             Assert.Equal("begone", refused.Finish().Text);
             Assert.Equal((0, 200), engine.Message(up, new PinMessage { Target = "/after" }).Finish().Outcome);
-            Assert.Equal(1, origin.Connections);
+            Assert.Equal(closed ? 2 : 1, origin.Connections);
+        }, o => o with { MaxConnections = 1 });                                     // (so one that did not close would leave no room for "/after")
+    }
+
+    /// <summary>
+    /// Where the server proves itself with its last word, that answer's connection waits for its caller's judgment: others' requests that come meanwhile, one of them
+    /// while the answer is still on its way to the caller, go elsewhere. Believed, it is anybody's; not believed, it closes and nothing ever goes over it again. In
+    /// whichever way the message is posted.
+    /// </summary>
+    /// <param name="mode">How the messages are posted.</param>
+    /// <param name="believed">The caller believes the proof.</param>
+    [Theory]
+    [InlineData(Mode.Copied, true)]
+    [InlineData(Mode.Copied, false)]
+    [InlineData(Mode.Borrowed, false)]
+    [InlineData(Mode.Streamed, true)]
+    [InlineData(Mode.Streamed, false)]
+    [InlineData(Mode.Upload, true)]
+    [InlineData(Mode.Upload, false)]
+    public void WaitsForAProofToBeJudged(Mode mode, bool believed)
+    {
+        Platform.RequireLinuxX64();
+        var session = new SessionOrigin { Proves = true };
+        using var origin = new ScriptedUpstream(session.Answer);
+        using var engine = new StreamEngine(1);
+        Against(origin.Port, up =>
+        {
+            StreamCall Send(string? authorization, ulong connection, Action<StreamCall>? then = null) =>
+                engine.Message(up, new PinMessage(authorization, connection, mode) { Body = Pattern(3000), Target = "/private", OnAnswer = then });
+            StreamCall Other() => engine.Message(up, new PinMessage { Flags = 0, Target = "/open" });
+
+            StreamCall refused = Send(null, 0).Finish();
+            StreamCall challenged = Send("NTLM one-alice", refused.Connection).Finish();
+            StreamCall? inside = null;
+            StreamCall entered = Send("NTLM two-alice", challenged.Connection, _ => inside = Other()).Finish();
+            Assert.Equal((0, 200, "in alice"), (entered.HeadError, entered.Status, entered.Text));
+            Assert.Contains("WWW-Authenticate: NTLM proof-alice", entered.Lines);
+            Assert.NotEqual(0ul, entered.Connection);
+            Assert.All([inside!, Other(), Other()], other => Assert.Equal("open", other.Finish().Text));
+
+            session.Judge("alice", believed);
+            Assert.Equal(0, believed ? engine.Unpin(entered.Connection) : engine.UnpinClose(entered.Connection));
+            if (!believed)
+            {
+                Until(() => origin.PeerCloses == 1, "a connection whose server did not prove itself lived on");
+            }
+
+            string[] others = [.. Enumerable.Range(0, 6).Select(_ => Other()).ToArray().Select(other => other.Finish().Text)];
+            Assert.Equal(believed, others.Contains("in alice"));
+            Assert.Equal((Enotconn, -1), Send(null, entered.Connection).Finish().Outcome);
+            Assert.Empty(session.Violations);
         });
     }
 
@@ -1011,14 +1151,14 @@ public sealed unsafe class UpstreamPinTests
                     Assert.Equal(Einval, engine.TryMessage(engine.Server, up, new PinMessage(Connection: number, Mode: mode) { Body = [1, 2, 3] }, out _));
                 }
 
-                Assert.Equal(Einval, engine.Unpin(number));
+                Assert.Equal((Einval, Einval), (engine.Unpin(number), engine.UnpinClose(number)));
             }
 
-            Assert.Equal(0, engine.Unpin((1ul << 63) | 1));                                 // (a worker there is: nothing found)
-            Assert.Equal(Einval, engine.Unpin(0));
-            Assert.Equal(Einval, Native.UpstreamUnpin(0, 1ul << 63));
-            Assert.Equal(Ecanceled, asleep.Unpin(1ul << 63));
-            Assert.Equal(Einval, asleep.Unpin(1));
+            Assert.Equal((0, 0), (engine.Unpin((1ul << 63) | 1), engine.UnpinClose((1ul << 63) | 1)));      // (a worker there is: nothing found)
+            Assert.Equal((Einval, Einval), (engine.Unpin(0), engine.UnpinClose(0)));
+            Assert.Equal((Einval, Einval), (Native.UpstreamUnpin(0, 1ul << 63), Native.UpstreamUnpinClose(0, 1ul << 63)));
+            Assert.Equal((Ecanceled, Ecanceled), (asleep.Unpin(1ul << 63), asleep.UnpinClose(1ul << 63)));
+            Assert.Equal((Einval, Einval), (asleep.Unpin(1), asleep.UnpinClose(1)));
             Assert.Equal(0, Native.UpstreamEndPoint(null, null));
             Pause.AtLeast(50);
             Assert.Empty(origin.Requests);
@@ -1132,14 +1272,16 @@ public sealed unsafe class UpstreamPinTests
     }
 
     /// <summary>
-    /// Content stays held where nobody can answer the refusal on that connection: any other final answer, a session challenge that closes its connection, one
-    /// to a request that did not ask for the pin. It is not sent, and the connection closes, as ever.
+    /// Content stays held where nobody can answer the refusal on that connection: any other final answer, a server's last word among them, a session challenge that
+    /// closes its connection, one to a request that did not ask for the pin. It is not sent, and the connection closes, as ever.
     /// </summary>
     /// <param name="answer">The answer, a CRLF written as |.</param>
     /// <param name="flags">The request's flags beside the expectation.</param>
     [Theory]
     [InlineData("HTTP/1.1 401 U|WWW-Authenticate: Basic realm=\"x\"|Content-Length: 2||no", Abi.RequestPin)]
     [InlineData("HTTP/1.1 413 L|Content-Length: 2||no", Abi.RequestPin)]
+    [InlineData("HTTP/1.1 200 K|WWW-Authenticate: Negotiate oRQwEqADCgEB|Content-Length: 2||no", Abi.RequestPin)]
+    [InlineData("HTTP/1.1 401 U|Proxy-Authenticate: Negotiate oRQwEqADCgEB|Content-Length: 2||no", Abi.RequestPin)]
     [InlineData("HTTP/1.1 401 U|WWW-Authenticate: NTLM|Connection: close|Content-Length: 2||no", Abi.RequestPin)]
     [InlineData("HTTP/1.1 401 U|WWW-Authenticate: NTLM|Content-Length: 2||no", 0u)]
     public void KeepsHeldContentWhereNoMessageFollows(string answer, uint flags)
@@ -1451,15 +1593,15 @@ public sealed unsafe class UpstreamPinTests
 
     /// <summary>
     /// Many exchanges at once, from many threads, over one upstream on three workers, with everything that can go wrong drawn at random: a refusal given
-    /// back or forgotten, a message canceled, a server that closes after an answer or instead of one, strangers' requests between all of it. Whatever comes, no
-    /// message is ever on a connection that did not see the one before, no stranger ever in between, no exchange that ran through is anybody else's, and
-    /// each request hears one of the endings the header names.
+    /// back, closed or forgotten, a message canceled, a proof that is not believed or that nobody judges, a server that closes after an answer or instead of one,
+    /// strangers' requests between all of it. Whatever comes, no message is ever on a connection that did not see the one before, no stranger ever in between or
+    /// behind a proof that was not judged, no exchange that ran through is anybody else's, and each request hears one of the endings the header names.
     /// </summary>
     [Fact]
     public void NeverMixesTwoExchanges()
     {
         Platform.RequireLinuxX64();
-        var session = new SessionOrigin();
+        var session = new SessionOrigin { Proves = true };
         int asked = 0;
         using var origin = new ScriptedUpstream(r =>
         {
@@ -1532,7 +1674,7 @@ public sealed unsafe class UpstreamPinTests
                 StreamCall refused = Send(null, 0);
                 if (refused.Connection != 0 && random.Next(8) == 0)
                 {
-                    Assert.Equal(0, engine.Unpin(refused.Connection));
+                    Assert.Equal(0, random.Next(2) == 0 ? engine.Unpin(refused.Connection) : engine.UnpinClose(refused.Connection));
                     continue;
                 }
 
@@ -1553,6 +1695,13 @@ public sealed unsafe class UpstreamPinTests
                 {
                     Assert.Equal($"in {name}", last.Text);
                     Interlocked.Increment(ref entered);
+                    if (last.Connection != 0 && random.Next(12) != 0)               // (else nobody judges it: its wait ends it)
+                    {
+                        bool believed = random.Next(3) != 0;
+                        session.Judge(name, believed);
+                        Assert.Equal(0, believed ? engine.Unpin(last.Connection) : engine.UnpinClose(last.Connection));
+                    }
+
                     return;
                 }
             }

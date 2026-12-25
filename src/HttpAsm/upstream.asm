@@ -942,7 +942,7 @@ up_prepare:
     mov     [rbx + usend.lent_capacity], rax
     mov     [rbx + usend.lent_filled], rax
     mov     [rbx + usend.drain_left], rax
-    mov     [rbx + usend.drain_ms], rax     ; (and .drain_pad)
+    mov     [rbx + usend.drain_ms], rax     ; (and .unserved)
     ; (C2) No upload (httpasm_upstream_post_upload sets its own): stream_release reads .pieces_out for every stream.
     mov     [rbx + usend.on_sent], rax
     mov     [rbx + usend.upload_conn], rax
@@ -2493,6 +2493,7 @@ up_dispatch:
     je      .whose
     sub     esi, HTTPASM_ERROR_PROXY        ; (C5) the proxy could not be reached, whatever the origin
 .whose:
+    DIAL_ERROR esi
     call    up_fail_request
     jmp     .out
 .none:
@@ -2530,7 +2531,8 @@ up_dispatch:
     je      .refusal
     sub     esi, HTTPASM_ERROR_PROXY        ; (C5) no proxy would take it
 .refusal:
-    mov     eax, -ETIMEDOUT
+    DIAL_ERROR esi
+    mov     eax, -ETIMEDOUT                 ; (every member that lives is full: no dial failed)
     cmp     r15d, 2
     cmove   esi, eax
     mov     rdi, r12
@@ -2895,6 +2897,7 @@ up_assign:
     mov     [rdi + UPX + upx.send], rsi
     mov     dword [rdi + UPX + upx.reused], 1
     mov     qword [rdi + UPX + upx.written], 0
+    mov     qword [rdi + UPX + upx.interim], 0
     mov     dword [rdi + conn.state], US_SENDING
     jmp     up_write                        ; a tail call: its contract is this one's
 
@@ -5633,8 +5636,8 @@ input_shrink:
 
 ; -----------------------------------------------------------------------------
 ; up_parse: advances the response as far as the input allows, with httpasm_client_send's rules
-; (client.asm), resumable: interim 1xx heads are dropped (101: refused, never asked for); the
-; final head decides the framing (no body; Content-Length, refused past max_response; chunked,
+; (client.asm), resumable: interim 1xx heads are dropped (101: refused, never asked for; (C5) refused
+; too once those before one answer come to more than a head may, HEAD_TOO_LARGE); the final head decides the framing (no body; Content-Length, refused past max_response; chunked,
 ; decoded in place behind the head; or until the close); then the body and a chunked body's
 ; trailers, into the records after the head's.
 ;   (C5) A final head whose request asked to keep the connection may pin it (ha_pin_answer). When the request's content is still held for the
@@ -5694,6 +5697,11 @@ up_parse:
     jne     .interim
     mov     dword [rbx + UPX + upx.continued], 1
 .interim:
+    ; (C5) All of them together may be as long as one head: a server that sends nothing else would have this worker read for nothing until
+    ; the response window ends, and .NET's handler gives none (200 MB in 2.8 s, a worker's CPU whole, were measured).
+    add     [rbx + UPX + upx.interim], rax
+    cmp     qword [rbx + UPX + upx.interim], HA_H1_DEFAULT_MAX_HEAD
+    ja      .too_many
     mov     rcx, [rbx + conn.rlen]          ; an interim response: out of the input, then the next
     sub     rcx, rax
     mov     [rbx + conn.rlen], rcx
@@ -5877,6 +5885,9 @@ up_parse:
     jmp     .out
 .bad_status:
     mov     rax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_STATUS)
+    jmp     .out
+.too_many:
+    mov     rax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_HEAD_TOO_LARGE)
     jmp     .out
 .bad_length:
     mov     rax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_CONTENT_LENGTH)
@@ -6242,6 +6253,7 @@ drive_client:
 ; fails with the error (UF_NONE). (C3a) An HTTP/2 connection's failure - a dial, a timeout - is
 ; ha_uh2_fail's: its requests are its streams and its queue, each judged there.
 ; (C5) A request that named this connection fails with it, and never goes again: -ENOTCONN when nothing of it had left.
+; (C5) A dial's errno is told with HTTPASM_ERROR_CONNECT.
 ;   In: rdi = conn, esi = the error (-errno or one of HTTPASM_ERROR_RULE's, _TLS_ALERT's or _PROXY's), edx = the kind.
 ;   Clobbers the caller-saved registers. (C5: ha_up_fail to tunnel.asm.)
 ; -----------------------------------------------------------------------------
@@ -6262,15 +6274,9 @@ up_fail:
     mov     r14, [rbx + UPX + upx.send]
     mov     r15, [rbx + UPX + upx.pool]
     mov     qword [rbx + UPX + upx.send], 0
-    cmp     r13d, UF_NONE
-    je      .closing
-    test    r14, r14
-    jz      .kind
-    cmp     qword [r14 + usend.pin], 0
-    jne     .named
-.kind:
     cmp     r13d, UF_DIAL
     jne     .closing
+    DIAL_ERROR r12d
     ; (C1) HTTPASM_UPSTREAM_FAIL_FAST: the request fails with the dial's error, and no member rests
     mov     rax, [r15 + upool.upstream]
     test    dword [rax + upstream.flags], HTTPASM_UPSTREAM_FAIL_FAST
@@ -6289,6 +6295,8 @@ up_fail:
     jz      .out
     test    r13d, r13d
     jz      .give_up
+    cmp     qword [r14 + usend.pin], 0
+    jne     .named
     inc     dword [r14 + usend.attempts]    ; a retry: up_dispatch judges its window
     mov     [r14 + usend.error], r12d       ; (the failure it reports if the window closed)
     mov     rdi, r15
@@ -6301,11 +6309,10 @@ up_fail:
     call    up_fail_request
     jmp     .out
 .named:
-    xor     r13d, r13d                      ; UF_NONE
-    cmp     qword [rbx + UPX + upx.written], 0
-    jne     .closing
+    cmp     qword [rbx + UPX + upx.written], 0  ; (a closed connection's memory stays to the turn's end)
+    jne     .give_up
     mov     r12d, -ENOTCONN
-    jmp     .closing
+    jmp     .give_up
 .out:
     pop     r15
     pop     r14

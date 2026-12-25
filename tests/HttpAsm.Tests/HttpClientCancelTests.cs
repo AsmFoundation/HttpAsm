@@ -135,44 +135,72 @@ public sealed class HttpClientCancelTests
     }
 
     /// <summary>
-    /// (C5) A cancel harms the request it is for and no other: tokens that are cancelled at any moment around their answer's, a request without one behind each on the same handler. That one is answered every
-    /// time: a connection whose cancel came behind its answer must not be given on.
+    /// (C5) A cancel harms the request it is for and no other. The server cancels, from the thread that answers, at one of four moments: before its answer, at once behind it, some microseconds behind it, and
+    /// behind it with a garbage collection in between. A request without a token follows each on the same handler and is answered every time: a connection whose cancel came behind its answer must not be
+    /// given on.
     /// </summary>
+    /// <param name="engine">The engine.</param>
     /// <returns>The test.</returns>
-    /// <remarks>The moment that matters lasts a microsecond: with an engine that kept such a connection, 1 or 2 of the 2,000 rounds failed on the lab.</remarks>
+    /// <remarks>The collection holds a moment of the blocking engine's open that lasts a microsecond otherwise: the answer is whole, and its call is not back yet. The client's thread is done in the library and
+    /// waits at the runtime's border until the collection is over; the thread that collected goes on at once, and its cancel comes before that one is awake. With an engine that kept such a client, 163 to 219 of the 500 rounds behind a collection failed on the lab, and 1 to 4 of 500 at the other moments.</remarks>
     [Theory]
     [InlineData(HttpAsmClientEngine.Workers)]
     [InlineData(HttpAsmClientEngine.Blocking)]
     public async Task HarmsNoOtherRequest(HttpAsmClientEngine engine)
     {
         Platform.RequireLinuxX64();
-        using var upstream = new ScriptedUpstream(_ => UpstreamReply.Ok("ok"));
+        const int BeforeTheAnswer = 0, SomewhatBehind = 2, BehindACollection = 3, Moments = 4, Rounds = 2_000;
+        byte[] answer = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8.ToArray();
+        CancellationTokenSource? due = null;
+        int round = 0;
+        using var cancels = new SemaphoreSlim(0);
+        using var upstream = new RawUpstream((socket, _) =>
+        {
+            while (RawUpstream.TryReadHead(socket, out string _, out List<byte> _))
+            {
+                // None: the request behind a round's, which nobody cancels.
+                CancellationTokenSource? cancel = Interlocked.Exchange(ref due, null);
+                int moment = round % Moments;
+                if (cancel is not null && moment == BeforeTheAnswer)
+                {
+                    cancel.Cancel();
+                    cancels.Release();
+                    cancel = null;
+                }
+
+                socket.Send(answer);
+                if (cancel is null)
+                {
+                    continue;
+                }
+
+                if (moment == BehindACollection)
+                {
+                    GC.Collect(0);
+                }
+                else if (moment == SomewhatBehind)
+                {
+                    var wait = Stopwatch.StartNew();
+                    while (wait.Elapsed.TotalMicroseconds < round / Moments % 100)
+                    {
+                        Thread.SpinWait(5);
+                    }
+                }
+
+                cancel.Cancel();
+                cancels.Release();
+            }
+        });
         using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Engine = engine, Workers = 1, MaxConnectionsPerOrigin = 1 }));
         var origin = new Uri($"http://127.0.0.1:{upstream.Port}/");
-        // How long an answer takes here, for cancels spread around it.
-        var clock = Stopwatch.StartNew();
-        for (int i = 0; i < 100; i++)
-        {
-            Assert.Equal("ok", await client.GetStringAsync(origin, TestContext.Current.CancellationToken));
-        }
-
-        double usual = clock.Elapsed.TotalMicroseconds / 100;
         int cancelled = 0, answered = 0;
-        for (int i = 0; i < 2_000; i++)
+        for (; round < Rounds; round++)
         {
             using var cancel = new CancellationTokenSource();
-            Task<HttpResponseMessage> request = client.GetAsync(origin, HttpCompletionOption.ResponseHeadersRead, cancel.Token);
-            double until = usual * (i % 40) / 20;                               // from at once to twice the usual time
-            var wait = Stopwatch.StartNew();
-            while (wait.Elapsed.TotalMicroseconds < until)
-            {
-                Thread.SpinWait(10);
-            }
-
-            cancel.Cancel();
+            Volatile.Write(ref due, cancel);
             try
             {
-                using HttpResponseMessage response = await request;
+                using HttpResponseMessage response = await client.GetAsync(origin, HttpCompletionOption.ResponseHeadersRead, cancel.Token);
                 answered++;
             }
             catch (OperationCanceledException)
@@ -180,10 +208,101 @@ public sealed class HttpClientCancelTests
                 cancelled++;
             }
 
+            Assert.True(await cancels.WaitAsync(10_000, TestContext.Current.CancellationToken), $"round {round} never reached the server");
             Assert.Equal("ok", await client.GetStringAsync(origin, TestContext.Current.CancellationToken));
         }
 
-        Assert.True(cancelled > 20 && answered > 20, $"{cancelled} cancelled, {answered} answered: the cancels were not around the answers");
+        // (A client of the blocking engine is cancelled before the answer is sent; the workers' engine tells a worker, which may have read the answer first: 366 of the 2,000 it was on a loaded machine.)
+        int least = engine == HttpAsmClientEngine.Blocking ? Rounds / Moments : 20;
+        Assert.True(cancelled >= least && answered > 20, $"{cancelled} cancelled, {answered} answered: the cancels were not around the answers");
+    }
+
+    /// <summary>
+    /// (C5) A request that its program gives up between a challenge and the sending with credentials does not go again: its server would carry out an order that nobody waits for. (The workers' engine posted it, and the
+    /// cancel ended the wait for its answer alone: only the first sending of a request asked its token.)
+    /// </summary>
+    /// <param name="which">Whose handler.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.DotNet)]
+    [InlineData(SideBySideHandler.Workers)]
+    [InlineData(SideBySideHandler.Blocking)]
+    public async Task SendsNothingMoreForARequestGivenUpAtItsChallenge(SideBySideHandler which)
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new ScriptedUpstream(_ => UpstreamReply.Raw("HTTP/1.1 401 Who\r\nWWW-Authenticate: Basic realm=\"r\"\r\nContent-Length: 0\r\n\r\n"));
+        using var given = new CancellationTokenSource();
+        using HttpClient client = SideBySide.Client(which, handler => handler.Credentials = new GivesUp(given));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.PostAsync($"http://127.0.0.1:{upstream.Port}/", new StringContent("an order"), given.Token));
+        await Task.Delay(200, TestContext.Current.CancellationToken);           // (a second one would be there by now)
+        Assert.Single(upstream.Requests);
+    }
+
+    /// <summary>A program that gives its request up at the very moment it is asked for its password.</summary>
+    /// <param name="request">The request's token.</param>
+    private sealed class GivesUp(CancellationTokenSource request) : ICredentials
+    {
+        /// <inheritdoc/>
+        public NetworkCredential GetCredential(Uri uri, string authType)
+        {
+            request.Cancel();
+            return new NetworkCredential("a user", "a password");
+        }
+    }
+
+    /// <summary>
+    /// (C5) Whatever a token ends, ends with a <see cref="TaskCanceledException"/> that carries it, as under .NET's handler: a request given up before it was sent, one that waits for its turn or for its answer, a body
+    /// that is read. Only a blocking Send with a token that is cancelled already throws the base class, under all three. Asked of the handlers themselves, for HttpClient puts an exception of its own around most.
+    /// </summary>
+    /// <param name="which">Whose handler.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.DotNet)]
+    [InlineData(SideBySideHandler.Workers)]
+    [InlineData(SideBySideHandler.Blocking)]
+    public async Task EndsWithTheExceptionOfDotNetsHandler(SideBySideHandler which)
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new ScriptedUpstream(request => request.Target == "/body" ? UpstreamReply.Raw("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf") : UpstreamReply.Quiet);
+        var options = new HttpAsmClientOptions { Engine = which == SideBySideHandler.Blocking ? HttpAsmClientEngine.Blocking : HttpAsmClientEngine.Workers, Workers = 1, MaxConnectionsPerOrigin = 1 };
+        using var client = new HttpMessageInvoker(which == SideBySideHandler.DotNet ? new SocketsHttpHandler { MaxConnectionsPerServer = 1 } : new HttpAsmHandler(options));
+        HttpRequestMessage To(string path) => new(HttpMethod.Get, $"http://127.0.0.1:{upstream.Port}{path}");
+        async Task Ends(string where, CancellationToken token, Func<Task> what, Type? with = null)
+        {
+            Exception? end = await Record.ExceptionAsync(what);
+            Assert.Equal((where, with ?? typeof(TaskCanceledException), true), (where, end?.GetType(), end is OperationCanceledException given && given.CancellationToken == token));
+        }
+
+        using var over = new CancellationTokenSource();
+        over.Cancel();
+        await Ends("before it was sent", over.Token, () => client.SendAsync(To("/quiet"), over.Token));
+        await Ends("before it was sent, blocking", over.Token, () => Task.Run(() => client.Send(To("/quiet"), over.Token), TestContext.Current.CancellationToken), typeof(OperationCanceledException));
+
+        using var first = new CancellationTokenSource();
+        using var second = new CancellationTokenSource();
+        Task<HttpResponseMessage> waiting = client.SendAsync(To("/quiet"), first.Token);
+        while (upstream.Requests.IsEmpty)
+        {
+            await Task.Delay(1, TestContext.Current.CancellationToken);
+        }
+
+        Task<HttpResponseMessage> queued = client.SendAsync(To("/quiet"), second.Token);        // (one connection is all there may be)
+        await Task.Delay(50, TestContext.Current.CancellationToken);
+        second.Cancel();
+        await Ends("in the queue", second.Token, () => queued);
+        first.Cancel();
+        await Ends("before its answer", first.Token, () => waiting);
+
+        if (which != SideBySideHandler.Blocking)                    // (which has a body whole before it answers)
+        {
+            using var reading = new CancellationTokenSource();
+            using HttpResponseMessage response = await client.SendAsync(To("/body"), TestContext.Current.CancellationToken);
+            await using Stream body = await response.Content.ReadAsStreamAsync(TestContext.Current.CancellationToken);
+            await body.ReadExactlyAsync(new byte[4], TestContext.Current.CancellationToken);
+            ValueTask<int> read = body.ReadAsync(new byte[4], reading.Token);
+            reading.Cancel();
+            await Ends("in a read", reading.Token, async () => await read);
+        }
     }
 }
 

@@ -9,20 +9,21 @@
  *   - every message the proxy is sent before the tunnel stands is the one that is due, octet for octet, as this file writes it from RFC 9110
  *     9.3.6, RFC 1928, RFC 1929 and SOCKS4.protocol; nothing else comes before it, or with it;
  *   - the request comes only over a connection whose last answer grants it, as this file's own reading of that answer has it (granted);
- *   - an error with HTTPASM_ERROR_PROXY in it: no request came to the proxy at all; an answer, or an error without it: a tunnel was granted
+ *   - an error with HTTPASM_ERROR_PROXY in it: no request came to the proxy at all, but one that an HTTP/2 origin said it had not processed (disowned), for
+ *     that one may go again, by a way that fails; an answer, or an error without it: a tunnel was granted
  *     (but where the proxy reads the requests itself, and where this program cancelled) - whatever the error says then is the origin's;
  *   - on_tunnel hears each refusal's status as this file reads it, is asked once a CONNECT, 16 times a dial at most, and first with none; each
- *     call after that names the question before it; and once it hears how the way ended: with a 2xx only when one was said. When it refuses the tunnel
- *     that opened, no request comes, and the error says so;
- *   - done() comes once, within 4 s, and every connection is closed by the client once the proxy ended its side;
+ *     call after that names the question before it, and each CONNECT has the value that its own question was answered with; and once it hears how the way
+ *     ended: with a 2xx only when one was said. When it refuses the tunnel that opened, no request comes, and the error says so;
+ *   - done() comes once, and never because a window of the client's passed (WINDOW_MS): the proxy ends its side of every connection, and the client has
+ *     to see that; and every connection is closed by the client then;
  *   - an answer's status is the one the proxy sent (HTTP/1.1's), and a request that the proxy reads has its credentials once.
  *
  * The input: its first octet chooses the upstream (ways[]) and who answers on_tunnel (0: nobody; 1: the call itself; 2: this program's thread,
  * later; 3: nobody ever, the request is cancelled; its bit 6: no on_tunnel at all; its bit 7: on_tunnel refuses the tunnel that opens). The rest is what the
- * proxy says, cut by 0xFE and an octet: 0 - the
- * client's next message is waited for, MESSAGE_MS at most, for it may be waiting itself; 1 - the connection is ended (FIN), and what follows is for the
- * next; 2 - reset; 3 - a pause, and it goes on; any other: both octets are said. What is left unsaid when the client goes is the next connection's; when the
- * input ends the proxy ends its side.
+ * proxy says, cut by 0xFE and an octet: 0 - the client's next message is waited for, MESSAGE_MS at most, for it may be waiting itself; 1 - the connection is
+ * ended (FIN), and what follows is for the next; 2 - reset; 3 - a pause, and it goes on; any other: both octets are said. What is left unsaid when the client
+ * goes is the next connection's; when the input ends the proxy ends its side.
  */
 #define _GNU_SOURCE                     /* accept4 */
 #include "fuzz.h"
@@ -43,6 +44,12 @@
 /* MESSAGE_MS: how long a client that has something to say may take to say it. A slow machine's client that takes longer hears the script's next octets
  * first, which changes what it does, but no judgment: each is made of everything that was said. */
 #define MESSAGE_MS 6
+
+/* WINDOW_MS: the client's windows, for its dial and for the answer. Nothing should ever wait so long, and a client that does is a finding; but a machine that others
+ * use holds a thread up for seconds (seen: 3), and libFuzzer's own limit for an input is 10 s. SCRIPT_MS: how long the script may pause, all in all: past it the
+ * proxy says the rest without a pause, and is done long before a window ends (a script of 558 pauses took 6 s on a loaded machine). */
+#define WINDOW_MS 6000
+#define SCRIPT_MS 2000
 
 /* ---- The ways: every kind of proxy, with and without credentials. */
 
@@ -86,6 +93,7 @@ static const struct way *way;
 static int answers;                             /* who answers on_tunnel */
 static const uint8_t *script;                   /* what the proxy says, and how far it is */
 static size_t script_length, script_at;
+static struct timespec began;                   /* when the input did */
 
 static sem_t event;                             /* done() came, or on_tunnel asks this program's thread */
 static _Atomic int done_calls;
@@ -95,36 +103,52 @@ static _Atomic uint64_t question;               /* the number on_tunnel waits fo
 /* Written by the worker (on_tunnel) before the CONNECT that it is about leaves, read by the proxy's thread after that CONNECT came: the socket
  * between them orders it. */
 static _Atomic int asked;                       /* on_tunnel's questions for this input */
+static _Atomic int dials;                       /* the dials they were for: one, and one more each time an HTTP/2 origin did not process the request (disowned) */
+static int asked_in_dial;                       /* those of the dial that is on its way: the worker's alone */
 static uint64_t last_question;                  /* the last one's number, the worker's alone; 0: none, or the way was told to be over */
 static _Atomic int told;                        /* how often it was */
 static _Atomic int turned_away;                 /* whether on_tunnel refused the tunnel that opened (bit 7) */
-static char value[32];                          /* the last value it was given ("Basic q<n>") */
-static _Atomic int valued;                      /* whether the CONNECT that is due carries it */
+static _Atomic int valued;                      /* whether the CONNECT that is due carries a question's value, "Basic q<n>" (value_of) */
 
 /* Written by the proxy's thread before the octets that lead to the reading leave. */
 static _Atomic int refused_status;              /* the status that the proxy last said whole, as this file reads it */
+static _Atomic uint64_t heads[16];              /* a bit for each status below 1024 that a final head has, wherever in what the proxy said it begins (mark_heads) */
+static _Atomic int several;                     /* the proxy said more than one of those before the client's next message was heard: which answers what is a matter of
+                                                 * time, for a client that is slow to speak hears the script's next octets first (MESSAGE_MS) */
 static _Atomic int requests;                    /* requests that came to the proxy (not CONNECTs) */
 static _Atomic int answered_status;             /* what the proxy's answer to the last one says, as this file reads it */
-static _Atomic int opened;                      /* whether anything the proxy said may have opened a tunnel (grants) */
+static _Atomic int opened;                      /* whether anything the proxy said may have opened a tunnel (mark_heads, grants) */
+static _Atomic int unprocessed;                 /* whether anything said may be an HTTP/2 origin's word that it did not process the request (disowned) */
 static _Atomic int unsure;                      /* the proxy talked on behind a refusal: which octets answer what this file cannot say any more, so no status is
                                                  * compared */
 static int unclosed;                            /* connections the client left open: the proxy's thread's, read once it ended */
+static int question_heard;                      /* the question whose value the last CONNECT had that the proxy heard whole, on any connection; 0: none. The same thread's */
 
 /* ---- This file's own reading of what the proxy said. */
 
 /* GRANTED, REFUSED, and neither yet: what an answer says. */
 enum { UNSAID, GRANTED, REFUSED };
 
-/* status_read: the answer's status, interim heads passed over, from said[0..n): *status set, and where its head ends returned; 0 when no head is whole.
- * A line ends at LF, a CR before it dropped, as RFC 9112 2.2 lets a recipient read it. */
+/* empty_line: where the first empty line that begins at or after from in said[0..n) ends; 0: none is whole. A line ends at LF, a CR before it dropped, as RFC
+ * 9112 2.2 lets a recipient read it. */
+static size_t empty_line(const uint8_t *said, size_t n, size_t from)
+{
+    for (size_t i = from; i + 1 < n; i++)
+        if (said[i] == '\n' && (said[i + 1] == '\n' || (said[i + 1] == '\r' && i + 2 < n && said[i + 2] == '\n')))
+            return said[i + 1] == '\n' ? i + 2 : i + 3;
+    return 0;
+}
+
+/* status_of: the status in a status line of 12 octets or more. interim: whether one is an interim answer's, which another follows. */
+static int status_of(const uint8_t *line) { return (line[9] - '0') * 100 + (line[10] - '0') * 10 + (line[11] - '0'); }
+static int interim(int status) { return status >= 100 && status <= 199 && status != 101; }
+
+/* status_read: the answer's status, interim heads passed over, from said[0..n): *status set, and where its head ends returned; 0 when no head is whole. */
 static size_t status_read(const uint8_t *said, size_t n, int *status)
 {
     size_t at = 0;
     for (;;) {
-        size_t end = 0;
-        for (size_t i = at; i + 1 < n && end == 0; i++)
-            if (said[i] == '\n' && (said[i + 1] == '\n' || (said[i + 1] == '\r' && i + 2 < n && said[i + 2] == '\n')))
-                end = said[i + 1] == '\n' ? i + 2 : i + 3;
+        const size_t end = empty_line(said, n, at);
         if (end == 0)
             return 0;
         size_t line = at;                       /* (an empty line before a status line is passed over, as a recipient may) */
@@ -134,10 +158,10 @@ static size_t status_read(const uint8_t *said, size_t n, int *status)
             *status = -1;
             return end;
         }
-        *status = (said[line + 9] - '0') * 100 + (said[line + 10] - '0') * 10 + (said[line + 11] - '0');
-        if (*status < 100 || *status > 199 || *status == 101)
+        *status = status_of(said + line);
+        if (!interim(*status))
             return end;
-        at = end;                               /* an interim one */
+        at = end;
     }
 }
 
@@ -174,15 +198,24 @@ static size_t address(uint8_t *out)
     return inet_pton(AF_INET6, way->host, out) == 1 ? 16 : 0;
 }
 
-/* due: the message that is due from the client, into out: a CONNECT (value in it when valued), or SOCKS' message of step. Returns its octets. */
-static size_t due(uint8_t *out, int step)
+/* value_of: the value that question n was answered with, into out. Returns its octets. */
+static size_t value_of(char out[32], int n)
+{
+    return (size_t)snprintf(out, 32, "Basic q%d", n);
+}
+
+/* due: the message that is due from the client, into out: a CONNECT, with the value of a question (from 1 on) or the options' (0), or SOCKS' message of step.
+ * Returns its octets. */
+static size_t due(uint8_t *out, int step, int question_of)
 {
     size_t n = 0, host = way->host != NULL ? strlen(way->host) : 0, user = way->user != NULL ? strlen(way->user) : 0,
            password = way->password != NULL ? strlen(way->password) : 0;
     uint8_t binary[16];
     if (way->kind == HTTPASM_UPSTREAM_PROXY_CONNECT) {
         n = (size_t)sprintf((char *)out, "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n", way->host, ORIGIN_PORT, way->host, ORIGIN_PORT);
-        const char *v = atomic_load(&valued) ? value : way->value;
+        char answered[32];
+        value_of(answered, question_of);
+        const char *v = question_of != 0 ? answered : way->value;
         if (v != NULL)
             n += (size_t)sprintf((char *)out + n, "Proxy-Authorization: %s\r\n", v);
         return n + (size_t)sprintf((char *)out + n, "\r\n");
@@ -267,11 +300,10 @@ static size_t answer_length(const uint8_t *said, size_t n, int step)
  * the proxy went on talking behind a refusal. This file cannot tell where that refusal's content ended, so it takes any. */
 static int granted_within(const uint8_t *said, size_t n)
 {
-    for (size_t i = 0; i + 12 < n; i++) {
-        int status;
-        if (memcmp(said + i, "HTTP/1.", 7) == 0 && status_read(said + i, n - i, &status) != 0 && status >= 200 && status <= 299)
-            return 1;
-    }
+    for (size_t at = 0, end; (end = empty_line(said, n, at)) != 0; at = end)
+        for (size_t i = at; i + 12 <= end; i++)
+            if (memcmp(said + i, "HTTP/1.", 7) == 0 && status_of(said + i) >= 200 && status_of(said + i) <= 299)
+                return 1;
     return 0;
 }
 
@@ -289,14 +321,12 @@ static int goes_on(const uint8_t *said, size_t n, int step)
     return step == 1 && said[1] == 0 ? 2 : -1;
 }
 
-/* grants: whether what the proxy said, read on from its answer to the message of step, lets a request go: at once, or once the messages came that its
+/* grants: whether what a SOCKS server said, read on from its answer to the message of step, lets a request go: at once, or once the messages came that its
  * later answers are for. A client that hears them all together goes through them as fast as it can speak, and when the connection breaks behind them
- * this thread may never hear that it did. */
+ * this thread may never hear that it did. (CONNECT's answers: mark_heads.) */
 static int grants(const uint8_t *said, size_t n, int step)
 {
     int status;
-    if (way->kind == HTTPASM_UPSTREAM_PROXY_CONNECT)
-        return granted_within(said, n);
     for (;;) {
         if (granted(said, n, step, &status) == GRANTED)
             return 1;
@@ -308,6 +338,19 @@ static int grants(const uint8_t *said, size_t n, int step)
         n -= length;
         step = next;
     }
+}
+
+/* disowned: whether a frame by which an HTTP/2 origin says that it did not process the one request there is (RFC 9113 8.7) begins anywhere in said[0..n): GOAWAY whose
+ * last stream is none, or RST_STREAM with REFUSED_STREAM. (At any octet: this file does not follow the frames.) */
+static int disowned(const uint8_t *said, size_t n)
+{
+    for (size_t i = 0; i + 13 <= n; i++) {
+        const uint32_t length = (uint32_t)said[i] << 16 | (uint32_t)said[i + 1] << 8 | said[i + 2];
+        const uint32_t word = (uint32_t)said[i + 9] << 24 | (uint32_t)said[i + 10] << 16 | (uint32_t)said[i + 11] << 8 | said[i + 12];
+        if ((said[i + 3] == 7 && (word & 0x7FFFFFFF) == 0) || (said[i + 3] == 3 && length == 4 && word == 7))
+            return 1;
+    }
+    return 0;
 }
 
 /* ---- The proxy. */
@@ -347,24 +390,76 @@ static int say(int fd, const uint8_t *octets, size_t n)
     return 0;
 }
 
+/* late: whether the script has paused for long enough (SCRIPT_MS). */
+static int late(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (now.tv_sec - began.tv_sec) * 1000 + (now.tv_nsec - began.tv_nsec) / 1000000 >= SCRIPT_MS;
+}
+
 /* A connection as the proxy sees it. */
 static struct {
     uint8_t said[FUZZ_MAX + 1];                 /* what it said that no message of the client's followed yet: early octets first, before that message */
     size_t said_length;
-    size_t early;                               /* CONNECT: how many of them were said before the last one came: a refusal's content, and what is behind it */
+    size_t early;                               /* CONNECT: how many of them were said before the last message came: a refusal's content, and what is behind it - answers to
+                                                 * messages that were still to come, perhaps */
+    size_t marked, looked;                      /* CONNECT: where the last empty line in it ends (mark_heads), and before where no later one begins */
+    int finals;                                 /* the final heads up to there */
     int step;                                   /* SOCKS' message that was heard last */
     int spoken;                                 /* whether the client said anything whole yet */
+    int question;                               /* the question whose value the last CONNECT on this connection had; 0: none */
     int stands;                                 /* the tunnel, for a request came through it; from the beginning where the proxy reads the requests */
 } c;
+
+/* mark_heads: CONNECT: the heads that became whole since it was last called, wherever they begin: each final one's status is marked (heads), and whether it opens a
+ * tunnel (opened); with more than one of them there, which answers what is a matter of time (several). Returns whether any head became whole. What it saw it does not look
+ * at again: a script says 64 KiB in thousands of pieces, and looking through all of it for each took the harness seconds. */
+static int mark_heads(void)
+{
+    const size_t before = c.marked;
+    for (size_t end; (end = empty_line(c.said, c.said_length, c.looked)) != 0; c.marked = c.looked = end) {
+        int final = 0;
+        for (size_t i = c.marked; i + 12 <= end; i++) {
+            if (memcmp(c.said + i, "HTTP/1.", 7) != 0)
+                continue;
+            const int status = status_of(c.said + i);
+            if (interim(status))
+                continue;                       /* (the final head behind it is met by itself) */
+            final = 1;
+            if (status >= 0 && status < 1024)
+                atomic_fetch_or(&heads[status / 64], 1ull << (status % 64));
+            if (status >= 200 && status <= 299)
+                atomic_store(&opened, 1);
+            if (i < c.early)
+                atomic_store(&several, 1);      /* (begun before the last message: what is behind that is no head by itself) */
+        }
+        c.finals += final;
+    }
+    if (c.said_length >= 2 && c.said_length - 2 > c.looked)
+        c.looked = c.said_length - 2;
+    if (c.finals > 1)
+        atomic_store(&several, 1);
+    return c.marked != before;
+}
+
+/* dropped: the first n octets of what was said are done with. */
+static void dropped(size_t n)
+{
+    memmove(c.said, c.said + n, c.said_length - n);
+    c.said_length -= n;
+    c.early = c.early > n ? c.early - n : 0;
+    c.marked = c.looked = 0;
+    c.finals = 0;
+    if (way->kind == HTTPASM_UPSTREAM_PROXY_CONNECT)
+        (void)mark_heads();
+}
 
 /* followed: a whole message came: the answer it follows leaves what was said, and what was said behind that stays for the messages to come. */
 static void followed(void)
 {
     size_t n = c.spoken ? answer_length(c.said, c.said_length, c.step) : 0;
-    if (n > c.said_length)
-        n = c.said_length;
-    memmove(c.said, c.said + n, c.said_length - n);
-    c.said_length -= n;
+    dropped(n < c.said_length ? n : c.said_length);
     c.early = c.said_length;
 }
 
@@ -390,8 +485,7 @@ static int judged(void)
                            "the request came where the proxy had granted nothing (%zu octets said, step %d)", c.said_length, c.step);
                 atomic_store(&unsure, 1);
             }
-            memmove(c.said, c.said + early, c.said_length - early);
-            c.said_length -= early;
+            dropped(early);
             followed();
         }
         c.stands = 1;
@@ -420,26 +514,43 @@ static int judged(void)
     }
     /* A message to the proxy: the one that is due, and nothing beside it. */
     FUZZ_CHECK(!c.stands, "neither the request nor its beginning came through the tunnel: %zu octets", heard_length);
-    int step = 0;
+    int step = 0, ahead = 0;
     if (c.spoken) {
         const size_t early = way->kind == HTTPASM_UPSTREAM_PROXY_CONNECT ? c.early : 0;
         step = goes_on(c.said + early, c.said_length - early, c.step);
         if (step < 0 && early > 0) {
             step = 0;                           /* (a refusal among what was said before the last CONNECT: which one, nobody can tell here) */
+            ahead = 1;
             atomic_store(&unsure, 1);
         }
         FUZZ_CHECK(step >= 0, "a message came after %zu octets that end the dial, step %d", c.said_length, c.step);
     }
-    n = due(want, step);
-    common = heard_length < n ? heard_length : n;
-    FUZZ_CHECK(memcmp(heard, want, common) == 0, "another message came than the one that is due: %zu octets, due %zu, step %d", heard_length, n, step);
+    /* The question whose value it has, where values are asked for. On one connection: the one after the last, for each CONNECT follows a refusal, and each refusal
+     * a question. On a new one: that of the last CONNECT heard, whose connection was closed under it; or a later one, for a proxy that talks ahead refuses
+     * a CONNECT before it hears it. */
+    int asks = 0, last = 0;
+    if (way->kind == HTTPASM_UPSTREAM_PROXY_CONNECT && atomic_load(&valued)) {
+        asks = c.question != 0 ? c.question + 1 : question_heard != 0 ? question_heard : 1;
+        last = c.question != 0 ? asks : atomic_load(&asked);
+    }
+    for (;; asks++) {
+        n = due(want, step, asks);
+        common = heard_length < n ? heard_length : n;
+        if (memcmp(heard, want, common) == 0)
+            break;
+        FUZZ_CHECK(asks < last, "another message came than the one that is due: %zu octets, due %zu, step %d, question %d", heard_length, n, step, asks);
+    }
     if (common < n)
         return 0;
-    if (way->kind == HTTPASM_UPSTREAM_PROXY_CONNECT && c.spoken) {
-        memmove(c.said, c.said + c.early, c.said_length - c.early);
-        c.said_length -= c.early;
+    if (asks != 0)
+        c.question = question_heard = asks;
+    if (ahead) {
+        c.early = c.said_length;                /* what answers this one may lie there too: nothing of it goes */
+    } else {
+        if (way->kind == HTTPASM_UPSTREAM_PROXY_CONNECT && c.spoken)
+            dropped(c.early);
+        followed();
     }
-    followed();
     c.step = step;
     memmove(heard, heard + n, heard_length - n);    /* (what is behind it was sent before the proxy said any more: the next to be judged) */
     heard_length -= n;
@@ -454,7 +565,7 @@ static int messages(void)
         c.spoken = 1;
         n++;
     }
-    if (c.stands && status_read(c.said, c.said_length, &status) != 0)
+    if (n > 0 && c.stands && status_read(c.said, c.said_length, &status) != 0)
         atomic_store(&answered_status, status);
     return n;
 }
@@ -462,8 +573,8 @@ static int messages(void)
 /* serve: one connection from its first message to its end: each message judged, then the script's next octets said. */
 static void serve(int fd)
 {
-    c.said_length = c.early = 0;
-    c.step = c.spoken = 0;
+    c.said_length = c.early = c.marked = c.looked = 0;
+    c.finals = c.step = c.spoken = c.question = 0;
     c.stands = way->kind == HTTPASM_UPSTREAM_PROXY_FORWARD;
     heard_length = 0;
     for (;;) {
@@ -471,7 +582,7 @@ static void serve(int fd)
         for (;;) {
             if (messages() > 0 && heard_length == 0)
                 break;
-            int heard_any = hear(fd, c.spoken ? MESSAGE_MS : 3000);
+            int heard_any = hear(fd, !c.spoken ? WINDOW_MS : late() ? 0 : MESSAGE_MS);
             if (heard_any == 0)
                 return;                         /* the client went */
             if (heard_any < 0)
@@ -490,19 +601,24 @@ static void serve(int fd)
                     c.said[c.said_length++] = script[script_at++];
                 }
             }
-            const size_t early = way->kind == HTTPASM_UPSTREAM_PROXY_CONNECT && !c.stands ? c.early : 0;
+            /* What the new octets make whole: a request's answer, a CONNECT's, a SOCKS server's; or a frame that begins 12 octets before them at the earliest. */
             if (c.stands) {
-                if (status_read(c.said, c.said_length, &status) != 0)
+                if (empty_line(c.said, c.said_length, from >= 2 ? from - 2 : 0) != 0 && status_read(c.said, c.said_length, &status) != 0)
                     atomic_store(&answered_status, status);
-            } else if (granted(c.said + early, c.said_length - early, c.step, &status) == REFUSED) {
-                atomic_store(&refused_status, status);
-            }
-            if (!c.stands && grants(c.said, c.said_length, c.step))
+            } else if (way->kind == HTTPASM_UPSTREAM_PROXY_CONNECT) {
+                if (mark_heads() && granted(c.said + c.early, c.said_length - c.early, 0, &status) == REFUSED)
+                    atomic_store(&refused_status, status);
+            } else if (grants(c.said, c.said_length, c.step)) {
                 atomic_store(&opened, 1);
+            }
+            const size_t frame = from >= 12 ? from - 12 : 0;
+            if (way->h2c && disowned(c.said + frame, c.said_length - frame))
+                atomic_store(&unprocessed, 1);
             if (say(fd, c.said + from, c.said_length - from) != 0)
                 return;
             if (cut == 3) {
-                usleep(200);
+                if (!late())
+                    usleep(200);
             } else if (cut == 2) {
                 struct linger now = { 1, 0 };
                 setsockopt(fd, SOL_SOCKET, SO_LINGER, &now, sizeof now);
@@ -511,7 +627,7 @@ static void serve(int fd)
                 /* 1, or the script's end: this side ends, and the client has to close. What it says until then is judged all the same. */
                 shutdown(fd, SHUT_WR);
                 int heard_any;
-                while ((heard_any = hear(fd, 3000)) > 0)
+                while ((heard_any = hear(fd, WINDOW_MS)) > 0)
                     (void)messages();
                 unclosed += heard_any < 0;
                 return;
@@ -549,8 +665,10 @@ static int on_tunnel(void *context, httpasm_upstream *upstream, uint64_t number,
 {
     (void)context;
     (void)upstream;
+    FUZZ_CHECK((answer == NULL) == (last_question == 0), "%s, and the question before it is %llx", answer == NULL ? "nothing was refused" : "an answer",
+               (unsigned long long)last_question);
     if (answer != NULL) {
-        FUZZ_CHECK(last_question != 0 && answer->head.connection == last_question, "a call about question %llx, and the last was %llx",
+        FUZZ_CHECK(answer->head.connection == last_question, "a call about question %llx, and the last was %llx",
                    (unsigned long long)answer->head.connection, (unsigned long long)last_question);
         FUZZ_CHECK(answer->body == NULL && answer->body_length == 0, "an answer with a body");
     }
@@ -564,11 +682,16 @@ static int on_tunnel(void *context, httpasm_upstream *upstream, uint64_t number,
         return refuses;
     }
     int n = atomic_fetch_add(&asked, 1) + 1;
-    FUZZ_CHECK(n <= 16, "asked for the %dth time", n);
-    FUZZ_CHECK((answer == NULL) == (n == 1), "question %d, and %s", n, answer == NULL ? "nothing was refused" : "something was refused");
+    if (answer == NULL) {
+        asked_in_dial = 0;
+        atomic_fetch_add(&dials, 1);
+    }
+    asked_in_dial++;
+    FUZZ_CHECK(asked_in_dial <= 16, "asked for the %dth time in one dial", asked_in_dial);
     if (answer != NULL) {
-        int status = atomic_load(&refused_status);
-        FUZZ_CHECK(answer->head.status == status || atomic_load(&unsure), "refused with %u, and the proxy said %d", answer->head.status, status);
+        const int status = answer->head.status, said = atomic_load(&refused_status);
+        FUZZ_CHECK(status == said || (atomic_load(&several) && status < 1024 && (atomic_load(&heads[status / 64]) >> (status % 64) & 1) != 0),
+                   "refused with %d, and the proxy said %d", status, said);
     }
     if (answers == NOBODY)
         return 0;
@@ -577,9 +700,10 @@ static int on_tunnel(void *context, httpasm_upstream *upstream, uint64_t number,
         sem_post(&event);
         return 1;
     }
-    snprintf(value, sizeof value, "Basic q%d", n);
+    char v[32];
+    const size_t length = value_of(v, n);
     atomic_store(&valued, 1);
-    FUZZ_CHECK(httpasm_upstream_tunnel_authorize(server, number, (const uint8_t *)value, strlen(value)) == 0, "an answer was refused");
+    FUZZ_CHECK(httpasm_upstream_tunnel_authorize(server, number, (const uint8_t *)v, length) == 0, "an answer was refused");
     return 1;
 }
 
@@ -647,7 +771,7 @@ static void set_up(void)
             u.members = &member;
             u.member_count = 1;
             u.flags = HTTPASM_UPSTREAM_FAIL_FAST;
-            u.connect_timeout_ms = u.response_timeout_ms = 3000;        /* (nothing waits for them: the proxy ends its side when the script ends) */
+            u.connect_timeout_ms = u.response_timeout_ms = WINDOW_MS;
             u.proxy = &p;
             upstreams[w][asks] = httpasm_upstream_create(&u, &error);
             FUZZ_CHECK(upstreams[w][asks] != NULL, "upstream %d: %d", w, error);
@@ -673,9 +797,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     script = data + 1;
     script_length = size - 1;
     script_at = 0;
+    clock_gettime(CLOCK_MONOTONIC, &began);
     atomic_store(&done_calls, 0);
     atomic_store(&question, 0);
     atomic_store(&asked, 0);
+    atomic_store(&dials, 0);
     atomic_store(&told, 0);
     atomic_store(&turned_away, 0);
     atomic_store(&valued, 0);
@@ -684,7 +810,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     atomic_store(&answered_status, 0);
     atomic_store(&opened, 0);
     atomic_store(&unsure, 0);
-    unclosed = 0;
+    atomic_store(&unprocessed, 0);
+    atomic_store(&several, 0);
+    for (int i = 0; i < 16; i++)
+        atomic_store(&heads[i], 0);
+    unclosed = question_heard = 0;
     pthread_t thread;
     FUZZ_CHECK(pthread_create(&thread, NULL, proxy_main, NULL) == 0, "the proxy's thread");
 
@@ -696,9 +826,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     FUZZ_CHECK(posted == 0, "the post: %d", posted);
     struct timespec deadline;
     clock_gettime(CLOCK_REALTIME, &deadline);
-    deadline.tv_sec += 4;
+    deadline.tv_sec += WINDOW_MS / 1000 + 2;
     while (atomic_load(&done_calls) == 0) {
-        FUZZ_CHECK(sem_timedwait(&event, &deadline) == 0 || errno == EINTR, "done() never came within 4 s");
+        FUZZ_CHECK(sem_timedwait(&event, &deadline) == 0 || errno == EINTR, "done() never came");
         uint64_t number = atomic_exchange(&question, 0);
         if (number == 0)
             continue;
@@ -707,10 +837,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             FUZZ_CHECK(httpasm_upstream_cancel(server, &context) == 0, "the cancel");
         } else {
             char v[32];
-            snprintf(v, sizeof v, "Basic q%d", atomic_load(&asked));
-            memcpy(value, v, sizeof value);
+            const size_t length = value_of(v, atomic_load(&asked));
             atomic_store(&valued, 1);
-            FUZZ_CHECK(httpasm_upstream_tunnel_authorize(server, number, (const uint8_t *)v, strlen(v)) == 0, "a late answer was refused");
+            FUZZ_CHECK(httpasm_upstream_tunnel_authorize(server, number, (const uint8_t *)v, length) == 0, "a late answer was refused");
         }
     }
     uint64_t one = 1;
@@ -721,14 +850,17 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     while (sem_trywait(&event) == 0)
         ;                                       /* (a question whose answer the end overtook) */
     /* What is said of a way goes before its connection closes; a proxy that reset it did not wait for that here. */
-    for (int i = 0; i < 3000 && atomic_load(&told) < (atomic_load(&asked) != 0); i++)
+    for (int i = 0; i < WINDOW_MS && atomic_load(&told) < atomic_load(&dials); i++)
         usleep(1000);
-    FUZZ_CHECK(atomic_load(&told) == (atomic_load(&asked) != 0), "asked %d times, and told %d times that the way was over", atomic_load(&asked), atomic_load(&told));
+    FUZZ_CHECK(atomic_load(&told) == atomic_load(&dials), "asked %d times in %d dials, and told %d times that a way was over", atomic_load(&asked), atomic_load(&dials), atomic_load(&told));
+    FUZZ_CHECK(atomic_load(&dials) <= 1 || atomic_load(&unprocessed), "%d dials for one request, and no origin said that it had not processed it", atomic_load(&dials));
     FUZZ_CHECK(!atomic_load(&turned_away) || cancelled || done_error == -(HTTPASM_ERROR_PROXY + EACCES), "a tunnel was refused here, and the request heard %d", done_error);
 
+    FUZZ_CHECK(done_error != -ETIMEDOUT && done_error != -(HTTPASM_ERROR_PROXY + ETIMEDOUT), "the client waited for its window's end (%d), and the proxy had ended every connection",
+               done_error);
     int came = atomic_load(&requests);
     int proxys = done_error < 0 && (-done_error & HTTPASM_ERROR_PROXY) != 0;
-    FUZZ_CHECK(!proxys || came == 0, "error %d says that nothing was sent, and %d requests came", done_error, came);
+    FUZZ_CHECK(!proxys || came == 0 || atomic_load(&unprocessed), "error %d says that the request may go another way, and %d requests came", done_error, came);
     FUZZ_CHECK(done_error != 0 || came > 0, "an answer, and no request came");
     FUZZ_CHECK(done_error != 0 || way->h2c || atomic_load(&unsure) || done_status == atomic_load(&answered_status), "answered with %d, and the proxy said %d",
                done_status, atomic_load(&answered_status));

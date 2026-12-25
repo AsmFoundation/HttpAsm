@@ -27,13 +27,19 @@ internal sealed record HpackDecoded(long Result, IReadOnlyList<HpackField> Field
 /// One HPACK table (httpasm_hpack_init) in native memory, a decoder's or an encoder's, with the
 /// calls the tests make on it. Strings are Latin-1: one char per octet, as HPACK carries them.
 /// </summary>
+/// <remarks>
+/// One call at a time, <see cref="Dispose"/> among them: an origin's serving thread may still encode an answer when the test's
+/// thread, its test over, closes the origin. A call that comes after throws <see cref="ObjectDisposedException"/>, which the serving
+/// thread drops with everything else that a closed origin throws. (2026-12-25: until then it handed the library a null table - a whole
+/// run of 2,000 tests ended by SIGSEGV in httpasm_hpack_encode, once, on the busy lab.)
+/// </remarks>
 internal sealed unsafe class HpackTable : IDisposable
 {
-    /// <summary>The table's memory, owned by this object.</summary>
-    private byte* memory;
+    /// <summary>Held for each call on <see cref="memory"/> and for its free.</summary>
+    private readonly Lock gate = new();
 
-    /// <summary>1 once <see cref="Dispose"/> began (Interlocked: the first caller alone frees the memory).</summary>
-    private int disposed;
+    /// <summary>The table's memory, owned by this object; null once disposed.</summary>
+    private byte* memory;
 
     /// <summary>Allocates and initializes a table.</summary>
     /// <param name="limit">The limit (decoder: the SETTINGS value advertised; encoder: the most it uses).</param>
@@ -52,29 +58,59 @@ internal sealed unsafe class HpackTable : IDisposable
         }
     }
 
+    /// <summary>The table, for one call on it. The caller holds <see cref="gate"/> until that call returned.</summary>
+    /// <exception cref="ObjectDisposedException">The table was disposed.</exception>
+    private byte* Memory
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(memory == null, this);
+            return memory;
+        }
+    }
+
     /// <summary>The dynamic table's size (RFC 7541 4.1).</summary>
-    public uint Size => Native.HpackTableSize(memory, null);
+    /// <exception cref="ObjectDisposedException">The table was disposed.</exception>
+    public uint Size
+    {
+        get
+        {
+            lock (gate)
+            {
+                return Native.HpackTableSize(Memory, null);
+            }
+        }
+    }
 
     /// <summary>The dynamic table's maximum now.</summary>
+    /// <exception cref="ObjectDisposedException">The table was disposed.</exception>
     public uint MaxSize
     {
         get
         {
             uint max;
-            Native.HpackTableSize(memory, &max);
+            lock (gate)
+            {
+                Native.HpackTableSize(Memory, &max);
+            }
+
             return max;
         }
     }
 
     /// <summary>The dynamic table's entries, newest first (indices 62 on).</summary>
     /// <returns>The entries.</returns>
+    /// <exception cref="ObjectDisposedException">The table was disposed.</exception>
     public List<HpackField> Entries()
     {
         var entries = new List<HpackField>();
         HttpField field;
-        for (uint index = 62; Native.HpackEntry(memory, index, &field) == 0; index++)
+        lock (gate)                                                 // (an entry's strings are the table's: copied before it may go)
         {
-            entries.Add(Copy(field));
+            for (uint index = 62; Native.HpackEntry(Memory, index, &field) == 0; index++)
+            {
+                entries.Add(Copy(field));
+            }
         }
 
         return entries;
@@ -83,10 +119,14 @@ internal sealed unsafe class HpackTable : IDisposable
     /// <summary>The entry at an HPACK index, or null.</summary>
     /// <param name="index">The index.</param>
     /// <returns>The entry, or null when the index is 0 or past both tables.</returns>
+    /// <exception cref="ObjectDisposedException">The table was disposed.</exception>
     public HpackField? Entry(uint index)
     {
         HttpField field;
-        return Native.HpackEntry(memory, index, &field) == 0 ? Copy(field) : null;
+        lock (gate)
+        {
+            return Native.HpackEntry(Memory, index, &field) == 0 ? Copy(field) : null;
+        }
     }
 
     /// <summary>Decodes a header block.</summary>
@@ -100,6 +140,7 @@ internal sealed unsafe class HpackTable : IDisposable
     /// </param>
     /// <returns>What the call reported.</returns>
     /// <exception cref="ArgumentException"><paramref name="room"/> is shorter than <paramref name="space"/>.</exception>
+    /// <exception cref="ObjectDisposedException">The table was disposed.</exception>
     public HpackDecoded Decode(byte[] block, int maxFields = 256, int space = 65536, byte[]? room = null)
     {
         var records = new HttpField[Math.Max(maxFields, 1)];
@@ -116,11 +157,15 @@ internal sealed unsafe class HpackTable : IDisposable
         fixed (byte* s = room)
         {
             var output = new HpackOutput { Fields = f, Space = s, SpaceSize = (nuint)space, MaxFields = (uint)maxFields };
-            long result = Native.HpackDecode(memory, b, (nuint)block.Length, &output);
+            long result;
             var fields = new List<HpackField>();
-            for (int i = 0; i < output.Count; i++)
+            lock (gate)                                             // (held for the copies too: a record may point into the table)
             {
-                fields.Add(Copy(f[i]));
+                result = Native.HpackDecode(Memory, b, (nuint)block.Length, &output);
+                for (int i = 0; i < output.Count; i++)
+                {
+                    fields.Add(Copy(f[i]));
+                }
             }
 
             return new HpackDecoded(result, fields, output.ListSize, output.SpaceUsed);
@@ -131,6 +176,7 @@ internal sealed unsafe class HpackTable : IDisposable
     /// <param name="fields">The fields (their Flags are the encoder's instructions).</param>
     /// <returns>The block.</returns>
     /// <exception cref="InvalidOperationException">The encoder wrote nothing although the buffer held the bound.</exception>
+    /// <exception cref="ObjectDisposedException">The table was disposed.</exception>
     public byte[] Encode(IReadOnlyList<HpackField> fields)
     {
         using var native = new NativeFields(fields.Select(f => (f.Name, f.Value)).ToArray());
@@ -143,7 +189,12 @@ internal sealed unsafe class HpackTable : IDisposable
         byte[] output = new byte[(int)bound];
         fixed (byte* o = output)
         {
-            long length = Native.HpackEncode(memory, native.Pointer, native.Count, o, bound);
+            long length;
+            lock (gate)
+            {
+                length = Native.HpackEncode(Memory, native.Pointer, native.Count, o, bound);
+            }
+
             if (length <= 0 && bound > 12)
             {
                 throw new InvalidOperationException($"httpasm_hpack_encode wrote {length} with a buffer of the bound ({bound}).");
@@ -157,30 +208,41 @@ internal sealed unsafe class HpackTable : IDisposable
     /// <param name="fields">The fields.</param>
     /// <param name="cap">The capacity offered.</param>
     /// <returns>What it returned.</returns>
+    /// <exception cref="ObjectDisposedException">The table was disposed.</exception>
     public long EncodeInto(IReadOnlyList<HpackField> fields, int cap)
     {
         using var native = new NativeFields(fields.Select(f => (f.Name, f.Value)).ToArray());
         byte[] output = new byte[Math.Max(cap, 1)];
         fixed (byte* o = output)
         {
-            return Native.HpackEncode(memory, native.Pointer, native.Count, o, (nuint)cap);
+            lock (gate)
+            {
+                return Native.HpackEncode(Memory, native.Pointer, native.Count, o, (nuint)cap);
+            }
         }
     }
 
     /// <summary>The peer's SETTINGS_HEADER_TABLE_SIZE, for an encoder.</summary>
     /// <param name="limit">The setting.</param>
-    public void EncoderLimit(uint limit) => Native.HpackEncoderLimit(memory, limit);
+    /// <exception cref="ObjectDisposedException">The table was disposed.</exception>
+    public void EncoderLimit(uint limit)
+    {
+        lock (gate)
+        {
+            Native.HpackEncoderLimit(Memory, limit);
+        }
+    }
 
-    /// <summary>Frees the memory, once whatever the callers: the first to swap <see cref="disposed"/> to 1 frees it, so of
-    /// two threads disposing at the same moment only one does. (2026-12-19: a check of the pointer, then its free, let
-    /// RawH2Origin's serving thread and its test's thread - both disposing the same H2Peer as the test ended - free one
-    /// table twice: CI 50395704487's "double free or corruption (out)", reproduced under glibc's checked allocator as
-    /// "free(): invalid pointer".) A table is not used after its Dispose: the calls above read the memory unguarded.</summary>
+    /// <summary>Frees the memory, once whatever the callers: whoever takes <see cref="gate"/> first frees it and leaves null, so of
+    /// two threads disposing at the same moment only one does, and neither while a call reads the table. (2026-12-19: a check of the
+    /// pointer, then its free, let RawH2Origin's serving thread and its test's thread - both disposing the same H2Peer as the test
+    /// ended - free one table twice: CI 50395704487's "double free or corruption (out)", reproduced under glibc's checked allocator as
+    /// "free(): invalid pointer".)</summary>
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref disposed, 1) == 0)
+        lock (gate)
         {
-            NativeMemory.Free(memory);
+            NativeMemory.Free(memory);                              // (nothing for null)
             memory = null;
         }
     }

@@ -525,9 +525,9 @@ public sealed class HttpsClientTests
     /// <summary>
     /// The idle check before each request reads records, not octets: tickets and KeyUpdates are
     /// the server's to send between answers and are taken quietly; application data that no
-    /// request asked for fails the next send with -EPROTO (RFC 9112 9.2), and a close_notify or
-    /// a FIN alone with -ECONNRESET, the request unsent either way; a record that does not open
-    /// fails it with bad_record_mac (our alert, sent to the server before the close).
+    /// request asked for fails the next send with -EPROTO (RFC 9112 9.2), and a close_notify, a
+    /// FIN alone, a reset or a record that does not open (our alert, sent to the server before the
+    /// close) with -ENOTCONN, the request unsent each time.
     /// </summary>
     [Fact]
     public void ChecksTheIdleConnectionByItsRecords()
@@ -537,9 +537,10 @@ public sealed class HttpsClientTests
         {
             ("a KeyUpdate", p => { Assert.Equal(0, p.Tls.KeyUpdate(request: false)); p.Flush(); }, 0),
             ("unasked data", p => p.Write("surprise"), -71),
-            ("close_notify", p => p.CloseNotify(), -104),
-            ("a FIN alone", p => p.Fin(), -104),
-            ("a broken record", p => p.Raw([23, 3, 3, 0, 20, .. new byte[20]]), -(TlsAlert + 20)),
+            ("close_notify", p => p.CloseNotify(), -107),
+            ("a FIN alone", p => p.Fin(), -107),
+            ("a reset", p => p.Abort(), -107),
+            ("a broken record", p => p.Raw([23, 3, 3, 0, 20, .. new byte[20]]), -107),
         };
         foreach ((string name, Action<EngineTlsPeer> idle, int result) in cases)
         {
@@ -573,6 +574,48 @@ public sealed class HttpsClientTests
             server.Dispose();
             Assert.Empty(server.Errors);
         }
+    }
+
+    /// <summary>
+    /// What the server says behind the handshake belongs to it: TLS 1.3's client is done first, so a
+    /// server that refuses it - its certificate, say - is heard at the first request. That request is
+    /// unsent too, but a new connection would hear the same again, so its result is what was said (a
+    /// record that does not open, here: bad_record_mac) and not -ENOTCONN, which would send the caller
+    /// there. A FIN says nothing, and is -ENOTCONN.
+    /// </summary>
+    /// <param name="fin">The server only closes.</param>
+    /// <param name="result">What the first request hears.</param>
+    [Theory]
+    [InlineData(false, -(TlsAlert + 20))]
+    [InlineData(true, -107)]
+    public void TellsTheFirstRequestWhatTheServerSaidBehindTheHandshake(bool fin, int result)
+    {
+        Platform.RequireLinuxX64();
+        using var server = new EngineTlsServer(Engine(), peer =>
+        {
+            Assert.True(peer.Handshake());
+            if (fin)
+            {
+                peer.Fin();
+            }
+            else
+            {
+                peer.Raw([23, 3, 3, 0, 20, .. new byte[20]]);
+            }
+
+            peer.WaitForEnd();
+            Assert.Empty(peer.Plain);                                     // no request came
+        });
+        using var config = new HttpsClientConfig(Http11);
+        using (AsmClient client = Connect(server.Port, config))
+        {
+            Thread.Sleep(200);                                            // it has arrived
+            Assert.Equal(result, client.Send("GET", "/").Result);
+            Assert.Equal(-107, client.Send("GET", "/").Result);
+        }
+
+        server.Dispose();
+        Assert.Empty(server.Errors);
     }
 
     /// <summary>

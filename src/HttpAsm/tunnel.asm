@@ -21,7 +21,7 @@
 ;   - One message, then its whole answer: microsocks 1.0.5 loses a request that comes with the greeting.
 ;
 ; What a request hears of a failure before the tunnel is open has HTTPASM_ERROR_PROXY in it (httpasm.h has every code in words):
-; nothing of the request went towards the origin. This side's own failures (no memory) have not.
+; nothing of the request went towards the origin on this way. This side's own failures (no memory) have not.
 ;
 ; The value of Proxy-Authorization, SOCKS' user name and password are secrets: no branch, address or system call depends on an
 ; octet of one (tunnel_value looks at each and decides once), and every block that held one is wiped before it is freed.
@@ -774,6 +774,7 @@ tunnel_steps:
     cmp     dword [r13 + uproxy.kind], HTTPASM_UPSTREAM_PROXY_CONNECT
     cmovne  eax, ecx
     mov     [r12 + utunnel.step], eax
+    mov     dword [r12 + utunnel.interim], 0
     cmp     qword [rbx + conn.rlen], 0
     jne     .look                           ; a server that answers before it is asked: it may be all there already
 
@@ -791,7 +792,8 @@ tunnel_steps:
     je      .reply
 
 .head:
-    ; ---- CONNECT's answer: an interim one is dropped, any 2xx opens the tunnel, any other refuses it.
+    ; ---- CONNECT's answer: an interim one is dropped, any 2xx opens the tunnel, any other refuses it. The interim ones may be as long
+    ; together as one head may: a proxy that says them for ever would have this worker read for nothing until the dial's window ends.
     mov     rdi, [rbx + conn.rbuf]
     mov     rsi, [rbx + conn.rlen]
     lea     rdx, [r12 + utunnel.scan]
@@ -815,6 +817,9 @@ tunnel_steps:
     jae     .refusal                        ; (000 to 099 too: no status there is, and no 2xx)
     cmp     ecx, 101
     je      .no_status                      ; a switch of protocols that nobody asked for
+    add     [r12 + utunnel.interim], eax
+    cmp     dword [r12 + utunnel.interim], HA_H1_DEFAULT_MAX_HEAD
+    ja      .too_much
     mov     rsi, rax
     call    tunnel_taken
     mov     qword [r12 + utunnel.scan], 0
@@ -943,6 +948,9 @@ tunnel_steps:
     mov     esi, -EACCES
     xor     edx, edx                        ; UF_NONE: another connection to it would be refused alike
     jmp     .proxys
+.too_much:
+    mov     esi, HTTPASM_ERROR_HEAD_TOO_LARGE
+    jmp     .rule
 .no_status:
     mov     esi, HTTPASM_ERROR_STATUS
 .rule:

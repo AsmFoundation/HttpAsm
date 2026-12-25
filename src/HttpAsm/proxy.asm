@@ -737,7 +737,8 @@ httpasm_proxy_handler:
 ; -----------------------------------------------------------------------------
 ; proxy_done: the upstream's answer (httpasm_upstream_done), on the exchange's worker: relayed
 ;   (status, end-to-end fields, body; a HEAD's answer with the upstream's Content-Length and no
-;   octets), or a failure answered 504 (timed out), 503 (the server stops, no memory) or 502
+;   octets), or a failure answered 504 (timed out), 503 (the server stops, no memory, (C5) an upstream that says every time that it did
+;   not process the request: it takes none for now, as httpasm_exchange_refuse tells an HTTP/1.1 client) or 502
 ;   (anything else). An answer the client's side refuses (a field HTTP/2 cannot carry, a status
 ;   past 599) becomes 502. Reads nothing of the proxy's table: a swap may have replaced it since.
 ;   In: rdi = the proxy (unused), rsi = the exchange, rdx = the answer or 0, ecx = the error.
@@ -761,10 +762,14 @@ proxy_done:
     mov     esi, 504
     cmp     ecx, -ETIMEDOUT
     je      .status_only
+    cmp     ecx, -(HTTPASM_ERROR_CONNECT + ETIMEDOUT)
+    je      .status_only
     mov     esi, 503
     cmp     ecx, -ECANCELED
     je      .status_only
     cmp     ecx, -ENOMEM
+    je      .status_only
+    cmp     ecx, -EAGAIN
     je      .status_only
     jmp     .bad_gateway
 

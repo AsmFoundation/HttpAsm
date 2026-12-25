@@ -1,246 +1,437 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
+// (Changed since for HttpAsm: THIRD-PARTY-NOTICES.txt says where it comes from, the history how.)
 
-using System.Collections.Generic;
-using System.ComponentModel;
-using System.Diagnostics;
+using System.Buffers.Text;
 using System.Net;
-using System.Net.Http.Headers;
 using System.Net.Security;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Security.Authentication.ExtendedProtection;
-using System.Security.Principal;
-using System.Threading;
-using System.Threading.Tasks;
+using HttpAsm.Net.Http.Internal;
 
-namespace System.Net.Http
+namespace HttpAsm.Net.Http.Stages;
+
+// (C5) NTLM and Negotiate (RFC 4559, [MS-NTHT]): what they say is .NET's NegotiateAuthentication's, over which connection it goes is ours. .NET's handler
+// holds a connection for this loop from the first message on; the library keeps one from the challenge on, where there is one (RequestHop.Kept).
+internal static partial class AuthenticationHelper
 {
-    internal static partial class AuthenticationHelper
+    private const string UsePortInSpnCtxSwitch = "System.Net.Http.UsePortInSpn";
+    private const string UsePortInSpnEnvironmentVariable = "DOTNET_SYSTEM_NET_HTTP_USEPORTINSPN";
+
+    /// <summary>How often a request begins anew because the connection it was authenticated over had gone: as often as .NET's pool tries again.</summary>
+    private const int MaxConnectionFailureRetries = 3;
+
+    /// <summary>-ECONNRESET, -EPIPE: the connection ended under a request.</summary>
+    private const int ConnectionReset = -104, BrokenPipe = -32;
+
+    /// <summary><see cref="UsePortInSpn"/>, once it was looked up; -1 before.</summary>
+    private static volatile int s_usePortInSpn = -1;
+
+    /// <summary>Whether a service's name for Kerberos has the port where it is not the scheme's own: .NET's switch for it, by .NET's names, so that a program
+    /// that set it for .NET's handler finds the same service with this one.</summary>
+    private static bool UsePortInSpn
     {
-        private const string UsePortInSpnCtxSwitch = "System.Net.Http.UsePortInSpn";
-        private const string UsePortInSpnEnvironmentVariable = "DOTNET_SYSTEM_NET_HTTP_USEPORTINSPN";
-
-        private static volatile int s_usePortInSpn = -1;
-
-        private static bool UsePortInSpn
+        get
         {
-            get
+            int usePortInSpn = s_usePortInSpn;
+            if (usePortInSpn != -1)
             {
-                int usePortInSpn = s_usePortInSpn;
-                if (usePortInSpn != -1)
-                {
-                    return usePortInSpn != 0;
-                }
+                return usePortInSpn != 0;
+            }
 
-                // First check for the AppContext switch, giving it priority over the environment variable.
-                if (AppContext.TryGetSwitch(UsePortInSpnCtxSwitch, out bool value))
-                {
-                    s_usePortInSpn = value ? 1 : 0;
-                }
-                else
-                {
-                    // AppContext switch wasn't used. Check the environment variable.
-                    s_usePortInSpn =
-                        Environment.GetEnvironmentVariable(UsePortInSpnEnvironmentVariable) is string envVar &&
-                        (envVar == "1" || envVar.Equals("true", StringComparison.OrdinalIgnoreCase)) ? 1 : 0;
-                }
+            // First check for the AppContext switch, giving it priority over the environment variable.
+            if (AppContext.TryGetSwitch(UsePortInSpnCtxSwitch, out bool value))
+            {
+                s_usePortInSpn = value ? 1 : 0;
+            }
+            else
+            {
+                // AppContext switch wasn't used. Check the environment variable.
+                s_usePortInSpn =
+                    Environment.GetEnvironmentVariable(UsePortInSpnEnvironmentVariable) is string envVar &&
+                    (envVar == "1" || envVar.Equals("true", StringComparison.OrdinalIgnoreCase)) ? 1 : 0;
+            }
 
-                return s_usePortInSpn != 0;
+            return s_usePortInSpn != 0;
+        }
+    }
+
+    /// <summary>One sending.</summary>
+    /// <param name="request">The request.</param>
+    /// <param name="hop">What goes with it, and over which connection.</param>
+    /// <param name="async">False for a caller that blocks its own thread.</param>
+    /// <param name="inner">The connection's stage for an origin's loop, which takes the hop; for a proxy's, one exchange that has it already.</param>
+    /// <param name="cancellationToken">Cancels it.</param>
+    /// <returns>The answer.</returns>
+    private static ValueTask<HttpResponseMessage> InnerSendAsync(HttpRequestMessage request, RequestHop hop, bool async, HttpMessageHandlerStage inner, CancellationToken cancellationToken) =>
+        inner is HttpConnectionHandler connection
+            ? connection.SendAsync(request, hop, async, cancellationToken)
+            : inner.SendAsync(request, async, cancellationToken);
+
+    /// <summary>Whether a proxy that read the request says that it keeps a client's connection and the one to the origin together (RFC 4559 6).</summary>
+    /// <param name="response">The answer that came through it.</param>
+    /// <returns>True when it does.</returns>
+    private static bool ProxySupportsConnectionAuth(HttpResponseMessage response)
+    {
+        if (response.Headers.NonValidated.TryGetValues("Proxy-Support", out var values))
+        {
+            foreach (var value in values)
+            {
+                foreach (var word in value.Split(','))
+                {
+                    if (word.Trim().Equals("Session-Based-Authentication", StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
             }
         }
+        return false;
+    }
 
-        private static Task<HttpResponseMessage> InnerSendAsync(HttpRequestMessage request, bool async, bool isProxyAuth, HttpConnectionPool pool, HttpConnection connection, CancellationToken cancellationToken)
+    /// <summary>Whether NTLM and Negotiate mean anything to whoever sent an answer: both ends of what they prove must be ends of one connection.</summary>
+    /// <param name="response">The answer.</param>
+    /// <param name="hop">Its hop.</param>
+    /// <param name="isProxyAuth">Whether a proxy asks: the connection to it is the program's own.</param>
+    /// <returns>False over HTTP/2 and HTTP/3, whose connections carry many requests at once, and behind a proxy that reads requests and does not say otherwise.</returns>
+    private static bool CarriesConnectionAuth(HttpResponseMessage response, RequestHop hop, bool isProxyAuth) =>
+        response.Version.Major < 2 && (isProxyAuth || !hop.ReadByProxy || ProxySupportsConnectionAuth(response));
+
+    /// <summary>Whether a request may go over HTTP/1.1: what its version policy leaves open.</summary>
+    /// <param name="request">The request.</param>
+    /// <returns>False for one that asks for HTTP/2 or more and nothing lower.</returns>
+    private static bool MayGoOverHttp11(HttpRequestMessage request) =>
+        request.Version.Major < 2 || request.VersionPolicy == HttpVersionPolicy.RequestVersionOrLower;
+
+    /// <summary>
+    /// Sends a request and answers a challenge of NTLM's or Negotiate's to it: message after message over the connection that the challenge came by, the request
+    /// whole with each, until the server lets it in or has no more to say.
+    /// </summary>
+    /// <param name="request">The request.</param>
+    /// <param name="hop">What its sendings share.</param>
+    /// <param name="authUri">What the program's credentials are looked up by: the request's URI, or the proxy's.</param>
+    /// <param name="async">False for a caller that blocks its own thread.</param>
+    /// <param name="credentials">The program's credentials.</param>
+    /// <param name="isProxyAuth">True where a proxy's challenge is answered.</param>
+    /// <param name="inner">What sends.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>The answer, and the challenge in it that is left to answer: Basic's or Digest's, or none.</returns>
+    /// <exception cref="HttpRequestException">A sending failed; or, with <see cref="HttpRequestError.UserAuthenticationError"/>, the server closed its
+    /// connection between two messages, or failed to prove itself.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    /// <remarks>
+    /// Over HTTP/2 and HTTP/3 neither scheme exists. .NET's handler gives such a 401 to the program, whatever else it offers; here Digest and Basic are answered
+    /// where they are offered beside, and where nothing else is, the request is asked again over HTTP/1.1, if its version policy leaves that open.
+    /// </remarks>
+    private static async Task<(HttpResponseMessage Response, AuthenticationChallenge Challenge)> SendWithNtAuthAsync(HttpRequestMessage request, RequestHop hop, Uri authUri, bool async,
+        ICredentials credentials, bool isProxyAuth, HttpMessageHandlerStage inner, CancellationToken cancellationToken)
+    {
+        for (var attempt = 0; ; attempt++)
         {
-            return isProxyAuth ?
-                connection.SendAsync(request, async, cancellationToken) :
-                pool.SendWithNtProxyAuthAsync(connection, request, async, cancellationToken);
-        }
-
-        private static bool ProxySupportsConnectionAuth(HttpResponseMessage response)
-        {
-            if (!response.Headers.TryGetValues(KnownHeaders.ProxySupport.Descriptor, out IEnumerable<string>? values))
+            var response = await InnerSendAsync(request, hop, async, inner, cancellationToken).ConfigureAwait(false);
+            if (!IsAuthenticationChallenge(response, isProxyAuth))
+                return (response, default);
+            AuthenticationChallenge challenge;
+            try
             {
-                return false;
-            }
-
-            foreach (string v in values)
-            {
-                if (v.Equals("Session-Based-Authentication", StringComparison.OrdinalIgnoreCase))
+                if (!CarriesConnectionAuth(response, hop, isProxyAuth))
                 {
-                    return true;
+                    challenge = GetAuthenticationChallenge(response, isProxyAuth, authUri, credentials, AuthenticationType.ForRequest);
+                    if (challenge.AuthenticationType != AuthenticationType.None || response.Version.Major < 2 || !MayGoOverHttp11(request)
+                        || GetAuthenticationChallenge(response, isProxyAuth, authUri, credentials, AuthenticationType.ForConnection).AuthenticationType == AuthenticationType.None)
+                        return (response, challenge);
+                    // Asked again rather than answered at once: the challenge has to come over the connection that its answer goes over, with the
+                    // certificate that binds the two. (Never twice: the next answer is HTTP/1.1's.)
+                    hop.Http11 = true;
+                    response.Dispose();
+                    hop.Authorize(isProxyAuth, null);
+                    continue;
                 }
+                challenge = GetAuthenticationChallenge(response, isProxyAuth, authUri, credentials, AuthenticationType.Any);
             }
+            catch
+            {
+                response.Dispose();                                         // (the program's credentials threw)
+                throw;
+            }
+            if ((challenge.AuthenticationType & AuthenticationType.ForConnection) == 0)
+                return (response, challenge);
 
-            return false;
+            var answer = await AuthenticateConnectionAsync(request, response, challenge, hop, authUri, async, isProxyAuth, inner, attempt < MaxConnectionFailureRetries, cancellationToken)
+                .ConfigureAwait(false);
+            hop.Authorize(isProxyAuth, null);                               // (a message means nothing to whatever is sent after it)
+            if (answer is null)
+                continue;                                                   // the connection had gone: from the beginning, over another one
+            // Refused all the same? What the server offers instead may be another scheme's.
+            challenge = GetAuthenticationChallenge(answer, isProxyAuth, authUri, credentials, AuthenticationType.Any);
+            return (answer, (challenge.AuthenticationType & AuthenticationType.ForConnection) == 0 ? challenge : default);
         }
+    }
 
-        private static async Task<HttpResponseMessage> SendWithNtAuthAsync(HttpRequestMessage request, Uri authUri, bool async, ICredentials credentials, TokenImpersonationLevel impersonationLevel, bool isProxyAuth, HttpConnection connection, HttpConnectionPool connectionPool, CancellationToken cancellationToken)
+    /// <summary>The conversation itself, from a challenge on.</summary>
+    /// <param name="request">The request.</param>
+    /// <param name="response">The answer with the challenge; this method's from now on.</param>
+    /// <param name="challenge">The challenge, NTLM's or Negotiate's.</param>
+    /// <param name="hop">What the sendings share.</param>
+    /// <param name="authUri">The place.</param>
+    /// <param name="async">False for a caller that blocks its own thread.</param>
+    /// <param name="isProxyAuth">True where a proxy asks.</param>
+    /// <param name="inner">What sends.</param>
+    /// <param name="mayBeginAnew">Whether a connection that is gone may end the conversation without a word: it begins anew then.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>The last answer; null where the connection was gone, and the server did nothing of the request.</returns>
+    /// <exception cref="HttpRequestException">As <see cref="SendWithNtAuthAsync"/>.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    private static async Task<HttpResponseMessage?> AuthenticateConnectionAsync(HttpRequestMessage request, HttpResponseMessage response, AuthenticationChallenge challenge, RequestHop hop, Uri authUri,
+        bool async, bool isProxyAuth, HttpMessageHandlerStage inner, bool mayBeginAnew, CancellationToken cancellationToken)
+    {
+        var scheme = challenge.AuthenticationType;
+        var held = response;
+        // Whether the server has said something on the connection that waits, and hears nothing of it yet.
+        var owed = false;
+        try
         {
-            HttpResponseMessage response = await InnerSendAsync(request, async, isProxyAuth, connectionPool, connection, cancellationToken).ConfigureAwait(false);
-            if (!isProxyAuth && connection.Kind == HttpConnectionKind.Proxy && !ProxySupportsConnectionAuth(response))
+            var (authContext, binding) = await ConverseAsync(challenge, request, authUri, isProxyAuth, hop.EndPoint, cancellationToken).ConfigureAwait(false);
+            using var bound = binding;                                      // (disposed after the conversation, which it must outlive)
+            using var ends = authContext;
+            var challengeData = challenge.ChallengeData;
+            for (var message = 0; ; message++)
             {
-                // Proxy didn't indicate that it supports connection-based auth, so we can't proceed.
-                if (NetEventSource.Log.IsEnabled())
+                owed = challengeData is { Length: > 0 };
+                // The scheme's name alone in the middle of a conversation: the server has forgotten it, or wants nothing more to do with it. (.NET's handler asks its NTLM all the same, which throws at a challenge without octets.)
+                if ((message > 0 && !owed) || GetMessage(authContext, scheme, challengeData, out _) is not { } token)
                 {
-                    NetEventSource.Error(connection, $"Proxy doesn't support connection-based auth, uri={authUri}");
+                    // Response indicated denial even after login, or no message can be made (no ticket, no library to make it, a challenge that is
+                    // none): stop processing and return current response.
+                    held = null;
+                    return response;
                 }
-                return response;
-            }
 
-            if (TryGetAuthenticationChallenge(response, isProxyAuth, authUri, credentials, out AuthenticationChallenge challenge))
-            {
-                if (challenge.AuthenticationType == AuthenticationType.Negotiate ||
-                    challenge.AuthenticationType == AuthenticationType.Ntlm)
+                // (after NTLM's last message nothing more is said over the connection: a handler that keeps none lets it close then)
+                hop.Converses = !authContext.IsAuthenticated;
+
+                // The challenge's connection is this message's, once the challenge was read to its end.
+                hop.Connection = hop.Kept;
+                hop.Kept = null;
+                hop.Authorize(isProxyAuth, token);
+                if (!await DrainAsync(response, cancellationToken).ConfigureAwait(false))
                 {
-                    bool isNewConnection = false;
-                    bool needDrain = true;
-                    try
+                    hop.Connection?.Release();
+                    hop.Connection = null;
+                }
+                held = null;
+                // The first message may go over any connection: where the challenge closed its own ("Connection: close"), over a new one. A later
+                // one answers what was said over that very connection.
+                if (message > 0 && hop.Connection is null)
+                    throw new HttpRequestException(HttpRequestError.UserAuthenticationError,
+                        $"The server closed its connection in the middle of {NameOf(scheme)}, which authenticates a connection in several messages: they cannot go on over another one.");
+
+                try
+                {
+                    response = await InnerSendAsync(request, hop, async, inner, cancellationToken).ConfigureAwait(false);
+                }
+                catch (HttpRequestException) when (mayBeginAnew && IsUntouched(request, hop.Error))
+                {
+                    return null;
+                }
+                held = response;
+                owed = false;
+
+                if (authContext.IsAuthenticated
+                    || !TryGetChallengeDataForScheme(scheme, GetResponseAuthenticationHeaderValues(response, isProxyAuth), isProxyAuth, out challengeData))
+                    break;
+
+                if (!IsAuthenticationChallenge(response, isProxyAuth))
+                {
+                    // Tail response for Negotiate on successful authentication. Validate it before we proceed.
+                    _ = GetMessage(authContext, scheme, challengeData, out var statusCode);
+                    if (statusCode > NegotiateAuthenticationStatusCode.ContinueNeeded)
                     {
-                        if (response.Headers.ConnectionClose.GetValueOrDefault())
-                        {
-                            // Server is closing the connection and asking us to authenticate on a new connection.
-
-                            // First, detach the current connection from the pool. This means it will no longer count against the connection limit.
-                            // Instead, it will be replaced by the new connection below.
-                            connection.DetachFromPool();
-
-                            connection = await connectionPool.CreateHttp11ConnectionAsync(request, async, cancellationToken).ConfigureAwait(false);
-                            connection!.Acquire();
-                            isNewConnection = true;
-                            needDrain = false;
-                        }
-
-                        if (NetEventSource.Log.IsEnabled())
-                        {
-                            NetEventSource.Info(connection, $"Authentication: {challenge.AuthenticationType}, Uri: {authUri.AbsoluteUri}");
-                        }
-
-                        // Calculate SPN (Service Principal Name) using the host name of the request.
-                        // Use the request's 'Host' header if available. Otherwise, use the request uri.
-                        // Ignore the 'Host' header if this is proxy authentication since we need to use
-                        // the host name of the proxy itself for SPN calculation.
-                        string hostName;
-                        if (!isProxyAuth && request.HasHeaders && request.Headers.Host != null)
-                        {
-                            // Use the host name without any normalization.
-                            hostName = request.Headers.Host;
-                            if (NetEventSource.Log.IsEnabled())
-                            {
-                                NetEventSource.Info(connection, $"Authentication: {challenge.AuthenticationType}, Host: {hostName}");
-                            }
-                        }
-                        else
-                        {
-                            // Need to use FQDN normalized host so that CNAME's are traversed.
-                            // Use DNS to do the forward lookup to an A (host) record.
-                            // But skip DNS lookup on IP literals. Otherwise, we would end up
-                            // doing an unintended reverse DNS lookup.
-                            UriHostNameType hnt = authUri.HostNameType;
-                            if (hnt == UriHostNameType.IPv6 || hnt == UriHostNameType.IPv4)
-                            {
-                                hostName = authUri.IdnHost;
-                            }
-                            else
-                            {
-                                IPHostEntry result = await Dns.GetHostEntryAsync(authUri.IdnHost, cancellationToken).ConfigureAwait(false);
-                                hostName = result.HostName;
-                            }
-
-                            if (!isProxyAuth && !authUri.IsDefaultPort && UsePortInSpn)
-                            {
-                                hostName = string.Create(null, stackalloc char[128], $"{hostName}:{authUri.Port}");
-                            }
-                        }
-
-                        string spn = "HTTP/" + hostName;
-                        if (NetEventSource.Log.IsEnabled())
-                        {
-                            NetEventSource.Info(connection, $"Authentication: {challenge.AuthenticationType}, SPN: {spn}");
-                        }
-
-                        ProtectionLevel requiredProtectionLevel = ProtectionLevel.None;
-                        // When connecting to proxy server don't enforce the integrity to avoid
-                        // compatibility issues. The assumption is that the proxy server comes
-                        // from a trusted source. On macOS we always need to enforce the integrity
-                        // to avoid the GSSAPI implementation generating corrupted authentication
-                        // tokens.
-                        if (!isProxyAuth || OperatingSystem.IsMacOS())
-                        {
-                            requiredProtectionLevel = ProtectionLevel.Sign;
-                        }
-
-                        NegotiateAuthenticationClientOptions authClientOptions = new NegotiateAuthenticationClientOptions
-                        {
-                            Package = challenge.SchemeName,
-                            Credential = challenge.Credential,
-                            TargetName = spn,
-                            RequiredProtectionLevel = requiredProtectionLevel,
-                            Binding = connection.TransportContext?.GetChannelBinding(ChannelBindingKind.Endpoint),
-                            AllowedImpersonationLevel = impersonationLevel
-                        };
-
-                        using NegotiateAuthentication authContext = new NegotiateAuthentication(authClientOptions);
-                        string? challengeData = challenge.ChallengeData;
-                        NegotiateAuthenticationStatusCode statusCode;
-                        while (true)
-                        {
-                            string? challengeResponse = authContext.GetOutgoingBlob(challengeData, out statusCode);
-                            if (statusCode > NegotiateAuthenticationStatusCode.ContinueNeeded || challengeResponse == null)
-                            {
-                                // Response indicated denial even after login, so stop processing and return current response.
-                                break;
-                            }
-
-                            if (needDrain)
-                            {
-                                await connection.DrainResponseAsync(response!, cancellationToken).ConfigureAwait(false);
-                            }
-
-                            SetRequestAuthenticationHeaderValue(request, new AuthenticationHeaderValue(challenge.SchemeName, challengeResponse), isProxyAuth);
-
-                            response = await InnerSendAsync(request, async, isProxyAuth, connectionPool, connection, cancellationToken).ConfigureAwait(false);
-                            if (authContext.IsAuthenticated || !TryGetChallengeDataForScheme(challenge.SchemeName, GetResponseAuthenticationHeaderValues(response, isProxyAuth), out challengeData))
-                            {
-                                break;
-                            }
-
-                            if (!IsAuthenticationChallenge(response, isProxyAuth))
-                            {
-                                // Tail response for Negotiate on successful authentication. Validate it before we proceed.
-                                authContext.GetOutgoingBlob(challengeData, out statusCode);
-                                if (statusCode > NegotiateAuthenticationStatusCode.ContinueNeeded)
-                                {
-                                    isNewConnection = false;
-                                    connection.Dispose();
-                                    throw new HttpRequestException(HttpRequestError.UserAuthenticationError, SR.Format(SR.net_http_authvalidationfailure, statusCode), statusCode: HttpStatusCode.Unauthorized);
-                                }
-                                break;
-                            }
-
-                            needDrain = true;
-                        }
+                        // Nothing more goes over that connection: the next request there would be answered with no proof asked for.
+                        hop.Kept?.Close();
+                        hop.Kept = null;
+                        throw new HttpRequestException(HttpRequestError.UserAuthenticationError,
+                            $"The server let the request in, but failed to prove who it is itself: its last {NameOf(scheme)} message does not hold ({statusCode}).", null, HttpStatusCode.Unauthorized);
                     }
-                    finally
-                    {
-                        if (isNewConnection)
-                        {
-                            connection!.Release();
-                        }
-                    }
+                    break;
                 }
             }
+            held = null;
+            return response;
+        }
+        finally
+        {
+            hop.Converses = false;
+            if (owed)
+            {
+                // The server waits for a message that will not come - there is none, or the request was cancelled -, and would take whatever came next for it.
+                hop.Connection?.Close();
+                hop.Kept?.Close();
+                hop.Connection = hop.Kept = null;
+            }
+            held?.Dispose();
+        }
+    }
 
-            return response!;
+    /// <summary>Begins a conversation of NTLM's or Negotiate's.</summary>
+    /// <param name="challenge">The challenge, with the credentials for it.</param>
+    /// <param name="request">The request, whose Host field names the service; null for a CONNECT.</param>
+    /// <param name="authUri">Who asks: the request's URI, or the proxy's.</param>
+    /// <param name="isProxyAuth">True where a proxy asks.</param>
+    /// <param name="endPoint">What binds the messages to the TLS connection (<see cref="RequestHop.EndPoint"/>), or null.</param>
+    /// <param name="cancellationToken">Cancels the lookup of the service's name.</param>
+    /// <returns>The conversation, and what it is bound with, or null: both the caller's to dispose, the binding not before the last message.</returns>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    internal static async ValueTask<(NegotiateAuthentication Conversation, IDisposable? Binding)> ConverseAsync(AuthenticationChallenge challenge, HttpRequestMessage? request, Uri authUri, bool isProxyAuth,
+        byte[]? endPoint, CancellationToken cancellationToken)
+    {
+        var service = await GetServiceHostAsync(request, authUri, isProxyAuth, cancellationToken).ConfigureAwait(false);
+        var binding = endPoint is null ? null : new EndPointBinding(endPoint);
+        return (new NegotiateAuthentication(new NegotiateAuthenticationClientOptions
+        {
+            Package = NameOf(challenge.AuthenticationType),
+            Credential = challenge.Credential,
+            TargetName = "HTTP/" + service,
+            // When connecting to proxy server don't enforce the integrity to avoid
+            // compatibility issues. The assumption is that the proxy server comes
+            // from a trusted source.
+            RequiredProtectionLevel = isProxyAuth ? ProtectionLevel.None : ProtectionLevel.Sign,
+            Binding = binding,
+        }), binding);
+    }
+
+    /// <summary>Whether a sending that failed may be made again as if it had never been: the server cannot have acted on it.</summary>
+    /// <param name="request">The request.</param>
+    /// <param name="error">Why it failed (<see cref="RequestHop.Error"/>).</param>
+    /// <returns>True where nothing was sent, the connection it was meant for being gone; and where a connection broke under a request without content that a server may take twice
+    /// (RFC 9110 9.2.2).</returns>
+    private static bool IsUntouched(HttpRequestMessage request, int error) =>
+        error == Errors.NotConnected
+        || (error is ConnectionReset or BrokenPipe && request.Content is null && BlockingEngine.IsIdempotent(request.Method));
+
+    /// <summary>The next message of a conversation.</summary>
+    /// <param name="authContext">The conversation.</param>
+    /// <param name="scheme">Its scheme.</param>
+    /// <param name="challengeData">What the server said, in Base64; null for nothing yet.</param>
+    /// <param name="statusCode">What became of it.</param>
+    /// <returns>What the field says; null where there is nothing to send: the conversation is over, or came to nothing.</returns>
+    internal static TokenValue? GetMessage(NegotiateAuthentication authContext, AuthenticationType scheme, byte[]? challengeData, out NegotiateAuthenticationStatusCode statusCode)
+    {
+        var incoming = Array.Empty<byte>();
+        if (challengeData is { Length: > 0 })
+        {
+            incoming = new byte[Base64.GetMaxDecodedFromUtf8Length(challengeData.Length)];
+            if (Base64.DecodeFromUtf8(challengeData, incoming, out _, out var length) != System.Buffers.OperationStatus.Done)
+            {
+                statusCode = NegotiateAuthenticationStatusCode.InvalidToken;
+                return null;
+            }
+            incoming = incoming[..length];
+        }
+        byte[]? outgoing;
+        try
+        {
+            outgoing = authContext.GetOutgoingBlob(incoming, out statusCode);
+        }
+        catch (Exception) when (incoming.Length > 0)
+        {
+            // A token cut short makes .NET's own NTLM read past its end (ArgumentOutOfRangeException), and .NET's handler lets that out to the program. What a
+            // server sends is its fault, whatever it does to the reader.
+            statusCode = NegotiateAuthenticationStatusCode.InvalidToken;
+            return null;
+        }
+        return outgoing is { Length: > 0 } && statusCode <= NegotiateAuthenticationStatusCode.ContinueNeeded ? new TokenValue(NameOf(scheme), outgoing) : null;
+    }
+
+    /// <summary>Reads an answer to its end, and drops it, so that its connection is free for the next message.</summary>
+    /// <param name="response">The answer.</param>
+    /// <param name="cancellationToken">Cancels the wait.</param>
+    /// <returns>Whether the connection lives on: false for an answer longer or slower than the handler reads for nothing (<see cref="HttpAsmClientOptions.MaxResponseDrainSize"/>,
+    /// <see cref="HttpAsmClientOptions.ResponseDrainTimeout"/>), and for one that broke.</returns>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    private static async ValueTask<bool> DrainAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        // (an answer that came whole with its head has nothing left on its connection)
+        var whole = response.Content is not StreamedContent streamed || await streamed.DrainAsync().WaitAsync(cancellationToken).ConfigureAwait(false);
+        response.Dispose();
+        return whole;
+    }
+
+    /// <summary>The host by which Kerberos knows the service that asks (its SPN, after "HTTP/").</summary>
+    /// <param name="request">The request; null for a proxy's CONNECT.</param>
+    /// <param name="authUri">Who asks: the request's URI, or the proxy's.</param>
+    /// <param name="isProxyAuth">True for a proxy.</param>
+    /// <param name="cancellationToken">Cancels the lookup.</param>
+    /// <returns>The request's own Host field as it stands; else the URI's host by the name that its address record has, for a service is registered by that one and not by an
+    /// alias (CNAME); an address as it is.</returns>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    private static async ValueTask<string> GetServiceHostAsync(HttpRequestMessage? request, Uri authUri, bool isProxyAuth, CancellationToken cancellationToken)
+    {
+        // Calculate SPN (Service Principal Name) using the host name of the request.
+        // Use the request's 'Host' header if available. Otherwise, use the request uri.
+        // Ignore the 'Host' header if this is proxy authentication since we need to use
+        // the host name of the proxy itself for SPN calculation.
+        if (!isProxyAuth && request?.Headers.Host is { } named)
+        {
+            // Use the host name without any normalization.
+            return named;
         }
 
-        public static Task<HttpResponseMessage> SendWithNtProxyAuthAsync(HttpRequestMessage request, Uri proxyUri, bool async, ICredentials proxyCredentials, TokenImpersonationLevel impersonationLevel, HttpConnection connection, HttpConnectionPool connectionPool, CancellationToken cancellationToken)
+        // Need to use FQDN normalized host so that CNAME's are traversed.
+        // Use DNS to do the forward lookup to an A (host) record.
+        // But skip DNS lookup on IP literals. Otherwise, we would end up
+        // doing an unintended reverse DNS lookup.
+        var hostName = authUri.IdnHost;
+        if (authUri.HostNameType is not (UriHostNameType.IPv6 or UriHostNameType.IPv4))
         {
-            return SendWithNtAuthAsync(request, proxyUri, async, proxyCredentials, impersonationLevel, isProxyAuth: true, connection, connectionPool, cancellationToken);
+            try
+            {
+                hostName = (await Dns.GetHostEntryAsync(hostName, cancellationToken).ConfigureAwait(false)).HostName;
+            }
+            catch (SocketException)
+            {
+                // A name that this machine cannot look up, as behind a proxy that does: then it is the service's own, or nothing would help. (.NET's
+                // handler lets the exception out.)
+            }
+        }
+        return !isProxyAuth && !authUri.IsDefaultPort && UsePortInSpn ? $"{hostName}:{authUri.Port}" : hostName;
+    }
+
+    /// <summary>
+    /// What binds a token to the TLS connection it goes over, as <see cref="NegotiateAuthentication"/> takes it: Windows' SEC_CHANNEL_BINDINGS, whose application data is
+    /// "tls-server-end-point:" and the hash of the server's certificate (RFC 5929 4). A server that asks for it refuses a token that somebody passes on over a connection of their own.
+    /// </summary>
+    private sealed class EndPointBinding : ChannelBinding
+    {
+        /// <summary>The structure's fixed part: eight numbers of four octets, all zero but the last two, the data's length and where it begins.</summary>
+        private const int Header = 32;
+
+        /// <summary>The data's prefix.</summary>
+        private static ReadOnlySpan<byte> Prefix => "tls-server-end-point:"u8;
+
+        /// <summary>A binding in memory of its own, freed with it.</summary>
+        /// <param name="endPoint">The certificate's hash (<see cref="RequestHop.EndPoint"/>).</param>
+        internal unsafe EndPointBinding(byte[] endPoint)
+        {
+            // (ChannelBinding's own constructor owns the handle set here)
+            Size = Header + Prefix.Length + endPoint.Length;
+            SetHandle(Marshal.AllocHGlobal(Size));
+            var octets = new Span<byte>((void*)handle, Size);
+            octets[..Header].Clear();
+            var numbers = MemoryMarshal.Cast<byte, int>(octets[..Header]);
+            numbers[6] = Size - Header;
+            numbers[7] = Header;
+            Prefix.CopyTo(octets[Header..]);
+            endPoint.CopyTo(octets[(Header + Prefix.Length)..]);
         }
 
-        public static Task<HttpResponseMessage> SendWithNtConnectionAuthAsync(HttpRequestMessage request, bool async, ICredentials credentials, TokenImpersonationLevel impersonationLevel, HttpConnection connection, HttpConnectionPool connectionPool, CancellationToken cancellationToken)
+        /// <inheritdoc/>
+        public override int Size { get; }
+
+        /// <inheritdoc/>
+        protected override bool ReleaseHandle()
         {
-            Debug.Assert(request.RequestUri != null);
-            return SendWithNtAuthAsync(request, request.RequestUri, async, credentials, impersonationLevel, isProxyAuth: false, connection, connectionPool, cancellationToken);
+            Marshal.FreeHGlobal(handle);
+            return true;
         }
     }
 }
