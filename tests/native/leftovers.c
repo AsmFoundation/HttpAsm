@@ -13,7 +13,7 @@
  * The cases: CONNECT with the options' credentials, granted at once and after a refusal, in the clear and over TLS to the proxy; CONNECT
  * whose value on_tunnel brings, from inside the call; an answer nobody waits for (a wrong number), and one the stop finds on
  * its way; SOCKS 5's password and SOCKS 4's user id; requests to a proxy that reads them, with the options' credentials and with one of
- * their own, answered, streamed, uploaded, refused for a field no request may have, given up for want of memory at each of their allocations,
+ * their own, answered, streamed, uploaded, refused for a field no request may have, given up for want of memory at each of their allocations - a gateway's among them -,
  * cancelled while their answer was awaited, and posted when the worker had ended, as were answers for on_tunnel; and an upstream whose create refused an origin after it had
  * copied everything.
  *
@@ -68,9 +68,10 @@ static uint8_t secret_masked[SECRET];
 static uint8_t coded_masked[CODED];
 static int coded;
 
-/* malloc: the C library's, but for the one of this thread's calls that fail_in counts down to (0: none), which finds no memory. (It interposes on every
- * malloc of the process, libhttpasm.so's too, and the blocks are the C library's own, which gets them back.) */
+/* malloc and calloc: the C library's, but for the one of this thread's calls that fail_in counts down to (0: none), which finds no memory. (They interpose on every
+ * call of the process, libhttpasm.so's too, and the blocks are the C library's own, which gets them back.) */
 extern void *__libc_malloc(size_t n);
+extern void *__libc_calloc(size_t n, size_t size);
 static _Thread_local int fail_in;
 static _Atomic size_t grown;    /* the last block of more than a megabyte that anybody asked for: what an HTTP/2 output with secrets in it has grown to (own_moved) */
 void *malloc(size_t n)
@@ -82,6 +83,15 @@ void *malloc(size_t n)
     if (n > 1 << 20)
         atomic_store(&grown, n);
     return __libc_malloc(n);
+}
+
+void *calloc(size_t n, size_t size)
+{
+    if (fail_in > 0 && --fail_in == 0) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    return __libc_calloc(n, size);
 }
 
 /* free and realloc: a freed block keeps what it held until the next look at memory is over (expect). The C library hands it out again at the first chance, and its next owner
@@ -935,6 +945,74 @@ static void ended_worker(int unused)
     finish(upstream);
 }
 
+/* What a gateway's handler sends on, and through which upstream; whether memory is short there, how many tries found none, and what the last one was answered. */
+static struct {
+    httpasm_upstream *upstream;
+    httpasm_request request;
+    int is_short, refused, sent;
+} passing;
+
+/* passed: done() of the request that a gateway sent on: its status goes back, 502 without one. */
+static void passed(void *context, httpasm_exchange *exchange, const httpasm_client_response *response, int error)
+{
+    (void)context;
+    (void)error;
+    httpasm_exchange_respond(exchange, response != NULL ? response->head.status : 502, NULL, 0, (const uint8_t *)"ok", 2);
+}
+
+/* passes: a gateway's handler: what came goes on through the upstream. Where memory is to be short each of the send's allocations fails in its turn, on the worker's thread, whose they are, until a send is taken. */
+static void passes(void *context, httpasm_exchange *exchange)
+{
+    (void)context;
+    passing.refused = -1;
+    do {
+        fail_in = passing.is_short ? ++passing.refused + 1 : 0;
+        passing.sent = httpasm_exchange_send(exchange, passing.upstream, &passing.request, NULL, 0, passed, NULL);
+        fail_in = 0;
+    } while (passing.sent == -ENOMEM);
+    if (passing.sent != 0)
+        httpasm_exchange_respond(exchange, 500, NULL, 0, NULL, 0);
+}
+
+/* gateway: a server that sends its requests on through an HTTP proxy, with the options' credentials: one that finds no memory, at each of its allocations in turn - the head's first room and its second, the record, the worker's own pool for this
+ * upstream, whose turn comes when all of the request is written -, and one that goes well. unused: every case has one argument. */
+static void gateway(int unused)
+{
+    (void)unused;
+    begin("a gateway's request");
+    pp_script script = { .reads = 1 };
+    int port = pp_start(&script), error = 0;
+    httpasm_upstream_proxy p = tunnel(HTTPASM_UPSTREAM_PROXY_FORWARD);
+    uint8_t *value = revealed("Basic ");
+    p.authorization = value;
+    p.authorization_length = 6 + SECRET;
+    httpasm_upstream *upstream = through((uint16_t)port, &p, &error);
+    hidden(value, "Basic ");
+    static uint8_t wide[6000];
+    memset(wide, 'w', sizeof wide);
+    httpasm_field field = { (const uint8_t *)"X-Wide", wide, 6, sizeof wide, 0, 0, 0 };
+    memset(&passing, 0, sizeof passing);
+    passing.upstream = upstream;
+    passing.request = get("/", &field, 1);
+    passing.is_short = 1;
+    httpasm_server *front = serve(passes, 0);
+    httpasm_upstream *to_front = made(httpasm_server_port(front), NULL, &error);
+    /* (The first send that is taken may have found no memory for its connection: then done() heard it, and the asker gets the 502.) */
+    const int first = ask(to_front, "/");
+    if ((first != 200 && first != 502) || passing.sent != 0 || passing.refused < 4)
+        fail("a gateway's request short of memory ended otherwise", passing.refused);
+    expect("a gateway's request short of memory", 1);
+    passing.is_short = 0;
+    if (ask(to_front, "/") != 200)
+        fail("a gateway's request was not answered", passing.sent);
+    expect("a gateway's request answered", 1);
+    httpasm_server_stop(front);
+    httpasm_server_destroy(front);
+    httpasm_upstream_destroy(to_front);
+    pp_stop();
+    finish(upstream);
+}
+
 /* refused_create: everything named, everything copied, and an origin that no request can name: create refuses it at the last moment. unused:
  * every case has one argument. */
 static void refused_create(int unused)
@@ -1646,7 +1724,7 @@ static const struct {
     int with;
 } cases[] = {
     { options_connect, 0 }, { options_connect, 1 }, { asked_connect, 0 }, { unheard, 0 }, { socks, 5 }, { socks, 4 }, { forward, 0 }, { forward, 1 },
-    { ended_worker, 0 }, { refused_create, 0 },
+    { ended_worker, 0 }, { gateway, 0 }, { refused_create, 0 },
     { own, HTTP1 }, { own, HTTP1_TLS }, { own, HTTP2 }, { own, HTTP2_TLS }, { own, HTTP3 },
     { own_unread, HTTP1 }, { own_unread, HTTP1_TLS }, { own_unread, HTTP2 }, { own_unread, HTTP2_TLS }, { own_unread, HTTP3 },
     { own_blocking, HTTP1 }, { own_blocking, HTTP1_TLS }, { own_blocking, HTTP3 }, { own_moved, HTTP2 },
