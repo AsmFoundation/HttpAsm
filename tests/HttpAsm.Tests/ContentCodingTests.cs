@@ -360,6 +360,7 @@ public sealed unsafe class ContentCodingTests
                 CodingEnd end = CodingDecoder.Decode(coding, body, _ => piece, room, moving: moving);
                 int same = expected.AsSpan().CommonPrefixLength(end.Content);
                 Assert.True(end.Answer == Coding.Done && same == expected.Length && end.Content.Length == same, $"{name} by {piece} into {room}: {end.Answer}, {same} of {end.Content.Length} octets right");
+                Assert.True(end.Wanted <= Rooms[coding], $"{name}: {end.Wanted} octets of memory wanted, for a window of 64 KiB at the most");
             }
         }
     }
@@ -811,22 +812,32 @@ public sealed unsafe class ContentCodingTests
         var random = new Random(3_1_1);
         var blocks = new List<(string Name, byte[] Good, byte[] Bad)>();
 
-        // weights that an FSE table codes, in two states that take turns: 2, 1, 1, and 17 where 1 is meant, which has the same low four bits
+        // weights that an FSE table codes, in two states that take turns, the last ones first
+        static byte[] Coded(short[] counts, int[] weights)
+        {
+            var table = new FseTable(counts, 5);
+            uint[] states = new uint[2];
+            (states[(weights.Length - 1) & 1], states[weights.Length & 1]) = (table.Init(weights[^1]), table.Init(weights[^2]));
+            var bits = new BitWriter();
+            for (int i = weights.Length - 3; i >= 0; i--)
+            {
+                table.Encode(bits, ref states[i & 1], weights[i]);
+            }
+
+            bits.Add(states[1], 5);
+            bits.Add(states[0], 5);
+            byte[] coded = [.. Description(counts, 5), .. bits.Close()];
+            return [(byte)coded.Length, .. coded];
+        }
+
+        // 2, 1, 1, and 17 where 1 is meant, which has the same low four bits
         byte[] Weights(int odd)
         {
             short[] counts = new short[Math.Max(odd, 2) + 1];
             counts[1] = (short)(odd == 1 ? 21 : 11);
             counts[2] = 11;
             counts[odd] = (short)(odd == 1 ? 21 : 10);
-            var table = new FseTable(counts, 5);
-            int[] weights = [2, 1, odd];
-            uint second = table.Init(weights[1]), first = table.Init(weights[2]);
-            var bits = new BitWriter();
-            table.Encode(bits, ref first, weights[0]);
-            bits.Add(second, 5);
-            bits.Add(first, 5);
-            byte[] coded = [.. Description(counts, 5), .. bits.Close()];
-            return [(byte)coded.Length, .. coded];
+            return Coded(counts, [2, 1, odd]);
         }
 
         static HuffmanCode Tree(params int[] weights) => FromWeights([.. weights, .. new int[256 - weights.Length]]);
@@ -839,6 +850,14 @@ public sealed unsafe class ContentCodingTests
         HuffmanCode four = Tree(2, 1, 1, 3);
         byte[] drawn = [.. Enumerable.Range(0, 50).Select(_ => (byte)random.Next(4))];
         blocks.Add(("a weight of 17", [.. Literals(Weights(1), four, drawn), .. Sequences([])], [.. Literals(Weights(17), four, drawn), .. Sequences([])]));
+
+        // the weights of all 256 literals but the last one, whose own is what is missing, and 145 more: of literals that there are not
+        int[] all = [.. Enumerable.Repeat(1, 126), .. Enumerable.Repeat(2, 129)];
+        random.Shuffle(all);
+        byte[] some = new byte[60];
+        random.NextBytes(some);
+        blocks.Add(("400 weights", [.. Literals(Coded([0, 16, 16], all), Tree([.. all, 8]), some), .. Sequences([])],
+                    [.. Literals(Coded([0, 16, 16], [.. all, .. all[..145]]), Tree([.. all, 8]), some), .. Sequences([])]));
 
         // as they are, an odd number of them, with codes of 12 bits, which the reference takes, and of 13
         HuffmanCode Long(int most) => Tree([.. Enumerable.Range(0, most).Select(i => most - i), 1]);
@@ -1113,7 +1132,7 @@ public sealed unsafe class ContentCodingTests
         byte[] noise = new byte[100_000];
         new Random(400).NextBytes(noise);
         byte[] large = [.. Sample(400_000), .. noise, .. Sample(900_000)];
-        foreach ((uint coding, byte[] body, string name) in Bodies(large))
+        foreach ((uint coding, byte[] body, string name) in Bodies(large).Append((Coding.Br, BrotliTests.Encode(large, 5, 17), "br, a window of 128 KiB")))
         {
             CodingEnd end = CodingDecoder.Decode(coding, body, _ => 16_384, 16_384);
             Assert.True(end.Answer == Coding.Done && large.AsSpan().SequenceEqual(end.Content), name);
@@ -1532,6 +1551,56 @@ public sealed unsafe class ContentCodingTests
     }
 
     /// <summary>
+    /// Distances whose codes have ten bits, the first seven of them the same: where the input ends behind those, the bit that is missing reads as 0
+    /// and leads to a second table all the same, and the decoder has to see that not all of the code is there. Cut at each of its octets, a block
+    /// of such matches waits there, gives what came before, as zlib does, and goes on.
+    /// </summary>
+    [Fact]
+    public void WaitsForAWholeDistance()
+    {
+        Platform.RequireLinuxX64();
+        var random = new Random(10);
+        int[] lengths = new int[258];
+        (lengths['a'], lengths['b'], lengths[256], lengths[257]) = (2, 2, 2, 2);
+        int[] distanceLengths = [1, 2, 3, 4, 5, 6, 7, .. Enumerable.Repeat(10, 8)];
+        var craft = new DeflateCraft();
+        craft.Dynamic(true, lengths, distanceLengths);
+        (uint, int)[] literals = DeflateCraft.Canonical(lengths);
+        (uint, int)[] distances = DeflateCraft.Canonical(distanceLengths);
+        var list = new List<byte>();
+        for (int i = 0; i < 1_000; i++)
+        {
+            if (i < 200 || random.Next(4) == 0)
+            {
+                byte letter = (byte)random.Next('a', 'c');
+                craft.Code(literals[letter]);
+                list.Add(letter);
+                continue;
+            }
+
+            int distance = random.Next(13, 193);                            // (the symbols 7 to 14)
+            craft.Match(literals, distances, 3, distance);
+            for (int k = 0; k < 3; k++)
+            {
+                list.Add(list[^distance]);
+            }
+        }
+
+        byte[] deflate = craft.Code(literals[256]).ToArray();
+        byte[] content = [.. list];
+        Assert.Equal(content, Inflated(deflate));
+        byte[] body = Wrapped(deflate, content);
+        for (int cut = 1; cut < deflate.Length; cut++)
+        {
+            byte[] there = Inflated(deflate[..cut]);
+            CodingEnd end = CodingDecoder.Decode(Coding.Gzip, body[..(10 + cut)]);
+            Assert.True(end.Answer == Coding.Input && there.AsSpan().SequenceEqual(end.Content), $"{cut} octets: {end.Answer}, {end.Content.Length} octets of {there.Length}");
+            end = CodingDecoder.Decode(Coding.Gzip, body, at => at < 10 + cut ? 10 + cut - at : int.MaxValue);
+            Assert.True(end.Answer == Coding.Done && content.AsSpan().SequenceEqual(end.Content), $"cut at {cut}: {end.Answer}");
+        }
+    }
+
+    /// <summary>
     /// A dynamic block's header that breaks one rule and has no other fault, so that a decoder without the rule would take the block whole: each is
     /// refused at once, before anything of the block is given out, as zlib refuses it (RFC 1951 3.2.3, 3.2.7: the reserved type of a block, a
     /// block that could not end, and codes that are not whole or too many - also where nothing of the block uses them).
@@ -1916,7 +1985,8 @@ public sealed unsafe class ContentCodingTests
     /// <summary>
     /// Brotli's longest commands: 33, 38 and 48 extra bits for their two lengths (5), more than the loops read at once, by codes of 11 and
     /// 12 bits, which only a second table tells. Between them are short ones, so that a loop meets them; the literals have one code,
-    /// or one for each context; and .NET's decoder says what comes out.
+    /// or one for each context; the commands come in one block, or in blocks of 49 to 64 whose two types have other codes, so that one command
+    /// too many or too few in a block shows; and .NET's decoder says what comes out.
     /// </summary>
     [Fact]
     public void TakesBrotlisLongestCommands()
@@ -1924,16 +1994,20 @@ public sealed unsafe class ContentCodingTests
         Platform.RequireLinuxX64();
         int[] few = [8, 136, 32, 9, 16, 137, 144, 24, 40, 17];              // 1 to 5 literals and a copy of 2 or 3 octets
         int[] many = [640 + (3 << 3) + 7, 640 + (6 << 3) + 7, 703];         // 578, 6,210 and 22,594 literals, and copies of 2,118: at the least
-        int[] lengths = new int[704];
+        int[][] lengths = [new int[704], new int[704]];
         for (int i = 0; i < few.Length; i++)
         {
-            lengths[few[i]] = 1 + i;
+            (lengths[0][few[i]], lengths[1][few[i]]) = (1 + i, few.Length - i);
         }
 
-        (lengths[many[0]], lengths[many[1]], lengths[many[2]]) = (11, 12, 12);
-        for (int trees = 1; trees <= 2; trees++)
+        for (int type = 0; type < 2; type++)
         {
-            var random = new Random(trees);
+            (lengths[type][many[0]], lengths[type][many[1]], lengths[type][many[2]]) = (11, 12, 12);
+        }
+
+        foreach ((int trees, int types) in new[] { (1, 1), (2, 1), (1, 2), (2, 2) })
+        {
+            var random = new Random(trees + (2 * types));
             var commands = new List<(int Symbol, int Insert, int Copy)> { (32, 0, 0) };     // (4 literals first: the last distance is 4)
             for (int i = 0; i < 400; i++)
             {
@@ -1944,7 +2018,23 @@ public sealed unsafe class ContentCodingTests
             }
 
             int length = commands.Sum(one => BrotliCraft.Command(one.Symbol).Insert + one.Insert + BrotliCraft.Command(one.Symbol).Copy + one.Copy);
-            BrotliCraft craft = new BrotliCraft(16).Meta(length).Number(1).Number(1).Number(1).Add(0, 6).Add(0, 2).Number(trees);
+            BrotliCraft craft = new BrotliCraft(16).Meta(length).Number(1).Number(types);
+            int left = int.MaxValue;
+            void Count()
+            {
+                int extra = random.Next(16);
+                craft.Add(extra, 4);
+                left = 49 + extra;
+            }
+
+            if (types == 2)
+            {
+                craft.Simple(4, 1);                                         // (always the other type; and the count's code 8, with 4 extra bits)
+                craft.Simple(26, 8);
+                Count();
+            }
+
+            craft.Number(1).Add(0, 6).Add(0, 2).Number(trees);
             if (trees == 2)
             {
                 craft.Add(0, 1);                                            // (no runs of zeros)
@@ -1963,12 +2053,20 @@ public sealed unsafe class ContentCodingTests
                 craft.Simple(256, 'a' + (2 * i), 'b' + (2 * i));
             }
 
-            (int, int)[] codes = craft.Complex(lengths);
+            (int, int)[][] codes = [.. lengths[..types].Select(craft.Complex)];
             craft.Simple(64, 0);                                            // (every distance is the last one)
+            int now = 0;
             foreach ((int symbol, int insertExtra, int copyExtra) in commands)
             {
+                if (left-- == 0)
+                {
+                    Count();
+                    left--;
+                    now ^= 1;
+                }
+
                 (int insert, int insertBits, _, int copyBits) = BrotliCraft.Command(symbol);
-                craft.Symbol(codes[symbol]).Add(insertExtra, insertBits).Add(copyExtra, copyBits);
+                craft.Symbol(codes[now][symbol]).Add(insertExtra, insertBits).Add(copyExtra, copyBits);
                 for (int i = 0; i < insert + insertExtra; i++)
                 {
                     craft.Add(random.Next(2), 1);
@@ -1977,14 +2075,264 @@ public sealed unsafe class ContentCodingTests
 
             byte[] body = craft.ToArray();
             byte[]? content = BrotliTests.Reference(body, length + 1);
-            Assert.True(content?.Length == length, $"{trees} codes: the reference gives {content?.Length} of {length} octets");
+            Assert.True(content?.Length == length, $"{trees} codes, {types} types: the reference gives {content?.Length} of {length} octets");
             foreach ((int piece, int room, bool moving) in new[] { (int.MaxValue, 1 << 20, false), (1, 1 << 16, false), (3_000, 5_000, true) })
             {
                 CodingEnd end = CodingDecoder.Decode(Coding.Br, body, _ => piece, room, moving: moving);
                 int same = content.AsSpan().CommonPrefixLength(end.Content);
-                Assert.True(end.Answer == Coding.Done && same == length && end.Content.Length == length, $"{trees} codes by {piece} into {room}: {end.Answer}, {same} of {end.Content.Length} octets right");
+                Assert.True(end.Answer == Coding.Done && same == length && end.Content.Length == length, $"{trees} codes, {types} types by {piece} into {room}: {end.Answer}, {same} of {end.Content.Length} octets right");
             }
         }
+    }
+
+    /// <summary>
+    /// Brotli streams that break one rule and have no other fault, so that a decoder without the rule would take them whole: each is refused before
+    /// anything is given out, by .NET's decoder too, and beside each stands its twin that keeps the rule (RFC 7932 9.2: no more nibbles
+    /// than a length needs; 7.3: a run of zeros that ends with its map; 3.4: a simple code's symbols, of the alphabet and each once; 3.5: a repeat that
+    /// ends with the alphabet).
+    /// </summary>
+    [Fact]
+    public void RefusesBrotlisFaultsByEachRuleAlone()
+    {
+        Platform.RequireLinuxX64();
+        var streams = new List<(string Name, byte[] Good, byte[] Bad)>();
+
+        // a stored meta-block of 13 octets whose length has 4 nibbles, 5 or 6
+        byte[] octets = "thirteen_long"u8.ToArray();
+        byte[] Stored(int nibbles)
+        {
+            BrotliCraft craft = new BrotliCraft(16).Add(0, 1).Add(nibbles - 4, 2).Add(octets.Length - 1, 4 * nibbles).Add(1, 1).Add(0, -(1 + 1 + 2 + (4 * nibbles) + 1) & 7);
+            foreach (byte octet in octets)
+            {
+                craft.Add(octet, 8);
+            }
+
+            return craft.Empty().ToArray();
+        }
+
+        streams.Add(("a length of 5 nibbles", Stored(4), Stored(5)));
+        streams.Add(("a length of 6 nibbles", Stored(4), Stored(6)));
+
+        // "baaa" by two literal codes of one symbol each, which a map of 64 contexts chooses: 1 for the first context (or two), then 63 zeros
+        byte[] Mapped(int ones)
+        {
+            BrotliCraft craft = new BrotliCraft(16).Meta(4).Number(1).Number(1).Number(1).Add(0, 6).Add(0, 2).Number(2).Add(1, 1).Add(5 - 1, 4);
+            (int, int)[] codes = craft.Simple(7, 5, 6);                     // (RLEMAX 5: symbol 5 is 32 to 63 zeros, and 6 the value 1)
+            for (int i = 0; i < ones; i++)
+            {
+                craft.Symbol(codes[6]);
+            }
+
+            craft.Symbol(codes[5]).Add(31, 5).Add(0, 1).Number(1);
+            craft.Simple(256, 'a');
+            craft.Simple(256, 'b');
+            craft.Simple(704, 4 << 3);
+            craft.Simple(64, 0);
+            return craft.ToArray();
+        }
+
+        streams.Add(("a run of zeros past the map's end", Mapped(1), Mapped(2)));
+
+        // ten literals of a code that is given bit by bit, and a command code of two symbols, the second of which nobody uses
+        byte[] Coded(Action<BrotliCraft> literals, int bits, int other = 703)
+        {
+            BrotliCraft craft = new BrotliCraft(16).Meta(10).Number(1).Number(1).Number(1).Add(0, 6).Add(0, 2).Number(1).Number(1);
+            literals(craft);
+            craft.Add(1, 2).Add(1, 2).Add(256, 10).Add(other, 10);          // (256: an insert of 10 and two extra bits, a copy that never comes)
+            craft.Simple(64, 0);
+            craft.Add(0, 1).Add(0, 2);
+            for (int i = 0; i < 10; i++)
+            {
+                craft.Add(i % 3 == 0 ? 0 : (1 << bits) - 1, bits);
+            }
+
+            return craft.ToArray();
+        }
+
+        static Action<BrotliCraft> Named(params int[] symbols) => craft =>
+        {
+            craft.Add(1, 2).Add(symbols.Length - 1, 2);
+            foreach (int symbol in symbols)
+            {
+                craft.Add(symbol, 8);
+            }
+
+            craft.Add(0, symbols.Length == 4 ? 1 : 0);
+        };
+        streams.Add(("a symbol past the alphabet", Coded(Named('a', 'b'), 1), Coded(Named('a', 'b'), 1, 704)));
+        streams.Add(("the last of ten bits, past the alphabet", Coded(Named('a', 'b'), 1), Coded(Named('a', 'b'), 1, 1_023)));
+        streams.Add(("a symbol named twice, of two", Coded(Named('a', 'b'), 1), Coded(Named('b', 'b'), 1)));
+        streams.Add(("a symbol named twice, of four", Coded(Named('a', 'b', 'c', 'd'), 2), Coded(Named('a', 'b', 'c', 'a'), 2)));
+
+        // four literals of two bits at the alphabet's end: zeros (17, three times: 252 of them or 253), a length of 2, and that three times more (16)
+        static Action<BrotliCraft> Repeated(int zeros) => craft =>
+        {
+            craft.Add(0, 2).Add(0, 2).Add(3, 3).Add(0, 2).Add(0, 2).Add(0, 2).Add(0, 2).Add(7, 4).Add(0, 2).Add(3, 3);      // 2 and 16 with two bits, 17 with one
+            craft.Symbol((0, 1)).Add(2, 3).Symbol((0, 1)).Add(6, 3).Symbol((0, 1)).Add(zeros - 251, 3).Symbol((2, 2)).Symbol((3, 2)).Add(0, 2);
+        };
+        streams.Add(("a repeat past the alphabet", Coded(Repeated(252), 2), Coded(Repeated(253), 2)));
+
+        // the same with a length of 3 in the place of 2: a repeat that ends with the alphabet, and a code that is not whole there
+        static void Short(BrotliCraft craft)
+        {
+            craft.Add(0, 2).Add(0, 2).Add(0, 2).Add(3, 3).Add(0, 2).Add(0, 2).Add(0, 2).Add(7, 4).Add(0, 2).Add(3, 3);      // 3 and 16 with two bits, 17 with one
+            craft.Symbol((0, 1)).Add(2, 3).Symbol((0, 1)).Add(6, 3).Symbol((0, 1)).Add(1, 3).Symbol((2, 2)).Symbol((3, 2)).Add(0, 2);
+        }
+
+        streams.Add(("a code that a repeat leaves short", Coded(Repeated(252), 2), Coded(Short, 2)));
+        foreach ((string name, byte[] good, byte[] bad) in streams)
+        {
+            byte[]? content = BrotliTests.Reference(good);
+            Assert.True(content is { Length: > 0 }, $"the reference refuses the twin of {name}");
+            Assert.True(BrotliTests.Reference(bad) == null, $"the reference takes {name}");
+            foreach (int piece in new[] { int.MaxValue, 1, 7 })
+            {
+                CodingEnd end = CodingDecoder.Decode(Coding.Br, good, _ => piece);
+                Assert.True(end.Answer == Coding.Done && content.AsSpan().SequenceEqual(end.Content), $"not {name}, by {piece}: {end.Answer}");
+                end = CodingDecoder.Decode(Coding.Br, bad, _ => piece);
+                Assert.True(end.Answer == Coding.BadData && end.Content.Length == 0, $"{name}, by {piece}: {end.Answer} after {end.Content.Length}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// A simple code's symbols come in any order (RFC 7932 3.4), and those whose codes have one length are sorted: every order of two, three and four
+    /// symbols, in both shapes that four can have, gives the literals that .NET's decoder reads.
+    /// </summary>
+    [Fact]
+    public void SortsASimpleCodesSymbols()
+    {
+        Platform.RequireLinuxX64();
+        const int Length = 190;
+        var random = new Random(3_4);
+        int[] four = ['q', 'a', 'z', 'c'];
+        for (int order = 0; order < 4 * 4 * 4 * 4; order++)
+        {
+            int[] places = [order & 3, (order >> 2) & 3, (order >> 4) & 3, order >> 6];
+            for (int count = 2; count <= 4; count++)
+            {
+                if (places[..count].Distinct().Count() < count || (count < 4 && places[count..].Any(place => place != 0)))
+                {
+                    continue;                                               // (no order, or one that is there already)
+                }
+
+                for (int shape = 0; shape < (count == 4 ? 2 : 1); shape++)
+                {
+                    BrotliCraft craft = new BrotliCraft(16).Meta(Length).Number(1).Number(1).Number(1).Add(0, 6).Add(0, 2).Number(1).Number(1).Add(1, 2).Add(count - 1, 2);
+                    foreach (int place in places[..count])
+                    {
+                        craft.Add(four[place], 8);
+                    }
+
+                    craft.Add(shape, count == 4 ? 1 : 0);
+                    const int Command = 448;                                // (an insert of 130 to 193: 6 extra bits)
+                    craft.Simple(704, Command);
+                    craft.Simple(64, 0);
+                    (int insert, int insertBits, _, _) = BrotliCraft.Command(Command);
+                    int[] lengths = count == 2 ? [1, 1] : count == 3 ? [1, 2, 2] : shape == 0 ? [2, 2, 2, 2] : [1, 2, 3, 3];
+                    craft.Add(Length - insert, insertBits);
+                    for (int i = 0; i < Length; i++)
+                    {
+                        // a code's bits, whatever symbol has it: as many ones as go before the last bit of a longer one, or two drawn bits
+                        int one = random.Next(count);
+                        _ = lengths[0] == 2 ? craft.Add(one, 2) : craft.Add((1 << one) - 1, lengths[one]);
+                    }
+
+                    byte[] body = craft.ToArray();
+                    byte[]? content = BrotliTests.Reference(body);
+                    Assert.True(content?.Length == Length, $"order {order} of {count}, shape {shape}: the reference gives {content?.Length}");
+                    CodingEnd end = CodingDecoder.Decode(Coding.Br, body);
+                    Assert.True(end.Answer == Coding.Done && content.AsSpan().SequenceEqual(end.Content), $"order {order} of {count}, shape {shape}: {end.Answer}");
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// A word of br's dictionary is the only thing that may go past the end of the window, and what of it does has to come along: when the window goes
+    /// on at its start, and when the decoder is carried to another block. So here is a stream of 160,000 commands, half of them words and half
+    /// copies of the last four octets, which goes round the window some twenty times, in rooms that let a call end at any of its places.
+    /// </summary>
+    [Fact]
+    public void TakesWordsAcrossTheWindowsEnd()
+    {
+        Platform.RequireLinuxX64();
+        const int Commands = 160_000;
+        var random = new Random(7_932);
+        byte[] start = Sample(2_000);
+        const int Word = 128 + 5;                                           // a word of 7 octets, by a distance of 2,045 to 3,068: past the window's 1,008;
+        const int Behind = 128 + (1 << 3) + 5;                              //  the same behind a literal;
+        const int Copy = 7;                                                 //  9 octets from the last distance, which stays 4
+        int[] drawn = [.. Enumerable.Range(0, Commands).Select(_ => random.Next(8) switch { < 4 => Copy, 4 => Behind, _ => Word })];
+        int length = drawn.Sum(one => one switch { Copy => 9, Behind => 8, _ => 7 });
+        BrotliCraft craft = new BrotliCraft(10).Stored(start).Meta(length).Number(1).Number(1).Number(1).Add(0, 6).Add(0, 2).Number(1).Number(1);
+        (int, int)[] literals = craft.Simple(256, 'x', 'y');
+        (int, int)[] codes = craft.Simple(704, Word, Copy, Behind);
+        craft.Simple(64, 34);                                               // (ten extra bits, which name the word)
+        foreach (int one in drawn)
+        {
+            craft.Symbol(codes[one]);
+            _ = one == Behind ? craft.Symbol(literals[random.Next(2) == 0 ? 'x' : 'y']) : craft;
+            _ = one == Copy ? craft : craft.Add(random.Next(1_000), 10);
+        }
+
+        byte[] body = craft.ToArray();
+        byte[]? content = BrotliTests.Reference(body);
+        Assert.NotNull(content);
+        Assert.Equal(start.Length + length, content.Length);
+        for (int i = 0; i < 8; i++)
+        {
+            CodingEnd end = CodingDecoder.Decode(Coding.Br, body, _ => random.Next(1, 20_000), random.Next(500, 9_000), moving: i % 2 == 0);
+            int same = content.AsSpan().CommonPrefixLength(end.Content);
+            Assert.True(end.Answer == Coding.Done && same == content.Length && same == end.Content.Length, $"run {i}: {end.Answer}, {same} of {end.Content.Length} octets right");
+        }
+    }
+
+    /// <summary>
+    /// All 121 ways to change a word of the dictionary (RFC 7932 8), on words of 4 to 9 octets, and the numbers behind them, which mean nothing: a word and a
+    /// literal in a meta-block of every length that they could have, and with those numbers of every length to 400, in case something is made of them. Where .NET's decoder takes it, this one gives the same; also where a change
+    /// takes more octets off a word than it has, so that nothing is left of it.
+    /// </summary>
+    [Fact]
+    public void ChangesWordsAsTheReferenceDoes()
+    {
+        Platform.RequireLinuxX64();
+        int[] indexBits = [10, 10, 11, 11, 10, 10];
+        int taken = 0;
+        for (int word = 4; word <= 9; word++)
+        {
+            for (int change = 0; change < 124; change++)
+            {
+                long distance = ((long)change << indexBits[word - 4]) | (uint)(17 * change % 1_000);
+                int code = 0;
+                while (distance >= ((2L + ((code + 1) & 1)) << (1 + ((code + 1) >> 1))) - 4)
+                {
+                    code++;
+                }
+
+                int bits = 1 + (code >> 1);
+                int found = 0;
+                for (int length = 1; length <= (change < 121 ? word + 26 : 400); length++)
+                {
+                    BrotliCraft craft = new BrotliCraft(16).Meta(length).Number(1).Number(1).Number(1).Add(0, 6).Add(0, 2).Number(1).Number(1);
+                    craft.Simple(256, '!');
+                    (int, int)[] commands = craft.Simple(704, 128 + word - 2, 128 + (1 << 3));
+                    craft.Simple(64, 16 + code);
+                    craft.Symbol(commands[128 + word - 2]).Add((int)(distance - (((2L + (code & 1)) << bits) - 4)), bits).Symbol(commands[128 + (1 << 3)]);
+                    byte[] body = craft.ToArray();
+                    byte[]? content = BrotliTests.Reference(body, 500);
+                    CodingEnd end = CodingDecoder.Decode(Coding.Br, body, room: 500);
+                    bool whole = end.Answer == Coding.Done && end.Used == body.Length;
+                    Assert.True(content == null ? !whole : whole && content.AsSpan().SequenceEqual(end.Content), $"change {change} of a word of {word} in {length} octets: {end.Answer}, the reference gives {content?.Length}");
+                    found += content == null ? 0 : 1;
+                }
+
+                Assert.True(change < 121 || found == 0, $"change {change} of a word of {word}: taken, and there is no such one");
+                taken += Math.Min(found, 1);
+            }
+        }
+
+        Assert.Equal(6 * 121, taken);
     }
 
     /// <summary>What a Brotli stream may not have and the one-shot decoder's tests do not try: a simple code that names a symbol twice;
@@ -2020,10 +2368,10 @@ public sealed unsafe class ContentCodingTests
     public void GivesTheTablesWhatTheWindowHasTooMuch()
     {
         Platform.RequireLinuxX64();
-        static BrotliCraft Codes(BrotliCraft craft, int trees, int length)
+        static BrotliCraft Codes(BrotliCraft craft, int trees, int length, bool last = true)
         {
             // so many literal codes of 256 octets with lengths of 2, 9 and 10 bits; one command, all literals, and one distance
-            craft.Meta(length).Number(1).Number(1).Number(1).Add(0, 2).Add(0, 4).Add(0, 2);
+            craft.Meta(length, last).Number(1).Number(1).Number(1).Add(0, 2).Add(0, 4).Add(0, 2);
             craft.Number(trees).Add(0, 1).Simple(256, 0);
             craft.Add(0, 1).Number(1);
             int[] lengths = [.. Enumerable.Range(0, 256).Select(i => i switch { 0 => 1, 1 => 2, < 4 => 9, _ => 10 })];
@@ -2068,6 +2416,29 @@ public sealed unsafe class ContentCodingTests
             Assert.True(less.Answer == Coding.Room && less.Wanted > Little, $"{less.Answer}, {less.Wanted} wanted");
             less = CodingDecoder.Decode(Coding.Br, body, _ => 1_000, 5_000, first: Little);
             Assert.True(less.Answer == Coding.Done && expected.AsSpan().SequenceEqual(less.Content));
+        }
+
+        // a window that has gone round has nothing to give: all of it may still be reached, as a copy from 65,520 octets back shows. (After 800,000
+        // octets a ring of 66,048 and one of 131,552, which this window has where there is room, both stand a little behind their start.)
+        byte[] noise = new byte[800_000];
+        new Random(6).NextBytes(noise);
+        var far = new BrotliCraft(16);
+        for (int at = 0; at < noise.Length; at += 50_000)
+        {
+            far.Stored(noise.AsSpan(at, 50_000));
+        }
+
+        Codes(far, 200, 3_000, last: false).Meta(9).Number(1).Number(1).Number(1).Add(0, 6).Add(0, 2).Number(1).Number(1);
+        far.Simple(256, 0);
+        far.Simple(704, 128 + 7);
+        far.Simple(64, 43);
+        byte[] round = far.Add(16_371, 14).ToArray();
+        byte[] all = [.. noise, .. content, .. noise.AsSpan(noise.Length + 3_000 - 65_520, 9)];
+        Assert.Equal(all, BrotliTests.Reference(round));
+        foreach (long begun in new[] { 0, 600_000, 700_000, 800_000, 1_100_000 })
+        {
+            CodingEnd end = CodingDecoder.Decode(Coding.Br, round, _ => 10_000, 50_000, first: begun);
+            Assert.True(end.Answer == Coding.Done && all.AsSpan().SequenceEqual(end.Content), $"round a window in a block of {begun}: {end.Answer}, the first {all.AsSpan().CommonPrefixLength(end.Content)} of {all.Length} octets right");
         }
     }
 

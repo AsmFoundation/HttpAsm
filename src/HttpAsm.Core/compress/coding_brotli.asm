@@ -963,7 +963,7 @@ ha_coding_brotli:
     mov     rcx, r9
     sub     rcx, rax
     shr     ecx, 3                          ; so many distances can be kept before the array begins anew
-    cmp     ecx, 8
+    cmp     ecx, 8                          ; (with none left the loop would take nothing, and .distance_put begin it anew)
     jae     .ring_has_room
     call    .ring_anew
     mov     ecx, CDB_RING
@@ -1615,7 +1615,8 @@ align 32
     jz      .bad_header                     ; more nibbles than it needs
 .meta_length_good:
     inc     r9d                             ; MLEN
-    ; the window has to hold what a distance reaches, or all of the stream up to this meta-block's end
+    ; the window has to hold what a distance reaches, or all of the stream up to this meta-block's end. (One octet more would do:
+    ; it would stand at the window's start alone, where nothing is reached any more but what it is copied from)
     mov     ecx, [r13 + cdb.reach]
     add     ecx, CDB_BEHIND
     mov     rsi, [r13 + cd.window_size]

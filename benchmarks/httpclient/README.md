@@ -131,6 +131,9 @@ See the dated reports in `benchmarks/results/`; the findings are recorded in doc
 What the content codings' stage costs (C5) is `2026-12-25-0141`: an answer that is not coded and one that is, in each coding, by the handler's own rule and by the option, and the rival sizes of its buffers and of the
 decoders it keeps. It was counted (`COUNT=on`) beside others' work: read its instructions, not its times.
 
+What proxies cost (C5) is `2026-12-25-0406`: a request without one, one that an HTTP proxy reads, one in a kept tunnel, and a connection a request over https, directly, by CONNECT through squid and in SOCKS 5
+through microsocks. Counted likewise. `PROXY=http://127.0.0.1:3128 PROXY_NAME=squid` sends every kind's requests through a proxy that runs already.
+
 C4g's reports of 2026-12-23 are several runs each, one file a question, each with what its kinds' labels were and what else its machine
 did: the runs of record on a quiet virtual machine (`-1646`: HTTP/3 on one core and on four, HTTP/2, HTTP/1.1) and on a busy host (`-1843`), and the
 rivals behind them - how a client's worker is scheduled (`-1449`, `-1626`), a pacer that keeps what a late wake earned (`-1552`), a server's

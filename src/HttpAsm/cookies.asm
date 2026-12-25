@@ -731,6 +731,8 @@ ck_put:
     mov     rdi, [r13 + co.newer]
     mov     [r15 + co.older], rsi
     mov     [r15 + co.newer], rdi
+    ; (The first store alone needs no word to the readers: the new block is whole, and whoever follows the pointer has one state or the other.
+    ; What comes behind it does, up to the old block, whose octets are another cookie's soon.)
     CK_CHANGE rbx
     mov     [rdx], r15
     test    rcx, rcx

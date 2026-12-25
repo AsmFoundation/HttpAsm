@@ -2,7 +2,7 @@
 
 Each document HttpAsm implements is pinned by its SHA-256, and every MUST, SHOULD and MAY in its text, with each grammar block, is a row of the requirement registry. A row is proven by a test that names it, deferred by a rule that gives its reason, or open. These pages are written by `specs/pages.cs` from the registry, the tests' names and the deferral rules, and change only when those do.
 
-**In all:** 103 documents, 5,678 rows: 3,284 proven, 2,286 deferred, 108 open. 13 documents give no rows: test data proves them.
+**In all:** 103 documents, 5,678 rows: 3,285 proven, 2,285 deferred, 108 open. 13 documents give no rows: test data proves them.
 
 ## Milestone 1: HTTP/1.1 and HTTP/2
 
@@ -128,13 +128,13 @@ Each document HttpAsm implements is pinned by its SHA-256, and every MUST, SHOUL
 | [RFC 7616](rfc7616.md) | HTTP Digest Access Authentication | 74 | 38 | 36 | 0 |
 | [RFC 7617](rfc7617.md) | The 'Basic' HTTP Authentication Scheme | 10 | 8 | 2 | 0 |
 | [RFC 1321](rfc1321.md) | The MD5 Message-Digest Algorithm | 0 | 0 | 0 | 0 |
-| [RFC 4559](rfc4559.md) | SPNEGO-based Kerberos and NTLM HTTP Authentication in Microsoft Windows | 1 | 0 | 1 | 0 |
+| [RFC 4559](rfc4559.md) | SPNEGO-based Kerberos and NTLM HTTP Authentication in Microsoft Windows | 1 | 1 | 0 | 0 |
 | [RFC 1928](rfc1928.md) | SOCKS Protocol Version 5 | 18 | 3 | 15 | 0 |
 | [RFC 1929](rfc1929.md) | Username/Password Authentication for SOCKS V5 | 1 | 0 | 1 | 0 |
 | [RFC 1952](rfc1952.md) | GZIP file format specification version 4.3 | 0 | 0 | 0 | 0 |
 | [RFC 9659](rfc9659.md) | Window Sizing for Zstandard Content Encoding | 2 | 1 | 1 | 0 |
 | [RFC 3986](rfc3986.md) | Uniform Resource Identifier (URI): Generic Syntax | 0 | 0 | 0 | 0 |
-| **All** | | **169** | **84** | **85** | **0** |
+| **All** | | **169** | **85** | **84** | **0** |
 
 ## Not taken by a milestone yet
 

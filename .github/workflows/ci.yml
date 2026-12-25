@@ -92,6 +92,9 @@
 #      (their own QUIC stacks, each verifying the chain through an NSS database trusting the
 #      test CA: libnss3-tools' certutil) and curl 8.23.0 on ngtcp2 and nghttp3 over OpenSSL
 #      3.5.9 (tests/interop/curl/build.sh from tests/tools.sh's pins, its work dir cached).
+#      (M5's client, C5) And tests/interop/proxies/run.sh: HttpClient over HttpAsmHandler through
+#      squid, tinyproxy, microsocks and OpenSSH's ssh -D, .NET's own handler beside it, whose
+#      failures are printed and fail nothing.
 #   4. tests/coverage/run.sh: the Coverage build (every block and branch edge marked by
 #      tests/coverage/instrument.cs), the same runs as step 3 against it, the report, and the
 #      gate: every marker of libhttpasm.so runs under the tests or is listed, with its reason,
@@ -315,8 +318,13 @@ jobs:
         # nghttp2-server's nghttpd, one of the HTTP/2 servers httpasm-upget - the upstream client - is run against; (C4g)
         # libmsquic, .NET's QUIC, from Microsoft's own repository, which the runner's image has; (C5) apache2, lighttpd and
         # squid, whose Digest judges ours (their services, where the ports are free, stay as they are: the cases run their own), and squid,
-        # tinyproxy and microsocks, the proxies that httpasm-upget goes through (OpenSSH, the fourth, is in the image)
-        run: sudo apt-get update -q && sudo apt-get install -y -q gnutls-bin nginx h2o ninja-build nghttp2-client nghttp2-server libnss3-tools libmsquic apache2 lighttpd squid tinyproxy microsocks
+        # tinyproxy and microsocks, the proxies that httpasm-upget and HttpClient go through (OpenSSH, the fourth, is in the image); winbind for its
+        # ntlm_auth, which judges NTLM and Negotiate for squid by a password of its command line and needs no winbindd (without what it recommends:
+        # that would put winbind into the machine's own logins)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gnutls-bin nginx h2o ninja-build nghttp2-client nghttp2-server libnss3-tools libmsquic apache2 lighttpd squid tinyproxy microsocks
+          sudo apt-get install -y -q --no-install-recommends winbind
 
       - name: Interop peers' builds (BoringSSL's bssl, rustls's examples, Playwright's browsers), cached by their pins
         # tests/interop/run.sh builds each only when its output is missing; the cache keeps them,
@@ -344,6 +352,13 @@ jobs:
         env:
           HTTPASM_REQUIRE_INTEROP: "1"
         run: bash tests/interop/run.sh Release
+
+      - name: Interop - HttpClient over HttpAsmHandler, and over .NET's own handler, through squid, tinyproxy, microsocks and OpenSSH's ssh -D (M5's client, C5)
+        # (HTTPASM_MANAGED_NTLM: the messages of NTLM and Negotiate are .NET's own code here, whatever mechanisms GSS-API has on the runner)
+        env:
+          HTTPASM_REQUIRE_INTEROP: "1"
+          HTTPASM_MANAGED_NTLM: "1"
+        run: bash tests/interop/proxies/run.sh
 
   # The coverage gate, in two: every test against the marked build, each part's marks on a machine of its own, and the
   # job that judges them together.

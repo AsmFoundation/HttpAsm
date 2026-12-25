@@ -4,6 +4,9 @@ HttpAsm has three compression codecs, encoders and decoders, in assembly: zlib (
 (RFC 7932) and Zstandard (RFC 8878). They exist for TLS certificate compression (RFC 8879; see
 [Certificate compression](../tls/certificate-compression.md)), and they are exported for any caller.
 
+An HTTP body comes piece by piece, and may be large: it has a decoder of its own, for gzip, deflate, br and zstd (see
+[Content codings](content-codings.md)). What follows is about the codecs that have a whole message before them.
+
 ## Their shape
 
 - **One-shot over memory the caller provides:** the whole input in, the whole output out, no window apart from the

@@ -136,6 +136,8 @@
   items:
   - name: Codecs in HttpAsm
     href: codecs/index.md
+  - name: Content codings
+    href: codecs/content-codings.md
   - name: DEFLATE and zlib
     href: codecs/deflate.md
   - name: Brotli
