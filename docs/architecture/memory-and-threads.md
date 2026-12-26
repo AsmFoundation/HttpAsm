@@ -22,6 +22,11 @@ An allocation that fails is an error the call returns (`-ENOMEM`, or the record'
 the fault-injection suite fails every allocation of a server's whole life in turn and checks each one (see
 [Faults](../proof/faults.md)).
 
+**A server's answer goes whole or not at all.** All the memory it needs is asked for before its first octet is written, so a
+handler that hears `-ENOMEM` may answer again, with less: nothing of the first try is left in the connection, which the client would
+read as a part of the second. Where there is no memory even for the server's own word, the client hears of it by the
+connection's close (HTTP/1.1) or its stream's reset (HTTP/2, HTTP/3).
+
 ## Threads
 
 | What | Which threads |

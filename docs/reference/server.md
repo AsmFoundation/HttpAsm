@@ -531,7 +531,12 @@ int httpasm_exchange_defer(httpasm_exchange *exchange);
  * after httpasm_exchange_defer from any thread; once. The fields and body are copied before it
  * returns. 0; -(HTTPASM_ERROR_RULE + the rule's HTTPASM_ERROR_*) when the status or a field is
  * refused (nothing sent: answer again); -EINVAL when already answered; -ENOMEM - apart since M3
- * step 7d: the rules alone shared errno's numbers (-12 FIELD_VALUE and ENOMEM). Footgun: a 2xx to
+ * step 7d: the rules alone shared errno's numbers (-12 FIELD_VALUE and ENOMEM) - when there is no
+ * memory for the answer: nothing of it was sent, over any version, so answer again, with less (a
+ * 503 without content, say), or return from the handler, and the server says 500. An answer given
+ * from another thread returned 0 once it was on its way to its worker; where that one finds no
+ * memory for it, the client gets a 500 (HTTP/3), its stream's reset (HTTP/2) or the connection's
+ * close, behind the answers before it (HTTP/1.1). Footgun: a 2xx to
  * CONNECT is refused (STATUS's code), because it would start a tunnel the server cannot carry
  * yet; answer CONNECT with a 4xx or 5xx (501, 405). */
 int httpasm_exchange_respond(httpasm_exchange *exchange, uint16_t status,

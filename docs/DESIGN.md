@@ -14367,3 +14367,28 @@ Of 30 mutants 29 are caught, two of them once a long answer's test asked for mor
 
 *What is left, for C6:* a long answer crosses to the worker once for each 256 KiB, and each crossing costs both sides a wake; a second buffer, lent while the reader is still at the first, would spare most of them. And an answer in chunks is copied by the kernel, by the decoder and once more into the read's buffer: decoded straight into
 that it would save a tenth at the most, by a profile on the lab's Xeon.
+
+**C5, an answer whole or not at all** (2026-12-26). The server's side, found by reading `connection.asm` afresh. An answer goes into its connection's output, 16 KiB to begin with, and where the output cannot grow the handler hears `-ENOMEM` and may answer again, with less. What the first try had written by then
+stayed, and that is worse than no answer: the client reads it as a part of the next one.
+
+- *HTTP/1.1.* The head went in before the content's room was asked for. Without that room the head stood there alone, and the next answer - the handler's second, or the 500 for one that gave up - was its content to the client. `ha_conn_respond` takes the head back now, and marks nothing before the content is in.
+- *A refusal that finds no memory itself* (`error_response`: the 500, the 400, the 413 ...) left the connection open, since only a head that was written marked its close. After a handler that said nothing the server went on to the next request, whose answer the client took for this one's. The connection closes now.
+- *HTTP/2's head.* The field block was encoded first, which moves HPACK's table, and its frame's room asked for afterwards. Without that room the client's table stayed behind the server's, and every later answer on the connection could be read with another's fields, without an error. Pushes had been right from
+  the start (`h2_promise`), and so are the client's requests (`uh2.asm`).
+- *HTTP/2's content.* Its frames were made one by one behind the HEADERS. When one found no room, the head was on its way already, and the handler's next answer followed it on the same stream.
+- *HTTP/2's control frames.* A reset, a WINDOW_UPDATE or an ACK without room for it was forgotten, and the client waited for it.
+- *A deferred answer* that its worker had no memory for closed the connection on the spot. Under io_uring the answers before it may not have left by then.
+
+Now all the memory comes first: `h2_answer_room` asks for the block's bound and for what of the content the windows let go (`h2_goes_now`), a block for the rest is made, and only then the encoder runs. Behind that nothing can fail, so an answer's frames ask for nothing any more (`h2_frame_sure`), and `h2_send_out` has no way
+to fail. The same holds when a window opens for a rest. A control frame that finds no memory ends the connection (`h2_control_frame`). HTTP/3 makes all its memory first since M4.
+
+*What it costs,* in instructions of the worker for one answer (the lab's Xeon, 32 requests at a time on one connection): over HTTP/1.1 1,385 for 13 octets, as before; over HTTP/2 3,645 where it was 3,675, for 64 KiB 3,900 where it was 4,015, and for no content at all 3,580 where it was 3,555.
+
+*The test* is a program, `tests/native/edges.c`, for no .NET test can say which allocation fails. Its server's worker loses its next large allocations when a request tells it to, and the length of one answer moves the place where the output must grow through all that follows it on the connection, five octets at a time: small answers and large ones,
+the server's own words, a 100, resets, ACKs. Its readers are strict: what a handler was told had gone is what must come, and one HPACK table decodes a whole connection. It found the deferred answer's close by itself, on its first run over io_uring. One mistake of its own is worth telling. What the last HTTP/1.1 connection had left armed met the
+worker's first HTTP/2 connections, 999 of them, for which it could not make the room it decodes in; each ended before its first answer, and the judge let that pass, for a connection may end where memory failed. A control run showed it: the old code failed later than it should have. (Those connections had got a 503 of HTTP/1.1 in answer to HTTP/2's preface. They are closed now,
+and nothing is said.)
+
+Of 40 mutants 37 are caught. Two ask for memory that is not needed, and nothing else. One marks HTTP/3's advertisement (`Alt-Svc`) as said by an answer that was taken back, which shows over HTTPS beside HTTP/3 alone.
+
+*Left:* the reverse proxy answers its client from an upstream's `done()`. Where that answer finds no memory and the 502 behind it none either, the exchange stays deferred, and nobody answers it: the client waits for as long as it cares to, and no deadline of the server's ends its connection. That is phase G's to mend, with a way to give an exchange up that needs no memory.

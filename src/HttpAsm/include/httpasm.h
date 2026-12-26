@@ -9039,7 +9039,12 @@ int httpasm_exchange_defer(httpasm_exchange *exchange);
  * after httpasm_exchange_defer from any thread; once. The fields and body are copied before it
  * returns. 0; -(HTTPASM_ERROR_RULE + the rule's HTTPASM_ERROR_*) when the status or a field is
  * refused (nothing sent: answer again); -EINVAL when already answered; -ENOMEM - apart since M3
- * step 7d: the rules alone shared errno's numbers (-12 FIELD_VALUE and ENOMEM). Footgun: a 2xx to
+ * step 7d: the rules alone shared errno's numbers (-12 FIELD_VALUE and ENOMEM) - when there is no
+ * memory for the answer: nothing of it was sent, over any version, so answer again, with less (a
+ * 503 without content, say), or return from the handler, and the server says 500. An answer given
+ * from another thread returned 0 once it was on its way to its worker; where that one finds no
+ * memory for it, the client gets a 500 (HTTP/3), its stream's reset (HTTP/2) or the connection's
+ * close, behind the answers before it (HTTP/1.1). Footgun: a 2xx to
  * CONNECT is refused (STATUS's code), because it would start a tunnel the server cannot carry
  * yet; answer CONNECT with a 4xx or 5xx (501, 405). */
 int httpasm_exchange_respond(httpasm_exchange *exchange, uint16_t status,
@@ -10958,7 +10963,8 @@ int httpasm_upstream_resume(httpasm_server *server, httpasm_upstream_stream *str
  * connection's input. (C4h; over HTTP/1.1 since C5) A read gets all that came for it in one turn of the connection, many chunks, records,
  * frames or datagrams, and next to an HTTP/2 server its room is what the server may send: lend a large buffer (a long body read in
  * 256 KiB costs a fraction of one read in 16). What came before the connection failed is such an answer too, with status 0: the
- * failure is the next read's (a fill read short of full gets the failure alone). One read at a time;
+ * failure is the next read's (a fill read short of full gets the failure alone). Octets that break HTTP/1.1's framing, a chunk
+ * without a size, are refused with whatever came in one receive with them, good chunks too. One read at a time;
  * between reads nothing is read (nor looked at, as for a pause), so the server's sending waits in TCP for a reader
  * that waits. From any thread. The buffer must stay until on_body returns. Returns 0; -EINVAL (a NULL argument,
  * capacity 0, a flag not known, or a pushed stream); -EBUSY (a read is already on its way); -ECANCELED (its worker

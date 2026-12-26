@@ -2476,8 +2476,10 @@ handle_completions:
 ;   - HTTP/2: the worker encodes and frames it on its stream (ha_h2_completion; a stream detached
 ;     meanwhile is freed and the answer dropped).
 ;   - HTTP/1.1: the serialized response goes after the output, the message leaves the input, and
-;     reading resumes. No memory for it: the connection closes outright (not a zombie: no answer
-;     is outstanding any more), since its client could never get the answer.
+;     reading resumes. No memory for it: the connection closes, since its client could never get
+;     the answer - once what its output holds is sent: answers before this one, which their
+;     handlers were told had gone. (Until 2026-12-26 it closed outright, and an answer that the
+;     socket had not taken yet, or whose SEND io_uring had not begun, was lost with it.)
 ;   Then the connection is driven (the answer goes out, and pipelined requests already read are
 ;   handled), unless the caller drives it itself: an upstream done() is followed by its drive,
 ;   so that no handler runs nested inside another's callback.
@@ -2550,12 +2552,15 @@ ha_completion_apply:
     call    ha_conn_drive                   ; the answer, and pipelined requests already here
     jmp     .out
 .append_failed:
-    ; No memory for the response: the client can never get it, so the connection closes
-    ; rather than leave it waiting (no longer deferred: closed outright, not a zombie).
+    ; No memory for the response: the client can never get it, so the connection closes behind its
+    ; output rather than leave it waiting (no longer deferred: no zombie either).
     mov     rdi, r15
     call    free wrt ..plt
+    or      dword [r13 + conn.flags], C_CLOSE_AFTER
+    test    r12d, r12d
+    jz      .out
     mov     rdi, r13
-    call    ha_conn_close
+    call    ha_conn_drive
 .out:
     pop     r15
     pop     r14
