@@ -166,8 +166,10 @@ httpasm_exchange_defer:
 ;   status or a field (nothing is sent, and the exchange may be answered again), STATUS's also
 ;   for a 2xx to CONNECT (a tunnel, not carried before M6); -EINVAL when it was already
 ;   answered, never deferred outside its handler, or sent to an upstream and not in its done()
-;   (X_UPSTREAM); -ENOMEM. The rules alone (1 to 37) were errno's numbers too until M3 step 7d:
-;   -12 was FIELD_VALUE and ENOMEM, -22 TE_UNKNOWN and EINVAL.
+;   (X_UPSTREAM); -ENOMEM - never inside a done() for an answer with neither fields nor content (M5's
+;   client, C5: .spare), which so is always left to a caller that must say something. The rules alone
+;   (1 to 37) were errno's numbers too until M3 step 7d: -12 was FIELD_VALUE and ENOMEM, -22 TE_UNKNOWN
+;   and EINVAL.
 ;   The fields and body are copied before this returns: the caller may free them.
 ; -----------------------------------------------------------------------------
 ; The frame's last 8 octets (after the response record and the Date): 1 when the answer is applied
@@ -338,7 +340,7 @@ httpasm_exchange_respond:
 
     ; Serialize into a completion: its header, the response head, the body. The head's size is
     ; not known before writing it: start with 1 KiB and double until it fits.
-    mov     r12d, 1024                      ; the room for the head (the status is in the record now)
+    mov     r12d, HA_ANSWER_HEAD            ; the room for the head (the status is in the record now)
 .allocate:
     xor     eax, eax
     cmp     dword [rsp + RESPOND_BODY], 0
@@ -346,7 +348,11 @@ httpasm_exchange_respond:
     lea     rdi, [r12 + rax + completion_size]
     call    malloc wrt ..plt
     test    rax, rax
+    jnz     .allocated
+    call    .spare                          ; (a head without the program's fields has room in the first 1 KiB: r12 is that still)
+    test    rax, rax
     jz      .no_memory
+.allocated:
     mov     r13, rax                        ; the completion (the fields are in the record)
     lea     rdi, [r13 + completion_size]
     mov     rsi, r12
@@ -407,18 +413,21 @@ httpasm_exchange_respond:
     ; once done() returned (upstream.asm). worker.cb_answered tells it so; the exchange is not
     ; read again after this, since an HTTP/2 stream's answer may free its stream.
     mov     rax, [rbx + exchange.conn]
-    mov     rax, [rax + conn.worker]
-    mov     dword [rax + worker.cb_answered], 1
+    mov     r12, [rax + conn.worker]
+    mov     dword [r12 + worker.cb_answered], 1
     mov     rdi, r13
     xor     esi, esi
     call    ha_completion_apply
+    mov     rax, r12
+    call    .release
     xor     eax, eax
     jmp     .out
 .refused:
     sub     rax, HTTPASM_ERROR_RULE         ; the writer's -rule as the rule's code, apart from errno's
     mov     r12, rax
-    mov     rdi, r13
-    call    free wrt ..plt
+    mov     rax, [rbx + exchange.conn]
+    mov     rax, [rax + conn.worker]
+    call    .release
     call    .give_back                      ; the caller may answer again, correctly
     mov     rax, r12
     jmp     .out
@@ -464,7 +473,11 @@ httpasm_exchange_respond:
 .h2_sized:
     call    malloc wrt ..plt
     test    rax, rax
+    jnz     .h2_allocated
+    call    .spare
+    test    rax, rax
     jz      .no_memory
+.h2_allocated:
     mov     [rsp + httpasm_response_size], rax      ; the completion (the date slot is unused here)
     mov     rdx, rax
     mov     rax, [rbx + exchange.conn]
@@ -620,6 +633,45 @@ httpasm_exchange_respond:
     call    .give_back
     mov     eax, -ENOMEM
     jmp     .out
+
+.spare:
+    ; (M5's client, C5) malloc had nothing. Room of the worker's own (worker.spare) for an answer that has neither fields of the
+    ; program's nor content to send, given inside an upstream's done(). Whoever is there has nobody behind it: an exchange that
+    ; it leaves unanswered is nobody's, its client waits for as long as it cares to, and no deadline of the server's ends its
+    ; connection. (Until 2026-12-26 that was the proxy, whose 502 found no more memory than the answer before it.) Such an
+    ; answer goes now, or its connection ends where the output cannot take it either (ha_completion_apply). One posted from
+    ; another thread waits in the worker's queue, beside others, so it has no such room, and its caller hears -ENOMEM.
+    ;   A local call (one return address): the frame's slots sit 8 octets higher here.
+    ;   In: rbx = the exchange, r14d = its answer's fields, rbp = the content's length. Out: rax = the room, or 0. Clobbers nothing else.
+    xor     eax, eax
+    cmp     dword [rsp + 8 + RESPOND_APPLY], 0
+    je      .no_spare
+    test    r14d, r14d
+    jnz     .no_spare
+    cmp     dword [rsp + 8 + RESPOND_BODY], 0
+    je      .spared                         ; (what a HEAD's answer declares is no content)
+    test    rbp, rbp
+    jnz     .no_spare
+.spared:
+    mov     rax, [rbx + exchange.conn]
+    mov     rax, [rax + conn.worker]
+    add     rax, worker.spare
+.no_spare:
+    ret
+
+.release:
+    ; A completion that nobody needs any more goes back to malloc; the worker's own room, which is none of malloc's, is free as
+    ; it is. A local call.
+    ;   In: r13 = the completion, rax = its worker. Clobbers the caller-saved registers.
+    add     rax, worker.spare
+    cmp     r13, rax
+    je      .released
+    mov     rdi, r13
+    sub     rsp, 8                          ; (this call's return address lies there: aligned again)
+    call    free wrt ..plt
+    add     rsp, 8
+.released:
+    ret
 
 .give_back:
     ; A refused or failed answer gives the exchange back as it was: deferred, or inside its

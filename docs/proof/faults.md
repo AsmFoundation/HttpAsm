@@ -124,7 +124,8 @@ its answer, an upload for its next piece, a connection for a request - the progr
 .NET's compiler, and one passed while connections kept their buffers for good (2026-12-26).
 
 **What the client reads** meanwhile is another program's to judge: `edges` ([the native checks](native.md)) lets a server's answers find no memory
-at each of their octets, and holds what comes against what each handler was told.
+at each of their octets, and holds what comes against what each handler was told. `relay` does so to a reverse proxy, whose client was left with nothing only where two
+allocations failed behind each other; the sweeps here fail one.
 
 ## Lessons kept in the program
 

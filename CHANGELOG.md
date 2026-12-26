@@ -10,6 +10,11 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Fixed: a reverse proxy without memory left its client waiting (2026-12-26)
+
+`httpasm_proxy_handler` answers its client once the upstream has answered or failed. Where there was no memory for that answer, and none for the 502 in its place, nobody answered: the client waited for as long as it cared to. The proxy says 503 there now, for which each worker keeps room, and where the connection's output cannot take even that, the
+stream is reset or the connection closes. It is so for every program that sends exchanges on: in a `done()`, an answer without fields that sends no content never gets `-ENOMEM` from `httpasm_exchange_respond`. Not released yet.
+
 ### Fixed: a handler that nobody disposed held what its program gave it until its engine had ended (2026-12-26)
 
 An `HttpAsmHandler` that a program lets go of without disposing it ends by itself, once the garbage collector has found it. That end can take five seconds, the time that a server has to take a content whose answer came first, and for as long the handler was kept, with the proxy, the credentials and whatever else the program had

@@ -537,8 +537,10 @@ int httpasm_exchange_defer(httpasm_exchange *exchange);
  * refused (nothing sent: answer again); -EINVAL when already answered; -ENOMEM - apart since M3
  * step 7d: the rules alone shared errno's numbers (-12 FIELD_VALUE and ENOMEM) - when there is no
  * memory for the answer: nothing of it was sent, over any version, so answer again, with less (a
- * 503 without content, say), or return from the handler, and the server says 500. An answer given
- * from another thread returned 0 once it was on its way to its worker; where that one finds no
+ * 503 without content, say), or return from the handler, and the server says 500. (M5's client, C5) In
+ * an upstream's done() no server says it for you, so an answer without fields that sends no content (a
+ * HEAD's may declare one) never gets -ENOMEM there. An answer given from another thread, or in a
+ * done(), returned 0 once it was on its way; where its worker finds no
  * memory for it, the client gets a 500 (HTTP/3), its stream's reset (HTTP/2) or the connection's
  * close, behind the answers before it (HTTP/1.1). Footgun: a 2xx to
  * CONNECT is refused (STATUS's code), because it would start a tunnel the server cannot carry

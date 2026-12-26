@@ -749,8 +749,10 @@ int httpasm_upstream_tunnel_authorize(httpasm_server *server, uint64_t tunnel, c
  * (httpasm_exchange_send). A done() that does neither leaves it deferred, to be answered later
  * from any thread as httpasm_exchange_defer's are. Footgun: an exchange whose client is gone
  * (a closed connection, a reset stream) still comes to done(), and its memory stays until it is
- * answered: always answer. After answering, the exchange may already be freed: do not touch
- * it again. */
+ * answered: always answer. (M5's client, C5) One whose answer finds no memory (-ENOMEM) too: a status
+ * alone needs none here (httpasm_exchange_respond), and a done() that gives up instead leaves its
+ * client waiting, for no deadline of the server's ends that. After answering, the exchange may already
+ * be freed: do not touch it again. */
 typedef void (*httpasm_upstream_done)(void *context, httpasm_exchange *exchange,
                                       const httpasm_client_response *response, int error);
 ```

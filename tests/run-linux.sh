@@ -251,10 +251,11 @@ run_native() {
   # tests/native/claims (M5's client, C5): where a posted request goes, on both backends: a post, and a worker, each made to stand
   # before every instruction of its own while others post, close and count.
   # tests/native/edges (M5's client, C5): answers that find no memory where a connection's output must grow, on both backends.
-  echo "run-linux.sh: tests/native/fallback, signals, floods, dates and forks (epoll, io_uring), random, stack, keylog, resolve, deadline, cancel, registers, residue, leftovers, cookies, claims, edges, cpu and tiers, natively" >&2
+  # tests/native/relay (M5's client, C5): a reverse proxy that finds no memory for its answer, nor for the 503 instead, on both backends.
+  echo "run-linux.sh: tests/native/fallback, signals, floods, dates and forks (epoll, io_uring), random, stack, keylog, resolve, deadline, cancel, registers, residue, leftovers, cookies, claims, edges, relay, cpu and tiers, natively" >&2
   on_linux "$linux_env set -e; b=$bin; bash '$repo/tests/native/build.sh' $config \$b >/dev/null; \$b/fallback; \$b/signals; \
     $floods_env \$b/floods; $floods_env HTTPASM_TEST_IO=uring \$b/floods; \$b/dates; HTTPASM_TEST_IO=uring \$b/dates; \
-    \$b/forks; HTTPASM_TEST_IO=uring \$b/forks; \$b/random; \$b/stack; \$b/keylog on; \$b/keylog-off off; \$b/resolve; \$b/deadline; \$b/cancel; \$b/registers; \$b/residue; \$b/leftovers; \$b/leftovers uring; \$b/cookies; \$b/claims; \$b/claims uring; \$b/edges; \$b/cpu; \$b/tiers" || code=$?
+    \$b/forks; HTTPASM_TEST_IO=uring \$b/forks; \$b/random; \$b/stack; \$b/keylog on; \$b/keylog-off off; \$b/resolve; \$b/deadline; \$b/cancel; \$b/registers; \$b/residue; \$b/leftovers; \$b/leftovers uring; \$b/cookies; \$b/claims; \$b/claims uring; \$b/edges; \$b/relay; \$b/cpu; \$b/tiers" || code=$?
   # The CPU detection on CPUs this machine is not: tests/native/cpu under SDE's models, each
   # with the x86-64 level it must reach exactly, from SSE3-only (p4p) to AVX-512 with SHA512
   # (future), the AVX-512-less hybrids (adl, arl) included; then under the synthetic CPUs of

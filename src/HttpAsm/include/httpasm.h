@@ -9046,8 +9046,10 @@ int httpasm_exchange_defer(httpasm_exchange *exchange);
  * refused (nothing sent: answer again); -EINVAL when already answered; -ENOMEM - apart since M3
  * step 7d: the rules alone shared errno's numbers (-12 FIELD_VALUE and ENOMEM) - when there is no
  * memory for the answer: nothing of it was sent, over any version, so answer again, with less (a
- * 503 without content, say), or return from the handler, and the server says 500. An answer given
- * from another thread returned 0 once it was on its way to its worker; where that one finds no
+ * 503 without content, say), or return from the handler, and the server says 500. (M5's client, C5) In
+ * an upstream's done() no server says it for you, so an answer without fields that sends no content (a
+ * HEAD's may declare one) never gets -ENOMEM there. An answer given from another thread, or in a
+ * done(), returned 0 once it was on its way; where its worker finds no
  * memory for it, the client gets a 500 (HTTP/3), its stream's reset (HTTP/2) or the connection's
  * close, behind the answers before it (HTTP/1.1). Footgun: a 2xx to
  * CONNECT is refused (STATUS's code), because it would start a tunnel the server cannot carry
@@ -10792,8 +10794,10 @@ int httpasm_upstream_tunnel_authorize(httpasm_server *server, uint64_t tunnel, c
  * (httpasm_exchange_send). A done() that does neither leaves it deferred, to be answered later
  * from any thread as httpasm_exchange_defer's are. Footgun: an exchange whose client is gone
  * (a closed connection, a reset stream) still comes to done(), and its memory stays until it is
- * answered: always answer. After answering, the exchange may already be freed: do not touch
- * it again. */
+ * answered: always answer. (M5's client, C5) One whose answer finds no memory (-ENOMEM) too: a status
+ * alone needs none here (httpasm_exchange_respond), and a done() that gives up instead leaves its
+ * client waiting, for no deadline of the server's ends that. After answering, the exchange may already
+ * be freed: do not touch it again. */
 typedef void (*httpasm_upstream_done)(void *context, httpasm_exchange *exchange,
                                       const httpasm_client_response *response, int error);
 
@@ -11113,7 +11117,9 @@ int httpasm_upstream_send(httpasm_server *server, httpasm_upstream_stream *strea
  *      the upstream's Content-Length. An upstream that fails: 504 when it timed out, 503 when the
  *      server is stopping or out of memory, or the upstream says every time that it did not process
  *      the request (-EAGAIN), 502 for everything else (refused, reset, too large, invalid) - and 502
- *      too for an answer the client's protocol cannot carry.
+ *      too for an answer the client's protocol cannot carry, (M5's client, C5) 503 for one that
+ *      finds no memory. The client always has one of these, its stream's reset (HTTP/2) or its
+ *      connection's end.
  * ------------------------------------------------------------------------------------------ */
 
 typedef struct httpasm_proxy httpasm_proxy;         /* opaque */

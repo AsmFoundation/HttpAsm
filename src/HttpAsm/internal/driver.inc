@@ -460,6 +460,10 @@ CS_READY            equ 4       ; the message is complete: the handler may run
 ; A worker.
 ; -----------------------------------------------------------------------------
 HA_POOL_FIRST_BITS  equ 3       ; (M5's client, C5) a worker's own slots for its pools (pools.asm), as a power of two: enough for a server's few upstreams
+; (M5's client, C5) The room that a deferred answer over HTTP/1.1 is given for its head at first, doubled until it fits; and what worker.spare has for one, with the completion before it (which is
+; defined further down: the check stands there).
+HA_ANSWER_HEAD      equ 1024
+HA_SPARE            equ HA_ANSWER_HEAD + 128
 struc worker
     .server:            resq 1
     .thread:            resq 1  ; pthread_t
@@ -574,6 +578,11 @@ struc worker
     .date:              resb 32 ; IMF-fixdate, 29 octets
     .events:            resb HA_EVENTS * EPOLL_EVENT_SIZE
     .pad:               resd 1
+    ; (M5's client, C5) Room for the one answer that must not fail for want of memory: one with neither fields nor content, given
+    ; inside an upstream's done() where malloc has nothing for it (exchange.asm's .spare). ha_completion_apply takes it before that
+    ; call returns, on this worker, so one is enough; and it is no block of malloc's, which exchange.asm knows by its address.
+    alignb 8
+    .spare:             resb HA_SPARE
     ; (M4 step 6b) A whole number of cache lines, the workers' array 64-aligned (httpasm_server_create):
     ; each worker starts a line of its own, so every qword field is 8-aligned in every worker - the
     ; size was 1,100 octets until then, which left the odd workers' qwords 4 off: LeakSanitizer could
@@ -723,6 +732,7 @@ struc completion
                                 ; .stream the h3stream, .fields and .body copies as HTTP/2's, .status
                                 ; 0 httpasm_exchange_refuse's (our side reset: H3_REQUEST_REJECTED)
 endstruc
+    times -(completion_size + HA_ANSWER_HEAD > HA_SPARE) db 0       ; worker.spare holds one and its head
 
 ; -----------------------------------------------------------------------------
 ; HTTP/2 (h2.asm): what this side advertises, and the engine's state.

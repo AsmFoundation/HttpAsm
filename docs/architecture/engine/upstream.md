@@ -384,6 +384,18 @@ millisecond and looks at the clock. A wait half a millisecond too long means tha
 policy, for a second at first and twice as long each time after, a minute at most. A program that starts the engine from a thread with a policy of its own keeps
 that: a worker inherits its starter's policy, and changes none but the usual one.
 
+## Where there is no memory
+
+- **A connection** that cannot be made for want of memory, or of a descriptor, is no fault of the member's, which does not rest for it. The request waits
+  and is tried again every 250 ms, for `try_duration_ms` (five seconds, if nobody says otherwise), as where no member can take it.
+- **An answer given in a `done()`** has nobody behind it. Where a handler gives up, the server answers 500; where a `done()` does, nobody answers, and the client waits for
+  as long as it cares to, for no deadline of the server's ends that. So each worker keeps room, 1,152 octets, for one answer that has neither fields nor a content
+  to send. It never gets `-ENOMEM`: it goes, or where the connection's output cannot take it either, the stream is reset or the connection closes. An answer from
+  another thread has no such room, for many may wait for one worker at once.
+- **The proxy** answers 503 in it when what the upstream sent finds no memory on its way to the client.
+
+`relay`, one of [the native checks](../../proof/native.md), takes a proxy's memory away at each place between the request and its answer.
+
 ## Not built
 
 - **An exchange that came over QUIC cannot be sent on:** `httpasm_exchange_send` answers `-EOPNOTSUPP` for it.

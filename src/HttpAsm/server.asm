@@ -2420,7 +2420,9 @@ handle_completions:
     ; A TCP exchange's answer: ha_completion_apply's steps, driving its connection now.
     mov     rdi, r15
     mov     esi, 1                          ; drive its connection now
-    call    ha_completion_apply
+    call    ha_completion_apply             ; (the completion stays ours to free, as the next two's)
+    mov     rdi, r15
+    call    free wrt ..plt
     jmp     .reversed
 .quic:
     mov     rdi, r15
@@ -2483,7 +2485,8 @@ handle_completions:
 ;   Then the connection is driven (the answer goes out, and pipelined requests already read are
 ;   handled), unless the caller drives it itself: an upstream done() is followed by its drive,
 ;   so that no handler runs nested inside another's callback.
-;   In: rdi = the completion (freed here), esi = 1 to drive now, 0 when the caller drives.
+;   In: rdi = the completion, esi = 1 to drive now, 0 when the caller drives. The completion stays the
+;   caller's to free (M5's client, C5: one that was built in done() may lie in the worker's own room).
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_completion_apply:function hidden (ha_completion_apply.end - ha_completion_apply)
@@ -2502,9 +2505,8 @@ ha_completion_apply:
     cmp     qword [r15 + completion.stream], 0
     jne     .h2
     test    dword [r13 + conn.flags], C_ZOMBIE
-    jz      .live
-    mov     rdi, r15                        ; its client is gone: drop the response, and the
-    call    free wrt ..plt                  ; connection after this batch
+    jz      .live                           ; else its client is gone: the response is dropped, and the
+                                            ; connection after this batch
 .zombie_answered:
     cmp     dword [r13 + conn.deferred], 0
     jne     .out                            ; HTTP/2: other streams' answers still to come
@@ -2518,8 +2520,6 @@ ha_completion_apply:
     mov     rdi, r13
     mov     rsi, r15
     call    ha_h2_completion
-    mov     rdi, r15
-    call    free wrt ..plt
     test    dword [r13 + conn.flags], C_ZOMBIE
     jnz     .zombie_answered
     test    r12d, r12d
@@ -2540,8 +2540,6 @@ ha_completion_apply:
     je      .appended
     or      dword [r13 + conn.flags], C_CLOSE_AFTER
 .appended:
-    mov     rdi, r15
-    call    free wrt ..plt
     mov     rdi, r13
     call    ha_conn_finish
     mov     rdi, r13
@@ -2554,8 +2552,6 @@ ha_completion_apply:
 .append_failed:
     ; No memory for the response: the client can never get it, so the connection closes behind its
     ; output rather than leave it waiting (no longer deferred: no zombie either).
-    mov     rdi, r15
-    call    free wrt ..plt
     or      dword [r13 + conn.flags], C_CLOSE_AFTER
     test    r12d, r12d
     jz      .out

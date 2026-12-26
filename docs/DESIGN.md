@@ -14435,7 +14435,14 @@ and nothing is said.)
 
 Of 40 mutants 37 are caught. Two ask for memory that is not needed, and nothing else. One marks HTTP/3's advertisement (`Alt-Svc`) as said by an answer that was taken back, which shows over HTTPS beside HTTP/3 alone.
 
-*Left:* the reverse proxy answers its client from an upstream's `done()`. Where that answer finds no memory and the 502 behind it none either, the exchange stays deferred, and nobody answers it: the client waits for as long as it cares to, and no deadline of the server's ends its connection. That is phase G's to mend, with a way to give an exchange up that needs no memory.
+*Left there, and mended the same evening:* the reverse proxy answers its client from an upstream's `done()`. Where that answer found no memory and the 502 behind it none either, the exchange stayed deferred, and nobody answered it: the client waited for as long as it cared to, for no deadline of the server's ends its connection.
+
+- *What is there now.* A worker has room of its own, 1,152 octets (`worker.spare`), for an answer without fields that sends no content. `httpasm_exchange_respond` takes it inside a `done()` where malloc has nothing, so such an answer never gets `-ENOMEM` there: it goes, or, where the output cannot take it either, the stream is reset or the
+  connection closes, as for a deferred answer. One is enough, since `ha_completion_apply` is done with it before the call returns. An answer from another thread has none, for many may wait in the worker's queue at once; its caller hears `-ENOMEM` as before. The proxy says 503 for a relayed answer that finds no memory, where it had said 502.
+- *The test* is a program again, `tests/native/relay.c`: a proxy before an origin, whose worker loses its next one, two, three or all allocations from each place on behind a request, and beside the proxy a `done()` of its own. Some 460 requests over HTTP/1.1 and HTTP/2 on each backend. With the library as it was, two failures leave
+  the client with nothing, on both. `tests/native/faults.c` had not seen it, because it fails one allocation at a time. And an answer from another thread must be refused without memory: a mutant that gave it the worker's room had passed everything there was.
+- *A fault that was none.* One in six runs of the program's first draft complained of a client that waited five seconds. Its request had waited for another connection to the origin, since the first one broke for want of memory, and the upstream tries for one every 250 ms for `try_duration_ms`: five seconds, if nobody says otherwise, which was the program's
+  patience too. It gives its upstreams 300 ms now.
 
 **C5, uploads over TLS** (2026-12-26). The measurement that was to close C5 put every question to every protocol, and one of them for the first time: a content over TLS. The benchmarks had contents in the clear and over HTTP/3, and their page said that over TLS the workers cost less than .NET's handler "in every
 scenario", none of which had one. 1 MiB took up to 1.9 times .NET's processor time over HTTP/1.1, with either engine, and had since C1.
