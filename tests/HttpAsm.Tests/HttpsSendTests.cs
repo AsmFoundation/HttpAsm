@@ -464,6 +464,94 @@ public sealed class HttpsSendTests
     }
 
     /// <summary>
+    /// The same under two layers, where the proxy asks for a new key and the origin does (RFC 9846 4.7.3) while the client's records wait for a proxy that reads nothing. The origin's layer has its answer to say, and the proxy's takes nothing
+    /// into its buffer, for its own answer lies behind it in the engine's output: so all of it waits, and goes in the order in which it was sealed. Otherwise one of the two would open records with the wrong key.
+    /// </summary>
+    [Fact]
+    public unsafe void AnswersTwoKeyUpdatesUnderTwoLayers()
+    {
+        Platform.RequireLinuxX64();
+        byte[] content = UpstreamH2Tests.Pattern(8 << 20);                  // (more than both sockets hold)
+        string? came = null;
+        int updates = 0, outer = 0;
+        using var begun = new ManualResetEventSlim();
+        using var asks = new ManualResetEventSlim();
+        using var server = new EngineTlsServer(() => UpstreamH2TlsTests.Engine("h2"), peer =>
+        {
+            Assert.True(peer.Handshake());
+            byte[] window = [1, 0, 0, 0];
+            peer.Write([.. H2Peer.Frame(H2Peer.Settings, 0, 0, [0, InitialWindow, .. window]), .. H2Peer.Frame(H2Peer.WindowUpdate, 0, 0, window)]);
+            Assert.True(peer.Pump(p => p.Plain.Count > 500_000), "the content did not begin");
+            begun.Set();
+            Assert.True(peer.Pump(_ => asks.IsSet, 20_000), "the proxy never went on");     // (it reads on: the proxy may be at a send to it, and sees `begun` behind that)
+            int before = Quiet(peer);
+            Assert.Equal(0, peer.Tls.KeyUpdate(request: true));
+            peer.Flush();
+            came = UpstreamH2Tests.Digest(ContentOf(peer));
+            updates = Quiet(peer) - before;
+            peer.Write([.. H2Peer.Frame(H2Peer.Headers, H2Peer.EndStream | H2Peer.EndHeaders, 1, [0x88])]);     // (:status 200)
+            peer.WaitForEnd();
+        });
+        using var proxy = new EngineTlsServer(() => UpstreamH2TlsTests.Engine("http/1.1"), peer =>
+        {
+            Assert.True(peer.Handshake());
+            _ = peer.ReadRequest();
+            peer.Write("HTTP/1.1 200 Connection established\r\n\r\n");
+            using var origin = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            origin.Connect(IPAddress.Loopback, server.Port);
+            byte[] back = new byte[1 << 16];
+            void Relay(Func<bool> until)
+            {
+                while (!until())
+                {
+                    _ = peer.Pump(p => p.Plain.Count > 0, 2);
+                    if (peer.Plain.Count > 0)
+                    {
+                        origin.Send(CollectionsMarshal.AsSpan(peer.Plain));
+                        peer.Plain.Clear();
+                    }
+
+                    while (origin.Poll(0, SelectMode.SelectRead) && origin.Receive(back) is var octets and > 0)
+                    {
+                        peer.Write(back.AsSpan(0, octets));
+                    }
+                }
+            }
+
+            Relay(() => begun.IsSet);
+            Pause.AtLeast(200);                                             // the client sends until its socket is full, and reads what comes
+            int before = Quiet(peer);
+            Assert.Equal(0, peer.Tls.KeyUpdate(request: true));
+            peer.Flush();
+            Pause.AtLeast(100);                                             // (its answer lies behind the records that wait)
+            asks.Set();
+            peer.Write(back.AsSpan(0, origin.Receive(back)));
+            Pause.AtLeast(100);
+            Relay(() => peer.Ended);
+            outer = Quiet(peer) - before;
+        });
+        using var inside = new HttpsClientConfig(["h2"]);
+        using var around = new HttpsClientConfig(["http/1.1"]);
+        using (var upstream = new TunnelUpstream { Proxies = [proxy.Port], Member = UpstreamAbi.MemberTls | UpstreamAbi.MemberH2c, OriginTls = inside, ProxyTls = around }.Open())
+        using (var engine = new H2Engine())
+        {
+            H2Call call = engine.Send(upstream.Pointer, "POST", "/", content, borrowed: true);
+            call.Wait(60_000);
+            Assert.Equal((0, 200), (call.Error, call.Status));
+        }
+
+        proxy.Dispose();
+        server.Dispose();
+        Assert.Empty(proxy.Errors);
+        Assert.Empty(server.Errors);
+        Assert.Equal(UpstreamH2Tests.Digest(content), came);
+        Assert.Equal((1, 1), (updates, outer));
+
+        // The records so far that brought a peer nothing: a KeyUpdate is one.
+        static int Quiet(EngineTlsPeer peer) => peer.Events.Count(e => e.Event.Kind == TlsEngine.EventNone);
+    }
+
+    /// <summary>
     /// A request that is given up while records of its content wait for the socket leaves them. No stream is open then, and the buffer goes back once it is empty, not sooner: what the server reads afterwards is whole, and the next request goes
     /// over the same connection.
     /// </summary>

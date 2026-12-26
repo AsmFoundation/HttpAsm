@@ -333,6 +333,59 @@ public sealed class TunnelLifeTests
         Assert.Empty(origin.Failures);
     }
 
+    /// <summary>
+    /// A request for a tunnel that is longer than what the proxy's socket holds - a field of twelve MiB -, and a proxy that reads nothing for a while: the dial waits for room with what is left of it, in the clear and under the proxy's TLS, and the
+    /// tunnel opens once all of it came. Where the proxy breaks the connection off instead, the dial has failed, by the proxy.
+    /// </summary>
+    /// <param name="secure">Whether the proxy speaks TLS.</param>
+    /// <param name="breaks">Whether it resets the connection in the place of reading on.</param>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void WaitsForRoomWithALongRequestForATunnel(bool secure, bool breaks)
+    {
+        Platform.RequireLinuxX64();
+        const int octets = 12 << 20;
+        using var pki = new TlsTestPki();
+        using var origin = new EchoOrigin(Spoken.Http1);
+        using var proxy = new ScriptedProxy(hop =>
+        {
+            Pause.AtLeast(200);                                                 // (the client's socket is full by then)
+            if (breaks)
+            {
+                hop.Reset();
+                return;
+            }
+
+            byte[] head = new byte[octets + 4096];
+            int length = 0;
+            while (!head.AsSpan(0, length).EndsWith("\r\n\r\n"u8))
+            {
+                int came = hop.Stream.Read(head, length, head.Length - length);
+                Assert.True(came > 0, $"the client closed behind {length} octets of its request");
+                length += came;
+            }
+
+            Assert.StartsWith("CONNECT origin.test:443 HTTP/1.1\r\nHost: origin.test:443\r\nX-Long: yyy", Encoding.Latin1.GetString(head, 0, 100), StringComparison.Ordinal);
+            Assert.Equal(octets, head.AsSpan(0, length).Count((byte)'y'));
+            hop.Send(Opens);
+            hop.Relay(origin.Port);
+        }, secure ? pki.Server : null);
+        using var proxyTls = secure ? new HttpsClientConfig() : null;
+        using var upstream = new TunnelUpstream { Proxies = [proxy.Port], Member = origin.Member, ProxyTls = proxyTls, Fields = [("X-Long", new string('y', octets))] }.Open();
+        using (var engine = new H2Engine())
+        {
+            H2Call call = engine.Send(upstream.Pointer, "GET", "/behind");
+            call.Wait();
+            Assert.Equal(breaks ? (-(TunnelAbi.Error + Econnreset), -1, "") : (0, 200, origin.Echo("GET", "/behind")), (call.Error, call.Status, call.BodyText));
+        }
+
+        proxy.AssertNoFailures();
+        origin.AssertNoFailures();
+    }
+
     /// <summary>A proxy that relays until the origin's end and then ends its own side as politely as it can: close_notify over TLS, then a FIN.</summary>
     /// <param name="origin">The origin's port.</param>
     /// <param name="certificate">The proxy's certificate, or null.</param>
