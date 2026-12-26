@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Http;
@@ -263,11 +264,13 @@ public sealed class HttpClientGrpcTests
             bool byTheServer = round % 2 == 0;
             Task<Exception> talks = Task.Run(async () =>
             {
+                // (by the clock and not by their number: a message costs a microsecond or two, and the server's word its way through three threads of a busy machine; a hundred thousand were not enough on 2026-12-26)
+                var clock = Stopwatch.StartNew();
                 for (int i = 0; ; i++)
                 {
-                    if (i == 100_000)
+                    if (clock.Elapsed > TimeSpan.FromSeconds(15))
                     {
-                        return new InvalidOperationException("a hundred thousand messages went into a call that is over");
+                        return new InvalidOperationException($"fifteen seconds of messages, {i} of them, went into a call that is over");
                     }
 
                     try

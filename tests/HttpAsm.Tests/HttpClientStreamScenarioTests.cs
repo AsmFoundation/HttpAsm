@@ -302,6 +302,9 @@ public sealed partial class HttpClientStreamScenarioTests : IDisposable
         /// <summary>The paths, behind a request's place, that let only the user in, each with its challenge's scheme.</summary>
         private readonly Dictionary<string, string> guarded = [];
 
+        /// <summary>The handler sends unasked what a place took before.</summary>
+        private readonly bool unasked;
+
         /// <summary>Makes the scenario of a number.</summary>
         /// <param name="seed">The number.</param>
         /// <param name="pki">What a server shows over HTTP/3.</param>
@@ -310,7 +313,9 @@ public sealed partial class HttpClientStreamScenarioTests : IDisposable
             this.seed = seed;
             this.pki = pki;
             var random = new Random(seed);
-            bool follows = random.Next(8) > 0, cookies = random.Next(6) > 0, unasked = random.Next(4) == 0, many = random.Next(6) == 0;
+            bool follows = random.Next(8) > 0, cookies = random.Next(6) > 0;
+            unasked = random.Next(4) == 0;
+            bool many = random.Next(6) == 0;
             int most = Pick(random, 1, 2, 5, 50), who = random.Next(4);
             string password = random.Next(5) == 0 ? "wrong" : Password;
             DecompressionMethods codings = Pick(random, DecompressionMethods.None, DecompressionMethods.GZip, DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli);
@@ -833,9 +838,10 @@ public sealed partial class HttpClientStreamScenarioTests : IDisposable
         private StreamPlan Answer(Random random, StreamRequest request, Ask ask, int index, Talk talk)
         {
             string place = $"/{index}/";
-            if (guarded.TryGetValue(PathOf(request.Target[place.Length..]), out string? scheme) && !IsLetIn(request, scheme))
+            bool asks = guarded.TryGetValue(PathOf(request.Target[place.Length..]), out string? scheme);
+            if (asks && !IsLetIn(request, scheme!))
             {
-                return Reply(random, request, index, 401, ("www-authenticate", Challenge(scheme, request.Target, request.Time)));
+                return Reply(random, request, index, 401, ("www-authenticate", Challenge(scheme!, request.Target, request.Time)));
             }
 
             int kind = random.Next(100);
@@ -844,7 +850,9 @@ public sealed partial class HttpClientStreamScenarioTests : IDisposable
                 return Reply(random, request, index, Pick(random, 300, 301, 302, 302, 303, 307, 308), Location(random, request, place));
             }
 
-            if (ask.GivesUp)
+            // (Not where a handler learns from the answer that its credentials were taken, for the requests to come: a program that waits for all of an answer gives it up while its head may still be on its way, so whether the handler
+            // had heard it by then is another thing in each run.)
+            if (ask.GivesUp && !(asks && unasked && ask.Reading == Reading.GivesUpWhole))
             {
                 byte[] content = CodedContent.Text(Pick(random, 1, 200, 3_000, 70_000), random.Next());
                 int at = random.Next(content.Length);
@@ -873,7 +881,7 @@ public sealed partial class HttpClientStreamScenarioTests : IDisposable
                 Trailers = [],
                 At = breaks,
                 End = StreamEnd.Broken,
-                Until = ask.Reading switch { Reading.Whole => null, Reading.NotAtAll => new TaskCompletionSource().Task, _ => talk.Ready(index).Task },
+                Until = ask.Reading switch { Reading.Whole or Reading.GivesUpWhole => null, Reading.NotAtAll => new TaskCompletionSource().Task, _ => talk.Ready(index).Task },
             };
         }
 
