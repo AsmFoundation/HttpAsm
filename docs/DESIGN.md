@@ -14168,6 +14168,20 @@ C5 changed in the two clients, and looked for what no test asked. Each finding i
     (`MaxConnectionFailureRetries`): without it one request that ends its connection each time would end one after the other.
   - *Shown by* eleven tests of the library's, whose windows are 60 to 600 ms, and by one of the handler's over its five seconds, .NET's beside it. Each rule taken away by itself: twelve mutants, all caught. (Three had lived at first: the window
     that begins with every stream, the one that a refused dial begins anew, and the one that began while a request waited and then lost its stream.)
+- **A server is not asked four times within a moment** (2026-12-26, by the random scenarios 7367 and 8295 over HTTP/3, with a tenth of the datagrams lost each way). What a server says that it did not process went again at once, three times. One had said
+  GOAWAY after its two requests and rejected the next (H3_REQUEST_REJECTED); the GOAWAY's datagram was lost, so the request went over the same connection again, and again. All four were over before QUIC could send that datagram once more, which takes a
+  round trip and 25 ms at the least (RFC 9002 6.2.1), and the program heard `HttpProtocolError`: 21 of 5,415 runs of the one, 25 of 3,406 of the other. A real server needs one lost datagram for that, as it retires a connection. Now the first repeat goes
+  at once, as before, for most servers say it once; the second goes 40 ms behind the server's word and the third 160 (`uh2_unserved`, `ha_uh2_again`): none of 4,952 runs, and none of 3,263. How often it goes is what it was, and so is what it hears then.
+  - *Who waits lies in its pool,* beside those that wait for a connection. So a cancel, the worker's end, the pool's life and the worker's own sleep find it where they looked already. The pool's moment is the earliest that anybody there waits for
+    (`ha_up_pool_wait`), and when it comes whoever has a later one stays (`ha_up_pool_tick`).
+  - *What ends the wait before that:* a connection of the pool's that goes, by a GOAWAY or by its end. And what is refused by a connection that takes nothing more does not wait at all, for it goes over another, which nobody has asked yet.
+  - *A stream's end does not,* though a server that refuses for its load has room then. There streams end all the time: the three would be used up as fast as before, and each answer would have to look for somebody who waits.
+  - *Its try window begins with its moment,* so a turn that comes late takes no try from it. A pause as long as the whole window is left out: that takes a window of 160 ms or less, and the default is five seconds.
+  - *A content that its server had begun to read* is the handler's to ask for again (`WorkersEngine.SendUploadAsync`), and it waits as long before it does (`RefusalsPause`), by its request's token. It cannot tell a GOAWAY from a refused stream there, and
+    waits behind either.
+  - *Weighed and dropped:* a pause measured by the path's round trip, for each repeat has one in it anyway; a list of their own for those that wait so, for a cancel, the worker's end and the pool's life would each have a second place to look at. .NET's
+    handler asks all four times at once (`MaxConnectionFailureRetries`, without a pause).
+  - *Shown by* `UpstreamRefusalTests` over both protocols, one test of an upload whose content comes in the pause, and two of the handler's, .NET's beside it. Of 29 mutants 26 caught; three change time alone.
 - **A connection with no stream open may have a content on its way.** A client goes on sending what its server did not stop (RFC 9114 4.1; RFC 9113 8.1 has the server ask), and the engine takes a request for over once its answer is there and its content is
   taken. The rest of it lies then in QUIC's send buffers until it is acknowledged, or in HTTP/2's output, 1 MiB at the most, until the socket has room. Three places closed on it, for they asked for open streams alone: the keep-alive's timer, the turn's
   end behind a GOAWAY or a lifetime (`uh2_settle`), and the next request that finds the lifetime over (`uh2_retire`). They ask `uh2_lingers` now.
