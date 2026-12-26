@@ -470,6 +470,71 @@ public sealed class HttpClientConnectionsTests
     }
 
     /// <summary>
+    /// An event stream has its connection to itself for as long as it goes on, and brings nobody another: the requests beside it, one after the other, have one between them, whichever of the workers the stream lies on and however many there are of either.
+    /// Once the streams have ended their connections idle like any: neither the next requests nor a burst of as many as there are connections open one.
+    /// </summary>
+    /// <param name="sender">Who sends them.</param>
+    /// <param name="streams">How many event streams come, forty requests between one and the next.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(Sender.DotNet, 1)]
+    [InlineData(Sender.OneWorker, 1)]
+    [InlineData(Sender.FourWorkers, 1)]
+    [InlineData(Sender.TwentyWorkers, 1)]
+    [InlineData(Sender.DotNet, 5)]
+    [InlineData(Sender.OneWorker, 5)]
+    [InlineData(Sender.FourWorkers, 5)]
+    [InlineData(Sender.TwentyWorkers, 5)]
+    public async Task KeepsToOneBesideEventStreams(Sender sender, int streams)
+    {
+        Platform.RequireLinuxX64();
+        CancellationToken token = TestContext.Current.CancellationToken;
+        using var counting = new Counting(holds: 0);
+        using var server = new RawUpstream((socket, _) =>
+        {
+            using var stream = new NetworkStream(socket);
+            counting.Serve(stream);
+        });
+        using HttpClient client = Client(sender);
+        client.BaseAddress = new Uri($"http://127.0.0.1:{server.Port}");
+        async Task AskAsync(int connections)
+        {
+            for (int i = 0; i < 40; i++)
+            {
+                Assert.Equal("ok", await client.GetStringAsync("/", token));
+            }
+
+            Assert.True(server.Connections == connections, $"{server.Connections} connections where {connections} were enough");
+        }
+
+        var going = new List<HttpResponseMessage>();
+        try
+        {
+            await AskAsync(1);
+            for (int i = 1; i <= streams; i++)
+            {
+                going.Add(await client.GetAsync("/events", HttpCompletionOption.ResponseHeadersRead, token));
+                await AskAsync(i + 1);
+            }
+
+            counting.Ends.Set();
+            foreach (HttpResponseMessage response in going)
+            {
+                Assert.Equal("one", await response.Content.ReadAsStringAsync(token));
+            }
+
+            await AskAsync(streams + 1);
+            Assert.All(await Task.WhenAll(Enumerable.Range(0, streams + 1).Select(_ => client.GetStringAsync("/", token))), answer => Assert.Equal("ok", answer));
+            await AskAsync(streams + 1);
+        }
+        finally
+        {
+            counting.Ends.Set();                                                    // (or the server's threads would wait on for a minute)
+            going.ForEach(response => response.Dispose());
+        }
+    }
+
+    /// <summary>
     /// Bursts, each request on its way until its whole burst came: as many connections as the largest had requests, and not one more for a later burst, or for what comes one after
     /// the other between them.
     /// </summary>
