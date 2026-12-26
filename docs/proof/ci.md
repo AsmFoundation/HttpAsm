@@ -21,6 +21,7 @@ A step that fails fails the run, and `main` moves only once a run passes.
 | gRPC's own tests | The 449 functional tests that grpc-dotnet keeps of its client and its server, whose client stands on `HttpAsmHandler` here, over HTTP/2 and then over HTTP/3: each passes, or has its reason in writing (see [the same page](dotnet-tests.md#grpcs-own-tests)) |
 | Coverage | Every block and branch edge runs under the tests, or is listed with its reason (see [The coverage gate](coverage.md)) |
 | Constant time | Every secret through valgrind's memcheck, a negative control first (see [Constant time](constant-time.md)) |
+| The documentation's examples | Each program on the pages of [Examples](../examples/index.md) builds against `httpasm.h` with warnings as errors, runs, and answers as its page says; the guide's pieces of C compile |
 | Fuzzing | Each fuzzer 30 seconds at every CPU tier; a finding fails the run and prints its input |
 
 ## Nothing passes by not running

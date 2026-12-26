@@ -36,3 +36,6 @@ docs/examples/verify.sh Release
 ```
 
 It needs gcc, NASM, curl and OpenSSL's command line (for the test certificates), and a built library.
+
+The guide's pages show pieces of programs. It compiles their C as well, and the test suite holds the C# of the pages on
+[HttpClient](../guide/httpclient.md) to code that compiles there.

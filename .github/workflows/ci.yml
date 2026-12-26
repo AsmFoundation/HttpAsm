@@ -220,6 +220,13 @@ jobs:
           sudo apt-get install -y -q valgrind
           bash tests/ct/run.sh
 
+      # NASM is the package's own, the one that the library is built with.
+      - name: The documentation's examples - each program of its pages built against httpasm.h, run and asked as its page says, and the guide's pieces of C compiled
+        run: |
+          dotnet build src/HttpAsm/HttpAsm.asmproj -c Release -v q --nologo
+          nasm=$(find ~/.nuget/packages/asmfoundation.toolchain.linux-x64 -name nasm -type f | head -n 1)
+          PATH="$(dirname "$nasm"):$PATH" bash docs/examples/verify.sh Release
+
   tests:
     name: "Tests: ${{ matrix.what }}"
     runs-on: ubuntu-24.04

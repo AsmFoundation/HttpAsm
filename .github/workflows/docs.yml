@@ -23,8 +23,8 @@
 # "GitHub Actions"). On a pull request, or a dispatch on another branch, the site is built and
 # checked but not deployed.
 #
-# The examples' programs (docs/examples/verify.sh) are not run here: they need the built library
-# and a Linux toolchain, which is ci.yml's job's whole build; run verify.sh after changing the ABI.
+# The examples' programs (docs/examples/verify.sh) are not run here: they need the built library,
+# and ci.yml runs them.
 #
 # The triggers are the site's inputs: docs/ (but DESIGN.md), the generators' inputs (the public
 # headers; the registry, its deferral files and the tests), the tool manifest and this file. A
