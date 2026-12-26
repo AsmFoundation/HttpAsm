@@ -141,6 +141,7 @@ An answer that two readers could read two ways is refused, for that is how one a
 | More than 128 fields, over HTTP/2 and HTTP/3 more than 255 | Are read | The answer is refused (`ConfigurationLimitExceeded`) |
 | A later version of HTTP/1, `HTTP/1.7` | Is told as 1.7 | Is told as 1.1, which it is read as (RFC 9110 2.5) |
 | A control character in a request's field or cookie | Goes out, but for CR, LF and NUL | The request is refused, and nothing is sent |
+| A server's cookie that is not ASCII | Is kept, and every later request to that server fails | Goes back as the octets it came in (RFC 6265 5.4) |
 
 ### Contents
 

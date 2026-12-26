@@ -111,7 +111,7 @@ it, and so can a host's own loop or a test. It belongs to the
 | RFC 8448 | five traces, octet for octet | the key schedule, records and handshakes, where RFC 9846 still holds them |
 | Interop | every case passes | curl, OpenSSL, GnuTLS, BoringSSL, rustls, nginx, h2o, Chromium, Firefox; over QUIC msquic and aioquic too |
 | [The QUIC interop runner](https://github.com/quic-interop/quic-interop-runner) | both roles | against 16 clients and 17 servers, every case; the cause of each failure is on record |
-| .NET's own tests | 3,605 of 4,313 | .NET's tests of its `HttpClient` handler, run over HttpAsm's; each of the others has its reason in writing |
+| .NET's own tests | 3,606 of 4,313 | .NET's tests of its `HttpClient` handler, run over HttpAsm's; each of the others has its reason in writing |
 | gRPC's own tests | 441 of 449 | grpc-dotnet's functional tests over HttpAsm's `HttpClient` handler, over HTTP/2 and again over HTTP/3; the others likewise |
 | [x509-limbo](https://github.com/C2SP/x509-limbo) | 9,778 of 9,807 as expected | X.509 path validation and revocation by CRLs; the other 29 are decisions on record, and every verdict that differs from OpenSSL 3.5.9's is explained |
 | Public chains | 20 servers, 112 roots | real Web PKI chains and Ubuntu's root bundle, under the default rules and RFC 5280's profile |

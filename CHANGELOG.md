@@ -144,8 +144,8 @@ has nobody else wait: each failure had sent all the others to the name server fi
 
 ### Changed: a request that needs nothing of what was added costs less than before it (2026-12-25)
 
-16,104 instructions a request over HTTP/1.1, where the handler took 16,952 before redirects, cookies, credentials, proxies and codings were there; 18,874 over HTTP/2, where it took 19,682. .NET's handler, set to decode as ours does, takes 22,807 and
-30,299 ([how that was counted](docs/benchmarks/httpclient.md)). Not released yet.
+16,045 instructions a request over HTTP/1.1, where the handler took 16,831 before redirects, cookies, credentials, proxies and codings were there; 18,797 over HTTP/2, where it took 19,249. .NET's handler, set to decode as ours does, takes 22,499 and
+29,319 ([how that was counted](docs/benchmarks/httpclient.md)). Not released yet.
 
 ### Fixed: what one answer or one request held went to another (2026-12-25)
 

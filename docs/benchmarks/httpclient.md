@@ -1,11 +1,9 @@
 # The HttpClient handler
 
-`HttpAsmHandler`'s two engines against .NET's own `SocketsHttpHandler`, each under the same `HttpClient` and load, on
-one core of a Xeon E5-2690 v2 where a section names no other machine (its other cores idle, an HttpAsm server answering
-on four of them). The measure is the
-client's CPU per request - per octet for 1 MiB answers and uploads - over a window after a warm-up, every answer checked; the
+`HttpAsmHandler`'s two engines against .NET's own `SocketsHttpHandler`, each under the same `HttpClient` and load. The measure is the
+client's CPU per request - per octet for 1 MiB answers and uploads - on one core, over a window after a warm-up, every answer checked. The
 comparison is paired: five rounds, the kinds in alternating order, and the geometric mean of the round-by-round
-ratios, `SocketsHttpHandler`'s CPU over the engine's. Above 1, HttpAsm's handler is the cheaper.
+ratios, `SocketsHttpHandler`'s CPU over the engine's. **Above 1, HttpAsm's handler is the cheaper.**
 
 | Scenario | The load |
 |---|---|
@@ -16,16 +14,96 @@ ratios, `SocketsHttpHandler`'s CPU over the engine's. Above 1, HttpAsm's handler
 | upload | 1 MiB of content, 4 in flight |
 | small upload | 1 KiB of content, 32 in flight |
 | connect | 128-octet answers, 8 in flight, each request on a connection of its own (`Connection: close`) |
+| one stream | one 64 MiB answer at a time, read in pieces of 16 or 64 KiB |
+| many streams | 32 answers of 1 MiB at once, read in 64 KiB pieces |
+| a slow reader | one 16 MiB answer read in 64 KiB pieces, 1 ms after each |
 
-Two things of .NET's runtime move these figures from round to round more than either handler does, hence the ranges beside the means. An answer of 1 MiB
+## Every protocol, from one build
+
+**2026-12-26.** Commit 26351c51, each question on two virtual machines of GitHub's with four CPUs, the client on one core and an HttpAsm server on the other. A cell has the figure of the first machine, then that of the second. `Workers`, the
+engine that a program gets by default:
+
+| Scenario | HTTP/1.1 | HTTP/1.1 over TLS | HTTP/2 | HTTP/2 over TLS | HTTP/3 |
+|---|---:|---:|---:|---:|---:|
+| small | **1.43**, **1.48** | **1.71**, **1.80** | 0.99, 0.92 | **1.02**, **1.05** | **2.75**, **3.23** |
+| large | 0.98, **2.26** | **1.45**, **1.32** | **1.61**, **1.58** | **2.03**, **1.55** | **1.34**, **1.42** |
+| serial | 0.72, 0.79 | 0.86, 0.92 | 0.85, 0.86 | **1.13**, 0.99 | **1.65**, **1.59** |
+| slow | **1.05**, **1.04** | **1.19**, **1.03** | 0.99, **1.20** | **1.07**, **1.06** | **1.68**, **1.92** |
+| upload | 0.98, **1.04** | **1.30**, **1.31** | **1.79**, **2.75** | **2.50**, **1.84** | **2.28**, **2.28** |
+| small upload | **1.35**, **1.41** | **1.56**, **1.73** | **1.36**, **1.15** | **1.31**, **1.46** | **6.84**, **6.71** |
+| connect |  | **3.45**, **3.31** |  |  |  |
+| *the processors* | Xeon 6975P-C, EPYC 9V45 | EPYC 9V45, EPYC 9V74 | Xeon 6975P-C, EPYC 9V45 | EPYC 7763, Xeon 6975P-C | Xeon 6973P-C, Xeon Platinum 8573C |
+
+Answers that a program reads as streams:
+
+| Scenario | HTTP/1.1 | HTTP/1.1 over TLS | HTTP/2 | HTTP/2 over TLS | HTTP/3 |
+|---|---:|---:|---:|---:|---:|
+| one stream, 16 KiB reads | **2.05**, **1.20** | **1.65**, **1.17** | **1.23**, **1.10** | **1.09**, **1.35** | **1.21**, **1.06** |
+| one stream, 64 KiB reads | **1.32**, **1.16** | **1.67**, **1.06** | **1.11**, 0.92 | **1.06**, **1.42** | 0.89, 0.92 |
+| many streams | 0.96, 0.97 | **2.06**, **1.31** | **1.25**, **1.61** | **1.62**, **1.33** | 0.84, **1.07** |
+| a slow reader | 0.88, **1.02** | **3.39**, **3.29** | **1.66**, **1.04** | 0.85, **1.60** | **1.25**, **1.29** |
+| *the processors* | EPYC 9V74, Xeon Platinum 8573C | EPYC 7763, Xeon 6975P-C | Xeon 6975P-C, EPYC 7763 | EPYC 9V45, Xeon 6975P-C | EPYC 9V45, Xeon Platinum 8573C |
+
+`Blocking`, which speaks HTTP/1.1 alone, on the machines of the first table:
+
+| Scenario | HTTP/1.1 | HTTP/1.1 over TLS |
+|---|---:|---:|
+| small | **1.07**, **1.21** | **1.48**, **1.50** |
+| large | 0.70, **1.25** | **1.33**, **1.33** |
+| serial | **1.75**, **1.34** | **1.34**, **1.57** |
+| slow | 0.79, **1.65** | **1.40**, **1.58** |
+| upload | 0.94, **1.04** | **1.36**, **1.30** |
+| small upload | **1.07**, **1.21** | **1.40**, **1.51** |
+| connect |  | **3.82**, **3.54** |
+
+## What lies above the connection
+
+**2026-12-26.** The same build, over HTTP/1.1 in the clear. Both handlers are set alike for each, whatever either does by default:
+
+| Scenario | The load | `SocketsHttpHandler`'s CPU over `Workers`' |
+|---|---|---:|
+| redirect | 128 octets behind one redirect, 32 at a time: the two exchanges count as one | **1.73**, **1.68** |
+| cookie | 128 octets, a cookie sent with each request | **1.71**, **1.81** |
+| private | 128 octets behind Basic, the credentials sent ahead | **1.74**, **1.74** |
+| private, asked | the same, nothing sent ahead: each request is refused first | **1.73**, **1.73** |
+| digest | 128 octets behind Digest, answered ahead by `Workers` once it has the server's nonce, and never by `SocketsHttpHandler` | **3.85**, **4.22** |
+| digest, asked | the same, nothing sent ahead by either | **1.82**, **1.96** |
+| unasked | 128 octets, with credentials that nobody asks for | **1.67**, **1.69** |
+| forward | 128 octets through an HTTP proxy that reads the request | **1.66**, **1.65** |
+| gzip | a JSON text of 1 MiB in gzip, 4 at a time | **1.54**, **1.76** |
+| Brotli | the same text in Brotli | **1.64**, **1.46** |
+| deflate | the same text in deflate | **1.59**, **1.59** |
+| gzip, 16 KiB | a JSON text of 16 KiB in gzip, 32 at a time | **1.42**, **1.77** |
+| Brotli, 16 KiB | the same text in Brotli | **1.58**, **1.99** |
+| asked for, not coded | 128 octets from a server that codes nothing | **1.53**, **1.84** |
+| asked for, not coded, 1 MiB | the JSON text of 1 MiB from such a server | **1.17**, **2.60** |
+
+A request that needs none of this pays nothing for it. A handler that nobody set anything of runs 16,045 of the client's own instructions for a small answer over HTTP/1.1, and ran 16,831 before there were redirects, cookies, credentials, codings and proxies in
+it; over HTTP/2 18,797 and 19,249. `SocketsHttpHandler`, told to decode as well, runs 22,499 and 29,319. (Counted on 2026-12-26 at 6b41c499, on a Xeon E5-2690 v2.)
+
+## What the figures say
+
+- **Over HTTP/1.1 with TLS,** where most programs are, `Workers` costs less with many requests on their way: 1.7 and 1.8 times for small answers, 1.3 to 1.7 for contents, 3.3 and 3.5 where each request opens a connection.
+  In the clear small requests cost 1.4 and 1.5 times less, and contents of 1 MiB come out even.
+- **Over HTTP/2** small answers come out even (0.92 to 1.05). Answers and contents of 1 MiB cost 1.5 to 2.8 times less.
+- **Over HTTP/3** a request costs 1.3 to 3.2 times less, a content 2.3 to 6.8. An answer read as a stream costs about what it costs with `SocketsHttpHandler`, 0.84 to 1.29.
+- **One request at a time is `SocketsHttpHandler`'s,** but over HTTP/3: `Workers` costs up to 1.4 times as much, for each request crosses to a worker and back, two thread switches against one. Over HTTP/1.1 `Blocking` is the cheapest
+  there, 1.3 to 1.8 times cheaper than `SocketsHttpHandler`. But it cannot keep many requests waiting: each holds a thread-pool thread for its whole exchange.
+- **What lies above the connection** costs less in every scenario: 1.2 to 2.6 times, and with Digest sent ahead 3.9 and 4.2.
+- **A content that flushes** behind each small message costs `Workers` a thirtieth to a sixtieth of what it costs `SocketsHttpHandler` ([Uploads that flush](#uploads-that-flush)).
+- **Far from the server** `Workers` brings large answers over HTTP/2 and HTTP/3 faster than `SocketsHttpHandler`, which over HTTP/1.1 is its equal ([On a long path](#on-a-long-path)).
+- **On four cores,** with its one connection an origin, `Workers` costs less in every scenario over HTTP/2 and over HTTP/3 ([HTTP/2](#http2), [HTTP/3](#http3)).
+
+## Beside these figures
+
+The sections below ask what the tables above do not: a machine that other programs keep busy, a server that is far away, four cores, contents that flush, a limit on connections. Each is of its day's code: the runs of 2026-12-23 are of commit e16d156a, those of
+2026-12-24 of a0a273b6, that of 2026-12-25 of 4b4e33c8, those of 2026-12-26 of 6131ce31, of 6a98a749, of what follows 94fbe3e4 and of what follows 9568f2b7. One core is a Xeon E5-2690 v2's where a section names no other machine, its other cores idle, an HttpAsm
+server answering on four of them.
+
+Two things of .NET's runtime move all of these figures from round to round more than either handler does, hence the ranges beside the means. An answer of 1 MiB
 is a fresh array for each request, whose pages the garbage collector gives back to the kernel or keeps: 2 to 320 page faults a request. And a thread of the
 pool that finds no work yields the CPU again and again before it sleeps, 14 to 590 times a MiB of a streamed answer. A third is the machine under a virtual one, which moves
 its memory and its CPUs about as it likes: a round of 2026-12-24's counts only where that machine was quiet too.
-
-Each run is of its day's code: the runs of 2026-12-23 are of commit e16d156a, those of 2026-12-24 of a0a273b6, that of 2026-12-25 of 4b4e33c8, those of 2026-12-26 of 6131ce31, of 6a98a749, of what
-follows 94fbe3e4 and of what follows 9568f2b7. Redirects, cookies, credentials, content
-codings and proxies came after the first two. A request that needs none of these costs no more for them: it runs 15,909 of the client's own
-instructions at 91561467, and ran 16,947 before the first of them (280b7e55), counted on 2026-12-25 with small answers over HTTP/1.1.
 
 ## HTTP/3
 
@@ -315,17 +393,3 @@ machine under the virtual one was quiet:
   just ended. One worker with all of them, which needs no count, brought 40,000 small answers a second at the most.
 - **With a connection or two for each worker** `SocketsHttpHandler` has the edge, by a fifth of the 64 KiB answers over eight connections.
 - **A limit that nobody reaches** costs a request 330 of the client's own instructions: 15,690 in the place of 15,360, where `SocketsHttpHandler` runs 17,190.
-
-## What the figures say
-
-- Over HTTP/3 `Workers` costs less in every scenario of its tables, on one core and on four, on a quiet machine and on a busy one: 1.2 to 6.8
-  times less on one quiet core. One long answer read as it comes costs 1.4 times less on the E5-2690 v2, and as much as with `SocketsHttpHandler` on the Platinum.
-- `Workers` is the cheaper with requests in flight together, over TLS with a content and without; in the clear contents of 1 MiB come out about even.
-- A content that flushes behind each small message costs `Workers` a thirtieth to a sixtieth of what it costs `SocketsHttpHandler`.
-- `Blocking` is the cheapest one request at a time, but it cannot keep many requests waiting: each holds a thread-pool
-  thread for its whole exchange.
-- One request at a time in the clear, `Workers` costs more than `SocketsHttpHandler`: each request crosses to a worker
-  and back, two thread switches against one.
-- Over HTTP/2 on one core, `Workers` costs about what `SocketsHttpHandler` does on 128-octet answers, many in flight (0.95 and 1.06) or one at a time (0.93 and 0.98), and less on
-  1 MiB answers, uploads and answers streamed to a reader that keeps up; on four cores, with its one connection per origin, less in every scenario.
-- Far from the server, `Workers` brings large answers over HTTP/2 and HTTP/3 faster than `SocketsHttpHandler`, which over HTTP/1.1 is its equal.

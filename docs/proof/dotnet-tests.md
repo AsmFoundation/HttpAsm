@@ -8,15 +8,15 @@ writing.
 
 ## The state of it
 
-2026-12-25: the tests of .NET 10.0.16, on the runtime they belong to, over four ways through the handler.
+2026-12-26: the tests of .NET 10.0.16, on the runtime they belong to, over four ways through the handler.
 
 | | One worker | Sixteen workers | One worker on io_uring | The blocking engine |
 |---|---:|---:|---:|---:|
 | .NET's own handler passes | 4,313 | 4,313 | 4,313 | 2,370 |
-| `HttpAsmHandler` passes, of these | 3,605 | 3,604 | 3,603 | 1,906 |
+| `HttpAsmHandler` passes, of these | 3,606 | 3,605 | 3,607 | 1,906 |
 | Not there yet | 362 | 362 | 362 | 92 |
-| Different on purpose | 223 | 224 | 225 | 126 |
-| What .NET's handler does inside, or its class of settings | 123 | 123 | 123 | 15 |
+| Different on purpose | 221 | 222 | 220 | 126 |
+| What .NET's handler does inside, or its class of settings | 124 | 124 | 124 | 15 |
 | What the blocking engine does not do | - | - | - | 231 |
 | Without a reason | 0 | 0 | 0 | 0 |
 
@@ -39,8 +39,8 @@ Many of these tests ask for no more than that a request fails, or ends when it i
 them, and the program that moves catches something else. So each test writes down which exceptions it was given, over both handlers: the type,
 the `HttpRequestError`, whether a cancellation names its token, and what lies inside.
 
-Of the 3,605 tests that pass over one worker, 584 were given exceptions. With 550 of them a program catches the same as over .NET's handler. The
-other 34:
+Of the 3,606 tests that pass over one worker, 588 were given exceptions. With 555 of them a program catches the same as over .NET's handler. The
+other 33:
 
 | Tests | Over .NET's handler | Over HttpAsm's |
 |---:|---|---|
@@ -48,7 +48,7 @@ other 34:
 | 10 | a connect that took too long names a token of the handler's own | names none; the `TimeoutException` inside is the same |
 | 3 | an `OperationCanceledException`, over HTTP/3 alone | a `TaskCanceledException`, which is one, as over the other versions |
 | 8 | what the test's `ConnectCallback` threw | the failure of the proxy that stands for the callback here |
-| 3 | - | the same exceptions, heard in another order |
+| 2 | - | one more: of the test before it, whose request ended after that test did |
 
 ## How it runs
 

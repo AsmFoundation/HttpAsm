@@ -154,6 +154,12 @@ machine's host left the virtual one alone meanwhile. What the count costs a requ
 
 What long answers read as streams cost over HTTP/1.1, by how they come (C5), is `2026-12-26-0302`: with a length and in chunks, in the clear and over TLS, before a read got all of a turn and since.
 
+What contents cost over TLS (C5) is `2026-12-26-0431`: in one piece, as streams and in chunks, over HTTP/1.1 and HTTP/2, before a client sealed whole records and since.
+
+What C5 cost whoever needs nothing of it is `2026-12-26-0523-httpclient-c4`: C4's handler and C5's side by side, with .NET's beside them.
+
+What everything costs at C5's end is `2026-12-26-0542`: every scenario over every protocol, and what lies above the connection, from one build, each on two machines. `docs/benchmarks/httpclient.md` begins with its tables.
+
 C4g's reports of 2026-12-23 are several runs each, one file a question, each with what its kinds' labels were and what else its machine
 did: the runs of record on a quiet virtual machine (`-1646`: HTTP/3 on one core and on four, HTTP/2, HTTP/1.1) and on a busy host (`-1843`), and the
 rivals behind them - how a client's worker is scheduled (`-1449`, `-1626`), a pacer that keeps what a late wake earned (`-1552`), a server's

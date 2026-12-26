@@ -9,7 +9,7 @@ This file is the single plan: the decisions, the architecture and the milestones
 decisions are made. Evidence (measurements, test reports) lives next to the code that produced
 it.
 
-**Status (2026-12-25):** in development. M1 is complete, and so are phase H (M1's code hardened
+**Status (2026-12-26):** in development. M1 is complete, and so are phase H (M1's code hardened
 and accelerated), M2 (crypto and TLS 1.3: the engine both ways, HTTPS on both backends, and
 its proof - the registry gate, RFC 8448's traces, BoGo, tlsfuzzer, interop, the fuzzing
 campaign, the benchmarks against OpenSSL, nginx and h2o), M3 (TLS 1.2 and certificates) and M4
@@ -18,8 +18,8 @@ runner in both roles, browsers and curl over HTTP/3, the fuzzing campaign, the b
 nginx, h2o, quiche, ngtcp2, OpenSSL and msquic; section 7). M5, the .NET interfaces, is under way
 since 2026-12-12, the client first (the owner: "All of M5 here, client first"): `HttpAsmHandler`, the
 handler under .NET's `HttpClient`, speaks HTTP/1.1, HTTP/2 and HTTP/3 (C0 to C4, 2026-12-24) and does what
-lies above the wire - redirects, cookies, credentials, content codings, proxies (C5, on `main` since
-2026-12-25, its proofs being finished); C6, parity with .NET's own handler, is next. The ASP.NET Core server that
+lies above the wire - redirects, cookies, credentials, content codings, proxies (C5, 2026-12-26);
+C6, parity with .NET's own handler, is next, on the owner's word. The ASP.NET Core server that
 replaces Kestrel (`HttpAsm.AspNetCore.Kestrel`, M5's server) has its P0 done (section 7, "M5's
 server, pulled forward"): built for whole bodies, measured on one core (Inlined and
 SinglethreadDecoupled's rings 2.7-3.2x cheaper than Kestrel on HTTP/1.1), the owner's pick kept.
@@ -12769,6 +12769,8 @@ it what a request leaves for the collector:
   address, never a `Uri`, and no longer than the address holds: `HostResolver` says that of an address it gave (`KeptAddress`), and ends its time when a request to it failed or another lookup brought another one. Not kept is what a proxy stands before, for the proxy is asked for each request, and a link-local address, whose zone may be
   another interface's a moment later.
 
+*Counted again at C5's end* (2026-12-26, 6b41c499, five rounds, the same machine): 16,045 where C4's build runs 16,831; over the blocking engine 16,176 and 16,500; over HTTP/2 18,797 and 19,249. .NET's handler, set to decode, runs 22,499 and 29,319.
+
 *What it does not do.* With credentials of the program's the chain stays .NET's, one stage around the other: there a stage between the redirects' and the connection sends the request again, and it alone knows which answer is the last. A request that nobody challenges takes 21,664 there, .NET's 21,038, and 16,013 without them
 (neither codings nor a proxy asked for in either). And the workers' engine posts a request in an asynchronous method, for the sake of contents that it reads before it posts them; a request without a content could go without. Tried as a rival, that took some 860 fewer, and was not built: every request goes out there, and three parts were
 changing it on that day.
@@ -14237,7 +14239,7 @@ control: a test that .NET's passes and ours does not is a fault, or has its reas
   SETTINGS, HPACK's and QPACK's compression, names in capitals over HTTP/2 and HTTP/3, and a client's credit, all of which no RFC lets a server refuse or asks of a client.
 - **A reason names its failure.** The first lines of `verdicts.tsv` went by a test's name alone, and a second fault in the same test hid behind them. Each has the words now that its failure must have. That showed two at once: a cancelled request over the blocking engine waited for its content, and had stood under
   "that engine reads a content whole"; and one reason was wrong, a certificate's callback under "refused before anything is dialled".
-- **The ways through the handler** are names: `httpasm` (one worker: most of the tests' servers take one connection), `httpasm-N`, `httpasm-uring[-N]`, `httpasm-blocking`. One worker passes 3,605, sixteen 3,604, one on io_uring 3,603; the three apart are .NET's own dice (a server of theirs draws HTTP/1.0 one time in ten; an answer comes whole with its
+- **The ways through the handler** are names: `httpasm` (one worker: most of the tests' servers take one connection), `httpasm-N`, `httpasm-uring[-N]`, `httpasm-blocking`. One worker passes 3,605, sixteen 3,604, one on io_uring 3,603 (at C5's end 3,606, 3,605 and 3,607); the three apart are .NET's own dice (a server of theirs draws HTTP/1.0 one time in ten; an answer comes whole with its
   head, or not). The blocking engine passes 1,906 of the 2,370 that ask for nothing it has not.
 - **The outer loop is part of it.** Its name says "external servers", and half of its methods never ask one; the other half ask .NET's own test server, whose source is in the clone (`server/`).
 - **Which exception.** Many of these tests want no more than that one came. `Heard.cs` writes down which: of 584 tests with exceptions a program catches the same over both handlers with 550. Of the other 34 ten are more exact with ours, ten are a connect that took too long, whose exception names no token where .NET's names one that no program has,
@@ -14447,3 +14449,24 @@ KeyUpdate asked for while records wait, a server's small record_size_limit, piec
 tests written or sharpened for them; the last changes nothing, for an engine that is given no buffer seals into its own output, which is what the branch behind a refused one asks for.
 
 *Left:* the head of an upload in pieces still goes by itself, over TLS as in the clear.
+
+**C5 is complete** (2026-12-26; begun on 2026-12-24). What .NET's handler does for a program above the wire, `HttpAsmHandler` does too: it follows redirects, keeps cookies, answers a server or a proxy that asks who is there - Basic and Digest by the library, NTLM and Negotiate by .NET's
+`NegotiateAuthentication` over one connection -, undoes gzip, deflate, Brotli and Zstandard, and goes through HTTP, HTTPS and SOCKS proxies. It reads trailers, and so carries gRPC's calls. Everything of that which computes is in the C ABI as well, for a program without .NET.
+
+Four parts were planned. Most of the work was under them: whatever a part met of C0 to C4's was held to .NET's handler too, by .NET's own tests, by readers who had not written it, and by a program that draws its cases. The records above say what each of them found.
+
+*Its proof:*
+
+- **What is written:** 169 rows more in the registry - RFC 7616 (Digest) 74, 6265 (cookies) 63, 1928 and 1929 (SOCKS 5) 19, 7617 (Basic) 10, 9659 and 4559 three -, each proven by a test or deferred with its reason.
+- **What .NET's handler does:** 3,606 of the 4,313 tests of .NET's own that its handler passes, each of the others with its reason; 441 of grpc-dotnet's 449 over HTTP/2 and over HTTP/3, where .NET's handler passes 449 and 444; .NET's stress program, 4,989,771 requests without a failure;
+  the drawn programs, 85,000 and 145,000, beside .NET's handler; 216 addresses on the Internet, asked seven ways each.
+- **What may go wrong:** 3,017 mutants, 14 more fuzzers (81 now), the fault program over the handler's part of the library, servers that say too much or nothing, every block and edge run or listed with its reason, the whole suite again and again on many machines (64 runs of it found two faults that nothing
+  else had shown), on both backends at every CPU tier.
+
+*What it costs* is in `docs/benchmarks/httpclient.md` ("Every protocol, from one build") and `benchmarks/results/2026-12-26-0542-httpclient.md`: `SocketsHttpHandler`'s processor time is 1.7 and 1.8 times ours for a small answer over HTTP/1.1 with TLS, 1.3 to 1.7 times for a content and 3.3 and 3.5 times where each request opens a connection; even for small answers over HTTP/2 and 1.5 to 2.8 times
+  for answers and contents of 1 MiB; 1.3 to 6.8 times over HTTP/3, answers read as streams about even; 1.2 to 4.2 times for what lies above the connection. One request at a time costs ours up to 1.4 times as much, but over HTTP/3.
+
+*What C5 cost those who need nothing of it:* nothing. C4 (280b7e55) and 26351c51 side by side, .NET's processor time over each (one core, five rounds): a handler that nobody set anything of 1.83 and 1.87 (1.20 and 1.25 over the blocking engine), over HTTP/2 1.17 and 1.17; small answers over TLS 2.30 and 2.34, with a connection for each request 3.60 and 3.60; contents of
+  1 KiB 1.65 and 1.59, of 1 MiB 0.99 and 0.98; answers of 1 MiB 2.21 and 1.77, whose rounds lie anywhere from 1.0 to 3.0 with either (`benchmarks/results/2026-12-26-0523-httpclient-c4.md`).
+
+*Left, for C6 and on the owner's word:* what the records above name under "Left"; the questions for the owner are written down as pages. Next: C6, parity.
