@@ -430,10 +430,10 @@ public sealed class HttpClientProxyTests
         using var pki = new TlsTestPki(["origin.test"]);
         using var origin = new TlsOrigin(pki.Server, connection =>
         {
-            // (one answer for each connection, so that every request opens a tunnel)
+            // (one answer for each connection, so that every request opens a tunnel. It says so: .NET's handler goes by the answer alone, and could send the next request into a tunnel that is closing)
             if (TlsOrigin.ReadHead(connection.Stream) is { } head)
             {
-                TlsOrigin.Answer(connection.Stream, Encoding.Latin1.GetBytes(ProxyCases.Field(head, "User-Agent")));
+                TlsOrigin.Answer(connection.Stream, Encoding.Latin1.GetBytes(ProxyCases.Field(head, "User-Agent")), closes: true);
             }
         });
         using ScriptedProxy through = ScriptedProxy.Tunnels(origin.Port);

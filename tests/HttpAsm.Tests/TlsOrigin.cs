@@ -333,9 +333,10 @@ internal sealed class TlsOrigin : IDisposable
     /// <summary>Writes a 200 answer with a Content-Length body.</summary>
     /// <param name="stream">The connection's stream.</param>
     /// <param name="body">The body.</param>
-    public static void Answer(Stream stream, byte[] body)
+    /// <param name="closes">Whether the answer says that its connection closes behind it: by that alone .NET's handler knows, and sends no other request over it.</param>
+    public static void Answer(Stream stream, byte[] body, bool closes = false)
     {
-        stream.Write(Encoding.Latin1.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\n\r\n"));
+        stream.Write(Encoding.Latin1.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\n{(closes ? "Connection: close\r\n" : "")}\r\n"));
         stream.Write(body);
         stream.Flush();
     }

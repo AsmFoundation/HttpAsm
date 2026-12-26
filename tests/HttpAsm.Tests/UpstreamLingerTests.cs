@@ -202,7 +202,7 @@ public sealed unsafe class UpstreamLingerTests
                     call.WaitSent(++_pieces);
                     Pause.AtLeast(20);                                          // (it leaves the output at the end of the turn that took it)
                 }
-                while (OwnSocket.NotSent(socket) == 0);
+                while (!OwnSocket.IsFull(socket));
             }
             else
             {
@@ -695,7 +695,7 @@ public sealed unsafe class UpstreamLingerTests
                 OwnSocket.Narrow(socket);
                 Assert.Equal(0, call.Send(UpstreamH2Tests.Pattern(60_000)));
                 call.WaitSent(1);
-                Assert.True(SpinWait.SpinUntil(() => OwnSocket.NotSent(socket) > 0, 20_000), "the socket had room for all of it");
+                Assert.True(SpinWait.SpinUntil(() => OwnSocket.IsFull(socket), 20_000), "the socket had room for all of it");
             }
             else
             {

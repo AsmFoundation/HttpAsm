@@ -530,8 +530,10 @@ public sealed class HttpClientPlacesTests
         {
             while (RawUpstream.TryReadHead(socket, out string head, out List<byte> _rest))
             {
-                socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8.ToArray());
-                if (head.Contains("Connection: close", StringComparison.OrdinalIgnoreCase))
+                // (It says that it closes: .NET's handler goes by the answer alone, and sent the last request over the connection that was closing, once in dozens of runs of all tests.)
+                bool closes = head.Contains("Connection: close", StringComparison.OrdinalIgnoreCase);
+                socket.Send([.. "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"u8, .. closes ? "Connection: close\r\n\r\nok"u8 : "\r\nok"u8]);
+                if (closes)
                 {
                     break;
                 }

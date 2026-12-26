@@ -914,9 +914,9 @@ public sealed class HttpClientConversationTests
         /// <exception cref="OperationCanceledException">It heard.</exception>
         protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
         {
-            await stream.FlushAsync(cancellationToken);
             try
             {
+                await stream.FlushAsync(cancellationToken);                 // (inside: the whole answer can be here before this is over, which then is what hears of it)
                 await Task.Delay(Timeout.Infinite, cancellationToken);
             }
             finally

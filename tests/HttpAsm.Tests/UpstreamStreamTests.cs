@@ -2198,6 +2198,9 @@ internal sealed unsafe partial class StreamCall
     /// <summary>Waits for head().</summary>
     public void WaitHead() => Assert.True(headSeen.Wait(20_000), "head() never came");
 
+    /// <summary>Whether head() is over, for a test that has more to say of a call that stays out than <see cref="WaitHead"/> has. <see cref="Status"/> and <see cref="HeadError"/> do not tell it: they are written first, an answer that came whole after them.</summary>
+    public bool HeadOver => headSeen.IsSet;
+
     /// <summary>Waits until on_body ran this many times.</summary>
     /// <param name="count">How many calls.</param>
     public void WaitCalls(int count) =>

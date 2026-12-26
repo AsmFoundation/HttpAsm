@@ -353,12 +353,30 @@ internal static unsafe class OwnSocket
         }
     }
 
-    /// <summary>What a socket has that its peer's window has no room for: more than 0, and only what its own buffer has left goes in still.</summary>
+    /// <summary>What a socket has and has not sent. Footgun: that is more than 0 for a moment in every write, with room for all of it, and for as long as the writer has no processor just then: whoever wants to know whether there is
+    /// room asks <see cref="IsFull"/>.</summary>
     /// <param name="socket">The descriptor.</param>
     /// <returns>The octets.</returns>
     /// <exception cref="InvalidOperationException">The kernel does not say.</exception>
     public static int NotSent(int socket) =>
         Native.SocketQueue(socket, OutputNotSent, out int octets) == 0 ? octets : throw new InvalidOperationException("the kernel does not say what waits");
+
+    /// <summary>Whether a socket has octets that its peer's window has no room for: only what its own buffer has left goes in still. It takes 50 ms where there are any, for a look that falls into a write sees such octets too
+    /// (<see cref="NotSent"/>): what waits for room is still there at the second look, as much as before.</summary>
+    /// <param name="socket">The descriptor.</param>
+    /// <returns>True: it is full.</returns>
+    /// <exception cref="InvalidOperationException">The kernel does not say.</exception>
+    public static bool IsFull(int socket)
+    {
+        int waits = NotSent(socket);
+        if (waits == 0)
+        {
+            return false;
+        }
+
+        Pause.AtLeast(50);
+        return NotSent(socket) == waits;
+    }
 
     /// <summary>Waits until the library has read all that an origin of this process said: a reset behind it would throw away what still lies in the client's socket, and no pause is long enough for that on a machine without time.</summary>
     /// <param name="peer">The origin's end of the connection. What it said has come: over loopback a send is over once it has.</param>

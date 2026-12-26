@@ -1209,7 +1209,7 @@ public sealed unsafe partial class UpstreamH3Tests
 
             foreach ((StreamCall call, byte[] body, int pieces) in calls)
             {
-                Assert.True(SpinWait.SpinUntil(() => call.Status != -1 || call.HeadError != 0, 60_000), $"no head\n{origin.Describe()}");
+                Assert.True(SpinWait.SpinUntil(() => call.HeadOver, 60_000), $"no head\n{origin.Describe()}");
                 Assert.True(call.HeadError == 0, $"head {call.HeadError}\n{origin.Describe()}");
                 Assert.Equal(Said(body), TextOf(call));
                 call.WaitSent(pieces);

@@ -386,9 +386,9 @@ public sealed class HttpClientUploadTests
         /// <exception cref="OperationCanceledException">It heard.</exception>
         protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
         {
-            await stream.WriteAsync(new byte[1], cancellationToken);
             try
             {
+                await stream.WriteAsync(new byte[1], cancellationToken);    // (inside: the request can be over before this is, which then is what hears of it)
                 await Task.Delay(Timeout.Infinite, cancellationToken);
             }
             finally

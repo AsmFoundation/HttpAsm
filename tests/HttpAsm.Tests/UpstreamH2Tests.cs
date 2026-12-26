@@ -7603,6 +7603,9 @@ internal sealed unsafe class H2Call
     /// <param name="ms">How long.</param>
     public void Wait(int ms = 20_000) => Assert.True(done.Wait(ms), "done() never came");
 
+    /// <summary>Whether done() is over, for a test that has more to say of a call that stays out than <see cref="Wait"/> has. <see cref="Status"/> and <see cref="Error"/> do not tell it: they are written first, the body after them.</summary>
+    public bool Over => done.IsSet;
+
     /// <summary>A native copy of a body to lend, freed with the call.</summary>
     /// <param name="body">The body.</param>
     /// <returns>The copy.</returns>

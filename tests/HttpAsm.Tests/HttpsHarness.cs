@@ -215,14 +215,20 @@ internal sealed class EngineTlsServer : IDisposable
     /// <summary>Starts listening and serving.</summary>
     /// <param name="make">Makes each connection's engine (a fresh server harness).</param>
     /// <param name="script">What the server does on each connection.</param>
+    /// <param name="receiveBuffer">The accepted sockets' receive buffer, set on the listener (0: the kernel's own, which grows). What a client sends to a server that does not read goes no further than this.</param>
     /// <remarks>The accept loop gets a thread of its own (LongRunning), not one of the pool's: it
     /// blocks in AcceptSocket and in the script's reads, and under the suite's parallel load a
     /// starved pool once started it after a client's 300 ms timeout had passed
     /// (TimesOutAnAnswerThatStops failed its connect in two of the coverage gate's six suite runs,
     /// 2026-12-01). A dedicated thread starts at once, whatever the pool is doing.</remarks>
-    public EngineTlsServer(Func<TlsServerHarness> make, Action<EngineTlsPeer> script)
+    public EngineTlsServer(Func<TlsServerHarness> make, Action<EngineTlsPeer> script, int receiveBuffer = 0)
     {
         listener = new TcpListener(IPAddress.Loopback, 0);
+        if (receiveBuffer > 0)
+        {
+            listener.Server.ReceiveBufferSize = receiveBuffer;              // before the listen: what accepted sockets offer
+        }
+
         listener.Start();
         Port = ((IPEndPoint)listener.LocalEndpoint).Port;
         loop = Task.Factory.StartNew(() =>

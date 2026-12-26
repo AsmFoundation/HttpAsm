@@ -556,11 +556,13 @@ public sealed class HttpsSendTests
     /// A content whose answer came first, through a proxy that speaks TLS itself: as the client's worker stops, the end of it lies in a record of the lower layer, the proxy's, and nowhere above. The stop waits for that too, and the origin gets
     /// the content whole.
     /// </summary>
+    /// <remarks>The record has to stay there until the proxy reads, so both sockets keep a few KiB, and the end of the content is longer than they have left. (Until 2026-12-26 the proxy's was as wide as the kernel makes them, and one look at the
+    /// client's told that it was full. A look that fell into a write found it so with room for everything: the proxy's kernel had it all, and the stop was over at the client's next look at it, in 291 ms, twice in a hundred runs of the suite.)</remarks>
     [Fact]
     public unsafe void DeliversAnAnsweredContentUnderTwoLayers()
     {
         Platform.RequireLinuxX64();
-        byte[] piece = UpstreamH2Tests.Pattern(4_000), end = UpstreamH2Tests.Pattern(9_000);
+        byte[] piece = UpstreamH2Tests.Pattern(4_000), end = UpstreamH2Tests.Pattern(10_800);
         string? came = null;
         using var windows = new ManualResetEventSlim();                     // the client knows how much it may send
         using var quiet = new ManualResetEventSlim();                       // the proxy reads nothing of the client's any more
@@ -611,7 +613,7 @@ public sealed class HttpsSendTests
             quiet.Set();
             Relay(false, () => goesOn.IsSet);
             Relay(true, () => peer.Ended);
-        });
+        }, receiveBuffer: 4_096);
         using var inside = new HttpsClientConfig(["h2"]);
         using var around = new HttpsClientConfig(["http/1.1"]);
         var content = new List<byte>();
@@ -632,7 +634,7 @@ public sealed class HttpsSendTests
                 call.WaitSent(++pieces);
                 Pause.AtLeast(5);                                           // (it leaves the output at the end of the turn that took it)
             }
-            while (OwnSocket.NotSent(socket) == 0);
+            while (!OwnSocket.IsFull(socket));
             Assert.Equal(0, call.Send(end, last: true));
             content.AddRange(end);
             call.WaitSent(pieces + 1);

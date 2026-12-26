@@ -232,14 +232,17 @@ public sealed class HttpClientRefusedContentTests
         Platform.RequireLinuxX64();
         foreach (SideBySideHandler which in hears ? [SideBySideHandler.Workers] : Both)
         {
-            using var server = new Refuser(times, leavesOut);
-            using HttpClient client = SideBySide.Client(which);
-            Told content = Slow(hears);
-            using HttpRequestMessage request = server.Post(content);
-            using HttpResponseMessage response = await client.SendAsync(request, Ends);
-            Assert.Equal((which, $"heard: {First}{Second}"), (which, await response.Content.ReadAsStringAsync(Ends)));
-            Assert.Equal((which, times + 1, times + 1), (which, content.Asked, server.Began));
-            server.AssertNoFailures();
+            await RoundAsync(which, async () =>
+            {
+                using var server = new Refuser(times, leavesOut);
+                using HttpClient client = SideBySide.Client(which);
+                Told content = Slow(hears);
+                using HttpRequestMessage request = server.Post(content);
+                using HttpResponseMessage response = await client.SendAsync(request, Ends);
+                Assert.Equal((which, $"heard: {First}{Second}"), (which, await response.Content.ReadAsStringAsync(Ends)));
+                Assert.Equal((which, times + 1, times + 1), (which, content.Asked, server.Began));
+                server.AssertNoFailures();
+            });
         }
     }
 
@@ -254,14 +257,17 @@ public sealed class HttpClientRefusedContentTests
         Platform.RequireLinuxX64();
         foreach (SideBySideHandler which in Both)
         {
-            using var server = new Refuser(int.MaxValue, leavesOut);
-            using HttpClient client = SideBySide.Client(which);
-            Told content = Slow(hears: false);
-            using HttpRequestMessage request = server.Post(content);
-            long code = leavesOut && which == SideBySideHandler.DotNet ? H2Peer.NoError : H2Peer.RefusedStream;
-            await IsToldAsync(client.SendAsync(request, Ends), code, which.ToString());
-            Assert.Equal((which, 4, 4), (which, content.Asked, server.Began));
-            server.AssertNoFailures();
+            await RoundAsync(which, async () =>
+            {
+                using var server = new Refuser(int.MaxValue, leavesOut);
+                using HttpClient client = SideBySide.Client(which);
+                Told content = Slow(hears: false);
+                using HttpRequestMessage request = server.Post(content);
+                long code = leavesOut && which == SideBySideHandler.DotNet ? H2Peer.NoError : H2Peer.RefusedStream;
+                await IsToldAsync(client.SendAsync(request, Ends), code, which.ToString());
+                Assert.Equal((which, 4, 4), (which, content.Asked, server.Began));
+                server.AssertNoFailures();
+            });
         }
     }
 
@@ -289,14 +295,17 @@ public sealed class HttpClientRefusedContentTests
             var rounds = new List<double[]>();
             for (int round = 0; round < 5; round++)
             {
-                using var server = new Refuser(int.MaxValue);
-                using HttpClient client = SideBySide.Client(which);
-                using HttpRequestMessage request = server.Post(Quick());
-                await IsToldAsync(client.SendAsync(request, Ends), H2Peer.RefusedStream, which.ToString());
-                double[] at = [.. server.BeganAt];
-                Assert.Equal((which, 4), (which, at.Length));
-                rounds.Add([.. at.Zip(at.Skip(1), (a, b) => b - a)]);
-                server.AssertNoFailures();
+                await RoundAsync(which, async () =>
+                {
+                    using var server = new Refuser(int.MaxValue);
+                    using HttpClient client = SideBySide.Client(which);
+                    using HttpRequestMessage request = server.Post(Quick());
+                    await IsToldAsync(client.SendAsync(request, Ends), H2Peer.RefusedStream, which.ToString());
+                    double[] at = [.. server.BeganAt];
+                    Assert.Equal((which, 4), (which, at.Length));
+                    rounds.Add([.. at.Zip(at.Skip(1), (a, b) => b - a)]);
+                    server.AssertNoFailures();
+                });
             }
 
             double[] pauses = [.. Enumerable.Range(0, 3).Select(i => rounds.Select(r => r[i]).Order().ElementAt(2))];
@@ -359,58 +368,56 @@ public sealed class HttpClientRefusedContentTests
         uint? code = how switch { "INTERNAL_ERROR" => H2Peer.InternalError, "CANCEL" => H2Peer.Cancel, _ => null };
         foreach (SideBySideHandler which in Both)
         {
-            int began = 0;
-            using var origin = new RawH2Origin((peer, _) =>
+            await RoundAsync(which, async () =>
             {
-                peer.Handshake();
-                int ended = 0;
-                while (peer.ReadFrame() is { } frame)
+                int began = 0;
+                using var origin = new RawH2Origin((peer, _) =>
                 {
-                    if (frame.Type == H2Peer.Headers)
+                    peer.Handshake();
+                    int ended = 0;
+                    while (peer.ReadFrame() is { } frame)
                     {
-                        Interlocked.Increment(ref began);
-                    }
+                        if (frame.Type == H2Peer.Headers)
+                        {
+                            Interlocked.Increment(ref began);
+                        }
 
-                    if (frame.Type != H2Peer.Data || frame.Stream == ended)
-                    {
-                        continue;
-                    }
+                        if (frame.Type != H2Peer.Data || frame.Stream == ended)
+                        {
+                            continue;
+                        }
 
-                    ended = frame.Stream;
-                    if (code is { } told)
-                    {
-                        peer.SendU32(H2Peer.RstStream, frame.Stream, told);
-                        continue;
-                    }
+                        ended = frame.Stream;
+                        if (code is { } told)
+                        {
+                            peer.SendU32(H2Peer.RstStream, frame.Stream, told);
+                            continue;
+                        }
 
-                    if (how != "no word")
-                    {
-                        peer.SendGoAway(frame.Stream, H2Peer.NoError);
-                    }
+                        if (how != "no word")
+                        {
+                            peer.SendGoAway(frame.Stream, H2Peer.NoError);
+                        }
 
-                    return;                                                 // (the connection closes)
+                        return;                                                 // (the connection closes)
+                    }
+                });
+                using HttpClient client = SideBySide.Client(which);
+                Told content = Slow(hears: false);
+                using var request = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{origin.Port}/") { Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionExact, Content = content };
+                if (code is { } hears)
+                {
+                    await IsToldAsync(client.SendAsync(request, Ends), hears, $"{which}: {how}");
                 }
+                else
+                {
+                    await Assert.ThrowsAsync<HttpRequestException>(() => client.SendAsync(request, Ends));
+                }
+
+                await Task.Delay(100, Ends);                                    // (a second sending would have begun by then)
+                Assert.Equal((which, how, 1, 1), (which, how, content.Asked, Volatile.Read(ref began)));
+                origin.AssertNoFailures();
             });
-            using HttpClient client = SideBySide.Client(which);
-            Told content = Slow(hears: false);
-            using var request = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{origin.Port}/") { Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionExact, Content = content };
-            if (code is { } hears)
-            {
-                // (.NET's handler cancels the content's next write as the reset comes, and tells the program of whichever of the two it sees first: of the reset, but for once in twenty runs of all tests.)
-                Task<HttpResponseMessage> sending = client.SendAsync(request, Ends);
-                if (which != SideBySideHandler.DotNet || await Record.ExceptionAsync(() => sending) is not TaskCanceledException)
-                {
-                    await IsToldAsync(sending, hears, $"{which}: {how}");
-                }
-            }
-            else
-            {
-                await Assert.ThrowsAsync<HttpRequestException>(() => client.SendAsync(request, Ends));
-            }
-
-            await Task.Delay(100, Ends);                                    // (a second sending would have begun by then)
-            Assert.Equal((which, how, 1, 1), (which, how, content.Asked, Volatile.Read(ref began)));
-            origin.AssertNoFailures();
         }
     }
 
@@ -651,6 +658,29 @@ public sealed class HttpClientRefusedContentTests
         }
 
         Assert.Equal("0 messages", Encoding.ASCII.GetString(await call.ResponseAsync));
+    }
+
+    /// <summary>
+    /// One round of a test with one handler, and another one where .NET's lost a race of its own: as a reset comes it cancels what the content writes next, and it waits for the content and for the answer at once. Whichever it sees end first is what
+    /// its program hears: nearly always of the server's reset, but once in some dozens of runs of all tests of a cancellation that nobody asked for, and then it sends nothing again either. Ours has one round.
+    /// </summary>
+    /// <param name="which">Whose handler.</param>
+    /// <param name="round">The round, with a server, a client and a content of its own.</param>
+    /// <returns>The round that counts.</returns>
+    private static async Task RoundAsync(SideBySideHandler which, Func<Task> round)
+    {
+        for (int lost = 0; ; lost++)
+        {
+            try
+            {
+                await round();
+                return;
+            }
+            catch (Exception e) when (which == SideBySideHandler.DotNet && lost < 10 && !Ends.IsCancellationRequested && (e as TaskCanceledException ?? e.InnerException) is TaskCanceledException)
+            {
+                // (the exception itself, or inside that of an Assert.Throws that waited for another)
+            }
+        }
     }
 
     /// <summary>Holds that a request failed because its server did nothing with it.</summary>

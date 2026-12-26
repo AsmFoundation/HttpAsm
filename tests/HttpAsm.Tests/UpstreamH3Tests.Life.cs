@@ -581,7 +581,7 @@ public sealed unsafe partial class UpstreamH3Tests
             for (int i = 0; i < calls.Length; i++)
             {
                 H2Call call = calls[i];
-                Assert.True(SpinWait.SpinUntil(() => call.Status != -1 || call.Error != 0, 20_000), $"call {i} waits\n{origin.Describe()}");
+                Assert.True(SpinWait.SpinUntil(() => call.Over, 20_000), $"call {i} waits\n{origin.Describe()}");
                 Assert.True(call.Error == 0, $"call {i}: {call.Error}\n{origin.Describe()}");
                 Assert.Equal(i % 4 * 2000, call.Body.Length);
             }
@@ -684,7 +684,7 @@ public sealed unsafe partial class UpstreamH3Tests
 
             foreach ((StreamCall call, byte[] body) in streamed)
             {
-                Assert.True(SpinWait.SpinUntil(() => call.Status != -1 || call.HeadError != 0, 60_000), $"no head, {body.Length} octets\n{origin.Describe()}");
+                Assert.True(SpinWait.SpinUntil(() => call.HeadOver, 60_000), $"no head, {body.Length} octets\n{origin.Describe()}");
                 Assert.True(call.HeadError == 0, $"{body.Length} octets: head {call.HeadError}\n{origin.Describe()}");
                 Assert.Equal(1, call.Stream == 0 ? 1 : call.ReadToEnd(10_000));
                 Assert.Equal(UpstreamH2Tests.Digest(body),
