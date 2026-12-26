@@ -36,6 +36,9 @@ internal sealed class TlsBridge : IDisposable
     /// <summary>Set by <see cref="Dispose"/>: the thread ends at its next turn.</summary>
     private volatile bool stopping;
 
+    /// <summary>1 once <see cref="Dispose"/> began: the engine is freed once.</summary>
+    private int over;
+
     /// <summary>
     /// Shakes hands as the server on an accepted socket (on the caller's thread: the engine is no other thread's yet),
     /// then, connected, starts moving the octets.
@@ -86,9 +89,14 @@ internal sealed class TlsBridge : IDisposable
         }
     }
 
-    /// <summary>Stops the bridge's thread and closes both sockets and the engine.</summary>
+    /// <summary>Stops the bridge's thread and closes both sockets and the engine. Again, from any thread: nothing more.</summary>
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref over, 1) != 0)
+        {
+            return;
+        }
+
         stopping = true;
         if (thread.ManagedThreadId != Environment.CurrentManagedThreadId)
         {

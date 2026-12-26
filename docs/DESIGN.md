@@ -11910,7 +11910,9 @@ connections than the first answer's, while against Kestrel speaking both h2 is c
 two window checks (a streamed stream's window is 64 KiB at its final head, and the frames after the head lie in an input
 of 64 KiB with the head's frame, so their payloads stay below it; the connection's window never falls below 8 MiB less a
 read), and `ha_uh2_settle_due`'s skip of a connection the batch closed (rare: only a memory failure in another settle on
-the same connection closes one there).
+the same connection closes one there). (Of the last one the reason was wrong. A fuzzer's replay on CI ran that branch on 2026-12-26: a
+server's reset that the worker has not heard of yet fails the send of the read's turn just as well.
+`UpstreamH2Tests.SettlesNothingWhereTheConnectionFailedInTheBatch` makes it so each time, and the list has two.)
 
 Run here (WSL). The library committed is the one measured as v3 (`-1733`, `-1743`) and in `-1755`: libhttpasm.so's
 SHA-256 is 776b54ad54da82fb... for all three. The handler's changes after the measurement - the default's flip (v3-one's
@@ -14475,7 +14477,7 @@ Four parts were planned. Most of the work was under them: whatever a part met of
 - **What .NET's handler does:** 3,606 of the 4,313 tests of .NET's own that its handler passes, each of the others with its reason; 441 of grpc-dotnet's 449 over HTTP/2 and over HTTP/3, where .NET's handler passes 449 and 444; .NET's stress program, 4,989,771 requests without a failure;
   the drawn programs, 85,000 and 145,000, beside .NET's handler; 216 addresses on the Internet, asked seven ways each.
 - **What may go wrong:** 3,051 mutants, 14 more fuzzers (81 now), the fault program over the handler's part of the library, servers that say too much or nothing, every block and edge run or listed with its reason, the whole suite again and again on many machines (64 runs of it found two faults that nothing
-  else had shown), on both backends at every CPU tier.
+  else had shown), on both backends at every CPU tier. (A hundred runs more, that evening, showed none: five were red, by three tests that lost a race with themselves, b116a5b10.)
 
 *What it costs* is in `docs/benchmarks/httpclient.md` ("Every protocol, from one build") and `benchmarks/results/2026-12-26-0542-httpclient.md`: `SocketsHttpHandler`'s processor time is 1.7 and 1.8 times ours for a small answer over HTTP/1.1 with TLS, 1.3 to 1.7 times for a content and 3.3 and 3.5 times where each request opens a connection; even for small answers over HTTP/2 and 1.5 to 2.8 times
   for answers and contents of 1 MiB; 1.3 to 6.8 times over HTTP/3, answers read as streams about even; 1.2 to 4.2 times for what lies above the connection. One request at a time costs ours up to 1.4 times as much, but over HTTP/3.

@@ -6294,6 +6294,78 @@ public sealed unsafe class UpstreamH2Tests
         }
     }
 
+    /// <summary>Whether a port on 127.0.0.1 has a client, as the kernel lists them: one whose connection was reset is none any more, whether or not it has looked.</summary>
+    /// <param name="port">The port.</param>
+    /// <returns>True while it has one.</returns>
+    private static bool HasClient(int port) => File.ReadLines("/proc/self/net/tcp").Skip(1)
+        .Any(line => line.Split(' ', StringSplitOptions.RemoveEmptyEntries)[2].EndsWith($":{port:X4}", StringComparison.Ordinal));
+
+    /// <summary>
+    /// (C5) A connection that a batch of posts gave a request may be gone before the batch is over, and then there is nothing to settle on it (ha_uh2_settle_due). Here its server resets it in the middle of the batch, which the worker cannot know, and the last post is a read of a
+    /// body under way there: its turn sends what waits on the connection, the request's HEADERS too, and so meets the reset. The request, of which nothing had left, goes again over a new connection; the body's reader hears of the failure.
+    /// </summary>
+    /// <remarks>The post between the two holds the worker until the reset has arrived: its address is one that connect(2) itself refuses, so its done() runs inside the batch. (A reset before the batch is no good: on io_uring the worker sees it first.)</remarks>
+    [Fact]
+    public void SettlesNothingWhereTheConnectionFailedInTheBatch()
+    {
+        Platform.RequireLinuxX64();
+        using var held = new ManualResetEventSlim();
+        using var reset = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, number) =>
+        {
+            peer.Handshake();
+            int stream = peer.Next().Stream;
+            if (number != 1)
+            {
+                peer.Respond(stream, 200, "again"u8.ToArray());
+                peer.WaitForClose();
+                return;
+            }
+
+            peer.SendHeaders(stream, false, (":status", "200"));
+            peer.SendData(stream, "part"u8, false);
+            Assert.True(held.Wait(20_000), "nothing held the worker");
+            peer.Abort();
+            reset.Set();
+        });
+        using var engine = new StreamEngine(workers: 1);
+        UpstreamMember* broadcast = stackalloc UpstreamMember[1];
+        broadcast[0] = new UpstreamMember { Address = HttpAsmAddress.FromIpv4(0xFFFFFFFF, 80) };
+        nint nowhere = TestProxy.Upstream(80, o => o with { Members = broadcast, MemberCount = 1, Flags = UpstreamAbi.FailFast });
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            StreamCall body = engine.Post(upstream, "/body", pull: true);
+            body.WaitHead();
+            Assert.Equal((4, 0), body.Read(64));
+            StreamCall? again = null, between = null;
+            int read = -1;
+            engine.OnWorker(nowhere, () =>                                  // (posted on the worker, the three are one batch)
+            {
+                again = engine.Post(upstream, "/again", pull: true);
+                between = engine.OnWorker(nowhere, () =>
+                {
+                    held.Set();
+                    Assert.True(reset.Wait(20_000), "the origin never reset the connection");
+                    UpstreamPinTests.Until(() => !HasClient(origin.Port), "the reset never arrived");
+                });
+                read = body.StartRead(64);
+            }).Finish();
+            Assert.Equal(0, read);
+            between!.Finish();
+            Assert.Equal((0, 200), again!.Finish().Outcome);
+            Assert.Equal("again", again.Text);
+            Assert.Equal(Econnreset, body.WaitEnd());
+            Assert.Equal(2, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+            Native.UpstreamDestroy(nowhere);
+        }
+    }
+
     /// <summary>An upstream of one member on 127.0.0.1, marked H2C.</summary>
     /// <param name="port">The member's port.</param>
     /// <param name="change">Changes the options (null: as they are).</param>
@@ -6525,6 +6597,12 @@ internal sealed class RawH2Origin : IDisposable
 
         bridges.Add(bridge);
         Protocols.Enqueue(bridge.Connected ? bridge.Protocol ?? "" : "(failed)");
+        if (disposed)
+        {
+            bridge.Dispose();                                       // (Dispose may have been through the bridges before this handshake ended: its thread would look for its client until the process ends)
+            return;
+        }
+
         if (!bridge.Connected)
         {
             return;
@@ -7167,16 +7245,33 @@ internal sealed class H2Peer : IDisposable
                 octets.AddRange(frame.Payload);
                 if (AutoGrant && frame.Payload.Length > 0)
                 {
-                    SendU32(WindowUpdate, 0, (uint)frame.Payload.Length);
-                    if ((frame.Flags & EndStream) == 0)
-                    {
-                        SendU32(WindowUpdate, frame.Stream, (uint)frame.Payload.Length);
-                    }
+                    GrantBack(frame);
                 }
 
                 return (frame.Flags & EndStream) != 0 ? Whole(frame.Stream) : null;
             default:
                 return null;
+        }
+    }
+
+    /// <summary>
+    /// Grants a DATA frame's octets back. To a client that has closed this is said in vain, which is no failure of a test's server: a client that stops waits until this side's kernel has its content, and then closes, with some of it still unread here (RFC 9112 9.6 asks for no more). What it
+    /// sent is read to its end all the same, and the read says so if the end is missing. (A send that failed was a failure until 2026-12-26: twice in 1,200 runs beside twelve busy loops.)
+    /// </summary>
+    /// <param name="frame">The frame.</param>
+    private void GrantBack(H2Frame frame)
+    {
+        try
+        {
+            SendU32(WindowUpdate, 0, (uint)frame.Payload.Length);
+            if ((frame.Flags & EndStream) == 0)
+            {
+                SendU32(WindowUpdate, frame.Stream, (uint)frame.Payload.Length);
+            }
+        }
+        catch (SocketException e) when (e.SocketErrorCode is SocketError.ConnectionReset or SocketError.Shutdown)
+        {
+            // (ECONNRESET, EPIPE)
         }
     }
 
