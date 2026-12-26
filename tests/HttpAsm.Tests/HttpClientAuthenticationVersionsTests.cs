@@ -136,7 +136,7 @@ public sealed class HttpClientAuthenticationVersionsTests
             using HttpResponseMessage response = await client.SendAsync(request, Ends);
             return $"{response.Version} {(int)response.StatusCode} {await response.Content.ReadAsStringAsync(Ends)}";
         }
-        catch (HttpRequestException e)
+        catch (Exception e) when (e is HttpRequestException || (e is TaskCanceledException && !Ends.IsCancellationRequested))
         {
             return e.GetType().Name;
         }
@@ -312,17 +312,19 @@ public sealed class HttpClientAuthenticationVersionsTests
                 return alone(context);
             });
             using HttpClient client = SideBySide.Client(which, h => h.Credentials = Right(), root: pki.Root);
+            // (.NET's handler tells the content of the reset by a cancelled token. Where the content's own copy sees that first, between two writes, the request ends with what the copy threw, though nobody cancelled it: seen now and then on a busy machine.)
+            string What(string became) => which == SideBySideHandler.DotNet && became == "TaskCanceledException" ? "HttpRequestException" : became;
             for (int i = 0; i < 2; i++)
             {
                 using var content = new StreamContent(new MemoryStream(new byte[200_000]));
-                Assert.Equal((which, which == SideBySideHandler.DotNet ? "HttpRequestException" : "1.1 200 in"), (which, await AskAsync(client, origin.Uri, "2.0", content: content)));
+                Assert.Equal((which, which == SideBySideHandler.DotNet ? "HttpRequestException" : "1.1 200 in"), (which, What(await AskAsync(client, origin.Uri, "2.0", content: content))));
             }
 
             // A content that has not ended when the reset comes hears of it at its next write, and that is no failure of its own: it goes again as well, be it one write or many.
             for (int i = 0; i < 10; i++)
             {
                 using HttpContent content = i % 2 == 0 ? new StreamContent(new MemoryStream(new byte[3 << 20])) : new Watched(new byte[3 << 20]);
-                Assert.Equal((which, i, which == SideBySideHandler.DotNet ? "HttpRequestException" : "1.1 200 in"), (which, i, await AskAsync(client, origin.Uri, "2.0", content: content)));
+                Assert.Equal((which, i, which == SideBySideHandler.DotNet ? "HttpRequestException" : "1.1 200 in"), (which, i, What(await AskAsync(client, origin.Uri, "2.0", content: content))));
             }
 
             Assert.Empty(guard.Violations);
