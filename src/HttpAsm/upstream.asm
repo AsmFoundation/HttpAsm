@@ -2292,7 +2292,8 @@ up_cancel:
     mov     rbx, rdi                        ; worker
     mov     r12, rsi                        ; context
 
-    ; Waiting: the list of each pool that is due - where a request waits, the pool is (up_dispatch) -, the previous record kept for the unlink.
+    ; Waiting: the list of each pool that is due - where a request waits, the pool is (up_dispatch) -, the previous record kept for the unlink. (From 696e3cc6 to
+    ; 2026-12-26 the walk began at the first pool that is due and went on along all that there are: whoever waited in one that was made after that one was not found.)
     mov     r13, [rbx + worker.pools_due]
 .pool:
     test    r13, r13
@@ -2332,7 +2333,7 @@ up_cancel:
     call    up_fail_request
     jmp     .out
 .next_pool:
-    mov     r13, [r13 + upool.next]
+    mov     r13, [r13 + upool.next_due]
     jmp     .pool
 
     ; On a connection: every open one is on the timer heap. (C2) A stream's too: its connection closes and
