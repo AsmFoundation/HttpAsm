@@ -19,7 +19,6 @@ namespace HttpAsm.Tests;
 /// HTTP/3 is looked up as the origin's own was, once at a time; and what one network taught goes with it. The origins are the
 /// library's own server, with HTTPS and HTTP/3 on one port, and a scripted QUIC server (<see cref="RawH3Origin"/>).
 /// </summary>
-[Collection(nameof(OneWorkerCollection))]          // (C3e) the handler's upstreams for streams are ONE_WORKER ones by default
 public sealed class HttpClientHttp3Tests
 {
     /// <summary>The library's own server on 127.0.0.1, with HTTPS over TCP and, on the same port, HTTP/3.</summary>

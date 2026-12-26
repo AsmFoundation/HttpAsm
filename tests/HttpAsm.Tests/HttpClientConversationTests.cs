@@ -18,7 +18,6 @@ namespace HttpAsm.Tests;
 /// that (<see cref="HttpClientGrpcTests"/>), and so is every server that sends back what it reads. Until 2026-12-25 the answer's head ended the content, and such a server waited for the rest of it for good.
 /// </summary>
 /// <remarks>.NET's handler goes through every case too, by the same assertions. Its HTTP/3 needs libmsquic, and so does Kestrel's: without one the server over HTTP/3 is a scripted one (<see cref="RawH3Origin"/>), and ours its only guest.</remarks>
-[Collection(nameof(OneWorkerCollection))]          // (the handler's upstreams for streams are ONE_WORKER ones by default)
 public sealed class HttpClientConversationTests
 {
     /// <summary>The cancellation of the test itself.</summary>

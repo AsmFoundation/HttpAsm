@@ -18,8 +18,6 @@ namespace HttpAsm.Tests;
 /// (M5's client, C5) Which protocol a request speaks where a proxy stands between: HTTP/2 in a tunnel, chosen by the server as without a proxy, or known to it beforehand; HTTP/3 never, whatever the request asks for. Both handlers run each case,
 /// against ASP.NET Core's Kestrel behind the scripted proxies.
 /// </summary>
-/// <remarks>In the collection of the tests that make upstreams of one worker, as the handler's are for HTTP/2: they run in turn.</remarks>
-[Collection(nameof(OneWorkerCollection))]
 public sealed class HttpClientProxyHttp2Tests
 {
     /// <summary>A Kestrel server on 127.0.0.1.</summary>

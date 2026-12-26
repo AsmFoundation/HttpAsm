@@ -9,11 +9,9 @@ namespace HttpAsm.Tests;
 /// (M5's client, C4d) Which of a server's workers carry a raced member's requests. An upstream kept on one worker
 /// (HTTPASM_UPSTREAM_ONE_WORKER) is so for streams, one connection for all of them; where the member's server speaks HTTP/1.1, a
 /// connection a request, every worker takes its part, until streams are spoken again. And what one worker finds out of HTTP/3 whose
-/// rest is over, the others wait for. (A class of its own beside <see cref="UpstreamRaceTests"/>, whose pieces it uses: the turns
-/// that choose an upstream's one worker are the process's, and another class counts them.)
+/// rest is over, the others wait for. (A class of its own beside <see cref="UpstreamRaceTests"/>, whose pieces it uses.)
 /// </summary>
 [Trait("Heap", "checked")]
-[Collection(nameof(OneWorkerCollection))]
 public sealed unsafe class UpstreamRaceWorkersTests
 {
     /// <summary>The threads some requests were answered on: one a worker.</summary>

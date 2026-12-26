@@ -11898,9 +11898,10 @@ reach the origin before it answers any, and each is answered (`StartsABatchOfPos
 runs under `SCHED_BATCH`, while a listening server's worker and the test's own thread keep `SCHED_OTHER`
 (`ClientEngineWorkersRunUnderBatchScheduling`). Two older tests now read a head alone before its body (`Sync`) where
 they test a streamed body's end, and `OneWorkerTests` accepts either delivery of its uploads' and pulled posts' "ok".
-`OneWorkerTests` and `HttpClientHttp2Tests` share an xUnit collection (`OneWorkerCollection`): the flag's turn counter
-is the process's, and the handler now sets the flag on every HTTP/2 upstream, so another class's upstreams moved the
-turns the spread test reads. `HttpClientHttp2Tests` proves the two handler changes: four workers with a limit of 2 and
+`OneWorkerTests` runs alone (`SerialCollection`): the flag's turn counter is the process's, and the handler now sets the
+flag on every HTTP/2 upstream, so another class's upstreams moved the turns the spread test reads. (Until 2026-12-26 the
+classes that make such upstreams shared a collection with it instead, sixteen of them in the end, one after the other.)
+`HttpClientHttp2Tests` proves the two handler changes: four workers with a limit of 2 and
 `EnableMultipleHttp2Connections` open two connections to a server of one stream a connection, two requests in flight at
 once (`HoldsTheWholeConnectionLimitOnTheOriginsWorker`); on the workers engine itself, against Kestrel over TLS speaking
 HTTP/1.1 alone, the routing turns at the first answer and twelve later requests are answered over HTTP/1.1 on other

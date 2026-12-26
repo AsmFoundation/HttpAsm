@@ -31,7 +31,6 @@ namespace HttpAsm.Tests;
 /// none by default, a connection broken when its ping goes unanswered, and more connections past the server's stream
 /// limit only with EnableMultipleHttp2Connections.
 /// </summary>
-[Collection(nameof(OneWorkerCollection))]          // (C3e) its handler's HTTP/2 upstreams are ONE_WORKER ones by default
 public sealed class HttpClientHttp2Tests
 {
     /// <summary>A Kestrel server on 127.0.0.1 (its own port), and the protocol of every request it served.</summary>

@@ -17,7 +17,6 @@ namespace HttpAsm.Tests;
 /// .NET's handler speaks HTTP/3 only where it finds libmsquic. Elsewhere ours is held over HTTP/3 to what .NET's gave the program over HTTP/2: the two versions have the same rules for these fields, in .NET's handler too, which a machine with
 /// libmsquic proves (tests/interop/run.sh runs this class there).
 /// </remarks>
-[Collection(nameof(OneWorkerCollection))]          // (the handler's upstreams for streams are ONE_WORKER ones by default)
 public sealed class HttpClientTrailerTests
 {
     /// <summary>Every way a program comes to the end of an answer's content.</summary>

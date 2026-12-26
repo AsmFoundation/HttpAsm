@@ -39,7 +39,6 @@ public enum DisposedCarrier
 /// behind its last request.
 /// </summary>
 /// <remarks>IHttpClientFactory is why it matters: it disposes a handler when the last <see cref="HttpClient"/> over it is garbage, and a program that kept the answer's stream alone reads on.</remarks>
-[Collection(nameof(OneWorkerCollection))]
 public sealed class HttpClientDisposeTests
 {
     /// <summary>What a disposal may take, ms. It waits for nothing; until 2026-12-25 it took five seconds with a request under way. (A machine that runs many tests at once may keep a thread waiting for a while.)</summary>

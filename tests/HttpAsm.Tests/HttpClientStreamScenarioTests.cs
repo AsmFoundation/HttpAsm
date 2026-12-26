@@ -25,7 +25,6 @@ namespace HttpAsm.Tests;
 /// HTTPASM_STREAM_SCENARIOS=FROM:COUNT has the first case run these in place of its own, and the others none.
 /// </para>
 /// </remarks>
-[Collection(nameof(OneWorkerCollection))]
 public sealed partial class HttpClientStreamScenarioTests : IDisposable
 {
     /// <summary>Scenarios in one case of the suite, and how many of them run at the same time: most of a scenario's time is waiting.</summary>

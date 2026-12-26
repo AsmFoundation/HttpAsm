@@ -602,7 +602,6 @@ public sealed class HttpClientCookieTests
 /// <summary>
 /// (M5's client, C5) Cookies over https, HTTP/2 and HTTP/3: Secure ones go there alone, a request has one Cookie field whichever protocol carries it, and an answer's are kept from each.
 /// </summary>
-[Collection(nameof(OneWorkerCollection))]
 public sealed class HttpClientCookieProtocolTests
 {
     /// <summary>The run's token.</summary>

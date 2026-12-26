@@ -21,9 +21,7 @@ namespace HttpAsm.Tests;
 /// <remarks>
 /// <para>.NET's HTTP/3 needs msquic, which few machines have: where .NET finds none, ours alone is held to the codes there. tests/interop/run.sh runs this class where there is one, beside <see cref="HttpClientGrpcTests"/>.</para>
 /// <para>Which rule has which code is the library's own tests' to say (<see cref="UpstreamH2Tests"/>, <see cref="UpstreamH3Tests"/>, <see cref="UpstreamErrorCodeTests"/>).</para>
-/// <para>It is in the collection of those that make ONE_WORKER upstreams, as the handler's are by default for HTTP/2 and HTTP/3.</para>
 /// </remarks>
-[Collection(nameof(OneWorkerCollection))]
 public sealed class HttpClientErrorCodeTests
 {
     /// <summary>The cancellation of the test itself.</summary>

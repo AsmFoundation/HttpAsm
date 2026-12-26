@@ -1504,7 +1504,6 @@ public sealed class HttpClientRedirectMemoryTests
 /// (M5's client, C5) Redirects over HTTP/2 and HTTP/3, and from one protocol to another: the stage sits above them all, so what is asked here is that nothing under it stands in the way - a
 /// stream left half read, content sent a second time, a version chosen anew for each origin.
 /// </summary>
-[Collection(nameof(OneWorkerCollection))]
 public sealed class HttpClientRedirectProtocolTests
 {
     /// <summary>The run's token.</summary>

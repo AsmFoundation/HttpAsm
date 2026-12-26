@@ -9,7 +9,6 @@ namespace HttpAsm.Tests;
 /// (M5's client, C5) How many connections a program's requests take over HTTP/1.1, the same for .NET's handler and for both engines of ours: one after the other, a redirect's hops among them,
 /// they keep to one, however many workers the engine has; and as many at once as there are idle connections open none. <see cref="UpstreamIdleTests"/> has the rule under it. And a program's limit on them holds.
 /// </summary>
-[Collection(nameof(OneWorkerCollection))]          // (a low limit's upstreams are ONE_WORKER ones)
 public sealed class HttpClientConnectionsTests
 {
     /// <summary>Who sends the requests (public: a theory's parameter).</summary>

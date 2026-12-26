@@ -17,7 +17,6 @@ namespace HttpAsm.Tests;
 /// <para>What the library sends again by itself, because it has the whole content still, is told by <see cref="HttpClientErrorTests.GivesUpOnAServerThatProcessesNothing"/> and <see cref="UpstreamH2UploadTests.SendsARefusedUploadAgainOnlyWhileNoPieceWentBack"/>.</para>
 /// <para>.NET's handler over HTTP/3 is not asked here, for few machines have the library it needs: <see cref="HttpClientStreamScenarioTests"/> holds both beside each other there.</para>
 /// </remarks>
-[Collection(nameof(OneWorkerCollection))]
 public sealed class HttpClientRefusedContentTests
 {
     /// <summary>What <see cref="Slow"/> writes before it waits.</summary>

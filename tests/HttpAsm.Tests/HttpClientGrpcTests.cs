@@ -26,7 +26,6 @@ namespace HttpAsm.Tests;
 /// HTTP/3 needs libmsquic, Microsoft's QUIC, for Kestrel's side alone. Where .NET finds none those cases are skipped; tests/interop/run.sh runs this class where there is one (its peer dotnet_grpc), and there none may be.
 /// </para>
 /// </remarks>
-[Collection(nameof(OneWorkerCollection))]          // (the handler's upstreams for streams are ONE_WORKER ones by default)
 public sealed class HttpClientGrpcTests
 {
     /// <summary>The cancellation of the test itself.</summary>

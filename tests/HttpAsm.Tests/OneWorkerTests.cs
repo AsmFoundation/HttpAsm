@@ -15,13 +15,12 @@ namespace HttpAsm.Tests;
 /// streamed, upload) and for the handler beside SocketsHttpHandler; the worker that ran each done() read by its
 /// managed thread.
 /// </summary>
-/// <remarks>Every test that makes a ONE_WORKER upstream is in this class's collection (<see cref="OneWorkerCollection"/>),
-/// so none runs beside another (xUnit runs a collection's tests in turn): the turns the spread test reads are
-/// consecutive, the counter being the process's. (C3e) HttpAsmHandler sets the flag on every HTTP/2 upstream by
-/// default since C3e's measurement, so HttpClientHttp2Tests - the one other class whose handler speaks HTTP/2 - is in
-/// the collection too.</remarks>
+/// <remarks>It runs alone (<see cref="SerialCollection"/>): the turns that the spread test reads have to be consecutive, the
+/// counter is the process's, and every upstream made with the flag takes one - so does each of HttpAsmHandler's that may speak
+/// HTTP/2, by default (C3e). Until 2026-12-26 it shared a collection with sixteen classes that make such upstreams: they ran one
+/// after the other for its sake, and others that were not in it made them all the same (HttpClientErrorTests).</remarks>
 [Trait("Heap", "checked")]
-[Collection(nameof(OneWorkerCollection))]
+[Collection(nameof(SerialCollection))]
 public sealed class OneWorkerTests
 {
     /// <summary>A raw HTTP/2 origin that answers every request "ok" on each connection until the client closes it.</summary>
@@ -211,11 +210,3 @@ public sealed class OneWorkerTests
         theirs.AssertNoFailures();
     }
 }
-
-/// <summary>
-/// (C3e) The test classes that make HTTPASM_UPSTREAM_ONE_WORKER upstreams - OneWorkerTests, HttpClientHttp2Tests, whose
-/// handler sets the flag on every HTTP/2 upstream by default, (C5) HttpClientConnectionsTests, whose low limits set it, and (C4d) UpstreamRaceWorkersTests and HttpClientHttp3Tests: run in turn, never beside
-/// each other, so the turns OneWorkerTests' spread test reads are its own (the counter is the process's).
-/// </summary>
-[CollectionDefinition(nameof(OneWorkerCollection))]
-public sealed class OneWorkerCollection;

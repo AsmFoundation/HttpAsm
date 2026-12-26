@@ -21,8 +21,6 @@ namespace HttpAsm.Tests;
 /// (M5's client, C5) Credentials over HTTP/2 and HTTP/3: Basic and Digest as over HTTP/1.1, beside .NET's handler against ASP.NET Core's server; and what only ours does with the schemes that need a connection for one client - another scheme is answered where the server
 /// offers one beside, else the request goes over HTTP/1.1, if its version policy leaves that open.
 /// </summary>
-/// <remarks>In <see cref="OneWorkerCollection"/>, for the handler's upstreams for streams are ONE_WORKER ones.</remarks>
-[Collection(nameof(OneWorkerCollection))]
 public sealed class HttpClientAuthenticationVersionsTests
 {
     /// <summary>The user every server here knows.</summary>

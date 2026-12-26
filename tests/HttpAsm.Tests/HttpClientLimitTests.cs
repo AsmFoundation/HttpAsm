@@ -8,7 +8,6 @@ namespace HttpAsm.Tests;
 /// (M5's client, C5) Requests that wait, for their program allows no more connections to a server over HTTP/1.1: they go in the order they came, one that is given up while it waits never goes, and whatever becomes of those that went - an answer read, left or broken, a content that
 /// fails, a conversation of NTLM's, the handler's disposal - the next ones have their places. .NET's handler does the same in every case. That a limit is kept, and all of it used, is <see cref="HttpClientConnectionsTests"/>'; the count by itself <see cref="ConnectionLimitTests"/>'.
 /// </summary>
-[Collection(nameof(OneWorkerCollection))]
 public sealed class HttpClientLimitTests
 {
     /// <summary>NTLM's messages are .NET's own here, whichever class makes the first.</summary>
