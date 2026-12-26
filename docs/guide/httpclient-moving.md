@@ -206,6 +206,7 @@ A server's cookies are read otherwise in places, by the RFC or as browsers read 
 | SOCKS credentials with neither a name nor a password | Are offered | Are none, for SOCKS has no empty name | - |
 | A 2xx to CONNECT that is not 200 | Is a refusal | Opens the tunnel (RFC 9110 9.3.6) | - |
 | A proxy that closes in place of answering a CONNECT | Is asked sixteen times | Is asked once: that was its answer | Send the request again |
+| An `https://` proxy that closes inside its own TLS handshake, before a tunnel | Is a failed handshake (`SecureConnectionError`) | Is one that closed in place of an answer (`ResponseEnded`): the library has one word for both, and either way no server saw the request | - |
 | The `User-Agent` in a CONNECT | Is the last request's, whatever server that went to | Is the first one's to this server | - |
 | A proxy that took the credentials before | Is asked without them again, and refuses each request and each new tunnel once | Gets them at once | - |
 | The proxy and the server both ask | What the proxy was told goes twice. One that counts (Digest) refuses the second | Each is told what is theirs, once | - |
