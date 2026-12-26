@@ -115,7 +115,7 @@ it, and so can a host's own loop or a test. It belongs to the
 | gRPC's own tests | 441 of 449 | grpc-dotnet's functional tests over HttpAsm's `HttpClient` handler, over HTTP/2 and again over HTTP/3; the others likewise |
 | [x509-limbo](https://github.com/C2SP/x509-limbo) | 9,778 of 9,807 as expected | X.509 path validation and revocation by CRLs; the other 29 are decisions on record, and every verdict that differs from OpenSSL 3.5.9's is explained |
 | Public chains | 20 servers, 112 roots | real Web PKI chains and Ubuntu's root bundle, under the default rules and RFC 5280's profile |
-| Fuzzing | 80 fuzzers | every parser, at every CPU tier, against a guard page; whole clients and servers against a hostile peer; QUIC's and HTTP/3's 13 ran 3.4 billion inputs |
+| Fuzzing | 81 fuzzers | every parser, at every CPU tier, against a guard page; whole clients and servers against a hostile peer; QUIC's and HTTP/3's 13 ran 3.4 billion inputs |
 | Floods and smuggling | 20 floods, 1,671 requests | every published HTTP/2 flood; defparam's and PortSwigger's mutations |
 | Hostile servers | 194 published faults of 16 HTTP clients | each asked of the `HttpClient` handler, beside the test that holds it; and servers and proxies that lie at random |
 | Faults | every allocation, 35 system calls | each failed in turn: no crash, hang or spin |
