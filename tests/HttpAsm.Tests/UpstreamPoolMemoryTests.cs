@@ -23,12 +23,12 @@ public sealed unsafe class UpstreamPoolMemoryTests
         using var other = new StreamEngine(2);
         nint last = UpstreamPoolTests.Upstream(origin.Port), nowhere = TestProxy.Upstream(ScriptedUpstream.ClosedPort(), o => o with { Flags = UpstreamAbi.FailFast });
         // (Every member is the one origin, and all requests go to the first. They are here for their number: with as many as there may be, an upstream and a pool of it take thousands of octets, which nothing that .NET's runtime does meanwhile hides or looks like. With one
-        // they took six hundred, and once what the runtime took from round to round was as much.)
+        // they took six hundred, and once what the runtime took from round to round was as much. A round that leaves the pools behind grows by 149,000 octets, one that leaves the upstreams by 157,000; the runtime was seen to take up to 32,000 of a round's.)
         UpstreamMember* members = stackalloc UpstreamMember[Members];
         new Span<UpstreamMember>(members, Members).Fill(new UpstreamMember { Address = HttpAsmAddress.Loopback(origin.Port) });
         try
         {
-            HeapRounds.AssertNoGrowth(100_000, () =>
+            HeapRounds.AssertNoGrowth(70_000, () =>
             {
                 for (int i = 0; i < Many; i++)
                 {
