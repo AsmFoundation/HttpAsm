@@ -125,7 +125,7 @@ run() {
 
 echo "# flagship.sh, $(date '+%F %H:%M')"
 echo "- tree: $tree ($(git -c safe.directory="*" -C "$tree" -c core.autocrlf=input describe --always --dirty 2>/dev/null || echo '?')), QUIC on $io"
-echo "- $(lscpu | awk -F: '/Model name/ {gsub(/^ +/, "", $2); print $2}'), kernel $(uname -r); $workers workers on CPUs $server_cpus, $threads load threads on $client_cpus; $rounds rounds of $seconds s; $(h2load --version 2>&1 | head -1)"
+echo "- $(lscpu | awk -F: '/^ *Model name/ {gsub(/^ +/, "", $2); print $2}'), kernel $(uname -r); $workers workers on CPUs $server_cpus, $threads load threads on $client_cpus; $rounds rounds of $seconds s; $(h2load --version 2>&1 | head -1)"
 
 declare -A results
 for scenario in $scenarios; do

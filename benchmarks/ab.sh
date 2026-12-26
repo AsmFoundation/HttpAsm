@@ -90,7 +90,7 @@ done
 echo "# ab.sh, $(date '+%F %H:%M')"
 echo "- a: $tree_a ($(git -C "$tree_a" -c core.autocrlf=input describe --always --dirty 2>/dev/null || echo '?')), HELLO_IO=${HELLO_IO_A:-epoll}"
 echo "- b, b2: $tree_b ($(git -C "$tree_b" -c core.autocrlf=input describe --always --dirty 2>/dev/null || echo '?')), HELLO_IO=${HELLO_IO_B:-epoll}"
-echo "- $(lscpu | awk -F: '/Model name/ {gsub(/^ +/, "", $2); print $2}'), kernel $(uname -r); $workers workers on CPUs $server_cpus, load on $client_cpus; $rounds rounds of $seconds s"
+echo "- $(lscpu | awk -F: '/^ *Model name/ {gsub(/^ +/, "", $2); print $2}'), kernel $(uname -r); $workers workers on CPUs $server_cpus, load on $client_cpus; $rounds rounds of $seconds s"
 for entry in "a:$pid_a" "b:$pid_b" "b2:$pid_b2"; do
   IFS=: read -r name pid <<<"$entry"
   echo "- $name: $(ls -l "/proc/$pid/fd" 2>/dev/null | grep -c io_uring || true) io_uring rings"

@@ -474,7 +474,7 @@ done
   [ -n "$connections" ] && echo "- at most $connections connection(s) to the server at once (CONNECTIONS); the workers kinds with $workers worker(s)"
   if [ "${PROXY:-}" = default ]; then echo "- both handlers ask the system for a proxy at each request; http_proxy: ${http_proxy:-none}"
   elif [ -n "${PROXY:-}" ]; then echo "- every request through a proxy, ${PROXY%%:*}://${PROXY_NAME:+ ($PROXY_NAME)}"; fi
-  echo "- tree: $repo ($measured); $(lscpu | awk -F: '/Model name/ {gsub(/^ +/, "", $2); print $2}'), kernel $(uname -r)"
+  echo "- tree: $repo ($measured); $(lscpu | awk -F: '/^ *Model name/ {gsub(/^ +/, "", $2); print $2}'), kernel $(uname -r)"
   echo "- the client on CPU $client_cpu ($kept), $server on $server_cpus; $rounds rounds of $seconds s after a $warmup s warm-up; $("$dotnet" --list-runtimes | grep -m1 'Microsoft.NETCore.App 10\.' | cut -d' ' -f1-2) (the bench's net10.0)"
   echo
   for scenario in $scenarios; do

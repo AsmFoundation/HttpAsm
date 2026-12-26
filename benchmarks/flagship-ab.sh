@@ -157,7 +157,7 @@ for t in "$tree_a" "$tree_b"; do
   fi
   echo "- $( [ "$t" = "$tree_a" ] && echo A || echo B ): $t ($head, $changed)"
 done
-echo "- $(lscpu | awk -F: '/Model name/ {gsub(/^ +/, "", $2); print $2}'), kernel $(uname -r); $workers workers on CPUs $server_cpus, $threads load threads on $client_cpus; QUIC on $io; $rounds rounds of $seconds s; QUICBENCH_GRO=${QUICBENCH_GRO:-0} QUICBENCH_SPIN=${QUICBENCH_SPIN:-0}; LOADS=$loads WARMUP=$warmup"
+echo "- $(lscpu | awk -F: '/^ *Model name/ {gsub(/^ +/, "", $2); print $2}'), kernel $(uname -r); $workers workers on CPUs $server_cpus, $threads load threads on $client_cpus; QUIC on $io; $rounds rounds of $seconds s; QUICBENCH_GRO=${QUICBENCH_GRO:-0} QUICBENCH_SPIN=${QUICBENCH_SPIN:-0}; LOADS=$loads WARMUP=$warmup"
 
 declare -A results
 for scenario in $scenarios; do

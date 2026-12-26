@@ -208,7 +208,7 @@ ratio_median() {
 {
   echo "# ASP.NET Core server, $(date '+%F %H:%M')"
   echo
-  echo "- Machine: $(lscpu | awk -F: '/Model name/ {gsub(/^ +/, "", $2); print $2}'), $(nproc) logical CPUs; kernel $(uname -r)"
+  echo "- Machine: $(lscpu | awk -F: '/^ *Model name/ {gsub(/^ +/, "", $2); print $2}'), $(nproc) logical CPUs; kernel $(uname -r)"
   echo "- Servers and the in-process runs on CPU $server_cpus (one core); load generators on CPUs $client_cpus"
   echo "- Versions: HttpAsm $measured; ASP.NET Core $("$dotnet" --list-runtimes | awk '/AspNetCore.App/ {v = $2} END {print v}'); $(wrk -v 2>&1 | head -1 | awk '{print "wrk " $2}'), h2load $(h2load --version | awk '{print $2}')"
   echo "- $rounds rounds of ${seconds} s per measurement, interleaved; medians, the CPU range over the rounds, and paired ratios (round by round); DOTNET_TC_CallCountingDelayMs=0 and a warm-up"

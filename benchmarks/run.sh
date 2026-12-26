@@ -194,7 +194,7 @@ range() {
 {
   echo "# HttpAsm benchmark, $(date '+%F %H:%M')"
   echo
-  echo "- Machine: $(lscpu | awk -F: '/Model name/ {gsub(/^ +/, "", $2); print $2}'), $(nproc) logical CPUs; kernel $(uname -r)"
+  echo "- Machine: $(lscpu | awk -F: '/^ *Model name/ {gsub(/^ +/, "", $2); print $2}'), $(nproc) logical CPUs; kernel $(uname -r)"
   echo "- Servers: $workers workers on CPUs $server_cpus; load generators on CPUs $client_cpus"
   # --dirty: a run on uncommitted changes says so, instead of naming a commit it did not measure.
   echo "- Versions: HttpAsm $measured, $(nginx -v 2>&1 | sed 's/.*: //'), $(h2o --version | head -1), $(wrk -v 2>&1 | head -1 | awk '{print "wrk " $2}'), h2load $(h2load --version | awk '{print $2}')"

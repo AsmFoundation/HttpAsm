@@ -216,7 +216,7 @@ range() {
 {
   echo "# HttpAsm HTTPS benchmark (one worker each), $(date '+%F %H:%M')"
   echo
-  echo "- Machine: $(lscpu | awk -F: '/Model name/ {gsub(/^ +/, "", $2); print $2}'), $(nproc) logical CPUs; kernel $(uname -r)"
+  echo "- Machine: $(lscpu | awk -F: '/^ *Model name/ {gsub(/^ +/, "", $2); print $2}'), $(nproc) logical CPUs; kernel $(uname -r)"
   echo "- Servers: one worker each on CPU $server_cpu; load generators on CPUs $client_cpus"
   echo "- Versions: HttpAsm $measured, $(nginx -v 2>&1 | sed 's/.*: //') and $(h2o --version | head -1) on $(openssl version | awk '{print $1 " " $2}'), $(wrk -v 2>&1 | head -1 | awk '{print "wrk " $2}'), h2load $(h2load --version | awk '{print $2}')"
   echo "- TLS 1.3, X25519, ECDSA P-256, TLS_AES_128_GCM_SHA256 (what the clients' OpenSSL 3.0 offers first)"

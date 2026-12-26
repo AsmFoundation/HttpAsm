@@ -114,7 +114,7 @@ run() {
 echo "# quic.sh, $(date '+%F %H:%M')"
 echo "- a: $tree_a ($(git -c safe.directory="*" -C "$tree_a" -c core.autocrlf=input describe --always --dirty 2>/dev/null || echo '?')), $io_a"
 echo "- b, b2: $tree_b ($(git -c safe.directory="*" -C "$tree_b" -c core.autocrlf=input describe --always --dirty 2>/dev/null || echo '?')), $io_b"
-echo "- $(lscpu | awk -F: '/Model name/ {gsub(/^ +/, "", $2); print $2}'), kernel $(uname -r); $workers workers on CPUs $server_cpus, $threads load threads on $client_cpus; $rounds rounds of $seconds s"
+echo "- $(lscpu | awk -F: '/^ *Model name/ {gsub(/^ +/, "", $2); print $2}'), kernel $(uname -r); $workers workers on CPUs $server_cpus, $threads load threads on $client_cpus; $rounds rounds of $seconds s"
 
 declare -A results
 for scenario in $scenarios; do

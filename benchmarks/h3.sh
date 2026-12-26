@@ -366,7 +366,7 @@ unit() { case "$1" in large) echo "ns/octet" ;; connect|serial) echo "us/connect
 rate_unit() { case "$1" in large) echo "MB/s" ;; connect|serial) echo "connections/s" ;; *) echo "requests/s" ;; esac; }
 
 echo "# h3.sh, $(date '+%F %H:%M')"
-echo "- tree: $repo ($(git -c safe.directory='*' -C "$repo" describe --always --dirty 2>/dev/null || echo '?')); $(lscpu | awk -F: '/Model name/ {gsub(/^ +/, "", $2); print $2}'), kernel $(uname -r)"
+echo "- tree: $repo ($(git -c safe.directory='*' -C "$repo" describe --always --dirty 2>/dev/null || echo '?')); $(lscpu | awk -F: '/^ *Model name/ {gsub(/^ +/, "", $2); print $2}'), kernel $(uname -r)"
 echo "- servers on CPU $server_cpu ($workers worker$([ "$workers" -gt 1 ] && echo s) each), the load on $client_cpus ($threads threads); $rounds rounds of $seconds s; $("$h2load" --version 2>&1 | head -1)"
 echo "- the path: loopback, MTU $(cat /sys/class/net/lo/mtu)$([ -n "${H3_INSIDE:-}" ] && echo ", in the network namespace httpasm-h3")"
 echo "- small: $connections x $streams streams; large: $large_connections x $large_streams; connect: $connect_count connections, $connect_rate a tenth of a second; serial: $connect_serial connections"
