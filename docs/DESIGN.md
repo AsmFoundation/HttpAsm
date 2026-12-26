@@ -13540,7 +13540,8 @@ before it uses one twice.
   asks in bursts keeps as many as its largest had requests, as with .NET's handler.
 - **What a worker tells, and when.** It keeps for itself what it said (`upool.told`), and writes a count only when that differs from what idles. A request that claimed a connection ends its claim when it arrives, so nothing on its way is
   told twice. The moment matters: a program that asks one request after the other posts the next one from inside `done()`, or as soon as that lets it. So the connection is told of *before* the answer's caller hears of the end; the
-  question whether it will be kept (`up_ending`) was cut out of `up_complete` for that, since a streamed answer's last `on_body` comes earlier.
+  question whether it will be kept (`up_ending`) was cut out of `up_complete` for that, since a streamed answer's last `on_body` comes earlier. So it is where the request that went for a connection gets none and fails at once, since
+  2026-12-26. It had been told of behind the failed one's `done()`, a gap of some instructions, and a soak saw the next request fall into it once in 64 runs of the whole suite.
 - **Three rivals behind the same calls,** built and measured beside each other. The task had asked for a bit a worker.
 
   | | What it says | 16 requests at once on 4 workers | Why not |
@@ -14134,8 +14135,11 @@ C5 changed in the two clients, and looked for what no test asked. Each finding i
   than 8 in another. Since fab14ea8 and 50ab862c a turn makes sixteen reads (`HA_UP_READS`, `HA_LINGER_READS`), and what is left is reported at the next wait, for the readiness is level-triggered under both interfaces. HTTP/3 had
   counted from the start.
   - *Where the count is taken:* at the read of the socket itself, below TLS. What lies in a layer above is reported by nobody and has to be taken first.
-  - *Why an idle connection is no such reader:* before a request takes it, `utls_idle` says that nothing more is there, and it may not say so of a connection that it left in the middle. One whose server sends sixteen reads of tickets
-    at a time is closed.
+  - *Why an idle connection is no such reader:* before a request takes it, `utls_idle` says that nothing more is there, and it may not say so of a connection that it left in the middle. So one whose server talks on is closed: it has sixteen reads for
+    all the time that it idles. At first each look at it had sixteen, and only a server that filled them all in one look lost its connection. When a short read came to end a look (`UP_DRY`, "C5, a turn for a read" below), that took 300 KB that lay ready in one moment, and a
+    server a little slower than its reader kept the connection, and its share of the worker, for as long as it liked. A soak found it: the whole suite again and again on sixteen of GitHub's machines, where the test of it failed in five of 64 runs, all at v1.
+  - *The blocking client* had one such loop, its look at an idle TLS connection before a request goes (`ct_idle`). The thread is its caller's own, so nobody else waited, but none of the caller's bounds held there. It has sixteen reads as well, and a server
+    that talks on has its connection taken for one that ended: `-ENOTCONN`, nothing sent. (Over HTTP/3 that look is one round, of 64 datagrams at the most.)
   - *What it costs:* 4 instructions a request of 2,998 over HTTP/1.1, 14 of 6,116 over TLS, none over HTTP/2 (`benchmarks/upstream/cost.sh count`).
   - *What it leaves:* such a server still has its share of the worker's time, as one with a large answer has.
 - **A frame that looks for its stream.** The open streams of a connection stood in one list, oldest first, and whoever had an id walked it (`uh2_find`; its comment promised a measurement that nobody had made). On two of GitHub's runners a WINDOW_UPDATE of 13 octets

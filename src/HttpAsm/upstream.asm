@@ -2417,10 +2417,8 @@ up_dispatch:
     mov     ecx, [rcx + upstream.try_ms]
     cmp     rax, rcx
     jb      .pick
-    mov     rdi, r12
     mov     esi, [r12 + usend.error]
-    call    up_fail_request
-    jmp     .out
+    jmp     .fails
 .pick:
     mov     rdi, rbx
     call    member_pick                     ; eax = the member, or -1 with edx = the reason
@@ -2529,15 +2527,13 @@ up_dispatch:
     call    member_rest                     ; (C4c: its TCP side alone, perhaps: picked again, the request then waits)
     jmp     .pick
 .fail_fast:
-    mov     rdi, r12
     mov     esi, eax
     cmp     qword [rcx + upstream.proxy], 0
     je      .whose
     sub     esi, HTTPASM_ERROR_PROXY        ; (C5) the proxy could not be reached, whatever the origin
 .whose:
     DIAL_ERROR esi
-    call    up_fail_request
-    jmp     .out
+    jmp     .fails
 .none:
     mov     r15d, edx                       ; 1: every member resting; 2: every one at max_conns
 .wait:
@@ -2581,7 +2577,14 @@ up_dispatch:
     mov     eax, -ETIMEDOUT                 ; (every member that lives is full: no dial failed)
     cmp     r15d, 2
     cmove   esi, eax
+.fails:
+    ; (C5) esi = the error. Its post may have gone for a connection that idles here still. That one is told of again before the request's caller hears,
+    ; as one behind its answer is (up_ending): a program that asks one after the other posts the next request then, and that would dial at another worker.
+    mov     r15d, esi                       ; (the member, or the reason: done with)
+    mov     rdi, rbx
+    call    ha_idle_tell
     mov     rdi, r12
+    mov     esi, r15d
     call    up_fail_request
 .out:
     mov     rdi, rbx
@@ -3875,8 +3878,11 @@ utls_layer_recv:
 ; utls_idle: an idle TLS connection's records, taken as they come: a session ticket or a key
 ;   update leaves it idle and good (what the engine queues goes out, best effort); application
 ;   data (no request asked for it: RFC 9112 9.2), the server's close_notify or FIN, a TLS failure
-;   or a socket error end it - (C5) and so does a server that fills HA_UP_READS reads with nothing but such records: no server
+;   or a socket error end it - (C5) and so does a server that talks for more than HA_UP_READS reads, however slowly: no server
 ;   has so much to say to nobody. (It is not left for the next turn, as a request's is: "good" means that nothing more is there.)
+;   They are counted from look to look, for as long as the connection idles: upx.reads is 0 where that begins, since every reader
+;   leaves it so, and 0 again where they are used up. (While each look had as many for itself, until 2026-12-26, a server lost its
+;   connection only if it filled all of them in one look, and one that was a little slower than its reader never did.)
 ;   In: rdi = conn (upx.tls set). Out: eax = 0 (still good: nothing more there now) or -1 (done:
 ;   the caller closes it). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -3889,7 +3895,10 @@ utls_idle:
     sub     rsp, 8                          ; two pushes + 8: aligned for the calls
     mov     rbx, rdi
     mov     r12, [rbx + UPX + upx.tls]
-    UP_TURN rbx
+    mov     dword [rbx + UPX + upx.dry], 0  ; (what emptied the socket at the last look says nothing of this one)
+    cmp     dword [rbx + UPX + upx.reads], 0
+    jne     .record
+    UP_TURN rbx                             ; the first look since it idles
 .record:
     test    dword [r12 + tlsc.flags], TC_PEER_CLOSED | TC_FAILED
     jnz     .done
@@ -3927,7 +3936,6 @@ utls_idle:
 .done:
     mov     eax, -1
 .out:
-    mov     dword [rbx + UPX + upx.reads], 0
     add     rsp, 8
     pop     r12
     pop     rbx

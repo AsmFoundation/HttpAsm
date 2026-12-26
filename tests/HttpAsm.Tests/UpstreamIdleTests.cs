@@ -877,6 +877,43 @@ public sealed unsafe class UpstreamIdleTests
     }
 
     /// <summary>
+    /// The same for a program whose next request goes out from inside the failed one's done(): the connection that this one went for is told of by then. (Told of behind it, the next request found nothing and dialled at another worker, as it did now
+    /// and then where it came from another thread: <see cref="TellsAgainOfWhatAClaimLeft"/>, once in 64 runs of the whole suite.)
+    /// </summary>
+    [Fact]
+    public void TellsOfWhatAClaimLeftBeforeItsCallerHears()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new Origin();
+        using var engine = new StreamEngine(4);
+        UpstreamMember* members = stackalloc UpstreamMember[2];
+        members[0] = new UpstreamMember { Address = HttpAsmAddress.Loopback(origin.Port) };
+        members[1] = new UpstreamMember { Address = HttpAsmAddress.FromIpv4(0xFFFFFFFF, 80) };      // the broadcast address: connect(2) itself says no
+        nint up = TestProxy.Upstream(origin.Port, o => Patient(o) with
+        {
+            Members = members, MemberCount = 2, Policy = UpstreamAbi.RoundRobin, Flags = UpstreamAbi.FailFast,
+        });
+        try
+        {
+            StreamCall first = engine.Message(up, new PinMessage { Flags = 0, Target = "/10" }).Finish();
+            StreamCall? next = null;
+            StreamCall fails = engine.Message(up, new PinMessage
+            {
+                Flags = 0, Target = "/10", OnAnswer = _ => Volatile.Write(ref next, engine.Message(up, new PinMessage { Flags = 0, Target = "/20" })),
+            }).Finish();
+            StreamCall last = Volatile.Read(ref next)!.Finish();
+            Assert.Equal((200, -1, 200), (first.Status, fails.Status, last.Status));
+            Assert.Equal(first.Threads, fails.Threads);
+            Assert.Equal(first.Threads, last.Threads);
+            Assert.Equal(1, origin.Connections);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
     /// The origin closed the connection a request goes for while its worker looked away: the request dials there, where the turn would have, and what comes after it
     /// keeps to that one.
     /// </summary>

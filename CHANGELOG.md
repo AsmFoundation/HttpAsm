@@ -141,7 +141,8 @@ Each of these takes a mistake of the program's, and was paid for by a request th
 
 An asynchronous upstream read a connection until its socket was empty. An HTTP/2 server that never paused - DATA frames without content, PINGs, SETTINGS, frames of a kind nobody knows, nine octets each - kept its worker there: no other request on that
 worker was answered, those to other servers among them, and none heard its timeout, for a cancel is a post to the same worker; of PINGs the client held gigabytes of acknowledgments besides. A TLS server could do the same with session tickets on a
-connection that waited for its next request. A connection has sixteen reads a turn now, and the others go on in between. `HttpAsmHandler` and the reverse proxy, both over this client, had it too.
+connection that waited for its next request. A connection has sixteen reads a turn now, and the others go on in between; one that waits for its next request has sixteen for as long as it waits, and is closed behind them. `HttpAsmHandler` and the reverse proxy, both over this client, had
+it too.
 
 One `SETTINGS` frame may name the window of a stream 2,730 times, and each of them was carried to every request that was open on the connection: with a thousand of these a megabyte of such frames had the worker take some 175 million steps. A frame
 goes through the open requests once now.

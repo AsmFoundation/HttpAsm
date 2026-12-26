@@ -1165,6 +1165,75 @@ public sealed class HttpClientHostileTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// A connection that waits for its next request takes what its server says meanwhile, a few session tickets, and is used again. One whose server talks on is closed, however slowly that talks: here a ticket every two milliseconds, so that the
+    /// client finds one at a time.
+    /// </summary>
+    /// <param name="on">Whether it talks on until its connection ends; else it sends five.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ClosesAWaitingConnectionWhoseServerTalksOn(bool on)
+    {
+        Platform.RequireLinuxX64();
+        using ECDsa key = pki.Server.GetECDsaPrivateKey()!;
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        string url = $"https://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}/";
+        var said = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task serving = Task.Factory.StartNew(Serve, Token, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        using HttpClient client = OneWorker(null);
+        Assert.Equal("one", await client.GetStringAsync(url, Token));
+        Assert.Equal(on, await said.Task.WaitAsync(TimeSpan.FromSeconds(40), Token));
+        Assert.Equal(on ? "one" : "two", await client.GetStringAsync(url, Token).WaitAsync(TimeSpan.FromSeconds(40), Token));
+        await serving.WaitAsync(TimeSpan.FromSeconds(40), Token);
+
+        // "one" is a connection's first answer and "two" its second. The tickets go behind the first connection's first, each by itself.
+        void Serve()
+        {
+            for (int connection = 1; connection <= (on ? 2 : 1); connection++)
+            {
+                using Socket socket = listener.AcceptSocket();
+                socket.ReceiveTimeout = 30_000;
+                socket.NoDelay = true;
+                using var model = new TlsTestServer { Chain = [pki.Server.RawData], VerifyScheme = 0x0403, Signer = octets => key.SignData(octets, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence) };
+                model.EncryptedExtensions.Add((16, [0, 9, 8, .. "http/1.1"u8]));
+                socket.Send(model.Answer(HttpsTls12Tests.ReadRecord(socket)));  // (the client's hello: one record)
+                Reply("one");
+                if (connection == 2)
+                {
+                    break;
+                }
+
+                // (What the client says meanwhile can only be its goodbye.)
+                long from = Environment.TickCount64;
+                bool ended;
+                for (int went = 0; !(ended = socket.Poll(2_000, SelectMode.SelectRead)) && (on ? Environment.TickCount64 - from < 20_000 : went < 5); went++)
+                {
+                    socket.Send(model.Seal(22, TlsTestServer.TicketMessage(7200, 1, [1], [9], [])));
+                }
+
+                said.SetResult(ended);
+                if (!on)
+                {
+                    Reply("two");
+                }
+
+                void Reply(string content)
+                {
+                    int before = model.Data.Count;
+                    while (!model.ClientFinished || model.Data.Count == before)
+                    {
+                        model.Take(HttpsTls12Tests.ReadRecord(socket));
+                    }
+
+                    socket.Send(model.Seal(23, Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{content}")));
+                }
+            }
+        }
+    }
+
     /// <summary>A client whose requests all share one worker, with our handler's own settings.</summary>
     /// <param name="proxy">What stands between, or null.</param>
     /// <returns>It.</returns>

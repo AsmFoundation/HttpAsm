@@ -2286,8 +2286,10 @@ ct_receive:
     ret
 
 ; -----------------------------------------------------------------------------
-; ct_idle: httpasm_client_send's idle check over TLS: the records already in tin, then what one
-;   read that does not wait brings. NewSessionTicket (the session saved) and KeyUpdate are the
+; ct_idle: httpasm_client_send's idle check over TLS: the records already in tin, then what the socket
+;   has, read without waiting until it is empty - (C5) or CT_IDLE_READS times: a server with more than that to say to nobody
+;   has its connection taken for one that ended. (Its records without an end held the caller here past every bound of its own, for
+;   this is no wait: until 2026-12-26.) NewSessionTicket (the session saved) and KeyUpdate are the
 ;   server's to send while the connection is idle; application data is not (-EPROTO: it answers
 ;   no request, RFC 9112 9.2); close_notify, a FIN or a reset is the connection's end (-ENOTCONN:
 ;   nothing was sent, so the request may go on a new connection). So is a TLS failure - an alert of
@@ -2299,12 +2301,14 @@ ct_receive:
 ;   error to close with: -EPROTO, -ENOTCONN, or the TLS failure's code
 ;   (our alert sent first, best effort). Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
+CT_IDLE_READS equ HA_UP_READS             ; as an idle connection of the workers' has (upstream.asm's utls_idle)
 align 16
 ct_idle:
     push    r12
     push    r13
     sub     rsp, 8                          ; two pushes + 8: aligned for the calls
     mov     r12, [rbx + client.tls]
+    mov     r13d, CT_IDLE_READS
 .record:
     call    ct_record
     cmp     eax, -1
@@ -2321,6 +2325,8 @@ ct_idle:
     js      .gone                           ; (the socket takes nothing more: the request would not leave either)
     jmp     .record                         ; a ticket, a KeyUpdate: taken, quietly
 .read:
+    dec     r13d
+    js      .gone                           ; (C5) it talks on
     mov     edi, [rbx + client.fd]
     mov     rsi, [r12 + tlsc.tin]
     add     rsi, [r12 + tlsc.tin_len]
