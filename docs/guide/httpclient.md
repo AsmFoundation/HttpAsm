@@ -260,7 +260,8 @@ with .NET's own handler. (The `Blocking` engine is another matter: there `SendAs
 
 - **Reads of the response's stream** smaller than 256 KiB go through a read-ahead of up to 256 KiB: one hand-off from
   the worker for each 256 KiB, then the reads after it are answered from what it brought. A larger read is lent to the
-  worker whole, and a body in the clear with a Content-Length is received straight into it. A body that names no length
+  worker whole, and over HTTP/1.1 a body with a Content-Length is received straight into it, or opened into it from its TLS
+  records. A read gets what is there by then, however many chunks, records or frames that is. A body that names no length
   is asked for 64 KiB first, and then for as much as its server keeps up with: one that waits for the server's next word,
   an event stream say, holds 16 KiB.
 - **A read into an empty buffer** (`ReadAsync(Memory<byte>.Empty)`) waits until there is something to read, or the end, and takes

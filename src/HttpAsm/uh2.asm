@@ -2788,7 +2788,8 @@ ha_uh2_event:
 .end:
 
 ; -----------------------------------------------------------------------------
-; uh2_read: the socket's octets into the input until it is empty (recvfrom, MSG_DONTWAIT; EINTR tried again) - (C5) or was read
+; uh2_read: the socket's octets into the input until it is empty (recvfrom, MSG_DONTWAIT; EINTR tried again; (C5) a receive that did
+;   not fill the input's room says so by itself: UP_DRY) - (C5) or was read
 ;   HA_UP_READS times: the rest waits for the next turn, or a server that sends without a pause would keep the worker -, the
 ;   frames taken whole as they come (uh2_frames). The end of the stream - the server closed - or a socket error fails
 ;   the connection (ha_uh2_fail, UF_NONE: what it carried fails, or goes again where it may). (Step 4) Over TLS the
@@ -2811,6 +2812,7 @@ uh2_read:
     add     rsi, [rbx + conn.rbuf]
     cmp     qword [rbx + UPX + upx.tls], 0
     jne     .tls                            ; (C5: counted where the records are read: utls_layer_fill)
+    UP_DRY  rbx, .drained
     dec     dword [rbx + UPX + upx.reads]
     jz      .drained
     mov     edi, [rbx + conn.fd]
@@ -2819,6 +2821,10 @@ uh2_read:
     xor     r9d, r9d
     mov     eax, SYS_recvfrom
     syscall
+    cmp     rax, rdx                        ; (unsigned: an error is above any room)
+    jae     .judge
+    mov     dword [rbx + UPX + upx.dry], 1
+.judge:
     test    rax, rax
     jg      .octets
     jz      .ended

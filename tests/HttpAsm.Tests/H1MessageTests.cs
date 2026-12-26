@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace HttpAsm.Tests;
@@ -735,6 +736,54 @@ public sealed class H1MessageTests
         Assert.Equal(Abi.ChunkedTrailers, state.State);
         Assert.Equal(32ul, state.Total);
         Assert.Equal("X-Trailer: t\r\n\r\nNEXT", Encoding.Latin1.GetString(rest));
+    }
+
+    /// <summary>
+    /// A chunk's data comes to its place whole: whatever its size, however much framing was taken out before it - they lie that far apart, a few octets as a rule, and overlap -, and wherever the input begins. A long
+    /// one goes by steps, the last of which overlaps the one before. What lies behind the input stays as it is. (C5: until 2026-12-26 a long one went by rep movsb.)
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9112-7.1-1")]
+    public unsafe void MovesChunksOfEverySize()
+    {
+        Platform.RequireLinuxX64();
+        const int room = 80_000, guard = 64;
+        byte[] octets = new byte[66_000];
+        new Random(1).NextBytes(octets);
+        byte* at = (byte*)NativeMemory.AlignedAlloc(room, 64);
+        try
+        {
+            foreach (int size in (int[])[.. Enumerable.Range(1, 420), 511, 512, 513, 1_000, 4_095, 4_096, 4_097, 16_384, 65_535])
+            {
+                for (int before = 0; before < 14; before++)                 // (chunks of one octet: each puts five more between a place and what goes there)
+                {
+                    foreach (bool whole in (bool[])[true, false])           // (all of the chunk and its CRLF, or the data that came of a longer one)
+                    {
+                        string framing = $"{string.Concat(Enumerable.Repeat("1\r\nx\r\n", before))}{(whole ? size : size + 9):x}\r\n";
+                        byte[] input = [.. Encoding.Latin1.GetBytes(framing), .. octets.AsSpan(0, size), .. Encoding.Latin1.GetBytes(whole ? "\r\n" : "")];
+                        byte[] expected = [.. Enumerable.Repeat((byte)'x', before), .. octets.AsSpan(0, size)];
+                        foreach (int start in (int[])[0, 1, 15, 16, 17, 31, 32, 33, 63])
+                        {
+                            var all = new Span<byte>(at, room);
+                            all.Slice(start, input.Length + guard).Fill(0xA5);
+                            input.CopyTo(all[start..]);
+                            ChunkedState state = default;
+                            nuint produced;
+                            Assert.Equal(input.Length, Native.H1ChunkedDecode(&state, at + start, (nuint)input.Length, &produced));
+                            Assert.Equal((nuint)expected.Length, produced);
+                            if (!all.Slice(start, expected.Length).SequenceEqual(expected) || all.Slice(start + input.Length, guard).ContainsAnyExcept((byte)0xA5))
+                            {
+                                Assert.Fail($"{size} octets behind {before} chunks, whole {whole}, from {start}: they came to their place otherwise");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        finally
+        {
+            NativeMemory.AlignedFree(at);
+        }
     }
 
     /// <summary>Malformed framing is refused, and large numerals are refused rather than wrapped.</summary>

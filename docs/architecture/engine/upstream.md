@@ -242,6 +242,22 @@ upstream loses its last owner, and with the answers' window, after two minutes a
 **Footgun:** a connection that was authenticated speaks for its user with every later request, and it goes back to a pool that all of the upstream's requests
 share. So they must all be that user's. Where they are not, the last message asks for the connection to be closed (`HTTPASM_REQUEST_CLOSE`).
 
+## What a read of a streamed answer gets
+
+A read crosses two threads: its answer wakes the reader, and the reader's next read wakes the worker. What that costs
+does not depend on how much the read brings, so a read gets as much as it can without waiting: all that one turn of the
+worker on the connection brings, up to its room. A turn ends where the socket is empty, and over TCP after sixteen
+receives where it never is, so a server that sends without a pause keeps neither a reader nor the worker's other
+connections waiting. What came is one answer, however many chunks, TLS records or frames it was.
+
+- **A body of known length goes straight into the read's buffer:** received there, or opened there from its records.
+- **A chunked body, and one that ends with its connection,** come through the connection's input, where the framing is
+  taken out: 64 KiB at a time, many times a turn.
+- **A failure waits for what came before it.** A read that holds octets when its connection breaks is answered with them,
+  and the next one hears of the failure. A read that asked to be filled hears of the failure alone.
+- **Between reads nothing is read,** so a reader that waits leaves its server waiting in TCP. The socket's readiness is
+  asked for again only once a read finds it empty.
+
 ## How far an answer may come ahead of its reader
 
 What a server may send on a stream before it hears from the stream's reader is all that comes in a round trip. No one width is right on every

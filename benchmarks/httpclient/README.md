@@ -14,6 +14,7 @@ CPU time per request from the process itself.
 |---|---|
 | `Client/` | `httpclient-bench`: one client kind against one URL, a number of requests in flight, a warm-up, then a timed window; prints the window's requests, octets and CPU, and every failure (status other than 200, or octets other than those asked for). |
 | `httpclient.sh` | Every kind, every scenario, round after round (the order reversed every other round), against httpasm-serve in the clear; the report in `benchmarks/results/<date>-<hhmm>-httpclient.md`. |
+| `chunkserve.c` | The server of `CHUNKED=on`: answers that name no length, in chunks of 16 KiB. |
 
 ## The kinds
 
@@ -62,7 +63,9 @@ Each kind's figures come with where its CPU went (`getrusage` around the window)
 kernel's share, and per request the minor page faults and the context switches.
 
 `COUNT=on` adds the instructions a request takes, the client's own and the kernel's, which `perf stat` counts over the timed window alone. It is for a machine
-that others use too: there a request's CPU time swings from round to round, and its instructions hardly do. They say who does less, not who is faster by how much.
+that others use too: there a request's CPU time swings from round to round, and its instructions hardly do. They say who does less, not who is faster by how much,
+and may be wrong about who is faster at all: a switch between threads costs far more than its instructions, and one `rep movsb` counts as one, whatever it moves and however long it takes. On 2026-12-25 .NET's handler took twice our instructions for a long
+answer in chunks, and half our time.
 `WARMUP=10` with it: under load .NET's compiler needs longer than the usual two seconds to settle. `PERF="sudo -n perf"` where the machine lets root alone count.
 
 ## Running it
@@ -79,6 +82,13 @@ TLS=on KINDS="sockets alone blocking workers" benchmarks/httpclient/httpclient.s
 kind trusts that root alone - `SocketsHttpHandler` through `CustomRootTrust` without revocation checks,
 `HttpAsmHandler` through `HttpAsmTlsOptions.TrustedRoots` - so both validate the same chain. `raw` has no TLS and is
 refused there.
+
+`CHUNKED=on` (C5) has the answers of `/bytes/N` come in chunks of 16 KiB, without a length, as a program sends a content that it makes as it goes: from `chunkserve.c`, and with `TLS=on` through an nginx
+before it, which writes chunks of its own. It is for `small`, `large`, `serial` and the scenarios that read a body as a stream:
+
+```sh
+CHUNKED=on KINDS="sockets workers" SCENARIOS="stream-16k stream-64k streams" benchmarks/httpclient/httpclient.sh 8
+```
 
 `H2=on` (C3e, the client's HTTP/2) makes every request HTTP/2 alone - version 2.0 under `RequestVersionExact` for every
 kind, so none falls back to HTTP/1.1 unseen: by prior knowledge in the clear (httpasm-serve takes h2c on the same port),
@@ -141,6 +151,8 @@ through microsocks. Counted likewise. `PROXY=http://127.0.0.1:3128 PROXY_NAME=sq
 
 Who keeps a program's limit on its connections (C5), and what comes through under it, is `2026-12-25-1718-httpclient-limit`: limits of 1 to 256 over eight workers, beside .NET's handler, beside one worker that carries them all and beside a share of the limit for each. These are times, not counts: single samples of two seconds, each kept only where the
 machine's host left the virtual one alone meanwhile. What the count costs a request that never waits, and what holding its place costs it, is `2026-12-25-1731`, counted.
+
+What long answers read as streams cost over HTTP/1.1, by how they come (C5), is `2026-12-26-0302`: with a length and in chunks, in the clear and over TLS, before a read got all of a turn and since.
 
 C4g's reports of 2026-12-23 are several runs each, one file a question, each with what its kinds' labels were and what else its machine
 did: the runs of record on a quiet virtual machine (`-1646`: HTTP/3 on one core and on four, HTTP/2, HTTP/1.1) and on a busy host (`-1843`), and the

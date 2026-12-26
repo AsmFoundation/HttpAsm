@@ -14250,7 +14250,8 @@ handler, run over ours (`tests/dotnet-suite`). `CHANGELOG.md` has what each find
   never the process, nor anybody else's octets.
 - **What waits holds little.** C2 measured its sizes for answers that come. One that waits for its server held as much, 256 KiB to 1 MiB, and a coded one 384 KiB. No process grew by it, for nobody touches that memory; but .NET counts what is asked
   for, and a container's limit is the heap's: some 400 answers that waited ended a process in one of 512 MB. An answer that names no length is asked for 64 KiB first, then by what came, 16 KiB where that is little
-  (`PullBody.Next`), and what lies over it asks by the same rule. .NET's handler holds a few kilobytes for each, for its reads go into the socket's own 4 KiB buffer or the caller's.
+  (`PullBody.Next`), and what lies over it asks by the same rule. .NET's handler holds a few kilobytes for each, for its reads go into the socket's own 4 KiB buffer or the caller's. To ask for less at first costs nothing: an answer in chunks of 16 KiB took 107,887 instructions of the client's own where it had
+  taken 117,090, read whole at 1 MiB, and 7.9 million where it had taken 8.3, read as a stream at 64 MiB (the lab's Xeon; .NET's handler: 580,209 and 16.8 million. What such counts do not say is in "C5, a turn for a read").
 - **Who waits may be waiting for the other side.** A content that writes a line and then waits - a recording, an upload that is passed on - was held back until a piece was full, its request's head with it; and a server that speaks
   only once it has the line never got it. What is written leaves 20 ms after its first octet (`UploadBody.Patience`): more than a disk takes, so a file still goes as one, and less than anybody notices. .NET's handler keeps what fits its buffer, 4 KiB
   over HTTP/1.1 and 32 KiB over HTTP/2, until a flush.
@@ -14324,3 +14325,43 @@ first piece of 64 KiB took large ones for good, so a content that passes on what
 - *What it costs* does not show: five loads over HTTP/1.1 and over HTTP/2, the handler before and after in the same rounds, and all ten pairs lie within each other's (`benchmarks/results/2026-12-26-0116-httpclient.md`).
 - *The tests* run in processes of their own: fifty contents of 16 MiB to a server that waits, in a heap of 128 MiB; a hundred that trickle, counting the large pieces while they do; and twenty uploads one after another, which must do with one window's worth of pieces.
   The last one a mutant asked for. Of eight, seven are caught, and one changes the cost alone: it begins every piece as a small one.
+
+**C5, a turn for a read** (2026-12-26). What an answer that names no length costs had been counted the day before (`COUNT=on`), and .NET's handler took twice the instructions that ours takes. Its processor time says the opposite: a long answer in chunks, read as a stream over HTTP/1.1, cost
+two to three times what it costs over .NET's handler, and one over TLS as much and more, in chunks or not. Streams had been measured in the clear with a length, and over HTTP/2 and HTTP/3, and nowhere else. (An instruction count knows nothing of a switch between threads, nor that one `rep movsb` may
+take four microseconds: the benchmark's README says so now.)
+
+- *An answer for each record.* A plain read was answered with its first octets: over TLS with one record, in chunks with what one receive brought. An answer wakes its reader's thread, and the reader's next read wakes the worker: 3,000 switches between threads for 64 MiB in chunks and 12,000 over TLS, where .NET's
+  handler, whose reader receives for itself, has 400 to 1,000. Over HTTP/2 and HTTP/3 a read is answered as a turn of its connection ends, since C4h; over HTTP/1.1 `stream_turn` does that now. A turn ends where the socket is empty, or after `HA_UP_READS` receives, so a server that never pauses keeps neither the reader
+  nor the worker's other connections waiting.
+- *Straight out of the records.* Over TLS a body of known length is opened into the read's buffer (`stream_direct`, through `utls_recv`), as in the clear it is received there. It had gone through the connection's input, a copy more.
+- *Fewer questions to the kernel.* Between two reads a connection is paused, epoll's set empty. Each read had unpaused it, and its answer paused it again; now the set changes only where a read has to wait. And a receive that brought less than it had room for has emptied the socket, so the one behind it, which would have
+  said `EAGAIN`, is left out (`UP_DRY`): what comes in between the next wait tells. A body that ends with its connection asks all the same, for its end is mostly there already. HTTP/2 in the clear goes by the same word.
+- *A failure behind octets.* A read that gathers may hold some when its connection breaks. It is answered with them, and the failure is the next read's, or a drain's (`usend.broke`), as it was when each receive had an answer of its own.
+- *One slow instruction.* With a quarter of the switches an answer in chunks still took 2.4 times .NET's processor time on a Xeon Platinum 8573C, for the decoder moved a chunk's data down over its framing by `rep movsb`. On Intel's processors that goes an octet at a time where the two places lie less than 64 octets
+  apart (glibc's `memmove` keeps off it there), and the data of the first chunks behind a receive lies 6, 14 and 22 octets from its place. `ch_move_long` goes by steps of 128 octets, or 64 below v3, however near the two are. With steps of 64 alone an EPYC 9V74 had been slower than before (1,136 ns for chunks of 16 KiB
+  against 834), hence the two versions. A server's uploads in chunks go by the same code. Nanoseconds for 64 KiB, by the size of its chunks:
+
+| Octets a chunk | Xeon 6975P-C | Xeon Platinum 8370C | EPYC 9V74 |
+|---:|---:|---:|---:|
+| 100 | 3,304 → 3,370 | 5,171 → 4,838 | 3,153 → 3,256 |
+| 256 | 3,278 → 1,557 | 3,480 → 1,998 | 3,416 → 1,724 |
+| 1,024 | 3,324 → 942 | 3,776 → 1,057 | 1,426 → 871 |
+| 4,096 | 8,811 → 948 | 9,768 → 951 | 935 → 760 |
+| 16,384 | 16,951 → 948 | 18,779 → 893 | 837 → 664 |
+
+What it is worth: .NET's processor time over ours for the same answers, one core for the client, before and now (`benchmarks/results/2026-12-26-0302-httpclient.md`, each row on another machine; above 1 ours is the cheaper):
+
+| The answers | 64 MiB, 16 KiB reads | 64 MiB, 64 KiB reads | 32 of 1 MiB at once |
+|---|---:|---:|---:|
+| in chunks, in the clear, Xeon Platinum 8573C | 0.33 → **1.10** | 0.33 → **1.04** | 0.45 → **0.97** |
+| in chunks, in the clear, EPYC 9V74 | 0.57 → **0.99** | 0.57 → **0.96** | 1.23 → **1.38** |
+| over TLS with a length, EPYC 9V45 | 0.30 → **1.27** | 0.30 → **1.22** | 0.59 → **1.62** |
+| over TLS in chunks (nginx), EPYC 9V74 | 0.62 → **1.09** | 0.62 → **1.08** | 0.87 → **1.10** |
+| in the clear with a length, EPYC 7763 | 1.33 → **1.46** | 1.26 → **1.28** | 1.03 → **1.08** |
+
+*The tests* are `UpstreamReadTurnTests`, on both backends: a read gets every record that lies there, and more than the input holds where the socket has it; the end comes with the octets before it; what came before a failure is not lost, and whoever comes next hears of it; a server that never pauses keeps no read; and
+each read waits for the response timeout from its own beginning. Five of its first 22 cases fail with the library as it was; the others hold what was so already. `H1MessageTests.MovesChunksOfEverySize` has every length up to 420 octets and nine more, fourteen distances and nine places, which is where the long moves' steps meet their ends.
+Of 30 mutants 29 are caught, two of them once a long answer's test asked for more than two receives bring, over TLS too: with one receive a turn a read still got what had come with the head and one more. The last one sends the records of a known length through the input, which costs a copy and changes no answer.
+
+*What is left, for C6:* a long answer crosses to the worker once for each 256 KiB, and each crossing costs both sides a wake; a second buffer, lent while the reader is still at the first, would spare most of them. And an answer in chunks is copied by the kernel, by the decoder and once more into the read's buffer: decoded straight into
+that it would save a tenth at the most, by a profile on the lab's Xeon.

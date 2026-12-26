@@ -158,6 +158,14 @@ now, and a frame takes 10 to 14 ns whichever stream it names, with a thousand op
 - **A content that flushes a few octets at a time** waited for the handler's worker with every fifth flush, which on a busy machine is milliseconds. A flush that finds three pieces on their way leaves its octets where the next ones are written, and they go together as soon
   as one of the three has gone. On one core, a content of a million octets flushed every hundred takes 31 to 64 times less processor time than over .NET's handler with HTTP/1.1, by the machine, and 50 times less with HTTP/2; it had taken 2.4 and 3.7 times more. Not released yet.
 
+### Fixed: long answers over HTTP/1.1 in chunks, or over TLS, cost more than over .NET's handler (2026-12-26)
+
+A program that reads a long answer as a stream (`ResponseHeadersRead`) took two to three times the processor time that .NET's handler takes, on one core, where the answer came in chunks over HTTP/1.1, and as much and more where it came over TLS: each record, and each receive's worth of chunks, was an answer of its own
+to the reader. A read gets all that is there now. Over TLS such an answer takes 1.2 to 1.6 times less than over .NET's handler, in chunks over TLS 1.1 times less, and in chunks in the clear about as much. In the clear with a Content-Length, and over HTTP/2 and HTTP/3, it was so already.
+
+- **In the C ABI** `httpasm_upstream_read` without `HTTPASM_UPSTREAM_READ_FILL` gathers what one turn of the connection brings, over HTTP/1.1 as over HTTP/2 and HTTP/3. What came before the connection broke is an answer with status 0, and the failure is the next read's.
+- **Chunks are decoded up to 21 times faster on Intel's processors** (`httpasm_h1_chunked_decode`: chunks of 16 KiB) and by a quarter and more on AMD's, in the server's requests too. A chunk's data was moved to its place by an instruction that is slow there where the two places are near each other. Not released yet.
+
 ### Fixed: what many uploads at once hold (2026-12-26)
 
 - **A content that writes a little at a time holds 64 KiB, not 1 MiB.** Whatever came behind the first 64 KiB of a content took a buffer of 1 MiB until it had left, an octet as well: a gateway that passed on some hundred slow uploads held one for each.

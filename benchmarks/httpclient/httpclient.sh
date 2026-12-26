@@ -94,6 +94,9 @@
 # DECOMPRESS (C5, 2026-12-24; default 1): how HttpAsmHandler is told to undo content codings where a scenario has them (gzip, br, small-asked and the
 # rest: scenario_args): 1, by its setting, as SocketsHttpHandler is told; default, by leaving that setting alone, which undoes them too, by the rule the
 # handler has while nobody set anything. SocketsHttpHandler undoes nothing unasked, so it is set in both.
+# CHUNKED=on (C5, 2026-12-26): answers that name no length, in chunks of 16 KiB, for every scenario that asks for /bytes/N; the others are refused. httpasm-serve always names the length, so the server is
+# chunkserve.c, beside this script, on SERVER_CPUS, a thread for each connection. With TLS=on nginx (which must be installed) stands before it there, takes its chunks off and writes its own over TLS. HTTP/1.1 alone: no
+# other version has chunks. Until this no run had asked what an answer costs whose framing has to be taken out: two to three times what it cost over .NET's handler.
 # The server: httpasm-serve (tests/interop/serve.c) in the clear, built here against the worktree's
 # Release library, its workers on SERVER_CPUS: four CPUs against the client's one, so it is never the
 # limit.
@@ -137,6 +140,13 @@ case "$workers" in ''|*[!0-9]*|0) echo "httpclient.sh: WORKERS is a count of 1 o
 # (C4g) HTTP/3 alone, over TLS always
 h3="${H3:-off}"
 case "$h3" in on|off) ;; *) echo "httpclient.sh: H3 is on or off, not $h3" >&2; exit 2 ;; esac
+# (C5) Answers in chunks: a server of its own (the header)
+chunked="${CHUNKED:-off}"
+case "$chunked" in on|off) ;; *) echo "httpclient.sh: CHUNKED is on or off, not $chunked" >&2; exit 2 ;; esac
+if [ "$chunked" = on ]; then
+  [ "$h2$h3" = offoff ] || { echo "httpclient.sh: chunks are HTTP/1.1's: CHUNKED=on goes with neither H2 nor H3" >&2; exit 2; }
+  [ "$tls" = off ] || command -v nginx > /dev/null || { echo "httpclient.sh: CHUNKED=on with TLS=on needs nginx" >&2; exit 2; }
+fi
 msquic="the system's libmsquic"
 host=127.0.0.1
 if [ "$h3" = on ]; then
@@ -230,8 +240,13 @@ export DOTNET_TC_CallCountingDelayMs=0 DOTNET_NOLOGO=1 DOTNET_CLI_TELEMETRY_OPTO
 # built here, or given prebuilt (SERVE: for a measuring host without a C compiler, one that is not the build host; it
 # must link the same library, its rpath at a copy of it). A prebuilt one runs where it is: an rpath of $ORIGIN finds
 # the library beside it only there (copied into the work folder, it found none - the first try on worker1).
+server="httpasm-serve's $server_workers workers"
 if [ -n "${SERVE:-}" ]; then
   serve="$SERVE"
+elif [ "$chunked" = on ]; then
+  serve="$work/chunkserve"
+  server="chunkserve"
+  cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -pthread "$repo/benchmarks/httpclient/chunkserve.c" -o "$serve"
 else
   serve="$work/serve"
   cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I "$repo/src/HttpAsm/include" "$repo/tests/interop/serve.c" \
@@ -282,10 +297,39 @@ if [ "$tls" = on ]; then
   [ "$h3" = on ] && serve_tls=(--cert "$work/tls/server.pem" --key "$work/tls/server.key" --h3 on --flight 1024)
   export HTTPCLIENT_BENCH_TRUST="$work/tls/ca.pem"
 fi
-taskset -c "$server_cpus" "$serve" --port "$port" --bind 127.0.0.1 --workers "$server_workers" "${serve_tls[@]}" "${serve_files[@]}" > "$work/serve.log" 2>&1 &
+behind=""
+if [ "$chunked" = on ] && [ "$tls" = on ]; then
+  # (C5) nginx at the port the clients know, chunkserve behind it at the next one. proxy_buffers: room for an answer to run ahead in, so that nginx waits for neither side.
+  taskset -c "$server_cpus" "$serve" --port $(( port + 1 )) > "$work/behind.log" 2>&1 &
+  behind=$!
+  server="nginx $(nginx -v 2>&1 | grep -o '[0-9][0-9.]*' | head -1) before chunkserve"
+  mkdir "$work/nginx"
+  cat > "$work/nginx/nginx.conf" <<CONF
+worker_processes $server_workers;
+daemon off;
+error_log $work/serve.log warn;
+pid $work/nginx/pid;
+events { worker_connections 1024; }
+http {
+  access_log off;
+  client_body_temp_path $work/nginx/body; proxy_temp_path $work/nginx/proxy; fastcgi_temp_path $work/nginx/f; uwsgi_temp_path $work/nginx/u; scgi_temp_path $work/nginx/s;
+  upstream behind { server 127.0.0.1:$(( port + 1 )); keepalive 64; }
+  server {
+    listen 127.0.0.1:$port ssl;
+    ssl_certificate $work/tls/server.pem;
+    ssl_certificate_key $work/tls/server.key;
+    keepalive_requests 1000000;
+    location / { proxy_pass http://behind; proxy_http_version 1.1; proxy_set_header Connection ""; proxy_buffers 16 32k; proxy_max_temp_file_size 0; }
+  }
+}
+CONF
+  taskset -c "$server_cpus" nginx -c "$work/nginx/nginx.conf" 2>> "$work/serve.log" &
+else
+  taskset -c "$server_cpus" "$serve" --port "$port" --bind 127.0.0.1 --workers "$server_workers" "${serve_tls[@]}" "${serve_files[@]}" > "$work/serve.log" 2>&1 &
+fi
 serve_pid=$!
-# Stop the server whatever ends the script.
-trap 'kill "$serve_pid" 2>/dev/null; wait "$serve_pid" 2>/dev/null; rm -rf "$work"' EXIT
+# Stop the server whatever ends the script, and leave with the script's own status: a killed server's would end this trap before the folder is gone (set -e).
+trap 'status=$?; kill "$serve_pid" $behind 2>/dev/null || true; wait "$serve_pid" $behind 2>/dev/null || true; rm -rf "$work"; exit $status' EXIT
 for _ in $(seq 100); do
   curl -4 -sf "${curl_tls[@]}" "$scheme://$host:$port/bytes/1" > /dev/null 2>&1 && break
   kill -0 "$serve_pid" 2>/dev/null || { echo "httpclient.sh: the server did not start" >&2; cat "$work/serve.log" >&2; exit 1; }
@@ -375,6 +419,7 @@ for round in $(seq "$rounds"); do
   [ $(( round % 2 )) -eq 0 ] && order="$(echo "$kinds" | tr ' ' '\n' | tac | tr '\n' ' ')"
   for scenario in $scenarios; do
     read -r path inflight expected upload close readsize readdelay content expect above < <(scenario_args "$scenario")
+    [ "$chunked" = off ] || case "$path ${upload:-0}" in /bytes/*" 0") ;; *) echo "httpclient.sh: CHUNKED=on has /bytes/N alone: leave $scenario out" >&2; exit 2 ;; esac
     for token in $order; do
       # A kind may name a build of its own - LABEL:KIND@DIR runs KIND from DIR/httpclient-bench.dll, a whole bench
       # output with its own HttpAsm.Net.Http and libhttpasm.so beside it, and reports it as LABEL - so rival builds
@@ -423,13 +468,14 @@ done
 {
   echo "# httpclient.sh, $(date '+%F %H:%M')"
   [ "$h3" = on ] && echo "- over HTTP/3 alone (H3=on): version 3.0 under RequestVersionExact for every kind, https to httpasm-serve's P-256 leaf over QUIC (1,024 packets in flight a connection), every kind trusting the bench's root alone; sockets over $msquic; the workers kinds with $workers worker(s)"
-  [ "$tls" = on ] && [ "$h3" = off ] && echo "- over TLS (TLS=on): https to httpasm-serve's P-256 leaf, $([ "$h2" = on ] && echo h2 || echo http/1.1) over ALPN, every kind trusting the bench's root alone"
+  [ "$chunked" = on ] && echo "- answers in chunks of 16 KiB, no length named (CHUNKED=on), from chunkserve.c"
+  [ "$tls" = on ] && [ "$h3" = off ] && echo "- over TLS (TLS=on): https to the server's P-256 leaf, $([ "$h2" = on ] && echo h2 || echo http/1.1) over ALPN, every kind trusting the bench's root alone"
   [ "$h2" = on ] && echo "- over HTTP/2 alone (H2=on): version 2.0 under RequestVersionExact for every kind ($([ "$tls" = on ] && echo "ALPN's h2" || echo "prior knowledge in the clear")); the workers kinds with $workers worker(s) - workers one HTTP/2 connection per origin (its default), workers-perworker one per worker"
   [ -n "$connections" ] && echo "- at most $connections connection(s) to the server at once (CONNECTIONS); the workers kinds with $workers worker(s)"
   if [ "${PROXY:-}" = default ]; then echo "- both handlers ask the system for a proxy at each request; http_proxy: ${http_proxy:-none}"
   elif [ -n "${PROXY:-}" ]; then echo "- every request through a proxy, ${PROXY%%:*}://${PROXY_NAME:+ ($PROXY_NAME)}"; fi
   echo "- tree: $repo ($measured); $(lscpu | awk -F: '/Model name/ {gsub(/^ +/, "", $2); print $2}'), kernel $(uname -r)"
-  echo "- the client on CPU $client_cpu ($kept), httpasm-serve's $server_workers workers on $server_cpus; $rounds rounds of $seconds s after a $warmup s warm-up; $("$dotnet" --list-runtimes | grep -m1 'Microsoft.NETCore.App 10\.' | cut -d' ' -f1-2) (the bench's net10.0)"
+  echo "- the client on CPU $client_cpu ($kept), $server on $server_cpus; $rounds rounds of $seconds s after a $warmup s warm-up; $("$dotnet" --list-runtimes | grep -m1 'Microsoft.NETCore.App 10\.' | cut -d' ' -f1-2) (the bench's net10.0)"
   echo
   for scenario in $scenarios; do
     unit="us/request"; scale=1000000; per=requests

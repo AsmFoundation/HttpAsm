@@ -22,7 +22,8 @@ is a fresh array for each request, whose pages the garbage collector gives back 
 pool that finds no work yields the CPU again and again before it sleeps, 14 to 590 times a MiB of a streamed answer. A third is the machine under a virtual one, which moves
 its memory and its CPUs about as it likes: a round of 2026-12-24's counts only where that machine was quiet too.
 
-Each run is of its day's code: the runs of 2026-12-23 are of commit e16d156a, those of 2026-12-24 of a0a273b6, that of 2026-12-25 of 4b4e33c8, those of 2026-12-26 of 6131ce31 and of 6a98a749. Redirects, cookies, credentials, content
+Each run is of its day's code: the runs of 2026-12-23 are of commit e16d156a, those of 2026-12-24 of a0a273b6, that of 2026-12-25 of 4b4e33c8, those of 2026-12-26 of 6131ce31, of 6a98a749 and of what
+follows 94fbe3e4. Redirects, cookies, credentials, content
 codings and proxies came after the first two. A request that needs none of these costs no more for them: it runs 15,909 of the client's own
 instructions at 91561467, and ran 16,947 before the first of them (280b7e55), counted on 2026-12-25 with small answers over HTTP/1.1.
 
@@ -180,6 +181,20 @@ one core: `SocketsHttpHandler`'s CPU over `Workers`':
 - **A conversation gains nothing by it:** where each message waits for the answer to the one before, none is ever on its way with another.
 
 ## Streamed bodies
+
+**2026-12-26.** Over HTTP/1.1, by how an answer comes: `SocketsHttpHandler`'s CPU over `Workers`', each row on a machine of its own.
+
+| The answers | 64 MiB, 16 KiB reads | 64 MiB, 64 KiB reads | 32 of 1 MiB at once |
+|---|---:|---:|---:|
+| with a length, in the clear, EPYC 7763 | **1.457** (1.410-1.492) | **1.283** (1.232-1.345) | **1.083** (1.069-1.116) |
+| with a length, over TLS, EPYC 9V45 | **1.270** (1.158-1.508) | **1.216** (1.159-1.299) | **1.622** (1.529-1.698) |
+| in chunks, over TLS, EPYC 9V74 | **1.088** (1.052-1.106) | **1.078** (1.047-1.102) | **1.105** (1.009-1.154) |
+| in chunks, in the clear, Platinum 8573C | **1.102** (1.075-1.121) | **1.042** (1.027-1.053) | 0.968 (0.948-0.992) |
+| in chunks, in the clear, EPYC 9V74 | 0.995 (0.864-1.219) | 0.959 (0.841-1.092) | **1.382** (1.340-1.463) |
+
+- **A read gets all that is there,** however many records or chunks it came in, because each answer to a read costs the reader and the worker a wake. Until that day a read got one record, or what one
+  receive had brought, and these rows, all but the first, stood between 0.30 and 0.62 for one long answer.
+- **The chunks** are 16 KiB long, from a server that does nothing but send them (`CHUNKED=on`); over TLS nginx stands before it.
 
 **2026-12-24.** Over HTTP/2 in the clear and over HTTP/3, the two machines and the core of HTTP/3's runs: `SocketsHttpHandler`'s CPU over `Workers`':
 
