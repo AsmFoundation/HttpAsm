@@ -45,6 +45,13 @@ default on Ubuntu 24.04: at least 57 rings), and a worker past it silently runs 
 raise the limit for large or many servers (`ulimit -l`, systemd's `LimitMEMLOCK=`) and check
 `httpasm_server_io`.
 
+**The interrupted-call footgun:** the rings are made by the thread that calls `httpasm_server_start`. Once a ring is gone, the
+kernel has a piece of work to do in every thread that used it, and wakes the thread for it as for a signal. So a call that this
+thread waits in when the server has stopped can end with `EINTR`, though no signal came and no handler is set. Measured on Linux
+6.12, 13 to 69 ms behind the ring's close: `epoll_wait` ends so, and `recv` on a socket with `SO_RCVTIMEO`; `poll`, `select`,
+`nanosleep`, `sem_timedwait` and a `recv` without a time limit go on by themselves. The library makes its own calls again, and so
+should the program.
+
 ## io_uring's safety, by construction
 
 - **Every RECV and SEND carries `MSG_DONTWAIT`,** so it completes or fails inside the `io_uring_enter` that

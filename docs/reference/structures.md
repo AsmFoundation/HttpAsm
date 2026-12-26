@@ -238,6 +238,9 @@ typedef struct httpasm_request {
  * failed with the request on it. No other code has the bit.
  *   ECONNREFUSED                      nothing listens there - or, without HTTPASM_UPSTREAM_FAIL_FAST, no member could
  *                                     take the request within try_duration_ms
+ *   EMFILE, ENFILE, ENOBUFS, ENOMEM   nobody was asked: this process, or its machine, has no descriptor, no buffer or no
+ *                                     memory for a connection - or, without HTTPASM_UPSTREAM_FAIL_FAST, had none for
+ *                                     all of try_duration_ms. A proxy in the way is not at fault, and has no part in it
  *   EHOSTUNREACH, ENETUNREACH, ...    the connect's own
  *   ETIMEDOUT                         connect_timeout_ms passed, in the connect or in the TLS or QUIC handshake after it
  *   ECONNRESET, EPIPE                 the server closed or reset the connection inside the handshake

@@ -10,6 +10,12 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Fixed: a process at its limit of open files was told that the server refused it (2026-12-27)
+
+A request for which there was no descriptor for a connection (`EMFILE`, `ENFILE`), no buffer (`ENOBUFS`) or no memory (`ENOMEM`) waited for five seconds and failed then with `ECONNREFUSED`: "connection refused", over `HttpAsmHandler`. Nobody had been asked. It fails at once now, as over .NET's handler, and says
+what was missing: "this process has as many files and sockets open as it may (EMFILE; ulimit -n)", a `ConnectionError` with `SocketError.TooManyOpenSockets` inside. (The `Blocking` engine had told the number alone.) In the C ABI it is the errno with `HTTPASM_ERROR_CONNECT`. An upstream without
+`HTTPASM_UPSTREAM_FAIL_FAST`, such as a reverse proxy's, still tries for `try_duration_ms`, for a descriptor may be there again soon; then the request hears the same, and the proxy answers 503 where it had answered 502. Not released yet.
+
 ### Fixed: a reverse proxy without memory left its client waiting (2026-12-26)
 
 `httpasm_proxy_handler` answers its client once the upstream has answered or failed. Where there was no memory for that answer, and none for the 502 in its place, nobody answered: the client waited for as long as it cared to. The proxy says 503 there now, for which each worker keeps room, and where the connection's output cannot take even that, the

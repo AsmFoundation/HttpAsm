@@ -737,8 +737,8 @@ httpasm_proxy_handler:
 ; -----------------------------------------------------------------------------
 ; proxy_done: the upstream's answer (httpasm_upstream_done), on the exchange's worker: relayed
 ;   (status, end-to-end fields, body; a HEAD's answer with the upstream's Content-Length and no
-;   octets), or a failure answered 504 (timed out), 503 (the server stops, no memory, (C5) an upstream that says every time that it did
-;   not process the request: it takes none for now, as httpasm_exchange_refuse tells an HTTP/1.1 client) or 502
+;   octets), or a failure answered 504 (timed out), 503 (the server stops, no memory, (C5) no descriptor for a connection, an upstream
+;   that says every time that it did not process the request: it takes none for now, as httpasm_exchange_refuse tells an HTTP/1.1 client) or 502
 ;   (anything else). An answer the client's side refuses (a field HTTP/2 cannot carry, a status
 ;   past 599) becomes 502, and (C5) one that finds no memory 503. Those have neither fields nor content, and so need no memory to be
 ;   built (exchange.asm's .spare): after this the client has an answer, or its connection ends.
@@ -772,6 +772,15 @@ proxy_done:
     cmp     ecx, -ENOMEM
     je      .status_only
     cmp     ecx, -EAGAIN
+    je      .status_only
+    ; (C5) No connection for want of memory or of a descriptor, for all of try_duration_ms: nothing is wrong with the upstream.
+    cmp     ecx, -(HTTPASM_ERROR_CONNECT + ENOMEM)
+    je      .status_only
+    cmp     ecx, -(HTTPASM_ERROR_CONNECT + EMFILE)
+    je      .status_only
+    cmp     ecx, -(HTTPASM_ERROR_CONNECT + ENFILE)
+    je      .status_only
+    cmp     ecx, -(HTTPASM_ERROR_CONNECT + ENOBUFS)
     je      .status_only
     jmp     .bad_gateway
 

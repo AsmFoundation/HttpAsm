@@ -850,6 +850,10 @@ internal static class Errors
         Eproto => "the server sent octets no request asked for, or chose a protocol other than http/1.1 over TLS (EPROTO)",
         90 => "the response is too large (EMSGSIZE)",
         12 => "out of memory (ENOMEM)",
+        // (C5) no connection for want of a descriptor: nobody was asked, and nobody refused
+        24 => "this process has as many files and sockets open as it may (EMFILE; ulimit -n)",
+        23 => "this machine has as many files and sockets open as it can (ENFILE)",
+        105 => "the system has no buffer space for another socket (ENOBUFS)",
         125 => "it was given up: a read of it was cancelled, or its handler disposed (ECANCELED)",
         22 => "invalid argument (EINVAL)",
         // (C1) a dial's own failures, which a request now fails with at once (HTTPASM_UPSTREAM_FAIL_FAST)
@@ -1003,6 +1007,7 @@ internal static class Errors
         97 => SocketError.AddressFamilyNotSupported,
         104 or 32 => SocketError.ConnectionReset,
         23 or 24 => SocketError.TooManyOpenSockets,
+        105 => SocketError.NoBufferSpaceAvailable,
         _ => SocketError.SocketError,                                       // (what no connect says as a rule)
     };
 

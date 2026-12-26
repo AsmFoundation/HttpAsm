@@ -161,7 +161,8 @@ typedef enum httpasm_upstream_member_flags {
  * (httpasm_upstream_options.flags). */
 typedef enum httpasm_upstream_flags {
     HTTPASM_UPSTREAM_FAIL_FAST = 1,     /* a failed dial - a connect refused or timed out, a TLS
-                                           handshake cut short or timed out - fails its request at once
+                                           handshake cut short or timed out, (C5) no descriptor or no
+                                           memory for a connection - fails its request at once
                                            with its own error, HTTPASM_ERROR_CONNECT added to an errno,
                                            and no member rests: a client's
                                            semantics, one origin and a dial per request that needs one
@@ -430,7 +431,8 @@ typedef struct httpasm_upstream_options {
                                            tries it meanwhile, on any worker; default 30000 */
     uint32_t try_duration_ms;           /* while no member can take a request, it is tried again
                                            every 250 ms for this long, then fails with
-                                           -ECONNREFUSED; default 5000. (M5's client, C5) One that a
+                                           ECONNREFUSED, or with what this side lacked for a connection
+                                           (HTTPASM_ERROR_CONNECT); default 5000. (M5's client, C5) One that a
                                            connection failed under goes again, where it may, for as
                                            long from its first attempt on: the time it waited for a
                                            connection or a stream before that does not count */
@@ -720,7 +722,8 @@ int httpasm_upstream_tunnel_authorize(httpasm_server *server, uint64_t tunnel, c
  * answer (1xx skipped; the body decoded, a chunked body's trailers apart), its pointers valid
  * only until done() returns; or NULL with error < 0:
  *   -(HTTPASM_ERROR_CONNECT + an errno)  (M5's client, C5) no connection to the origin came of it, and the request may go again,
- *                  whatever its method: the dial's own error, or ECONNREFUSED: no member could take it within try_duration_ms
+ *                  whatever its method: the dial's own error, what this side lacked for one (EMFILE, say), or ECONNREFUSED: no
+ *                  member could take it within try_duration_ms
  *   -ETIMEDOUT     the response head, or a body's next octets, did not come in time (or the
  *                  request waited past response_timeout_ms for a connection - (C3a step 3) to
  *                  an HTTP/2 member, for a stream)

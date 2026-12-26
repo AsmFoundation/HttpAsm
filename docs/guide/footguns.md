@@ -18,6 +18,8 @@
   once and is judged on how it reads the rest.
 - **On Linux 6.14 to 7.2, io_uring's rings are charged to `RLIMIT_MEMLOCK`,** and a worker past it silently runs on
   epoll: check `httpasm_server_io`.
+- **The thread that started a server on io_uring can meet an `EINTR` without a signal** some tens of milliseconds after the
+  server stopped, in an `epoll_wait` or a `recv` with a time limit of its own ([why](../architecture/engine/backends.md#falling-back)).
 - **`httpasm_exchange_refuse` is only for a request nothing acted on:** HTTP/2's REFUSED_STREAM tells the client it may
   send it again. Once the program touched it, answer 503.
 - **A 2xx answer to CONNECT is refused:** the server carries no tunnels.

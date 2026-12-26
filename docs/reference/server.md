@@ -244,7 +244,12 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * stable kernels. The limit is shared by all of the user's processes (8 MiB by default on
  * Ubuntu 24.04: at least 57 rings); a worker past it silently runs on epoll. On such kernels,
  * raise the limit (ulimit -l, systemd's LimitMEMLOCK=) for large or many servers, and check
- * httpasm_server_io. */
+ * httpasm_server_io.
+ * Footgun: some tens of milliseconds after such a server stopped, a call that the thread which started it
+ * waits in may end with EINTR, once for each worker, though no signal came and no handler is set:
+ * the kernel has work to do in every thread that used a ring once the ring is gone. On Linux 6.12
+ * epoll_wait ends so, and recv on a socket with SO_RCVTIMEO; poll, select, nanosleep and a recv
+ * without a time limit go on. Make the call again, as after a signal: this library's own calls do. */
 #define HTTPASM_SERVER_URING        0x0001
 ```
 

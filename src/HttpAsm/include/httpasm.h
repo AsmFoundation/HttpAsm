@@ -235,6 +235,9 @@ typedef struct httpasm_request {
  * failed with the request on it. No other code has the bit.
  *   ECONNREFUSED                      nothing listens there - or, without HTTPASM_UPSTREAM_FAIL_FAST, no member could
  *                                     take the request within try_duration_ms
+ *   EMFILE, ENFILE, ENOBUFS, ENOMEM   nobody was asked: this process, or its machine, has no descriptor, no buffer or no
+ *                                     memory for a connection - or, without HTTPASM_UPSTREAM_FAIL_FAST, had none for
+ *                                     all of try_duration_ms. A proxy in the way is not at fault, and has no part in it
  *   EHOSTUNREACH, ENETUNREACH, ...    the connect's own
  *   ETIMEDOUT                         connect_timeout_ms passed, in the connect or in the TLS or QUIC handshake after it
  *   ECONNRESET, EPIPE                 the server closed or reset the connection inside the handshake
@@ -8847,7 +8850,12 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * stable kernels. The limit is shared by all of the user's processes (8 MiB by default on
  * Ubuntu 24.04: at least 57 rings); a worker past it silently runs on epoll. On such kernels,
  * raise the limit (ulimit -l, systemd's LimitMEMLOCK=) for large or many servers, and check
- * httpasm_server_io. */
+ * httpasm_server_io.
+ * Footgun: some tens of milliseconds after such a server stopped, a call that the thread which started it
+ * waits in may end with EINTR, once for each worker, though no signal came and no handler is set:
+ * the kernel has work to do in every thread that used a ring once the ring is gone. On Linux 6.12
+ * epoll_wait ends so, and recv on a socket with SO_RCVTIMEO; poll, select, nanosleep and a recv
+ * without a time limit go on. Make the call again, as after a signal: this library's own calls do. */
 #define HTTPASM_SERVER_URING        0x0001
 
 /* (M4 step 6a) The address families the server listens on, every one on the same port, each with
@@ -10316,7 +10324,8 @@ typedef enum httpasm_upstream_member_flags {
  * (httpasm_upstream_options.flags). */
 typedef enum httpasm_upstream_flags {
     HTTPASM_UPSTREAM_FAIL_FAST = 1,     /* a failed dial - a connect refused or timed out, a TLS
-                                           handshake cut short or timed out - fails its request at once
+                                           handshake cut short or timed out, (C5) no descriptor or no
+                                           memory for a connection - fails its request at once
                                            with its own error, HTTPASM_ERROR_CONNECT added to an errno,
                                            and no member rests: a client's
                                            semantics, one origin and a dial per request that needs one
@@ -10549,7 +10558,8 @@ typedef struct httpasm_upstream_options {
                                            tries it meanwhile, on any worker; default 30000 */
     uint32_t try_duration_ms;           /* while no member can take a request, it is tried again
                                            every 250 ms for this long, then fails with
-                                           -ECONNREFUSED; default 5000. (M5's client, C5) One that a
+                                           ECONNREFUSED, or with what this side lacked for a connection
+                                           (HTTPASM_ERROR_CONNECT); default 5000. (M5's client, C5) One that a
                                            connection failed under goes again, where it may, for as
                                            long from its first attempt on: the time it waited for a
                                            connection or a stream before that does not count */
@@ -10765,7 +10775,8 @@ int httpasm_upstream_tunnel_authorize(httpasm_server *server, uint64_t tunnel, c
  * answer (1xx skipped; the body decoded, a chunked body's trailers apart), its pointers valid
  * only until done() returns; or NULL with error < 0:
  *   -(HTTPASM_ERROR_CONNECT + an errno)  (M5's client, C5) no connection to the origin came of it, and the request may go again,
- *                  whatever its method: the dial's own error, or ECONNREFUSED: no member could take it within try_duration_ms
+ *                  whatever its method: the dial's own error, what this side lacked for one (EMFILE, say), or ECONNREFUSED: no
+ *                  member could take it within try_duration_ms
  *   -ETIMEDOUT     the response head, or a body's next octets, did not come in time (or the
  *                  request waited past response_timeout_ms for a connection - (C3a step 3) to
  *                  an HTTP/2 member, for a stream)
@@ -11115,7 +11126,8 @@ int httpasm_upstream_send(httpasm_server *server, httpasm_upstream_stream *strea
  *   5. The answer: its status, its end-to-end fields (the same hop-by-hop ones left behind, and
  *      Content-Length and Date, which the server writes itself), its body; a HEAD's answer keeps
  *      the upstream's Content-Length. An upstream that fails: 504 when it timed out, 503 when the
- *      server is stopping or out of memory, or the upstream says every time that it did not process
+ *      server is stopping, out of memory or, for all of try_duration_ms, out of descriptors for a
+ *      connection, or the upstream says every time that it did not process
  *      the request (-EAGAIN), 502 for everything else (refused, reset, too large, invalid) - and 502
  *      too for an answer the client's protocol cannot carry, (M5's client, C5) 503 for one that
  *      finds no memory. The client always has one of these, its stream's reset (HTTP/2) or its

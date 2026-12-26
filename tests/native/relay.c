@@ -1,5 +1,5 @@
 /*
- * relay.c - what a reverse proxy tells its client when its worker has no memory (src/HttpAsm/proxy.asm, exchange.asm): an answer, or the end of the connection, and never nothing.
+ * relay.c - what a reverse proxy tells its client when its worker has no memory, or no descriptor (src/HttpAsm/proxy.asm, exchange.asm): an answer, or the end of the connection, and never nothing.
  *
  * The proxy answers its client from its upstream's done(). What it relays is copied for that, which asks for memory, and where there is none it says 503 instead. Until 2026-12-26 those few words asked for memory too. Where they found
  * none either the request was nobody's any more: its client waited for as long as it cared to, for no deadline of the server's ends such a connection. A worker has room of its own for them now. No test had seen it, since
@@ -7,11 +7,11 @@
  *
  * So here a server runs the proxy before an origin, which is another server of this program's. Once a request is on its way, the proxy's worker loses its next allocations: so many are left alone, and then one, two, three or all of them
  * fail, from the first one on to the last there is. Every request comes over a connection of its own, in HTTP/1.1 or HTTP/2, for a small content, a large one or the head alone (HEAD), and goes to an origin that is spoken to in either,
- * over a connection that was idle in the pool or over one still to be made. And a done() that is no proxy's is asked beside them, for what a program gets that relays by itself: a content without a field, and a HEAD's length alone.
+ * over a connection that was idle in the pool. And a done() that is no proxy's is asked beside them, for what a program gets that relays by itself: a content without a field, and a HEAD's length alone.
  *
  * The client must have, within WAIT seconds, one of these:
  *   - the origin's answer, whole;
- *   - an answer of the proxy's own, which has no content: 503, or 502 where the upstream had tried for a connection for as long as it may (TRY);
+ *   - an answer of the proxy's own, a 503 without content;
  *   - over HTTP/2, its stream's reset (INTERNAL_ERROR);
  *   - the connection's end, before anything of an answer came: an answer goes whole or not at all (tests/native/edges.c), and the window is wide enough for all of one here.
  * The last three only where an allocation failed. Then memory is there again, and the next request must have the origin's answer.
@@ -19,10 +19,14 @@
  * An answer from another thread has no such room: any number of those may wait for one worker at once, which frees each. So a thread of this program's answers a deferred request, first without memory, which must be refused for that
  * reason however little is said, and then with it.
  *
+ * And nothing is wrong with the origin where no connection to it can be made: a client is told 503 for that too, once the upstream has tried for as long as it may (TRY). So the proxy's worker gets no socket, for each of the three
+ * reasons there are (EMFILE, ENFILE, ENOBUFS). And it loses its allocations in the same way over connections that are still to be made, from the first one of a request's handler on. A connection's own must be among them, or nothing was
+ * shown: a request that has none waits for the upstream's next look, and is told or answered behind that.
+ *
  * When the servers are gone, every block that the library asked for has been given back. That room of a worker's is none of malloc's: whoever took it for one would give malloc what it never gave, and end this program.
  *
  * Usage: relay [both|epoll|uring]
- *   both    the servers on epoll, then on io_uring: what it does unless said
+ *   both    the servers on epoll and, at the same time in a process of its own, on io_uring: what it does unless said
  * Exit status: 0; 1 when a rule was broken (printed: the request, and what came); 2 on a setup error.
  * Build: tests/native/build.sh.
  */
@@ -30,17 +34,23 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <link.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -50,7 +60,8 @@ enum {
     LARGE = 300000,             /* the largest content there is */
     MOST = 60,                  /* more allocations than one request makes on its way: a sweep that has not ended by then never does */
     ALL = 999,                  /* so many failures: every allocation from there on */
-    TRY = 300,                  /* ms: a request whose connection to the origin broke waits for another, and where none can be made for so long it is told so (httpasm_upstream_options.try_duration_ms). That it waits is no fault */
+    TRY = 200,                  /* ms: a request whose connection to the origin broke waits for another, and where none can be made for so long it is told so (httpasm_upstream_options.try_duration_ms). That it waits is no fault.
+                                   (The upstream looks every 250 ms: one look, and it is over) */
     WAIT = 5,                   /* s: a client that hears nothing for so long was forgotten */
     ALARM = 600,                /* s: a run that takes longer hangs */
 };
@@ -231,14 +242,30 @@ static void origin_handler(void *context, httpasm_exchange *exchange)
         broken("the origin could not answer: %d", result);
 }
 
-/* The ways to the origin. Four are proxies, each the only route to an upstream of its own: the origin spoken to in HTTP/1.1 or in HTTP/2, over a connection that stays in the pool or over one that is used once. The fifth is none: a request is
- * sent on, and own_done answers it. */
+/* The ways to the origin. Four are proxies, each the only route to an upstream of its own: the origin spoken to in HTTP/1.1 or in HTTP/2, over a connection that stays in the pool or over one that has to be made first. The fifth is none: a
+ * request is sent on, and own_done answers it. */
 enum { KEPT_1, ONCE_1, KEPT_2, ONCE_2, OWN_DONE, WAYS, LATER = WAYS };
 static const char *const way_names[WAYS] = { "HTTP/1.1, idle in the pool", "HTTP/1.1, still to be made", "HTTP/2, idle in the pool", "HTTP/2, still to be made", "HTTP/1.1, idle in the pool, a done() of the program's own" };
 static httpasm_upstream *upstreams[WAYS];
 static httpasm_proxy *proxies[OWN_DONE];
 static _Atomic int through;                     /* which of them the next request goes */
 static _Atomic int plan_first, plan_fail;       /* and what its worker loses once it is on its way: left_alone and failing then */
+static _Atomic int from_start;                  /* that loss begins with its handler, not behind it */
+static _Atomic int no_socket;                   /* what a worker's socket() fails with from its first request on, for good; 0: nothing */
+
+/* refuse_sockets: the calling thread's socket() fails with an errno from here on (a seccomp filter: the library makes the call itself, so no function of this program's could stand before it). */
+static void refuse_sockets(int error)
+{
+    struct sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (uint32_t)error),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog program = { sizeof filter / sizeof filter[0], filter };
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) != 0)
+        unready("a filter that refuses sockets");
+}
 
 /* own_done: a done() that is no proxy's. It has no field to give, so of what it says only a content can lack memory. A HEAD's answer declares one and has none, and a status alone has nothing: neither may be refused, whatever fails.
  * A status that no answer has must be, by its rule and not for want of memory, and the exchange is still to be answered then. */
@@ -284,12 +311,21 @@ static void *later(void *exchange)
 static void front_handler(void *context, httpasm_exchange *exchange)
 {
     (void)context;
+    static _Thread_local int refused;
     who = WORKER;
+    if (no_socket != 0 && !refused) {
+        refused = 1;
+        refuse_sockets(no_socket);
+    }
     if (through == LATER) {
         pthread_t thread;
         if (httpasm_exchange_defer(exchange) != 0 || pthread_create(&thread, NULL, later, exchange) != 0 || pthread_detach(thread) != 0)
             broken("nobody is there to answer later");
         return;
+    }
+    if (from_start) {
+        left_alone = plan_first;
+        failing = plan_fail;
     }
     if (through == OWN_DONE) {
         const httpasm_request *came = httpasm_exchange_request(exchange);
@@ -300,8 +336,10 @@ static void front_handler(void *context, httpasm_exchange *exchange)
     } else {
         httpasm_proxy_handler(proxies[through], exchange);
     }
-    left_alone = plan_first;
-    failing = plan_fail;
+    if (!from_start) {
+        left_alone = plan_first;
+        failing = plan_fail;
+    }
 }
 
 /* ---- The client: one connection for each request. */
@@ -313,7 +351,6 @@ static uint16_t port;                           /* the proxy's server */
 static int fd;
 static uint8_t in[LARGE + 65536];               /* what came: an answer, its head and its frames, */
 static size_t have;                             /* so many octets of it */
-static int own_status;                          /* the proxy's own answer's */
 
 /* opened: a connection to the proxy. */
 static void opened(void)
@@ -341,7 +378,10 @@ static int more(void)
 {
     if (have == sizeof in)
         broken("more than %zu octets came", have);
-    ssize_t k = recv(fd, in + have, sizeof in - have, 0);
+    ssize_t k;
+    do                                          /* this thread made the servers, and so an io_uring server's ring: the kernel tells it when that ring goes, some time behind the server's stop, */
+        k = recv(fd, in + have, sizeof in - have, 0);
+    while (k < 0 && errno == EINTR);            /* and a receive with a time limit of its own ends for it, without a signal and without a handler */
     if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
         broken("nobody answered for %d s, %d allocations had failed, and %zu octets had come", WAIT, failures, have);
     if (k <= 0)
@@ -355,9 +395,8 @@ static int judged(int status, long length, size_t n)
 {
     if (status == 200 && length == (long)n)
         return WHOLE;
-    if ((status != 502 && status != 503) || length != 0)
-        broken("an answer that nobody gave: status %d, a length of %ld", status, length);
-    own_status = status;
+    if (status != 503 || length != 0)
+        broken("an answer that nobody should give: status %d, a length of %ld", status, length);
     return OWN;
 }
 
@@ -503,15 +542,25 @@ static int over_2(const asking *what)
 
 /* ---- The sweeps. */
 
-static long seen[OUTCOMES], tried_long, requests;       /* what came; how many of the proxy's own answers were a 502; how many requests were asked */
+static long seen[OUTCOMES], requests;           /* what came; how many requests were asked */
+static long waited;                             /* and how many waited for a connection, as far as their time tells: one without that is a matter of a millisecond */
 static int deepest;                             /* the most allocations that one request met behind its proxy's handler */
 
-/* clock_ms: milliseconds, from anywhere. */
-static long clock_ms(void)
+/* now: milliseconds of a clock that only goes on. */
+static long now(clockid_t clock)
 {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    struct timespec t;
+    clock_gettime(clock, &t);
+    return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* outlived: waits for what lasts a millisecond to be over, a connection's lifetime (lifetime_ms) or an origin's rest behind a failed dial (fail_duration_ms). The workers count both on the coarse clock, which goes on in steps of up to ten:
+ * a sleep of two may leave it where it was. */
+static void outlived(void)
+{
+    long from = now(CLOCK_MONOTONIC_COARSE);
+    while (now(CLOCK_MONOTONIC_COARSE) == from)
+        usleep(500);
 }
 
 /* asked: one request, the plan its worker follows, and then one more with memory there again. */
@@ -522,28 +571,52 @@ static int asked(int version, int which, const asking *what, int first, int fail
     plan_first = first;
     plan_fail = fail;
     failures = 0;
-    long began = clock_ms();
+    if (from_start)
+        outlived();                             /* (the last connection to the origin: this request must not find it) */
+    long began = now(CLOCK_MONOTONIC);
     int outcome = version == 1 ? over_1(what) : over_2(what);
-    long took = clock_ms() - began;
+    waited += now(CLOCK_MONOTONIC) - began >= TRY / 2;
     int failed = failures;
     left_alone = failing = plan_first = plan_fail = 0;
     if (failed == 0 && outcome != WHOLE)
         broken("it had %s, and no allocation had failed", outcome_names[outcome]);
     seen[outcome]++;
-    if (outcome == OWN && own_status == 502) {
-        if (took < TRY - 50)                    /* (its worker's clock ticks more coarsely than this one) */
-            broken("a 502 after %ld ms: the upstream had not tried for long, so what failed was memory, and that is a 503", took);
-        tried_long++;
-    }
     requests++;
     if (fail != 0) {
         if (outcome != WHOLE)
-            usleep(2000);                       /* (the origin rests for a millisecond where its dial had failed: fail_duration_ms) */
+            outlived();                         /* (the origin's rest, where its dial had failed) */
         int next = version == 1 ? over_1(what) : over_2(what);
         if (next != WHOLE)
             broken("it had %s; the next one, with memory again, had %s", outcome_names[outcome], outcome_names[next]);
     }
     return failed;
+}
+
+/* swept: requests that lose so many allocations behind each of those that the one before had left alone, until one loses none. Returns how many were left alone then. */
+static int swept(int version, int which, const asking *what, int fail)
+{
+    int first = 0;
+    while (asked(version, which, what, first, fail) != 0)
+        if (++first == MOST)
+            broken("%d allocations were left alone, and there was still one to fail", first);
+    if (first == 0)
+        broken("no allocation failed: nothing was shown");
+    return first;
+}
+
+/* over_new_connections: the same from a request's handler on, its connection to the origin still to be made. (For one content alone: a request whose connection lacks memory waits for the upstream's next look, up to a quarter of a second.) */
+static void over_new_connections(int version, int which)
+{
+    from_start = 1;
+    for (size_t r = 0; r < sizeof runs_of / sizeof runs_of[0]; r++) {
+        waited = 0;
+        int first = swept(version, which, &askings[0], runs_of[r]);
+        if (first > deepest)
+            deepest = first;
+        if (waited == 0)
+            broken("no connection to the origin lacked memory: nothing was shown");
+    }
+    from_start = 0;
 }
 
 /* answered_later: a request that another thread answers, over each version. */
@@ -553,8 +626,38 @@ static void answered_later(void)
     for (int version = 1; version <= 2; version++) {
         snprintf(running, sizeof running, "a request over HTTP/%s that another thread answers", version == 1 ? "1.1" : "2");
         int outcome = version == 1 ? over_1(&askings[0]) : over_2(&askings[0]);
-        if (outcome != OWN || own_status != 503)
+        if (outcome != OWN)
             broken("it had %s, not its 503", outcome_names[outcome]);
+    }
+}
+
+/* a_server: a server of one worker, listening. */
+static httpasm_server *a_server(httpasm_handler handler, int uring)
+{
+    int error = 0;
+    httpasm_server_options options = { .handler = handler, .workers = 1, .address4 = htonl(INADDR_LOOPBACK), .flags = uring ? HTTPASM_SERVER_URING : 0 };
+    httpasm_server *server = httpasm_server_create(&options, &error);
+    if (server == NULL || httpasm_server_start(server) != 0)
+        unready("a server");
+    return server;
+}
+
+/* without_sockets: a request through a proxy whose worker gets no socket, for each reason. (Each has a server of its own: a filter stays with its thread.) */
+static void without_sockets(int uring)
+{
+    static const int reasons[] = { EMFILE, ENFILE, ENOBUFS };
+    through = ONCE_1;
+    for (size_t i = 0; i < sizeof reasons / sizeof reasons[0]; i++) {
+        snprintf(running, sizeof running, "a request through a proxy that gets no socket (errno %d)", reasons[i]);
+        httpasm_server *front = a_server(front_handler, uring);
+        port = httpasm_server_port(front);
+        no_socket = reasons[i];
+        int outcome = over_1(&askings[0]);
+        no_socket = 0;
+        if (outcome != OWN)
+            broken("it had %s, not its 503", outcome_names[outcome]);
+        httpasm_server_stop(front);
+        httpasm_server_destroy(front);
     }
 }
 
@@ -563,12 +666,7 @@ static void backend(int uring)
 {
     long before = live;
     int error = 0;
-    httpasm_server_options options = { .handler = origin_handler, .workers = 1, .address4 = htonl(INADDR_LOOPBACK), .flags = uring ? HTTPASM_SERVER_URING : 0 };
-    httpasm_server *origin = httpasm_server_create(&options, &error);
-    options.handler = front_handler;
-    httpasm_server *front = httpasm_server_create(&options, &error);
-    if (origin == NULL || front == NULL || httpasm_server_start(origin) != 0 || httpasm_server_start(front) != 0)
-        unready("the servers");
+    httpasm_server *origin = a_server(origin_handler, uring), *front = a_server(front_handler, uring);
     port = httpasm_server_port(front);
     for (int i = 0; i < WAYS; i++) {
         httpasm_upstream_member member = { .flags = i == KEPT_2 || i == ONCE_2 ? HTTPASM_UPSTREAM_MEMBER_H2C : HTTPASM_UPSTREAM_MEMBER_PLAIN };
@@ -576,7 +674,7 @@ static void backend(int uring)
         member.address.port = httpasm_server_port(origin);
         member.address.address[0] = 127, member.address.address[3] = 1;
         httpasm_upstream_options o = { .members = &member, .member_count = 1, .keepalive_ms = 60000, .fail_duration_ms = 1, .try_duration_ms = TRY };
-        o.lifetime_ms = i == ONCE_1 || i == ONCE_2;                 /* a millisecond: no connection is used a second time */
+        o.lifetime_ms = i == ONCE_1 || i == ONCE_2;                 /* a millisecond: a request that begins later finds no connection (outlived) */
         upstreams[i] = httpasm_upstream_create(&o, &error);
         if (upstreams[i] == NULL)
             unready("an upstream");
@@ -590,24 +688,25 @@ static void backend(int uring)
     }
 
     memset(seen, 0, sizeof seen);
-    tried_long = requests = deepest = 0;
+    requests = deepest = 0;
     for (int version = 1; version <= 2; version++)
-        for (int which = 0; which < WAYS; which++)
+        for (int which = 0; which < WAYS; which++) {
+            if (which == ONCE_1 || which == ONCE_2) {
+                over_new_connections(version, which);
+                continue;
+            }
             for (size_t a = 0; a < sizeof askings / sizeof askings[0]; a++) {
                 (void)asked(version, which, &askings[a], 0, 0);     /* (the pool has its connection behind this one) */
                 for (size_t r = 0; r < sizeof runs_of / sizeof runs_of[0]; r++) {
-                    int first = 0;
-                    while (asked(version, which, &askings[a], first, runs_of[r]) != 0)
-                        if (++first == MOST)
-                            broken("%d allocations were left alone, and there was still one to fail", first);
+                    int first = swept(version, which, &askings[a], runs_of[r]);
                     if (first > deepest)
                         deepest = first;
-                    if (first == 0)
-                        broken("no allocation failed: nothing was shown");
                 }
             }
+        }
 
     answered_later();
+    without_sockets(uring);
 
     httpasm_server_stop(front);
     httpasm_server_stop(origin);
@@ -622,8 +721,8 @@ static void backend(int uring)
         broken("%ld blocks of the library's are left behind", live - before);
     if (seen[OWN] == 0)
         broken("the proxy never had to answer by itself: nothing was shown");
-    printf("relay: %s: %ld requests, up to %d allocations behind each: %ld had the origin's answer, %ld a 503, %ld a 502 behind %d ms of trying, %ld a reset, %ld the connection's end; nobody waited\n",
-           uring ? "io_uring" : "epoll", requests, deepest, seen[WHOLE], seen[OWN] - tried_long, tried_long, TRY, seen[RESET], seen[CLOSED]);
+    printf("relay: %s: %ld requests, up to %d allocations behind each: %ld had the origin's answer, %ld a 503, %ld a reset, %ld the connection's end; nobody waited\n",
+           uring ? "io_uring" : "epoll", requests, deepest, seen[WHOLE], seen[OWN], seen[RESET], seen[CLOSED]);
 }
 
 int main(int argc, char **argv)
@@ -634,7 +733,15 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: relay [both|epoll|uring]\n");
         return 2;
     }
-    alarm(ALARM);
+    pid_t other = 0;
+    if (epoll && uring) {                       /* (most of a run is waiting, some seventy times for the upstream's next look: the two wait at once) */
+        other = fork();
+        if (other < 0)
+            unready("a second process");
+        epoll = other != 0;
+        uring = other == 0;
+    }
+    alarm(ALARM);                               /* (each its own: a child does not inherit one) */
     if (dl_iterate_phdr(find_library, NULL) != 1 || code_to == 0)
         unready("libhttpasm.so's code was not found");
     for (int i = 0; i < LARGE; i++)
@@ -647,5 +754,8 @@ int main(int argc, char **argv)
         backend(0);
     if (uring)
         backend(1);
-    return 0;
+    int status = 0;
+    if (other != 0 && waitpid(other, &status, 0) != other)
+        unready("the other process");
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;     /* (a signal ended it: malloc's word on a block that it never gave, or the alarm's) */
 }

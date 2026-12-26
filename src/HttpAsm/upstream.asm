@@ -2517,9 +2517,18 @@ up_dispatch:
     jz      .out
     test    edx, edx
     jnz     .member_fault                   ; the member's fault: (C1) the request fails, or another member
+    ; A local failure: no descriptor, no memory. It waits for a tick, as when no member can take it, for either may be there
+    ; again soon. (C5) But an upstream that fails fast fails the request now, with what was missing, as .NET's handler does:
+    ; it had waited for five seconds there and then heard of a refusal, though nobody had been asked.
+    mov     r15d, eax                       ; the reason, should it wait: an error, below 0
+    mov     rcx, [rbx + upool.upstream]
+    test    dword [rcx + upstream.flags], HTTPASM_UPSTREAM_FAIL_FAST
+    jz      .wait
+    mov     esi, eax                        ; (no proxy's either, where there is one: .whose)
+    jmp     .whose
 .tcp_rests:
-    mov     r15d, 1                         ; a local failure (no descriptor, no memory): it waits
-    jmp     .wait                           ; for a tick, as when no member can take it
+    mov     r15d, 1
+    jmp     .wait
 .member_fault:
     ; (C1) An upstream that fails fast fails the request with the dial's own error, no member resting;
     ; otherwise the member rests now, and another one is tried. (C4c: judged here, not by each dial: one of a
@@ -2541,7 +2550,7 @@ up_dispatch:
     DIAL_ERROR esi
     jmp     .fails
 .none:
-    mov     r15d, edx                       ; 1: every member resting; 2: every one at max_conns
+    mov     r15d, edx                       ; 1: every member resting; 2: every one at max_conns (below 0, above: what this side lacks)
 .wait:
     mov     rax, [rsp + 8]
     mov     [r12 + usend.started], rax
@@ -2567,6 +2576,8 @@ up_dispatch:
     je      .refusal
     sub     esi, HTTPASM_ERROR_PROXY        ; (C5) no proxy would take it
 .refusal:
+    test    r15d, r15d
+    cmovs   esi, r15d                       ; (C5) nobody refused it, a proxy neither: what this side lacked, to the last
     DIAL_ERROR esi
     mov     eax, -ETIMEDOUT                 ; (every member that lives is full: no dial failed)
     cmp     r15d, 2

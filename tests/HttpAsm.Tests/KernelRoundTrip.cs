@@ -124,11 +124,23 @@ internal sealed unsafe partial class KernelRoundTrip : IDisposable
 
             listener = (int)fd;
         }
-
-        static ulong Load(uint at) => 0x20 | ((ulong)at << 32);     // BPF_LD | BPF_W | BPF_ABS
-        static ulong UnlessEqual(uint value, byte skip) => 0x15 | ((ulong)skip << 24) | ((ulong)value << 32);
-        static ulong Return(uint action) => 0x06 | ((ulong)action << 32);
     }
+
+    /// <summary>A filter's instruction (<see cref="KernelShortage"/>'s too): the accumulator from struct seccomp_data (BPF_LD | BPF_W | BPF_ABS).</summary>
+    /// <param name="at">The four octets' place in it.</param>
+    /// <returns>The instruction.</returns>
+    internal static ulong Load(uint at) => 0x20 | ((ulong)at << 32);
+
+    /// <summary>A filter's instruction: go on where the accumulator is a value, else skip some (BPF_JMP | BPF_JEQ | BPF_K).</summary>
+    /// <param name="value">The value.</param>
+    /// <param name="skip">How many of the next instructions are passed over.</param>
+    /// <returns>The instruction.</returns>
+    internal static ulong UnlessEqual(uint value, byte skip) => 0x15 | ((ulong)skip << 24) | ((ulong)value << 32);
+
+    /// <summary>A filter's last instruction on a path: what becomes of the call (BPF_RET | BPF_K).</summary>
+    /// <param name="action">SECCOMP_RET_*, with its data in the lower half.</param>
+    /// <returns>The instruction.</returns>
+    internal static ulong Return(uint action) => 0x06 | ((ulong)action << 32);
 
     /// <summary>The answering thread: every question that comes, until <see cref="Dispose"/> or the last thread of the filter ended.</summary>
     private void Answer()
@@ -202,7 +214,7 @@ internal sealed unsafe partial class KernelRoundTrip : IDisposable
     }
 
     /// <summary>struct sock_fprog: a classic BPF program, struct sock_filter as one number an instruction.</summary>
-    private struct Program
+    internal struct Program
     {
         /// <summary>Its instructions.</summary>
         public ushort Length;
@@ -273,16 +285,16 @@ internal sealed unsafe partial class KernelRoundTrip : IDisposable
     /// <param name="fifth">0.</param>
     /// <returns>0, or -1 with errno set.</returns>
     [LibraryImport("libc.so.6", EntryPoint = "prctl", SetLastError = true)]
-    private static partial int Prctl(int option, nuint value, nuint third, nuint fourth, nuint fifth);
+    internal static partial int Prctl(int option, nuint value, nuint third, nuint fourth, nuint fifth);
 
     /// <summary>long syscall(long number, ...), called with seccomp's three arguments (see <see cref="Native.SyscallIoUringSetup"/> on its variadic form).</summary>
     /// <param name="number">SYS_seccomp (317).</param>
     /// <param name="operation">SECCOMP_SET_MODE_FILTER (1).</param>
-    /// <param name="flags">SECCOMP_FILTER_FLAG_NEW_LISTENER (8).</param>
+    /// <param name="flags">SECCOMP_FILTER_FLAG_NEW_LISTENER (8), or 0.</param>
     /// <param name="program">The filter.</param>
-    /// <returns>The listener's descriptor, or -1 with errno set.</returns>
+    /// <returns>The listener's descriptor, or 0 without one; -1 with errno set.</returns>
     [LibraryImport("libc.so.6", EntryPoint = "syscall", SetLastError = true)]
-    private static partial long Seccomp(long number, long operation, long flags, Program* program);
+    internal static partial long Seccomp(long number, long operation, long flags, Program* program);
 
     /// <summary>int poll(struct pollfd *fds, nfds_t nfds, int timeout).</summary>
     /// <param name="records">The descriptors.</param>
