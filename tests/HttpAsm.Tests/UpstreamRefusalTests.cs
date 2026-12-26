@@ -29,7 +29,7 @@ public sealed class UpstreamRefusalTests
         /// <summary>Answers it, with the connection's number and the path.</summary>
         Answers,
 
-        /// <summary>The same 400 ms later: until then its connection has something to do.</summary>
+        /// <summary>The same a while later (<see cref="Server.LateMs"/>): until then its connection has something to do.</summary>
         AnswersLate,
 
         /// <summary>Says that it did not process it, of this stream alone.</summary>
@@ -103,6 +103,9 @@ public sealed class UpstreamRefusalTests
             }
         }
 
+        /// <summary>How much later a late answer goes, ms.</summary>
+        internal int LateMs { get; init; } = 400;
+
         /// <summary>When each connection was told that nothing more is taken there, by its number.</summary>
         internal ConcurrentDictionary<int, double> Left { get; } = new();
 
@@ -168,11 +171,11 @@ public sealed class UpstreamRefusalTests
             return script(now);
         }
 
-        /// <summary>Has an answer go 400 ms from now, on a thread of its own.</summary>
+        /// <summary>Has an answer go <see cref="LateMs"/> from now, on a thread of its own.</summary>
         /// <param name="answer">Sends it.</param>
         private void Later(Action answer) => late.Enqueue(Task.Run(async () =>
         {
-            await Task.Delay(400);
+            await Task.Delay(LateMs);
             answer();
         }));
 
@@ -438,7 +441,8 @@ public sealed class UpstreamRefusalTests
     }
 
     /// <summary>
-    /// Nor is there anything to wait for where this side retired the connection: its lifetime is over, a request that came since has another, and what the old one refuses for the third time goes over that at once. The old one carries another request yet.
+    /// Nor is there anything to wait for where this side retired the connection: its lifetime is over, a request that came since has another, and what the old one refuses for the third time goes over that at once. The old one carries another request yet,
+    /// and the new one's lifetime is over long after that: either's end would send whoever waits.
     /// </summary>
     /// <param name="quic">Over HTTP/3.</param>
     [Theory]
@@ -462,24 +466,24 @@ public sealed class UpstreamRefusalTests
 
             if (came.Time == 3)
             {
-                Pause.AtLeast(150);                                         // (meanwhile its connection's lifetime ends, and the next request comes, which has a connection of its own)
-                refused = came.At + 150;
+                Pause.AtLeast(450);                                         // (meanwhile its connection's lifetime ends, and the next request comes, which has a connection of its own)
+                refused = came.At + 450;
             }
 
             return Does.Refuses;
-        });
+        }) { LateMs = 900 };
         using var engine = new H2Engine();
-        nint upstream = server.Upstream(o => o with { LifetimeMs = 100 });
+        nint upstream = server.Upstream(o => o with { LifetimeMs = 400 });
         try
         {
             double best = double.MaxValue;
-            for (int round = 0; round < Rounds; round++)
+            for (int round = 0; round < 3; round++)
             {
                 H2Call late = engine.Send(upstream, "GET", $"/late/{round}");
                 server.Await($"/late/{round}", 1);
                 H2Call kept = engine.Send(upstream, "GET", $"/kept/{round}");
                 Came third = server.Await($"/kept/{round}", 3);
-                Pause.AtLeast(110);
+                Pause.AtLeast(410);
                 H2Call next = engine.Send(upstream, "GET", $"/next/{round}");
                 next.Wait();
                 kept.Wait();
@@ -487,7 +491,7 @@ public sealed class UpstreamRefusalTests
                 Assert.Equal((0, 0), (next.Error, kept.Error));
                 Assert.NotEqual(third.Connection, fourth.Connection);
                 best = Math.Min(best, fourth.At - refused);
-                late.Wait();                                                // (long after that: the next round's requests begin with a new connection)
+                late.Wait();                                                // (long after that: the new connection has had its time as well by then, and the next round begins with another)
                 Assert.Equal((0, $"{third.Connection} /late/{round}"), (late.Error, late.BodyText));
             }
 
