@@ -6,7 +6,7 @@
  * A worker's pool of an upstream lives as long as it has a connection or a request. A table finds it, lists say which pools are looked at as a turn ends, and whoever lets go of an
  * upstream last frees it, on whatever thread. What goes wrong there shows as a request that nobody answers, a connection that nobody closes, or memory used after it was freed. So, for
  * every input:
- *   - done() comes once for each request, within 4 s;
+ *   - done() comes once for each request, within 4 s; of one that is cancelled within 2 s of that, though its origin holds the answer back or the request still waits for a connection;
  *   - a request that nobody cancelled has the answer that the origin gave it, in its own words, whatever became of its upstream meanwhile;
  *   - a connection carries the requests of one upstream, never of two;
  *   - httpasm_upstream_in_use says 1 while a request is under way. Once none is, it says within 3 s whether a connection of the upstream's is open;
@@ -15,8 +15,8 @@
  * The input. Its first octet: 1, three workers; 2, one connection for each upstream at each worker, so that requests wait in its pool; 4, one worker for all of an upstream's requests
  * (HTTPASM_UPSTREAM_ONE_WORKER). Each other octet is a step: its low five bits name one of 32 places, its high three say what happens there:
  *   0, 1, 2   a request, to the upstream that stands there, which is made where none does. The next octet says of it: its low three bits, how the origin answers (enum answer); the next
- *             two, what is done from inside its done() (enum then); the next one, that it is cancelled as soon as it was posted
- *   3         the last request there is cancelled
+ *             two, what is done from inside its done() (enum then); the next one, that it is cancelled as soon as it was posted; and the one after that, that nothing is done until it has ended
+ *   3         the last request there is cancelled; at a place with an odd number nothing is done until it has ended
  *   4         the upstream is retired, and its workers are woken for it
  *   5         it is retired, and nobody is woken
  *   6         it is given back: nobody stands there any more
@@ -318,6 +318,13 @@ static void cancels(int id)
     FUZZ_CHECK(httpasm_upstream_cancel(server, &calls[id]) == 0, "request %d cannot be cancelled", id);
 }
 
+/* ends_soon: waits for the end of a request that was cancelled. Without the gate, which its done() takes. */
+static void ends_soon(int id)
+{
+    for (const uint64_t until = now() + 2000; !atomic_load(&calls[id].ended); usleep(20))
+        FUZZ_CHECK(now() < until, "request %d was cancelled, and goes on", id);
+}
+
 /* asks: whether an upstream says that it is in use while its last request is under way: one that has not ended behind the question had not before it, either. */
 static void asks(struct place *p)
 {
@@ -440,14 +447,19 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         }
         pthread_mutex_lock(&gate);
         struct place *p = standing[stands] >= 0 ? &places[standing[stands]] : NULL;
+        int cancelled = -1;                     /* the request whose end is waited for */
         if (what <= 2) {
             const uint8_t how = at < size ? data[at++] : 0;
             sends(stands, (enum answer)(how & 7), (enum then)(how >> 3 & 3));
             p = &places[standing[stands]];
             if (how & 32)
                 cancels(p->last);
+            if ((how & 96) == 96)
+                cancelled = p->last;
         } else if (p != NULL && what == 3) {
             cancels(p->last);
+            if (stands & 1)
+                cancelled = p->last;
         } else if (p != NULL && what == 4) {
             retires(p, 1);
         } else if (p != NULL && what == 5) {
@@ -458,6 +470,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         if (p != NULL && p->upstream != NULL)
             asks(p);
         pthread_mutex_unlock(&gate);
+        if (cancelled >= 0)
+            ends_soon(cancelled);
     }
     settles();
     pthread_mutex_lock(&gate);
