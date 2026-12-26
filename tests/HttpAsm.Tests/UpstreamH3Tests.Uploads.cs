@@ -388,8 +388,9 @@ public sealed unsafe partial class UpstreamH3Tests
 
     /// <summary>
     /// A server that takes a request's content slowly is still there: a window's worth every 100 ms, for longer in all than the
-    /// response window of 300 ms, whole or in pieces - each acknowledgment starts the window again, as an HTTP/2 server's
-    /// WINDOW_UPDATE does, and the request is answered.
+    /// response window of 1,200 ms, whole or in pieces - each acknowledgment starts the window again, as an HTTP/2 server's
+    /// WINDOW_UPDATE does, and the request is answered. (The response window is twelve steps long: with one of three, 300 ms, a machine
+    /// that was busy elsewhere for 200 ms ended the request, on the lab three times.)
     /// </summary>
     /// <param name="content">How the content goes.</param>
     [Theory]
@@ -399,7 +400,8 @@ public sealed unsafe partial class UpstreamH3Tests
     public void KeepsWaitingForAServerThatTakesItsContentSlowly(Content content)
     {
         Platform.RequireLinuxX64();
-        byte[] body = UpstreamH2Tests.Pattern(90_000);
+        const int Window = 1_200;                                                   // (ms)
+        byte[] body = UpstreamH2Tests.Pattern(200_000);
         using RawH3Origin origin = Tight((_, _) => { }, 12_000);
         Against(origin, upstream =>
         {
@@ -427,12 +429,12 @@ public sealed unsafe partial class UpstreamH3Tests
                 consumed = come;
             }
 
-            Assert.True(clock.ElapsedMilliseconds > 600, $"the content came within {clock.ElapsedMilliseconds} ms: nothing was tried");
+            Assert.True(clock.ElapsedMilliseconds > Window * 5 / 4, $"the content came within {clock.ElapsedMilliseconds} ms: nothing was tried");
             Assert.Equal(UpstreamH2Tests.Digest(body), UpstreamH2Tests.Digest(peer.Request(0).Body));
             origin.Do(p => p.Answer(0, "slow"u8.ToArray()));
             call.WaitHead();
             Assert.Equal((0, "slow"), (call.HeadError, TextOf(call)));
-        }, o => o with { ResponseTimeoutMs = 300 });
+        }, o => o with { ResponseTimeoutMs = Window });
     }
 
     /// <summary>

@@ -472,20 +472,21 @@ public sealed partial class HttpClientStreamScenarioTests : IDisposable
         /// <returns>What the server saw and the program got, as a text that says the same for the same whatever the order was, and whatever the protocol.</returns>
         /// <remarks>
         /// Two things that change nothing for a client that does as the RFCs have it are kept from .NET's handler, and what it does without them is the measure. It ends the whole connection (PROTOCOL_ERROR) at the first frame of a type that
-        /// it does not know, which RFC 9113 4.1 and 5.5 have it pass over. And a request with Expect: 100-continue that the server did not look at (REFUSED_STREAM, a GOAWAY) it does not send again: that ends its wait for the 100, which the
-        /// program gets to see as a <see cref="TaskCanceledException"/> that nobody asked for.
+        /// it does not know, which RFC 9113 4.1 and 5.5 have it pass over. And no request of its own is turned away (REFUSED_STREAM, a GOAWAY), for it does not always send such a one again. One with Expect: 100-continue never: the refusal ends
+        /// its wait for the 100, which the program gets to see as a <see cref="TaskCanceledException"/> that nobody asked for. Any other goes four times at most, and each connection counts that turned out to allow fewer streams than it had
+        /// thought before it heard (<c>Http2Connection.AddStream</c>): on a busy machine a request that was refused twice was given up for that in 32 of 900 runs of scenario 199.
         /// </remarks>
         private async Task<string> RunAsync(SideBySideHandler which, bool http3, Action<HttpAsm.Net.Http.HttpAsmClientOptions>? otherwise = null)
         {
-            bool isTheMeasure = which == SideBySideHandler.DotNet, expects = rounds.Any(round => round.Asks.Any(ask => ask.Fields.Any(field => field.Name == "Expect")));
+            bool isTheMeasure = which == SideBySideHandler.DotNet;
             Talk[] talks = [.. rounds.Select(round => new Talk(round))];
             StreamPlan PlanOf(StreamRequest request)
             {
                 StreamPlan plan = Plan(request, talks[RoundOf(request)]);
-                return isTheMeasure && request.Field("expect") is not null ? plan with { Refusals = 0 } : plan;
+                return isTheMeasure ? plan with { Refusals = 0 } : plan;
             }
 
-            var script = new StreamScript(seed, isTheMeasure ? server with { Noisy = false, LeavesAfter = expects ? 0 : server.LeavesAfter } : server, PlanOf, request => talks[RoundOf(request)].MayBegin(IndexOf(request)));
+            var script = new StreamScript(seed, isTheMeasure ? server with { Noisy = false, LeavesAfter = 0 } : server, PlanOf, request => talks[RoundOf(request)].MayBegin(IndexOf(request)));
             using var origin = new ScriptedStreamOrigin(script, http3 ? HttpClientHttp3Tests.CredentialOf(pki) : null);
             string got, end;
             using (HttpClient client = SideBySide.Client(which, settings, otherwise, http3 ? pki.Root : null))
@@ -822,7 +823,7 @@ public sealed partial class HttpClientStreamScenarioTests : IDisposable
                 Continues = request.Field("expect") is not null,
                 After = isEarly ? after : int.MaxValue,
                 Stops = isEarly && stops,
-                // (Both handlers send a request four times at most, a GOAWAY's counted, but .NET's only three times where it waited for a stream before.)
+                // (Ours sends a request four times at most, a GOAWAY's counted. .NET's is not turned away here: RunAsync.)
                 Refusals = random.Next(12) == 0 ? random.Next(1, server.LeavesAfter > 0 ? 2 : 3) : 0,
             };
         }

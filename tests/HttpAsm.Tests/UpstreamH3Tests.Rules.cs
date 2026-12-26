@@ -98,12 +98,13 @@ public sealed unsafe partial class UpstreamH3Tests
             Assert.Equal(4UL, peer.Requests[1].Stream);
             Assert.Equal([":method=GET", ":scheme=https", ":path=/none"], peer.Requests[1].Fields.Select(f => $"{f.Name}={f.Value}"));
             Assert.Equal([H3.Headers], Frames(peer.Raw(4)).Select(f => f.Type));
-            byte[] control = [.. peer.Connection.Events.Where(e => e.Kind == QuicApi.EventStream && e.A == 2).SelectMany(e => e.Data ?? [])];
+            List<QuicSeen> seen = peer.Seen();
+            byte[] control = [.. seen.Where(e => e.Kind == QuicApi.EventStream && e.A == 2).SelectMany(e => e.Data ?? [])];
             Assert.Equal((byte)H3.ControlStream, control[0]);
             (ulong type, byte[] payload) = Assert.Single(Frames(control[1..]));
             Assert.Equal(H3.Settings, type);
             Assert.Equal(H3Wire.Varint(H3.MaxFieldSectionSize).Concat(H3Wire.Varint(65536)), payload.Take(5));
-            Assert.DoesNotContain(peer.Connection.Events, e => e.Kind == QuicApi.EventStream && e.A is 6 or 10);
+            Assert.DoesNotContain(seen, e => e.Kind == QuicApi.EventStream && e.A is 6 or 10);
         });
     }
 

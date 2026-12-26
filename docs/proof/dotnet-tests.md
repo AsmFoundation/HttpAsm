@@ -108,6 +108,7 @@ Two classes of HttpAsm's own tests make such cases from a number, and .NET's han
 - **`HttpClientScenarioTests`:** the settings of a handler, the requests of a program, and a server that answers each by what it asks for and by how often that was asked, its answers cut into reads anywhere. .NET's handler runs it, and
   `HttpAsmHandler` over both of its engines; and both again through a proxy that reads the requests and through a SOCKS 5 one, over the engine that goes through proxies. What the server read and what the program got have to be the same.
 - **`HttpClientStreamScenarioTests`:** the same for requests that share a connection, .NET's handler over HTTP/2 and `HttpAsmHandler` over HTTP/2 and HTTP/3, with contents both ways, resets and trailers.
+  The server turns some of `HttpAsmHandler`'s requests away, or leaves with a GOAWAY, which must change nothing. .NET's handler, which does not always send such a request again, is spared both.
 
 139 of the first 400 cases differed, after every feature's own tests had passed; each led to a mend, or to a difference on purpose that the generator keeps off. 240 cases of each class run with every change, and 180 more through proxies.
 A control in each class gives the handler another setting and has to be found out.

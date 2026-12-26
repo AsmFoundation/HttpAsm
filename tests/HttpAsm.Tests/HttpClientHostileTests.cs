@@ -920,9 +920,13 @@ public sealed class HttpClientHostileTests : IDisposable
     }
 
     /// <summary>
-    /// A content that says nothing for as long as one likes: frames that a decoder of zstd passes over, themselves in zstd, so that two megabytes stand for 64 GiB of them. No read of it comes to an octet, no limit on a content's size ends it, and yet a
+    /// A content that says nothing for as long as one likes: frames that a decoder of zstd passes over, themselves in zstd, so that 17 megabytes stand for 512 GiB of them. No read of it comes to an octet, no limit on a content's size ends it, and yet a
     /// read hears its token, a request the client's own timeout, and a copy a disposal from another thread. (Of the kind of CVE-2025-66471, urllib3's, and CVE-2026-22036, undici's.)
     /// </summary>
+    /// <remarks>
+    /// It has an end, which must lie far behind every one of those words. 64 GiB, as it was until 2026-12-27, are passed over in 2.5 to 3.1 s on CI's machines, and there a timeout of 500 ms was once not heard before that: a timer's callback needs a thread
+    /// of .NET's pool, and the tests beside this one may have blocked them all.
+    /// </remarks>
     /// <param name="which">Whose handler.</param>
     /// <returns>The test.</returns>
     [Theory]
@@ -931,10 +935,16 @@ public sealed class HttpClientHostileTests : IDisposable
     public async Task HearsItsCallerWhereNothingComesOut(SideBySideHandler which)
     {
         Platform.RequireLinuxX64();
-        const int Block = 131_072, Blocks = 32_767;                         // (a frame to pass over says its length in 32 bits)
+        const int Block = 131_072, Blocks = 32_767, Frames = 128;           // (a frame to pass over says its length in 32 bits)
         byte[] begins = [.. BitConverter.GetBytes(0x184D2A50u), .. BitConverter.GetBytes(Block * (uint)Blocks)];
         byte[] frame = [.. ZstdCraft.Raw(begins, last: false), .. Enumerable.Repeat(ZstdCraft.Rle(0, Block, last: false), Blocks).SelectMany(octets => octets)];
-        byte[] body = [.. ZstdCraft.Header(null, windowLog: 20), .. Enumerable.Repeat(frame, 16).SelectMany(octets => octets), .. ZstdCraft.Raw([])];
+        byte[] frames = new byte[Frames * frame.Length];                    // (copied whole: one octet after the other they would take longer than the test)
+        for (int n = 0; n < Frames; n++)
+        {
+            frame.CopyTo(frames, n * frame.Length);
+        }
+
+        byte[] body = [.. ZstdCraft.Header(null, windowLog: 20), .. frames, .. ZstdCraft.Raw([])];
         using var server = new ScriptedUpstream(_ => CodedContent.Answer(body, "Content-Encoding: zstd, zstd"));
         string url = $"http://127.0.0.1:{server.Port}/";
         using (HttpClient client = SideBySide.Client(which, handler => handler.AutomaticDecompression = DecompressionMethods.All))

@@ -14521,4 +14521,18 @@ Four parts were planned. Most of the work was under them: whatever a part met of
   happened to be full at the right moment. `HttpsSendTests.AnswersPingsBehindTheRecordsOfTwoLayers` makes it so: an HTTPS proxy stops reading until the client's socket is full with an upload, and forty PINGs of the origin's come then, whose answers must wait for both. By the marks of three rounds, it was the only one of all that the gate asks for
   whose count moved with the timing. Lesson: count how many processes run each mark before a gate is trusted; what one of them ran by chance today may be missing tomorrow.
 
+*Four more tests that were wrong* (2026-12-27). The whole suite failed twice on the lab before the next push, and `main`'s own run of a commit that had been green on its branch twice (CI 52016541854). None was a fault of the library's, and each was looked into until its cause was plain.
+
+- `UpstreamH3Tests.SendsARequestAsHttp3HasIt` walked the list of what its origin had seen while the origin's thread wrote into it: the client's last acknowledgment comes up to 25 ms behind the answer. 1,870 runs of it showed nothing, since that walk is over in a moment, and a process that has just
+  begun comes to it too late. With 5 ms for each step, sixty times in one process, it failed 59 and 58 times (epoll, io_uring), and never with a copy that is taken under the origin's lock (`H3Peer.Seen`).
+- `HttpClientHostileTests.HearsItsCallerWhereNothingComesOut` ends a content that says nothing by a timeout of 500 ms. The content was over first, once: its 64 GiB are passed over in 2.5 to 3.1 s on GitHub's machines, and a timer's callback needs a thread of .NET's pool, which the tests beside it may
+  have blocked. They are 512 GiB now.
+- `HttpClientStreamScenarioTests` goes by .NET's handler, which came to something else than ours three times in a row in scenario 199. It sends a request four times at most, and counts as one of them each connection whose server allowed fewer streams than the handler had reserved before it heard of
+  that (`Http2Connection.AddStream`). So a request that was refused twice was given up, in 32 of 900 runs on two busy CPUs. The measure is turned away no more: that changes nothing for a client that sends a refused request again. `HttpAsmHandler` is, and has to come to the same. It did in 2,000
+  scenarios, and the measure stood still in 1,800 runs of the two scenarios that had been seen to move and in twelve of each of the suite's 240.
+- `UpstreamH3Tests.KeepsWaitingForAServerThatTakesItsContentSlowly` has a server that takes a piece every 100 ms, and a client that gives up after a while without one. That while was 300 ms, which a busy machine takes away: it had failed so on the lab three times. It is 1,200 ms now, and the content
+  lasts longer than that.
+
+CI prints all of a failure now. The log of that run had 80 lines of the scenario, and the half that told what .NET's handler had done was not among them.
+
 *Left, for C6 and on the owner's word:* what the records above name under "Left"; the questions for the owner are written down as pages. Next: C6, parity.

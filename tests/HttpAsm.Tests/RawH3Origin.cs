@@ -658,6 +658,18 @@ internal sealed class H3Peer : IDisposable
             [.. frames, .. new byte[Math.Max(0, 32 - frames.Length)]], suite, secret));
     }
 
+    /// <summary>What the connection met so far: a copy, for the connection's own list (<see cref="QuicEndpoint.Events"/>) grows on the
+    /// origin's thread, an acknowledgment behind the last answer among it, and a test that walks it meanwhile ends with "Collection was
+    /// modified". From any thread.</summary>
+    /// <returns>The events, in the order they came.</returns>
+    public List<QuicSeen> Seen()
+    {
+        lock (origin.Gate)
+        {
+            return [.. Connection.Events];
+        }
+    }
+
     /// <summary>The octets a request stream carried so far, as they came. From any thread.</summary>
     /// <param name="stream">The stream.</param>
     /// <returns>A copy.</returns>
