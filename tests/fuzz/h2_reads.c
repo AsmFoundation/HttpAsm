@@ -49,7 +49,8 @@
  *   - what a server sent comes to a reader that wants octets without anything more being sent (operation 8);
  *   - no window past what the client says it holds: a stream's 64 KiB next door (1 MiB of an answer held whole) and 16 MiB far away, and its
  *     read's room, all of it counted from what the reader took;
- *   - the client closes every connection once the server closed its half.
+ *   - the client closes every connection once the server closed its half, or the whole of it (operation 15), and the next input begins when it
+ *     has none: a request that went over one of the last input's would hear of that one's end.
  *
  * Nondeterministic as h3_client.c is (threads, loopback timing): the corpus steers, the invariants judge.
  */
@@ -1090,6 +1091,20 @@ static void set_up(void)
     FUZZ_CHECK(upstream != NULL, "the upstream: %d", error);
 }
 
+/* let_go: whether the client lets go of its last connection within WAIT_MS. The server's thread has seen each one closed that it had half-closed; of
+ * one that the script closed whole (operation 15) it saw nothing more, and the client may not have heard yet: the next input's first request went
+ * over it then, now and then, and failed for nothing that its own input did. */
+static int let_go(void)
+{
+    for (uint64_t since = now_ms(); httpasm_upstream_in_use(upstream);) {
+        if (now_ms() - since > WAIT_MS)
+            return 0;
+        struct timespec moment = { 0, 20000 };
+        nanosleep(&moment, NULL);
+    }
+    return 1;
+}
+
 /* LLVMFuzzerTestOneInput: an input, as this file's head describes it. */
 int LLVMFuzzerTestOneInput(const uint8_t *data_octets, size_t size)
 {
@@ -1137,6 +1152,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data_octets, size_t size)
     FUZZ_CHECK(write(server_wake, &one, sizeof one) == sizeof one, "the server's wake");
     pthread_join(thread, NULL);
     FUZZ_CHECK(unclosed == 0, "%d connection(s) the client never closed after the server's half", unclosed);
+    FUZZ_CHECK(let_go(), "every request is over and every connection of the server's closed, and %d ms later the client still holds one", WAIT_MS);
     for (unsigned j = 0; j < round_requests * round_count; j++)
         judge(&calls[j]);
     return 0;

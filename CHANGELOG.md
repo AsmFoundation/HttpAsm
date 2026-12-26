@@ -10,6 +10,17 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Changed: a request that its server refuses a second time goes again after a pause (2026-12-26)
+
+Over HTTP/2 and HTTP/3 a server may say that it did not process a request (REFUSED_STREAM, H3_REQUEST_REJECTED), and the asynchronous client, `HttpAsmHandler` with it, sends it again, three times at the most. All three went at once. A server that had
+retired the connection was asked for the fourth time before its GOAWAY, whose datagram was lost, could come again, and the request failed. Now the first repeat goes at once as it did, the second 40 ms behind the server's word and the third 160 ms. A
+connection that goes meanwhile, by its GOAWAY or its end, ends the pause, for the request goes over another then. Not released yet.
+
+### Fixed: a cancel did not find every request that waited for a connection (2026-12-26)
+
+A posted request waits where its upstream has `max_connections` open. `httpasm_upstream_cancel` found it there if its worker had one upstream with such a wait; of several it missed whoever waited in one that was made after the first it looked at, and the request
+went on to its answer or to the end of its time. In `HttpAsmHandler` that took a program's limit reached at two servers at once. It was so since 2026-12-25. Not released yet.
+
 ### Added: redirects, cookies, credentials, proxies and content codings in the `HttpClient` handler (2026-12-25)
 
 `HttpAsmHandler` does above the connection what an application expects of .NET's handler. Each part began as .NET's own code (dotnet/runtime v10.0.16, MIT: `THIRD-PARTY-NOTICES.txt`); what computes in it is the
@@ -25,9 +36,9 @@ library's now, and tests run .NET's handler beside this one. Where the two diffe
   handler is refused before every request. NTLM and Negotiate take HTTP/1.1: a request of a higher version is answered by Digest or Basic beside them, or asked again over HTTP/1.1 where its version policy allows that. Kerberos needs the machine's
   GSS-API library, NTLM `gss-ntlmssp` or .NET's switch `System.Net.Security.UseManagedNtlm`. No credentials show in the program's request, and the handler keeps no copy of a password while an answer is waited for. (A Digest session kept with
   `PreAuthenticate` is as good as the password at its server; it is wiped when another takes its place, or with the handler.)
-- **Proxies are gone through:** the one that the machine's settings name (`http_proxy` and its like), or `Proxy`, in HTTP, HTTPS, SOCKS 4, 4a or 5. An HTTP proxy reads `http` requests and passes them on; every other
-  one goes through a tunnel, over HTTP/2 too. A proxy that asks who is there is answered (`IWebProxy.Credentials`, `DefaultProxyCredentials`). HTTP/3 goes through none, and neither does `HttpAsmClientEngine.Blocking`,
-  which refuses a request that has one before it.
+- **Proxies are gone through:** the one that the machine's settings name (`http_proxy` and its like), or `Proxy`, in HTTP, HTTPS, SOCKS 4, 4a or 5 (`socks5h://` is `socks5://`, by curl's name for it: the proxy looks the server's name up). An HTTP
+  proxy reads `http` requests and passes them on; every other one goes through a tunnel, over HTTP/2 too. A proxy that asks who is there is answered (`IWebProxy.Credentials`, `DefaultProxyCredentials`). HTTP/3 goes through none, and neither does
+  `HttpAsmClientEngine.Blocking`, which refuses a request that has one before it.
 - `SocketsHttpHandlerOptions` has the same settings under .NET's names and with .NET's defaults, for an application that moves over: `new HttpAsmHandler(new SocketsHttpHandlerOptions { AllowAutoRedirect = false })`.
 - **An application that moves up** sees four defaults change with this: redirects are followed, cookies are kept, compressed answers come decoded, and the machine's proxy is gone through. `MaxRedirects = 0`,
   `Cookies = null`, `Decompression = DecompressionMethods.None` and `Proxy = null` are what was. Not released yet.
@@ -122,6 +133,15 @@ A name is still looked up once a minute, now beside the requests, and the next o
 order each time keeps to one of them while connections are open there, for `ConnectionLifetime` at the most: it had cost a new connection a minute. A name that is gone ends no connection. And a request that fails over a connection
 has nobody else wait: each failure had sent all the others to the name server first, for 1.8 seconds where that was out. Not released yet.
 
+### Changed: a program's limit on its connections holds, and nobody waits beside a connection that idles (2026-12-25)
+
+- **`HttpAsmClientOptions.MaxConnectionsPerOrigin` counts the connections of all workers together,** as .NET's `MaxConnectionsPerServer` does. Each worker had had a share of it, at least one: a limit of 1 was 16 connections on a machine with 16 CPUs,
+  and a request waited for its worker's connection, behind a long answer say, while another worker's idled. Requests over HTTP/1.1 that come past the limit wait in one row, in the order they came, and the end of an answer sends the next one.
+- **Where the server chooses between HTTP/2 and HTTP/1.1,** a limit that gives each worker fewer than 64 connections, below 1,024 on a machine with 16 CPUs, has one worker carry the origin: enough for HTTP/2, and a ceiling where the server
+  chooses HTTP/1.1.
+- **In the C ABI:** `HTTPASM_UPSTREAM_ONE_WORKER` with a raced member spreads HTTP/1.1 requests over the workers only where `max_connections` gives each of them 64 or more. With fewer they stay on the one worker, whose limit is the whole one. Not
+  released yet.
+
 ### Changed: a request that needs nothing of what was added costs less than before it (2026-12-25)
 
 16,104 instructions a request over HTTP/1.1, where the handler took 16,952 before redirects, cookies, credentials, proxies and codings were there; 18,874 over HTTP/2, where it took 19,682. .NET's handler, set to decode as ours does, takes 22,807 and
@@ -149,6 +169,12 @@ goes through the open requests once now.
 
 Every frame that names a stream was carried to it through a list of all that were open: 11 ns for the first of them, 130 for the last of a hundred, some 4,000 for the last of a thousand, at 13 octets of the server's a time. A connection has a table of them
 now, and a frame takes 10 to 14 ns whichever stream it names, with a thousand open as with one. A small request among a hundred costs 200 instructions less for it. Not released yet.
+
+### Fixed: behind a limit on connections the next request waited for a tick where a connection had failed (2026-12-26)
+
+Past `max_connections` a request that waits takes the place of a connection that ends: at once behind an answer, but up to a quarter of a second later where the connection had been hung up on, reset, out of time, or answered in no HTTP. So a
+server that hung up on every request got four a second for each connection it was allowed, however many waited. The next one goes at once in every case now. In the `HttpClient` handler this showed only under a limit that leaves each worker 64
+connections or more. Not released yet.
 
 ### Fixed: what .NET's stress program found in the `HttpClient` handler (2026-12-26)
 
@@ -275,6 +301,8 @@ for it, five seconds at the most, and not for a server that is gone. Not release
 - **A redirect to a host that has no name** (`http://a%EF%BC%8Fb.example/`, whose letter IDNA makes a slash of) leaves its 3xx answer to the program. It had ended the request with a `UriFormatException`.
 - **A server that writes its own name in another form** - `http://bücher.example/` where the request said `xn--bcher-kva.example`, `http://127.1/` from `127.0.0.1` - is the same origin: the `Cookie`, `Host`, `Referer` and `Origin` that the
   program wrote go along, and a link-local address keeps its zone.
+- **A server that breaks NTLM or Negotiate off** and offers another scheme has the program's `Credentials` asked once more. Where those throw at that question, the answer's connection stayed taken until the garbage collector came by; it is free at
+  once now.
 - **With `HttpAsmClientEngine.Blocking`:** a content that disposes the stream it writes to (a `GZipStream` or a `StreamWriter` that was not told to leave it open) goes out whole, where it had gone out empty and nobody was told; an answer that
   is disposed while a copy of it still runs keeps its array to itself, where the copy could end with another answer's octets in it; an answer that finds no memory ends its connection, which had stayed open for as long as the process; an answer
   that no array can hold is refused at its head, or where it passes 2 GB, with `HttpRequestError.ConfigurationLimitExceeded`, where the engine had read on for as long as the server sent; an `IdleTimeout` or `ConnectionLifetime` of less

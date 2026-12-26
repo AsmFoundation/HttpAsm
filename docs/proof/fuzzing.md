@@ -1,7 +1,7 @@
 # Fuzzing
 
 Every parser in HttpAsm takes bytes from the network, a file or a peer it does not trust. Each one has a
-fuzzer, and so do the whole server and client: 80 fuzzers in `tests/fuzz/`.
+fuzzer, and so do the whole server and client: 81 fuzzers in `tests/fuzz/`.
 
 ## How a fuzzer runs
 
@@ -46,7 +46,7 @@ Some fuzzers hold HttpAsm to an implementation written apart from it, input by i
 
 | Area | Fuzzers |
 |---|---|
-| HTTP/1.1 | `h1_request`, `h1_request_diff`, `h1_response`, `h1_write`, `chunked`, `url`, `alt_svc` |
+| HTTP/1.1 | `h1_request`, `h1_request_diff`, `h1_response`, `h1_write`, `h1_reads`, `chunked`, `url`, `alt_svc` |
 | Redirects and cookies | `redirect`, `cookie`, `cookies` |
 | Authentication | `challenge` (the challenges and parameters read), `credentials` (Basic's and Digest's answers), `endpoint` (the certificate's hash that a token is bound to), `pinned` (the connection that one caller keeps for it) |
 | HTTP/2 and HPACK | `h2_request`, `h2_client`, `h2_reads`, `hpack`, `hpack_nghttp2` |
@@ -69,6 +69,10 @@ once, each answer taken whole, pushed or pulled. What it looks for is not a malf
 come at its place, a request may fail only where the input did it something, a server short of credit must get some, and
 what was sent must reach its reader without anything more being sent. How far the server is, which the client
 asks the kernel, a seccomp filter answers as the input says.
+`h1_reads` asks the same of HTTP/1.1, in the clear and over TLS 1.3, for an answer whose content a program pulls: by a length, in chunks or up to the close, cut on
+its way in the middle of a chunk's line or of a TLS record, with a KeyUpdate in between, and broken off in one of four ways. Every octet must come once, at its
+place, and to a reader who waits as soon as it lies there. What came before a break is the reader's, and the break is told behind it. A drain ends as what is left
+and the server's next step have it. And a connection takes the next request only behind an answer that ended where it said, with nothing behind it.
 `h3_client` plays `quic_client`'s hostile server to the upstream client, which dials again as it likes: an input has
 several connections, the later ones resuming the earlier ones' sessions with requests in early data, and the
 server's script goes on from one to the next. Every request must end once, an answer must be one the server wrote,
@@ -86,7 +90,8 @@ three, where a post goes to whichever has an idle connection, and must never go 
 
 `pools` makes upstreams by the dozen, asks them, retires them and gives them back in whatever order the input says, from the caller's thread and from
 inside the library's own callbacks. Its origin answers, hangs up, resets, holds an answer back or says too much. Every request must end once, with its own
-upstream's answer; a connection may carry one upstream's requests alone; an upstream must say that it is in use as long as a request is under way; and of one
+upstream's answer; one that is cancelled within two seconds of that, though its origin holds the answer back or it still waits for a connection; a connection
+may carry one upstream's requests alone; an upstream must say that it is in use as long as a request is under way; and of one
 that was retired or given back no connection may stay open, though the origin closes none.
 
 ## In CI, and as tests
@@ -116,6 +121,9 @@ Longer runs close a step's work, each input at every tier. Some of them, as reco
 | 2026-12-25 | `tunnel`, new: 25 minutes in four processes; `socks`, new, and `h1_response` and `h1_write`, which had learned what proxies need, 25 minutes each | `tunnel` 105,286 dialogues, `socks` 31,986,646, `h1_response` 15,340,508, `h1_write` 1,178,220 | Nothing wrong in the code, but in what it promised: the errors that say that a proxy failed said too that nothing had been sent to the origin, and one came after an HTTP/2 origin had read the request and sent GOAWAY. The rest were slips of the harness on a machine that others used: two CONNECTs heard at once, pauses that took longer than a window, another program's client at its port |
 | 2026-12-25 | `pinned`, new: 21 minutes in three processes; `endpoint`, new: 21 minutes | `pinned` 342,533 conversations, `endpoint` 24,745,339 certificates | Nothing |
 | 2026-12-25 and 26 | `pools`, new: two minutes, and once its find was fixed five in four processes and 25 in eight | 119,861 and 1,405,019 orders of steps behind the fix | Within the first two minutes: behind a limit on connections that was reached, a request that waited took the place of a connection that had failed only at the next tick, up to a quarter of a second later. A server that hung up on every request got four a second for each connection it was allowed. The next one goes at once now, as it did behind an answer. Nothing after that |
+| 2026-12-26 | `pools`, which asks now how soon a cancelled request ends: two minutes in eight processes and 34 in four | 629,868 | Nothing. What it was made to see had been found by reading that day: a cancel passed over a request that waited for a connection, where requests waited at more than one upstream. The fuzzer had met that for a day and taken it for an end like any other. Over the library as it had been it stops within seconds now, by a seed as well |
+| 2026-12-26 | `h1_reads`, new: 51 minutes in up to eight processes | 2.1 million | Nothing in the library. What it stopped at in its first hour were its own rules: a chunk without a size takes along what came in the same receive, and more than 32 KeyUpdates in a row are refused as a flood. Of ten mutants of what it is about it catches all, each within 15 seconds |
+| 2026-12-26 | The five that meet a request that goes again or a reader, once a refused request waited before its second and its third repeat: a quarter of an hour each, side by side, and `h2_reads` a quarter of an hour more by itself | `h3_client` 172,072, `h2_client` 75,576, `pools` 421,947, `h1_reads` 422,127, `h2_reads` 164,082 and 1,570,925 | Nothing in the library. `h2_reads` had a gap of its own: where the server closes the connection as an input ends, the next input's first request went over it before the client had heard, once in many thousands. An input ends now when the client holds no connection |
 | 2026-12-24 and 25 | `coding_deflate`, `coding_brotli` and `coding_zstd`, new: from the decoder's first day to its last change, the last time 20 minutes each, side by side | `coding_deflate` 1,706,810, `coding_brotli` 1,250,285, `coding_zstd` 973,281; the last run 528,510, 314,708 and 406,467 of them | Two faults, both fixed, each with a test. A Zstandard decoder carried to another block of memory after its window had gone round left octets behind, and went on without an error, to other content: after 122,460 inputs, whose pieces now and then carry the decoder. And a gzip body cut short inside a table's entry of two symbols gave one octet less than there was. All else was the references' own: zstd's streaming decoder passes over a block that its other decoder refuses, and follows a match past the window as far as its buffer happens to reach; Brotli's keeps back what it had decoded before a fault. Nothing in the last run |
 | 2026-12-25 | Whatever reads trailer fields or writes a request, once a streamed answer's could be asked for, one that speaks of the connection broke its message, and `TE: trailers` went out: ten minutes each, six at once, then `h1_write` and `h1_request` | `h2_request` 7,467,906, `h3_request` 6,807,635, `pinned` 43,308, `h2_client` 39,399, `h2_reads` 31,893, `h3_client` 14,259, `h1_write` 473,002, `h1_request` 7,986,409 | Nothing |
 | 2026-12-25 | The parsers that the `HttpClient` handler stands on, again: twenty minutes each, every one on a machine of its own | `h1_response` 65,983,514, `chunked` 35,373,713, `client` 15,542,378, `fetch` 13,666,704, `coding_deflate` 1,579,540, `coding_zstd` 1,174,461, `coding_brotli` 187,688 | Nothing in the library. `coding_zstd`'s judge had one thing to learn: a raw block that would pass the size its frame gives is refused at its header, and libzstd hands its octets over first and looks at the size at the end. That body is a seed now, and so are three that show a fault which a reader of the decoder found that day and this fuzzer had not: a block done again, for want of room, began with the offsets that it had ended with |

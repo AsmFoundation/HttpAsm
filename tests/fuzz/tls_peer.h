@@ -212,7 +212,8 @@ static int tls_peer_receive(struct tls_peer *p, uint8_t *plain, size_t *got, siz
 /* tls_peer_write: plaintext sealed in records of at most `record` octets each (1 and up: the
  * input's choice, so the peer meets every record size) and sent, reading the other direction
  * while the socket is full (tls_peer_flush). Returns 0, or -1 when the engine refused it or the
- * socket did. */
+ * socket did. (Unused by h1_reads.c, which cuts its records on the wire.) */
+__attribute__((unused))
 static int tls_peer_write(struct tls_peer *p, const uint8_t *data, size_t n, size_t record, int64_t deadline, uint8_t *plain,
                           size_t *got, size_t cap)
 {

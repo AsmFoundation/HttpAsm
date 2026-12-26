@@ -313,7 +313,7 @@ ha_pools_turn:
     cmp     rax, [rbx + worker.now_ms]
     ja      .owner
     mov     rdi, r12
-    call    ha_up_pool_kick
+    call    ha_up_pool_tick
 .owner:
     xor     r15d, r15d                      ; 1: no owner holds its upstream; 2: one does, and keeps no connection of it
     mov     rax, [r12 + upool.upstream]

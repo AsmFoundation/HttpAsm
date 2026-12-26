@@ -416,6 +416,51 @@ public sealed class UpstreamPoolTests
     }
 
     /// <summary>
+    /// A request that waits is found by its cancel at whichever upstream it waits: a dozen of them on one worker, each with one connection, which is taken, and one request behind it. In whatever order these began to wait, each ends as it is cancelled, and none beside it.
+    /// </summary>
+    /// <param name="newestFirst">Whether the upstream that was reached last is the first where a request waits.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CancelsWhoeverWaitsInWhicheverPool(bool newestFirst)
+    {
+        Platform.RequireLinuxX64();
+        const int Many = 12;
+        using var goOn = new ManualResetEventSlim();
+        using var origin = new RawUpstream((socket, _) =>
+        {
+            RawUpstream.ReadHead(socket);
+            goOn.Wait(TestContext.Current.CancellationToken);
+            socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"u8);
+            RawUpstream.WaitForClose(socket);
+        });
+        using var engine = new StreamEngine(1);
+        nint[] upstreams = [.. Enumerable.Range(0, Many).Select(_ => TestProxy.Upstream(origin.Port, o => o with { MaxConnections = 1, ResponseTimeoutMs = 60_000, Flags = UpstreamAbi.FailFast }))];
+        try
+        {
+            StreamCall[] taken = [.. upstreams.Select(upstream => engine.Message(upstream, new PinMessage { Flags = 0 }))];
+            UpstreamPinTests.Until(() => origin.Connections == Many, "a request has no connection");
+            StreamCall[] waiting = [.. (newestFirst ? upstreams.Reverse() : upstreams).Select(upstream => engine.Message(upstream, new PinMessage { Flags = 0 }))];
+            foreach (StreamCall call in waiting)
+            {
+                call.Cancel();
+                Assert.Equal(-125, call.Finish().HeadError);                // ECANCELED
+            }
+
+            goOn.Set();
+            Assert.All(taken, call => Assert.Equal((0, 200), call.Finish().Outcome));
+        }
+        finally
+        {
+            goOn.Set();
+            foreach (nint upstream in upstreams)
+            {
+                Native.UpstreamDestroy(upstream);
+            }
+        }
+    }
+
+    /// <summary>
     /// What a worker waits for is the earliest moment of all its pools that have one, whatever else is looked at beside: here a pool whose upstream's owner let go of it while a request is still under way, which has no moment of its own. A request that waits for a
     /// server which refuses its connections hears of that when its time is over.
     /// </summary>

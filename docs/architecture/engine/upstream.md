@@ -106,6 +106,10 @@ Three bounds hold against a server that never comes to an answer:
   finds the one of a group that lives. An upload whose pieces went back to its caller ends so at the first such word, for
   only the caller can send its content again. A request that had gone again because its connection broke ends with `-ECONNRESET`
   instead: what that first server did with it nobody knows.
+  The first repeat goes at once, the second 40 ms after the server's word, the third 160 ms. A server that is asked four times within
+  a moment says the same four times, and one whose GOAWAY was lost on its way needs some 30 ms to send it again. A connection of the
+  pool's that goes ends the wait, for the request goes over another then; and one that is refused by a connection which takes
+  nothing more waits for nothing.
 - **Its interim answers (1xx) may come to 64 KiB** before one final answer, as much as a head may. Past that the request
   fails with `HTTPASM_ERROR_HEAD_TOO_LARGE`.
 - **It has to read its acknowledgments.** An HTTP/2 server that sends SETTINGS or PING on and on and reads none of the

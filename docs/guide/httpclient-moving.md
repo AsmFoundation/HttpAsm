@@ -107,6 +107,7 @@ Each on purpose; where no reason stands beside one, it is that more works this w
 | HTTP/2: a request with `Expect: 100-continue` that the server refuses (`REFUSED_STREAM`, a `GOAWAY`) before it said 100 | Fails (`TaskCanceledException`) | Goes again, as any other: nothing was done with it | - |
 | HTTP/2: a request that the server refuses while its content waits by the token it was given | Goes again, or fails (`TaskCanceledException`): whichever is heard first, the refusal or the content's end | Goes again | - |
 | HTTP/2: the server closes with a `GOAWAY` four times, each time without the request | The code is the last `GOAWAY`'s: `NO_ERROR`, as a rule | The code is `REFUSED_STREAM`'s: the request may safely go again | - |
+| HTTP/2 and HTTP/3: a server that refuses a request each time (`REFUSED_STREAM`, `H3_REQUEST_REJECTED`) | Is asked four times within a moment | Is asked four times in a fifth of a second: at once, after 40 ms, after 160 more. A server whose `GOAWAY` was lost on its way can say it again by then | - |
 | HTTP/2: the server refuses a request whose content was read already, and that content writes nothing when it is asked again: a gRPC call that streams its messages does so | Goes again without the content, whole in its server's eyes: a gRPC service hears a call without a message, and answers it | Fails with the refusal, `Unavailable` to a gRPC call: the content has to write as much again as it had | Ask again, with the content made anew |
 | HTTP/2: a read of a content whose token is cancelled | Ends that read alone: the next one reads on | Ends the content, as over HTTP/1.1 and HTTP/3 with either handler | - |
 | HTTP/3: a request for 3.0 alone, to an origin whose handshake failed before | Fails for ten minutes, without asking the origin | Asks the origin | - |
@@ -207,6 +208,7 @@ A server's cookies are read otherwise in places, by the RFC or as browsers read 
 | SOCKS credentials with neither a name nor a password | Are offered | Are none, for SOCKS has no empty name | - |
 | A 2xx to CONNECT that is not 200 | Is a refusal | Opens the tunnel (RFC 9110 9.3.6) | - |
 | A proxy that closes in place of answering a CONNECT | Is asked sixteen times | Is asked once: that was its answer | Send the request again |
+| An `https://` proxy that closes inside its own TLS handshake, before a tunnel | Is a failed handshake (`SecureConnectionError`) | Is one that closed in place of an answer (`ResponseEnded`): the library has one word for both, and either way no server saw the request | - |
 | The `User-Agent` in a CONNECT | Is the last request's, whatever server that went to | Is the first one's to this server | - |
 | A proxy that took the credentials before | Is asked without them again, and refuses each request and each new tunnel once | Gets them at once | - |
 | The proxy and the server both ask | What the proxy was told goes twice. One that counts (Digest) refuses the second | Each is told what is theirs, once | - |
