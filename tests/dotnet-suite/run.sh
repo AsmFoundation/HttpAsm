@@ -158,7 +158,10 @@ for handler in $handlers; do
   # (The third column is the version of HTTP that a class' requests ask for.)
   only="${VERSIONS:-1.1 2.0 3.0 -}"; out="$leave_out"
   [ "$handler" != httpasm-blocking ] || { only="${only//[23].0/}"; out="$leave_out|$blocking_out"; }
-  awk -F'\t' -v only=" $only " 'index(only, " " $3 " ") { print $1 }' "$here/results/$handler.classes" | grep -E "$pattern" | grep -vE "$out" > "$here/results/$handler.run"
+  # (long.tsv: the classes that take minutes go first, in its order, or a long one that began last would have the whole run wait for it)
+  awk -F'\t' -v only=" $only " 'index(only, " " $3 " ") { print $1 }' "$here/results/$handler.classes" | grep -E "$pattern" | grep -vE "$out" \
+    | awk 'FNR == NR { if ($0 !~ /^#/) { split($0, row, "\t"); at[row[2]] = ++long }; next } $0 in at { front[at[$0]] = $0; next } { rest[++others] = $0 }
+           END { for (i = 1; i <= long; i++) if (i in front) print front[i]; for (i = 1; i <= others; i++) print rest[i] }' "$here/long.tsv" - > "$here/results/$handler.run"
   for loop in $loops; do
     suffix=; [ "$loop" = inner ] || suffix=.outer
     while read -r class; do rm -f "$here/results/$handler/$class$suffix.log"; echo "$class"; done < "$here/results/$handler.run" | xargs -P "$jobs" -I{} bash -c "one $handler $build $loop '{}'"

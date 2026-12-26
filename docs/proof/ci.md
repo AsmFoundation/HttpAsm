@@ -1,8 +1,8 @@
 # Continuous integration
 
 Every push to `main` runs every gate HttpAsm has, on Linux x64 (the only platform built so far), in jobs side by side:
-the tests in three parts, the coverage run in the same three and the gate that judges them together, the fuzzers in
-thirds, .NET's own tests over three ways through the `HttpClient` handler, grpc-dotnet's over HTTP/2 and HTTP/3, and the tables, the TLS suites and interop
+the tests in six parts (the suite at each CPU tier, the program that fails every call in its turn, the other native ones),
+the coverage run in the same six and the gate that judges them together, the fuzzers in thirds, .NET's own tests over three ways through the `HttpClient` handler, grpc-dotnet's over HTTP/2 and HTTP/3, and the tables, the TLS suites and interop
 each on a machine of its own.
 A step that fails fails the run, and `main` moves only once a run passes.
 
@@ -33,7 +33,7 @@ A step that fails fails the run, and `main` moves only once a run passes.
   the run.
 - A missing interop peer fails the run.
 - h2spec's 146 cases are required, not merely run.
-- The coverage gate judges the marks of all three parts or fails.
+- The coverage gate judges the marks of all six parts or fails.
 - h3spec must run: its counts are pinned (83 cases run, none failing, 4 pending), and a missing binary
   fails the run.
 

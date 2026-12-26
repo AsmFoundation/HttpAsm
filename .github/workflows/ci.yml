@@ -3,9 +3,12 @@
 #
 # On Linux x64, the only platform for now. Until 2026-12-24 one job did all of it in turn, and took 127 to 170 minutes: more than half
 # of that were the suite's eight runs (four tiers, two backends), once for themselves and once for their coverage. Now jobs
-# do it side by side, each on a machine of its own: the tables and constant time (1 and 5 below); the tests in three parts (2, 3); the TLS suites
-# (3b, 3c); interop (3d); .NET's own tests of its HttpClient handler, a machine for each way through ours (3e); coverage, in the tests' three
-# parts, and the gate that judges their marks together (4); the fuzzers in three thirds (6).
+# do it side by side, each on a machine of its own: the tables and constant time (1 and 5 below); the tests in six parts (2, 3): the suite at each
+# tier, the program that fails every call in its turn, the other native ones; the TLS suites (3b, 3c); interop (3d); .NET's own tests of its
+# HttpClient handler, a machine for each way through ours (3e); coverage, in the tests' six parts, and the gate that judges their marks
+# together (4); the fuzzers in three thirds (6). No job may take much longer than the others, or the whole run waits for it: until 2026-12-26 those
+# of the suite had two tiers each, and took 44 to 47 minutes where most were done in 25. (GitHub gives 20 machines at once. There are 22 jobs
+# before the gate, and the shortest are over in four minutes.)
 #
 # What runs:
 #   1. The registry: specs/specs.cs extract --check. The pinned RFC files must match their
@@ -235,9 +238,12 @@ jobs:
       fail-fast: false            # (each part's failures are worth reading, whatever the others say)
       matrix:
         include:
-          - { what: "the suite at v1 and v2", parts: suites, cpus: v1 v2 }
-          - { what: "the suite at v3 and v4", parts: suites, cpus: v3 v4 }
-          - { what: "the checked allocator, the native programs", parts: heap native, cpus: v1 }
+          - { what: "the suite at v1", parts: suites, cpus: v1 }
+          - { what: "the suite at v2", parts: suites, cpus: v2 }
+          - { what: "the suite at v3", parts: suites, cpus: v3 }
+          - { what: "the suite at v4", parts: suites, cpus: v4 }
+          - { what: "every call failing in its turn", parts: faults, cpus: v1 }
+          - { what: "the checked allocator, the other native programs", parts: heap native, cpus: v1 }
     steps:
       - *checkout
       - *dotnet
@@ -509,9 +515,12 @@ jobs:
       fail-fast: false            # (each part's failures are worth reading, whatever the others say)
       matrix:
         include:
-          - { what: "the suite at v1 and v2", parts: suites, cpus: v1 v2 }
-          - { what: "the suite at v3 and v4", parts: suites, cpus: v3 v4 }
-          - { what: "the checked allocator, the native programs", parts: heap native, cpus: v1 }
+          - { what: "the suite at v1", parts: suites, cpus: v1 }
+          - { what: "the suite at v2", parts: suites, cpus: v2 }
+          - { what: "the suite at v3", parts: suites, cpus: v3 }
+          - { what: "the suite at v4", parts: suites, cpus: v4 }
+          - { what: "every call failing in its turn", parts: faults, cpus: v1 }
+          - { what: "the checked allocator, the other native programs", parts: heap native, cpus: v1 }
     steps:
       - *checkout
       - *dotnet
@@ -574,11 +583,11 @@ jobs:
           path: marks
 
       - name: Coverage - every block and branch edge of libhttpasm.so under every test, or listed with its reason (the gate; the report to the job summary)
-        # All three parts' marks or none: with one missing, what only its tests run would stand here as code that no test runs. The
+        # All six parts' marks or none: with one missing, what only its tests run would stand here as code that no test runs. The
         # maps are each part's own copy of the same ones; marks that a map does not name fail the report (another build's).
         # A failure prints the report's end: the markers that did not run, the gate's line and any stale entry.
         run: |
-          [ "$(ls marks | wc -l)" = 3 ] || { echo "::error::the marks of $(ls marks | wc -l) parts came, not of 3"; exit 1; }
+          [ "$(ls marks | wc -l)" = 6 ] || { echo "::error::the marks of $(ls marks | wc -l) parts came, not of 6"; exit 1; }
           for part in marks/*; do tar --zstd -xf "$part"; done
           status=0
           bash tests/coverage/run.sh report > coverage.md || status=$?

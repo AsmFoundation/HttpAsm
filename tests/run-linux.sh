@@ -6,9 +6,9 @@
 # Usage: tests/run-linux.sh [Debug|Release] [test-app arguments...]   (default Debug)
 #        HTTPASM_RUNNER=docker|wsl|native tests/run-linux.sh ...       (default: the first that works)
 #        HTTPASM_TEST_CPUS="v1 v3" tests/run-linux.sh ...              (tiers; default "v1 v2 v3 v4")
-#        HTTPASM_TEST_PARTS="heap native" tests/run-linux.sh ...       (default "suites heap native", everything below: step 1,
-#                                                                        the Heap=checked tests, step 2. CI gives each part a
-#                                                                        machine of its own; an unknown part fails)
+#        HTTPASM_TEST_PARTS="heap native" tests/run-linux.sh ...       (default "suites heap native faults", everything below:
+#                                                                        step 1, the Heap=checked tests, step 2, step 3. CI has
+#                                                                        them on machines of their own; an unknown part fails)
 #        HTTPASM_COVERAGE_DIR=<dir> tests/run-linux.sh Coverage         (tests/coverage/run.sh does this:
 #                                                                        every process writes its marks there)
 #
@@ -36,7 +36,9 @@
 #      multi-version routine at every tier in one process, against oracles and guard pages;
 #      natively, and under Intel SDE as a Sapphire Rapids (AVX-512) when the CPU has no AVX-512
 #      of its own.
-#   (M4 step 6b) Between them, the tests tagged Heap=checked - answers and zombie connections
+#   3. tests/native/faults: every allocation and every system call of one scenario failing in its turn, some ten thousand runs
+#      of it: 18 minutes on CI's runners, twice as much as the other native programs together, so a part of its own.
+#   (M4 step 6b) Between the first two, the tests tagged Heap=checked - answers and zombie connections
 #   left to a stop, a restart or a destroy - once more on each backend under glibc's checked
 #   allocator (run_heap: libc_malloc_debug.so, MALLOC_CHECK_=3), where a double free or a free
 #   of a pointer the allocator never gave aborts the run instead of corrupting the heap quietly - and
@@ -73,9 +75,9 @@ shift || true
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cpus="${HTTPASM_TEST_CPUS:-v1 v2 v3 v4}"
 # The parts asked for. Checked before anything is built: a name mistyped, or none at all, would run nothing and pass.
-parts="${HTTPASM_TEST_PARTS:-suites heap native}"
+parts="${HTTPASM_TEST_PARTS:-suites heap native faults}"
 for part in $parts; do
-  case "$part" in suites|heap|native) ;; *) echo "run-linux.sh: HTTPASM_TEST_PARTS knows suites, heap and native, not \"$part\"" >&2; exit 2;; esac
+  case "$part" in suites|heap|native|faults) ;; *) echo "run-linux.sh: HTTPASM_TEST_PARTS knows suites, heap, native and faults, not \"$part\"" >&2; exit 2;; esac
 done
 [ -n "${parts// /}" ] || { echo "run-linux.sh: HTTPASM_TEST_PARTS names no part" >&2; exit 2; }
 # asked PART: whether PART is one of them.
@@ -209,7 +211,7 @@ run_heap() {
     cd '$(lpath "$out")' && HTTPASM_LEAKS_OVER=\$m MALLOC_CHECK_=3 MALLOC_PERTURB_=165 HTTPASM_CPU=$first HTTPASM_REQUIRE_LINUX=1 HTTPASM_REQUIRE_URING=1 HTTPASM_TEST_IO=$test_io DOTNET_NOLOGO=1 bash '$(lpath "$here/tests/native/leaks.sh")' $dotnet HttpAsm.Tests.dll -trait Heap=checked"
 }
 
-# run_native: the native programs. tests/native/fallback (a seccomp filter refuses io_uring;
+# run_native: the native programs but tests/native/faults (run_faults). tests/native/fallback (a seccomp filter refuses io_uring;
 # a server asking for it must run on epoll and serve), then tests/native/tiers natively, and
 # under SDE when the CPU has no AVX-512. The SDE run must report v4 among its tiers, or it
 # proved nothing about the AVX-512 versions. Last (M4 step 11c), tests/native/xdp.sh as root.
@@ -249,8 +251,8 @@ run_native() {
   # tests/native/claims (M5's client, C5): where a posted request goes, on both backends: a post, and a worker, each made to stand
   # before every instruction of its own while others post, close and count.
   # tests/native/edges (M5's client, C5): answers that find no memory where a connection's output must grow, on both backends.
-  echo "run-linux.sh: tests/native/fallback, signals, faults, floods, dates and forks (epoll, io_uring), random, stack, keylog, resolve, deadline, cancel, registers, residue, leftovers, cookies, claims, edges, cpu and tiers, natively" >&2
-  on_linux "$linux_env set -e; b=$bin; bash '$repo/tests/native/build.sh' $config \$b >/dev/null; \$b/fallback; \$b/signals; \$b/faults; \
+  echo "run-linux.sh: tests/native/fallback, signals, floods, dates and forks (epoll, io_uring), random, stack, keylog, resolve, deadline, cancel, registers, residue, leftovers, cookies, claims, edges, cpu and tiers, natively" >&2
+  on_linux "$linux_env set -e; b=$bin; bash '$repo/tests/native/build.sh' $config \$b >/dev/null; \$b/fallback; \$b/signals; \
     $floods_env \$b/floods; $floods_env HTTPASM_TEST_IO=uring \$b/floods; \$b/dates; HTTPASM_TEST_IO=uring \$b/dates; \
     \$b/forks; HTTPASM_TEST_IO=uring \$b/forks; \$b/random; \$b/stack; \$b/keylog on; \$b/keylog-off off; \$b/resolve; \$b/deadline; \$b/cancel; \$b/registers; \$b/residue; \$b/leftovers; \$b/leftovers uring; \$b/cookies; \$b/claims; \$b/claims uring; \$b/edges; \$b/cpu; \$b/tiers" || code=$?
   # The CPU detection on CPUs this machine is not: tests/native/cpu under SDE's models, each
@@ -299,7 +301,17 @@ run_native() {
   return "$code"
 }
 
-# Every tier on both backends, then the tier program, as far as asked for; the exit status is the first failure's.
+# run_faults: tests/native/faults (docs/proof/faults.md): what the library does where its memory or a system call fails it.
+run_faults() {
+  local repo bin
+  repo="$(lpath "$here")"
+  bin='$HOME/.cache/httpasm/native'
+  [ "$runner" = native ] && bin="$here/tests/native/bin"
+  echo "run-linux.sh: tests/native/faults: every allocation and every system call failing in its turn" >&2
+  on_linux "$linux_env set -e; b=$bin; bash '$repo/tests/native/build.sh' $config \$b >/dev/null; \$b/faults"
+}
+
+# Every tier on both backends, then the native programs, as far as asked for; the exit status is the first failure's.
 status=0
 note() { local code=$?; [ "$status" -ne 0 ] || status=$code; }
 for cpu in $cpus; do
@@ -320,5 +332,6 @@ else
     run_heap uring || note
   fi
   if asked native; then run_native || note; fi
+  if asked faults; then run_faults || note; fi
 fi
 exit "$status"

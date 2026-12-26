@@ -1,0 +1,35 @@
+# long.tsv - the classes of .NET's own tests that take more than a minute, the longest first: run.sh begins with them, for one that begins last has the whole run wait for it. By their names, as they ran until 2026-12-26, eight places
+# took 23 minutes for what is over in 16. SECONDS, a tab, CLASS: the longer of its two loops, on the slowest of the three ways that CI runs, on GitHub's machines. (A minute of them is, as a rule, one test's wait for what never comes.)
+# Only the order counts, and that roughly: a class that is not here runs behind these.
+801	System.Net.Http.Functional.Tests.SocketsHttpHandler_HttpClientHandlerTest
+684	System.Net.Http.Functional.Tests.SyncHttpHandler_HttpClientHandlerTest
+648	System.Net.Http.Functional.Tests.SocketsHttpHandlerTest_HttpClientHandlerTest_Http2
+522	System.Net.Http.Functional.Tests.SocketsHttpHandler_HttpClientHandler_Http11_Cancellation_Test
+499	System.Net.Http.Functional.Tests.SocketsHttpHandlerTest_Http2
+315	System.Net.Http.Functional.Tests.SyncHttpHandler_HttpClientHandler_Cancellation_Test
+288	System.Net.Http.Functional.Tests.SocketsHttpHandler_RequestContentLengthMismatchTest_Http2
+288	System.Net.Http.Functional.Tests.SocketsHttpHandler_RequestContentLengthMismatchTest_Http3
+276	System.Net.Http.Functional.Tests.SocketsHttpHandlerTest_ConnectCallback_Http2
+240	System.Net.Http.Functional.Tests.SocketsHttpHandler_RequestContentLengthMismatchTest_Http11
+225	System.Net.Http.Functional.Tests.SocketsHttpHandler_HttpClientHandler_ResponseDrain_Test
+196	System.Net.Http.Functional.Tests.SocketsHttpHandlerTest_HttpClientHandlerTest_Http3
+181	System.Net.Http.Functional.Tests.SocketsHttpHandler_HttpClientHandler_Authentication_Test
+181	System.Net.Http.Functional.Tests.SyncHttpHandler_HttpClientHandler_Authentication_Test
+153	System.Net.Http.Functional.Tests.SyncHttpHandlerTest_RequestRetry
+151	System.Net.Http.Functional.Tests.SocketsHttpHandlerTest_HttpClientHandlerTest_Headers_Http11
+151	System.Net.Http.Functional.Tests.SocketsHttpHandlerTest_HttpClientHandlerTest_Headers_Http2
+151	System.Net.Http.Functional.Tests.SocketsHttpHandlerTest_HttpClientHandlerTest_Headers_Http3
+150	System.Net.Http.Functional.Tests.SocketsHttpHandlerTest_RequestRetry
+150	System.Net.Http.Functional.Tests.SocketsHttpHandler_Connect_Test
+150	System.Net.Http.Functional.Tests.SyncHttpHandlerTest_HttpClientHandlerTest_Headers
+150	System.Net.Http.Functional.Tests.SyncHttpHandler_Connect_Test
+147	System.Net.Http.Functional.Tests.SocketsHttpHandlerTest_ConnectCallback_Http11
+144	System.Net.Http.Functional.Tests.SocketsHttpHandler_HttpClientHandler_MaxResponseHeadersLength_Http11
+144	System.Net.Http.Functional.Tests.SocketsHttpHandler_PostScenarioTest
+108	System.Net.Http.Functional.Tests.SocketsHttpHandler_Http2KeepAlivePing_Test
+103	System.Net.Http.Functional.Tests.HttpClientHandlerTest_Http3
+87	System.Net.Http.Functional.Tests.SocketsHttpHandler_Http1_TrailingHeaders_Test
+87	System.Net.Http.Functional.Tests.SocketsHttpHandler_Http2ExtendedConnect_Test
+83	System.Net.Http.Functional.Tests.SocketsHttpHandler_HttpClientHandler_Cancellation_Test_Http2
+81	System.Net.Http.Functional.Tests.SocketsHttpHandler_Http2FlowControl_Test
+77	System.Net.Http.Functional.Tests.SocketsHttpHandler_HttpClientHandler_MaxResponseHeadersLength_Http3
