@@ -995,7 +995,8 @@ int httpasm_upstream_resume(httpasm_server *server, httpasm_upstream_stream *str
  * connection's input. (C4h; over HTTP/1.1 since C5) A read gets all that came for it in one turn of the connection, many chunks, records,
  * frames or datagrams, and next to an HTTP/2 server its room is what the server may send: lend a large buffer (a long body read in
  * 256 KiB costs a fraction of one read in 16). What came before the connection failed is such an answer too, with status 0: the
- * failure is the next read's (a fill read short of full gets the failure alone). One read at a time;
+ * failure is the next read's (a fill read short of full gets the failure alone). Octets that break HTTP/1.1's framing, a chunk
+ * without a size, are refused with whatever came in one receive with them, good chunks too. One read at a time;
  * between reads nothing is read (nor looked at, as for a pause), so the server's sending waits in TCP for a reader
  * that waits. From any thread. The buffer must stay until on_body returns. Returns 0; -EINVAL (a NULL argument,
  * capacity 0, a flag not known, or a pushed stream); -EBUSY (a read is already on its way); -ECANCELED (its worker

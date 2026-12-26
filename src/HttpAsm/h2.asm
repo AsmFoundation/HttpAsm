@@ -185,9 +185,57 @@ h2_frame:
     ret
 
 ; -----------------------------------------------------------------------------
+; h2_frame_sure: h2_frame, for a frame whose room in the output is there already (h2_answer_room): it asks for none and cannot
+; fail. An answer's frames go this way: asking for each once more would cost the answer what h2_answer_room does.
+;   In: as h2_frame, the payload not empty. Clobbers every caller-saved register.
+; -----------------------------------------------------------------------------
+align 16
+h2_frame_sure:
+    mov     r9, rcx                         ; the payload
+    mov     r10, r8                         ; its length
+    mov     ecx, esi
+    mov     r8d, edx
+    mov     edx, edi
+    mov     esi, r10d
+    mov     rdi, [rbx + conn.wbuf]
+    add     rdi, [rbx + conn.wlen]
+    lea     rax, [r10 + H2_FRAME_HEADER]
+    add     [rbx + conn.wlen], rax
+    call    h2_frame_header                 ; (it keeps all but rax)
+    add     rdi, H2_FRAME_HEADER
+    mov     rsi, r9
+    mov     rcx, r10
+    rep     movsb
+    ret
+
+; -----------------------------------------------------------------------------
+; h2_control_frame: h2_frame, for a frame the peer must hear: an RST_STREAM, a WINDOW_UPDATE, the ACK of its SETTINGS or its
+; PING. Without memory for one the connection ends (h2_connection_error, INTERNAL_ERROR). This side has acted on what the frame
+; says - the stream is closed, the window counted as given back, the settings are in force -, so a peer that never hears it
+; waits for good: for the answer of a stream that was reset, for room to send more of its content. (Until 2026-12-26 it did, to
+; the idle timeout.)
+;   In: as h2_frame, and r12 = h2. Out: eax = 0, or -ENOMEM (the connection closes once its output is sent). Clobbers every
+;   caller-saved register.
+; -----------------------------------------------------------------------------
+align 16
+h2_control_frame:
+    sub     rsp, 8                          ; aligned for the calls
+    call    h2_frame
+    test    eax, eax
+    jnz     .lost
+    add     rsp, 8
+    ret
+.lost:
+    mov     edi, H2_INTERNAL_ERROR
+    call    h2_connection_error             ; (its GOAWAY goes if there is memory again)
+    mov     eax, -ENOMEM
+    add     rsp, 8
+    ret
+
+; -----------------------------------------------------------------------------
 ; h2_u32_frame: a frame whose payload is one big-endian 32-bit value (RST_STREAM, WINDOW_UPDATE).
-;   In: rbx = conn, edi = type, edx = stream id, esi = the value. Out: eax = 0 or -ENOMEM.
-;   Clobbers every caller-saved register.
+;   In: rbx = conn, r12 = h2, edi = type, edx = stream id, esi = the value. Out: eax = 0, or -ENOMEM (h2_control_frame's:
+;   the connection ends). Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 align 16
 h2_u32_frame:
@@ -197,8 +245,48 @@ h2_u32_frame:
     xor     esi, esi
     mov     rcx, rsp
     mov     r8d, 4
-    call    h2_frame
+    call    h2_control_frame
     add     rsp, 24
+    ret
+
+; -----------------------------------------------------------------------------
+; h2_answer_room: room in the output for a field block of at most rdi octets and rsi octets of content behind it, in all the
+; frames that carry them: HEADERS and CONTINUATIONs, then DATA, each as large as the peer takes, which is H2_MIN_FRAME_SIZE
+; (2^14) octets at least (RFC 9113 6.5.2). Each of them is h2_frame_sure's then.
+;   Asked for before the block is encoded, always: the encoder's table moves with every block (RFC 7541 2.2), so a block encoded
+; and not sent leaves it ahead of the client's, and the client reads every later answer of the connection wrong - another
+; answer's field in the place of its own, with no error to tell it.
+;   In: rbx = conn, rdi = the block's bound, rsi = the content's octets that go now (0: none). Out: eax = 0, or -ENOMEM (nothing
+;   changed). Clobbers every caller-saved register.
+; -----------------------------------------------------------------------------
+align 16
+h2_answer_room:
+    mov     rax, rdi
+    shr     rax, 14
+    mov     rcx, rsi
+    shr     rcx, 14
+    lea     rax, [rax + rcx + 2]            ; the frames at most: one more than the whole ones, for each of the two
+    imul    rax, rax, H2_FRAME_HEADER
+    add     rsi, rdi
+    add     rsi, rax
+    mov     rdi, rbx
+    jmp     ha_output_reserve               ; (a tail call)
+
+; -----------------------------------------------------------------------------
+; h2_goes_now: how much of a stream's content can go: as much as there is, as far as both send windows allow (RFC 9113 6.9.1).
+; h2_send_out sends just so many octets, unless a window changes first.
+;   In: r12 = h2, rdi = stream, rax = what is left of its content. Out: rsi = the octets that go. Clobbers rcx.
+; -----------------------------------------------------------------------------
+align 16
+h2_goes_now:
+    mov     rsi, [r12 + h2.send_window]
+    cmp     rsi, [rdi + h2stream.send_window]
+    cmovg   rsi, [rdi + h2stream.send_window]
+    xor     ecx, ecx
+    test    rsi, rsi
+    cmovs   rsi, rcx                        ; a SETTINGS may have left the stream's below 0 (RFC 9113 6.9.2)
+    cmp     rsi, rax
+    cmova   rsi, rax
     ret
 
 ; -----------------------------------------------------------------------------
@@ -1425,7 +1513,7 @@ h2_settings:
     xor     edx, edx
     xor     ecx, ecx
     xor     r8d, r8d
-    call    h2_frame
+    call    h2_control_frame                ; (without memory for it the connection ends)
     cmp     dword [r12 + h2.state], H2S_SETTINGS
     jne     .resume
     mov     dword [r12 + h2.state], H2S_OPEN
@@ -1471,7 +1559,7 @@ h2_ping:
     xor     edx, edx
     mov     rcx, [r12 + h2.frame_payload]
     mov     r8d, 8
-    call    h2_frame
+    call    h2_control_frame                ; (without memory for it the connection ends)
     jmp     .out
 .ack:
     ; The only PING this side sends is a graceful stop's (ha_h2_notice). Its ACK, after the
@@ -2498,8 +2586,10 @@ h2_dispatch:
 ; ended, explaining itself in one line of text/plain: the status's reason phrase
 ; (RFC9110-15.5-1#1, 15.6-1#1; HEAD drops it, as ha_h2_respond does for every HEAD). Done
 ; before the request's end, the stream is then reset with NO_ERROR (RFC 9113 8.1: the client
-; should stop sending).
-;   In: rbx = conn, r12 = h2, rdi = stream, esi = status. Clobbers every caller-saved register.
+; should stop sending). Without memory for it the stream is reset with INTERNAL_ERROR: the client
+; hears at once that no answer comes (until 2026-12-26 it heard nothing, and waited).
+;   In: rbx = conn, r12 = h2, rdi = stream, esi = status. Clobbers every caller-saved register;
+;   the stream may be closed then, and freed unless a handler holds it.
 ; -----------------------------------------------------------------------------
 HE_LENGTH   equ 0       ; the body's length (the 7th argument), at [rsp] when called
 HE_FIELD    equ 8       ; httpasm_field: content-type: text/plain (32)
@@ -2534,6 +2624,13 @@ h2_error_response:
     mov     rsi, [rsp + HE_STREAM]
     mov     rdi, rbx
     call    ha_h2_respond
+    test    eax, eax
+    jz      .out
+    mov     rdi, [rsp + HE_STREAM]          ; (nothing of the answer was sent: the stream is as it was)
+    mov     edi, [rdi + h2stream.id]
+    mov     esi, H2_INTERNAL_ERROR
+    call    h2_stream_error
+.out:
     add     rsp, HE_FRAME
     ret
 
@@ -2541,7 +2638,8 @@ h2_error_response:
 ; h2_continue: 100 (Continue) on a stream whose request expects it and whose body has not
 ; begun (RFC 9110 10.1.1): HEADERS with :status 100, neither ending the stream nor final. The
 ; block comes from the connection's encoder like every other, so a table size update it owes
-; still starts the first block after the change (RFC 7541 4.2).
+; still starts the first block after the change (RFC 7541 4.2). Without memory for it no 100
+; goes: a client does not wait for one for ever (RFC 9110 10.1.1), and sends its content.
 ;   In: rbx = conn, r12 = h2, rdi = stream. Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 C_FIELD     equ 0       ; one httpasm_field: ":status: 100"
@@ -2566,6 +2664,11 @@ h2_continue:
     mov     dword [rsp + C_FIELD + httpasm_field.value_length], 3
     mov     dword [rsp + C_FIELD + httpasm_field.id], 0
     mov     dword [rsp + C_FIELD + httpasm_field.reserved], 0
+    mov     edi, C_FRAME - C_BLOCK
+    xor     esi, esi
+    call    h2_answer_room                  ; before the encoder's table moves
+    test    eax, eax
+    jnz     .out
     mov     rdi, [r12 + h2.encoder]
     lea     rsi, [rsp + C_FIELD]
     mov     edx, 1
@@ -2579,7 +2682,7 @@ h2_continue:
     mov     edx, [r13 + h2stream.id]
     lea     rcx, [rsp + C_BLOCK]
     mov     r8, rax
-    call    h2_frame
+    call    h2_frame_sure
 .out:
     add     rsp, C_FRAME
     pop     r13
@@ -2599,6 +2702,7 @@ h2_continue:
 ;   by the connection's encoder like every block, so the HPACK tables stay in step.
 ;   Not for trailers or DATA (there the 400 may contradict an answer in progress, and
 ;   RFC9113-8.2.1-6 itself exempts trailers): those get the reset alone (h2_peer_stream_error).
+;   So does a request whose 400 finds no memory: the 400 is the SHOULD of the two.
 ;   The reset is h2_peer_stream_error's: a glitch, and one more reset for the rapid-reset
 ;   rule, so a stream of malformed requests ends the connection like any other reset storm;
 ;   when it does, the 400 is followed by the GOAWAY instead of the RST_STREAM.
@@ -2634,6 +2738,11 @@ h2_bad_request:
     mov     dword [rsp + BR_DATE + httpasm_field.value_length], 29
     mov     dword [rsp + BR_DATE + httpasm_field.id], 0
     mov     dword [rsp + BR_DATE + httpasm_field.reserved], 0
+    mov     edi, BR_FRAME - BR_BLOCK
+    xor     esi, esi
+    call    h2_answer_room                  ; before the encoder's table moves
+    test    eax, eax
+    jnz     .reset
     mov     rdi, [r12 + h2.encoder]
     lea     rsi, [rsp + BR_STATUS]
     mov     edx, 2
@@ -2647,7 +2756,7 @@ h2_bad_request:
     mov     edx, [r13 + h2stream.id]
     lea     rcx, [rsp + BR_BLOCK]
     mov     r8, rax
-    call    h2_frame
+    call    h2_frame_sure
 .reset:
     mov     edi, [r13 + h2stream.id]        ; closes the stream as reset by this side; the
     mov     esi, H2_PROTOCOL_ERROR          ; peer's doing, so a glitch and a reset counted
@@ -2669,11 +2778,17 @@ h2_bad_request:
 ;   gives its own - theirs stands, as in HTTP/1.1's writer (a "clear" must not meet an alternative
 ;   in one list), and counts as the connection's. h2c, an http origin's, gets none. HEAD and the
 ;   bodiless statuses end the stream on HEADERS.
+;   An answer goes whole or not at all: all the memory it needs - room in the output for its
+;   frames, a block for the content that must wait for window - is there before the encoder's table
+;   moves and before a frame is written, and nothing behind that can fail. (Until 2026-12-26 a
+;   HEADERS that found no room had moved the table already, so the client read the connection's later
+;   answers with fields of others; and a content that found none left its HEADERS behind, to be
+;   followed by those of the handler's next answer.)
 ;   In: rdi = conn, rsi = stream, edx = status (200-599), rcx = fields, r8d = count, r9 = body,
 ;   [rsp + 8] = the body's length. Out: eax = 0 (also when the stream is gone: the answer is
 ;   dropped), -(HTTPASM_ERROR_RULE + the rule's HTTPASM_ERROR_*) (nothing sent; STATUS's also for
-;   a 205 with a body, which must carry none), or -ENOMEM - apart from it, as
-;   httpasm_exchange_respond answers the application.
+;   a 205 with a body, which must carry none), or -ENOMEM (nothing sent, the stream as it was) -
+;   apart from it, as httpasm_exchange_respond answers the application.
 ;   Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 R_STATUS    equ 0
@@ -2685,6 +2800,8 @@ R_LIST      equ 32      ; the field list (in the worker's h2_out)
 R_ITEMS     equ 40      ; its records
 R_NOBODY    equ 44      ; 1: the stream ends with the HEADERS
 R_DIGITS    equ 48      ; ":status" and content-length's digits (24 octets)
+R_BOUND     equ 72      ; the most octets its field block can have
+R_REST      equ 80      ; h2_send_out's rsi: 1, or the block for the content that waits for window
 R_FRAME     equ 88      ; six pushes + 88: aligned
 
 global ha_h2_respond:function hidden (ha_h2_respond.end - ha_h2_respond)
@@ -2746,6 +2863,7 @@ ha_h2_respond:
     ; The block's bound with the four added fields (each 18 + its strings: :status 7 + 3,
     ; date 4 + 29, content-length 14 + 20, (7d) alt-svc 7 + ALT_SVC_ROOM's 32 = 202), rounded up.
     lea     rbp, [rax + 224]
+    mov     [rsp + R_BOUND], rbp
     mov     ecx, [rsp + R_COUNT]
     mov     rdx, [rsp + R_FIELDS]
 .name_room:
@@ -2906,6 +3024,31 @@ ha_h2_respond:
     jmp     .caller_field
 
 .encode:
+    ; All the memory of the answer: room for its block and for what of its content goes now, and a block
+    ; of its own for the rest, which waits for window.
+    xor     r14d, r14d                      ; what waits
+    xor     esi, esi                        ; what goes now
+    mov     qword [rsp + R_REST], 1         ; no block: the windows hold back nothing yet
+    cmp     dword [rsp + R_NOBODY], 0
+    jne     .room
+    mov     r14, [rsp + R_LENGTH]
+    mov     rax, r14
+    mov     rdi, r13
+    call    h2_goes_now
+    sub     r14, rsi
+.room:
+    mov     rdi, [rsp + R_BOUND]
+    call    h2_answer_room
+    test    eax, eax
+    jnz     .no_memory
+    test    r14, r14
+    jz      .sure
+    mov     rdi, r14
+    call    malloc wrt ..plt
+    test    rax, rax
+    jz      .no_memory
+    mov     [rsp + R_REST], rax
+.sure:
     ; The HPACK block, after the names.
     mov     rdi, [r12 + h2.encoder]
     mov     rsi, [rsp + R_LIST]
@@ -2914,10 +3057,8 @@ ha_h2_respond:
     mov     rax, [rbx + conn.worker]
     mov     r8, [rax + worker.h2_out]
     add     r8, [rax + worker.h2_out_cap]
-    sub     r8, rbp                         ; the room left for it
-    call    httpasm_hpack_encode
-    test    rax, rax
-    jz      .no_out                         ; cannot happen: the room was sized from the bound
+    sub     r8, rbp                         ; the room left for it: the bound at least
+    call    httpasm_hpack_encode            ; (never 0, which a room below the bound gets)
     mov     r14, rax                        ; the block's length
     ; END_STREAM on the HEADERS when nothing follows.
     xor     r15d, r15d
@@ -2943,11 +3084,9 @@ ha_h2_respond:
     mov     edi, H2_HEADERS
     mov     edx, [r13 + h2stream.id]
     mov     rcx, rbp
-    call    h2_frame
+    call    h2_frame_sure
     add     rsp, 8
     pop     r8
-    test    eax, eax
-    jnz     .no_memory
     add     rbp, r8
     sub     r14, r8
 .continuation:
@@ -2967,11 +3106,9 @@ ha_h2_respond:
     mov     edi, H2_CONTINUATION
     mov     edx, [r13 + h2stream.id]
     mov     rcx, rbp
-    call    h2_frame
+    call    h2_frame_sure
     add     rsp, 8
     pop     r8
-    test    eax, eax
-    jnz     .no_memory
     add     rbp, r8
     sub     r14, r8
     jmp     .continuation
@@ -2996,11 +3133,8 @@ ha_h2_respond:
     mov     [r13 + h2stream.out_length], rax
     mov     qword [r13 + h2stream.out_sent], 0
     mov     rdi, r13
-    mov     esi, 1                          ; borrowed: not this stream's to free
-    call    h2_send_out
-    test    eax, eax
-    jnz     .no_memory
-    xor     eax, eax
+    mov     rsi, [rsp + R_REST]             ; borrowed: not this stream's to free
+    call    h2_send_out                     ; (eax: 0)
     jmp     .out
 .no_out:
     mov     rdi, [rbx + conn.worker]
@@ -3041,10 +3175,14 @@ ha_h2_respond:
 
 ; -----------------------------------------------------------------------------
 ; h2_send_out: a stream's waiting body as DATA frames, as far as both send windows allow, each
-; at most the peer's frame size; END_STREAM on the last. What a borrowed body (the caller's,
-; esi = 1) still has to send is copied, so the caller may free its own.
-;   In: rbx = conn, r12 = h2, rdi = stream (with .out set), esi = 1 when .out is borrowed.
-;   Out: eax = 0 or -ENOMEM. Clobbers every caller-saved register.
+; at most the peer's frame size; END_STREAM on the last. What a borrowed body (the caller's)
+; still has to send is copied, so the caller may free its own. It cannot fail: the caller made
+; room for the octets that go (h2_goes_now, h2_answer_room).
+;   In: rbx = conn, r12 = h2, rdi = stream (with .out set), rsi = 0 when .out is the stream's own
+;   copy; else .out is borrowed, and rsi is a heap block of as many octets as the windows hold
+;   back, which becomes the stream's own - or 1 where they hold back none.
+;   Out: eax = 0. The stream may be closed then, and freed unless a handler holds it. Clobbers every
+;   caller-saved register.
 ; -----------------------------------------------------------------------------
 align 16
 h2_send_out:
@@ -3052,7 +3190,7 @@ h2_send_out:
     push    r14
     push    r15
     mov     r13, rdi
-    mov     r15d, esi
+    mov     r15, rsi
 .frame:
     mov     r14, [r13 + h2stream.out_length]
     sub     r14, [r13 + h2stream.out_sent]  ; left to send
@@ -3079,16 +3217,14 @@ h2_send_out:
     mov     rcx, [r13 + h2stream.out]
     add     rcx, [r13 + h2stream.out_sent]
     mov     r8, r14
-    call    h2_frame
-    test    eax, eax
-    jnz     .no_memory
+    call    h2_frame_sure
     sub     [r12 + h2.send_window], r14
     sub     [r13 + h2stream.send_window], r14
     add     [r13 + h2stream.out_sent], r14
     add     [r13 + h2stream.moved], r14     ; the answer moving: the stream's progress (its
     jmp     .frame                          ; window opening; the socket's pace is the conn's)
 .ended:
-    test    r15d, r15d
+    test    r15, r15
     jnz     .borrowed_done
     mov     rdi, [r13 + h2stream.out]
     call    free wrt ..plt
@@ -3107,29 +3243,19 @@ h2_send_out:
     jg      .own_window
     or      dword [r12 + h2.flags], H2F_CONN_BLOCKED
 .own_window:
-    test    r15d, r15d
+    test    r15, r15
     jz      .kept
-    ; The caller's body: copy what is left.
-    mov     rdi, r14
-    call    malloc wrt ..plt
-    test    rax, rax
-    jz      .no_memory
-    mov     rdi, rax
+    ; The caller's body: what is left goes into the block made for it (ha_h2_respond).
+    mov     rdi, r15
     mov     rsi, [r13 + h2stream.out]
     add     rsi, [r13 + h2stream.out_sent]
     mov     rcx, r14
-    mov     [r13 + h2stream.out], rax
+    mov     [r13 + h2stream.out], r15
     rep     movsb
     mov     [r13 + h2stream.out_length], r14
     mov     qword [r13 + h2stream.out_sent], 0
 .kept:
     xor     eax, eax
-    jmp     .out
-.no_memory:
-    mov     eax, -ENOMEM
-    test    r15d, r15d
-    jz      .out                            ; our own copy goes with its stream (h2_send_data)
-    mov     qword [r13 + h2stream.out], 0   ; nothing of the caller's is kept
 .out:
     pop     r15
     pop     r14
@@ -3147,12 +3273,20 @@ align 16
 h2_send_data:
     cmp     qword [rdi + h2stream.out], 0
     je      .none
+    mov     rax, [rdi + h2stream.out_length]
+    sub     rax, [rdi + h2stream.out_sent]
+    call    h2_goes_now
+    test    rsi, rsi
+    jz      .send                           ; nothing can go: which window holds it is h2_send_out's to say
     push    rdi                             ; one push: aligned for the call
-    xor     esi, esi
-    call    h2_send_out
-    pop     rdi                             ; (gone when it went whole; still there when it failed)
+    xor     edi, edi                        ; no field block
+    call    h2_answer_room
+    pop     rdi
     test    eax, eax
     jnz     .failed
+.send:
+    xor     esi, esi
+    jmp     h2_send_out                     ; (a tail call)
 .none:
     ret
 .failed:

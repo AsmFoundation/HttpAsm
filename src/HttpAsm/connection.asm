@@ -785,7 +785,11 @@ conn_rebase:
 ;   Out: eax = 0, -(HTTPASM_ERROR_RULE + the rule's HTTPASM_ERROR_*) (the writer refused the
 ;   status or a field; nothing was written), or -ENOMEM - apart: the rule alone was errno's
 ;   number too (FIELD_VALUE 12, ENOMEM's), and httpasm_exchange_respond hands this to the
-;   application as it is. Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
+;   application as it is. After either the output is what it was and the connection unmarked, so
+;   the exchange can be answered again: an answer goes whole or not at all. (Until 2026-12-26 a
+;   content that found no memory left its head behind in the output, and the next answer - the
+;   handler's second, or the 500 for one that gave up - went out as that head's content.)
+;   Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_conn_respond:function hidden (ha_conn_respond.end - ha_conn_respond)
 align 16
@@ -865,38 +869,45 @@ ha_conn_respond:
     jmp     .write_head
 .head_written:
     add     [rbx + conn.wlen], rax
-    ; (M4 step 7d) A final answer offered the advertisement: it went - the server's, or the handler's own Alt-Svc in
-    ; its place (the writer chose) - so the connection's next answers go without it. Marked only once written: a head
-    ; the writer refused never left, and the next answer offers it again. A 1xx takes no Alt-Svc, so it marks none: a
-    ; handler's 103 reaches here (HTTP/1.1's exchange lets a 1xx through; 100 Continue goes by send_continue alone).
-    cmp     dword [rsp + httpasm_response.alt_svc_length], 0
-    je      .marked
-    cmp     word [rsp + httpasm_response.status], 200
-    jb      .marked
-    mov     dword [rbx + conn.advertised], 1
-.marked:
-    test    dword [rsp + httpasm_response.flags], HTTPASM_RESPONSE_CLOSE
-    jz      .body
-    or      dword [rbx + conn.flags], C_CLOSE_AFTER
-.body:
+    ; The content before any mark: the two are one answer, and what the marks say is true of one that went.
     test    dword [rsp + httpasm_response.flags], HTTPASM_RESPONSE_NO_BODY
-    jnz     .done
+    jnz     .whole
     test    r13, r13
-    jz      .done
+    jz      .whole
+    mov     r15, rax                        ; the head's octets, for .take_back
     mov     rdi, rbx
     mov     rsi, r13
     call    output_reserve
     test    eax, eax
-    jnz     .out
+    jnz     .take_back
     mov     rdi, [rbx + conn.wbuf]
     add     rdi, [rbx + conn.wlen]
     mov     rsi, r12
     mov     rcx, r13
     rep     movsb
     add     [rbx + conn.wlen], r13
-.done:
+.whole:
+    ; (M4 step 7d) A final answer offered the advertisement: it went - the server's, or the handler's own Alt-Svc in
+    ; its place (the writer chose) - so the connection's next answers go without it. Marked only once written: a head
+    ; the writer refused never left, nor did one taken back, and the next answer offers it again. A 1xx takes no
+    ; Alt-Svc, so it marks none: a handler's 103 reaches here (HTTP/1.1's exchange lets a 1xx through; 100 Continue
+    ; goes by send_continue alone).
+    cmp     dword [rsp + httpasm_response.alt_svc_length], 0
+    je      .marked
+    cmp     word [rsp + httpasm_response.status], 200
+    jb      .marked
+    mov     dword [rbx + conn.advertised], 1
+.marked:
     xor     eax, eax
+    test    dword [rsp + httpasm_response.flags], HTTPASM_RESPONSE_CLOSE
+    jz      .out
+    or      dword [rbx + conn.flags], C_CLOSE_AFTER
     jmp     .out
+.take_back:
+    ; No memory for the content: its head leaves the output, whose last octets it still is (output_reserve may have
+    ; dropped what was sent before it). Left there, it would take the next answer's octets for its content.
+    sub     [rbx + conn.wlen], r15
+    jmp     .out                            ; (eax: -ENOMEM)
 .writer_refused:
     sub     eax, HTTPASM_ERROR_RULE         ; the rule's code, -(HTTPASM_ERROR_RULE + rule)
 .out:
@@ -950,6 +961,9 @@ ha_conn_append:
 ; itself): the status's reason phrase, or for 505 the versions this server speaks
 ; (RFC9110-15.6.6-1). A HEAD request's answer drops the body, as the writer does for every
 ; HEAD; a status with no registered phrase goes out empty.
+;   Without memory for it the connection closes all the same, nothing said: left open, its client
+; would wait for an answer that never comes, and take the next request's answer for this one's
+; (until 2026-12-26 it stayed open: only a head that was written marked the close).
 ;   In: rdi = conn, esi = status. Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 E_CLOSE     equ 0       ; the close argument (the 7th), at [rsp] when ha_conn_respond is called
@@ -992,6 +1006,11 @@ error_response:
     mov     esi, [rsp + E_STATUS]
     mov     qword [rsp + E_CLOSE], 1
     call    ha_conn_respond
+    test    eax, eax
+    jz      .out
+    mov     rax, [rsp + E_CONN]
+    or      dword [rax + conn.flags], C_CLOSE_AFTER     ; unsaid: the close is all the client gets
+.out:
     add     rsp, E_FRAME
     ret
 
@@ -1183,7 +1202,8 @@ ha_conn_process:
     mov     rdi, rbx
     call    ha_h2_start
     test    eax, eax
-    jnz     .no_memory
+    jnz     .not_http                       ; no memory for its state: closed, nothing said (HTTP/1.1's 503,
+                                            ; which went until 2026-12-26, is no answer to this client)
     mov     dword [rbx + conn.proto], HA_PROTO_H2
     jmp     .h2
 .is_h1:

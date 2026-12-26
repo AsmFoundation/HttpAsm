@@ -90,7 +90,7 @@ name them by their CVE numbers. A test without a class is one of `HttpClientHost
 | What a cookie is made of | curl 2022-35252; undici 2026-9679 | The server gets back what it wrote, or nothing of it, and no later request is harmed | `TakesNoHarmFromACookieOfAnyOctets`; `HttpClientCookieTests.GivesAServerItsOctetsBack` |
 | NTLM's messages | curl 2005-0490, 2018-16890, 2019-3822 | .NET's own `NegotiateAuthentication` reads them. One that is broken ends the conversation, and so does a server that would go on for ever | `HttpClientNegotiateTests.GivesUpOnABrokenChallenge`; `GivesUpAConversationWithoutAnEnd` |
 | HTTP/2's settings and pushes | Go 2026-33814; curl 2024-2398, 2026-18924 | A frame size out of its range and a push that nobody allowed end the connection | `UpstreamH2Tests.EndsTheConnectionOnItsErrors` |
-| Floods | curl 2026-11352; Go 2026-32283, 2026-56862; and those of 2019 against servers, 2019-9512, 2019-9515, 2019-9518 | A server that never pauses has a turn of its worker at a time: other servers' answers are read in between, and whoever gives the request up is heard | `KeepsNoWorkerForItself`, `TakesNoTicketsWithoutAnEnd` |
+| Floods | curl 2026-11352; Go 2026-32283, 2026-56862; and those of 2019 against servers, 2019-9512, 2019-9515, 2019-9518 | A server that never pauses has a turn of its worker at a time: other servers' answers are read in between, and whoever gives the request up is heard. A connection that waits for its next request is closed where its server talks on, however slowly | `KeepsNoWorkerForItself`, `TakesNoTicketsWithoutAnEnd`, `ClosesAWaitingConnectionWhoseServerTalksOn`; the blocking client: `HttpsClientTests.TakesAServerThatTalksOnForGone` |
 
 Two kinds stand outside the tables:
 

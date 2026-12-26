@@ -128,7 +128,9 @@ int httpasm_client_cancel(httpasm_client *client);
  * closed); -ENOTCONN once the connection is closed,
  * which also follows a response that does not keep it, or a request that asked to close - and when it
  * ended since the last call, the server having closed or reset it while it was idle, which this call
- * finds before it sends anything (its own TLS failure too, once a request was answered here).
+ * finds before it sends anything (its own TLS failure too, once a request was answered here). A TLS
+ * connection counts as ended too whose server talks on while nobody asked it anything: after sixteen
+ * reads of session tickets, which are what it may send then.
  * (M5's client, C5) So it is from one second before the server would close an idle connection, where
  * its answers say when that is (Keep-Alive: timeout=N; head.idle_seconds): its close would meet the
  * request on its way. An answer that says N = 1 is its connection's last, and its flags say so.

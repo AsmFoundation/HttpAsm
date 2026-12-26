@@ -13,7 +13,8 @@
 ;     claim when it arrives (ha_idle_posted), so one on its way is never taken for a connection that is still to be told of. The worker changes its
 ;     count by the difference between what idles and what it said, wherever there may be one (ha_idle_tell): when an answer is whole, before its caller
 ;     hears of it, for a program that asks one after the other posts its next request then (up_ending, ha_idle_soon); when a connection comes to idle
-;     (up_idle) or closes (up_close); and when a request was placed (up_dispatch), which may have taken a connection that no post went for, or none.
+;     (up_idle) or closes (up_close); and when a request was placed (up_dispatch), which may have taken a connection that no post went for, or none -
+;     again before its caller hears, where it got none and fails.
 ;   - The counts are made when the first posted request comes to a worker. The requests of a gateway stay on the worker that read them
 ;     (httpasm_exchange_send), and a server's only worker needs to tell nobody: neither has any.
 ;

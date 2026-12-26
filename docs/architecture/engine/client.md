@@ -26,7 +26,8 @@ answer stays valid until the next call on the client.
   request, which the server may have acted on. Over HTTP/3 the server says why, and the error tells that code
   (`HTTPASM_ERROR_CONNECTION_ENDED`, or `HTTPASM_ERROR_STREAM_RESET` for one request).
 - **Over TLS** the idle check takes what a server may send while idle (session tickets, saved for
-  `httpasm_client_session`; key updates). A body delimited by the close ends only at close_notify: a FIN
+  `httpasm_client_session`; key updates), sixteen reads of it at the most: the connection of a server that
+  talks on counts as ended. A body delimited by the close ends only at close_notify: a FIN
   without it is a truncation (RFC 9112 9.8).
 
 ## Bounds

@@ -13540,7 +13540,8 @@ before it uses one twice.
   asks in bursts keeps as many as its largest had requests, as with .NET's handler.
 - **What a worker tells, and when.** It keeps for itself what it said (`upool.told`), and writes a count only when that differs from what idles. A request that claimed a connection ends its claim when it arrives, so nothing on its way is
   told twice. The moment matters: a program that asks one request after the other posts the next one from inside `done()`, or as soon as that lets it. So the connection is told of *before* the answer's caller hears of the end; the
-  question whether it will be kept (`up_ending`) was cut out of `up_complete` for that, since a streamed answer's last `on_body` comes earlier.
+  question whether it will be kept (`up_ending`) was cut out of `up_complete` for that, since a streamed answer's last `on_body` comes earlier. So it is where the request that went for a connection gets none and fails at once, since
+  2026-12-26. It had been told of behind the failed one's `done()`, a gap of some instructions, and a soak saw the next request fall into it once in 64 runs of the whole suite.
 - **Three rivals behind the same calls,** built and measured beside each other. The task had asked for a bit a worker.
 
   | | What it says | 16 requests at once on 4 workers | Why not |
@@ -14134,8 +14135,11 @@ C5 changed in the two clients, and looked for what no test asked. Each finding i
   than 8 in another. Since fab14ea8 and 50ab862c a turn makes sixteen reads (`HA_UP_READS`, `HA_LINGER_READS`), and what is left is reported at the next wait, for the readiness is level-triggered under both interfaces. HTTP/3 had
   counted from the start.
   - *Where the count is taken:* at the read of the socket itself, below TLS. What lies in a layer above is reported by nobody and has to be taken first.
-  - *Why an idle connection is no such reader:* before a request takes it, `utls_idle` says that nothing more is there, and it may not say so of a connection that it left in the middle. One whose server sends sixteen reads of tickets
-    at a time is closed.
+  - *Why an idle connection is no such reader:* before a request takes it, `utls_idle` says that nothing more is there, and it may not say so of a connection that it left in the middle. So one whose server talks on is closed: it has sixteen reads for
+    all the time that it idles. At first each look at it had sixteen, and only a server that filled them all in one look lost its connection. When a short read came to end a look (`UP_DRY`, "C5, a turn for a read" below), that took 300 KB that lay ready in one moment, and a
+    server a little slower than its reader kept the connection, and its share of the worker, for as long as it liked. A soak found it: the whole suite again and again on sixteen of GitHub's machines, where the test of it failed in five of 64 runs, all at v1.
+  - *The blocking client* had one such loop, its look at an idle TLS connection before a request goes (`ct_idle`). The thread is its caller's own, so nobody else waited, but none of the caller's bounds held there. It has sixteen reads as well, and a server
+    that talks on has its connection taken for one that ended: `-ENOTCONN`, nothing sent. (Over HTTP/3 that look is one round, of 64 datagrams at the most.)
   - *What it costs:* 4 instructions a request of 2,998 over HTTP/1.1, 14 of 6,116 over TLS, none over HTTP/2 (`benchmarks/upstream/cost.sh count`).
   - *What it leaves:* such a server still has its share of the worker's time, as one with a large answer has.
 - **A frame that looks for its stream.** The open streams of a connection stood in one list, oldest first, and whoever had an id walked it (`uh2_find`; its comment promised a measurement that nobody had made). On two of GitHub's runners a WINDOW_UPDATE of 13 octets
@@ -14367,3 +14371,28 @@ Of 30 mutants 29 are caught, two of them once a long answer's test asked for mor
 
 *What is left, for C6:* a long answer crosses to the worker once for each 256 KiB, and each crossing costs both sides a wake; a second buffer, lent while the reader is still at the first, would spare most of them. And an answer in chunks is copied by the kernel, by the decoder and once more into the read's buffer: decoded straight into
 that it would save a tenth at the most, by a profile on the lab's Xeon.
+
+**C5, an answer whole or not at all** (2026-12-26). The server's side, found by reading `connection.asm` afresh. An answer goes into its connection's output, 16 KiB to begin with, and where the output cannot grow the handler hears `-ENOMEM` and may answer again, with less. What the first try had written by then
+stayed, and that is worse than no answer: the client reads it as a part of the next one.
+
+- *HTTP/1.1.* The head went in before the content's room was asked for. Without that room the head stood there alone, and the next answer - the handler's second, or the 500 for one that gave up - was its content to the client. `ha_conn_respond` takes the head back now, and marks nothing before the content is in.
+- *A refusal that finds no memory itself* (`error_response`: the 500, the 400, the 413 ...) left the connection open, since only a head that was written marked its close. After a handler that said nothing the server went on to the next request, whose answer the client took for this one's. The connection closes now.
+- *HTTP/2's head.* The field block was encoded first, which moves HPACK's table, and its frame's room asked for afterwards. Without that room the client's table stayed behind the server's, and every later answer on the connection could be read with another's fields, without an error. Pushes had been right from
+  the start (`h2_promise`), and so are the client's requests (`uh2.asm`).
+- *HTTP/2's content.* Its frames were made one by one behind the HEADERS. When one found no room, the head was on its way already, and the handler's next answer followed it on the same stream.
+- *HTTP/2's control frames.* A reset, a WINDOW_UPDATE or an ACK without room for it was forgotten, and the client waited for it.
+- *A deferred answer* that its worker had no memory for closed the connection on the spot. Under io_uring the answers before it may not have left by then.
+
+Now all the memory comes first: `h2_answer_room` asks for the block's bound and for what of the content the windows let go (`h2_goes_now`), a block for the rest is made, and only then the encoder runs. Behind that nothing can fail, so an answer's frames ask for nothing any more (`h2_frame_sure`), and `h2_send_out` has no way
+to fail. The same holds when a window opens for a rest. A control frame that finds no memory ends the connection (`h2_control_frame`). HTTP/3 makes all its memory first since M4.
+
+*What it costs,* in instructions of the worker for one answer (the lab's Xeon, 32 requests at a time on one connection): over HTTP/1.1 1,385 for 13 octets, as before; over HTTP/2 3,645 where it was 3,675, for 64 KiB 3,900 where it was 4,015, and for no content at all 3,580 where it was 3,555.
+
+*The test* is a program, `tests/native/edges.c`, for no .NET test can say which allocation fails. Its server's worker loses its next large allocations when a request tells it to, and the length of one answer moves the place where the output must grow through all that follows it on the connection, five octets at a time: small answers and large ones,
+the server's own words, a 100, resets, ACKs. Its readers are strict: what a handler was told had gone is what must come, and one HPACK table decodes a whole connection. It found the deferred answer's close by itself, on its first run over io_uring. One mistake of its own is worth telling. What the last HTTP/1.1 connection had left armed met the
+worker's first HTTP/2 connections, 999 of them, for which it could not make the room it decodes in; each ended before its first answer, and the judge let that pass, for a connection may end where memory failed. A control run showed it: the old code failed later than it should have. (Those connections had got a 503 of HTTP/1.1 in answer to HTTP/2's preface. They are closed now,
+and nothing is said.)
+
+Of 40 mutants 37 are caught. Two ask for memory that is not needed, and nothing else. One marks HTTP/3's advertisement (`Alt-Svc`) as said by an answer that was taken back, which shows over HTTPS beside HTTP/3 alone.
+
+*Left:* the reverse proxy answers its client from an upstream's `done()`. Where that answer finds no memory and the 502 behind it none either, the exchange stays deferred, and nobody answers it: the client waits for as long as it cares to, and no deadline of the server's ends its connection. That is phase G's to mend, with a way to give an exchange up that needs no memory.

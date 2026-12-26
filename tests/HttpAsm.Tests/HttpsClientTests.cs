@@ -148,6 +148,78 @@ public sealed class HttpsClientTests
     }
 
     /// <summary>
+    /// (M5's client, C5) A server that goes on with session tickets behind its answer, more of them than the kernel holds: the look that the C client has at its connection before the next request ends after sixteen reads, and the
+    /// connection counts as ended, with nothing sent. (The look went on for as long as such a server did, and no bound of the caller's held there. Here the tickets end after 2 MB, and the request went out behind them.)
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task TakesAServerThatTalksOnForGone()
+    {
+        Platform.RequireLinuxX64();
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var model = new TlsTestServer();
+        using var full = new ManualResetEventSlim();
+        Task<int> serving = Task.Run(() =>
+        {
+            using Socket socket = listener.AcceptSocket();
+            socket.ReceiveTimeout = 10_000;
+            socket.Send(model.Answer(HttpsTls12Tests.ReadRecord(socket)));     // the hello: one record
+            Asked(0);
+            byte[] answer = model.Seal(23, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8.ToArray());
+            byte[] message = [.. Enumerable.Repeat(TlsTestServer.TicketMessage(7200, 1, [1], [9], []), 36).SelectMany(ticket => ticket)];
+            byte[] tickets = [.. Enumerable.Range(0, 2_000_000 / message.Length).SelectMany(_ => model.Seal(22, message))];
+            socket.Send(answer);
+            int went = 0;
+            socket.Blocking = false;
+            while (went < tickets.Length)
+            {
+                int now = socket.Send(tickets.AsSpan(went), SocketFlags.None, out SocketError error);
+                if (error == SocketError.WouldBlock)
+                {
+                    break;                                                      // the kernel holds what it can
+                }
+
+                went += now;
+            }
+
+            full.Set();
+            socket.Blocking = true;
+            try
+            {
+                socket.Send(tickets.AsSpan(went));
+                Asked(model.Data.Count);
+                socket.Send(model.Seal(23, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nlate"u8.ToArray()));
+            }
+            catch (Exception e) when (e is EndOfStreamException or SocketException)
+            {
+                // the client's end
+            }
+
+            return went;
+
+            void Asked(int before)
+            {
+                while (!model.ClientFinished || model.Data.Count == before)
+                {
+                    model.Take(HttpsTls12Tests.ReadRecord(socket));
+                }
+            }
+        }, TestContext.Current.CancellationToken);
+        using (var settings = new HttpsClientConfig(Http11))
+        using (AsmClient client = Connect(((IPEndPoint)listener.LocalEndpoint).Port, settings))
+        {
+            Assert.Equal("ok", Encoding.ASCII.GetString(client.Send("GET", "/").Body));
+            Assert.True(full.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken), "the kernel took no tickets");
+            Assert.Equal(-107, client.Send("GET", "/").Result);                 // ENOTCONN: nothing of it was sent
+            Assert.Equal(-107, client.Send("GET", "/").Result);
+        }
+
+        int held = await serving.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        Assert.True(held > 17 * 19_456, $"the kernel held {held} octets of tickets, fewer than sixteen reads take");
+    }
+
+    /// <summary>
     /// The C client against our HTTPS server: answers of 0 octets to 3 MiB and uploads of up to
     /// 1 MiB echoed, around a record's 16 KiB and across many records, on one kept-alive
     /// connection; ALPN "http/1.1" chosen when offered (the server prefers h2, which the client

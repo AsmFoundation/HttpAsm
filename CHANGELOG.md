@@ -161,7 +161,8 @@ Each of these takes a mistake of the program's, and was paid for by a request th
 
 An asynchronous upstream read a connection until its socket was empty. An HTTP/2 server that never paused - DATA frames without content, PINGs, SETTINGS, frames of a kind nobody knows, nine octets each - kept its worker there: no other request on that
 worker was answered, those to other servers among them, and none heard its timeout, for a cancel is a post to the same worker; of PINGs the client held gigabytes of acknowledgments besides. A TLS server could do the same with session tickets on a
-connection that waited for its next request. A connection has sixteen reads a turn now, and the others go on in between. `HttpAsmHandler` and the reverse proxy, both over this client, had it too.
+connection that waited for its next request. A connection has sixteen reads a turn now, and the others go on in between; one that waits for its next request has sixteen for as long as it waits, and is closed behind them. `HttpAsmHandler` and the reverse proxy, both over this client, had
+it too.
 
 One `SETTINGS` frame may name the window of a stream 2,730 times, and each of them was carried to every request that was open on the connection: with a thousand of these a megabyte of such frames had the worker take some 175 million steps. A frame
 goes through the open requests once now.
@@ -191,6 +192,17 @@ to the reader. A read gets all that is there now. Over TLS such an answer takes 
 
 - **In the C ABI** `httpasm_upstream_read` without `HTTPASM_UPSTREAM_READ_FILL` gathers what one turn of the connection brings, over HTTP/1.1 as over HTTP/2 and HTTP/3. What came before the connection broke is an answer with status 0, and the failure is the next read's.
 - **Chunks are decoded up to 21 times faster on Intel's processors** (`httpasm_h1_chunked_decode`: chunks of 16 KiB) and by a quarter and more on AMD's, in the server's requests too. A chunk's data was moved to its place by an instruction that is slow there where the two places are near each other. Not released yet.
+
+### Fixed: an answer that found no memory left a part of itself in its connection (2026-12-26)
+
+A server's handler hears `-ENOMEM` when there is no memory for its answer, and may answer again, with less. What had been written of the refused answer could stay, and the client read it as a part of what came next:
+
+- **Over HTTP/1.1** the head stayed whose content had no room, and took the next answer, the handler's second or the 500 for one that gave up, for its content. And where the server's own refusal found no memory either, the connection went on without an answer: the next request's answer was taken for this one's.
+- **Over HTTP/2** a head without room had changed HPACK's table already, and the client read the connection's later answers with fields of others; a content without room left its head on the stream, where the next one's followed it.
+
+An answer goes whole now, or nothing of it does: that is what `-ENOMEM` says, over every version. Where the server has no memory for a word of its own, HTTP/1.1's connection closes and HTTP/2's stream is reset with INTERNAL_ERROR. An HTTP/2 connection ends where a reset, a WINDOW_UPDATE
+or an ACK finds no memory, for its client would wait for it. A deferred answer that finds none closes its HTTP/1.1 connection behind the answers before it, where some of these had been lost under io_uring; and an HTTP/2 connection that finds none as it begins is closed, where it had been
+told so by an answer over HTTP/1.1. Not released yet.
 
 ### Fixed: what many uploads at once hold (2026-12-26)
 

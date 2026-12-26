@@ -117,6 +117,9 @@ the requests must still be served.
 end, when every server, client and store is destroyed, none may be left, whatever failed on the way. The first run found a leak in the
 HTTP/2 server: the copy of an answer's rest that waited for a window, when the output then found no memory to grow (2026-12-23).
 
+**What the client reads** meanwhile is another program's to judge: `edges` ([the native checks](native.md)) lets a server's answers find no memory
+at each of their octets, and holds what comes against what each handler was told.
+
 ## Lessons kept in the program
 
 - **Name what fails by its place, never by its number.** Counting allocations in one sequence across threads
