@@ -383,6 +383,7 @@ public sealed class HttpClientLimitTests
     /// <returns>The test.</returns>
     [Theory]
     [MemberData(nameof(Cases))]
+    [Trait("Heap", "checked")]                                              // again under glibc's checked allocator (run_heap)
     public async Task LosesNoPlaceWhateverBecomesOfARequest(Sender sender, int limit)
     {
         Platform.RequireLinuxX64();

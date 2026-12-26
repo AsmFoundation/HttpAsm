@@ -18,9 +18,42 @@ public sealed class HttpClientDisposeEndTests
     /// <summary>The cancellation of the test itself.</summary>
     private static CancellationToken Ends => TestContext.Current.CancellationToken;
 
-    /// <summary>The process's threads.</summary>
+    /// <summary>What a test calls its thread while a handler makes its workers there: a thread has the name of the one that made it (its comm, 15 octets at the most), so they are told by that from all others of the process.</summary>
+    private const string OfAWorker = "disposed-worker";
+
+    /// <summary>Asks for something on this thread, which has the workers' name meanwhile: the first request of a handler makes them.</summary>
+    /// <typeparam name="T">What comes.</typeparam>
+    /// <param name="ask">Asks, and waits for nothing.</param>
+    /// <returns>What it returned.</returns>
+    /// <remarks>Until 2026-12-25 these tests counted all threads of the process, before a handler and while it had its workers, and failed now and then on a machine with much else to do: .NET's pool grows and shrinks by itself, and what it lets go of
+    /// meanwhile hides as many workers.</remarks>
+    private static Task<T> AsAWorker<T>(Func<Task<T>> ask)
+    {
+        string comm = $"/proc/self/task/{Native.Gettid()}/comm", name = File.ReadAllText(comm).TrimEnd('\n');
+        File.WriteAllText(comm, OfAWorker);
+        try
+        {
+            return ask();
+        }
+        finally
+        {
+            File.WriteAllText(comm, name);
+        }
+    }
+
+    /// <summary>The workers of the handlers whose first request went by <see cref="AsAWorker"/>.</summary>
     /// <returns>How many there are.</returns>
-    private static int Threads() => Directory.GetFileSystemEntries("/proc/self/task").Length;
+    private static int Workers() => Directory.GetDirectories("/proc/self/task").Count(thread =>
+    {
+        try
+        {
+            return File.ReadAllText($"{thread}/comm").TrimEnd('\n') == OfAWorker;
+        }
+        catch (IOException)
+        {
+            return false;                                                   // (it ended meanwhile)
+        }
+    });
 
     /// <summary>The process's open descriptors.</summary>
     /// <returns>How many there are, the one that this looks through among them.</returns>
@@ -37,30 +70,27 @@ public sealed class HttpClientDisposeEndTests
     public async Task LeavesNoThreadAndNoDescriptor(DisposedCarrier carrier)
     {
         Platform.RequireLinuxX64();
-        const int Workers = 40;
-        // (the first round makes what a process has once: threads of .NET's pool, the descriptors of its sockets' loop)
+        const int Most = 40;
+        // (the first round makes what a process has once: the descriptors of .NET's loop for its sockets)
         for (int round = 0; round < 3; round++)
         {
-            int threads = Threads(), descriptors = Descriptors();
+            Assert.Equal(0, Workers());
+            int descriptors = Descriptors();
             var goOn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            using (var run = new HttpClientDisposeTests.Run(carrier, _ => new StreamPlan(200) { Content = "read on"u8.ToArray(), End = StreamEnd.Paused, At = 4, Until = goOn.Task }, ours: options => options.Workers = Workers))
+            using (var run = new HttpClientDisposeTests.Run(carrier, _ => new StreamPlan(200) { Content = "read on"u8.ToArray(), End = StreamEnd.Paused, At = 4, Until = goOn.Task }, ours: options => options.Workers = Most))
             {
-                Task<HttpResponseMessage> sending = run.Client.GetAsync("/", carrier == DisposedCarrier.Blocking ? HttpCompletionOption.ResponseContentRead : HttpCompletionOption.ResponseHeadersRead, Ends);
+                Task<HttpResponseMessage> sending = AsAWorker(() => run.Client.GetAsync("/", carrier == DisposedCarrier.Blocking ? HttpCompletionOption.ResponseContentRead : HttpCompletionOption.ResponseHeadersRead, Ends));
                 run.Asked(1);
                 HttpResponseMessage? response = carrier == DisposedCarrier.Blocking ? null : await sending;
                 run.Handler.Dispose();
                 await Task.Delay(50, Ends);
                 Assert.False(run.HasEnded(), "the engine ended under a request");
-                if (carrier != DisposedCarrier.Blocking)
-                {
-                    // (some of .NET's own pool may have ended meanwhile)
-                    Assert.True(Threads() - threads >= Workers / 2, $"{Threads() - threads} threads more than before a handler of {Workers} workers, an answer of which is still read");
-                }
+                Assert.Equal(carrier == DisposedCarrier.Blocking ? 0 : Most, Workers());
 
                 goOn.SetResult();
                 response ??= await sending;
                 Assert.Equal("read on", await response.Content.ReadAsStringAsync(Ends));
-                HttpClientDisposeTests.Until(() => Threads() - threads < Workers / 2, $"the threads of a handler of {Workers} workers are there behind its last request");      // (.NET's pool may have grown by some)
+                HttpClientDisposeTests.Until(() => Workers() == 0, "a handler's workers are there behind its last request");
                 run.IsOver(1);
             }
 
@@ -84,25 +114,25 @@ public sealed class HttpClientDisposeEndTests
     public async Task IsOverWhenItReturnsWithNothingUnderWay(DisposedCarrier carrier)
     {
         Platform.RequireLinuxX64();
-        const int Workers = 40;
+        const int Most = 40;
         for (int round = 0; round < 5; round++)
         {
-            using var run = new HttpClientDisposeTests.Run(carrier, _ => new StreamPlan(200) { Content = "ok"u8.ToArray() }, ours: options => options.Workers = Workers);
-            int threads = Threads();
+            using var run = new HttpClientDisposeTests.Run(carrier, _ => new StreamPlan(200) { Content = "ok"u8.ToArray() }, ours: options => options.Workers = Most);
             for (int i = 0; i < 3; i++)
             {
-                Assert.Equal("ok", await run.Client.GetStringAsync("/", Ends));
+                Assert.Equal("ok", await AsAWorker(() => run.Client.GetStringAsync("/", Ends)));
             }
 
+            Assert.Equal(carrier == DisposedCarrier.Blocking ? 0 : Most, Workers());
             // (an answer that comes in two parts lets go of its place a moment behind its last octet)
             HttpClientDisposeTests.Until(() => IsIdle(run), "a request that was answered holds its place");
             var clock = Stopwatch.StartNew();
             run.Handler.Dispose();
             long took = clock.ElapsedMilliseconds;
-            int left = Threads() - threads;
             Assert.True(run.HasEnded(), "the engine did not end with the disposal");
             Assert.True(took < HttpClientDisposeTests.AtOnce, $"the disposal took {took} ms with nothing under way");
-            Assert.True(left < Workers / 2, $"{left} threads more than before a handler of {Workers} workers that was disposed");
+            // (who waited for a thread's end goes on a moment before the kernel takes it off its list)
+            HttpClientDisposeTests.Until(() => Workers() == 0, "a handler's workers are there though its disposal was the end");
             run.IsOver(1);
         }
     }
@@ -128,7 +158,7 @@ public sealed class HttpClientDisposeEndTests
     public void LeavesNothingOfManyEngines(HttpAsmClientEngine which)
     {
         Platform.RequireLinuxX64();
-        const int Engines = 200, Most = 100;
+        const int Engines = 800, Most = 50;
         using var pki = new TlsTestPki();
         HttpAsmClientOptions options = new HttpAsmClientOptions { Engine = which, Workers = 1, Tls = new HttpAsmTlsOptions { TrustedRoots = [pki.Root] } }.Clone();
         using var request = new HttpRequestMessage(HttpMethod.Get, "https://a.example/");
@@ -164,18 +194,8 @@ public sealed class HttpClientDisposeEndTests
             GC.WaitForPendingFinalizers();
         }
 
-        Round();
-        long[] grown = new long[9];
-        long last = (long)Native.HeapInUse();
-        for (int i = 0; i < grown.Length; i++)
-        {
-            Round();
-            long now = (long)Native.HeapInUse();
-            (grown[i], last) = (now - last, now);
-        }
-
-        Array.Sort(grown);
-        Assert.True(grown[grown.Length / 2] < Engines * Most, $"the heap grows by {grown[grown.Length / 2] / Engines} octets for each engine, as the median of nine rounds of {Engines} has it: {string.Join(' ', grown)}");
+        // (The least that one of them could leave, TLS's options for one name, takes 112 octets of the heap: together more than twice what is borne. And that is more than .NET's runtime was seen to take from one round to the next for a while, up to thirty thousand octets.)
+        HeapRounds.AssertNoGrowth(Engines * Most, Round);
     }
 
     /// <summary>Asks for an answer whose rest never comes, in a method that keeps nothing of it.</summary>
@@ -221,15 +241,18 @@ public sealed class HttpClientDisposeEndTests
     }
 
     /// <summary>
-    /// What a server took of the credentials before is as good as the password there, and is kept for the requests to come. A disposed handler has it as long as a request is under way, for a challenge may ask for it still; and behind the last one it is wiped,
-    /// not when the garbage collector comes by.
+    /// What a server took of the credentials before is as good as the password there, and is kept for the requests to come. A disposed handler has it as long as a request is under way, for a challenge may ask for it still, and a redirect's next hop goes with it at
+    /// once; and behind the last one it is wiped, not when the garbage collector comes by.
     /// </summary>
     /// <param name="which">Whose handler.</param>
+    /// <param name="last">What the last request is told behind the disposal: "/stale", that the server's word on the credentials is too old; or "/moved", that it is somewhere else.</param>
     /// <returns>The test.</returns>
     [Theory]
-    [InlineData(SideBySideHandler.Workers)]
-    [InlineData(SideBySideHandler.Blocking)]
-    public async Task WipesWhatServersTookBehindTheLastRequest(SideBySideHandler which)
+    [InlineData(SideBySideHandler.Workers, "/stale")]
+    [InlineData(SideBySideHandler.Workers, "/moved")]
+    [InlineData(SideBySideHandler.Blocking, "/stale")]
+    [InlineData(SideBySideHandler.Blocking, "/moved")]
+    public async Task WipesWhatServersTookBehindTheLastRequest(SideBySideHandler which, string last)
     {
         Platform.RequireLinuxX64();
         string user = $"user{Random.Shared.Next()}", password = Convert.ToHexString(RandomNumberGenerator.GetBytes(20));
@@ -251,19 +274,28 @@ public sealed class HttpClientDisposeEndTests
                 return UpstreamReply.Raw("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"r\", nonce=\"n\", qop=\"auth\"\r\nContent-Length: 0\r\n\r\n");
             }
 
+            if (request.Target == "/moved")
+            {
+                asked.Set();
+                Assert.True(goOn.Wait(20_000));
+                return UpstreamReply.Raw("HTTP/1.1 302 Found\r\nLocation: /there\r\nContent-Length: 0\r\n\r\n");
+            }
+
             return UpstreamReply.Ok("in");
         });
-        HttpMessageHandler handler = SideBySide.Handler(which, set => (set.Credentials, set.PreAuthenticate) = (new NetworkCredential(user, password), true));
-        using var client = new HttpClient(handler, disposeHandler: false) { BaseAddress = new Uri($"http://127.0.0.1:{server.Port}/") };
+        // (in a cache, that names the server: credentials that a program gives for every server follow no redirect)
+        var place = new Uri($"http://127.0.0.1:{server.Port}/");
+        HttpMessageHandler handler = SideBySide.Handler(which, set => (set.Credentials, set.PreAuthenticate) = (new CredentialCache { { place, "Digest", new NetworkCredential(user, password) } }, true));
+        using var client = new HttpClient(handler, disposeHandler: false) { BaseAddress = place };
         Assert.Equal("in", await client.GetStringAsync("/first", Ends));
-        Task<string> last = client.GetStringAsync("/stale", Ends);
+        Task<string> under = client.GetStringAsync(last, Ends);
         Assert.True(asked.Wait(20_000, Ends));
         handler.Dispose();
         await Task.Delay(50, Ends);
         Assert.NotEmpty(forms.Search());                                    // (the session, for the request that is under way)
         goOn.Set();
-        Assert.Equal("in", await last);
-        Assert.Equal(["/first", "/first", "/stale", "/stale"], server.Requests.Select(request => request.Target));
+        Assert.Equal("in", await under);
+        Assert.Equal(["/first", "/first", last, last == "/moved" ? "/there" : last], server.Requests.Select(request => request.Target));
         string[] left = [];
         HttpClientDisposeTests.Until(() => (left = forms.Search()).Length == 0, $"behind the last request of a disposed handler there is still: {string.Join(", ", left)}");
     }

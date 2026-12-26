@@ -220,7 +220,15 @@ internal static partial class AuthenticationHelper
             if (answer is null)
                 continue;                                                   // the connection had gone: from the beginning, over another one
             // Refused all the same? What the server offers instead may be another scheme's.
-            challenge = GetAuthenticationChallenge(answer, isProxyAuth, authUri, credentials, AuthenticationType.Any);
+            try
+            {
+                challenge = GetAuthenticationChallenge(answer, isProxyAuth, authUri, credentials, AuthenticationType.Any);
+            }
+            catch
+            {
+                answer.Dispose();                                           // (they threw at that question: this answer nobody but this method has seen)
+                throw;
+            }
             return (answer, (challenge.AuthenticationType & AuthenticationType.ForConnection) == 0 ? challenge : default);
         }
     }

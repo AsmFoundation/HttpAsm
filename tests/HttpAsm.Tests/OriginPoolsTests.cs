@@ -26,6 +26,15 @@ public sealed class OriginPoolsTests
         /// <summary>How often it was closed with a request inside.</summary>
         internal int ClosedUnder;
 
+        /// <summary>How often it was closed once the engine had ended, whose server and TLS it is made of.</summary>
+        internal int ClosedLate;
+
+        /// <summary>Whether the engine has ended.</summary>
+        internal Func<bool>? IsOver { get; init; }
+
+        /// <summary>What happens while it is looked after; null: nothing.</summary>
+        internal Action? Looking { get; set; }
+
         /// <summary>A connection of it is open.</summary>
         internal bool Open { get; set; }
 
@@ -45,7 +54,11 @@ public sealed class OriginPoolsTests
         protected override bool IsEmpty => !Open && !IsTaken;
 
         /// <inheritdoc/>
-        internal override void LookAfter() => Looks++;
+        internal override void LookAfter()
+        {
+            Looks++;
+            Looking?.Invoke();
+        }
 
         /// <inheritdoc/>
         internal override void Retire(bool last)
@@ -62,6 +75,11 @@ public sealed class OriginPoolsTests
             {
                 Interlocked.Increment(ref ClosedUnder);
             }
+
+            if (IsOver?.Invoke() == true)
+            {
+                Interlocked.Increment(ref ClosedLate);
+            }
         }
     }
 
@@ -69,13 +87,14 @@ public sealed class OriginPoolsTests
     private sealed class Engine
     {
         /// <summary>An engine without any.</summary>
-        internal Engine() => Pools = new OriginPools((origin, _) =>
+        /// <param name="names">Its handler's kept addresses; null: none.</param>
+        internal Engine(HostResolver? names = null) => Pools = new OriginPools((origin, _) =>
         {
             Making?.Invoke();
-            var pool = new Noted(origin, Pools!);
+            var pool = new Noted(origin, Pools!) { IsOver = () => Volatile.Read(ref Overs) != 0 };
             Made.Enqueue(pool);
             return pool;
-        }, () => Interlocked.Increment(ref Overs), 600_000, names: null);
+        }, () => Interlocked.Increment(ref Overs), 600_000, names);
 
         /// <summary>Its pools.</summary>
         internal OriginPools Pools { get; }
@@ -194,13 +213,16 @@ public sealed class OriginPoolsTests
     }
 
     /// <summary>
-    /// A look forgets a pool that no request came for since the look before, that none holds, and that has no connection open: the first look behind a request never does. What a look is for besides is done for each pool, every time.
+    /// A look forgets a pool that no request came for since the look before, that none holds, and that has no connection open: the first look behind a request never does. What a look is for besides is done for each pool, every time. And the engine looks by itself as long as
+    /// something is left, and no longer.
     /// </summary>
     [Fact]
     public void ForgetsWhatNobodyAsksFor()
     {
         var engine = new Engine();
+        Assert.False(engine.Pools.IsTimed);
         Noted held = engine.Hold(1), open = engine.Hold(2), asked = engine.Hold(3), unused = engine.Hold(4);
+        Assert.True(engine.Pools.IsTimed);
         open.Open = true;
         open.LetGo();
         asked.LetGo();
@@ -213,16 +235,65 @@ public sealed class OriginPoolsTests
         Assert.False(engine.Pools.Has(At(4)));
         Assert.Equal(1, engine.Pools.Look());
         Assert.Equal([0, 0, 1, 1], engine.Made.Select(pool => pool.Closed));
+        Assert.True(engine.Pools.IsTimed);
         held.LetGo();
         open.Open = false;
         Assert.Equal(2, engine.Pools.Look());
         Assert.Equal([1, 1, 1, 1], engine.Made.Select(pool => pool.Closed));
         Assert.Equal([4, 4, 3, 2], engine.Made.Select(pool => pool.Looks));
+        Assert.False(engine.Pools.IsTimed);
         Assert.Equal((0, 0, 0), (engine.Pools.Count, engine.Pools.Look(), engine.Overs));
+        Assert.False(engine.Pools.IsTimed);
 
         // The next request there begins anew.
         Assert.NotSame(held, engine.Hold(1));
         Assert.Equal(5, engine.Made.Count);
+        Assert.True(engine.Pools.IsTimed);
+    }
+
+    /// <summary>
+    /// A name's address that is kept has the engine look on, though no pool is left: nobody else would take it away. It rests with the last of them.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task LooksOnForTheSakeOfAName()
+    {
+        long now = 0;
+        var names = new HostResolver((_, _) => Task.FromResult<IPAddress[]>([IPAddress.Loopback]), () => now);
+        await names.ResolveAsync("a.example", TestContext.Current.CancellationToken);
+        var engine = new Engine(names);
+        engine.Hold(1).LetGo();
+        Assert.Equal((0, 1), (engine.Pools.Look(), engine.Pools.Look()));
+        Assert.Equal((0, true), (engine.Pools.Count, engine.Pools.IsTimed));
+        now += 60_000;
+        Assert.Equal((0, true), (engine.Pools.Look(), engine.Pools.IsTimed));      // (its minute is over; it stays for another one)
+        now += 60_000;
+        Assert.Equal((0, false), (engine.Pools.Look(), engine.Pools.IsTimed));
+        Assert.Null(names.Known("a.example"));
+    }
+
+    /// <summary>
+    /// One look at a time, however long that takes: whoever comes while another one looks goes away again at once. What that one has taken out of a pool to look at - the blocking engine's idle connections -, a second one would miss there, and take the pool for one without any.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task LooksOnceAtATime()
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        var engine = new Engine();
+        Noted pool = engine.Hold(1);
+        using var goes = new ManualResetEventSlim();
+        pool.Looking = () =>
+        {
+            pool.Looking = null;
+            goes.Wait(20_000, token);
+        };
+        Task<int> first = Task.Run(engine.Pools.Look, token);
+        HttpClientDisposeTests.Until(() => pool.Looking is null, "nobody looks");
+        Assert.Equal((0, 1), (engine.Pools.Look(), pool.Looks));
+        goes.Set();
+        Assert.Equal(0, await first);
+        Assert.Equal((0, 2), (engine.Pools.Look(), pool.Looks));
     }
 
     /// <summary>
@@ -261,6 +332,7 @@ public sealed class OriginPoolsTests
         Assert.Throws<ObjectDisposedException>(engine.Pools.Enter);
         Assert.Equal(5, engine.Made.Count);
         Assert.Equal(1, engine.Overs);
+        Assert.All(engine.Made, pool => Assert.Equal(0, pool.ClosedLate));
     }
 
     /// <summary>Whoever may send more often than once holds the engine without a pool, and finds one behind the disposal.</summary>
@@ -386,7 +458,7 @@ public sealed class OriginPoolsTests
             Array.ForEach(programs, thread => thread.Join());
             looks.Join();
             Assert.Equal((0, 1, 0), (tooSoon, engine.Overs, engine.Pools.Count));
-            Assert.All(engine.Made, pool => Assert.Equal((1, 0), (pool.Closed, pool.ClosedUnder)));
+            Assert.All(engine.Made, pool => Assert.Equal((1, 0, 0), (pool.Closed, pool.ClosedUnder, pool.ClosedLate)));
         }
     }
 

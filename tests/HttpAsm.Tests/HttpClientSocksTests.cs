@@ -53,7 +53,7 @@ public sealed class HttpClientSocksTests
 
     /// <summary>
     /// A server is reached through each version, in the clear and over TLS: the proxy hears its name where the version can say one, and its address where that is what the URL names, or, for SOCKS 4, what the name resolves to here; its port; and the
-    /// user. A later request goes through the same tunnel; a synchronous one does as well.
+    /// user. A later request goes through the same tunnel; a synchronous one does as well. The program's User-Agent is the server's to hear: a CONNECT repeats it to its proxy, and SOCKS has no place for it.
     /// </summary>
     /// <param name="which">Whose handler.</param>
     /// <param name="scheme">The proxy's scheme.</param>
@@ -68,17 +68,19 @@ public sealed class HttpClientSocksTests
         Platform.RequireLinuxX64();
         CancellationToken ct = TestContext.Current.CancellationToken;
         using var pki = new TlsTestPki(["localhost"], [IPAddress.Loopback, IPAddress.IPv6Loopback]);
-        using TlsOrigin over = ProxyCases.Https(pki);
-        using var clear = new ScriptedUpstream(request => UpstreamReply.Ok($"{request.Method} {request.Target} {request.Header("Host")} "));
+        static UpstreamReply Told(UpstreamRequest request) => UpstreamReply.Ok($"{request.Method} {request.Target} {request.Header("Host")} {request.Header("User-Agent")}");
+        using TlsOrigin over = ProxyCases.Https(pki, Told);
+        using var clear = new ScriptedUpstream(Told);
         int port = secure ? over.Port : clear.Port;
         var heard = new ConcurrentQueue<ProxyHop.SocksHeard>();
         using ScriptedProxy through = Socks(port, heard, user && scheme == "socks5");
         using HttpClient client = ProxyCases.Trusting(which, ProxyCases.At(through, scheme, user ? new NetworkCredential("DOTNET", "424242") : null), pki.Root);
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("tunneled/1");
         string url = $"{(secure ? "https" : "http")}://{host}:{port}/a";
-        Assert.Equal($"GET /a {host}:{port} ", await client.GetStringAsync(url, ct));
+        Assert.Equal($"GET /a {host}:{port} tunneled/1", await client.GetStringAsync(url, ct));
         using var second = new HttpRequestMessage(HttpMethod.Get, url);
         using HttpResponseMessage response = await Task.Run(() => client.Send(second, ct), ct);
-        Assert.Equal($"GET /a {host}:{port} ", await response.Content.ReadAsStringAsync(ct));
+        Assert.Equal($"GET /a {host}:{port} tunneled/1", await response.Content.ReadAsStringAsync(ct));
 
         ProxyHop.SocksHeard asked = Assert.Single(heard);
         bool named = scheme != "socks4" && host == "localhost";

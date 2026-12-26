@@ -776,6 +776,42 @@ public sealed class HttpClientDisposeTests
         run.IsOver(1);
     }
 
+    /// <summary>So does what idles at the very place that requests are under way to, for over HTTP/1.1 a place has a connection for each request that was there at once; and each of theirs behind its own answer, though another one goes on: nothing is kept for a handler that takes no more.</summary>
+    /// <param name="carrier">What carries them.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(DisposedCarrier.DotNetHttp1)]
+    [InlineData(DisposedCarrier.WorkersHttp1)]
+    [InlineData(DisposedCarrier.Blocking)]
+    public async Task ClosesWhatIdlesBesideARequest(DisposedCarrier carrier)
+    {
+        Platform.RequireLinuxX64();
+        TaskCompletionSource goFirst = Signal(), goLast = Signal();
+        int together = 0;
+        using var run = new Run(carrier, request =>
+        {
+            together += request.Target == "/together" ? 1 : 0;              // (under the script's gate)
+            return new StreamPlan(200) { Content = "late"u8.ToArray() };
+        }, request => request.Target switch { "/together" => together == 3, "/first" => goFirst.Task.IsCompleted, _ => goLast.Task.IsCompleted });
+        Assert.Equal(["late", "late", "late"], await Task.WhenAll(Enumerable.Range(0, 3).Select(_ => run.Client.GetStringAsync("/together", Ends))));
+        Task<string> first = run.Client.GetStringAsync("/first", Ends), last = run.Client.GetStringAsync("/last", Ends);
+        List<StreamRequest> asked = run.Asked(5);
+        int firsts = asked.Single(request => request.Target == "/first").Connection, lasts = asked.Single(request => request.Target == "/last").Connection, idle = 6 - firsts - lasts;
+        await Task.Delay(100, Ends);
+        Assert.False(run.Script.IsOver(idle));
+        await run.DisposeHandlerAsync();
+        Until(() => run.Script.IsOver(idle), "a connection of a handler that was disposed idles on beside requests");
+        await Task.Delay(100, Ends);
+        Assert.False(run.Script.IsOver(firsts), "a connection closed under its request");
+        goFirst.SetResult();
+        Assert.Equal("late", await first);
+        Until(() => run.Script.IsOver(firsts), "a connection of a handler that was disposed is kept behind its request");
+        Assert.False(run.Script.IsOver(lasts), "a connection closed under its request");
+        goLast.SetResult();
+        Assert.Equal("late", await last);
+        run.IsOver(3);
+    }
+
     // ------------------------------------------------------------------------------------------------- from where it is called
 
     /// <summary>Credentials that do something before they answer.</summary>

@@ -12336,7 +12336,8 @@ connection's or the request's. What building and proving it added:
   sees the choice in the answer's version and sends later requests to another upstream; a raced member's choice comes and goes -
   HTTP/3 opens behind it, fails, comes back -, so the library does it: the first HTTP/1.1 answer's connection takes
   `HTTPASM_UPSTREAM_ONE_WORKER`'s bit away and gives each worker its share of `max_connections`; HTTP/3 opening, or TLS choosing h2, gives
-  both back. A post reads the two words it always read.
+  both back. A post reads the two words it always read. (C5: where that share is 64 connections or more. With fewer they stay on the one worker, whose
+  limit is the whole one: "C5, a program's limit on its connections".)
 - **One dial finds out for every worker.** When HTTP/3's rest ends, each worker's next request would have dialled; the first one to
   dial begins the rest anew for the others, and its opening ends it.
 - **Another host** that an origin names for its HTTP/3 is looked up by the handler's resolver, on the thread pool, once at a time however
@@ -13956,6 +13957,156 @@ question is whether it ever gave one (`uh2.next_id`).
 
 - An HTTP/1.1 server's `HTTP/1.1 400` reads as the head of a frame of 4,740,180 octets. That is a FRAME_SIZE_ERROR only once a preface came; before it, it is no HTTP/2 at all.
 - The code of a reset may be 0: `HTTPASM_ERROR_STREAM_RESET` by itself is an error, NO_ERROR's.
+
+**C5, a handler forgets the servers that nobody asks for any more** (2026-12-25, branch `c5-h-proxies`: 696e3cc6 and 9a5cb0f9). Until then whatever a handler had reached once it kept until its end: an upstream with its addresses and options, a pool at each worker that had
+carried a request there, TLS's options for the server's name, .NET's own records of all that. A crawler, a gateway, a client whose server's name has another address every minute paid for that twice: in memory, and, for a worker looked for each request's pool along one
+list, in time. .NET's handler looks through its pools every few seconds and lets go of those that nobody used since (`HttpConnectionPoolManager.RemoveStalePools`). Ours does the same now.
+
+| (the lab, epoll, HTTP/1.1, one worker; the best of five rounds of 1,000 requests one after the other, a screening) | .NET's handler | Ours before | Ours now |
+|---|---:|---:|---:|
+| a request, no other server ever reached | 124 us | 135 us | 137 us |
+| behind 1,000, 4,000, 16,000 others | 75, 79, 84 us | 140, 281, 860 us | 123, 118, 115 us |
+| what stays of each server that was reached over http, in octets | 0 | 750 | 0 |
+| over https through a tunnel; over SOCKS 5 | 0 | 1,780; 1,920 | 0; 0 |
+
+- **In the library** (`pools.asm`) a worker's pool lives as long as it has a connection or a request: made for the first request, gone at the end of the turn in which its last connection closed. It is found by its upstream's address in a table that doubles, and what a turn's end and
+  the wait for the next moment look at are the pools that somebody marked: a request that waits, a last connection that closed, a new pool. That an upstream lost its last owner, on whatever thread, marks nothing of a worker's; it is counted, and each worker compares the count at
+  each turn.
+- **`httpasm_upstream_in_use`** says whether a worker has anything of an upstream, or a post is on its way to one. So a program can let go for good: once nobody posts any more and the answer is 0, the upstream goes at `httpasm_upstream_destroy`, and what its options named by
+  pointer goes behind it. Before, nothing said when that was.
+- **In the handler** (`OriginPools`) a place is held by each request there, from before it is sent to its answer's last octet, and by the engine for as long as the handler may send more. Every quarter of `IdleTimeout` - a second at least, half a minute where connections may idle for
+  good: .NET's numbers - the engine looks at all of them. One that no request asked for since the last look, that nobody else holds and that has no connection open goes, and the next request there makes it anew. The kept host addresses are looked through with them, and the timer rests
+  while nothing is left. It holds the engine weakly, as .NET's does: a handler that was forgotten is found by the collector all the same.
+- **That a server chose HTTP/1.1 over h2** is forgotten with its places, the one that asked and the one that its requests went to since: .NET's pool knows it no longer than it lives, either.
+
+*Weighed:*
+
+- **A time stamp in the place of a mark** would have each request read a clock and write what every other one reads. The mark is written once between two looks.
+- **The library telling that an upstream is empty** is a call into .NET for every last connection that closes, on a worker. Asking is one read every few seconds.
+- **A lock around "find it and hold it"** is taken by every request. A count that nobody can raise once it is over (`Shared`) needs none: whoever meets a place at its end makes another one.
+- **A place that goes with its last connection,** without waiting for a look, would be made anew for each request of a program that asks once a minute, TLS's options and all; .NET's second chance is worth its few hundred octets for a minute.
+
+**C5, how a handler ends** (the same day, the same branch: 9a5cb0f9). Disposing a handler stopped its workers. An answer that was still read broke off (`HttpIOException`, `ResponseEnded`), and the disposal took five seconds, over HTTP/3 ten, for that long a stop lets what is under way go on.
+.NET's own tests found it (`Http1MultiChunkResponseStreamConformanceTests`: they dispose the client, and then read). `IHttpClientFactory` makes it matter: it disposes a handler when the last client over it is garbage, while a program may hold the stream of an answer and nothing else. Now .NET's rule is
+ours. A disposal refuses new requests, closes what idles and returns at once; and whatever was begun goes on for as long as it takes: a send that waits for its answer, an upload, an answer that is read, both at once, and what one sending leads to - a challenge answered, a
+conversation of NTLM's, a proxy that asks who is there, a redirect's next hop, a request that is sent again, HTTP/3 given up for TCP.
+
+- **Who holds what.** A request holds its place, a place holds the engine. The disposal gives back the engine's own hold on each place, and on itself. Whoever lets go last ends the engine. So nothing that belongs to a request asks whether the handler was disposed before it calls the library:
+  the server is there as long as anybody can call it. Whoever has no place yet, or may need another one, holds the engine itself: a request whose server's name is looked up, one that asks a proxy of the program's own, and the redirects' and the credentials' stages between two sendings.
+- **What a hold costs** is two interlocked operations, and a request has one, as before: until then each post was counted at the engine, for its disposal to wait for, on one line that every thread wrote. Now each place has a line of its own. That can hardly be counted: 15,404 of the client's own instructions a request, for
+  15,191 before, with 32 in flight; 16,587 for 17,050 one after the other; 16,426 for 16,378 with four threads at once (.NET's handler: 17,438, 20,189 and 17,724; `benchmarks/results/2026-12-25-1731-httpclient.md`).
+- **Where the end comes about.** A stop joins the workers, so it must not run on one: whoever lets go last hands it to .NET's pool. But with nothing under way that is the disposal, and there it runs at once: when it returns, no thread and no descriptor of the handler's is left. (What it may wait
+  for there since c8c6bfa4, five seconds at the most, is a content whose answer came first and
+  which its server has not taken yet: "C5, the wire read again".)
+- **`httpasm_upstream_retire`** closes what idles while the workers go on, which a stop cannot: from then on no connection of that upstream is kept, each one that carries something closes behind that, and requests go on, each over a new one. One call for each place; the last of them wakes the workers
+  for all.
+- **What servers and proxies took of the credentials** is wiped behind the end, and no longer at the disposal: a request that is under way may be challenged again.
+- **What nobody can reach** ends as before (C4h): each request holds its engine, and an answer that nobody reads ends by its finalizer.
+
+*Weighed:*
+
+- **One count for the engine** (the first sketch) is one line that all threads write, and says nothing of a single place. The places' counts answer both questions, and the engine's own is written once for each place that comes and goes.
+- **A stop with a longer grace** has somebody wait, the disposal's caller or a thread, and an answer may last for days.
+- **An idle time of nothing** for the disposed handler's upstreams: a worker reads it when a connection begins to idle, not for those that idle already.
+
+*Where .NET's handler does otherwise,* found by the same tests over both:
+
+- **Over HTTP/2 a request that needs a second sending behind the disposal mostly fails there** ("The server shut down the connection"): the disposed pool gives the new connection to the request that waits for it and shuts it down in the same moment (`HttpConnectionPool.ReturnHttp2Connection`). Over
+  HTTP/1.1 the same request goes on. Ours goes on over every version.
+- **A place that is reached first behind the disposal,** by a redirect say, gets a pool there that nobody disposes, and its connection idles until its server closes it. Ours goes with its last request.
+
+*Its proof:* `UpstreamPoolTests` for the library: an upstream whose last connection ends in each of five ways, as many upstreams on one worker as its table has slots and many times as many, `httpasm_upstream_retire` over each version of HTTP, with a stream open and without, and beside a connection that
+waits for a conversation's next message. `OriginPoolsTests`, the holds and the looks by themselves, and four times everything at once. `HttpClientForgettingTests`, over both engines and every way to a server, through a proxy too: requests that race with the looks, a handler that ends while it looks, and what stays of a place
+that was forgotten. `HttpClientDisposeTests` and `HttpClientDisposeEndTests`, beside .NET's handler over HTTP/1.1, /2 and /3: each thing that can be under way when the disposal comes, up to a race between HTTP/3 and TCP; the call from inside a request's own code; and threads, descriptors, memory and secrets behind the end.
+`HttpClientFactoryTests.ReadsOnBehindTheHandlersLifetime` is the factory's case. `tests/fuzz/pools.c` does to upstreams by the dozen what a handler does to its places, in any order that an input says and from inside the library's own calls: 1,524,880 orders so far. One find, within its first two
+minutes: behind a limit that was reached a request that waited took the place of a connection that had *failed* only at the pool's next tick, up to a quarter of a second later; it goes at once now, as behind an answer. .NET's own `Http1*ResponseStreamConformanceTests` (`tests/dotnet-suite`), some
+500 cases that dispose their client before they read, pass but for three departures that have
+nothing to do with it. The mutants: 64 of the handler's 65 are caught, and 54 of the library's 57 (`docs/proof/mutation.md`).
+
+**C5, the name server is asked beside the requests** (the same day, the same branch: c7ebcbf7). .NET's handler asks for a server's name where it opens a connection, and at no other time. Ours keeps its connections by the address, and so has to ask by itself whether the name still leads there: once a
+minute (C1). Until this the request that came as the minute ended waited for the answer, 250 ms at the most since r-handler's mend of the same morning (56d46ea4: one lookup for all who ask, and the address of before where the name server fails), for as long as it took before that; a name whose answer has
+another address first each time, as balanced services have it, got a new connection every minute; and one that was taken away failed its requests though the connection to its server stood. The scout of C6 found the first two (`prototypes/c6/names.cs` and `turning.cs` on the branch `c5-scout`), and their programs
+say what is left:
+
+| (the lab, epoll; one run a column, each with .NET's handler beside it) | .NET's | Ours before | Ours at 56d46ea4 | Ours now |
+|---|---:|---:|---:|---:|
+| 50 callers over open connections, the name server answering after 200 ms: the slowest request | 7 to 70 ms | 10,425 ms | 300 ms | 26 ms |
+| the same, and it says nothing | 24 to 84 ms | nobody was answered | 272 ms | 3 ms |
+| one quiet caller, 15 minutes, a name whose answer turns: connections opened | 1 | 15 | 15 | 1 |
+| the name server out for three minutes: requests that failed | 0 | 97 of 107 | 0 of 111 | 0 of 115 |
+
+- **A request goes where connections are open.** It finds the address that the name had, asks the engine whether a connection is open there or on its way (`OriginPools.IsOpen`), and goes. Where the minute is over it gives the address a second more by one exchange, and the one that wins that begins the lookup.
+  What comes is the next request's.
+- **A request that has to connect waits,** for a server may have moved: 1.8 seconds where an address was known before (RFC 8767 5 has a resolver wait as long before it serves what it knew), else `ConnectTimeout`.
+- **An answer that still has the address in use changes nothing** while anybody is connected there, for as long as a connection may live. So `ConnectionLifetime`, by which a program spreads itself over the servers behind one address, does that for those behind one name.
+- **"There is no such name"** ends no connection. Who goes over one goes on and asks once a second; the first request that has to connect fails, as over .NET's.
+- **A request that failed over a connection ends the minute** (4b4e33c8): who has to connect asks first, and nobody else waits. Until then every failure forgot the address, so an answer that no client could read, or a stream that its server reset, had all requests to that name wait for the
+  name server, 1.8 seconds where that was out, though their connections were open; the scout read that in the code. Where nobody could connect everybody waits still: the library dials by itself, and the next dial would go where this one failed.
+- **"Is anything open there?" is two questions.** A request means a connection that it can go over; the resolver means anybody at all. The blocking engine has a request's connection out of its pool just when the lookup ends that this request began, and by the first question its address was let go of.
+
+*Weighed:* **the address of before for everybody, at once** (r-handler's plan) sends a request that has to connect to where the server was; .NET's asks there, and so does this. **Asking where a connection is opened,** as .NET does, is not the handler's to do: the library opens it, on a worker, which can wait for nobody. That is C6's
+(a list of addresses for each upstream, "Every address of a name").
+
+*Its proof:* `HostResolverTests`, by a clock and a name server of the tests' own: one that is slow, that fails, that says nothing, that knows the name no more; `HttpClientPlacesTests`, the same through the handler, beside .NET's and behind each kind of proxy; `HttpClientForgettingTests.LetsGoOfAddressesThatNobodyNeeds` and
+`KnowsTheAddressOfWhatStands`. Of 81 mutants 79 are caught (`docs/proof/mutation.md`).
+
+**C5, a program's limit on its connections** (the same day, the same branch: 933a25d5). `MaxConnectionsPerOrigin` is .NET's `MaxConnectionsPerServer`, and of the 5,784 public C# files that the scout of C6 found to name that one, 1,710 set it to 1. Ours was shared equally among the workers,
+at least one each. So on a machine of 16 CPUs a program that allowed one connection had sixteen; and one that allowed twenty had one for each worker and no request could pass from a worker whose connection was taken to one whose idled: where an event stream, or an answer that nobody reads, held it, a request that
+was handed to that worker waited as long as that. .NET's handler has none wait before the limit is reached.
+
+A connection belongs to a worker, and so does a request once it was handed over. That is what makes both cheap: nothing about either is shared, and nothing moves one that waits. So nothing may wait there:
+
+- **The engine counts HTTP/1.1's requests** (`ConnectionLimit`), as many slots for an origin as the program allows connections. A request has one from before it is posted until its answer has ended; the ones that find none wait in the row, in the order they came. As many requests as slots are as many
+  connections at the most, for a post goes where one idles (`idle.asm`), and the library tells of an idle one before it tells of its answer's end. So every worker may open as many as the limit is, and has its part in the requests.
+- **Whoever leaves a slot posts the next request,** there and then. That is the worker, inside the callback that told of the answer's end: the post finds that worker's own connection idle and goes out with the turn's other sends, where .NET's handler wakes a thread of its pool for it.
+- **A content is not asked for an octet before its request has a slot,** as .NET's handler asks for none before there is a connection: a request given up while it waits can be sent again.
+- **A connection that waits for a conversation's next message** (NTLM, Negotiate) has the slot of the answer it came with, and gives it to the request that names it. That one would wait for ever else, all the slots being with connections like its own. Where nobody names it - the program had its answer, and the
+  server's last word with it - the slot goes behind the worker's unpin, by a request that names the connection in vain and is refused there in its turn (`LeaveBehind`): left at once, it would have the next request dial beside a connection that idles a moment later.
+- **An origin whose server may choose between HTTP/2 and HTTP/1.1** needs no slot for a stream, and nobody knows before its first answer which it will be. Its upstream counts by itself, one worker having the whole limit where that gives each worker fewer than 64 connections (`WorkersEngine.LeastShare`); it stays
+  with that upstream then, whatever its server chose, for the second one, which C3e made for the sake of the spread, would count its connections anew. From 64 each on the second one is made as before, and what the first one opened is closed as soon as its requests are over
+  (`httpasm_upstream_retire`): it would have idled beside the others for a minute.
+- **An upstream that races HTTP/3** spreads its HTTP/1.1 requests over the workers by itself (C4d); it does so from the same number on (`race.asm`, `HA_SPREAD_LEAST`), for any caller of the C ABI.
+- **`Http2ConnectionPerWorker`** needs a connection for each worker: a limit below that leaves the default as it is.
+
+| (the lab, epoll, 8 workers on 8 CPUs; requests a second, and behind them the client's processor time for one in us: medians of five samples of 2 s in which the host rested) | .NET's handler | The engine counts | One worker has them all | A share for each worker, and how many connections that is |
+|---|---:|---:|---:|---:|
+| 128 octets, 256 in flight, a limit of 1 | 9,100 (224) | 11,100 (183) | 10,200 (215) | 77,400 (91), 8 |
+| 4 | 37,800 (140) | 41,100 (103) | 32,500 (92) | 76,700 (93), 8 |
+| 8 | 75,200 (96) | 73,900 (86) | 39,500 (75) | 79,300 (90), 8 |
+| 16 | 126,300 (58) | 120,300 (63) | 37,900 (79) | 123,700 (62), 16 |
+| 32 | 137,200 (52) | 161,800 (46) | 38,000 (78) | 174,500 (42), 32 |
+| 64 | 126,600 (54) | 186,400 (40) | 41,100 (73) | 182,500 (41), 64 |
+| 256 | 134,500 (50) | 186,500 (39) | 46,600 (47) | 200,100 (36), 256 |
+| 64 KiB, 128 in flight, a limit of 1 | 3,800 (468) | 5,000 (417) | 5,100 (403) | 24,200 (272), 8 |
+| 4 | 19,100 (264) | 19,200 (274) | 15,800 (201) | 25,800 (251), 8 |
+| 8 | 31,200 (206) | 24,900 (269) | 16,500 (206) | 24,800 (257), 8 |
+| 16 | 34,900 (185) | 29,700 (230) | 15,600 (231) | 36,100 (188), 16 |
+| 32 | 43,400 (145) | 41,500 (163) | 15,800 (228) | 40,700 (165), 32 |
+| 64 | 36,400 (167) | 36,900 (181) | 10,000 (368) | 37,600 (179), 64 |
+| 256 | 34,700 (178) | 32,500 (209) | 12,500 (285) | 35,200 (193), 256 |
+
+Small answers are as many as with .NET's handler where there is a connection or two for each worker (0.95 and 0.98 of them at limits of 16 and 8), and more on either side: 1.21 times over one connection, 1.47 over 64. Of 64 KiB answers there are 1.32 times as many over one connection, a fifth fewer over 8, and as
+many from 32 on. Beside the shares, which had the same connections at each worker from 8 on and counted nothing, the count costs up to 7 % of the small answers. A program whose limit nobody reaches pays 330 instructions a request for it, 15,689 for 15,362 (.NET's handler 17,188). All of it is in
+`benchmarks/results/2026-12-25-1718-httpclient-limit.md`, the instructions in `2026-12-25-1731-httpclient.md`.
+
+*Weighed:*
+
+- **One worker that has the whole limit** was the first form, built, tested and measured the same day: as exact, a dozen lines, and one thread for all of an origin's requests: some 40,000 small answers a second under any limit, three tenths of .NET's handler's over 16 connections. Over two it is
+  the fastest of all, for what waits there needs no post. It stays where the server chooses, and `httpasm_upstream_options` offers no other way to a caller of the C ABI who does not count.
+- **A few connections on one worker, by the same count** (four or fewer): one thread finds the next answer there while it is at the last; spread, each connection has a worker to itself, which sleeps between two answers and is woken for each. Built and measured on 16 workers: over four connections a small
+  request takes 84 us of the processors' time in the place of 102, and there are 37,600 a second in the place of 41,200; of 64 KiB answers 16,000 in the place of 18,900, and over two connections 8,300 in the place of 10,500, for no less time each. Fewer requests than .NET's handler makes, to spare what a program
+  with so low a limit has: dropped.
+- **A limit counted across the workers in the library,** each taking a connection off one count and giving it back, holds as exactly and leaves the requests where they are, with the same fault: a request waits at a worker that gets no connection while others idle at the next one. It would have to move, and that is
+  a lock on what no lock guards.
+- **Slots for every request, HTTP/2's too,** would be one rule for all. A stream is no connection: the limit would be one on requests, which no program asked for.
+
+*Left open:* where a server chooses, above the number, the requests that came before its choice and those behind it may run at the same time, each upstream within the limit: a burst that comes before a new server's first answer, and another right behind it, can have up to twice as many connections for as long as the
+first burst's answers take. More than 127 connections that idle on one worker are not all told (`idle.asm`), so a program that allows two thousand may see some more than that. And a connection that closes behind its answer closes while the next one opens, as with .NET's handler, which counts one out before it closes
+it.
+
+*Its proof:* `ConnectionLimitTests`, the count by itself; `HttpClientLimitTests`, beside .NET's handler: who waits goes in the order they came, one given up never goes, and answers left, cancelled or broken, contents that fail, heads that nobody can write, a disposal and conversations of NTLM's and Negotiate's lose no
+slot; `HttpClientConnectionsTests`: a server that counts what is open, five ways of coming to HTTP/1.1, limits of 1, 2, 7 and 30 over 1, 4 and 20 workers, and event streams that hold all connections but one, beside 200 requests one after the other and 200 at once. `UpstreamRaceWorkersTests` for the library's part.
+The handler's 70 mutants are caught, and 6 of the library's 7 (`docs/proof/mutation.md`).
 
 **C5, the wire read again** (2026-12-25, branch `c5-r-wire`: f038d4a9, 6338b46c and what follows them). Somebody who had written none of it read the tunnels, the connections that wait for a request, the idle workers, and what
 C5 changed in the two clients, and looked for what no test asked. Each finding is a test that failed before its mend.

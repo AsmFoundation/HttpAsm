@@ -155,6 +155,16 @@ internal sealed class OriginPools : Shared
     /// <summary>How many there are. For the tests: it stops every request for as long as it counts.</summary>
     internal int Count => _pools.Count;
 
+    /// <summary>Whether it is going to look by itself. For the tests: a timer that never rests shows in nothing else but what it costs.</summary>
+    internal bool IsTimed
+    {
+        get
+        {
+            lock (_gate)
+                return _timed;
+        }
+    }
+
     /// <summary>Whether an origin has a pool just now.</summary>
     /// <param name="origin">The origin, as its pool is found by it (<see cref="Origin.Pool"/>).</param>
     /// <returns>True when it has.</returns>

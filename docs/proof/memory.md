@@ -19,7 +19,8 @@ such fault loud.
 ## Use after free and double free
 
 - **glibc's checked allocator.** The tests tagged `Heap=checked` - answers and connections left to a stop,
-  a restart or a destroy, pushes cancelled mid-flight - run a second time on both I/O backends under
+  a restart or a destroy, pushes cancelled mid-flight, requests of the `HttpClient` handler to servers that it
+  forgets meanwhile - run a second time on both I/O backends under
   `libc_malloc_debug.so` with `MALLOC_CHECK_=3` and `MALLOC_PERTURB_`. A double free aborts instead of
   corrupting the heap quietly, and freed memory reads back as `0xA5`, so a use after free shows as wrong
   data or a fault. It was adopted after the plain allocator let a double free pass with the suite green

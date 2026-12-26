@@ -2366,12 +2366,9 @@ up_cancel:
     jnz     .out
     jmp     .next_connection
 .end_connection:
-    mov     r14, [rdi + UPX + upx.pool]
     mov     esi, -ECANCELED
     mov     edx, UF_NONE
     call    up_fail                         ; closed (off the heap), done() hears -ECANCELED
-    mov     rdi, r14
-    call    pool_kick                       ; a request waiting for room takes the closed one's place
     jmp     .out
 .detached:
     mov     rdi, rbx
@@ -4610,7 +4607,7 @@ stream_control:
 ; ends the stream as a cancel does: closed, that read answered with -ECANCELED. A body the close delimits has no
 ; connection to keep (-ECANCELED), and a Content-Length body whose rest - held or not - is more than the drain may
 ; drop is not read for nothing (-EMSGSIZE): both close at once, and a request waiting for room takes the place
-; (pool_kick, as up_cancel does). Else UST_DRAIN: the window becomes the drain's own (up_read no longer moves it), the
+; (up_fail). Else UST_DRAIN: the window becomes the drain's own (up_read no longer moves it), the
 ; connection is read again (a pulled stream pauses between reads, a pushed one may be paused: the set changes to IN,
 ; which arms epoll again after stream_quiet's EPOLLONESHOT), what the input holds is dropped now (stream_drop: the
 ; end when it was the last) and the socket read for the rest - up_read decodes into the input as for a pushed body,
@@ -4657,13 +4654,10 @@ stream_drain:
     call    up_read                         ; the rest, from the socket
     jmp     .out
 .close:
-    mov     r12, [rbx + UPX + upx.pool]
     mov     rdi, rbx
     mov     esi, r13d
     mov     edx, UF_NONE
     call    up_fail                         ; closed; on_body's final status (up_fail_request: stream_finish)
-    mov     rdi, r12
-    call    pool_kick                       ; a request waiting for room takes the closed one's place
 .out:
     pop     r13
     pop     r12
@@ -4709,13 +4703,10 @@ stream_drop:
     mov     eax, 1
     jmp     .out
 .over:
-    mov     r12, [rbx + UPX + upx.pool]
     mov     rdi, rbx
     mov     esi, -EMSGSIZE
     mov     edx, UF_NONE
     call    up_fail                         ; closed; on_body's final status (stream_finish)
-    mov     rdi, r12
-    call    pool_kick                       ; a request waiting for room takes the closed one's place
     mov     eax, 1
 .out:
     pop     r13
@@ -6379,6 +6370,9 @@ drive_client:
 ; ha_uh2_fail's: its requests are its streams and its queue, each judged there.
 ; (C5) A request that named this connection fails with it, and never goes again: -ENOTCONN when nothing of it had left.
 ; (C5) A dial's errno is told with HTTPASM_ERROR_CONNECT.
+; (C5) And a request that waits for room takes the closed one's place at once, as behind an answer. Until 2026-12-25 it waited for the pool's
+; tick, up to a quarter of a second, but where a cancel or a drain had closed the connection: past max_connections, a server that hung up on its
+; requests got four a second for each connection it was allowed (tests/fuzz/pools.c found it).
 ;   In: rdi = conn, esi = the error (-errno or one of HTTPASM_ERROR_RULE's, _TLS_ALERT's or _PROXY's), edx = the kind.
 ;   Clobbers the caller-saved registers. (C5: ha_up_fail to tunnel.asm.)
 ; -----------------------------------------------------------------------------
@@ -6439,6 +6433,8 @@ up_fail:
     mov     r12d, -ENOTCONN
     jmp     .give_up
 .out:
+    mov     rdi, r15
+    call    pool_kick
     pop     r15
     pop     r14
     pop     r13
