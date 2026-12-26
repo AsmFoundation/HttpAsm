@@ -177,6 +177,8 @@ static int zstd_frame_at(const uint8_t *in, size_t n, size_t length, zstd_place 
  *   - it refuses an RLE block of no octets in a single segment of none, whose blocks have none at the most;
  *   - it passes over a compressed block of no octets, as it does over any empty one, though only when it streams (3.1.1.3: such a block has two sections, an octet each at the least). What it finds wrong
  *     behind such a block, a check say, it answers without a word of the octets that the same call had given before;
+ *   - it takes a raw or an RLE block past Block_Maximum_Size (3.1.1.2.4: the smaller of Window_Size and 128 KiB) where it decodes the frame in one go, and refuses it as HttpAsm does when it streams: so what it
+ *     says of the frame streamed (zstd_unsized) decides, here as for any other fault that it finds that way alone;
  *   - it takes an offset past Window_Size (3.1.1.4 does not) as far as its buffer reaches, which takes a frame that is
  *     no single segment and has content before the block that HttpAsm refused. */
 static int zstd_judge(const uint8_t *in, size_t n, coding_end theirs, coding_end ours)
@@ -200,6 +202,8 @@ static int zstd_judge(const uint8_t *in, size_t n, coding_end theirs, coding_end
             return 0;
         return got <= size && size - got < (128 << 10);
     }
+    if (ours.answer == -HTTPASM_ERROR_CODING_DATA && place.holds.answer == ours.answer && place.holds.length <= got)
+        return 1;                           /* (its length may be less: of the call that met the fault it does not say what came before) */
     if (ours.answer == -HTTPASM_ERROR_CODING_DATA && zstd_empty_block(place.in, place.n))
         return theirs.answer < 0 || theirs.length >= ours.length;
     return ours.answer == -HTTPASM_ERROR_CODING_DATA && (theirs.answer < 0 || theirs.length >= ours.length) && got > 0 && place.h.windowSize != size;

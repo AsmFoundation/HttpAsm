@@ -1,0 +1,9 @@
+judge|sh|old-judge.sh|
+z-1|fuzz|600|coding_zstd
+z-2|fuzz|600|coding_zstd
+z-3|fuzz|600|coding_zstd
+z-4|fuzz|600|coding_zstd
+z-5|fuzz|600|coding_zstd
+z-6|fuzz|600|coding_zstd
+z-7|fuzz|600|coding_zstd
+z-8|fuzz|600|coding_zstd
