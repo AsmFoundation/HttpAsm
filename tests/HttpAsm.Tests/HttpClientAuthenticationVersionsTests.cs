@@ -332,6 +332,62 @@ public sealed class HttpClientAuthenticationVersionsTests
         }
     }
 
+    /// <summary>
+    /// A program that allows one connection has that limit too where its server takes the requests over HTTP/1.1 alone. Two are refused over HTTP/2; below, the second one waits, and goes once the first is answered, over the connection of
+    /// that one. And their place comes home behind each, for the next two do the same. (.NET's handler fails such a request, so it says nothing here.)
+    /// </summary>
+    /// <param name="workers">The handler's workers: as many as the limit, or more.</param>
+    /// <param name="withContent">Each request has a content, which is written anew for the second sending; else they are GETs, which take their place elsewhere in the handler.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(1, false)]
+    [InlineData(4, true)]
+    [InlineData(4, false)]
+    public async Task KeepsTheProgramsLimitWhereItGoesLower(int workers, bool withContent)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        using var go = new SemaphoreSlim(0);
+        var below = new ConcurrentQueue<(string Path, string Connection, long Octets)>();
+        int refused = 0;
+        await using Origin origin = await StartAsync(pki.Server, async context =>
+        {
+            if (context.Request.Protocol == "HTTP/2")
+            {
+                Interlocked.Increment(ref refused);
+                context.Features.Get<IHttpResetFeature>()!.Reset(0xD);
+                return;
+            }
+
+            using var content = new MemoryStream();
+            await context.Request.Body.CopyToAsync(content, context.RequestAborted);
+            below.Enqueue((context.Request.Path, context.Connection.Id, content.Length));
+            await go.WaitAsync(context.RequestAborted);
+            await context.Response.WriteAsync("in", context.RequestAborted);
+        });
+        using HttpClient client = SideBySide.Client(SideBySideHandler.Workers, h => h.MaxConnectionsPerServer = 1, options => options.Workers = workers, pki.Root);
+        Task<string> SendAsync(string path) => AskAsync(client, new Uri(origin.Uri, path), "2.0", content: withContent ? new StreamContent(new MemoryStream(new byte[200_000])) : null);
+        const int Rounds = 3;
+        for (int before = 0; before < 2 * Rounds; before += 2)
+        {
+            Task<string> first = SendAsync($"/{before}");
+            await ProxyCases.UntilAsync(() => below.Count == before + 1, "the first of two over HTTP/1.1");
+            Task<string> second = SendAsync($"/{before + 1}");
+            await ProxyCases.UntilAsync(() => Volatile.Read(ref refused) == before + 2, "the second one's refusal over HTTP/2");
+            await Task.Delay(100, Ends);
+            Assert.Equal((before + 1, false, false), (below.Count, first.IsCompleted, second.IsCompleted));
+            go.Release();
+            Assert.Equal("1.1 200 in", await first);
+            await ProxyCases.UntilAsync(() => below.Count == before + 2, "the second of two over HTTP/1.1, once the first was answered");
+            go.Release();
+            Assert.Equal("1.1 200 in", await second);
+        }
+
+        Assert.Equal(Enumerable.Range(0, 2 * Rounds).Select(i => ($"/{i}", withContent ? 200_000L : 0L)), below.Select(request => (request.Path, request.Octets)));
+        Assert.Single(below.Select(request => request.Connection).Distinct());
+    }
+
     /// <summary>The server says so of a request whose content can be read once, and was: nothing of it goes over HTTP/1.1, and the program hears what the server said (13, HTTP_1_1_REQUIRED), by which it may ask that way itself.</summary>
     /// <param name="throws">The content says that it was read; or it writes nothing the second time.</param>
     /// <returns>The test.</returns>

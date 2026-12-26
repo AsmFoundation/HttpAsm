@@ -132,10 +132,23 @@ public sealed class HttpAsmClientOptions
     /// kept for another request (each request asks the server to close, <c>Connection: close</c>);
     /// <see cref="Timeout.InfiniteTimeSpan"/>, or anything past <see cref="int.MaxValue"/> milliseconds (24 days; <see cref="TimeSpan.MaxValue"/> is how programs write "never"): kept until the server closes it or the handler is disposed.
     /// </summary>
-    /// <remarks>A connection the server closed while it idled is found closed before a request is sent on it (the
-    /// request then goes on a new one), so a timeout longer than the server's own keep-alive costs a dial, never a
-    /// request. An HTTP/3 connection idles no longer than QUIC's idle timeout allows, the shorter of the server's and
-    /// ours - which is this option's and a second, 30 seconds at least and ten minutes at most.</remarks>
+    /// <remarks>
+    /// <para>
+    /// (C5) Over HTTP/1.1 a server's own shorter time counts where its answers say one (<c>Keep-Alive: timeout=N</c>), as
+    /// with .NET's handler: from a second before that is over the connection carries no further request, so that none
+    /// meets the server's close. One that says a second or less, or <c>max=0</c>, ends its connection behind that answer.
+    /// HTTP/2 and HTTP/3 have no such field, and there this option counts by itself; an HTTP/3 connection idles no longer
+    /// than QUIC's idle timeout allows either, the shorter of the server's and ours - which is this option's and a second,
+    /// 30 seconds at least and ten minutes at most.
+    /// </para>
+    /// <para>
+    /// A connection that the server closed while it idled is found closed before a request is sent on it, and the request
+    /// goes over another: that costs a dial. Footgun: a server that does not say its time may close just as a request
+    /// comes, and may have acted on it. An idempotent one goes again, unless its content is streamed; any other - a
+    /// POST - fails with <see cref="System.Net.Http.HttpRequestError.ResponseEnded"/>. A timeout below that server's own
+    /// avoids it.
+    /// </para>
+    /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set to a negative span other than
     /// <see cref="Timeout.InfiniteTimeSpan"/>.</exception>
     public TimeSpan IdleTimeout

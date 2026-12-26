@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Http;
@@ -232,7 +233,7 @@ internal static class SideBySide
     /// <summary>Fields as a text, one a line, by name.</summary>
     /// <param name="headers">The collection.</param>
     /// <returns>The text; each value on its own line, in its order.</returns>
-    private static string Fields(System.Net.Http.Headers.HttpHeaders headers) =>
+    internal static string Fields(System.Net.Http.Headers.HttpHeaders headers) =>
         string.Join("\n", headers.NonValidated.OrderBy(field => field.Key, StringComparer.OrdinalIgnoreCase).SelectMany(field => field.Value.Select(value => $"  {field.Key}: {value}")));
 
     /// <summary>Octets as a text: as they are where they are few and printable, else their number and their hash.</summary>
@@ -281,6 +282,99 @@ public sealed class HttpClientSideBySideTests
         Assert.Contains("  x-mine: one", run.Server, StringComparison.Ordinal);
         Assert.Contains("  host: 127.0.0.1:PORT", run.Server, StringComparison.Ordinal);
         Assert.StartsWith(answer[..12], run.Program, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// What nobody is to send any more, and servers do: a length, a coding or a trailer over two lines (RFC 9112 5.2), a chunk's size with blanks behind it or zeros before it. The three handlers read the same of each. They agree on where it
+    /// ended, too: its connection carries the next request.
+    /// </summary>
+    /// <param name="fields">The answer's fields behind the one that says over which connection it came, and its content.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("Content-Length:\r\n 2\r\n\r\nok")]
+    [InlineData("Content-Length: 2\r\n\t\r\nX-One: 1\r\n\r\nok")]
+    [InlineData("Transfer-Encoding:\r\n\tchunked\r\n\r\n2\r\nok\r\n0\r\n\r\n")]
+    [InlineData("Transfer-Encoding: chunked\r\n\r\n2  \r\nok\r\n0 \r\n\r\n")]
+    [InlineData("Transfer-Encoding: chunked\r\n\r\n00000002\r\nok\r\n000\r\n\r\n")]
+    [InlineData("Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-Last: a\r\n  b\r\nX-Other:\r\n\tc\r\n\r\n")]
+    public async Task ReadWhatServersFoldAndPadAlike(string fields)
+    {
+        Platform.RequireLinuxX64();
+        SideBySideRun run = await SideBySide.AgreeAsync(request => UpstreamReply.Raw($"HTTP/1.1 200 OK\r\nX-Over: {request.Connection}\r\n{fields}"), async (client, origin) =>
+        {
+            var got = new StringBuilder();
+            for (int i = 0; i < 2; i++)
+            {
+                using HttpResponseMessage response = await client.GetAsync(new Uri(origin, $"/{i}"), TestContext.Current.CancellationToken);
+                got.Append(await SideBySide.DescribeAsync(response)).Append("\nits trailers:\n").Append(SideBySide.Fields(response.TrailingHeaders)).Append('\n');
+            }
+
+            return got.ToString();
+        });
+        Assert.Equal([1, 1], run.Requests.Select(request => request.Connection));
+        Assert.Contains("its content: \"ok\"", run.Program, StringComparison.Ordinal);
+        Assert.Equal(fields.Contains("X-Last", StringComparison.Ordinal), run.Program.Contains("  X-Last: a", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// A server that says how long it keeps an idle connection (Keep-Alive: timeout=N) is believed by all three, less a second: which connection the next request comes over goes by that. What it said last holds behind an answer that says
+    /// nothing of it. A second or none at all ends the connection behind that answer, and so does max=0.
+    /// </summary>
+    /// <param name="said">The field of each answer, one request after the other: "-" is none. One more request comes behind those.</param>
+    /// <param name="idles">How long the program waits before that one, ms.</param>
+    /// <param name="connections">Over which connection each request came.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("timeout=60, max=100", 0, "1 1")]
+    [InlineData("timeout=60", 1_500, "1 1")]
+    [InlineData("timeout=2", 1_500, "1 2")]
+    [InlineData("timeout=3|-", 2_500, "1 1 2")]
+    [InlineData("timeout=1", 0, "1 2")]
+    [InlineData("timeout=0", 0, "1 2")]
+    [InlineData("timeout=60, max=0", 0, "1 2")]
+    public async Task BelieveAServersKeepAliveAlike(string said, int idles, string connections)
+    {
+        Platform.RequireLinuxX64();
+        string[] words = said.Split('|');
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            string became = "";
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                SideBySideRun run = await SideBySide.RunAsync(which, () => request =>
+                {
+                    int number = int.Parse(request.Target.AsSpan(1), CultureInfo.InvariantCulture);
+                    return UpstreamReply.Ok("ok", number == words.Length || words[number] == "-" ? "" : $"Keep-Alive: {words[number]}");
+                }, async (client, origin) =>
+                {
+                    double most = 0;
+                    long answered = Stopwatch.GetTimestamp();
+                    for (int i = 0; i <= words.Length; i++)
+                    {
+                        if (i == words.Length)
+                        {
+                            await Task.Delay(idles, TestContext.Current.CancellationToken);
+                        }
+                        else
+                        {
+                            most = Math.Max(most, Stopwatch.GetElapsedTime(answered).TotalMilliseconds);
+                        }
+
+                        Assert.Equal("ok", await client.GetStringAsync(new Uri(origin, $"/{i}"), TestContext.Current.CancellationToken));
+                        answered = Stopwatch.GetTimestamp();
+                    }
+
+                    return most < 1_000 ? "in time" : "late";
+                });
+                became = $"{string.Join(' ', run.Requests.Select(request => request.Connection))}, {run.Program}";
+                if (run.Program != "late")
+                {
+                    break;                                                  // (else the machine stood still for a second between two requests that were to follow each other: once more)
+                }
+            }
+
+            Assert.Equal((which, $"{connections}, in time"), (which, became));
+        }
     }
 
     /// <summary>The server's port reads PORT wherever something names the server, and a number in a content that is the same, or begins as it does, stays what it is.</summary>

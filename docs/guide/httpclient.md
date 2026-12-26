@@ -491,7 +491,9 @@ The handler copies the options when it is built: changing them afterwards change
 - **A connection that the server closed while it idled fails no request.** Its end is seen before anything is sent, and the
   request takes the next connection, a POST too. A server that closes just as the request comes is another matter: it may
   have acted on it, so an idempotent request (not a streamed upload) goes again and any other fails with `ResponseEnded`.
-  An `IdleTimeout` below the server's own avoids that moment.
+  Over HTTP/1.1 a server may say how long it keeps an idle connection (`Keep-Alive: timeout=N`); the handler then leaves that
+  connection a second sooner, whatever `IdleTimeout` says, as .NET's does. For a server that does not say it, an `IdleTimeout`
+  below its own avoids that moment.
 - **`IdleTimeout` or `ConnectionLifetime` at zero** reuses nothing: every request asks the server to close. `Timeout.InfiniteTimeSpan`
   sets either no end, and so does anything past 24 days, `TimeSpan.MaxValue` say. The two windows of the pings read them alike.
 - **`MaxConnectionsPerOrigin` counts the connections of all workers together.** Requests over HTTP/1.1 that come past it wait, and go

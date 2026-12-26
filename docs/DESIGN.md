@@ -14109,7 +14109,7 @@ it.
 
 *Its proof:* `ConnectionLimitTests`, the count by itself; `HttpClientLimitTests`, beside .NET's handler: who waits goes in the order they came, one given up never goes, and answers left, cancelled or broken, contents that fail, heads that nobody can write, a disposal and conversations of NTLM's and Negotiate's lose no
 slot; `HttpClientConnectionsTests`: a server that counts what is open, five ways of coming to HTTP/1.1, limits of 1, 2, 7 and 30 over 1, 4 and 20 workers, and event streams that hold all connections but one, beside 200 requests one after the other and 200 at once. `UpstreamRaceWorkersTests` for the library's part.
-The handler's 70 mutants are caught, and 6 of the library's 7 (`docs/proof/mutation.md`).
+`HttpClientAuthenticationVersionsTests.KeepsTheProgramsLimitWhereItGoesLower`: a request that its server takes over HTTP/1.1 alone, and says so over HTTP/2, has its place there and leaves it. The handler's 72 mutants are caught, and 6 of the library's 7 (`docs/proof/mutation.md`).
 
 **C5, the wire read again** (2026-12-25, branch `c5-r-wire`: f038d4a9, 6338b46c and what follows them). Somebody who had written none of it read the tunnels, the connections that wait for a request, the idle workers, and what
 C5 changed in the two clients, and looked for what no test asked. Each finding is a test that failed before its mend.
