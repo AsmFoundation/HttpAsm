@@ -116,7 +116,9 @@ public sealed unsafe class UpstreamSchedulingTests
             loops.Holds(Batch, TimeSpan.FromMilliseconds(300), "a CPU of its own again");
             using (loops.Busy())
             {
-                Assert.InRange(loops.Rest(), 0.7, 1.5);
+                // A second. Or that and the two behind it, where the try between them, some milliseconds long, passed while this thread waited for a CPU; a rest that had stayed as long as it was would be four.
+                double rest = loops.Rest();
+                Assert.True(rest is (> 0.7 and < 1.5) or (> 2.7 and < 3.5), $"it rested for {rest.ToString("F2", CultureInfo.InvariantCulture)} s");
             }
         }
         finally

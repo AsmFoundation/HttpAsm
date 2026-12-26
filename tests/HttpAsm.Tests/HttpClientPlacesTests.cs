@@ -375,8 +375,10 @@ public sealed class HttpClientPlacesTests
             byte[] address = Encoding.ASCII.GetBytes(((IPEndPoint)socket.LocalEndPoint!).Address.ToString());
             while (RawUpstream.TryReadHead(socket, out string head, out List<byte> _rest))
             {
-                socket.Send([.. "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n"u8, .. address]);
-                if (head.Contains("Connection: close", StringComparison.OrdinalIgnoreCase))
+                // (It says in its answer that it closes: .NET's handler goes by that alone, whatever its request asked for, and its next request met the close itself, once in twenty runs of all tests.)
+                bool closes = head.Contains("Connection: close", StringComparison.OrdinalIgnoreCase);
+                socket.Send([.. "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n"u8, .. closes ? "Connection: close\r\n\r\n"u8 : "\r\n"u8, .. address]);
+                if (closes)
                 {
                     break;
                 }

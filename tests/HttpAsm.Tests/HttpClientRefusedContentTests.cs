@@ -397,7 +397,12 @@ public sealed class HttpClientRefusedContentTests
             using var request = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{origin.Port}/") { Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionExact, Content = content };
             if (code is { } hears)
             {
-                await IsToldAsync(client.SendAsync(request, Ends), hears, $"{which}: {how}");
+                // (.NET's handler cancels the content's next write as the reset comes, and tells the program of whichever of the two it sees first: of the reset, but for once in twenty runs of all tests.)
+                Task<HttpResponseMessage> sending = client.SendAsync(request, Ends);
+                if (which != SideBySideHandler.DotNet || await Record.ExceptionAsync(() => sending) is not TaskCanceledException)
+                {
+                    await IsToldAsync(sending, hears, $"{which}: {how}");
+                }
             }
             else
             {
