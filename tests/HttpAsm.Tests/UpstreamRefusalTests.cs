@@ -29,10 +29,19 @@ public sealed class UpstreamRefusalTests
         /// <summary>Answers it, with the connection's number and the path.</summary>
         Answers,
 
+        /// <summary>The same 400 ms later: until then its connection has something to do.</summary>
+        AnswersLate,
+
         /// <summary>Says that it did not process it, of this stream alone.</summary>
         Refuses,
 
-        /// <summary>The same, and 20 ms later that it takes nothing more on this connection.</summary>
+        /// <summary>Says nothing yet: that it did not process it comes right behind the next <see cref="RefusesAll"/> on that connection.</summary>
+        Waits,
+
+        /// <summary>Refuses it, and then whatever waits for that.</summary>
+        RefusesAll,
+
+        /// <summary>Refuses it, and says 20 ms later that it takes nothing more on this connection.</summary>
         RefusesAndLeaves,
 
         /// <summary>Says that it takes nothing more on this connection, this request included.</summary>
@@ -47,7 +56,10 @@ public sealed class UpstreamRefusalTests
     /// <param name="Body">Its content.</param>
     internal sealed record Came(int Connection, string Path, int Time, double At, string Body);
 
-    /// <summary>A server of either protocol that does with each request what its script says, and knows when each came. HTTP/2 in the clear, HTTP/3 over QUIC on this machine.</summary>
+    /// <summary>
+    /// A server of either protocol that does with each request what its script says, and knows when each came. HTTP/2 in the clear, a thread for each connection; HTTP/3 over QUIC on this machine, all on one thread. So a script that takes its time holds up
+    /// its connection over HTTP/2, and the whole server over HTTP/3.
+    /// </summary>
     internal sealed class Server : IDisposable
     {
         /// <summary>The server's clock.</summary>
@@ -59,6 +71,9 @@ public sealed class UpstreamRefusalTests
         /// <summary>What is done with each.</summary>
         private readonly Func<Came, Does> script;
 
+        /// <summary>The late answers under way.</summary>
+        private readonly ConcurrentQueue<Task> late = new();
+
         /// <summary>The origin over HTTP/2, or null.</summary>
         private readonly RawH2Origin? h2;
 
@@ -67,6 +82,9 @@ public sealed class UpstreamRefusalTests
 
         /// <summary>What an upstream to it over HTTP/3 needs, or null.</summary>
         private readonly H3UpstreamConfig? quic;
+
+        /// <summary>What an HTTP/3 connection owes, by its number: the streams that are answered late, and those that wait to be refused. The origin's thread alone.</summary>
+        private readonly Dictionary<int, (List<ulong> Late, List<ulong> Waiting)> owed = [];
 
         /// <summary>Starts it.</summary>
         /// <param name="quic">Over HTTP/3 rather than HTTP/2.</param>
@@ -120,6 +138,7 @@ public sealed class UpstreamRefusalTests
         /// <summary>Fails the test with what a thread of the server's met, if anything.</summary>
         internal void AssertNoFailures()
         {
+            Task.WaitAll([.. late], TestContext.Current.CancellationToken);
             h2?.AssertNoFailures();
             h3?.AssertNoFailure();
         }
@@ -149,39 +168,59 @@ public sealed class UpstreamRefusalTests
             return script(now);
         }
 
+        /// <summary>Has an answer go 400 ms from now, on a thread of its own.</summary>
+        /// <param name="answer">Sends it.</param>
+        private void Later(Action answer) => late.Enqueue(Task.Run(async () =>
+        {
+            await Task.Delay(400);
+            answer();
+        }));
+
         /// <summary>One connection over HTTP/2, on its thread.</summary>
         /// <param name="peer">The connection.</param>
         /// <param name="number">Its number.</param>
         private void Serve(H2Peer peer, int number)
         {
+            int lateOnes = 0;                                               // (the highest stream that is answered late: a GOAWAY counts it in)
+            var waiting = new List<int>();
             peer.Handshake();
             while (peer.ReadRequest() is { } request)
             {
                 string path = request.Pseudo(":path")!;
+                int stream = request.Stream;
+                byte[] answer = Encoding.Latin1.GetBytes($"{number} {path}");
                 Does does = Judge(number, path, request.Body);
-                if (does == Does.Answers)
+                switch (does)
                 {
-                    peer.Respond(request.Stream, 200, Encoding.Latin1.GetBytes($"{number} {path}"));
-                    continue;
-                }
+                    case Does.Answers:
+                        peer.Respond(stream, 200, answer);
+                        continue;
+                    case Does.AnswersLate:
+                        lateOnes = stream;
+                        Later(() => peer.Respond(stream, 200, answer));
+                        continue;
+                    case Does.Waits:
+                        waiting.Add(stream);
+                        continue;
+                    case Does.Leaves:
+                        break;
+                    default:
+                        foreach (int refused in does == Does.RefusesAll ? [stream, .. waiting] : new[] { stream })
+                        {
+                            peer.SendU32(H2Peer.RstStream, refused, H2Peer.RefusedStream);
+                        }
 
-                if (does is Does.Refuses or Does.RefusesAndLeaves)
-                {
-                    peer.SendU32(H2Peer.RstStream, request.Stream, H2Peer.RefusedStream);
-                }
+                        if (does != Does.RefusesAndLeaves)
+                        {
+                            continue;
+                        }
 
-                if (does == Does.Refuses)
-                {
-                    continue;
-                }
-
-                if (does == Does.RefusesAndLeaves)
-                {
-                    Pause.AtLeast(20);
+                        Pause.AtLeast(20);
+                        break;
                 }
 
                 Left[number] = Now;
-                peer.SendGoAway(0, H2Peer.NoError);
+                peer.SendGoAway(lateOnes, H2Peer.NoError);
                 peer.WaitForClose();
                 return;
             }
@@ -192,31 +231,47 @@ public sealed class UpstreamRefusalTests
         /// <param name="request">The request.</param>
         private void Take(H3Peer peer, H3ScriptRequest request)
         {
-            Does does = Judge(peer.Number, request.Path, request.Body);
-            if (does == Does.Answers)
+            int number = peer.Number;
+            ulong stream = request.Stream;
+            byte[] answer = Encoding.Latin1.GetBytes($"{number} {request.Path}");
+            if (!owed.TryGetValue(number, out (List<ulong> Late, List<ulong> Waiting) mine))
             {
-                peer.Answer(request.Stream, Encoding.Latin1.GetBytes($"{peer.Number} {request.Path}"));
-                return;
+                owed.Add(number, mine = ([], []));
             }
 
-            if (does is Does.Refuses or Does.RefusesAndLeaves)
+            Does does = Judge(number, request.Path, request.Body);
+            switch (does)
             {
-                peer.Connection.ResetStream(request.Stream, H3Codes.RequestRejected);
+                case Does.Answers:
+                    peer.Answer(stream, answer);
+                    return;
+                case Does.AnswersLate:
+                    mine.Late.Add(stream);
+                    Later(() => h3!.Do(p => p.Answer(stream, answer), number));
+                    return;
+                case Does.Waits:
+                    mine.Waiting.Add(stream);
+                    return;
+                case Does.Leaves:
+                    break;
+                default:
+                    foreach (ulong refused in does == Does.RefusesAll ? [stream, .. mine.Waiting] : new[] { stream })
+                    {
+                        peer.Connection.ResetStream(refused, H3Codes.RequestRejected);
+                    }
+
+                    if (does != Does.RefusesAndLeaves)
+                    {
+                        return;
+                    }
+
+                    peer.Flush();
+                    Pause.AtLeast(20);
+                    break;
             }
 
-            if (does == Does.Refuses)
-            {
-                return;
-            }
-
-            if (does == Does.RefusesAndLeaves)
-            {
-                peer.Flush();
-                Pause.AtLeast(20);
-            }
-
-            Left[peer.Number] = Now;
-            peer.Write(peer.Control!.Value, H3Wire.Value(H3.Goaway, 0), fin: false);
+            Left[number] = Now;
+            peer.Write(peer.Control!.Value, H3Wire.Value(H3.Goaway, mine.Late.Count == 0 ? 0 : mine.Late.Max() + 4), fin: false);
         }
     }
 
@@ -273,20 +328,49 @@ public sealed class UpstreamRefusalTests
     }
 
     /// <summary>
-    /// A server says a while after its third refusal that it takes nothing more on this connection: the request, which waits to ask it once more, goes over another at once and is answered there. With one connection allowed it goes as soon as the old
-    /// one closed, which carries nothing.
+    /// A server says a while after its third refusal that it takes nothing more on this connection: the request, which waits to ask it once more, goes over another at once and is answered there. It does so whether the old connection carries another
+    /// request yet or closes. With one connection allowed it goes once the old one has closed.
     /// </summary>
     /// <param name="quic">Over HTTP/3.</param>
+    /// <param name="busy">The old connection carries another request, whose answer comes long after that.</param>
     /// <param name="limited">The upstream may have one connection.</param>
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public void GoesElsewhereOnceTheServerLeaves(bool quic, bool limited)
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    public void GoesElsewhereOnceTheServerLeaves(bool quic, bool busy, bool limited)
     {
         Platform.RequireLinuxX64();
-        using var server = new Server(quic, came => came.Time switch { < 3 => Does.Refuses, 3 => Does.RefusesAndLeaves, _ => Does.Answers });
+        using var server = new Server(quic, came => came.Path.StartsWith("/late/", StringComparison.Ordinal) ? Does.AnswersLate : came.Time switch { < 3 => Does.Refuses, 3 => Does.RefusesAndLeaves, _ => Does.Answers });
+        double best = Best(server, busy, limited);
+        Assert.True(best < 100, $"it went {best:F1} ms after the server had left, at the best");     // (its pause had 139 ms to go)
+    }
+
+    /// <summary>
+    /// A server whose third refusal is a GOAWAY that leaves the request out: there is nothing to wait for, and it goes over another connection at once, though the old one carries another request for a while yet.
+    /// </summary>
+    /// <param name="quic">Over HTTP/3.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PausesNotWhereTheServerLeavesItOut(bool quic)
+    {
+        Platform.RequireLinuxX64();
+        using var server = new Server(quic, came => came.Path.StartsWith("/late/", StringComparison.Ordinal) ? Does.AnswersLate : came.Time switch { < 3 => Does.Refuses, 3 => Does.Leaves, _ => Does.Answers });
+        double best = Best(server, busy: true, limited: false);
+        Assert.True(best < 100, $"it went {best:F1} ms after the server had left, at the best");     // (its pause would be 160 ms)
+    }
+
+    /// <summary>Has a request refused three times over a connection that the server leaves then, and answered over the next one, a few rounds.</summary>
+    /// <param name="server">The server, with a script that does so.</param>
+    /// <param name="busy">A request for /late/ is on the connection before it, and answered in the end.</param>
+    /// <param name="limited">The upstream may have one connection.</param>
+    /// <returns>How long after the server had left the old connection the request came over the new one: the best round, ms.</returns>
+    private static double Best(Server server, bool busy, bool limited)
+    {
         using var engine = new H2Engine();
         nint upstream = server.Upstream(limited ? o => o with { MaxConnections = 1 } : null);
         try
@@ -294,16 +378,25 @@ public sealed class UpstreamRefusalTests
             double best = double.MaxValue;
             for (int round = 1; round <= Rounds; round++)
             {
+                H2Call? late = null;
+                if (busy)
+                {
+                    late = engine.Send(upstream, "GET", $"/late/{round}");
+                    server.Await($"/late/{round}", 1);
+                }
+
                 H2Call call = engine.Send(upstream, "POST", $"/{round}", "content"u8.ToArray());
                 call.Wait();
                 Assert.Equal((0, $"{round + 1} /{round}"), (call.Error, call.BodyText));
                 Came[] came = server.Of($"/{round}");
                 Assert.Equal([round, round, round, round + 1], came.Select(c => c.Connection));
                 best = Math.Min(best, came[3].At - server.Left[round]);
+                late?.Wait();
+                Assert.Equal(busy ? $"{round} /late/{round}" : null, late?.BodyText);
             }
 
-            Assert.True(best < 100, $"it went {best:F1} ms after the server had left, at the best");     // (its pause had 139 ms to go)
             server.AssertNoFailures();
+            return best;
         }
         finally
         {
@@ -316,7 +409,7 @@ public sealed class UpstreamRefusalTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void PausesNotWhereItGoesOverAnotherConnection(bool quic)
+    public void TriesFourConnectionsAtOnce(bool quic)
     {
         Platform.RequireLinuxX64();
         using var server = new Server(quic, _ => Does.Leaves);
@@ -331,11 +424,74 @@ public sealed class UpstreamRefusalTests
                 call.Wait();
                 Assert.Equal(Eagain, call.Error);
                 Came[] came = server.Of($"/{round}");
-                Assert.Equal(Enumerable.Range(4 * round + 1, 4), came.Select(c => c.Connection));
+                Assert.Equal(Enumerable.Range((4 * round) + 1, 4), came.Select(c => c.Connection));
                 best = Math.Min(best, came[3].At - came[0].At);
             }
 
             Assert.True(best < Third, $"three connections more took {best:F1} ms at the best");           // (the pauses would be 200)
+            server.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// Nor is there anything to wait for where this side retired the connection: its lifetime is over, a request that came since has another, and what the old one refuses for the third time goes over that at once. The old one carries another request yet.
+    /// </summary>
+    /// <param name="quic">Over HTTP/3.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PausesNotWhereItsConnectionHadItsTime(bool quic)
+    {
+        Platform.RequireLinuxX64();
+        double refused = 0;
+        using var server = new Server(quic, came =>
+        {
+            if (came.Path.StartsWith("/late/", StringComparison.Ordinal))
+            {
+                return Does.AnswersLate;
+            }
+
+            if (!came.Path.StartsWith("/kept/", StringComparison.Ordinal) || came.Time == 4)
+            {
+                return Does.Answers;
+            }
+
+            if (came.Time == 3)
+            {
+                Pause.AtLeast(150);                                         // (meanwhile its connection's lifetime ends, and the next request comes, which has a connection of its own)
+                refused = came.At + 150;
+            }
+
+            return Does.Refuses;
+        });
+        using var engine = new H2Engine();
+        nint upstream = server.Upstream(o => o with { LifetimeMs = 100 });
+        try
+        {
+            double best = double.MaxValue;
+            for (int round = 0; round < Rounds; round++)
+            {
+                H2Call late = engine.Send(upstream, "GET", $"/late/{round}");
+                server.Await($"/late/{round}", 1);
+                H2Call kept = engine.Send(upstream, "GET", $"/kept/{round}");
+                Came third = server.Await($"/kept/{round}", 3);
+                Pause.AtLeast(110);
+                H2Call next = engine.Send(upstream, "GET", $"/next/{round}");
+                next.Wait();
+                kept.Wait();
+                Came fourth = server.Await($"/kept/{round}", 4);
+                Assert.Equal((0, 0), (next.Error, kept.Error));
+                Assert.NotEqual(third.Connection, fourth.Connection);
+                best = Math.Min(best, fourth.At - refused);
+                late.Wait();                                                // (long after that: the next round's requests begin with a new connection)
+                Assert.Equal((0, $"{third.Connection} /late/{round}"), (late.Error, late.BodyText));
+            }
+
+            Assert.True(best < 100, $"it went {best:F1} ms after the refusal at the best");               // (its pause would be 160 ms)
             server.AssertNoFailures();
         }
         finally
@@ -427,7 +583,7 @@ public sealed class UpstreamRefusalTests
     /// Two requests wait in one pool, one of them for less time than the other: it goes when its own time has come, and the other waits on for its own, whichever began to wait first.
     /// </summary>
     /// <param name="quic">Over HTTP/3.</param>
-    /// <param name="longFirst">The one that waits 160 ms was there before the one that waits 40; else it comes to wait when that one has done half of its time.</param>
+    /// <param name="longFirst">The one that waits 160 ms was there before the one that waits 40; else it comes to wait right behind that one, whose word comes first. (Over HTTP/3 the two words leave together, in whichever order QUIC takes them.)</param>
     [Theory]
     [InlineData(false, true)]
     [InlineData(false, false)]
@@ -436,7 +592,7 @@ public sealed class UpstreamRefusalTests
     public void KeepsEachToItsOwnTime(bool quic, bool longFirst)
     {
         Platform.RequireLinuxX64();
-        using var server = new Server(quic, _ => Does.Refuses);
+        using var server = new Server(quic, came => longFirst ? Does.Refuses : (came.Path[1], came.Time) switch { ('l', 3) => Does.Waits, ('s', 2) => Does.RefusesAll, _ => Does.Refuses });
         using var engine = new H2Engine();
         nint upstream = server.Upstream();
         try
@@ -444,74 +600,18 @@ public sealed class UpstreamRefusalTests
             var rounds = new List<double[]>();
             for (int round = 0; round < Rounds; round++)
             {
-                H2Call one = engine.Send(upstream, "GET", $"/one/{round}");
-                server.Await($"/one/{round}", longFirst ? 3 : 2);           // (from here on it waits, for 160 ms or for 40: these go on to 160 at once)
-                Pause.AtLeast(longFirst ? 0 : 20);
-                H2Call two = engine.Send(upstream, "GET", $"/two/{round}");
+                H2Call one = engine.Send(upstream, "GET", $"/long/{round}");
+                server.Await($"/long/{round}", 3);                          // (refused, it waits 160 ms from here on; else once the other one hears its second refusal)
+                H2Call two = engine.Send(upstream, "GET", $"/short/{round}");
                 one.Wait();
                 two.Wait();
-                double[] first = Between(server.Of($"/one/{round}")), second = Between(server.Of($"/two/{round}"));
-                Assert.Equal((Eagain, Eagain, 3, 3), (one.Error, two.Error, first.Length, second.Length));
-                rounds.Add([first[2], second[1], second[2]]);
+                Came[] first = server.Of($"/long/{round}"), second = server.Of($"/short/{round}");
+                Assert.Equal((Eagain, Eagain, 4, 4), (one.Error, two.Error, first.Length, second.Length));
+                rounds.Add([first[3].At - (longFirst ? first[2] : second[1]).At, second[2].At - second[1].At, second[3].At - second[2].At]);
             }
 
             double[] pauses = Middle(rounds);
             Assert.True(pauses is [>= Third, >= Second and < 100, >= Third], $"the first one waited {pauses[0]:F1} ms, the second {pauses[1]:F1} and then {pauses[2]:F1}");
-            server.AssertNoFailures();
-        }
-        finally
-        {
-            Native.UpstreamDestroy(upstream);
-        }
-    }
-
-    /// <summary>
-    /// The same where this side retired the connection: its lifetime is over, and a request that came since has another. A request that the old one refuses for the second time then goes over that at once.
-    /// </summary>
-    /// <param name="quic">Over HTTP/3.</param>
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void PausesNotWhereItsConnectionHadItsTime(bool quic)
-    {
-        Platform.RequireLinuxX64();
-        double refused = 0;
-        using var server = new Server(quic, came =>
-        {
-            if (!came.Path.StartsWith("/kept/", StringComparison.Ordinal) || came.Time == 3)
-            {
-                return Does.Answers;
-            }
-
-            if (came.Time == 2)
-            {
-                Pause.AtLeast(150);                                         // (its connection's lifetime ends, and the next request comes: a connection of its own on another thread, or, over HTTP/3, on this one)
-                refused = came.At + 150;
-            }
-
-            return Does.Refuses;
-        });
-        using var engine = new H2Engine();
-        nint upstream = server.Upstream(o => o with { LifetimeMs = 100 });
-        try
-        {
-            double best = double.MaxValue;
-            for (int round = 0; round < Rounds; round++)
-            {
-                H2Call kept = engine.Send(upstream, "GET", $"/kept/{round}");
-                Came second = server.Await($"/kept/{round}", 2);
-                Pause.AtLeast(110);
-                H2Call next = engine.Send(upstream, "GET", $"/next/{round}");
-                next.Wait();
-                kept.Wait();
-                Came third = server.Await($"/kept/{round}", 3);
-                Assert.Equal((0, 0), (next.Error, kept.Error));
-                Assert.NotEqual(second.Connection, third.Connection);
-                best = Math.Min(best, third.At - refused);
-                Pause.AtLeast(110);                                         // (the next round's requests begin with a new connection)
-            }
-
-            Assert.True(best < Second, $"it went {best:F1} ms after the refusal at the best");
             server.AssertNoFailures();
         }
         finally
@@ -601,5 +701,48 @@ public sealed class UpstreamRefusalTests
         {
             Native.UpstreamDestroy(upstream);
         }
+    }
+
+    /// <summary>The worker sleeps while a request waits there for its time, and once it is over: a moment that is past and still stands in the pool would have it look at that again and again, for as long as the pool lives.</summary>
+    /// <param name="quic">Over HTTP/3.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LeavesItsWorkerAsleep(bool quic)
+    {
+        Platform.RequireLinuxX64();
+        using var server = new Server(quic, came => came.Path == "/first" ? Does.Answers : Does.Refuses);
+        using var engine = new H2Engine();
+        nint upstream = server.Upstream();
+        try
+        {
+            int worker = 0;
+            engine.Send(upstream, "GET", "/first", then: _ => worker = Native.Gettid()).Wait();
+            H2Call call = engine.Send(upstream, "GET", "/");
+            server.Await("/", 3);
+            long before = Ticks(worker);
+            Pause.AtLeast(120);
+            long waiting = Ticks(worker) - before;
+            call.Wait();
+            before = Ticks(worker);
+            Pause.AtLeast(300);
+            long over = Ticks(worker) - before;
+            Assert.True(waiting <= 4 && over <= 5, $"the worker took {waiting}0 of 120 ms while the request waited, and {over}0 of 300 when it was over");
+            server.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>A thread's CPU time so far.</summary>
+    /// <param name="thread">Its kernel ID.</param>
+    /// <returns>User and system time, in hundredths of a second (proc(5): utime and stime, the 12th and 13th words after the name).</returns>
+    private static long Ticks(int thread)
+    {
+        string stat = File.ReadAllText($"/proc/self/task/{thread}/stat");
+        string[] words = stat[(stat.LastIndexOf(')') + 2)..].Split(' ');
+        return long.Parse(words[11], CultureInfo.InvariantCulture) + long.Parse(words[12], CultureInfo.InvariantCulture);
     }
 }

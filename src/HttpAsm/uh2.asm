@@ -4464,6 +4464,7 @@ uh2_goaway:
 ;   HTTP/3 each of those is reset first (H3_REQUEST_CANCELLED): QUIC would go on sending its content. (C5) Under UH2F_LOWER
 ;   none goes again: uh2_goaway says what they hear. Whoever waits to ask this server once more (uh2_unserved) goes over another
 ;   connection now. At the first GOAWAY alone: one that sends them on and on would have all that wait in the pool placed anew each time.
+;   (Mutation testing: that is time alone. And woken before the slot is left, they would wait here for a stream until uh2_requeue sends them on.)
 ;   In: rbx = conn, r12 = its block, eax = the last usend.h2_id the server may have taken (a later call only lowers it).
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------

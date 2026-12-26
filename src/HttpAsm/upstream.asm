@@ -6679,7 +6679,8 @@ pool_kick:
 ; -----------------------------------------------------------------------------
 ; ha_up_pool_tick: (C5) the pool's moment came (ha_pools_turn): whoever waits there is placed again, in order, as by
 ;   pool_kick - but one that its server refused more than once has a moment of its own (ha_uh2_again), and goes on
-;   waiting for that: another's may have come long before it.
+;   waiting for that: another's may have come long before it. (Mutation testing: one whose moment is this very millisecond
+;   may as well wait for the next. The worker looks again at once until then: time alone.)
 ;   In: rdi = pool. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_up_pool_tick:function hidden (ha_up_pool_tick.end - ha_up_pool_tick)
