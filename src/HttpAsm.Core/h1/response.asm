@@ -33,7 +33,7 @@
 ;   5. Otherwise, until the server closes (item 8).
 ; Persistence (RFC 9112 9.3): HTTP/1.1 unless close; HTTP/1.0 only with keep-alive; never when
 ; the body runs until the close. (M5's client, C5) Nor when Keep-Alive says that nothing follows (request.asm, .keep_alive);
-; how long it says that the server waits goes to .idle_seconds.
+; how long it says that the server waits goes to .idle_seconds. Nor behind chunks that a Content-Length came with.
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
@@ -264,6 +264,12 @@ httpasm_h1_parse_response:
     test    eax, HA_SEEN_CHUNKED
     jz      .until_close
     mov     r8d, HTTPASM_RESPONSE_HEAD_CHUNKED
+    ; (M5's client, C5) Beside a Content-Length the chunks count (RFC9112-6.3-2.3), and the connection ends with them: such an answer
+    ; "ought to be handled as an error" (6.3), for somebody on its way here may have gone by the length. What he hands on behind the last
+    ; chunk is the end of this answer to him, and here it would be the next one, to a request that has nothing to do with it: over the
+    ; connection of a proxy, another server's.
+    test    eax, HA_SEEN_CONTENT_LENGTH
+    jnz     .flags_set
     jmp     .persistence
 .no_transfer_encoding:
     test    eax, HA_SEEN_CONTENT_LENGTH

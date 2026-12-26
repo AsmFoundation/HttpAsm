@@ -191,7 +191,13 @@ A program that reads a long answer as a stream (`ResponseHeadersRead`) took two 
 to the reader. A read gets all that is there now. Over TLS such an answer takes 1.2 to 1.6 times less than over .NET's handler, in chunks over TLS 1.1 times less, and in chunks in the clear about as much. In the clear with a Content-Length, and over HTTP/2 and HTTP/3, it was so already.
 
 - **In the C ABI** `httpasm_upstream_read` without `HTTPASM_UPSTREAM_READ_FILL` gathers what one turn of the connection brings, over HTTP/1.1 as over HTTP/2 and HTTP/3. What came before the connection broke is an answer with status 0, and the failure is the next read's.
+- **Over HTTP/2** a server that sends a malformed answer and closes hears of it by a RST_STREAM. The connection used to close with that frame unsent.
 - **Chunks are decoded up to 21 times faster on Intel's processors** (`httpasm_h1_chunked_decode`: chunks of 16 KiB) and by a quarter and more on AMD's, in the server's requests too. A chunk's data was moved to its place by an instruction that is slow there where the two places are near each other. Not released yet.
+
+### Changed: an answer with a length and in chunks is its connection's last (2026-12-26)
+
+Such an answer is read by its chunks, as before. Its connection was used again, by `HttpAsmHandler`, both clients and the reverse proxy; it closes now. Something between the client and the server may have gone by the length, and would hand on what lies behind the last chunk as the answer to
+the next request, which over the connection of an HTTP proxy may be another server's. RFC 9112 (6.3) says that such a message "ought to be handled as an error". `httpasm_h1_parse_response` says it by leaving out `HTTPASM_RESPONSE_HEAD_KEEP_ALIVE`. Not released yet.
 
 ### Fixed: an answer that found no memory left a part of itself in its connection (2026-12-26)
 

@@ -382,6 +382,43 @@ public sealed class HttpClientTunnelAuthenticationTests
         through.AssertNoFailures();
     }
 
+    /// <summary>
+    /// The same of a proxy whose refusal breaks off inside its content, be it the first one or the one behind an answer: nobody is asked about half a refusal, and the dial's end lets go of what the last whole one left.
+    /// </summary>
+    /// <param name="answered">Whether the first refusal comes whole, and the one behind its answer breaks off.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task KeepsNothingOfADialWhoseRefusalBreaksOff(bool answered)
+    {
+        Platform.RequireLinuxX64();
+        using var through = new ScriptedProxy(hop =>
+        {
+            while (hop.ReadHead() is { } head)
+            {
+                bool whole = answered && !head.Contains("\r\nProxy-Authorization: ", StringComparison.OrdinalIgnoreCase);
+                hop.Send($"HTTP/1.1 407 Who?\r\nProxy-Authenticate: Digest realm=\"r\", nonce=\"n\", qop=\"auth\"\r\nContent-Length: {(whole ? "0\r\n\r\n" : "100\r\n\r\nhalf")}");
+                if (!whole)
+                {
+                    return;
+                }
+            }
+        });
+        using var engine = new WorkersEngine(new HttpAsmClientOptions { Workers = 1 });
+        var proxy = new ProxyServer(new Uri($"http://127.0.0.1:{through.Port}"), new NetworkCredential("testusername", "testpassword"));
+        for (int i = 0; i < 5; i++)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, "http://origin.test/");
+            HttpRequestException refused = await Assert.ThrowsAsync<HttpRequestException>(() =>
+                engine.SendAsync(request, new Origin(IPAddress.Loopback, (ushort)through.Port, "origin.test", Way: new ProxyWay(proxy, "origin.test", 80)), null, Ends));
+            Assert.Equal(HttpRequestError.ProxyTunnelError, refused.HttpRequestError);
+        }
+
+        await ProxyCases.UntilAsync(() => proxy.Authentication!.Dials == 0, "every dial let go of");
+        through.AssertNoFailures();
+    }
+
     /// <summary>What a program's credentials throw comes out of the answer, and the dial that follows is none the worse.</summary>
     /// <returns>The test.</returns>
     [Fact]

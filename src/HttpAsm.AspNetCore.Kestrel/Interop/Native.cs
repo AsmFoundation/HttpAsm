@@ -85,8 +85,8 @@ internal struct HttpAsmH1Limits
     public uint MaxTarget;
     /// <summary>Field lines; default 128 (431 beyond).</summary>
     public uint MaxFields;
-    /// <summary>Zero.</summary>
-    public uint Reserved;
+    /// <summary>HTTPASM_H1_JOIN_FOLDS, for whoever reads an answer's trailer section by itself; 0 in a server's options.</summary>
+    public uint Flags;
 }
 
 /// <summary>The server's settings (httpasm_server_options, 136 octets since phase G's two pointers joined after M4 step

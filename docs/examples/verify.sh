@@ -4,7 +4,8 @@
 # block right after a "<!-- file: NAME -->" line) is extracted, built against httpasm.h and a built
 # libhttpasm.so with warnings as errors, run, and driven as its page says - curl over HTTP/1.1, HTTP/2
 # and HTTPS, HttpAsm's own client over HTTP/1.1 and HTTP/3. So a page cannot show a program that does
-# not build or does not answer as the page says.
+# not build or does not answer as the page says. The guide's pages have pieces of C and no programs:
+# those are compiled, each inside a function of guide.c that has what its page says before it.
 #
 # Usage: docs/examples/verify.sh [Release|Debug] [work directory]
 #   the configuration whose library is used (Release by default: src/HttpAsm/bin/<it>/libc/linux-x64);
@@ -70,6 +71,19 @@ else
     cat "$work/hello-asm.build" >&2
     fail "build hello.asm"
 fi
+
+# --- The guide's pieces: every C block of docs/guide (and the one of the CPU tiers' page), numbered in its page's order.
+for page in "$root"/docs/guide/*.md "$root"/docs/architecture/cpu-tiers.md; do
+    awk -v dir="$work" -v name="$(basename "$page" .md)" '
+        inside == 1 { if ($0 == "```") { inside = 0; close(path); next } print > path; next }
+        $0 == "```c" { inside = 1; path = dir "/" name "-" ++number ".inc"; printf "" > path; next }
+    ' "$page" || exit 2
+done
+for piece in "$work"/*.inc; do
+    grep -q "\"$(basename "$piece")\"" "$here/guide.c" || fail "guide: no function of guide.c takes $(basename "$piece")"
+done
+gcc -std=c11 -O2 -Wall -Wextra -Werror -I "$include_c" -I "$work" -c "$here/guide.c" -o "$work/guide.o" 2> "$work/guide.build" \
+    && pass "build the guide's $(ls "$work"/*.inc | wc -l) pieces" || { cat "$work/guide.build" >&2; fail "build the guide's pieces"; }
 
 # --- Running -------------------------------------------------------------------------------------
 # start PROGRAM ARGS...: runs it in the background with its output in a file, waits up to 10 s for

@@ -605,7 +605,7 @@ static void head(int id, int flags, const uint8_t *block, size_t length)
     httpasm_hpack_output output = { .fields = fields, .space = space, .space_size = sizeof space, .max_fields = 16 };
     int status = 0, dated = 0, named_right = 0, typed = 0;
     long declared = -1;
-    char number[8];
+    char number[12];                        // (any int)
     char kind = kind_of(id);
     int64_t r = httpasm_hpack_decode(table, block, length, &output);
     if (r != 0)

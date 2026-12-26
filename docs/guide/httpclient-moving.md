@@ -135,6 +135,7 @@ An answer that two readers could read two ways is refused, for that is how one a
 | A blank between a field's name and its colon | Is passed over | The answer is refused (RFC 9112 5.1) |
 | Lines that end with LF alone | Are read | The answer is refused (RFC 9112 2.2 allows both) |
 | Two `Content-Length` fields that differ | One of them is believed | The answer is refused (RFC 9112 6.3) |
+| `Content-Length` beside `Transfer-Encoding: chunked` | The chunks are the content, and the connection carries the next request | The chunks are the content, and the connection closes behind it: a proxy that went by the length would hand on more, as the next request's answer (RFC 9112 6.3) |
 | A content over HTTP/2 or HTTP/3 of another length than its `Content-Length` says | Is handed over | The answer is refused (RFC 9113 8.1.1, RFC 9114 4.1.2) |
 | A trailer field over HTTP/2 or HTTP/3 that speaks of the connection: `Connection`, `Transfer-Encoding`, `Upgrade` | Is handed over | The answer is refused, as it is for such a field in its head (RFC 9113 8.2.2, RFC 9114 4.2) |
 | More than 128 fields, over HTTP/2 and HTTP/3 more than 255 | Are read | The answer is refused (`ConfigurationLimitExceeded`) |

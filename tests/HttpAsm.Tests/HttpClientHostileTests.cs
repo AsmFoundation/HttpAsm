@@ -285,6 +285,46 @@ public sealed class HttpClientHostileTests : IDisposable
     }
 
     /// <summary>
+    /// An answer that names a length and comes in chunks is one answer to whoever goes by the chunks, and more than one to whoever goes by the length: a proxy that does so hands on, behind the last chunk, what a client would take for the answer to its next
+    /// request - which over a proxy's connection is another server's. So the chunks are the content, and the connection ends with them. (RFC 9112 6.3: such a message "ought to be handled as an error".)
+    /// </summary>
+    /// <param name="which">Whose handler.</param>
+    /// <param name="forward">Whether a proxy stands between, whose connection two servers share.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.Workers, false)]
+    [InlineData(SideBySideHandler.Workers, true)]
+    [InlineData(SideBySideHandler.Blocking, false)]
+    public async Task GivesNobodyTheRestOfAnAnswerFramedTwice(SideBySideHandler which, bool forward)
+    {
+        Platform.RequireLinuxX64();
+        const string Chunks = "3\r\none\r\n0\r\n\r\n";
+        using var server = new ScriptedProxy(hop =>
+        {
+            if (hop.ReadHead() == null)
+            {
+                return;
+            }
+
+            if (hop.Number > 1)
+            {
+                hop.Send("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo");
+                return;
+            }
+
+            hop.Send($"HTTP/1.1 200 OK\r\nContent-Length: {Chunks.Length + Poison.Length}\r\nTransfer-Encoding: chunked\r\n\r\n{Chunks}");
+            if (hop.ReadHead() != null)
+            {
+                hop.Send(Poison);                                               // (the rest of the length, where the next request waits for its answer)
+            }
+        });
+        using HttpClient client = ProxyCases.Client(which, forward ? ProxyCases.At(server) : null, settings: handler => handler.MaxConnectionsPerServer = 1);
+        Assert.Equal("one", await client.GetStringAsync(forward ? "http://evil.test/" : $"http://127.0.0.1:{server.Port}/", Token));
+        Assert.Equal("two", await client.GetStringAsync(forward ? "http://good.test/" : $"http://127.0.0.1:{server.Port}/", Token));
+        Assert.Equal(2, server.Connections);
+    }
+
+    /// <summary>
     /// What a proxy answers to a CONNECT is the proxy's, and nothing of it passes for the word of the server behind it: no cookie of it is kept, its Location leads nowhere, its 401 is told no password of the server's, and its content is nobody's answer.
     /// (curl: CVE-2015-3153, CVE-2026-86414; AsyncHttpClient: CVE-2026-85720. .NET's own handler keeps such cookies, and sends them with the next CONNECT.)
     /// </summary>

@@ -95,8 +95,8 @@ internal struct HttpAsmH1Limits
     public uint MaxTarget;
     /// <summary>Field lines (default 128).</summary>
     public uint MaxFields;
-    /// <summary>Zero.</summary>
-    public uint Reserved;
+    /// <summary>(C5) HTTPASM_H1_JOIN_FOLDS, for whoever reads a trailer section by itself (httpasm_h1_parse_trailers); 0 here: a server's options have no use for it.</summary>
+    public uint Flags;
 }
 
 /// <summary>
@@ -128,8 +128,8 @@ internal unsafe struct HttpAsmResponseHead
     public byte Reserved0;
     /// <summary>HTTPASM_ERROR_* when parsing failed.</summary>
     public ushort Error;
-    /// <summary>Zero.</summary>
-    public ushort Reserved1;
+    /// <summary>(C5) For how many seconds the server keeps the connection idle, by its Keep-Alive field (timeout=N); 0: it does not say. The library's pool closes a second before; the handler does not read it.</summary>
+    public ushort IdleSeconds;
     /// <summary>(C5) A number whose meaning the callback says. An upstream's answer to a request with <see cref="Native.RequestPin"/>: the connection it
     /// came over, pinned, which waits for the request that names it once this answer is whole; 0: none waits. In on_tunnel: the question
     /// whose CONNECT this answers.</summary>
