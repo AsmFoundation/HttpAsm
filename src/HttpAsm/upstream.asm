@@ -3510,7 +3510,7 @@ utls_layer_record:
 ;   plaintext, which it reads from the socket until there is none (utls_layer_recv): so this layer's reader waits for the socket
 ;   only once both are empty. A TLS failure of the layer below is told as a broken connection: it says nothing of this one's server.
 ;   (C5) A reader's turn (upx.reads) ends here, at the socket itself: whatever lies in a layer by then was taken, and no readiness would
-;   ever tell of it.
+;   ever tell of it. And a read that did not fill tin's room emptied the socket: the turn's next one says so by itself (UP_DRY).
 ;   In: rdi = conn (upx.tls set); (C5) utls_layer_fill: rsi = one of its layers. Out: rax = octets read (> 0); 0 at the end of the
 ;   stream;
 ;   -EAGAIN; the socket's -errno. Clobbers rax, rcx, rdx, rsi, rdi, r8-r11 (C5: over a layer, the caller-saved registers). Keeps the
@@ -3526,9 +3526,11 @@ utls_layer_fill:
     jne     .layer
     cmp     dword [rdi + UPX + upx.reads], 0
     je      .uncounted
+    UP_DRY  rdi, .spent
     dec     dword [rdi + UPX + upx.reads]
     jz      .spent                          ; one more than a turn has: as an empty socket
 .uncounted:
+    push    rdi                             ; the conn: its descriptor takes the register
     mov     edi, [rdi + conn.fd]
 .again:
     mov     rsi, [rbx + tlsc.tin]
@@ -3542,9 +3544,13 @@ utls_layer_fill:
     syscall
     cmp     rax, -EINTR
     je      .again
+    pop     rdi
     test    rax, rax
     jle     .out                            ; 0 (the end), -EAGAIN or the socket's -errno
     add     [rbx + tlsc.tin_len], rax
+    cmp     rax, rdx
+    jae     .out
+    mov     dword [rdi + UPX + upx.dry], 1  ; (outside a turn nobody asks for it, and the next one begins with 0)
 .out:
     pop     rbx
     ret
@@ -4151,7 +4157,8 @@ ha_up_linked:
 
 ; -----------------------------------------------------------------------------
 ; up_read: reads the response until the socket is empty, parsing as octets come (up_parse) - (C5) or until it was read
-; HA_UP_READS times: the rest waits for the next turn, as if it came then.
+; HA_UP_READS times: the rest waits for the next turn, as if it came then. A plain read of a streamed answer that got octets by then is
+; answered with them as the turn ends (stream_turn), and a paused connection waits for its socket from there on alone, if it has to.
 ; Whole: up_complete. The end of the stream ends a body delimited by the close; anywhere else it
 ; is the upstream's reset, retried elsewhere when nothing of the answer came and the request may
 ; be repeated (may_repeat). A body's octets keep its window open (response_timer).
@@ -4181,9 +4188,7 @@ up_read:
     test    eax, eax
     jnz     .invalid
 .recv:
-    cmp     qword [rbx + UPX + upx.tls], 0
-    jne     .tls_recv
-    ; (C2) A pulled read waiting on a cleartext body of known length: the socket straight into its buffer.
+    ; (C2) A pulled read waiting on a body of known length: the socket, (C5) or its records, straight into its buffer.
     mov     rcx, [rbx + UPX + upx.send]
     mov     eax, [rcx + usend.stream]
     and     eax, UST_HEAD | UST_PULL | UST_DRAIN
@@ -4191,11 +4196,15 @@ up_read:
     jne     .into_input                     ; (a drain too: no read waits, its octets are dropped from the input)
     mov     rdi, rbx
     call    stream_direct                   ; eax = 2 not direct, 0 waiting, 1 answered or failed
-    cmp     eax, 2
-    jne     .out
+    cmp     eax, 1
+    je      .out
+    jb      .waits
 .into_input:
+    cmp     qword [rbx + UPX + upx.tls], 0
+    jne     .tls_recv
+    UP_DRY  rbx, .turn_ends
     dec     dword [rbx + UPX + upx.reads]   ; (C5: over TLS counted where the records are read: utls_layer_fill)
-    jz      .out
+    jz      .turn_ends
     mov     edi, [rbx + conn.fd]
     mov     rsi, [rbx + conn.rbuf]
     add     rsi, [rbx + conn.rlen]
@@ -4208,6 +4217,9 @@ up_read:
     syscall
     cmp     rax, -EINTR
     je      .recv
+    cmp     rax, rdx                        ; (unsigned: an error is above any room)
+    jae     .received
+    mov     dword [rbx + UPX + upx.dry], 1
     jmp     .received
 .tls_recv:
     ; (M5's client, C1) Over TLS the plaintext comes as a recv would bring it (utls_recv): 0 is
@@ -4221,11 +4233,13 @@ up_read:
     call    utls_recv
 .received:
     cmp     rax, -EAGAIN
-    je      .out
+    je      .turn_ends
     test    rax, rax
     jz      .end_of_stream
     js      .error
     add     [rbx + conn.rlen], rax
+    test    dword [rbx + conn.flags], C_READ_PAUSED
+    jnz     .parse                          ; (C5) a read that came upon them: no window yet, it begins where the connection has to wait
     cmp     dword [rbx + conn.state], US_HEAD
     je      .parse
     cmp     dword [rbx + conn.state], US_EXPECT
@@ -4303,7 +4317,7 @@ up_read:
     cmp     dword [rbx + conn.state], US_HEAD
     je      .unanswered
     cmp     dword [rbx + conn.state], US_EXPECT
-    jne     .fail                           ; (C2: Expect: a held body is no part of an answer either)
+    jne     .broken                         ; (C2: Expect: a held body is no part of an answer either)
 .unanswered:
     cmp     qword [rbx + conn.rlen], 0
     jne     .fail                           ; part of the answer came: it may have been acted on
@@ -4319,10 +4333,30 @@ up_read:
     call    up_fail
     jmp     .out
 .invalid:
+    mov     r13, rax
+.broken:
     mov     rdi, rbx
-    mov     esi, eax
+    mov     esi, r13d
+    call    stream_turn                     ; (C5) behind octets that a plain read holds: it gets them, the next one the failure
+    test    eax, eax
+    jnz     .out
     mov     edx, UF_NONE
-    call    up_fail
+    jmp     .fail
+.turn_ends:
+    ; (C5) Nothing more is there now, or this turn has read enough: a plain read that holds octets is answered with them.
+    mov     rdi, rbx
+    xor     esi, esi
+    call    stream_turn
+    test    eax, eax
+    jnz     .out
+.waits:
+    ; The connection waits for its socket. One that is paused still - a read came upon it (stream_read) and found nothing, or not enough - is not from
+    ; here on. Until 2026-12-26 it was unpaused before anything was read and paused behind the answer, two system calls for each read that found all it
+    ; wanted.
+    test    dword [rbx + conn.flags], C_READ_PAUSED
+    jz      .out
+    mov     rdi, rbx
+    call    stream_unpause
 .out:
     mov     dword [rbx + UPX + upx.reads], 0    ; (a closed connection's memory stays until the batch ends)
     pop     r13
@@ -4620,6 +4654,9 @@ stream_drain:
     push    r13                             ; three pushes: aligned for the calls
     mov     rbx, rdi
     mov     r12, [rbx + UPX + upx.send]
+    mov     r13d, [r12 + usend.broke]
+    test    r13d, r13d
+    jnz     .close                          ; (C5) it failed already, behind what the last read got: so the drain ends
     mov     r13d, -ECANCELED
     cmp     qword [r12 + usend.lent], 0
     jne     .close                          ; a read taken: ended as a cancel ends it
@@ -4754,10 +4791,32 @@ stream_answer:
     pop     rbx
     ret
 
+; stream_turn: (C5) a turn of the connection ends, or what it reads failed (esi): a plain read that got octets in it is answered with them, all that
+; came however many chunks or records it was, for each answer wakes its reader, and the reader's next read the worker. Until 2026-12-26 it was
+; answered after each read of the socket: a long answer in chunks then took two to three times the processor time that .NET's handler takes for
+; it, and one over TLS as much and more (docs/DESIGN.md, "C5, a turn for a read"). A failure waits for the next read (usend.broke), which would have met it: whatever a connection
+; brought before it broke its reader gets, as over HTTP/2 (uh2_end). A fill read has no use for a part.
+;   In: rdi = conn (with a request, streamed or not), esi = 0, or the failure (< 0). Out: eax = 1: answered, and the connection paused; 0: no
+;   such read is there, and nothing was done. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+align 16
+stream_turn:
+    mov     rcx, [rdi + UPX + upx.send]
+    cmp     qword [rcx + usend.lent_filled], 0  ; (0 without a read taken, and for whoever does not stream)
+    je      .none
+    test    dword [rcx + usend.stream], UST_FILL
+    jnz     .none
+    mov     [rcx + usend.broke], esi
+    xor     esi, esi
+    jmp     stream_answer                   ; (a tail call: eax = 1)
+.none:
+    xor     eax, eax
+    ret
+
 ; stream_read: a pulled read arrived (its buffer, room and flags in the record). Octets the input holds - or the answer
-; whole in it - go into it first (stream_pull: a plain read is answered with them, a fill read when they fill it or
-; end the body); what it still wants comes from the socket: a cleartext body of known length straight into its buffer
-; (stream_direct), any other through the input (up_read: decoded first).
+; whole in it - go into it first (stream_pull: it is answered with them where they fill it or end the body); the room it has
+; left comes from the socket: a cleartext body of known length straight into its buffer (stream_direct), any other through
+; the input (up_read: decoded first). (C5) So a plain read is answered with what the input held and what the socket holds by now,
+; and neither changes what the connection waits for unless the read has to wait. A body that failed behind the last read's octets fails here.
 ;   In: rdi = conn. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 align 16
 stream_read:
@@ -4766,6 +4825,9 @@ stream_read:
     push    r13                             ; three pushes: aligned for the calls
     mov     rbx, rdi
     mov     r12, [rbx + UPX + upx.send]
+    mov     esi, [r12 + usend.broke]
+    test    esi, esi
+    jnz     .broke
     test    dword [r12 + usend.stream], UST_WHOLE
     jnz     .held
     mov     rdi, rbx
@@ -4777,7 +4839,7 @@ stream_read:
     xor     esi, esi
     test    dword [r12 + usend.stream], UST_WHOLE
     setnz   sil
-    call    stream_pull                     ; eax = 1 answered (or ended), 0 a fill read wants more
+    call    stream_pull                     ; eax = 1 answered (or ended), 0 it has room for more
     test    eax, eax
     jnz     .out
 .socket:
@@ -4785,13 +4847,17 @@ stream_read:
     call    stream_direct                   ; eax = 1 answered or failed, 0 waiting for the socket, 2 not direct
     cmp     eax, 1
     je      .out
-    mov     r13d, eax
-    mov     rdi, rbx
-    call    stream_unpause                  ; IN, the response's window
-    test    r13d, r13d
-    jz      .out                            ; direct, the socket empty: its octets come with IN
-    mov     rdi, rbx
+    mov     rdi, rbx                        ; (the flags stand)
+    ja      .through
+    call    stream_unpause                  ; direct, the socket empty: its octets come with IN; the response's window, from now
+    jmp     .out
+.through:
     call    up_read                         ; decoded first: the socket through the input
+    jmp     .out
+.broke:
+    mov     rdi, rbx
+    mov     edx, UF_NONE
+    call    up_fail                         ; (up_fail_request: stream_finish - this read gets it)
 .out:
     pop     r13
     pop     r12
@@ -4799,21 +4865,28 @@ stream_read:
     ret
 
 ; stream_direct: a pulled read waits on a body the input holds nothing of (stream_read lets it take what is held
-; first, and up_read reads a pulled stream only while a read waits): a cleartext body of known length is read from the
+; first, and up_read reads a pulled stream only while a read waits): a body of known length is read from the
 ; socket straight into the read's buffer, past what it holds, no more than its room or what the body has left - the
-; caller's buffer the only copy's destination after the kernel's. A plain read is answered with its first octets; a
-; fill read reads on while the socket has octets, answered once full. The body's last octets end it (status 1: the
+; caller's buffer the only copy's destination after the kernel's. (C5) Over TLS so are its records, opened where they lie (utls_recv), and that
+; in a reader's turn alone, whose reads are counted: whoever calls outside one is sent to up_read, which begins it and comes here. In the clear
+; a plain read is answered after one receive, which brings all there is; a fill read, and any over TLS, reads on while there are octets,
+; answered once full. The body's last octets end it (status 1: the
 ; input empty, no stray octet came); a socket with nothing more leaves the read waiting - a fill read short of full
-; with the response's window from now; an end or an error fails the body.
-;   In: rdi = conn. Out: eax = 2 not direct (TLS, another framing), 0 waiting for the socket, 1 answered or failed.
+; with the response's window from now, (C5) but a plain one is answered with what the input had held -; an end or an error fails the
+; body, (C5) behind such octets at the next read (stream_turn).
+; What is left of a record behind the body's end stays in the layer: no request asked for it, and the connection is not used again (utls_idle).
+;   In: rdi = conn. Out: eax = 2 not direct (another framing, TLS outside a turn), 0 waiting for the socket, 1 answered or failed.
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 align 16
 stream_direct:
     mov     eax, 2
-    cmp     qword [rdi + UPX + upx.tls], 0
-    jne     .out                            ; records: opened into the input first
     cmp     dword [rdi + conn.state], US_LENGTH
     jne     .out                            ; chunked or until the close: framing to decode, or no end known
+    cmp     qword [rdi + UPX + upx.tls], 0
+    je      .direct
+    cmp     dword [rdi + UPX + upx.reads], 0
+    je      .out
+.direct:
     push    rbx
     push    r12
     push    r13                             ; three pushes: aligned for the calls
@@ -4826,9 +4899,11 @@ stream_direct:
     mov     rax, [rbx + UPX + upx.body_end] ; (empty input: the octets the body has left)
     cmp     rdx, rax
     cmova   rdx, rax
-    mov     edi, [rbx + conn.fd]
     mov     rsi, [r12 + usend.lent]
     add     rsi, [r12 + usend.lent_filled]
+    cmp     qword [rbx + UPX + upx.tls], 0
+    jne     .record
+    mov     edi, [rbx + conn.fd]
     mov     r10d, MSG_DONTWAIT
     xor     r8d, r8d
     xor     r9d, r9d
@@ -4836,6 +4911,7 @@ stream_direct:
     syscall
     cmp     rax, -EINTR
     je      .recv
+.came:
     cmp     rax, -EAGAIN
     je      .waiting
     test    rax, rax
@@ -4845,16 +4921,22 @@ stream_direct:
     sub     [rbx + UPX + upx.body_end], rax
     cmp     qword [rbx + UPX + upx.body_end], 0
     je      .ended
-    ; What the read wants: its whole room (a fill read), or any octet.
-    mov     eax, 1
-    test    dword [r12 + usend.stream], UST_FILL
-    cmovnz  rax, [r12 + usend.lent_capacity]
+    mov     rax, [r12 + usend.lent_capacity]
     cmp     [r12 + usend.lent_filled], rax
-    jb      .recv                           ; a fill read with room: the socket may hold more
+    jae     .full
+    cmp     qword [rbx + UPX + upx.tls], 0
+    jne     .recv                           ; a record at a time: there may be more of them
+    test    dword [r12 + usend.stream], UST_FILL
+    jnz     .recv                           ; a fill read with room: the socket may hold more
+.full:
     mov     rdi, rbx
     xor     esi, esi
     call    stream_answer
     jmp     .done
+.record:
+    mov     rdi, rbx
+    call    utls_recv                       ; (rsi, rdx) as a receive would answer; 0: the server's close_notify
+    jmp     .came
 .ended:
     mov     qword [rbx + UPX + upx.consumed], 0   ; the message whole and the input empty: nothing stray
     mov     rdi, rbx
@@ -4867,6 +4949,11 @@ stream_direct:
     cmp     qword [r12 + usend.lent_filled], 0
     je      .empty
     mov     rdi, rbx
+    xor     esi, esi
+    call    stream_turn                     ; (C5) a plain one is answered: eax = 1
+    test    eax, eax
+    jnz     .done
+    mov     rdi, rbx
     call    response_timer
 .empty:
     xor     eax, eax
@@ -4874,8 +4961,14 @@ stream_direct:
 .cut:
     mov     rax, -ECONNRESET                ; the end before the body's: the upstream cut it short
 .failed:
+    mov     r13, rax
     mov     rdi, rbx
-    mov     esi, eax
+    mov     esi, r13d
+    call    stream_turn                     ; (C5) behind what the input had held: that is a plain read's answer
+    test    eax, eax
+    jnz     .done
+    mov     rdi, rbx
+    mov     esi, r13d
     mov     edx, UF_NONE
     call    up_fail                         ; (up_fail_request: stream_finish - the read waiting gets it)
     mov     eax, 1
@@ -4888,10 +4981,10 @@ stream_direct:
 
 ; stream_pull: the read taken takes held octets from the input - as many as its buffer has room for past what it holds.
 ; The body's last (the answer whole, and everything held taken) end it: status 1 and the end. Else it is answered once
-; it has what it wants - its whole room (a fill read), any octet (another) - and the connection pauses; short of that
-; it waits for more (0: read on). No read taken: the connection pauses. whole (esi): the parse found the answer whole -
-; kept in the record (UST_WHOLE) for the reads still to come.
-;   In: rdi = conn, esi = whole. Out: eax = 0 read on (a read waits for more), 1 stop.
+; it is full, and the connection pauses; short of that there may be more in this turn (0: read on), (C5) as whose end a plain
+; read is answered with what it got (stream_turn). No read taken: the connection pauses. whole (esi): the parse found the answer
+; whole - kept in the record (UST_WHOLE) for the reads still to come.
+;   In: rdi = conn, esi = whole. Out: eax = 0 read on (the read has room), 1 stop.
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 align 16
 stream_pull:
@@ -4932,10 +5025,7 @@ stream_pull:
     call    stream_answer                   ; whole, and these were the last: status 1, the end
     jmp     .out
 .wants:
-    ; What the read wants: its whole room (a fill read), or any octet.
-    mov     eax, 1
-    test    dword [r12 + usend.stream], UST_FILL
-    cmovnz  rax, [r12 + usend.lent_capacity]
+    mov     rax, [r12 + usend.lent_capacity]
     cmp     [r12 + usend.lent_filled], rax
     jb      .more
     mov     rdi, rbx

@@ -990,10 +990,12 @@ int httpasm_upstream_resume(httpasm_server *server, httpasm_upstream_stream *str
  * came, at least one, or status 1 at the end (with any last octets) or < 0. With HTTPASM_UPSTREAM_READ_FILL the read
  * is answered only once its buffer is full, the body ended (status 1, the octets that came) or it failed: a whole body
  * read into one buffer in one answer - what a caller that buffers the body wants (the read waits for the octets the
- * server has not sent yet, within the response timeout). A cleartext body of known length is read from the socket
- * straight into the buffer; any other is decoded first (chunked framing, TLS records) and copied. (C4h) Over HTTP/2 and HTTP/3
- * a read gets all that came for it in one turn of the connection, many frames or datagrams, and next to an HTTP/2 server its room is
- * what the server may send: lend a large buffer (a long body read in 256 KiB costs a fraction of one read in 16). One read at a time;
+ * server has not sent yet, within the response timeout). A body of known length is read from the socket straight into the
+ * buffer, (C5) or opened into it from its TLS records; a chunked one, and one that ends with the connection, are copied out of the
+ * connection's input. (C4h; over HTTP/1.1 since C5) A read gets all that came for it in one turn of the connection, many chunks, records,
+ * frames or datagrams, and next to an HTTP/2 server its room is what the server may send: lend a large buffer (a long body read in
+ * 256 KiB costs a fraction of one read in 16). What came before the connection failed is such an answer too, with status 0: the
+ * failure is the next read's (a fill read short of full gets the failure alone). One read at a time;
  * between reads nothing is read (nor looked at, as for a pause), so the server's sending waits in TCP for a reader
  * that waits. From any thread. The buffer must stay until on_body returns. Returns 0; -EINVAL (a NULL argument,
  * capacity 0, a flag not known, or a pushed stream); -EBUSY (a read is already on its way); -ECANCELED (its worker

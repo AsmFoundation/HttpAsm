@@ -27,10 +27,8 @@ default rel
 ;   loaded before it is stored and the copy runs forward, so a destination below the source
 ;   never overwrites a source octet still to be read. Below 16 octets: two loads of the size
 ;   class (the second ending at the end), then two stores. 16 to 255: 16-octet steps forward,
-;   the last 16 loaded first and stored last. 256 and up: rep movsb, which is fast for long
-;   copies (ERMSB) and forward. Its start-up cost, tens of cycles, is what the short copies of
-;   small chunks no longer pay.
-;   Clobbers rcx, rdx, rsi, rdi, xmm0, xmm1 and the flags.
+;   the last 16 loaded first and stored last. 256 and up: ch_move_long.
+;   Clobbers rcx, rdx, rsi, rdi, xmm0-xmm8 and the flags.
 ; -----------------------------------------------------------------------------
 %macro CH_MOVE_DOWN 0
     cmp     rax, 256
@@ -77,12 +75,82 @@ default rel
     movdqu  [rdi + rax - 16], xmm0          ; overlaps the last whole step when needed
     jmp     %%done
 %%long:
-    mov     rcx, rax
-    rep     movsb                           ; forward: safe with the destination below
+    call    ch_move_long
 %%done:
 %endmacro
 
 section .text
+
+; -----------------------------------------------------------------------------
+; ch_move_long: CH_MOVE_DOWN's 256 octets and more: four registers a step, forward, the destination aligned. The first register's
+; octets and the last step's are loaded before any store and stored last: a step's stores may lie on both at the source.
+;   Until 2026-12-26 this was a rep movsb. On Intel's processors its long copies are fast only where the two are 64 octets apart or more: nearer
+;   than that they go an octet at a time. And a chunk's data is never far from its place, which is as many octets below it as
+;   there was framing before it in the input: six for the first chunk of 16 KiB, eight more for each one behind it. That move cost a long chunked
+;   answer more there than everything else together (docs/DESIGN.md, "C5, a turn for a read"). AMD's have no such trouble, and there the
+;   rep movsb was faster than steps of 16 octets, not than those of 32.
+;   Two versions, the same octets for every input (HA_CPU_PICK1 at the entry): 16 octets a register, and at v3 32.
+;   In: rdi, rsi, rax as CH_MOVE_DOWN has them, rax >= 256. Clobbers rcx, rdx, xmm0-xmm8 and the flags. Keeps the rest.
+; -----------------------------------------------------------------------------
+align 16
+ch_move_long:
+    HA_CPU_PICK1 HTTPASM_CPU_V3, .v3
+    movdqu  xmm8, [rsi]                     ; the first 16
+    movdqu  xmm4, [rsi + rax - 64]          ; the last 64
+    movdqu  xmm5, [rsi + rax - 48]
+    movdqu  xmm6, [rsi + rax - 32]
+    movdqu  xmm7, [rsi + rax - 16]
+    mov     ecx, edi
+    neg     ecx
+    and     ecx, 15                         ; the destination's first aligned octet: no further than the first 16 reach
+    lea     rdx, [rax - 64]                 ; the steps end where the last 64 begin, or past it
+.step:
+    movdqu  xmm0, [rsi + rcx]
+    movdqu  xmm1, [rsi + rcx + 16]
+    movdqu  xmm2, [rsi + rcx + 32]
+    movdqu  xmm3, [rsi + rcx + 48]
+    movdqa  [rdi + rcx], xmm0
+    movdqa  [rdi + rcx + 16], xmm1
+    movdqa  [rdi + rcx + 32], xmm2
+    movdqa  [rdi + rcx + 48], xmm3
+    add     rcx, 64
+    cmp     rcx, rdx
+    jb      .step
+    movdqu  [rdi + rax - 64], xmm4
+    movdqu  [rdi + rax - 48], xmm5
+    movdqu  [rdi + rax - 32], xmm6
+    movdqu  [rdi + rax - 16], xmm7
+    movdqu  [rdi], xmm8
+    ret
+.v3:
+    vmovdqu ymm8, [rsi]                     ; the first 32
+    vmovdqu ymm4, [rsi + rax - 128]         ; the last 128
+    vmovdqu ymm5, [rsi + rax - 96]
+    vmovdqu ymm6, [rsi + rax - 64]
+    vmovdqu ymm7, [rsi + rax - 32]
+    mov     ecx, edi
+    neg     ecx
+    and     ecx, 31
+    lea     rdx, [rax - 128]
+.v3_step:
+    vmovdqu ymm0, [rsi + rcx]
+    vmovdqu ymm1, [rsi + rcx + 32]
+    vmovdqu ymm2, [rsi + rcx + 64]
+    vmovdqu ymm3, [rsi + rcx + 96]
+    vmovdqa [rdi + rcx], ymm0
+    vmovdqa [rdi + rcx + 32], ymm1
+    vmovdqa [rdi + rcx + 64], ymm2
+    vmovdqa [rdi + rcx + 96], ymm3
+    add     rcx, 128
+    cmp     rcx, rdx
+    jb      .v3_step
+    vmovdqu [rdi + rax - 128], ymm4
+    vmovdqu [rdi + rax - 96], ymm5
+    vmovdqu [rdi + rax - 64], ymm6
+    vmovdqu [rdi + rax - 32], ymm7
+    vmovdqu [rdi], ymm8
+    vzeroupper                              ; the callers' code is SSE's
+    ret
 
 ; -----------------------------------------------------------------------------
 ; ha_h1_head_end: the end of a head (or trailer section): just past its first empty line.
@@ -177,7 +245,7 @@ ha_h1_head_end:
 ;   (state HTTPASM_CHUNKED_TRAILERS): the trailer section starts at in[consumed], for
 ;   httpasm_h1_parse_trailers. state->total counts the data octets of the whole body.
 ;   In: rdi, rsi, rdx, rcx. Keeps rbx, rbp, r12-r15 (and, as any C function may, clobbers the
-;   other general registers and xmm0, xmm1: the data's moves).
+;   other general registers and xmm0-xmm8: the data's moves).
 ;   Two ways through, the same outcome for every input and every split into calls: a whole
 ;   chunk at once from its first octet when it is plain and all here (.size_start: 2.6x faster
 ;   on 16-octet chunks), and otherwise the state machine, octet by octet, which keeps its state
@@ -400,9 +468,9 @@ httpasm_h1_chunked_decode:
     je      .data_in_place                  ; nothing removed yet: the data already sits there
     lea     rsi, [r12 + r15]
     lea     rdi, [r12 + rbp]
-    mov     rdx, rcx
-    rep     movsb                           ; forward, destination below source: overlap-safe
-    mov     rcx, rdx
+    mov     rax, rcx                        ; (at least one: there is an octet here, and one that remains)
+    CH_MOVE_DOWN                            ; rdi, rsi, rax
+    mov     rcx, rax
 .data_in_place:
     add     r15, rcx
     add     rbp, rcx

@@ -759,6 +759,52 @@ public sealed class HttpClientForgettingTests
     }
 
     /// <summary>
+    /// A look takes nobody out of their place who may stay there: whoever asks in the middle of one whether a connection is open hears yes, and a request finds it. (Until 2026-12-26 the blocking engine took every idle connection out to
+    /// look at it, and put it back.)
+    /// </summary>
+    /// <param name="which">The engine.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task LeavesWhoeverMayStayInTheirPlace(HttpAsmClientEngine which)
+    {
+        Platform.RequireLinuxX64();
+        using var server = new ScriptedUpstream(_ => UpstreamReply.Ok("ok"));
+        HttpAsmClientOptions options = new HttpAsmClientOptions { Workers = 1 }.Clone();
+        var names = new HostResolver();
+        using IClientEngine engine = which == HttpAsmClientEngine.Blocking ? new BlockingEngine(options, names) : new WorkersEngine(options, names);
+        var origin = new Origin(IPAddress.Loopback, (ushort)server.Port, $"127.0.0.1:{server.Port}");
+        using (var request = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{server.Port}/"))
+        using (HttpResponseMessage response = await engine.SendAsync(request, origin, null, Ends))
+        {
+            Assert.Equal("ok", await response.Content.ReadAsStringAsync(Ends));
+        }
+
+        await ProxyCases.UntilAsync(() => engine.IsOpen(origin), "the connection back in its place");
+        int nobody = 0;
+        bool over = false;
+        Task<int> asks = Task.Run(() =>
+        {
+            int asked = 0;
+            for (; !Volatile.Read(ref over); asked++)
+            {
+                nobody += engine.IsOpen(origin) ? 0 : 1;
+            }
+
+            return asked;
+        }, Ends);
+        for (int i = 0; i < 20_000; i++)
+        {
+            engine.Pools.Look();
+        }
+
+        Volatile.Write(ref over, true);
+        int times = await asks;
+        Assert.True(nobody == 0, $"nobody was there {nobody} times of {times}");
+    }
+
+    /// <summary>
     /// A place whose server named another host for its HTTP/3 is forgotten though that host's address is still looked up: when it comes there is nobody left to give it to, and a place that came there meanwhile knows nothing of it. And the engine
     /// looks through the handler's addresses as well.
     /// </summary>

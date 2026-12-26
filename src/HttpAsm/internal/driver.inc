@@ -1755,8 +1755,8 @@ struc usend
     .lent:              resq 1  ; (pulled) the read the worker took and answers next: its buffer, or 0 (none
                                 ; taken) - the worker's alone, copied from .read_buffer when it takes the post
     .lent_capacity:     resq 1  ;          its room
-    .lent_filled:       resq 1  ;          the octets already put in it (a fill read fills it over several reads of
-                                ;          the socket; another is answered at its first octets)
+    .lent_filled:       resq 1  ;          the octets already put in it (a fill read fills it over several turns; (C5) any
+                                ;          other is answered as the turn ends that brought its first: stream_turn)
     .stream:            resd 1  ; UST_* bits
     .read_flags:        resd 1  ; httpasm_upstream_read's flags (pulled), a drain's HA_READ_DRAIN (either mode), or a
                                 ; resume's 0: every post's payload, as .read_buffer (the worker turns
@@ -1841,6 +1841,9 @@ struc usend
                                 ; reads), or 0: HTTP/2's, or a stream that left its connection
     .h2_response:       resb httpasm_client_response_size  ; the answer done() gets, built here
     .pin:               resq 1  ; (C5) the pinned connection a post names (httpasm_request.connection): it goes over that one or over none; 0: any
+    .broke:             resd 1  ; (C5) (pulled, HTTP/1.1) what its connection failed with behind octets that a plain read was answered with: the
+                                ; next read's to hear, or a drain's (stream_turn); 0: nothing
+                        resd 1
 endstruc
 ; usend.h2_flags (uh2.asm)
 UH2S_FINAL          equ 1       ; the final head came: DATA and trailers may follow
@@ -2275,7 +2278,8 @@ struc upx
     .tunnel:            resq 1  ; (C5) its way through a proxy, while the dial is on it (struc utunnel: tunnel.asm); 0: open, or none to go
     .pinned:            resq 1  ; (C5) the number under which the answer in hand pinned it, or the one it waits with (US_PINNED); 0: not pinned
     .interim:           resq 1  ; (C5) the octets of the interim (1xx) heads before the answer in hand so far (up_parse's bound)
-    .reads:             resq 1  ; (C5) the reads of its socket that this turn's reader has left, and one more (UP_TURN); 0 outside a reader: nobody counts
+    .reads:             resd 1  ; (C5) the reads of its socket that this turn's reader has left, and one more (UP_TURN); 0 outside a reader: nobody counts
+    .dry:               resd 1  ; (C5) 1: the last of them brought less than it had room for, so the socket was empty then (UP_DRY)
     .idle_seconds:      resd 1  ; (C5) how long its server keeps it idle, by the last of its answers whose Keep-Alive told; 0: none has
     alignb 8
 endstruc
@@ -2290,7 +2294,18 @@ HA_UP_READS         equ 16
 ; UP_TURN: a reader of the connection's octets begins (%1 = a register that holds the conn): its reads are counted from here on. It sets
 ; upx.reads back to 0 when it ends.
 %macro UP_TURN 1
-    mov     dword [%1 + UPX + upx.reads], HA_UP_READS + 1
+    mov     qword [%1 + UPX + upx.reads], HA_UP_READS + 1   ; (and upx.dry: 0)
+%endmacro
+; UP_DRY: in a reader's turn (%1 = a register that holds the conn), before it reads its socket: to %2 where the last read emptied it. Asked once
+; more there and then the socket has nothing, as a rule, and that is a system call for each answer that comes in pieces; what does come meanwhile
+; the next wait tells. A content that ends with the connection is asked for all the same: its end is there already more often than not, and
+; would be another turn's.
+%macro UP_DRY 2
+    cmp     dword [%1 + UPX + upx.dry], 0
+    je      %%ask
+    cmp     dword [%1 + conn.state], US_UNTIL_CLOSE
+    jne     %2
+%%ask:
 %endmacro
 ; An answer whose input passes this moves once into a mapping of its own, which then grows with
 ; mremap: the kernel moves page tables, not octets, so a 64 MiB answer is never copied as it grows

@@ -301,8 +301,9 @@ internal sealed class BodyHold(StreamedBody body)
 
 /// <summary>
 /// (C2: the owner's pick of 2026-12-18, "Read-ahead + filled read") The handler's streamed body, pulled
-/// (HTTPASM_UPSTREAM_STREAM_PULL): each read lends a buffer to the worker (httpasm_upstream_read), which fills it - a
-/// cleartext body of known length straight from the socket, the kernel's copy the only one - and answers in on_body;
+/// (HTTPASM_UPSTREAM_STREAM_PULL): each read lends a buffer to the worker (httpasm_upstream_read), which puts into it all
+/// that a turn of the connection brings - a body of known length straight from the socket, the kernel's copy the only one,
+/// (C5) or opened into it from its TLS records - and answers in on_body;
 /// nothing is read between reads, so a reader that waits leaves the server's sending waiting in TCP and holds no
 /// queue. A read smaller than <see cref="WorkersEngine.AheadSize"/> lends the engine's pinned buffer of that size
 /// instead and is answered from it, as are the reads after it until it is drained - one round trip through the worker

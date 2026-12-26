@@ -1325,16 +1325,16 @@ public sealed class HttpClientRedirectTests
     {
         Platform.RequireLinuxX64();
         var user = new NetworkCredential("u", "p");
-        var cache = new CredentialCache();                          // (the runs' ports differ, so each finds its own entry)
+        CredentialCache? cache = null;                              // (one for each run: a run's server may get the port that the last one's had, and a cache takes a place once)
         SideBySideRun run = await SideBySide.AgreeAsync(request => request.Header("Authorization") is null
                 ? UpstreamReply.Raw("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"\r\nContent-Length: 0\r\n\r\n")
                 : request.Target == "/from" ? Moved(302, "/to") : There(request),
             async (client, origin) =>
             {
-                cache.Add(origin, "Basic", user);
+                cache?.Add(origin, "Basic", user);
                 using HttpResponseMessage response = await client.GetAsync(new Uri(origin, "/from"), Token);
                 return await SideBySide.DescribeAsync(response);
-            }, settings => settings.Credentials = credentials == "CredentialCache" ? cache : user);
+            }, settings => settings.Credentials = credentials == "CredentialCache" ? (cache = new CredentialCache()) : user);
         Assert.Equal(expected, string.Join(" ", run.Requests.Select(request => $"{request.Target} {request.Header("Authorization") ?? "-"}")));
         Assert.StartsWith(credentials == "CredentialCache" ? "HTTP/1.1 200 OK to GET http://127.0.0.1:PORT/to" : "HTTP/1.1 401 Unauthorized to GET http://127.0.0.1:PORT/to", run.Program, StringComparison.Ordinal);
     }

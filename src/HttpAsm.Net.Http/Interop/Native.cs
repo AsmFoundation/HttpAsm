@@ -945,7 +945,8 @@ internal static unsafe partial class Native
                                                      uint flags, nint head, nint onBody, nint context);
 
     /// <summary>(C2) Lends a buffer for a pulled body's next octets: on_body then gets them on the worker, octets this
-    /// buffer - as many as came, at least one, or status 1 at the end, or the failure; with <see cref="ReadFill"/>
+    /// buffer - (C5) all that one turn of the connection brings, at least one, or status 1 at the end, or the failure, which
+    /// comes alone: what the connection brought before it was the read's before; with <see cref="ReadFill"/>
     /// only once it is full, the body ended or it failed. One read at a time; the buffer stays pinned until on_body
     /// returns; never after the final status.</summary>
     /// <param name="server">The server the request was posted to.</param>
