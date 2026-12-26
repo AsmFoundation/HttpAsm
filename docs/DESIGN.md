@@ -14498,4 +14498,8 @@ Four parts were planned. Most of the work was under them: whatever a part met of
 *What that look found beside:* over TCP alone a second server of the same user is not refused on a port. The listeners of both have SO_REUSEPORT, both start, and of 200 connections the two took 109 and 91 on epoll, 98 and 102 on io_uring. With QUIC the second start fails with `-EADDRINUSE`
   (`udp_port_taken`). The guide had promised that for both; it says what happens now, `httpasm.h` too, and `ListenerTests.SharesItsPortWithASecondServerOverTcpAlone` holds it. Whether TCP is to refuse as well is the owner's to decide.
 
+*A mark that ran by luck.* The coverage gate failed on the first push of these, for one edge that none of them had touched: in `utls_layer_flush`, the lower of two TLS layers, the proxy's, has no room for what the origin's has sealed, and the socket takes nothing either. The rounds before had run it in three processes and in two, whenever a socket
+  happened to be full at the right moment. `HttpsSendTests.AnswersPingsBehindTheRecordsOfTwoLayers` makes it so: an HTTPS proxy stops reading until the client's socket is full with an upload, and forty PINGs of the origin's come then, whose answers must wait for both. By the marks of three rounds, it was the only one of all that the gate asks for
+  whose count moved with the timing. Lesson: count how many processes run each mark before a gate is trusted; what one of them ran by chance today may be missing tomorrow.
+
 *Left, for C6 and on the owner's word:* what the records above name under "Left"; the questions for the owner are written down as pages. Next: C6, parity.

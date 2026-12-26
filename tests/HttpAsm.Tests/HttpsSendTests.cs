@@ -553,6 +553,122 @@ public sealed class HttpsSendTests
     }
 
     /// <summary>
+    /// An origin's PINGs under two layers, while the proxy reads nothing. Their answers are sealed in the origin's layer, but the proxy's has a buffer full of the content's records, and its socket takes none of them. So they wait, and come
+    /// behind those records, every one of them and in the order in which they were asked for.
+    /// </summary>
+    /// <remarks>Forty in one write: what answers them is longer than what four whole records leave of the lower layer's buffer (seal.asm's SEAL_ROOM), so that this layer says that it has no room just as its socket has none. No test had made
+    /// that sure, and in one round of CI none did it (52003721999, 2026-12-26).</remarks>
+    [Fact]
+    public unsafe void AnswersPingsBehindTheRecordsOfTwoLayers()
+    {
+        Platform.RequireLinuxX64();
+        const int Pings = 40;
+        byte[] content = UpstreamH2Tests.Pattern(8 << 20);                  // (more than the client's socket and the proxy's hold: 4 MiB and some KiB)
+        string? came = null;
+        long[] acknowledged = [];
+        using var begun = new ManualResetEventSlim();
+        using var full = new ManualResetEventSlim();
+        using var server = new EngineTlsServer(() => UpstreamH2TlsTests.Engine("h2"), peer =>
+        {
+            Assert.True(peer.Handshake());
+            byte[] window = [1, 0, 0, 0];
+            peer.Write([.. H2Peer.Frame(H2Peer.Settings, 0, 0, [0, InitialWindow, .. window]), .. H2Peer.Frame(H2Peer.WindowUpdate, 0, 0, window)]);
+            Assert.True(peer.Pump(p => p.Plain.Count > 500_000), "the content did not begin");
+            begun.Set();
+            Assert.True(peer.Pump(_ => full.IsSet, 30_000), "the client's socket was never full");
+            peer.Write([.. Enumerable.Range(0, Pings).SelectMany(i => H2Peer.Frame(H2Peer.Ping, 0, 0, BitConverter.GetBytes((long)i)))]);
+            came = UpstreamH2Tests.Digest(ContentOf(peer));
+            _ = peer.Pump(p => Acknowledged(p).Length == Pings, 5_000);
+            acknowledged = Acknowledged(peer);
+            peer.Write([.. H2Peer.Frame(H2Peer.Headers, H2Peer.EndStream | H2Peer.EndHeaders, 1, [0x88])]);     // (:status 200)
+            peer.WaitForEnd();
+        });
+        using var proxy = new EngineTlsServer(() => UpstreamH2TlsTests.Engine("http/1.1"), peer =>
+        {
+            Assert.True(peer.Handshake());
+            _ = peer.ReadRequest();
+            peer.Write("HTTP/1.1 200 Connection established\r\n\r\n");
+            using var origin = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            origin.Connect(IPAddress.Loopback, server.Port);
+            Relay(peer, origin, () => begun.IsSet);
+            int client = OwnSocket.To(((IPEndPoint)peer.Socket.LocalEndPoint!).Port, ((IPEndPoint)peer.Socket.RemoteEndPoint!).Port);
+            Assert.True(SpinWait.SpinUntil(() => OwnSocket.IsFull(client), 20_000), "the client's socket was never full");
+            full.Set();
+            byte[] pings = new byte[4_096];
+            peer.Write(pings.AsSpan(0, origin.Receive(pings)));             // for a client that can say nothing just now
+            OwnSocket.AwaitRead(peer.Socket);
+            Pause.AtLeast(50);                                              // (it has read them, and answers)
+            Relay(peer, origin, () => peer.Ended);
+        }, receiveBuffer: 8_192);
+        using var inside = new HttpsClientConfig(["h2"]);
+        using var around = new HttpsClientConfig(["http/1.1"]);
+        using (var upstream = new TunnelUpstream { Proxies = [proxy.Port], Member = UpstreamAbi.MemberTls | UpstreamAbi.MemberH2c, OriginTls = inside, ProxyTls = around }.Open())
+        using (var engine = new H2Engine())
+        {
+            H2Call call = engine.Send(upstream.Pointer, "POST", "/", content, borrowed: true);
+            call.Wait(60_000);
+            Assert.Equal((0, 200), (call.Error, call.Status));
+        }
+
+        proxy.Dispose();
+        server.Dispose();
+        Assert.Empty(proxy.Errors);
+        Assert.Empty(server.Errors);
+        Assert.Equal(UpstreamH2Tests.Digest(content), came);
+        Assert.Equal(Enumerable.Range(0, Pings).Select(i => (long)i), acknowledged);
+    }
+
+    /// <summary>A proxy's part in a tunnel: what its client says goes to the origin, and what the origin says comes back.</summary>
+    /// <param name="peer">The client's connection, its CONNECT answered.</param>
+    /// <param name="origin">The origin's.</param>
+    /// <param name="until">When it is enough: asked before each look at the two.</param>
+    /// <exception cref="SocketException">Either connection broke off.</exception>
+    private static void Relay(EngineTlsPeer peer, Socket origin, Func<bool> until)
+    {
+        byte[] back = new byte[1 << 16];
+        while (!until())
+        {
+            _ = peer.Pump(p => p.Plain.Count > 0, 2);
+            if (peer.Plain.Count > 0)
+            {
+                origin.Send(CollectionsMarshal.AsSpan(peer.Plain));
+                peer.Plain.Clear();
+            }
+
+            while (origin.Poll(0, SelectMode.SelectRead) && origin.Receive(back) is var octets and > 0)
+            {
+                peer.Write(back.AsSpan(0, octets));
+            }
+        }
+    }
+
+    /// <summary>The PINGs that a client has acknowledged so far, by the number each carries.</summary>
+    /// <param name="peer">Its HTTP/2 connection, from the preface on.</param>
+    /// <returns>The numbers, in the order in which they came.</returns>
+    private static long[] Acknowledged(EngineTlsPeer peer)
+    {
+        var numbers = new List<long>();
+        ReadOnlySpan<byte> plain = CollectionsMarshal.AsSpan(peer.Plain);
+        for (int at = 24; plain.Length - at >= 9;)                          // (behind the preface)
+        {
+            int length = plain[at] << 16 | plain[at + 1] << 8 | plain[at + 2];
+            if (plain.Length - at < 9 + length)
+            {
+                break;
+            }
+
+            if (plain[at + 3] == H2Peer.Ping && (plain[at + 4] & H2Peer.Ack) != 0)
+            {
+                numbers.Add(BitConverter.ToInt64(plain[(at + 9)..]));
+            }
+
+            at += 9 + length;
+        }
+
+        return [.. numbers];
+    }
+
+    /// <summary>
     /// A content whose answer came first, through a proxy that speaks TLS itself: as the client's worker stops, the end of it lies in a record of the lower layer, the proxy's, and nowhere above. The stop waits for that too, and the origin gets
     /// the content whole.
     /// </summary>
