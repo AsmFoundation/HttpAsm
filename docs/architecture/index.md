@@ -4,7 +4,7 @@ HttpAsm is three layers: a protocol core that does no I/O, drivers that feed it 
 surfaces programs call it through. Every surface binds to one C ABI.
 
 ```text
- Surfaces    the C ABI (httpasm.h) · NASM (httpasm.inc) · .NET (an ASP.NET Core server)
+ Surfaces    the C ABI (httpasm.h) · NASM (httpasm.inc) · .NET (an HttpClient handler, an ASP.NET Core server)
                  all bind to the one C ABI of libhttpasm.so
  Drivers     our per-core loops (epoll; io_uring on request)
              or none (the core called directly: tests, hosts that own their sockets)
@@ -17,7 +17,8 @@ surfaces programs call it through. Every surface binds to one C ABI.
 
 ## The core
 
-`src/HttpAsm.Core` is a freestanding project: the build itself forbids C library calls in it. Its state
+`src/HttpAsm.Core` is a freestanding project, which can refer to no C library code. A test reads its objects and its sources
+besides: no object uses a name that the core does not define itself, and no source has a system call. Its state
 lives in memory the caller provides, and its output goes into the caller's buffers. Each protocol is a
 codec or an engine over byte buffers - a TLS connection, a QUIC connection, an HTTP/3 stream reader - so
 the same code serves the library's own loops, a host's loop and a test that hands it bytes.

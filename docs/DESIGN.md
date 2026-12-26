@@ -230,8 +230,10 @@ Open, not decided yet:
   Core)        HTTP/1.1 · HTTP/2 + HPACK · HTTP/3 + QPACK · QUIC · TLS 1.2/1.3 · crypto
 ```
 
-- **The core** is `src/HttpAsm.Core`: a freestanding project, so the build itself forbids C
-  library calls. Its state lives in memory the caller provides, and its output goes into the
+- **The core** is `src/HttpAsm.Core`: a freestanding project, which can refer to no C library
+  code. (A call of one of its functions would build all the same, for `libhttpasm.so` links the C
+  library and has the name; found on 2026-12-26, and `CoreObjectsTests` holds the core to names of
+  its own and to no system call since.) Its state lives in memory the caller provides, and its output goes into the
   caller's buffers. Event delivery (records in a caller-provided array, or callbacks) is settled
   in M1 with the first codec.
 - **The library** is `src/HttpAsm` (`libhttpasm.so`, a `libc` project). It holds the C ABI and,

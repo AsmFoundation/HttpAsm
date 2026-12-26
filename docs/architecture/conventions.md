@@ -42,8 +42,10 @@ route before they are written (see [Generated tables](../proof/generated.md)).
 
 - [AsmSdk](https://asmfoundation.github.io/AsmSdk/) builds everything: `.asmproj` projects assembled by
   NASM and linked by lld, from NuGet packages (`AsmFoundation.Sdk`, pinned in `global.json`).
-- **The core is freestanding**: its project's target cannot reference C library code, so the build itself
-  enforces "no I/O, no system calls". The library is a `libc` project: it creates threads and coexists with
+- **The core is freestanding**: its project's target cannot reference C library code. A call of a C library function
+  would build all the same, since the library that takes the core in links that one for its drivers. So a test holds
+  the core to "no I/O, no system calls": no object of it uses a name that the core does not define, and no source has an
+  instruction that enters the kernel. The library is a `libc` project: it creates threads and coexists with
   the processes that load it.
 - **Linux x64 only**, until the protocols are complete: the runtime identifier is `linux-x64`.
 - **Every NASM warning and every C# warning is an error.** NASM reports `file(line): error`, which MSBuild
