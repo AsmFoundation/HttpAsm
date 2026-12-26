@@ -390,12 +390,17 @@ public sealed class UpstreamRefusalTests
 
                 H2Call call = engine.Send(upstream, "POST", $"/{round}", "content"u8.ToArray());
                 call.Wait();
-                Assert.Equal((0, $"{round + 1} /{round}"), (call.Error, call.BodyText));
-                Came[] came = server.Of($"/{round}");
-                Assert.Equal([round, round, round, round + 1], came.Select(c => c.Connection));
-                best = Math.Min(best, came[3].At - server.Left[round]);
                 late?.Wait();
                 Assert.Equal(busy ? $"{round} /late/{round}" : null, late?.BodyText);
+                Came[] came = server.Of($"/{round}");
+                if (server.Left[round] - came[2].At >= Third)
+                {
+                    continue;                                               // (a busy machine: the server left when the pause was over already, and may have refused the fourth try with that)
+                }
+
+                Assert.Equal((0, $"{round + 1} /{round}"), (call.Error, call.BodyText));
+                Assert.Equal([round, round, round, round + 1], came.Select(c => c.Connection));
+                best = Math.Min(best, came[3].At - server.Left[round]);
             }
 
             server.AssertNoFailures();
@@ -473,11 +478,12 @@ public sealed class UpstreamRefusalTests
             return Does.Refuses;
         }) { LateMs = 900 };
         using var engine = new H2Engine();
-        nint upstream = server.Upstream(o => o with { LifetimeMs = 400 });
-        try
+        double best = double.MaxValue;
+        for (int round = 0, judged = 0; judged < 3; round++)
         {
-            double best = double.MaxValue;
-            for (int round = 0; round < 3; round++)
+            Assert.True(round < 3 * Rounds, $"{judged} of {round} rounds had both requests on one connection");
+            nint upstream = server.Upstream(o => o with { LifetimeMs = 400 });      // (one of its own: a connection of the last round's might have a little of its lifetime left)
+            try
             {
                 H2Call late = engine.Send(upstream, "GET", $"/late/{round}");
                 server.Await($"/late/{round}", 1);
@@ -488,20 +494,25 @@ public sealed class UpstreamRefusalTests
                 next.Wait();
                 kept.Wait();
                 Came fourth = server.Await($"/kept/{round}", 4);
-                Assert.Equal((0, 0), (next.Error, kept.Error));
+                late.Wait();                                                // (long after that)
+                Assert.Equal((0, 0, 0), (next.Error, kept.Error, late.Error));
+                if (late.BodyText != $"{third.Connection} /late/{round}")
+                {
+                    continue;                                               // (a busy machine: the lifetime was over before the third try, which had another connection then)
+                }
+
                 Assert.NotEqual(third.Connection, fourth.Connection);
                 best = Math.Min(best, fourth.At - refused);
-                late.Wait();                                                // (long after that: the new connection has had its time as well by then, and the next round begins with another)
-                Assert.Equal((0, $"{third.Connection} /late/{round}"), (late.Error, late.BodyText));
+                judged++;
             }
+            finally
+            {
+                Native.UpstreamDestroy(upstream);
+            }
+        }
 
-            Assert.True(best < 100, $"it went {best:F1} ms after the refusal at the best");               // (its pause would be 160 ms)
-            server.AssertNoFailures();
-        }
-        finally
-        {
-            Native.UpstreamDestroy(upstream);
-        }
+        Assert.True(best < 100, $"it went {best:F1} ms after the refusal at the best");                   // (its pause would be 160 ms)
+        server.AssertNoFailures();
     }
 
     /// <summary>A request that is cancelled while it waits to ask once more ends then, with -ECANCELED, and is not sent again. The next one goes over the same connection.</summary>
