@@ -10596,7 +10596,10 @@ typedef struct httpasm_upstream_options {
     uint32_t ping_timeout_ms;           /* (C3c) its ACK must come within this, else the connection
                                            fails -ETIMEDOUT - its requests failing, or going again
                                            where a broken connection's may (.NET's
-                                           KeepAlivePingTimeout); default 20000 */
+                                           KeepAlivePingTimeout); default 20000. (C5) Behind a
+                                           content that is still on its way it begins anew for as
+                                           long as the server takes any of that: a slow line is no
+                                           dead one */
     uint32_t quic_rest_ms;              /* (C4c) a raced member's HTTP/3 that failed is not tried
                                            again for this long, on any worker (the reserved word
                                            before); default 600000, .NET's 10 minutes. Shorter

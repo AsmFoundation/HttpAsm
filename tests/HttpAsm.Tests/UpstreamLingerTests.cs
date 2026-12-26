@@ -52,6 +52,9 @@ public sealed unsafe class UpstreamLingerTests
         /// <summary>The last piece never comes.</summary>
         private readonly bool _cut;
 
+        /// <summary>Another request is open meanwhile, sent before this one.</summary>
+        private readonly bool _held;
+
         /// <summary>How many pieces went before the last.</summary>
         private int _pieces;
 
@@ -72,12 +75,14 @@ public sealed unsafe class UpstreamLingerTests
         /// <param name="most">How many pieces of 64 KiB go before the last; 0: until one finds no room. Sixteen lie in the socket, and the client's output is empty.</param>
         /// <param name="narrow">Both sockets hold a few KiB, and the pieces before the last, of 1,000 octets each, go until the server's has no room: what is left then is less than a record of TLS's.</param>
         /// <param name="cut">The last piece never comes: the answer ends a content that is not whole.</param>
+        /// <param name="held">Another request, without a content, was sent before the upload and is answered behind it; and the upload's answer comes in two parts, its end in the second.</param>
         internal Filling(bool tls, Func<UpstreamOptions, UpstreamOptions> change, bool goaway, Action<Action<int>, Action<byte[]>, Func<int>>? between, Action<H2Peer> behind, int end = 1_000, int most = 0, bool narrow = false,
-            bool cut = false)
+            bool cut = false, bool held = false)
         {
             _most = most;
             _narrow = narrow;
             _cut = cut;
+            _held = held;
             _piece = UpstreamH2Tests.Pattern(narrow ? 1_000 : 65_536);
             _end = UpstreamH2Tests.Pattern(end);
             Origin = new RawH2Origin((peer, index) =>
@@ -104,8 +109,16 @@ public sealed unsafe class UpstreamLingerTests
                         send(ping);                                             // (it brings the client to its output, however little room the socket has)
                     }
 
-                    byte[] answer = H2Peer.Frame(H2Peer.Headers, H2Peer.EndHeaders | H2Peer.EndStream, 1, peer.Block((":status", "200")));
+                    byte[] answer = H2Peer.Frame(H2Peer.Headers, H2Peer.EndHeaders | (held ? 0 : H2Peer.EndStream), held ? 3 : 1, peer.Block((":status", "200")));
                     send(goaway ? [.. answer, .. H2Peer.Frame(H2Peer.GoAway, 0, 0, [0, 0, 0, 1, 0, 0, 0, 0])] : answer);
+                    if (held)
+                    {
+                        Pause.AtLeast(50);                                      // (a turn of its own for the answer's end, and one for the other request's answer)
+                        send(H2Peer.Frame(H2Peer.Data, H2Peer.EndStream, 3, [.. "ok"u8]));
+                        Pause.AtLeast(50);
+                        send(H2Peer.Frame(H2Peer.Headers, H2Peer.EndHeaders | H2Peer.EndStream, 1, peer.Block((":status", "200"))));
+                    }
+
                     if (between is not null)
                     {
                         between(Take, send, () => _pieces * _piece.Length + _end.Length - _took);
@@ -116,6 +129,11 @@ public sealed unsafe class UpstreamLingerTests
                     Pause.AtLeast(150);
 
                     void Take(int octets) => _took += take(octets);             // (more than it asked for, as a rule)
+                }
+
+                if (held)
+                {
+                    Assert.Equal("/held", peer.Next().Pseudo(":path"));
                 }
 
                 peer.Sync();                                                    // (the client has the windows)
@@ -170,6 +188,7 @@ public sealed unsafe class UpstreamLingerTests
         /// <summary>Sends the content until it is taken whole, and hears its answer.</summary>
         internal void Send()
         {
+            StreamCall? held = _held ? _streams.Post(Upstream, "/held", pull: true) : null;
             StreamCall call = _streams.PostUpload(Upstream, "/up", length: null);
             Assert.True(SpinWait.SpinUntil(() => _shut.IsSet || Origin.Failed, 20_000), "the server never had the connection");
             if (_narrow)
@@ -205,6 +224,14 @@ public sealed unsafe class UpstreamLingerTests
             _taken.Set();
             call.WaitHead();
             Assert.Equal((0, 200), (call.HeadError, call.Status));
+            if (held is not null)
+            {
+                Assert.Null(call.WholeBody);
+                Assert.Equal(1, call.ReadToEnd(1_000));
+                Assert.Equal("ok"u8.ToArray(), call.Body);
+                held.WaitHead();
+                Assert.Equal((0, 200), (held.HeadError, held.Status));
+            }
         }
 
         /// <summary>A request behind it.</summary>
@@ -220,6 +247,16 @@ public sealed unsafe class UpstreamLingerTests
             }
 
             return call.WholeBody ?? Encoding.Latin1.GetString(call.Body);
+        }
+
+        /// <summary>Another upload over the same connection, which its caller gives up once neither the socket nor the client's output takes more of it.</summary>
+        internal void GiveUpAnother()
+        {
+            StreamCall call = _streams.PostUpload(Upstream, "/another", length: null);
+            FillWith(call, _piece, int.MaxValue);
+            Assert.Equal(0, call.Cancel());
+            call.WaitHead();
+            Assert.Equal(Ecanceled, call.HeadError);
         }
 
         /// <summary>Lets the server read on, 150 ms from now.</summary>
@@ -525,6 +562,220 @@ public sealed unsafe class UpstreamLingerTests
         over.Set();
         Assert.InRange(closed, 0, 3_000);
         filling.Origin.AssertNoFailures();
+    }
+
+    /// <summary>-ECANCELED.</summary>
+    private const int Ecanceled = -125;
+
+    /// <summary>Sends pieces of a content until one finds no room - half a second is long for a client that has some -, or until so many went.</summary>
+    /// <param name="call">The upload.</param>
+    /// <param name="piece">Each piece's octets.</param>
+    /// <param name="most">How many go at the most; the last of them ends the content.</param>
+    /// <returns>Whether every piece found room.</returns>
+    private static bool FillWith(StreamCall call, byte[] piece, int most)
+    {
+        for (int pieces = 1; ; pieces++)
+        {
+            int sent = pieces;
+            Assert.InRange(sent, 1, 500);                               // (32 MB: no socket takes so much)
+            Assert.Equal(0, call.Send(piece, last: sent == most));
+            if (!SpinWait.SpinUntil(() => call.SentPieces.Count >= sent, 500))
+            {
+                return false;
+            }
+
+            if (sent == most)
+            {
+                return true;
+            }
+        }
+    }
+
+    /// <summary>A content whose request its caller gave up, and where it was then.</summary>
+    public enum GivenUp
+    {
+        /// <summary>The socket and the client's output are full of it, and more was to come.</summary>
+        Going,
+
+        /// <summary>The same, behind a request whose content the server has read and answered.</summary>
+        GoingBehindAnother,
+
+        /// <summary>All of it is with the socket, its end among it, and the server's side has room for a part.</summary>
+        Sent,
+
+        /// <summary>One buffer of records has all that left the client's output of it, and the socket a part of that, behind a request whose content the server has read and answered.</summary>
+        Sealed,
+    }
+
+    /// <summary>
+    /// Nobody waits for a content whose request was given up, wherever it lies: its connection closes at once when its server says GOAWAY, and a worker that stops does not wait for it - a program that cancels an upload to a server that has
+    /// stopped reading, and then disposes its client, would stand still for five seconds. (From 2026-12-25 to the next day it did: whatever waited for the socket passed for a content that was answered.)
+    /// </summary>
+    /// <param name="what">What was given up.</param>
+    /// <param name="tls">Over TLS, where records are sealed and wait as well.</param>
+    /// <param name="stops">The client's worker stops; else the server says GOAWAY, and the keep-alive has thirty seconds.</param>
+    [Theory]
+    [InlineData(GivenUp.Going, false, false)]
+    [InlineData(GivenUp.Going, false, true)]
+    [InlineData(GivenUp.Going, true, false)]
+    [InlineData(GivenUp.Going, true, true)]
+    [InlineData(GivenUp.GoingBehindAnother, false, false)]
+    [InlineData(GivenUp.GoingBehindAnother, false, true)]
+    [InlineData(GivenUp.GoingBehindAnother, true, false)]
+    [InlineData(GivenUp.GoingBehindAnother, true, true)]
+    [InlineData(GivenUp.Sent, false, false)]
+    [InlineData(GivenUp.Sent, false, true)]
+    [InlineData(GivenUp.Sent, true, false)]
+    [InlineData(GivenUp.Sent, true, true)]
+    [InlineData(GivenUp.Sealed, true, false)]
+    [InlineData(GivenUp.Sealed, true, true)]
+    public void WaitsForNoContentThatWasGivenUp(GivenUp what, bool tls, bool stops)
+    {
+        Platform.RequireLinuxX64();
+        bool behindAnother = what is GivenUp.GoingBehindAnother or GivenUp.Sealed;
+        using var quiet = new ManualResetEventSlim();
+        using var goodbye = new ManualResetEventSlim();
+        using var over = new ManualResetEventSlim();
+        using var config = tls ? new HttpsClientConfig(["h2"]) : null;
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake((4, 0x7FFFFFFF));                            // SETTINGS_INITIAL_WINDOW_SIZE
+            peer.AutoGrant = false;
+            peer.SendU32(H2Peer.WindowUpdate, 0, 0x7FFFFFFFu - 65535);
+            if (behindAnother)
+            {
+                H2Request first = peer.Next();
+                Assert.Equal("little"u8.ToArray(), first.Body);
+                peer.Respond(first.Stream, 200, "ok"u8.ToArray());
+            }
+
+            peer.Sync();                                                // (the client has the windows)
+            void Rest(Action<byte[]> send)
+            {
+                quiet.Set();                                            // nothing reads what the client sends from now on
+                Assert.True(goodbye.Wait(20_000), "nothing was given up");
+                if (!stops)
+                {
+                    send(H2Peer.Frame(H2Peer.GoAway, 0, 0, [0, 0, 0, 3, 0, 0, 0, 0]));
+                }
+
+                over.Wait(20_000);
+            }
+
+            if (peer.Tls is { } bridge)
+            {
+                bridge.Run(engine => Rest(frames => engine.Write(frames)));     // (on the bridge's own thread, which would read on)
+            }
+            else
+            {
+                Rest(frames => peer.SendRaw(frames));
+            }
+        }, receiveBuffer: what == GivenUp.Sealed ? 4_096 : 65_536, tls: tls ? _ => UpstreamH2TlsTests.Engine("h2") : null);
+        var member = new UpstreamMember { Address = HttpAsmAddress.Loopback(origin.Port), Flags = UpstreamAbi.MemberH2c | (tls ? UpstreamAbi.MemberTls : 0) };
+        var options = new UpstreamOptions { Members = &member, MemberCount = 1, Flags = UpstreamAbi.FailFast, Tls = tls ? config!.Pointer : null, KeepaliveMs = 30_000 };
+        int error = 0;
+        nint upstream = Native.UpstreamCreate(&options, &error);
+        Assert.NotEqual(0, upstream);
+        var streams = new StreamEngine(workers: 1);
+        try
+        {
+            if (behindAnother)
+            {
+                StreamCall first = streams.PostUpload(upstream, "/first", length: null);
+                Assert.Equal(0, first.Send("little"u8, last: true));
+                first.WaitHead();
+                Assert.Equal((0, 200), (first.HeadError, first.Status));
+            }
+
+            StreamCall call = streams.PostUpload(upstream, "/up", length: null);
+            Assert.True(SpinWait.SpinUntil(() => quiet.IsSet || origin.Failed, 20_000), "the server never had the connection");
+            if (what == GivenUp.Sealed)
+            {
+                int socket = OwnSocket.To(origin.Port);
+                OwnSocket.Narrow(socket);
+                Assert.Equal(0, call.Send(UpstreamH2Tests.Pattern(60_000)));
+                call.WaitSent(1);
+                Assert.True(SpinWait.SpinUntil(() => OwnSocket.NotSent(socket) > 0, 20_000), "the socket had room for all of it");
+            }
+            else
+            {
+                Assert.Equal(what == GivenUp.Sent, FillWith(call, UpstreamH2Tests.Pattern(65_536), what == GivenUp.Sent ? 12 : int.MaxValue));
+            }
+
+            Assert.Equal(0, call.Cancel());
+            call.WaitHead();
+            Assert.Equal(Ecanceled, call.HeadError);
+
+            var clock = Stopwatch.StartNew();
+            goodbye.Set();
+            if (stops)
+            {
+                streams.Dispose();
+            }
+            else
+            {
+                Assert.True(SpinWait.SpinUntil(() => Native.UpstreamInUse(upstream) == 0, 20_000), "the connection stayed");
+            }
+
+            Assert.InRange(clock.ElapsedMilliseconds, 0, 3_000);
+            over.Set();
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            goodbye.Set();
+            over.Set();
+            streams.Dispose();
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// An upload that was given up takes no other content along: one of 1 MiB that was answered before lies in the socket whole, the client's output and the rest of the socket are full of what nobody wants any more, and the server gets the
+    /// first one to its end, though it talks while it reads. The octets that had no room yet go nowhere, over TLS as in the clear. Nor does the next answer, to a request without a content, make the first one's forgotten.
+    /// </summary>
+    /// <param name="tls">Over TLS.</param>
+    /// <param name="stops">The client's worker stops; else the upstream loses its last owner.</param>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void SendsAnAnsweredContentAheadOfOneThatWasGivenUp(bool tls, bool stops)
+    {
+        Platform.RequireLinuxX64();
+        byte[] heard = [];
+        using var ended = new ManualResetEventSlim();
+        using var over = new ManualResetEventSlim();
+        using var filling = new Filling(tls, o => o with { KeepaliveMs = 30_000 }, false, (take, send, left) =>
+        {
+            Assert.True(ended.Wait(20_000), "nothing ended the connection");
+            Pause.AtLeast(300);
+            TalkAndTake(take, send, left);
+        }, peer =>
+        {
+            heard = peer.Next().Body;                                   // (it throws where the connection ends in the middle of the content)
+            peer.WaitForClose();
+            over.Set();
+        }, most: 16, held: true);
+        filling.Send();
+        filling.GiveUpAnother();
+        var clock = Stopwatch.StartNew();
+        ended.Set();
+        if (stops)
+        {
+            filling.Stop();
+            Assert.InRange(clock.ElapsedMilliseconds, 300, 4_500);      // (it waited for the content, and not to its grace's end)
+        }
+        else
+        {
+            filling.Release();
+        }
+
+        Assert.True(SpinWait.SpinUntil(() => over.IsSet || filling.Origin.Failed, 30_000), "the connection stayed");
+        filling.Origin.AssertNoFailures();
+        Assert.Equal(UpstreamH2Tests.Digest(filling.Content), UpstreamH2Tests.Digest(heard));
+        Assert.Equal(1, filling.Origin.Connections);
     }
 
     /// <summary>

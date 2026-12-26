@@ -1249,7 +1249,8 @@ public sealed class TunnelAskTests
         {
             hop.ReadHead();
             hop.Send("HTTP/1.1 200 O");
-            Pause.AtLeast(50);                                                          // (long enough for the client to have read that)
+            OwnSocket.AwaitRead(hop.Socket);
+            Pause.AtLeast(50);
             if (reset)
             {
                 hop.Reset();

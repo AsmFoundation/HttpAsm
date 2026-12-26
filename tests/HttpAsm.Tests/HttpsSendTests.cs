@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
@@ -549,6 +550,114 @@ public sealed class HttpsSendTests
 
         // The records so far that brought a peer nothing: a KeyUpdate is one.
         static int Quiet(EngineTlsPeer peer) => peer.Events.Count(e => e.Event.Kind == TlsEngine.EventNone);
+    }
+
+    /// <summary>
+    /// A content whose answer came first, through a proxy that speaks TLS itself: as the client's worker stops, the end of it lies in a record of the lower layer, the proxy's, and nowhere above. The stop waits for that too, and the origin gets
+    /// the content whole.
+    /// </summary>
+    [Fact]
+    public unsafe void DeliversAnAnsweredContentUnderTwoLayers()
+    {
+        Platform.RequireLinuxX64();
+        byte[] piece = UpstreamH2Tests.Pattern(4_000), end = UpstreamH2Tests.Pattern(9_000);
+        string? came = null;
+        using var windows = new ManualResetEventSlim();                     // the client knows how much it may send
+        using var quiet = new ManualResetEventSlim();                       // the proxy reads nothing of the client's any more
+        using var said = new ManualResetEventSlim();                        // the client has all of the content
+        using var goesOn = new ManualResetEventSlim();                      // the proxy reads again
+        using var server = new EngineTlsServer(() => UpstreamH2TlsTests.Engine("h2"), peer =>
+        {
+            Assert.True(peer.Handshake());
+            byte[] window = [1, 0, 0, 0];
+            peer.Write([.. H2Peer.Frame(H2Peer.Settings, 0, 0, [0, InitialWindow, .. window]), .. H2Peer.Frame(H2Peer.WindowUpdate, 0, 0, window)]);
+            Assert.True(peer.Pump(p => CollectionsMarshal.AsSpan(p.Plain).IndexOf((ReadOnlySpan<byte>)[0, 0, 0, H2Peer.Settings, 1, 0, 0, 0, 0]) >= 24), "the client acknowledged no SETTINGS");
+            windows.Set();
+            Assert.True(said.Wait(20_000), "the client never had all of it");
+            peer.Write([.. H2Peer.Frame(H2Peer.Headers, H2Peer.EndStream | H2Peer.EndHeaders, 1, [0x88])]);     // (:status 200, before it has read the content)
+            came = UpstreamH2Tests.Digest(ContentOf(peer));
+            peer.WaitForEnd();
+        });
+        using var proxy = new EngineTlsServer(() => UpstreamH2TlsTests.Engine("http/1.1"), peer =>
+        {
+            Assert.True(peer.Handshake());
+            _ = peer.ReadRequest();
+            peer.Write("HTTP/1.1 200 Connection established\r\n\r\n");
+            using var origin = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            origin.Connect(IPAddress.Loopback, server.Port);
+            byte[] back = new byte[1 << 16];
+            void Relay(bool fromTheClient, Func<bool> until)
+            {
+                while (!until())
+                {
+                    if (fromTheClient)
+                    {
+                        _ = peer.Pump(p => p.Plain.Count > 0, 2);
+                        if (peer.Plain.Count > 0)
+                        {
+                            origin.Send(CollectionsMarshal.AsSpan(peer.Plain));
+                            peer.Plain.Clear();
+                        }
+                    }
+
+                    if (origin.Poll(2_000, SelectMode.SelectRead) && origin.Receive(back) is var octets and > 0)
+                    {
+                        peer.Write(back.AsSpan(0, octets));
+                    }
+                }
+            }
+
+            Relay(true, () => windows.IsSet);
+            quiet.Set();
+            Relay(false, () => goesOn.IsSet);
+            Relay(true, () => peer.Ended);
+        });
+        using var inside = new HttpsClientConfig(["h2"]);
+        using var around = new HttpsClientConfig(["http/1.1"]);
+        var content = new List<byte>();
+        long stopped;
+        using (var upstream = new TunnelUpstream { Proxies = [proxy.Port], Member = UpstreamAbi.MemberTls | UpstreamAbi.MemberH2c, OriginTls = inside, ProxyTls = around }.Open())
+        using (var streams = new StreamEngine(workers: 1))
+        {
+            StreamCall call = streams.PostUpload(upstream.Pointer, "/up", length: null);
+            Assert.True(quiet.Wait(20_000, TestContext.Current.CancellationToken), "the tunnel never opened");
+            int socket = OwnSocket.To(proxy.Port);
+            OwnSocket.Narrow(socket);
+            int pieces = 0;
+            do
+            {
+                Assert.InRange(pieces, 0, 2_000);
+                Assert.Equal(0, call.Send(piece));
+                content.AddRange(piece);
+                call.WaitSent(++pieces);
+                Pause.AtLeast(5);                                           // (it leaves the output at the end of the turn that took it)
+            }
+            while (OwnSocket.NotSent(socket) == 0);
+            Assert.Equal(0, call.Send(end, last: true));
+            content.AddRange(end);
+            call.WaitSent(pieces + 1);
+            said.Set();
+            call.WaitHead();
+            Assert.Equal((0, 200), (call.HeadError, call.Status));
+
+            var clock = Stopwatch.StartNew();
+            var reads = new Thread(() =>
+            {
+                Pause.AtLeast(700);
+                goesOn.Set();
+            });
+            reads.Start();
+            streams.Dispose();
+            stopped = clock.ElapsedMilliseconds;
+            Assert.True(reads.Join(20_000));
+        }
+
+        proxy.Dispose();
+        server.Dispose();
+        Assert.Empty(proxy.Errors);
+        Assert.Empty(server.Errors);
+        Assert.Equal(UpstreamH2Tests.Digest([.. content]), came);
+        Assert.InRange(stopped, 600, 4_500);                                // (it waited for the proxy, and not to its grace's end)
     }
 
     /// <summary>

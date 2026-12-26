@@ -343,6 +343,9 @@ public sealed class HttpAsmClientOptions
     /// too. Pings never keep
     /// an unused connection open, and a ping that went is awaited whatever the policy: a connection whose last request
     /// ended before the ACK still breaks when it does not come.
+    /// <para>A ping goes behind what waits to be sent, and of an upload some megabytes may. While the server takes any of these its time begins anew, so
+    /// that a slow line does not pass for a dead one (.NET's handler counts from when it wrote the ping). A server that is gone takes nothing and is found
+    /// within the one time; one whose program hangs while an upload goes out, within two.</para>
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set below one second other than
     /// <see cref="Timeout.InfiniteTimeSpan"/>.</exception>

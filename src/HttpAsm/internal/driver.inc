@@ -1802,6 +1802,8 @@ struc usend
     .h2_prev:           resq 1  ; (step 2) detached: the worker's list backwards (0: the first), so any record leaves
                                 ; it at once; (C5) on the open list the same
     .h2_chain:          resq 1  ; (C5) open: the next stream of its bucket (uh2.table), or 0
+    .h2_content_end:    resq 1  ; (C5) where its content ends in the connection's output, counted as uh2.left counts, once all of it was framed; 0: it has none, or
+                                ; not yet. The end of its answer makes that the connection's affair (uh2_content_wanted): what was given up is nobody's
     .h2_conn:           resq 1  ; the connection it is on, or 0 (detached too)
     .h2_head:           resq 1  ; the final head's kept section (its records, then their strings: uh2_keep), or 0
     .h2_trailers:       resq 1  ; the trailers' kept section, or 0; (C5) a streamed body's too, until its end was told
@@ -1972,8 +1974,10 @@ struc uh2
     .left_due:          resq 1  ; (C5) while it dials: when it is given up, the request that began it having left (uh2_left); 0: that one waits yet
     .lingered:          resq 1  ; (C5) with no stream open: .left and one more as its window began, where a content was on its way behind its answer
                                 ; then (uh2_lingers); 0: none was. Once it closes in stages (UH2F_PARTED): what was on its way at the last look that found it changed
-    .content_end:       resq 1  ; (C5) where the last request's content that was framed whole ends, in octets of output since the connection opened
-                                ; (uh2_parts); 0: no request of it had one. Not HTTP/3's
+    .content_end:       resq 1  ; (C5) where the furthest content ends whose request was answered, in octets of output since the connection opened
+                                ; (uh2_lingers, uh2_parts); 0: there was none. Not HTTP/3's
+    .ping_end:          resq 1  ; (C5) where our PING ends in the output, counted as .left is; and how much of that the server's kernel had at the
+    .ping_way:          resq 1  ; last look (uh2_ping_waits): no less than .ping_end: its time counts as it stands. Both 0 over HTTP/3
     .streams_tail:      resq 1  ; (C5) the youngest open stream, behind which the next one goes; 0: none is open
     .table:             resq UH2_BUCKETS ; (C5) the open streams once more, by their ids (UH2_BUCKET), each bucket's through usend.h2_chain, the youngest
                                 ; first: a frame finds the one it names among thousands without a walk over the others (uh2_find)
@@ -1992,6 +1996,7 @@ UH2_LINGER_LEAST    equ 5000        ; (C5) ms that a connection with no stream o
                                     ; few round trips, and later each time (RFC 9002 6.2)
 UH2_PARTED_LOOK     equ 250         ; (C5) ms from one look after a connection that closes in stages to the next (ha_uh2_expire): nothing else says that
                                     ; the server's kernel has all of it
+UH2_PING_AHEAD      equ 65536       ; (C5) octets: so few that wait before our PING need no time beside its answer's (uh2_ping_send)
 UH2_REQUEST_FIELDS  equ HTTPASM_CLIENT_FIELDS - 4   ; a request head's fields parsed back: room for 4 pseudo-fields
 ; uh2.flags
 UH2F_SETTINGS_SEEN  equ 1       ; the server's preface (its first SETTINGS) came
@@ -2433,6 +2438,7 @@ extern ha_up_seal_end       ; (rdi = conn, upx.tls set): (C5) utls_seal_end - it
 extern ha_seal              ; (rdi = layer, rsi = octets, rdx = count, rcx = all there are) -> rax those taken, 0 (what is sealed goes first), -1
 extern ha_sealed            ; (rdi = layer, rsi = where) -> rax the octets that go next (0: none), their address there: httpasm_tls13_output for both
 extern ha_sealed_sent       ; (rdi = layer, rsi = count): they are gone: httpasm_tls13_output_done for both
+extern ha_sealed_waits      ; (rdi = layer) -> rcx the octets that wait for the socket in it and in those below it; keeps every other register but rdi
 extern ha_seal_end          ; (rdi = layer): its buffer given back, where nothing waits in it
 extern ha_up_tls_recv       ; (rdi = conn, rsi = where, rdx = room): (C3a step 4) utls_recv - plaintext into the input
 extern ha_up_piece_answer   ; (rdi = usend, rsi = piece, edx = status): (C3b) piece_answer - a lent piece back to its

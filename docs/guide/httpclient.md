@@ -227,7 +227,7 @@ other differences: [Content codings](httpclient-moving.md#content-codings).
     or closes, is heard with the content's next write.
 - **What was sent arrives, though the answer came first.** Over HTTP/2 and HTTP/3 a server may answer before it has read a content. The connection stays
   until the server has all of it. A `Dispose` right behind such an answer waits for that, five seconds at the most. (.NET's handler closes the
-  connection, and the server may lose what it had not read yet.)
+  connection, and the server may lose what it had not read yet.) Nobody waits for the content of a request that was cancelled, or that failed.
 - **A content may be asked for the same again:** after a redirect or a challenge, and where a server over HTTP/2 or HTTP/3 says that it did
   nothing with a request whose content had begun to leave. Servers do when they retire a connection (`GOAWAY`) or have too much to do. The request goes again
   then, three times at the most, whatever its method, and its `SerializeToStreamAsync` is called once more, as by .NET's handler: at once the first time, after
@@ -380,7 +380,8 @@ goes as one of 1.1, and one of any other version than these four is refused.
 - **Keep-alive pings:** with `KeepAlivePingDelay` set, a connection from which nothing came for that long sends a
   PING, and one whose ACK does not come within `KeepAlivePingTimeout` is taken for broken: its requests fail with an
   `HttpRequestException` - except an idempotent request (not a streamed upload) whose answer had not begun, on a
-  connection that had answered before, which goes again on a new one. `KeepAlivePingPolicy` says whether idle
+  connection that had answered before, which goes again on a new one. A ping behind an upload has that time anew for as long as the server takes
+  some of it: a slow line is not taken for a dead one. `KeepAlivePingPolicy` says whether idle
   connections ping too (`Always`, .NET's default: a frame each way per delay, for as long as `IdleTimeout` keeps them) or only
   those carrying a request (`WithActiveRequests`). Pings never keep an idle connection open: `IdleTimeout` still closes it.
 

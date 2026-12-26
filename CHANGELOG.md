@@ -21,6 +21,12 @@ connection that goes meanwhile, by its GOAWAY or its end, ends the pause, for th
 A posted request waits where its upstream has `max_connections` open. `httpasm_upstream_cancel` found it there if its worker had one upstream with such a wait; of several it missed whoever waited in one that was made after the first it looked at, and the request
 went on to its answer or to the end of its time. In `HttpAsmHandler` that took a program's limit reached at two servers at once. It was so since 2026-12-25. Not released yet.
 
+### Fixed: a keep-alive PING behind an upload over a slow line (2026-12-26)
+
+With `ping_delay_ms` set (`KeepAlivePingDelay`), an HTTP/2 connection that hears nothing for so long sends a PING, whose answer has `ping_timeout_ms` (`KeepAlivePingTimeout`): 20 seconds, if nobody says otherwise. The PING goes behind what waits to be
+sent, up to 1 MiB of an upload and whatever the socket holds. To a server that lets its client send without a word of its own, a line of 50 KB a second needs longer than that, so the upload failed at the same place each time, though the server read it. The time
+begins anew now for as long as the server takes something. One that is gone is found as soon as before. Not released yet.
+
 ### Added: redirects, cookies, credentials, proxies and content codings in the `HttpClient` handler (2026-12-25)
 
 `HttpAsmHandler` does above the connection what an application expects of .NET's handler. Each part began as .NET's own code (dotnet/runtime v10.0.16, MIT: `THIRD-PARTY-NOTICES.txt`); what computes in it is the
@@ -290,7 +296,7 @@ server. One that takes nothing more of it is left after five seconds.
 
 What lay in the socket by then was lost as well, up to 4 MiB: the kernel answers what comes for a closed socket with a reset and drops what it still has to send, and a server says `WINDOW_UPDATE` while it reads. Such a connection closes in stages now: the
 library's side first, the rest once the server has closed its own. So a content whose answer came first also arrives where the program disposes the handler, releases the upstream or stops the server right behind that answer; the disposal and the stop wait
-for it, five seconds at the most, and not for a server that is gone. Not released yet.
+for it, five seconds at the most, and neither for a server that is gone nor for a content whose request was cancelled or failed. Not released yet.
 
 ### Fixed: answers, contents and connections that the `HttpClient` handler lost (2026-12-25)
 

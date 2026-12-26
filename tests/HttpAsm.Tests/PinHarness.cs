@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -325,6 +326,9 @@ internal static unsafe class OwnSocket
     /// <summary>SIOCOUTQNSD of linux/sockios.h.</summary>
     private const nuint OutputNotSent = 0x894B;
 
+    /// <summary>SIOCINQ of linux/sockios.h.</summary>
+    private const nuint InputNotRead = 0x541B;
+
     /// <summary>Ends the sending side of the library's end of a connection: it goes on looking open to a read, and the next write fails at once, with
     /// nothing written. No server can bring that about at a moment of a test's choosing.</summary>
     /// <param name="port">The port it is bound to: the origin's peer.</param>
@@ -355,6 +359,16 @@ internal static unsafe class OwnSocket
     /// <exception cref="InvalidOperationException">The kernel does not say.</exception>
     public static int NotSent(int socket) =>
         Native.SocketQueue(socket, OutputNotSent, out int octets) == 0 ? octets : throw new InvalidOperationException("the kernel does not say what waits");
+
+    /// <summary>Waits until the library has read all that an origin of this process said: a reset behind it would throw away what still lies in the client's socket, and no pause is long enough for that on a machine without time.</summary>
+    /// <param name="peer">The origin's end of the connection. What it said has come: over loopback a send is over once it has.</param>
+    /// <exception cref="InvalidOperationException">The library has closed its end, or the kernel does not say.</exception>
+    public static void AwaitRead(Socket peer)
+    {
+        int socket = To(((IPEndPoint)peer.LocalEndPoint!).Port, ((IPEndPoint)peer.RemoteEndPoint!).Port);
+        Assert.True(SpinWait.SpinUntil(() => Native.SocketQueue(socket, InputNotRead, out int octets) != 0 ? throw new InvalidOperationException("the kernel does not say what is unread") : octets == 0, 20_000),
+            "the client never read what the origin said");
+    }
 
     /// <summary>The library's end of a connection to an origin of this process.</summary>
     /// <param name="origin">The port it is connected to.</param>

@@ -1099,6 +1099,56 @@ public sealed class HttpClientDisposeTests
         Assert.Equal(UpstreamH2Tests.Digest(octets), UpstreamH2Tests.Digest(heard));
     }
 
+    /// <summary>
+    /// Nobody waits for a content that was given up: a program cancels an upload to a server that has stopped reading, disposes its client, and goes on, whether some of the content or all of it had left. (Until 2026-12-26 ours stood still for
+    /// five seconds over HTTP/2: it took what was left for a content that was answered.)
+    /// </summary>
+    /// <param name="ours">Our handler, or .NET's.</param>
+    /// <param name="octets">How long the content is: the smaller one is with the client's socket whole, the larger one fills it and more.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(false, 800_000)]
+    [InlineData(false, 32_000_000)]
+    [InlineData(true, 800_000)]
+    [InlineData(true, 32_000_000)]
+    public async Task IsOverAtOnceBehindAContentThatWasGivenUp(bool ours, int octets)
+    {
+        Platform.RequireLinuxX64();
+        using var over = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake((4, 0x7FFFFFFF));                                // SETTINGS_INITIAL_WINDOW_SIZE
+            peer.AutoGrant = false;
+            peer.SendU32(H2Peer.WindowUpdate, 0, 0x7FFFFFFFu - 65535);
+            peer.Respond(peer.Next().Stream, 200, "first"u8.ToArray());     // (the client has the windows then)
+            over.Wait(20_000);
+        }, receiveBuffer: 65_536);
+        HttpClient client = SideBySide.Client(ours ? SideBySideHandler.Workers : SideBySideHandler.DotNet);
+        using var first = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{origin.Port}/") { Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionExact };
+        using (HttpResponseMessage opened = await client.SendAsync(first, Ends))
+        {
+            Assert.Equal("first", await opened.Content.ReadAsStringAsync(Ends));
+        }
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{origin.Port}/")
+        {
+            Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionExact, Content = new ByteArrayContent(new byte[octets]),
+        };
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ends);
+        Task<HttpResponseMessage> sending = client.SendAsync(request, cancel.Token);
+        await Task.Delay(500, Ends);                                        // (whichever client it is has given its socket all that it takes by then)
+        Assert.False(sending.IsCompleted);
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => sending);
+
+        var clock = Stopwatch.StartNew();
+        client.Dispose();
+        long took = clock.ElapsedMilliseconds;
+        over.Set();
+        Assert.True(took < AtOnce, $"the disposal took {took} ms");
+        origin.AssertNoFailures();
+    }
+
     // ------------------------------------------------------------------------------------------------- how often
 
     /// <summary>

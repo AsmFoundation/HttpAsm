@@ -767,10 +767,15 @@ internal static class Pages
             return Cell(row.Text);
         }
 
-        // A code span keeps ABNF's brackets, quotes and asterisks literal; a pipe still ends a table cell unless
-        // escaped, and a backtick in the grammar needs the longer fence.
-        string text = row.Text.Replace("|", "\\|");
-        return text.Contains('`') ? $"`` {text} ``" : $"`{text}`";
+        // A code span keeps ABNF's brackets, quotes and asterisks literal. A pipe would end the table's cell, and the backslash that
+        // keeps it from that is dropped by GitHub and shown by DocFX: such a rule is HTML's code element, whose marks are references.
+        if (row.Text.Contains('|'))
+        {
+            return $"<code>{string.Concat(row.Text.Select(c => char.IsAsciiLetterOrDigit(c) || c == ' ' ? $"{c}" : $"&#{(int)c};"))}</code>";
+        }
+
+        // (a backtick in the grammar needs the longer fence)
+        return row.Text.Contains('`') ? $"`` {row.Text} ``" : $"`{row.Text}`";
     }
 
     /// <summary>

@@ -1102,17 +1102,34 @@ uh2_settle:
 ;   frame lies in the output, up to UH2_OUTPUT_HIGH octets before the socket has it, or in a record sealed for a full one: whoever closes the
 ;   connection then cuts a request short that both sides hold for sent. HTTP/3's goes until its last octet is acknowledged (uh3.lingering), but
 ;   not to a server that is gone (UH2F_GONE): its connection went with it, and whoever stops or closes would wait for nothing.
-;   (HTTP/2's look is whether anything waits for the socket, a PING's ACK among it: the window that this gives begins anew only as octets leave.)
-;   In: rbx = conn, r12 = uh2. Out: ZF clear: it is. A leaf: clobbers rcx.
+;   HTTP/2's look is at what was counted: where the furthest content ends whose request was answered (uh2.content_end), and how much of the output has
+;   left (uh2.left). Whatever else waits for the socket is nobody's: the rest of a content that was given up, its RST_STREAM, a PING's ACK. (Until
+;   2026-12-26 it counted too, and a program that cancelled an upload to a server that had stopped reading, and disposed its client, stood still for
+;   the stop's grace of five seconds.) Over TLS what left the output may lie in records that the socket has no room for (UH2F_TLS_OUT): these are
+;   counted as they are, with TLS's own octets, so a content's end passes for one of them a little longer than it is.
+;   In: rbx = conn, r12 = uh2. Out: ZF clear: it is. Over HTTP/2 and with uh2.content_end not 0: rcx = how many octets the socket was given behind that
+;   end, at the least (uh2_parts); below 0 while it is on its way to the socket. Clobbers rcx alone.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_lingers:
     test    dword [r12 + uh2.flags], UH2F_H3
     jnz     .h3
+    cmp     qword [r12 + uh2.content_end], 0
+    je      .out                            ; (ZF set) nobody waits for anything that it sent. (Mutation testing: without this look the count below says the same, but where TLS's own
+                                            ; octets outweigh all that ever left: under two layers, with everything in their records still)
+    xor     ecx, ecx
     test    dword [r12 + uh2.flags], UH2F_TLS_OUT
-    jnz     .out
-    mov     rcx, [rbx + conn.wlen]
-    cmp     rcx, [rbx + conn.wsent]
+    jz      .with_socket
+    push    rdi
+    mov     rdi, [rbx + UPX + upx.tls]
+    call    ha_sealed_waits                 ; (rcx, and rdi: nothing else)
+    pop     rdi
+.with_socket:
+    neg     rcx
+    add     rcx, [r12 + uh2.left]
+    sub     rcx, [r12 + uh2.content_end]
+    js      .out                            ; (ZF clear) the end has not left, or lies in a record
+    cmp     ecx, ecx                        ; (ZF set, and rcx kept)
 .out:
     ret
 .h3:
@@ -1125,13 +1142,28 @@ uh2_lingers:
     ret
 
 ; -----------------------------------------------------------------------------
-; uh2_content_ended: (C5) a request's content ends where the output does now (uh2.content_end). In: rbx = conn, r12 = uh2. Clobbers rax.
+; uh2_content_ended: (C5) a request's content ends where the output does now (usend.h2_content_end). In: rbx = conn, r12 = uh2, r13 = usend. Clobbers
+;   rax.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_content_ended:
     mov     rax, [rbx + conn.wlen]
     sub     rax, [rbx + conn.wsent]
     add     rax, [r12 + uh2.left]
+    mov     [r13 + usend.h2_content_end], rax
+    ret
+
+; -----------------------------------------------------------------------------
+; uh2_content_wanted: (C5) a stream's answer ended, so what its request sent is to arrive, and its connection closes behind that: the place where its
+;   content ends counts for the connection from here on, unless another's lies further on (uh2.content_end: uh2_lingers, uh2_parts). Every other end of
+;   a stream - a cancel, a window that passed, a reset, a refusal - leaves what was sent of it to nobody, and does not come by here.
+;   In: r12 = uh2, r13 = usend. Clobbers rax.
+; -----------------------------------------------------------------------------
+align 16
+uh2_content_wanted:
+    mov     rax, [r13 + usend.h2_content_end]   ; (0: it had none, or its answer cut it short)
+    cmp     rax, [r12 + uh2.content_end]
+    cmovb   rax, [r12 + uh2.content_end]
     mov     [r12 + uh2.content_end], rax
     ret
 
@@ -1141,11 +1173,11 @@ uh2_content_ended:
 ;   closed its own (uh2_read) or takes nothing more (ha_uh2_expire). Closed at once, the kernel would send on by itself, but answer the next frame of
 ;   the server's with a reset, or one that lies here unread, and drop what the server does not have yet, up to 4 MiB: and a server that reads a content says
 ;   WINDOW_UPDATE all the while.
-;   What is on its way the kernel knows (uh2_on_the_way), and uh2.content_end where the last content ended. What was written behind it is counted
+;   What is on its way the kernel knows (uh2_on_the_way), and uh2.content_end where the last of them ended. What was written behind it is counted
 ;   without TLS's own octets, so over TLS a few of those may pass for content: such a connection waits for its server's close, and loses nothing.
 ;   HTTP/3's contents were acknowledged before it comes here (uh2_lingers).
-;   (Mutation testing: without the look at the output nothing ends otherwise, for the next event's write would fail behind the FIN and end the
-;   connection. It stays all the same: TLS's state would be gone while frames still wait, and only the FIN would keep those from leaving in the clear.)
+;   What waits in the output then is of a content that was given up, or says something about the connection. It goes nowhere: TLS's state is gone behind
+;   its close_notify, and only the FIN would keep those octets from leaving in the clear.
 ;   In: rbx = conn (US_H2, no stream open, nothing queued), r12 = uh2; called with rsp 16-aligned. Out: eax = 1: it closes in stages, its timer and its
 ;   events set; 0: the caller closes it. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -1155,14 +1187,14 @@ uh2_parts:
     jnz     .does                           ; (each of its turns comes by here)
     cmp     qword [r12 + uh2.content_end], 0
     je      .no                             ; (HTTP/3's always)
-    call    uh2_lingers
-    jnz     .no                             ; the time for that is over, and the output has some of it still
     call    uh2_on_the_way
-    mov     rcx, [r12 + uh2.left]
-    sub     rcx, [r12 + uh2.content_end]
+    call    uh2_lingers                     ; rcx (rax is kept)
     cmp     rcx, rax
-    jae     .no                             ; whatever is on its way came behind the content
+    jae     .no                             ; whatever is on its way came behind the content; or its end has not even left, for which the time is over: rcx is below 0 then,
+                                            ; and as a count larger than any
     sub     rsp, 8                          ; aligned for the calls
+    mov     rax, [rbx + conn.wlen]
+    mov     [rbx + conn.wsent], rax         ; nothing waits in the output any more (the next flush wipes what it held of credentials)
     cmp     qword [rbx + UPX + upx.tls], 0
     je      .fin
     mov     rdi, rbx
@@ -1172,6 +1204,7 @@ uh2_parts:
     mov     esi, SHUT_WR
     mov     eax, SYS_shutdown
     syscall                                 ; (where the server reset it this fails, and its event says so)
+    and     dword [r12 + uh2.flags], ~UH2F_TLS_OUT  ; (nor in records)
     or      dword [r12 + uh2.flags], UH2F_PARTED | UH2F_CLOSING
     mov     rdi, rbx
     call    uh2_leave_slot                  ; (its keep-alive may have ended it: no request comes here any more)
@@ -3786,6 +3819,7 @@ uh2_answer:
     sub     rsp, 16                         ; three pushes + 16: aligned for the calls
     mov     r13, rdi
     call    uh2_unlink
+    call    uh2_content_wanted              ; (C5)
     or      dword [r12 + uh2.flags], UH2F_ANSWERED
     lea     r14, [r13 + usend.h2_response]
     mov     eax, [r14 + httpasm_client_response.head + httpasm_response_head.flags]
@@ -4386,7 +4420,8 @@ uh2_ping:
 ; -----------------------------------------------------------------------------
 ; uh2_ping_send: (C3c) our keep-alive PING (RFC 9113 6.7) into the output, for the turn's flush (uh2_settle): its
 ;   payload the next count, big-endian - 1, 2, ... as .NET's handler counts its own -, which the server's ACK names
-;   back (uh2_ping); its ACK awaited from now (UH2F_PING, ping_sent_ms), so no other goes before it.
+;   back (uh2_ping); its ACK awaited from now (UH2F_PING, ping_sent_ms), so no other goes before it. (C5) Where more than
+;   UH2_PING_AHEAD octets go before it, what the server has of them is noted, for the end of that wait (uh2_ping_waits).
 ;   In: rbx = conn (open), r12 = uh2. Out: eax = 0, or -ENOMEM (no room for the frame: the caller fails the
 ;   connection, as any turn whose output cannot grow). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -4413,6 +4448,15 @@ uh2_ping_send:
     bswap   rax
     mov     [rdi], rax
     add     qword [rbx + conn.wlen], H2_FRAME_HEADER + 8
+    call    uh2_taken                       ; (C5) rax: what the server has
+    mov     rdx, [rbx + conn.wlen]
+    sub     rdx, [rbx + conn.wsent]
+    add     rdx, [r12 + uh2.left]
+    mov     [r12 + uh2.ping_end], rdx
+    lea     rcx, [rax + UH2_PING_AHEAD]
+    cmp     rcx, rdx
+    cmovge  rax, rdx                        ; next to nothing before it: as if the server had it
+    mov     [r12 + uh2.ping_way], rax
     mov     rax, [rbx + conn.worker]
     mov     rax, [rax + worker.now_ms]
     mov     [r12 + uh2.ping_sent_ms], rax
@@ -4420,6 +4464,42 @@ uh2_ping_send:
     xor     eax, eax
 .out:
     add     rsp, 8
+    ret
+
+; -----------------------------------------------------------------------------
+; uh2_taken: (C5) how many octets of the output the server's kernel has, as far as our socket knows: those that left it, less the ones on their way. Over
+;   TLS it is a little off, by the records that wait for the socket (some 64 KiB at the most) and by TLS's own octets: good enough to see whether anything
+;   moves, and no exact count (uh2_lingers has one). In: rbx = conn (over TCP), r12 = uh2. Out: rax, signed. Clobbers rcx, rdx, rsi, rdi, r11.
+; -----------------------------------------------------------------------------
+align 16
+uh2_taken:
+    call    uh2_on_the_way
+    neg     rax
+    add     rax, [r12 + uh2.left]
+    ret
+
+; -----------------------------------------------------------------------------
+; uh2_ping_waits: (C5) the time for our PING's answer is over: whether the way took it. A PING goes behind what waits before it, up to UH2_OUTPUT_HIGH of a
+;   content in the output and some megabytes in the socket, and a line that takes 50 KB a second needs longer for these than the 20 s which the answer
+;   usually has: a server that reads such a content without a word passed for one that is gone. So the time begins anew where the server took something
+;   since the last look, unless the PING had come to it by then: whoever got it has at least one whole time to answer. A server that is gone takes
+;   nothing, and is found at the first end, as ever.
+;   In: rbx = conn, r12 = uh2, r13 = now. Out: eax = 1: it begins anew; 0: it is over. Clobbers rcx, rdx, rsi, rdi, r11.
+; -----------------------------------------------------------------------------
+align 16
+uh2_ping_waits:
+    mov     rax, [r12 + uh2.ping_way]
+    cmp     rax, [r12 + uh2.ping_end]
+    jge     .over                           ; it was there at the last look, or had next to nothing before it (HTTP/3's always)
+    call    uh2_taken
+    cmp     rax, [r12 + uh2.ping_way]
+    jle     .over                           ; nothing moves
+    mov     [r12 + uh2.ping_way], rax
+    mov     [r12 + uh2.ping_sent_ms], r13
+    mov     eax, 1
+    ret
+.over:
+    xor     eax, eax
     ret
 
 ; -----------------------------------------------------------------------------
@@ -5230,7 +5310,7 @@ uh2_beside:
 ; ha_uh2_expire: an HTTP/2 connection's timer came (ha_up_expire took it off the heap). (C3c) The keep-alive ping first,
 ;   with pings (upstream.ping_delay_ms): an ACK awaited past its end (UH2F_PING: ping_sent_ms + ping_timeout_ms) breaks
 ;   the connection - ha_uh2_fail(-ETIMEDOUT, UF_NONE): its streams fail, or go again as a broken connection's may, its
-;   queue elsewhere -; else a ping whose moment came (silent for the delay since the last octets heard, while a stream
+;   queue elsewhere -, (C5) unless the ping is behind a content that still goes (uh2_ping_waits); else a ping whose moment came (silent for the delay since the last octets heard, while a stream
 ;   is open or always under HTTPASM_UPSTREAM_PING_ALWAYS) goes (uh2_ping_send; the turn's settle sends it). Then:
 ;   The keep-alive: it closes, and a request waiting for room takes its place - (C3c) once its end (uh2.idle_due)
 ;   came: before it the timer was a ping's, and the turn settles (the ping out, the timer again). (C3a step 3) A
@@ -5278,6 +5358,9 @@ ha_uh2_expire:
     add     rcx, [r12 + uh2.ping_sent_ms]
     cmp     rcx, r13
     ja      .kind                           ; its ACK may still come
+    call    uh2_ping_waits                  ; (C5)
+    test    eax, eax
+    jnz     .kind                           ; it was on its way: its time began anew
     mov     rdi, rbx
     mov     esi, -ETIMEDOUT
     mov     edx, UF_NONE                    ; broken: its streams fail or go again where they may, the queue elsewhere
@@ -5963,6 +6046,7 @@ uh2_close_stream:
     mov     r13, rdi
     mov     r14d, esi
     call    uh2_unlink                      ; (rdi = usend)
+    call    uh2_content_wanted              ; (C5)
     test    dword [r13 + usend.h2_flags], UH2S_ENDED_LOCAL
     jnz     .out
     mov     edi, H2_RST_STREAM

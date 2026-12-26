@@ -138,6 +138,25 @@ ha_sealed_sent:
 .end:
 
 ; -----------------------------------------------------------------------------
+; ha_sealed_waits: how many octets wait for the socket in all, in this layer and in those below it, whose records hold this one's (uh2_lingers).
+;   In: rdi = the layer. Out: rcx. Clobbers rdi besides, and nothing else: its caller has the rest in use.
+; -----------------------------------------------------------------------------
+global ha_sealed_waits:function hidden (ha_sealed_waits.end - ha_sealed_waits)
+align 16
+ha_sealed_waits:
+    xor     ecx, ecx
+.layer:
+    add     rcx, [rdi + tlsc.tout_len]
+    sub     rcx, [rdi + tlsc.tout_sent]
+    add     rcx, [rdi + httpasm_tls13_connection.output_end]
+    sub     rcx, [rdi + httpasm_tls13_connection.output_start]
+    mov     rdi, [rdi + tlsc.under]
+    test    rdi, rdi
+    jnz     .layer
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_seal_end: the buffer given back, where there is one and nothing waits in it: what there was to say is said, and the next request may be a while.
 ;   In: rdi = the layer. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------

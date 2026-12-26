@@ -78,8 +78,9 @@ public sealed unsafe class UpstreamH2PingTests
     }
 
     /// <summary>
-    /// A ping whose ACK never comes (300 ms) breaks the connection - the ACK of another payload changes nothing -: the
-    /// open request fails -ETIMEDOUT (its answer's head had come, so it is not sent again) and the connection closes.
+    /// A ping whose ACK never comes (1.5 s) breaks the connection - the ACK of another payload changes nothing -: the
+    /// open request fails -ETIMEDOUT (its answer's head had come, so it is not sent again) and the connection closes, and that at the first end of the ping's time:
+    /// (C5) it begins anew only where a content waited before the ping.
     /// </summary>
     [Fact]
     public void FailsAConnectionWhosePingGoesUnanswered()
@@ -101,19 +102,136 @@ public sealed unsafe class UpstreamH2PingTests
             ended.Set();
         });
         using var engine = new H2Engine();
-        nint upstream = Upstream(origin.Port, o => o with { PingDelayMs = 100, PingTimeoutMs = 300 });
+        nint upstream = Upstream(origin.Port, o => o with { PingDelayMs = 100, PingTimeoutMs = 1_500 });
         try
         {
             H2Call call = engine.Send(upstream, "GET", "/unanswered");
             call.Wait();
             Assert.Equal(Etimedout, call.Error);
             Assert.True(ended.Wait(10_000, TestContext.Current.CancellationToken), "the connection was kept");
-            Assert.InRange(Volatile.Read(ref closed) - Volatile.Read(ref pinged), 250, 5_000);
+            Assert.InRange(Volatile.Read(ref closed) - Volatile.Read(ref pinged), 1_400, 2_900);
             Assert.Equal(1, origin.Connections);
             origin.AssertNoFailures();
         }
         finally
         {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>What becomes of a content that a ping of ours waits behind.</summary>
+    public enum Way
+    {
+        /// <summary>The server reads it slowly, without a word, and answers the ping as it comes to it.</summary>
+        Slow,
+
+        /// <summary>The same, but the ping is never answered, and what lies behind it is read as slowly.</summary>
+        Unanswered,
+
+        /// <summary>The server has stopped reading.</summary>
+        Blocked,
+    }
+
+    /// <summary>
+    /// (C5) A ping goes behind whatever waits before it: here megabytes of an upload, in the client's output and in its socket, to a server that gave its windows away at once and takes 128 KiB every 120 ms without a word. These need longer than
+    /// the ping's answer has (1 s), and the connection lives all the same: that time begins anew while the server takes something. Once it has the ping it must answer, within that time or - its arrival is seen at the time's end alone - twice that. And
+    /// a server that takes nothing is given up at the first end. (Until 2026-12-26 each of them was.)
+    /// </summary>
+    /// <param name="way">What the server does.</param>
+    [Theory]
+    [InlineData(Way.Slow)]
+    [InlineData(Way.Unanswered)]
+    [InlineData(Way.Blocked)]
+    public void AwaitsAPingBehindAContentWhileThatMoves(Way way)
+    {
+        Platform.RequireLinuxX64();
+        byte[] content = Pattern(way == Way.Unanswered ? 9_000_000 : 5_000_000), heard = [];
+        long begun = 0, pinged = 0;
+        using var over = new ManualResetEventSlim();
+        var clock = Stopwatch.StartNew();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake((4, 0x7FFFFFFF));                        // SETTINGS_INITIAL_WINDOW_SIZE
+            peer.AutoGrant = false;
+            peer.SendU32(H2Peer.WindowUpdate, 0, 0x7FFFFFFFu - 65535);
+            Volatile.Write(ref begun, clock.ElapsedMilliseconds);
+            if (way == Way.Blocked)
+            {
+                over.Wait(20_000);
+                return;
+            }
+
+            var octets = new List<byte>();
+            int batch = 0;
+            try
+            {
+                while (peer.ReadFrame() is { } frame)
+                {
+                    if (frame.Type == H2Peer.Ping && (frame.Flags & H2Peer.Ack) == 0)
+                    {
+                        Interlocked.CompareExchange(ref pinged, clock.ElapsedMilliseconds, 0);
+                        if (way == Way.Slow)
+                        {
+                            peer.SendFrame(H2Peer.Ping, H2Peer.Ack, 0, frame.Payload);
+                        }
+                    }
+                    else if (frame.Type == H2Peer.Data)
+                    {
+                        octets.AddRange(frame.Payload);
+                        batch += frame.Payload.Length;
+                        if (batch >= 131_072 && (pinged == 0 || way == Way.Unanswered))
+                        {
+                            batch = 0;
+                            Pause.AtLeast(120);
+                        }
+
+                        if ((frame.Flags & H2Peer.EndStream) != 0 && way == Way.Slow)
+                        {
+                            heard = [.. octets];
+                            peer.Respond(frame.Stream, 200, "read"u8.ToArray());
+                        }
+                    }
+                }
+            }
+            catch (Exception e) when (e is SocketException or IOException)
+            {
+                // the client gave the connection up with something unread: the same end
+            }
+
+            over.Set();
+        }, receiveBuffer: 65_536);
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, o => o with { PingDelayMs = 100, PingTimeoutMs = way == Way.Blocked ? 2_000u : 1_000u });
+        try
+        {
+            H2Call call = engine.Send(upstream, "POST", "/slow", body: content);
+            call.Wait();
+            long ended = clock.ElapsedMilliseconds;                 // (by the client: the server hears of a close behind the megabytes that are on their way still)
+            switch (way)
+            {
+                case Way.Slow:
+                    Assert.Equal((0, 200, "read"), (call.Error, call.Status, call.BodyText));
+                    Assert.Equal(Digest(content), Digest(heard));
+                    Assert.InRange(Volatile.Read(ref pinged) - begun, 1_300, 15_000);   // (the way took longer than the ping's time, or this showed nothing)
+                    break;
+                case Way.Unanswered:
+                    Assert.Equal(Etimedout, call.Error);
+                    Assert.InRange(Volatile.Read(ref pinged) - begun, 1_300, 15_000);
+                    Assert.InRange(ended - pinged, 900, 2_900);     // (the rest of the content would take longer than that)
+                    Assert.True(over.Wait(10_000, TestContext.Current.CancellationToken), "the connection was kept");
+                    break;
+                default:
+                    Assert.Equal(Etimedout, call.Error);
+                    Assert.InRange(ended - Volatile.Read(ref begun), 2_000, 3_900);     // (its second end would come at 4.1 s)
+                    break;
+            }
+
+            Assert.Equal(1, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            over.Set();
             Native.UpstreamDestroy(upstream);
         }
     }
