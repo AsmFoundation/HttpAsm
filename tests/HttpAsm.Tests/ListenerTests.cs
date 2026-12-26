@@ -166,6 +166,45 @@ public sealed class ListenerTests
     }
 
     /// <summary>
+    /// (M5's client, C5) Two servers of one user told the same port. Over TCP alone both start, and new connections go to either: what httpasm.h and the guide warn of. With QUIC the second one's start fails with -EADDRINUSE, for it looks
+    /// at the port's UDP side first.
+    /// </summary>
+    /// <param name="quic">Both speak HTTP/3 beside.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SharesItsPortWithASecondServerOverTcpAlone(bool quic)
+    {
+        Platform.RequireLinuxX64();
+        using var config = new QuicServerConfig(protocols: ["h3"]);
+        TestServer.OptionsEdit both = quic ? config.Options() : (ref ServerOptions _) => { };
+        using var first = new TestServer(x => x.Respond(200, "first"), workers: 1, edit: both);
+        TestServer Second() => new(x => x.Respond(200, "second"), workers: 1, edit: (ref ServerOptions o) =>
+        {
+            both(ref o);
+            o.Port = (ushort)first.Port;
+        });
+        if (quic)
+        {
+            Assert.Contains("httpasm_server_start: -98", Assert.Throws<InvalidOperationException>(Second).Message);     // -EADDRINUSE
+            return;
+        }
+
+        using TestServer second = Second();
+        Assert.Equal(first.Port, second.Port);
+        // The kernel chooses by a hash of both addresses, the client's port in it: two hundred connections do not all go one way.
+        HashSet<string> answered = [];
+        for (int i = 0; i < 200 && answered.Count < 2; i++)
+        {
+            using var c = new RawConnection(first.Port);
+            c.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+            answered.Add(c.ReadResponse().Text);
+        }
+
+        Assert.Equal(["first", "second"], answered.Order(StringComparer.Ordinal));
+    }
+
+    /// <summary>
     /// A flag this library does not know makes create fail with -EINVAL - silently ignored, it would leave a caller built
     /// against a later header believing the server does what it never will. The three TCP flags pass. (M4 step 6b:
     /// 0x0008 is HTTPASM_SERVER_QUIC_RETRY now, refused without a QUIC configuration for the same reason -

@@ -14489,4 +14489,13 @@ Four parts were planned. Most of the work was under them: whatever a part met of
 
 *Found the same evening,* by the first run of CI whose machines each had a part: a handler that its program forgot held that program's proxy until the engine had ended ("C5, how a handler ends"), and a mark of the coverage list needed no failure of memory (C3e's record).
 
+*And the one failure of C5's that had no cause has one.* In CI run 51887351117 (the suite at v2 on epoll) `H3ServerTests.GivesUpAnUnansweredExchangeAtTheGracesEnd` started its server again behind a stop, and none of six datagrams was answered; 9,858 runs of it since, and a look at every
+  descriptor that the suite closes, had found nothing. The library was right and the tests were wrong. A server made with port 0 goes to another port where its last one is taken (`httpasm.h`), and this one's was anybody's for the five seconds of its grace; `TestServer.Port` went on naming
+  the old one. With a listener of .NET's put at that port meanwhile, the message is CI's but for its clock. The 9,858 runs were copies of that one test, whose servers speak QUIC and so leave a port alone whose UDP side a stopping server still has: it takes a listener of another kind, and
+  only the whole suite makes those. One pass of it has 9,200 that ask for any port, in 656 s, 70 in five seconds on average, and the kernel has 14,116 ports for them: if each were there still when the server comes back, one stop in 200 would lose its port, and most are gone by then.
+  The tests' servers say where they are behind each start now, and their port stays out of the kernel's choices while they are stopped (`HeldPort`; `TestServerTests` holds both, and fails without either). Lesson: what failed once among others has to be repeated among others.
+
+*What that look found beside:* over TCP alone a second server of the same user is not refused on a port. The listeners of both have SO_REUSEPORT, both start, and of 200 connections the two took 109 and 91 on epoll, 98 and 102 on io_uring. With QUIC the second start fails with `-EADDRINUSE`
+  (`udp_port_taken`). The guide had promised that for both; it says what happens now, `httpasm.h` too, and `ListenerTests.SharesItsPortWithASecondServerOverTcpAlone` holds it. Whether TCP is to refuse as well is the owner's to decide.
+
 *Left, for C6 and on the owner's word:* what the records above name under "Left"; the questions for the owner are written down as pages. Next: C6, parity.

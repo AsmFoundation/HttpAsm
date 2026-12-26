@@ -1263,13 +1263,14 @@ public sealed class QuicServerTests
         using var quic = new QuicServerConfig();
         using var server = new TestServer(x => x.Respond(200, x.Target), workers: 3, edit: quic.Options());
         using var world = HqWorld();
+        int port = server.Port;
         for (int round = 0; round < 3; round++)
         {
             if (round > 0)
             {
                 server.Stop();
                 Assert.Equal(0, server.Start());
-                Assert.Equal(server.Port, Native.ServerPort(server.Pointer));
+                Assert.Equal(port, server.Port);
             }
 
             using var client = new QuicUdpClient(world, server.Port);

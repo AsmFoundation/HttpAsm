@@ -236,11 +236,10 @@ public sealed class HttpClientOptionsTests
     public async Task FailsARefusedConnectAtOnceAndDialsAgain(HttpAsmClientEngine engine)
     {
         Platform.RequireLinuxX64();
-        // A port nothing listens on: bound, then let go (a listener that accepted nothing leaves no TIME_WAIT).
-        var probe = new TcpListener(IPAddress.Loopback, 0);
-        probe.Start();
-        var port = ((IPEndPoint)probe.LocalEndpoint).Port;
-        probe.Stop();
+        // Bound, and not listening yet: the kernel refuses every connection. (It was a port let go of, which another test's listener could be given meanwhile.)
+        using var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        var port = ((IPEndPoint)listener.LocalEndPoint!).Port;
         using var client = Client(engine, _ => { });
 
         for (var i = 0; i < 2; i++)
@@ -251,25 +250,17 @@ public sealed class HttpClientOptionsTests
             Assert.True(clock.ElapsedMilliseconds < 2_000, $"the refusal took {clock.ElapsedMilliseconds} ms");
         }
 
-        var listener = new TcpListener(IPAddress.Loopback, port);
-        listener.Start();
-        try
+        listener.Listen();
+        var serve = Task.Run(() =>
         {
-            var serve = Task.Run(() =>
-            {
-                using var socket = listener.AcceptSocket();
-                RawUpstream.ReadHead(socket);
-                socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nback"u8.ToArray());
-                RawUpstream.WaitForClose(socket);
-            }, TestContext.Current.CancellationToken);
-            Assert.Equal("back", await client.GetStringAsync($"http://127.0.0.1:{port}/", TestContext.Current.CancellationToken));
-            client.Dispose();
-            await serve.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
-        }
-        finally
-        {
-            listener.Stop();
-        }
+            using var socket = listener.Accept();
+            RawUpstream.ReadHead(socket);
+            socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nback"u8.ToArray());
+            RawUpstream.WaitForClose(socket);
+        }, TestContext.Current.CancellationToken);
+        Assert.Equal("back", await client.GetStringAsync($"http://127.0.0.1:{port}/", TestContext.Current.CancellationToken));
+        client.Dispose();
+        await serve.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
     }
 
     /// <summary>

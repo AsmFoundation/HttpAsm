@@ -6,6 +6,7 @@
 |---|---|---|
 | `httpasm_server_create` fails with `-EINVAL` | not exactly one of `handler` and `ring_slots`; a `ring_slots` that is not a power of two from 16 to 65,536; an unknown flag; a TLS or QUIC configuration init did not fill; QUIC options without a QUIC configuration; an HTTP/3 configuration with too few unidirectional streams | fix the option it names |
 | `httpasm_server_start` fails with `-EADDRINUSE` (-98) | the named port is taken - on TCP or, with QUIC, on UDP, a server still in its stop's grace included | wait for the other server's stop to end, choose another port, or pass 0 |
+| Some connections are answered by another program, or by an old build of yours | a second HttpAsm server of the same user listens on the port: over TCP alone, without QUIC, both start | end the other one (`ss -ltnp` names who listens) |
 | io_uring was asked for and `httpasm_server_io` says epoll or mixed | the kernel refused the ring: Docker's default seccomp profile, an old kernel, `io_uring_disabled`, or `RLIMIT_MEMLOCK` on Linux 6.14 to 7.2 | raise the memory-lock limit, or run on epoll: it serves the same |
 | Requests answered 500 and the connection closed | the handler returned without answering or deferring | answer or defer in every path of the handler |
 | Requests answered 503 or reset with REFUSED_STREAM | a full ring (ring delivery), or the program refused them | more takers' speed, a larger `ring_slots`, or less load |

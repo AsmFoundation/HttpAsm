@@ -8704,7 +8704,11 @@ typedef struct httpasm_server_options {
                                    same user: a server still in its stop's grace keeps its UDP
                                    side until the stop ends, and a server started on that port
                                    meanwhile fails rather than share it (the kernel would hand a
-                                   share of its new clients to the stopping one) */
+                                   share of its new clients to the stopping one). Footgun: that
+                                   look is at the UDP side, which only a server with QUIC has.
+                                   Two servers of one user over TCP alone both start on a port,
+                                   and the kernel spreads its new connections over the two: a
+                                   program started twice by mistake hears of nothing */
     uint16_t flags;             /* HTTPASM_SERVER_* */
     httpasm_h1_limits limits;   /* the heads' limits */
     uint32_t min_data_rate;     /* octets a second a transfer must keep to outlive the idle

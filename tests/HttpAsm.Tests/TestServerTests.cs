@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 
 namespace HttpAsm.Tests;
 
@@ -37,6 +39,102 @@ public sealed class TestServerTests
         var server = new TestServer(x => x.Respond(200, "ok"));
         server.Dispose();
         await Assert.ThrowsAsync<ObjectDisposedException>(() => server.StopInBackground(ct).WaitAsync(TimeSpan.FromSeconds(5), ct));
+    }
+
+    /// <summary>
+    /// (M5's client, C5) A server that finds its port taken when it starts again goes to another one - it was made with port 0, for which any will do -, and <see cref="TestServer.Port"/> names that one from then on. It had named the old
+    /// one for good, so that a test went on asking where nobody was (CI run 51887351117: <see cref="HeldPort"/>).
+    /// </summary>
+    [Fact]
+    public void SaysWhereItWentWhenItsPortWasTaken()
+    {
+        Platform.RequireLinuxX64();
+        using var server = new TestServer(x => x.Respond(200, "here"));
+        using var ringed = DeliveryServer.Ringed(16);
+        (int first, int second) = (server.Port, ringed.Port);
+        server.Stop();
+        ringed.Stop();
+        using var one = new TcpListener(IPAddress.Loopback, first);             // by its number: a held port is out of the kernel's choices, not out of a program's
+        using var other = new TcpListener(IPAddress.Loopback, second);
+        one.Start();
+        other.Start();
+
+        Assert.Equal(0, server.Start());
+        Assert.Equal(0, ringed.Start());
+
+        Assert.NotEqual(first, server.Port);
+        Assert.NotEqual(second, ringed.Port);
+        Assert.Equal(Native.ServerPort(server.Pointer), server.Port);
+        Assert.Equal(Native.ServerPort(ringed.Pointer), ringed.Port);
+        using var c = new RawConnection(server.Port);
+        c.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+        Assert.Equal("here", c.ReadResponse().Text);
+    }
+
+    /// <summary>
+    /// (M5's client, C5) The port of a stopped server is not the kernel's to give: a listener that asks for any port is not given it, over neither family, and the server, started again, is where it was (<see cref="HeldPort"/>). Disposed,
+    /// it lets go of the port.
+    /// </summary>
+    [Fact]
+    public unsafe void KeepsItsPortWhileItIsStopped()
+    {
+        Platform.RequireLinuxX64();
+        if (!Platform.KernelAtLeast(6, 3))
+        {
+            Assert.Skip("this kernel has no IP_LOCAL_PORT_RANGE, which asks for one port as the kernel's own choice");
+        }
+
+        using var server = new TestServer(x => x.Respond(200, "here"), edit: (ref ServerOptions o) => o.Address6[15] = 1);     // 127.0.0.1 and ::1
+        using var ringed = DeliveryServer.Ringed(16);
+        (int first, int second) = (server.Port, ringed.Port);
+        ringed.Stop();
+        for (int stops = 0; stops < 2; stops++)                                  // (stopped twice: the second stop finds the port held already)
+        {
+            server.Stop();
+            Assert.False(Offered(first, IPAddress.Loopback), "the kernel gave away the port of a stopped server");
+            Assert.False(Offered(first, IPAddress.IPv6Loopback), "the kernel gave away the port of a stopped server over IPv6");
+            Assert.False(Offered(second, IPAddress.Loopback), "the kernel gave away the port of a stopped server that delivers by rings");
+        }
+
+        Assert.Equal(0, server.Start());
+        Assert.Equal(0, ringed.Start());
+        Assert.Equal((first, second), (server.Port, ringed.Port));
+
+        // And the look can tell: a port that was let go of is given. (Ten of them: a test beside this one may be given it first.)
+        Assert.Contains(Enumerable.Range(0, 10), _ =>
+        {
+            int free;
+            using (var gone = new TestServer(x => x.Respond(200, "here")))
+            {
+                gone.Stop();
+                free = gone.Port;
+            }
+
+            return Offered(free, IPAddress.Loopback);
+        });
+    }
+
+    /// <summary>Whether the kernel gives a port to a listener that asks for any: asked by one whose range is that port alone (IP_LOCAL_PORT_RANGE of ip(7), Linux 6.3).</summary>
+    /// <param name="port">The port, one that the kernel chose before: outside of net.ipv4.ip_local_port_range the option is passed over.</param>
+    /// <param name="address">The address the listener wants.</param>
+    /// <returns>Whether it got the port (and let go of it).</returns>
+    /// <exception cref="SocketException">The kernel refused for another reason than that the port is taken.</exception>
+    private static bool Offered(int port, IPAddress address)
+    {
+        const int SolIp = 0, IpLocalPortRange = 51;
+        using var asking = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+        asking.SetRawSocketOption(SolIp, IpLocalPortRange, BitConverter.GetBytes(((uint)port << 16) | (uint)port));      // the range's upper end, then its lower one
+        try
+        {
+            asking.Bind(new IPEndPoint(address, 0));
+        }
+        catch (SocketException e) when (e.SocketErrorCode == SocketError.AddressAlreadyInUse)
+        {
+            return false;
+        }
+
+        Assert.Equal(port, ((IPEndPoint)asking.LocalEndPoint!).Port);            // (another one: the option was passed over, and the look says nothing)
+        return true;
     }
 }
 

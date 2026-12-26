@@ -84,11 +84,14 @@ kernel's TCP port taken on the UDP side - another program's socket, or IPv6's be
 everything and tries again from port 0, up to 8 times. A port the caller named is never changed: such a start
 fails with `-EADDRINUSE`.
 
-"Taken" includes another server's SO_REUSEPORT sockets, of this process or one of the same user. A server
+On the UDP side "taken" includes another server's SO_REUSEPORT sockets, of this process or one of the same user. A server
 in its stop's grace keeps its UDP side until the stop ends; a server started on that port meanwhile would
 join the group, and the kernel would hand a share of its new clients to the stopping one. So each start
 probes the port first, with a socket bound to the loopback device, which the kernel refuses for any live
 socket there but not for a stopped server's detached one.
+
+TCP's side has no such probe: a stopping server's listeners are closed at once, so none of them could take a
+new client. Two running servers of one user without QUIC share a port, each with its part of the connections.
 
 ## Forks
 

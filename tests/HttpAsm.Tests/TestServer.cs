@@ -365,8 +365,12 @@ internal sealed unsafe class TestServer : IDisposable
     /// <param name="options">The options, the harness's defaults already in them.</param>
     public delegate void OptionsEdit(ref ServerOptions options);
 
-    /// <summary>The port the server listens on.</summary>
-    public int Port { get; }
+    /// <summary>The port the server listens on, or listened on last: a start behind a stop may have moved it (<see cref="Start"/>).</summary>
+    /// <remarks>Ask for it anew behind every start. A number kept from before may be somebody else's.</remarks>
+    public int Port { get; private set; }
+
+    /// <summary>(M5's client, C5) <see cref="Port"/> kept for this server while it is stopped, or null.</summary>
+    private HeldPort? held;
 
     /// <summary>(M4 step 6a) The families its listeners serve now: <see cref="ServerIo.Ipv4"/> and
     /// <see cref="ServerIo.Ipv6"/> bits, 0 while stopped.</summary>
@@ -415,17 +419,21 @@ internal sealed unsafe class TestServer : IDisposable
                 Native.ServerDestroy(server);
                 server = 0;
                 self.Free();
+                held?.Dispose();
+                held = null;
             }
         }
     }
 
-    /// <summary>Stops the server without freeing it (in-flight exchanges finish first).</summary>
+    /// <summary>Stops the server without freeing it (in-flight exchanges finish first). Its TCP port stays out of the kernel's choices until it starts again or is disposed (<see cref="HeldPort"/>).</summary>
     /// <exception cref="ObjectDisposedException">The server was disposed first (<see cref="life"/>): nothing is stopped.</exception>
+    /// <exception cref="System.Net.Sockets.SocketException">Its port could not be kept: nothing is stopped.</exception>
     public void Stop()
     {
         lock (life)
         {
             ObjectDisposedException.ThrowIf(server == 0, this);
+            held ??= new HeldPort(Port, Listening);                     // before its listeners close: there is no moment in which the port is anybody's
             Native.ServerStop(server);
         }
     }
@@ -443,7 +451,7 @@ internal sealed unsafe class TestServer : IDisposable
     public Task StopInBackground(CancellationToken ct) =>
         Task.Factory.StartNew(Stop, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
-    /// <summary>Starts the server again after <see cref="Stop"/>, on the same port.</summary>
+    /// <summary>Starts the server again after <see cref="Stop"/>: on the same port, or on another where somebody took that one by its number (over TCP, or its UDP side). <see cref="Port"/> says which.</summary>
     /// <returns>0, or -errno: -EINVAL when it runs already.</returns>
     /// <exception cref="ObjectDisposedException">The server was disposed first: nothing is started.</exception>
     public int Start()
@@ -451,7 +459,15 @@ internal sealed unsafe class TestServer : IDisposable
         lock (life)
         {
             ObjectDisposedException.ThrowIf(server == 0, this);
-            return Native.ServerStart(server);
+            int started = Native.ServerStart(server);
+            if (started == 0)
+            {
+                Port = Native.ServerPort(server);                       // (a server made with port 0 goes elsewhere when its last port is taken: httpasm.h)
+                held?.Dispose();                                        // its listeners are on the port again
+                held = null;
+            }
+
+            return started;
         }
     }
 

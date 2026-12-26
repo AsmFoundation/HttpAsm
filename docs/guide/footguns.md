@@ -12,7 +12,8 @@
   connection's memory; an answer after the destroy uses freed memory.
 - **Naming one family's address listens on that family alone.** A server told 127.0.0.1 never listens on IPv6.
 - **One server per port.** Another process's SO_REUSEPORT socket on the port, under the same user, joins the group and
-  takes a share of the connections or datagrams.
+  takes a share of the connections or datagrams. A second HttpAsm server fails to start there with QUIC, and shares the
+  port over TCP alone ([Ports](server.md#ports)).
 - **`min_data_rate` counts what the kernel took.** A client with a large receive buffer takes the first megabytes at
   once and is judged on how it reads the rest.
 - **On Linux 6.14 to 7.2, io_uring's rings are charged to `RLIMIT_MEMLOCK`,** and a worker past it silently runs on

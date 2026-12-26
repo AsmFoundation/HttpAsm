@@ -100,6 +100,10 @@ IPv6 - name both, or set both flags. `httpasm_server_listening` tells what liste
 - **One server per port:** a server still in its stop's grace keeps its UDP side, so a new server on that port fails
   until the stop ends.
 
+**Footgun:** over TCP alone, without QUIC, a second HttpAsm server of the same user is not refused. The listeners of both
+have SO_REUSEPORT, so both starts succeed and the kernel spreads new connections over the two. A program started twice by
+mistake hears of nothing.
+
 ## Backends
 
 Workers wait on epoll by default. `HTTPASM_SERVER_URING` gives each worker its own io_uring (Linux 5.13 and later),

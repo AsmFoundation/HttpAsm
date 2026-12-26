@@ -7,7 +7,7 @@ namespace HttpAsm.Tests;
 /// <summary>
 /// (M5's client, C5) Who holds a UDP port on this machine, as the kernel lists it: part of the message of a handshake that nobody answered (<see cref="QuicUdpClient.Pump"/>). In CI run 51887351117 a server that had just started again
 /// answered none of six datagrams, and in 9,858 runs of that test since it answered every time (2026-12-26). The message could not say whether they lay unread in the server's socket, had been dropped there, or had gone to another
-/// socket at its port.
+/// socket at its port. (They had gone to nobody: the server had come back at another port, <see cref="HeldPort"/>. This line would have said so at once.)
 /// </summary>
 internal static class UdpHolders
 {

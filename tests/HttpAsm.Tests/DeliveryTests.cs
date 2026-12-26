@@ -363,8 +363,11 @@ internal sealed unsafe class DeliveryServer : IDisposable
     /// <summary>A handler that is never called (for create's argument checks only).</summary>
     public static nint NoHandler => (nint)(delegate* unmanaged[Cdecl]<nint, nint, void>)&Unused;
 
-    /// <summary>The port the server listens on.</summary>
-    public int Port { get; }
+    /// <summary>The port the server listens on, or listened on last: a start behind a stop may have moved it (<see cref="Start"/>).</summary>
+    public int Port { get; private set; }
+
+    /// <summary>(M5's client, C5) <see cref="Port"/> kept for this server while it is stopped, or null (<see cref="HeldPort"/>).</summary>
+    private HeldPort? held;
 
     /// <summary>The native server, for tests that call the C ABI themselves.</summary>
     public nint Pointer => server;
@@ -435,13 +438,15 @@ internal sealed unsafe class DeliveryServer : IDisposable
     /// comes after the disposal refuses instead of calling the library on NULL.</summary>
     private readonly Lock life = new();
 
-    /// <summary>Stops the server (in-flight exchanges finish first; each ring closes).</summary>
+    /// <summary>Stops the server (in-flight exchanges finish first; each ring closes). Its TCP port stays out of the kernel's choices until it starts again or is disposed (<see cref="HeldPort"/>).</summary>
     /// <exception cref="ObjectDisposedException">The server was disposed first: nothing is stopped.</exception>
+    /// <exception cref="System.Net.Sockets.SocketException">Its port could not be kept: nothing is stopped.</exception>
     public void Stop()
     {
         lock (life)
         {
             ObjectDisposedException.ThrowIf(server == 0, this);
+            held ??= new HeldPort(Port, Native.ServerListening(server));    // before its listeners close (TestServer.Stop says why)
             Native.ServerStop(server);
         }
     }
@@ -453,7 +458,7 @@ internal sealed unsafe class DeliveryServer : IDisposable
     public Task StopInBackground(CancellationToken ct) =>
         Task.Factory.StartNew(Stop, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
-    /// <summary>Starts the server again after <see cref="Stop"/>, on the same port.</summary>
+    /// <summary>Starts the server again after <see cref="Stop"/>: on the same port, or on another where somebody took that one by its number. <see cref="Port"/> says which.</summary>
     /// <returns>0, or -errno.</returns>
     /// <exception cref="ObjectDisposedException">The server was disposed first: nothing is started.</exception>
     public int Start()
@@ -461,7 +466,15 @@ internal sealed unsafe class DeliveryServer : IDisposable
         lock (life)
         {
             ObjectDisposedException.ThrowIf(server == 0, this);
-            return Native.ServerStart(server);
+            int started = Native.ServerStart(server);
+            if (started == 0)
+            {
+                Port = Native.ServerPort(server);
+                held?.Dispose();                                        // its listeners are on the port again
+                held = null;
+            }
+
+            return started;
         }
     }
 
@@ -474,6 +487,8 @@ internal sealed unsafe class DeliveryServer : IDisposable
             {
                 Native.ServerDestroy(server);
                 server = 0;
+                held?.Dispose();
+                held = null;
             }
         }
     }
