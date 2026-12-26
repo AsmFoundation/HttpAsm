@@ -96,6 +96,21 @@ The first run left some 400 tests without a reason. What a program would have me
 | Cancels a request whose content knows no token, over the blocking engine | Waited until the content was done | The content's next write ends it |
 | Has a password for a server that offers `Basic` beside `Negotiate`, as IIS does | Opened a second connection for the answer, now and then | The answer goes over the connection of the refusal |
 
+## Cases drawn by a number
+
+Whoever writes a feature writes its tests, so nobody asks what happens where two of them meet: a redirect whose next place wants credentials, a cookie that comes with a challenge, a compressed answer behind both.
+Two classes of HttpAsm's own tests make such cases from a number, and .NET's handler says what is right:
+
+- **`HttpClientScenarioTests`:** the settings of a handler, the requests of a program, and a server that answers each by what it asks for and by how often that was asked, its answers cut into reads anywhere. .NET's handler runs it, and
+  `HttpAsmHandler` over both of its engines; and both again through a proxy that reads the requests and through a SOCKS 5 one, over the engine that goes through proxies. What the server read and what the program got have to be the same.
+- **`HttpClientStreamScenarioTests`:** the same for requests that share a connection, .NET's handler over HTTP/2 and `HttpAsmHandler` over HTTP/2 and HTTP/3, with contents both ways, resets and trailers.
+
+139 of the first 400 cases differed, after every feature's own tests had passed; each led to a mend, or to a difference on purpose that the generator keeps off. 240 cases of each class run with every change, and 180 more through proxies.
+A control in each class gives the handler another setting and has to be found out.
+
+**2026-12-26,** on GitHub's machines, some on epoll and some on io_uring: the numbers up to 85,000 of the first class, and none differed; and up to 145,000 of the second, where eleven did, none by a fault of `HttpAsmHandler`'s. Nine were cases that the generator should
+not make - their answer hung on a moment, or both sides waited for each other -, and it makes them no more. In two it was .NET's handler that did not end every run alike.
+
 ## .NET's stress program
 
 A test asks what somebody thought of. `HttpStress`, which .NET's team leaves running against its handler, asks by lot: fifteen kinds of request - contents that come an octet at a time, answers cut off, trailers, both sides talking at once -

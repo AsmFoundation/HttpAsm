@@ -378,3 +378,19 @@ cases:
 
 **curl's build:** neither Ubuntu 24.04's curl nor CI's speaks HTTP/3, so `tests/interop/curl/build.sh`
 builds one from pinned releases.
+
+## Other people's servers
+
+Every server above was set up by somebody who tests HttpAsm. `tests/interop/sites.cs` asks 216 addresses on the Internet that nobody here had a hand in: pages that many people open, content networks, documentation sites, servers kept for tests of redirects,
+cookies, credentials and codings, and certificates of every authority. The whole `HttpClient` handler takes part, as a program has it. Each address is fetched seven ways: by .NET's `SocketsHttpHandler` and by `HttpAsmHandler`
+over HTTP/1.1, over HTTP/2 and over HTTP/3, the last two "or lower", and over HTTP/1.1 by its blocking engine too. What a program sees has to be what it sees over .NET's: the status, where the redirects led, the type and the
+charset, how the text begins, and of a content that never changes every octet. Where two answers differ both are asked again, for a page may be another one each time.
+
+**2026-12-26,** from one of GitHub's machines:
+
+- **No difference stayed.** Ten came and went, from servers that were down or slow in those minutes, and one server gives each new visitor one of two pages by lot.
+- **Four servers are refused, as they should be.** All are badssl.com's: their TLS 1.2 lacks the extended master secret, and without it a client should give the handshake up unless it wants old servers too (RFC 7627 5.2). .NET's handler takes them.
+- **HTTP/3 carried 65 of 195 answers,** and 3 of 200 over .NET's handler, which asks for it only once a server has said that it speaks it. `HttpAsmHandler` tries it beside TCP from the first request on.
+- **How long a page takes is the network's part:** .NET's time over HttpAsm's, the geometric mean, was 1.00 over HTTP/1.1 and HTTP/3 and 0.98 over HTTP/2.
+
+It needs the Internet, and its verdict is other people's to change. So it is run by hand when much of the handler changed, and no gate depends on it.
