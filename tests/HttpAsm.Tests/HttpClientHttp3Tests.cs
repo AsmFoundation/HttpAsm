@@ -651,7 +651,9 @@ public sealed class HttpClientHttp3Tests
         {
             Assert.Equal("2.0 20", await ask());
             var clock = Stopwatch.StartNew();
-            while (clock.ElapsedMilliseconds < 1_300)               // (long enough for the value to be read again)
+            // (Long enough for the value to be read again. Where that has the host looked up a second time, until it was: on a busy machine the last answer within the time may come too early for it, and the lookup is told
+            // behind the answer that leads to it.)
+            while (clock.ElapsedMilliseconds < 1_300 || (how == "fails" && looked.Count < 2 && clock.ElapsedMilliseconds < 20_000))
             {
                 Assert.Equal("2.0 20", await ask());
                 await Task.Delay(50, TestContext.Current.CancellationToken);

@@ -706,10 +706,16 @@ internal sealed class BlockingEngine : IClientEngine
 
         /// <inheritdoc/>
         /// <remarks>(C1) Every idle client past its windows is closed, the rest kept. A request
-        /// renting meanwhile may find the bag empty for those microseconds and dial: never a client used twice.</remarks>
+        /// renting meanwhile may find the bag empty for those microseconds and dial: never a client used twice. (C5) That is seldom: where nobody is past a window, as at most looks, nobody is taken out. Until 2026-12-26 every
+        /// look emptied the bag for a moment, and who asked in it whether a connection was open (<see cref="IsUnused"/>) heard no.</remarks>
         internal override void LookAfter()
         {
             var now = Environment.TickCount64;
+            var past = false;
+            foreach (var idle in _idle)                                     // (a copy of the bag, which stays as it is)
+                past |= Expired(idle, now);
+            if (!past)
+                return;
             var keep = new List<Idle>();
             while (_idle.TryTake(out var idle))
             {

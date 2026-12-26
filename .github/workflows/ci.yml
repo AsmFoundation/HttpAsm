@@ -525,7 +525,7 @@ jobs:
           bash tests/coverage/run.sh runs > coverage.md || status=$?
           if [ "$status" -ne 0 ]; then
             echo "::error::the runs against the Coverage build failed with $status"
-            grep -n -E '\[FAIL\]' -A 25 coverage.md | head -300 || true
+            grep -n -E '\[FAIL\]' -A 80 coverage.md | head -400 || true      # (two handlers' runs of one case, one below the other, are long)
             tail -120 coverage.md
           fi
           exit "$status"
