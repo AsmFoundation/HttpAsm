@@ -14185,6 +14185,9 @@ C5 changed in the two clients, and looked for what no test asked. Each finding i
     window of its own.
   - *What is not mended by it:* a content that its caller is still writing when the answer ends is cut short with RST_STREAM(CANCEL) over HTTP/2, and reset over HTTP/3. .NET's handler goes on with it until the server says that it wants no more.
   - *Shown by* `UpstreamLingerTests`, `HttpClientDisposeTests.DeliversAContentThatWasAnsweredEarly` and three of `UpstreamH3Tests`' own.
+- **An answer framed twice** (2026-12-26, a suspicion of that reading's that had been left). One with a `Content-Length` and in chunks is read by its chunks (RFC 9112 6.3), and its connection carried the next request, as .NET's handler has it. Whoever
+  stands between and goes by the length hands on, behind the last chunk, what is the rest of the answer to him, and here the answer to the next request: over a proxy's connection, another server's. "Ought to be handled as an error", says the RFC. Refusing it
+  would part programs from servers that send both by mistake, so it is its connection's last (`h1/response.asm`, one test more for an answer in chunks). *Shown by* `GivesNobodyTheRestOfAnAnswerFramedTwice`, where the second request got the first server's words.
 
 
 **C5, the machine's roots** (2026-12-25). `httpasm_trust_store_load_system` read the distribution's bundle, and `/etc/ssl/certs` only where there was none, "for the folder would repeat it". A container's mount proves that wrong: a cluster's own root lies beside

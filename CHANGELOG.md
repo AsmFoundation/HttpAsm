@@ -167,6 +167,11 @@ to the reader. A read gets all that is there now. Over TLS such an answer takes 
 - **In the C ABI** `httpasm_upstream_read` without `HTTPASM_UPSTREAM_READ_FILL` gathers what one turn of the connection brings, over HTTP/1.1 as over HTTP/2 and HTTP/3. What came before the connection broke is an answer with status 0, and the failure is the next read's.
 - **Chunks are decoded up to 21 times faster on Intel's processors** (`httpasm_h1_chunked_decode`: chunks of 16 KiB) and by a quarter and more on AMD's, in the server's requests too. A chunk's data was moved to its place by an instruction that is slow there where the two places are near each other. Not released yet.
 
+### Changed: an answer with a length and in chunks is its connection's last (2026-12-26)
+
+Such an answer is read by its chunks, as before. Its connection was used again, by `HttpAsmHandler`, both clients and the reverse proxy; it closes now. Something between the client and the server may have gone by the length, and would hand on what lies behind the last chunk as the answer to
+the next request, which over the connection of an HTTP proxy may be another server's. RFC 9112 (6.3) says that such a message "ought to be handled as an error". `httpasm_h1_parse_response` says it by leaving out `HTTPASM_RESPONSE_HEAD_KEEP_ALIVE`. Not released yet.
+
 ### Fixed: an answer that found no memory left a part of itself in its connection (2026-12-26)
 
 A server's handler hears `-ENOMEM` when there is no memory for its answer, and may answer again, with less. What had been written of the refused answer could stay, and the client read it as a part of what came next:

@@ -68,7 +68,7 @@ name them by their CVE numbers. A test without a class is one of `HttpClientHost
 |---|---|---|---|
 | Octets behind an answer | undici 2026-6733 | They are nobody's: the connection goes, at once or when they come later | `GivesNobodyWhatNobodyAskedFor` |
 | Control octets, and fields that speak of the connection | aiohttp 2026-34520; Go 2026-78660 | An answer with a control octet in a value, a name that is none, or a second length is refused over every version, and over HTTP/2 and HTTP/3 one that says `Connection` or `Transfer-Encoding` | `RefusesAHeadThatOthersReadOtherwise` |
-| Lengths | undici 2026-1525; hyper 2020-35863, 2021-32715; Go 2015-5739 | One that is no number, or two, or past 63 bits is refused, and one that the content does not come to fails | `TakesNoLengthForAnother` |
+| Lengths | undici 2026-1525; hyper 2020-35863, 2021-32715; Go 2015-5739 | One that is no number, or two, or past 63 bits is refused, and one that the content does not come to fails. Beside chunks a length says nothing, and the connection closes behind them | `TakesNoLengthForAnother`, `GivesNobodyTheRestOfAnAnswerFramedTwice` |
 | Splitting a request | urllib3 2019-11236, 2020-26137; undici 2022-31150, 2022-35948, 2023-23936; Go 2023-29406; aiohttp 2023-49082; Guzzle 2026-49214; curl 2014-8150 | A line's end, a NUL or a DEL in a path, a field, a cookie or a user's name is refused, and nothing is sent | `LetsNobodySplitARequest` |
 | The content that a 303 took away | urllib3 2023-45803; curl 2022-32221, 2023-28322 | The GET says nothing of it | `HttpClientRedirectTests.AGetSaysNothingOfTheContentItLost` |
 | A redirect's content | urllib3 2026-21441; curl 2026-111954 | Nobody decodes it | `HttpClientRedirectTests.DecodesNoRedirectsContent` |
