@@ -481,11 +481,13 @@ static int judged(void)
         /* The request, or its beginning: only once the last answer granted it. */
         if (!c.stands) {
             const size_t early = way->kind == HTTPASM_UPSTREAM_PROXY_CONNECT ? c.early : 0;
-            if (!c.spoken || granted(c.said + early, c.said_length - early, c.step, &status) != GRANTED) {
-                FUZZ_CHECK(c.spoken && early > 0 && granted_within(c.said, c.said_length),
-                           "the request came where the proxy had granted nothing (%zu octets said, step %d)", c.said_length, c.step);
+            const int behind = c.spoken && granted(c.said + early, c.said_length - early, c.step, &status) == GRANTED;
+            FUZZ_CHECK(behind || (c.spoken && early > 0 && granted_within(c.said, c.said_length)),
+                       "the request came where the proxy had granted nothing (%zu octets said, step %d)", c.said_length, c.step);
+            /* A grant that was said before the last CONNECT came is the one the client reads first: a head behind it is the request's answer then, and a 200 there
+             * looks like a grant all the same. Which of the two it was depends on where the refusal's content ended, which this file does not read. */
+            if (!behind || granted_within(c.said, early))
                 atomic_store(&unsure, 1);
-            }
             dropped(early);
             followed();
         }
