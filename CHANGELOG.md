@@ -10,6 +10,17 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Changed: a request that its server refuses a second time goes again after a pause (2026-12-26)
+
+Over HTTP/2 and HTTP/3 a server may say that it did not process a request (REFUSED_STREAM, H3_REQUEST_REJECTED), and the asynchronous client, `HttpAsmHandler` with it, sends it again, three times at the most. All three went at once. A server that had
+retired the connection was asked for the fourth time before its GOAWAY, whose datagram was lost, could come again, and the request failed. Now the first repeat goes at once as it did, the second 40 ms behind the server's word and the third 160 ms. A
+connection that goes meanwhile, by its GOAWAY or its end, ends the pause, for the request goes over another then. Not released yet.
+
+### Fixed: a cancel did not find every request that waited for a connection (2026-12-26)
+
+A posted request waits where its upstream has `max_connections` open. `httpasm_upstream_cancel` found it there if its worker had one upstream with such a wait; of several it missed whoever waited in one that was made after the first it looked at, and the request
+went on to its answer or to the end of its time. In `HttpAsmHandler` that took a program's limit reached at two servers at once. It was so since 2026-12-25. Not released yet.
+
 ### Added: redirects, cookies, credentials, proxies and content codings in the `HttpClient` handler (2026-12-25)
 
 `HttpAsmHandler` does above the connection what an application expects of .NET's handler. Each part began as .NET's own code (dotnet/runtime v10.0.16, MIT: `THIRD-PARTY-NOTICES.txt`); what computes in it is the

@@ -40,7 +40,8 @@
 ; member for fail_ms, on every worker. While no member can take a request it waits, tried again
 ; every HA_UP_TICK_MS (Caddy's lb_try_interval) until try_ms passed since its first attempt. (C5) How long it
 ; had waited before that, for a connection or for a stream, does not count: an old request may go again as a new one may.
-; What a server says that it did not process goes again by a count, whatever time that takes (uh2_unserved).
+; What a server says that it did not process goes again by a count, whatever time that takes (uh2_unserved), and
+; from the second time on after a pause, which waits here too (ha_up_pool_tick).
 ;
 ; done() never runs inside httpasm_exchange_send: a failure found there (a write to a reused
 ; connection that fails at once) waits on worker.up_later and is delivered at the end of the
@@ -2409,14 +2410,18 @@ up_dispatch:
     mov     rax, [r12 + usend.started]
     mov     [rsp + 8], rax
     ; A retry (it was tried and lost a connection) starts nothing new once its window closed: it
-    ; fails with the failure it met, as Caddy stops at lb_try_duration. Its first try always runs.
+    ; fails with the failure it met, as Caddy stops at lb_try_duration. Its first try always runs. (C5) So does one that
+    ; waited for its moment, however late the turn is that finds it: the window begins with that (uh2_unserved).
     cmp     dword [r12 + usend.attempts], 0
     je      .pick
-    mov     rax, [r14 + worker.now_ms]
-    sub     rax, [r12 + usend.started]
-    mov     rcx, [rbx + upool.upstream]
-    mov     ecx, [rcx + upstream.try_ms]
-    cmp     rax, rcx
+    mov     rsi, r12
+    call    ha_uh2_again                    ; rax = its moment, else when it was tried first
+    mov     rcx, [r14 + worker.now_ms]
+    sub     rcx, rax
+    jb      .pick                           ; still to come: a connection went, and it goes over another now
+    mov     rax, [rbx + upool.upstream]
+    mov     eax, [rax + upstream.try_ms]
+    cmp     rcx, rax
     jb      .pick
     mov     rdi, r12
     mov     esi, [r12 + usend.error]
@@ -2554,23 +2559,11 @@ up_dispatch:
     sub     rax, [r12 + usend.started]
     cmp     rax, rdx
     jae     .give_up
-    mov     qword [r12 + usend.next], 0     ; the waiting list's tail
-    mov     rax, [rbx + upool.waiting_tail]
-    test    rax, rax
-    jz      .first
-    mov     [rax + usend.next], r12
-    jmp     .tail
-.first:
-    mov     [rbx + upool.waiting], r12
-.tail:
-    mov     [rbx + upool.waiting_tail], r12
-    cmp     qword [rbx + upool.retry_at], 0
-    jne     .out                            ; a tick is coming already
-    mov     rax, [r14 + worker.now_ms]
-    add     rax, HA_UP_TICK_MS
-    mov     [rbx + upool.retry_at], rax
     mov     rdi, rbx
-    call    ha_pool_due                     ; (C5) the wait, a cancel and the turn's end find it by that
+    mov     rsi, r12
+    mov     rdx, [r14 + worker.now_ms]
+    add     rdx, HA_UP_TICK_MS
+    call    ha_up_pool_wait
     jmp     .out
 .give_up:
     mov     esi, -ECONNREFUSED
@@ -6682,6 +6675,76 @@ pool_kick:
     pop     r12
     pop     rbx
     ret
+
+; -----------------------------------------------------------------------------
+; ha_up_pool_tick: (C5) the pool's moment came (ha_pools_turn): whoever waits there is placed again, in order, as by
+;   pool_kick - but one that its server refused more than once has a moment of its own (ha_uh2_again), and goes on
+;   waiting for that: another's may have come long before it.
+;   In: rdi = pool. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_up_pool_tick:function hidden (ha_up_pool_tick.end - ha_up_pool_tick)
+align 16
+ha_up_pool_tick:
+    push    rbx
+    push    r12
+    sub     rsp, 8                          ; two pushes + 8: aligned for the calls
+    mov     rbx, rdi
+    mov     r12, [rbx + upool.waiting]
+    xor     eax, eax
+    mov     [rbx + upool.waiting], rax
+    mov     [rbx + upool.waiting_tail], rax
+    mov     [rbx + upool.retry_at], rax
+.next:
+    test    r12, r12
+    jz      .out
+    mov     rdi, rbx
+    mov     rsi, r12
+    mov     r12, [rsi + usend.next]         ; (first: it is chained anew, or gone)
+    call    ha_uh2_again                    ; rax = its moment (rdi, rsi kept)
+    mov     rdx, rax
+    mov     rcx, [rbx + upool.worker]
+    cmp     rdx, [rcx + worker.now_ms]
+    ja      .waits
+    call    up_dispatch
+    jmp     .next
+.waits:
+    call    ha_up_pool_wait
+    jmp     .next
+.out:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_up_pool_wait: (C5) a request waits in its pool, behind those that wait there already: until a connection of the
+;   pool's comes free or goes (pool_kick), or a moment comes (ha_up_pool_tick). The pool's moment is the earliest that
+;   any of them waits for.
+;   In: rdi = pool, rsi = usend (on no list), rdx = the moment (monotonic ms). Clobbers rax, rcx.
+; -----------------------------------------------------------------------------
+global ha_up_pool_wait:function hidden (ha_up_pool_wait.end - ha_up_pool_wait)
+align 16
+ha_up_pool_wait:
+    mov     qword [rsi + usend.next], 0     ; the waiting list's tail
+    mov     rax, [rdi + upool.waiting_tail]
+    test    rax, rax
+    jz      .first
+    mov     [rax + usend.next], rsi
+    jmp     .tail
+.first:
+    mov     [rdi + upool.waiting], rsi
+.tail:
+    mov     [rdi + upool.waiting_tail], rsi
+    mov     rax, [rdi + upool.retry_at]
+    dec     rax                             ; (0, none yet, is later than any)
+    cmp     rax, rdx
+    jb      .out                            ; one no later than this is coming already
+    mov     [rdi + upool.retry_at], rdx
+    jmp     ha_pool_due                     ; (a tail call) the worker's wait, a cancel and the turn's end find it by that
+.out:
+    ret
+.end:
 
 ; expect_timer: (C2: Expect: 100-continue) a held body's window starts now: the server's 100 (Continue) must come
 ; within upstream.expect_ms, or the body goes anyway (ha_up_expire). In: rdi = conn. Clobbers the caller-saved

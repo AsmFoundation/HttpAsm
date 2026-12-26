@@ -754,6 +754,51 @@ public sealed unsafe class UpstreamH2UploadTests
     }
 
     /// <summary>
+    /// (M5's client, C5) What comes of an upload's content while its request waits to ask its server once more (uh2_unserved: 160 ms behind the third refusal) goes with that: the server refused the head three times, before anything of the content was
+    /// there, and takes the fourth with all of it.
+    /// </summary>
+    [Fact]
+    public void KeepsAContentThatComesBetweenARefusalAndTheNextTry()
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(5000);
+        using var refusedThrice = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            for (int i = 0; i < 3; i++)
+            {
+                peer.SendU32(H2Peer.RstStream, peer.ExpectFrame(H2Peer.Headers).Stream, H2Peer.RefusedStream);
+            }
+
+            refusedThrice.Set();
+            H2Request request = peer.Next();
+            peer.Respond(request.Stream, 200, Encoding.Latin1.GetBytes($"{request.Body.Length}|{Digest(request.Body)}"));
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            StreamCall call = streams.PostUpload(upstream, "/up", body.Length);
+            Assert.True(refusedThrice.Wait(10_000, TestContext.Current.CancellationToken), "the origin never saw it three times");
+            Pause.AtLeast(20);
+            Assert.Equal(0, call.Send(body.AsSpan(0, 2000)));
+            Assert.Equal(0, call.Send(body.AsSpan(2000), last: true));
+            call.WaitHead();
+            Assert.Equal(0, call.HeadError);
+            Assert.Equal($"{body.Length}|{Digest(body)}", AnswerOf(call));
+            Assert.Equal([(0, 0), (1, 0)], call.SentPieces);
+            Assert.Equal(1, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
     /// Expect: 100-continue holds a request's content until the server's 100 (C3's plan, C3b: "the HEADERS first, DATA
     /// after a 100"): the origin gets the HEADERS - with expect: 100-continue - and no DATA for 300 ms (the window is 30
     /// s: only the 100 can release it), then the content, whole, after its 100. An upload hears on_sent's pieceless call

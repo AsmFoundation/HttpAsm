@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -82,6 +83,9 @@ public sealed class HttpClientRefusedContentTests
         /// <summary>How many requests began.</summary>
         private int began;
 
+        /// <summary>The server's clock.</summary>
+        private readonly Stopwatch clock = Stopwatch.StartNew();
+
         /// <summary>A server that listens.</summary>
         /// <param name="refusals">How many requests it refuses.</param>
         /// <param name="leavesOut">It says so by a GOAWAY that leaves the stream out, and takes the next request over another connection.</param>
@@ -96,6 +100,7 @@ public sealed class HttpClientRefusedContentTests
                 peer.Handshake();
                 while (Next(peer) is { } stream)
                 {
+                    BeganAt.Enqueue(Now);
                     Interlocked.Increment(ref began);
                     bool refuses = Interlocked.Decrement(ref this.refusals) >= 0;
                     if (Read(peer, stream, refuses && !whole) is not { } heard)
@@ -126,6 +131,12 @@ public sealed class HttpClientRefusedContentTests
 
         /// <summary>How many requests began, the refused ones with them.</summary>
         public int Began => Volatile.Read(ref began);
+
+        /// <summary>When each of them began, ms of <see cref="Now"/>.</summary>
+        public ConcurrentQueue<double> BeganAt { get; } = new();
+
+        /// <summary>What the server's clock says, ms.</summary>
+        public double Now => clock.Elapsed.TotalMilliseconds;
 
         /// <summary>The streams that the client itself broke off.</summary>
         public ConcurrentQueue<int> Cut { get; } = new();
@@ -253,6 +264,83 @@ public sealed class HttpClientRefusedContentTests
             Assert.Equal((which, 4, 4), (which, content.Asked, server.Began));
             server.AssertNoFailures();
         }
+    }
+
+    /// <summary>A content that says all it has at once, though not in one piece: its request is under way before the second.</summary>
+    /// <returns>The content.</returns>
+    private static Told Quick() => new(async (_, stream, token) =>
+    {
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(First), token);
+        await stream.FlushAsync(token);
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(Second), token);
+    });
+
+    /// <summary>
+    /// Ours asks later each time: at once behind the first refusal, 40 ms behind the second and 160 behind the third, for a server that is asked four times within a moment says the same four times. .NET's handler asks them all at once. (What the library
+    /// sends again by itself it spaces in the same way: <see cref="UpstreamRefusalTests"/>.)
+    /// </summary>
+    /// <returns>The test.</returns>
+    /// <remarks>A busy machine makes a time longer. So the middle one of five rounds is asked for each.</remarks>
+    [Fact]
+    public async Task AsksLaterEachTime()
+    {
+        Platform.RequireLinuxX64();
+        foreach (SideBySideHandler which in Both)
+        {
+            var rounds = new List<double[]>();
+            for (int round = 0; round < 5; round++)
+            {
+                using var server = new Refuser(int.MaxValue);
+                using HttpClient client = SideBySide.Client(which);
+                using HttpRequestMessage request = server.Post(Quick());
+                await IsToldAsync(client.SendAsync(request, Ends), H2Peer.RefusedStream, which.ToString());
+                double[] at = [.. server.BeganAt];
+                Assert.Equal((which, 4), (which, at.Length));
+                rounds.Add([.. at.Zip(at.Skip(1), (a, b) => b - a)]);
+                server.AssertNoFailures();
+            }
+
+            double[] pauses = [.. Enumerable.Range(0, 3).Select(i => rounds.Select(r => r[i]).Order().ElementAt(2))];
+            bool asItShould = which == SideBySideHandler.DotNet ? pauses is [< 35, < 35, < 35] : pauses is [< 35, >= 35 and < 120, >= 155 and < 240];
+            Assert.True(asItShould, $"{which} asked again after {string.Join(", ", pauses)} ms");
+        }
+    }
+
+    /// <summary>A program's token ends the pause before a content is asked once more: its request is cancelled then, and the server hears of no other.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task EndsThePauseWithItsToken()
+    {
+        Platform.RequireLinuxX64();
+        using HttpClient client = SideBySide.Client(SideBySideHandler.Workers);
+        bool sure = false;
+        for (int round = 0; round < 20 && !sure; round++)
+        {
+            using var server = new Refuser(int.MaxValue);
+            using var gives = CancellationTokenSource.CreateLinkedTokenSource(Ends);
+            Told content = Quick();
+            using HttpRequestMessage request = server.Post(content);
+            Task<HttpResponseMessage> sending = client.SendAsync(request, gives.Token);
+            for (int i = 0; i < 3; i++)
+            {
+                await server.Refused.WaitAsync(Ends);
+            }
+
+            double refused = server.Now;
+            await Task.Delay(20, Ends);
+            await gives.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => sending);
+            sure = server.Now - refused < 155;                              // (else the machine was away for that long, and the round says nothing)
+            if (sure)
+            {
+                await Task.Delay(200, Ends);
+                Assert.Equal((3, 3), (content.Asked, server.Began));
+            }
+
+            server.AssertNoFailures();
+        }
+
+        Assert.True(sure, "no token ended a request before its time to ask again had come");
     }
 
     /// <summary>

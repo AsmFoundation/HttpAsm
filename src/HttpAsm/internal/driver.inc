@@ -1692,7 +1692,8 @@ struc upool
     .waiting:           resq 1  ; requests waiting for a connection, oldest first (usend.next)
     .waiting_tail:      resq 1
     .open:              resq 1  ; uint32_t[member_count]: connections open to each member
-    .retry_at:          resq 1  ; monotonic ms the waiting requests are tried again (0: none waits)
+    .retry_at:          resq 1  ; monotonic ms the waiting requests are tried again (0: none waits): (C5) the earliest moment
+                                ; that any of them waits for (ha_up_pool_wait)
     .h2:                resq 1  ; (M5's client, C3a) conn *[member_count]: each H2C member's HTTP/2
                                 ; connection on this worker - the one that takes its requests as
                                 ; streams (uh2.asm) - or 0. (Step 3) The first of a list through
@@ -1725,7 +1726,8 @@ struc usend
     .bytes:             resq 1  ; the request: its head, then its body (malloc'd)
     .length:            resq 1
     .head:              resq 1  ; (C5) of these, its head's: where credentials are in it (UST_SECRET) this much is wiped, not the body behind it
-    .started:           resq 1  ; monotonic ms of its first attempt: try_ms counts from here
+    .started:           resq 1  ; monotonic ms of its first attempt: try_ms counts from here; (C5) or of a server's last word that
+                                ; it had not processed it (uh2_unserved), from which its next one is timed (ha_uh2_again)
     .method:            resd 1  ; HTTPASM_METHOD_* (HEAD and CONNECT decide the response's framing)
     .close:             resd 1  ; 1: the request asked to close, so the connection closes after
     .error:             resd 1  ; its last failure (-errno): delivered from worker.up_later, or when
@@ -1979,6 +1981,8 @@ UH2_LIST_SIZE       equ 65536       ; our SETTINGS_MAX_HEADER_LIST_SIZE: .NET's 
 UH2_SPACE           equ 65536       ; the decoder's strings: a list within UH2_LIST_SIZE fits
 UH2_FIELDS          equ HTTPASM_CLIENT_FIELDS       ; a section's records (conn.fields' room)
 UH2_UNSERVED_AGAIN  equ 3           ; (C5) a request that its server did not process goes again this many times: .NET's MaxConnectionFailureRetries
+UH2_AGAIN_MS        equ 40          ; (C5) ... at once the first time, this many ms after the server's word the second, four times as many the third (ha_uh2_again). QUIC sends a lost
+                                    ; datagram again after a round trip and 25 ms, and twice as long later the next time (RFC 9002 6.2.1): 30 and 90 ms, where the server is near
 UH2_ACKS_MOST       equ 1000        ; (C5) acknowledgments written behind one that cannot leave: .NET's bound for what waits, and nghttp2's
 UH2_LEFT_MS         equ 5000        ; (C5) a dial goes on this long without the request that began it: .NET's PendingConnectionTimeoutOnRequestCompletion
 UH2_LINGER_LEAST    equ 5000        ; (C5) ms that a connection with no stream open waits at the least for the next octets of a content to leave that goes
@@ -2410,6 +2414,8 @@ extern ha_up_deliver        ; (rdi = usend, rsi = answer or 0, edx = error) -> r
 extern ha_up_fail_request   ; (rdi = usend, esi = error): done() hears the failure (a stream's, an upload's too)
 extern ha_up_drive_client   ; (rdi = conn or 0): drives a client connection whose answer done() applied
 extern ha_up_pool_kick      ; (rdi = pool): the requests waiting on the pool are placed again
+extern ha_up_pool_tick      ; (rdi = pool): (C5) the same as its moment came, but for those whose own is still to come
+extern ha_up_pool_wait      ; (rdi = pool, rsi = usend, rdx = monotonic ms): (C5) a request waits there, until then at the latest; clobbers rax, rcx
 extern ha_up_member_rest    ; (rdi = pool, esi = member, rdx = the conn whose dial failed, or 0): the member rests fail_ms -
                             ; or, raced and served over HTTP/3, its TCP side alone
 extern ha_up_rest           ; (rdi = pool, esi = member): (C4c) it rests, whatever it is; clobbers rax, rcx, rdx
@@ -2566,7 +2572,8 @@ extern ha_uh2_deliver       ; (rdi = usend, rsi = data, edx = octets, ecx = nonz
 extern ha_uh2_stream_error  ; (rdi = usend, esi = code (H2_*), edx = error) -> eax 0
 extern ha_uh2_end           ; (rdi = usend off the lists, esi = error): its reader hears the failure
 extern ha_uh2_retry         ; (rdi = pool, rsi = usend off the lists, edx = error): it goes again
-extern ha_uh2_unserved      ; (C5) (rdi = pool, rsi = usend off the lists): its server did not process it: again, a few times, then -EAGAIN
+extern ha_uh2_unserved      ; (C5) (rdi = pool, rsi = usend off the lists, r12 = block): its server did not process it: again, a few times, then -EAGAIN
+extern ha_uh2_again         ; (C5) (rsi = usend) -> rax: monotonic ms, from when on it may go again after such a word; clobbers rcx; a leaf
 extern ha_uh2_continue      ; (rdi = usend holding its content): the content goes
 extern ha_uh2_refuse        ; (rdi = usend holding its content): it never goes
 extern ha_uh2_upload_stop   ; (rdi = usend, esi = status): an upload's pieces back

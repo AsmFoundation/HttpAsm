@@ -10792,7 +10792,8 @@ typedef void (*httpasm_upstream_done)(void *context, httpasm_exchange *exchange,
  * Requests are retried on another connection only when they provably never left (the dial
  * failed, or a kept-alive connection was found closed first), when an HTTP/2 or HTTP/3 server said
  * that it had not processed them (REFUSED_STREAM, a GOAWAY, H3_REQUEST_REJECTED: three times
- * more at most, then -EAGAIN), or when an idempotent request
+ * more at most, then -EAGAIN; at once the first time, 40 ms behind the second such word and
+ * 160 behind the third, or as soon as that connection takes no more), or when an idempotent request
  * (RFC 9110 9.2.2) was sent on a reused connection that closed before any octet of the answer
  * came (RFC 9112 9.3.1). Returns 0; -EINVAL (not in its handler or done(), a NULL argument);
  * -EOPNOTSUPP (an exchange over QUIC - HTTP/3, hq-interop - not served yet: nothing sent, the

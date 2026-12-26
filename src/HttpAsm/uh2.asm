@@ -4462,7 +4462,8 @@ uh2_goaway:
 ;   -ECONNRESET over HTTP/3, whose GOAWAY has none. The
 ;   queue goes elsewhere too, and nothing is counted: a server that ends its connections after so many requests moves it often. Over
 ;   HTTP/3 each of those is reset first (H3_REQUEST_CANCELLED): QUIC would go on sending its content. (C5) Under UH2F_LOWER
-;   none goes again: uh2_goaway says what they hear.
+;   none goes again: uh2_goaway says what they hear. Whoever waits to ask this server once more (uh2_unserved) goes over another
+;   connection now. At the first GOAWAY alone: one that sends them on and on would have all that wait in the pool placed anew each time.
 ;   In: rbx = conn, r12 = its block, eax = the last usend.h2_id the server may have taken (a later call only lowers it).
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -4477,10 +4478,15 @@ uh2_going_away:
     jae     .marked
     mov     [r12 + uh2.last_id], eax
 .marked:
+    mov     r14, [rbx + UPX + upx.pool]
+    test    dword [r12 + uh2.flags], UH2F_GOAWAY
+    jnz     .streams
     or      dword [r12 + uh2.flags], UH2F_GOAWAY
     mov     rdi, rbx
     call    uh2_leave_slot
-    mov     r14, [rbx + UPX + upx.pool]
+    mov     rdi, r14
+    call    ha_up_pool_kick
+.streams:
     mov     r13, [r12 + uh2.streams]
 .stream:
     test    r13, r13
@@ -4752,16 +4758,23 @@ uh2_fail_request:
 ; -----------------------------------------------------------------------------
 ; uh2_unserved: (C5) a request off every list of this connection, whose server said that it did not process it - REFUSED_STREAM
 ;   (RFC 9113 8.7), a GOAWAY whose last stream comes before it (6.8), HTTP/3's H3_REQUEST_REJECTED (RFC 9114 4.1.1) -: it goes
-;   again (uh2_retry), whatever its method, UH2_UNSERVED_AGAIN times; the next such answer ends it with -EAGAIN, which says that it
+;   again, whatever its method, UH2_UNSERVED_AGAIN times; the next such answer ends it with -EAGAIN, which says that it
 ;   may safely be sent again, as httpasm_client_send's does. The count alone decides: its try window begins anew each time, for a server that
 ;   takes six seconds to say so says the same as one that takes none. (Until 2026-12-25 it had the first five in all.)
+;   When: at once the first time, for most servers say it once - of what came as they retired the connection, of a stream more than they allow -, and the
+;   next one finds another connection or the right number. From the second time on it waits in its pool (ha_up_pool_wait): for its moment (ha_uh2_again: 40 ms, then
+;   160), or for a connection of the pool's to go, by a GOAWAY (uh2_going_away) or its end (pool_kick), whichever comes first. A server asked four times within a
+;   moment says the same four times: one had sent GOAWAY and rejected what came after it, the GOAWAY's datagram was lost, and all four were over before QUIC could send
+;   that again (the scenarios drawn by 7367 and 8295, 2026-12-26). It does not wait where that connection takes no more streams already, for it goes over another then;
+;   nor where the pause would outlast its try window. And no stream's end wakes it: at a server that refuses for its load streams end all the time, and the
+;   three would be used up as fast as ever.
 ;   A count of its own: such a server leaves its member good, and nothing would space the repeats or end them but the try window. One
 ;   that refused every stream was asked 9,956 times in three seconds over one connection, one that sent GOAWAY(0) to every
 ;   connection got 1,411 of them. And usend.attempts would not do: it counts the members that could not be reached as well, and
 ;   of a group of servers the one that lives may be the tenth.
 ;   One that a server may have processed all the same, its connection having broken before (UST_BROKE), ends with -ECONNRESET instead: what the
 ;   others say does not cover that one. (The fuzzer h3_client found it told -EAGAIN.)
-;   In: rdi = pool, rsi = usend. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+;   In: rdi = pool, rsi = usend, r12 = the connection's block. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_uh2_unserved:function hidden
 align 16
@@ -4776,10 +4789,58 @@ uh2_unserved:
     mov     [rsi + usend.started], rax
     inc     dword [rsi + usend.unserved]
     cmp     dword [rsi + usend.unserved], UH2_UNSERVED_AGAIN
-    jbe     uh2_retry                       ; (a tail call)
+    ja      .ends
+    inc     dword [rsi + usend.attempts]    ; (an attempt, and what it reports should its window close all the same: uh2_retry's)
+    mov     [rsi + usend.error], edx
+    test    dword [r12 + uh2.flags], UH2F_GOAWAY | UH2F_CLOSING
+    jnz     uh2_place                       ; (a tail call) over another connection
+    call    ha_uh2_again
+    mov     rdx, rax                        ; its moment
+    sub     rax, [rsi + usend.started]      ; its pause
+    jz      uh2_place                       ; (a tail call) the first time: none
+    mov     rcx, [rdi + upool.upstream]
+    mov     ecx, [rcx + upstream.try_ms]
+    cmp     rax, rcx
+    jae     uh2_place                       ; (a tail call)
+    push    rbx
+    push    r12
+    push    r13                             ; three pushes: aligned for the call
+    mov     rbx, rdi
+    mov     r12, rsi
+    mov     r13, rdx
+    mov     rdi, rsi
+    call    uh2_release
+    mov     rdi, rbx
+    mov     rsi, r12
+    mov     rdx, r13
+    pop     r13
+    pop     r12
+    pop     rbx
+    jmp     ha_up_pool_wait                 ; (a tail call)
+.ends:
     mov     rdi, rsi
     mov     esi, edx
     jmp     uh2_fail_request                ; (a tail call)
+
+; -----------------------------------------------------------------------------
+; ha_uh2_again: (C5) the moment that a request waits for of which a server said that it had not processed it (uh2_unserved): that word's own the first time, UH2_AGAIN_MS
+;   later the second, four times as long the third. One of which none said so has waited long enough.
+;   In: rsi = usend. Out: rax = the moment (monotonic ms). Clobbers rcx. A leaf.
+; -----------------------------------------------------------------------------
+global ha_uh2_again:function hidden (ha_uh2_again.end - ha_uh2_again)
+align 16
+ha_uh2_again:
+    xor     eax, eax
+    mov     ecx, [rsi + usend.unserved]
+    sub     ecx, 2
+    jb      .known
+    mov     eax, UH2_AGAIN_MS
+    add     ecx, ecx
+    shl     eax, cl
+.known:
+    add     rax, [rsi + usend.started]
+    ret
+.end:
 
 ; -----------------------------------------------------------------------------
 ; uh2_waited: (C5) a request that waited for a stream on a connection which takes no more goes elsewhere: no server ever saw it. Where the

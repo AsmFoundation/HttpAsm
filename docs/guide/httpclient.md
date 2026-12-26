@@ -230,7 +230,8 @@ other differences: [Content codings](httpclient-moving.md#content-codings).
   connection, and the server may lose what it had not read yet.)
 - **A content may be asked for the same again:** after a redirect or a challenge, and where a server over HTTP/2 or HTTP/3 says that it did
   nothing with a request whose content had begun to leave. Servers do when they retire a connection (`GOAWAY`) or have too much to do. The request goes again
-  then, three times at the most, whatever its method, and its `SerializeToStreamAsync` is called once more, as by .NET's handler.
+  then, three times at the most, whatever its method, and its `SerializeToStreamAsync` is called once more, as by .NET's handler: at once the first time, after
+  40 ms the second, after 160 the third.
   - A content that cannot say it again - a `StreamContent` over a stream that does not seek, a gRPC call that streams its messages - fails its request with
     that refusal, by which the program may open its source anew and ask again. So does one that writes less than it had written, or that does not
     come to its end within a second of the refusal.

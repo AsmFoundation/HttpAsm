@@ -629,7 +629,14 @@ internal sealed partial class WorkersEngine : IClientEngine
             ExceptionDispatchInfo.Throw(refused);
         before = new Refusal(refused, (before?.Times ?? 0) + 1, upload.Written);
         if (!pending.GoesLower)
+        {
+            if (before.Times > 1)
+            {
+                await Task.Delay(before.Times == 2 ? RefusalsPause : 4 * RefusalsPause, cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                Errors.ThrowIfCancelled(cancellationToken);
+            }
             return await SendUploadAsync(request, origin, pool, hop, content, cancellationToken, before).ConfigureAwait(false);
+        }
         origin = origin with { Kind = ProtocolKind.Http11 };
         var below = (KeptUpstream)_pools.Hold(origin, request);
         try
@@ -651,6 +658,13 @@ internal sealed partial class WorkersEngine : IClientEngine
 
     /// <summary>(C5) How often a content is asked once more whose server did nothing with it: .NET's number (its MaxConnectionFailureRetries), and the library's for what it sends again by itself.</summary>
     private const int RefusalsBorne = 3;
+
+    /// <summary>
+    /// (C5) How long the handler waits, ms, before it asks a content once more behind its server's second refusal, and a quarter of what it waits behind the third; behind the first it asks at once. So the library spaces what it sends again by itself,
+    /// and why is said there (uh2.asm, uh2_unserved): a server that is asked four times within a moment says the same four times, and one whose GOAWAY was lost on its way needs some 30 ms to say that again. Where another connection takes the next one the
+    /// pause is of no use, and the library does without it; the handler does not hear of that, and waits all the same. .NET's handler asks all four times at once.
+    /// </summary>
+    private const int RefusalsPause = 40;
 
     /// <summary>
     /// (C5) How long a content may take, ms, to come to its end behind a refusal, before the program hears that instead. Its writes are refused then and its token is cancelled, which ends nearly every content at once. What goes on waits for its program, as a gRPC
