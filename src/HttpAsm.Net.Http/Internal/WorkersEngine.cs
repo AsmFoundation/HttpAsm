@@ -1682,13 +1682,15 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// handler goes likewise, its pools held weakly by their timer. No request is on its way then: each holds the engine, through its GC handle, to its body's final status (and a response that nobody holds ends by
     /// <see cref="BodyHold"/> first).
     /// </summary>
-    /// <remarks>On .NET's pool, not here: a stop joins the workers' threads and may wait for a connection's goodbye, and every other finalizer of the process would wait with it.</remarks>
+    /// <remarks>On .NET's pool, not here: a stop joins the workers' threads and may wait for a connection's goodbye, and every other finalizer of the process would wait with it. But the handler is let go of here (<see cref="IClientEngine.TellForgotten"/>), which waits for
+    /// nobody.</remarks>
     ~WorkersEngine()
     {
         // (0: the constructor failed, and freed what it had)
         if (_server == 0)
             return;
         _pools.Forsake();
+        IClientEngine.TellForgotten(this);
         ThreadPool.UnsafeQueueUserWorkItem(static engine => engine.EndQuietly(), this, preferLocal: false);
     }
 

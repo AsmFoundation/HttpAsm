@@ -23,7 +23,29 @@ internal interface IClientEngine : IDisposable
     OriginPools Pools { get; }
 
     /// <summary>(C5) What the handler does when the engine has ended, called once, on any thread: until then a request that is under way may ask for what a disposal would wipe. It must not throw.</summary>
+    /// <remarks>It leads to the handler, and by it to all that its program gave it. So an engine that nobody holds calls it before its end, and lets go of it (<see cref="TellForgotten"/>).</remarks>
     Action? Ended { get; set; }
+
+    /// <summary>
+    /// (C5) Tells the handler of an engine that the garbage collector found, and lets go of it: each engine's finalizer does so before it hands the end to .NET's pool. That end may take five seconds, while a server takes a content whose answer came first; until 2026-12-26 it
+    /// kept the handler, and so a program's proxy, credentials and whatever they lead to, for as long. (.NET's handler has no such end.)
+    /// </summary>
+    /// <param name="engine">The engine. Its <see cref="Ended"/> is null from here on: the end calls nothing a second time.</param>
+    /// <remarks>Footgun: right for a finalizer alone. Nobody can ask for what the handler wipes there: a request that is under way holds its engine, and the workers know it by a weak handle, which is empty by then. A disposed engine's workers may still ask until they have
+    /// stopped. What the handler throws is kept from ending the process, whose program made no call here.</remarks>
+    static void TellForgotten(IClientEngine engine)
+    {
+        var ended = engine.Ended;
+        engine.Ended = null;
+        try
+        {
+            ended?.Invoke();
+        }
+        catch (Exception)
+        {
+            // Nobody asked for this, so nobody can be told; and a finalizer that throws ends the process.
+        }
+    }
 
     /// <summary>(C5) The pool that carries a request, held for it: for all that it sends there, and for as long as something above the connection may send it on.</summary>
     /// <param name="origin">Where it goes.</param>
@@ -444,8 +466,12 @@ internal sealed class BlockingEngine : IClientEngine
     /// (C4h) A handler that nobody disposed and nobody holds: its engine's idle connections close, and the TLS setup that they read is freed after them. No exchange runs then - each holds the engine
     /// from its thread -, and no look through the pools, which holds it too.
     /// </summary>
-    /// <remarks>On .NET's pool, not here: closing a connection says goodbye to its server, and every other finalizer of the process would wait with it.</remarks>
-    ~BlockingEngine() => ThreadPool.UnsafeQueueUserWorkItem(static engine => engine.Forgotten(), this, preferLocal: false);
+    /// <remarks>On .NET's pool, not here: closing a connection says goodbye to its server, and every other finalizer of the process would wait with it. But the handler is let go of here (<see cref="IClientEngine.TellForgotten"/>), which waits for nobody.</remarks>
+    ~BlockingEngine()
+    {
+        IClientEngine.TellForgotten(this);
+        ThreadPool.UnsafeQueueUserWorkItem(static engine => engine.Forgotten(), this, preferLocal: false);
+    }
 
     /// <summary>(C4h) What <see cref="Dispose"/> and <see cref="End"/> do, for an engine that the collector found: each pool's idle clients through <see cref="ClientPool.CloseForsaken"/>, since what
     /// the pools are made of may have been finalized already. An exception is kept from ending the process, whose program made no call here: what it leaves behind leaks, as the whole engine

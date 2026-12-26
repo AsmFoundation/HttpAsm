@@ -1,9 +1,11 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Text;
 using HttpAsm.Net.Http;
+using HttpAsm.Net.Http.Internal;
 
 namespace HttpAsm.Tests;
 
@@ -331,5 +333,139 @@ public sealed class HttpClientForgottenTests
         }
 
         Assert.True(left <= 20, $"{left} threads more than before a handler of 40 workers");    // (.NET's pool may have grown by some)
+    }
+
+    /// <summary>Notes the thread that .NET runs finalizers on.</summary>
+    /// <param name="threads">Gets its number.</param>
+    private sealed class Finalized(ConcurrentQueue<int> threads)
+    {
+        /// <summary>Notes it.</summary>
+        ~Finalized() => threads.Enqueue(Environment.CurrentManagedThreadId);
+    }
+
+    /// <summary>Makes an engine, and an object that says where finalizers run, both of which nobody holds afterwards.</summary>
+    /// <param name="which">The engine.</param>
+    /// <param name="throws">Its handler throws when it hears of the end.</param>
+    /// <param name="told">Gets the thread on which the handler hears of it, each time that it does.</param>
+    /// <param name="finalizer">Gets the thread that finalizers run on.</param>
+    /// <returns>The engine, held weakly: alive until nothing of it is left, its end included.</returns>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference Forget(HttpAsmClientEngine which, bool throws, ConcurrentQueue<int> told, ConcurrentQueue<int> finalizer)
+    {
+        var options = new HttpAsmClientOptions { Workers = 1 }.Clone();
+        IClientEngine engine = which == HttpAsmClientEngine.Workers ? new WorkersEngine(options) : new BlockingEngine(options);
+        engine.Ended = () =>
+        {
+            told.Enqueue(Environment.CurrentManagedThreadId);
+            if (throws)
+            {
+                throw new InvalidOperationException("a handler that keeps its word throws nothing here");
+            }
+        };
+        _ = new Finalized(finalizer);
+        return new WeakReference(engine, trackResurrection: true);
+    }
+
+    /// <summary>
+    /// The handler of an engine that nobody holds hears of the end on the finalizers' own thread, once, and not from the end itself, which waits for its turn on .NET's pool, for the workers' threads and for their connections: what holds the handler holds all that its program gave it.
+    /// (Until 2026-12-26 it was the end. .NET's own HandlerDroppedWithoutDisposal_NotKeptAlive found that, on a busy machine and not often.)
+    /// </summary>
+    /// <param name="which">The engine.</param>
+    /// <param name="throws">The handler throws, which it must not: the process lives all the same, and the engine ends.</param>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers, false)]
+    [InlineData(HttpAsmClientEngine.Workers, true)]
+    [InlineData(HttpAsmClientEngine.Blocking, false)]
+    [InlineData(HttpAsmClientEngine.Blocking, true)]
+    public void TellsTheHandlerBeforeTheEnd(HttpAsmClientEngine which, bool throws)
+    {
+        Platform.RequireLinuxX64();
+        ConcurrentQueue<int> told = new(), finalizer = new();
+        WeakReference engine = Forget(which, throws, told, finalizer);
+        HttpClientDisposeTests.Until(() =>
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            return !engine.IsAlive && !finalizer.IsEmpty;
+        }, "an engine that nobody holds never ended");
+        Assert.Equal(finalizer, told);
+    }
+
+    /// <summary>A program's own proxy, which sends every request straight to its server.</summary>
+    private sealed class NoDetour : IWebProxy
+    {
+        /// <inheritdoc/>
+        public ICredentials? Credentials { get; set; }
+
+        /// <inheritdoc/>
+        public Uri? GetProxy(Uri destination) => null;
+
+        /// <inheritdoc/>
+        public bool IsBypassed(Uri host) => true;
+    }
+
+    /// <summary>Sends a content that its server answers before it has read it, with a client and a handler that nobody holds afterwards.</summary>
+    /// <param name="proxy">The program's proxy.</param>
+    /// <param name="port">The server's port.</param>
+    /// <param name="content">The content.</param>
+    /// <returns>The handler and the proxy, held weakly; the proxy until nothing leads to it, no finalizer and no end that is still to come.</returns>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<(WeakReference Handler, WeakReference Proxy)> AnsweredEarly(StrongBox<IWebProxy?> proxy, int port, byte[] content)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var handler = new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1, Proxy = proxy.Value });
+        HttpClient client = Client($"http://127.0.0.1:{port}", "2.0", handler);
+        Assert.Equal("first", await client.GetStringAsync("/", ct));
+        using HttpResponseMessage response = await client.PostAsync("/", new ByteArrayContent(content), ct);
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        return (new WeakReference(handler), new WeakReference(proxy.Value, trackResurrection: true));
+    }
+
+    /// <summary>
+    /// What a program gave a handler that it forgot is its own again as soon as the handler was found, though the engine has not ended: here a server that answered first has not read the content yet, and the end waits for it. Nobody wants the proxy meanwhile. And the content gets there.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task LetsGoOfTheProxyBeforeTheEnd()
+    {
+        Platform.RequireLinuxX64();
+        byte[] octets = UpstreamH2Tests.Pattern(400_000), heard = [];       // (more than the server's socket takes, and less than the client's output does: with the request's head, in one turn)
+        using var reads = new ManualResetEventSlim();
+        using var over = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake((4, 0x7FFFFFFF));                                // SETTINGS_INITIAL_WINDOW_SIZE
+            peer.SendU32(H2Peer.WindowUpdate, 0, 0x7FFFFFFFu - 65535);
+            peer.Respond(peer.Next().Stream, 200, "first"u8.ToArray());
+            peer.SendHeaders(peer.ExpectFrame(H2Peer.Headers).Stream, endStream: true, (":status", "202"));
+            Assert.True(reads.Wait(20_000), "nobody lets the server read");
+            heard = peer.Next().Body;                                       // (it throws where the connection ends before the content)
+            peer.WaitForClose();
+            over.Set();
+        }, receiveBuffer: 65_536);
+        var proxy = new StrongBox<IWebProxy?>(new NoDetour());
+        (WeakReference handler, WeakReference held) = await AnsweredEarly(proxy, origin.Port, octets);
+        // Off the stack of the method that has just ended: it runs this one from its last line, the handler still in its frame. (Not by a delay: one that is over by the time it is awaited goes on right here, as it did twice in 1,200 runs beside twelve busy loops.)
+        await Task.Yield();
+        HttpClientDisposeTests.Until(() =>
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            return !handler.IsAlive;
+        }, "somebody holds the handler");
+        // The proxy was held until here, as another handler of the program's may hold it: else the collection that finds the handler finds the proxy too, whatever the engine does.
+        proxy.Value = null;
+        for (int i = 0; i < 10 && held.IsAlive; i++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+
+        bool isHeld = held.IsAlive;
+        reads.Set();
+        HttpClientDisposeTests.Until(() => over.IsSet || origin.Failed, "the connection of a handler that nobody holds never closed");
+        origin.AssertNoFailures();
+        Assert.Equal(octets, heard);                                        // (so the engine had not ended when the proxy was looked for: its end closes the connection)
+        Assert.False(isHeld, "the engine's end holds its handler's proxy");
     }
 }

@@ -96,6 +96,10 @@ The first run left some 400 tests without a reason. What a program would have me
 | Cancels a request whose content knows no token, over the blocking engine | Waited until the content was done | The content's next write ends it |
 | Has a password for a server that offers `Basic` beside `Negotiate`, as IIS does | Opened a second connection for the answer, now and then | The answer goes over the connection of the refusal |
 
+One more shows once in a hundred runs, so it was CI that found it: a handler that its program let go of without disposing it held what the program
+had given it, a proxy say, until its engine had ended, which may take five seconds. It lets go of it at once now, and the test has passed 1,200
+times in a row, on ten machines.
+
 ## Cases drawn by a number
 
 Whoever writes a feature writes its tests, so nobody asks what happens where two of them meet: a redirect whose next place wants credentials, a cookie that comes with a challenge, a compressed answer behind both.

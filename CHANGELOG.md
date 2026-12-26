@@ -10,6 +10,11 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Fixed: a handler that nobody disposed held what its program gave it until its engine had ended (2026-12-26)
+
+An `HttpAsmHandler` that a program lets go of without disposing it ends by itself, once the garbage collector has found it. That end can take five seconds, the time that a server has to take a content whose answer came first, and for as long the handler was kept, with the proxy, the credentials and whatever else the program had
+given it. It is let go of at once now; the content gets there as before. Not released yet.
+
 ### Changed: a request that its server refuses a second time goes again after a pause (2026-12-26)
 
 Over HTTP/2 and HTTP/3 a server may say that it did not process a request (REFUSED_STREAM, H3_REQUEST_REJECTED), and the asynchronous client, `HttpAsmHandler` with it, sends it again, three times at the most. All three went at once. A server that had

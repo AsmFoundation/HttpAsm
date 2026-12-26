@@ -14011,7 +14011,9 @@ conversation of NTLM's, a proxy that asks who is there, a redirect's next hop, a
 - **`httpasm_upstream_retire`** closes what idles while the workers go on, which a stop cannot: from then on no connection of that upstream is kept, each one that carries something closes behind that, and requests go on, each over a new one. One call for each place; the last of them wakes the workers
   for all.
 - **What servers and proxies took of the credentials** is wiped behind the end, and no longer at the disposal: a request that is under way may be challenged again.
-- **What nobody can reach** ends as before (C4h): each request holds its engine, and an answer that nobody reads ends by its finalizer.
+- **What nobody can reach** ends as before (C4h): each request holds its engine, and an answer that nobody reads ends by its finalizer. The handler itself is let go of before that end since 2026-12-26 (`IClientEngine.TellForgotten`, in the
+  engines' finalizers): the end waits for the workers' threads, and up to five seconds for a server to take a content, and until then it held what the program had given its handler. .NET's own `HandlerDroppedWithoutDisposal_NotKeptAlive` lets go of ten handlers with one proxy between them and collects ten times, which is
+  over within some milliseconds. Where one of the ten was still held at the first collection, by a call that had not returned, the ends of the other nine kept the proxy through the other nine collections: 8 of 800 runs on ten of GitHub's machines, 4 of 80 on an EPYC 9V74, and none of 1,200 since.
 
 *Weighed:*
 
@@ -14484,5 +14486,7 @@ Four parts were planned. Most of the work was under them: whatever a part met of
 
 *What C5 cost those who need nothing of it:* nothing. C4 (280b7e55) and 26351c51 side by side, .NET's processor time over each (one core, five rounds): a handler that nobody set anything of 1.83 and 1.87 (1.20 and 1.25 over the blocking engine), over HTTP/2 1.17 and 1.17; small answers over TLS 2.30 and 2.34, with a connection for each request 3.60 and 3.60; contents of
   1 KiB 1.65 and 1.59, of 1 MiB 0.99 and 0.98; answers of 1 MiB 2.21 and 1.77, whose rounds lie anywhere from 1.0 to 3.0 with either (`benchmarks/results/2026-12-26-0523-httpclient-c4.md`).
+
+*Found the same evening,* by the first run of CI whose machines each had a part: a handler that its program forgot held that program's proxy until the engine had ended ("C5, how a handler ends"), and a mark of the coverage list needed no failure of memory (C3e's record).
 
 *Left, for C6 and on the owner's word:* what the records above name under "Left"; the questions for the owner are written down as pages. Next: C6, parity.
