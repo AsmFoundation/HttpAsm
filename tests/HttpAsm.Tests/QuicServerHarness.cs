@@ -413,13 +413,14 @@ internal sealed unsafe class QuicUdpClient : IDisposable
                 // (M4 step 8c, the same stall's second sighting: 178 packets in flight, none acknowledged for ten probe
                 // timeouts) The Application space's numbers too - whether the server's acknowledgments stopped coming or
                 // stopped counting, and whether the server still sent anything - and when the last datagram came.
+                // (M5's client, C5) And who holds the server's port, for the handshake that nobody answers (UdpHolders).
                 throw new TimeoutException($"{what} did not come within {timeoutMs} ms (state {Connection.State}, {Received.Count} datagrams in, "
                     + $"{Strays} strays; {Sent} sent, {Lost} lost, {Dropped} dropped; pto {QuicLoss.PtoCount(Connection)}, "
                     + $"in flight {QuicLoss.BytesInFlight(Connection)} octets, eliciting {QuicLoss.ElicitingCount(Connection, 0)}/"
                     + $"{QuicLoss.ElicitingCount(Connection, 1)}/{QuicLoss.ElicitingCount(Connection, 2)}, loss timer "
                     + $"{QuicLoss.Timer(Connection)}, deadline {Connection.TimerDeadline()}, now {now}; application space: "
                     + $"{QuicLoss.SpaceState(Connection, QuicLoss.Application, now)}; last datagram "
-                    + $"{(LastTaken == 0 ? "never" : $"{(long)(now - LastTaken)} µs ago")})");
+                    + $"{(LastTaken == 0 ? "never" : $"{(long)(now - LastTaken)} µs ago")}; at the server's port: {UdpHolders.Of(server.Port)})");
             }
 
             ulong deadline = Connection.TimerDeadline();

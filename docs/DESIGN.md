@@ -14401,3 +14401,34 @@ and nothing is said.)
 Of 40 mutants 37 are caught. Two ask for memory that is not needed, and nothing else. One marks HTTP/3's advertisement (`Alt-Svc`) as said by an answer that was taken back, which shows over HTTPS beside HTTP/3 alone.
 
 *Left:* the reverse proxy answers its client from an upstream's `done()`. Where that answer finds no memory and the 502 behind it none either, the exchange stays deferred, and nobody answers it: the client waits for as long as it cares to, and no deadline of the server's ends its connection. That is phase G's to mend, with a way to give an exchange up that needs no memory.
+
+**C5, uploads over TLS** (2026-12-26). The measurement that was to close C5 put every question to every protocol, and one of them for the first time: a content over TLS. The benchmarks had contents in the clear and over HTTP/3, and their page said that over TLS the workers cost less than .NET's handler "in every
+scenario", none of which had one. 1 MiB took up to 1.9 times .NET's processor time over HTTP/1.1, with either engine, and had since C1.
+
+- *Why.* A client sealed into its engine's own output, which has the room that a handshake needs, some 10.7 KiB. A record held no more than that, and each had a send to itself: 98 for 1 MiB, where .NET's handler makes 33 (`strace`), and 0.75 ns of the kernel's time for an octet where it has 0.40 and ours has 0.32 now (an EPYC 9V74). What
+  belongs together went apart as well: a head and its small content were two sends, a message that a content flushes was three - its chunk's size line, its octets, their line's end - and each was a segment of its own, and a wake for the server. The server had been through the first half of this in M2 (`tls_fill`).
+- *Whole records* (`seal.asm`, for the blocking client and for the workers' HTTP/1.1 and HTTP/2). What the engine's output can hold goes through it as before: a request without a content, a small one, a message. Anything longer goes into a buffer of four whole records beside it, sealed right into its place there
+  (`httpasm_tls13_send_to`), and one send takes what the buffer holds: 16 for 1 MiB, 17 over HTTP/2, 18 in chunks. Whoever sends says how much there is in all, so that the first octets go where the last ones will, and sends when there is no more room or no more to seal, not behind each record. So a head leaves with
+  its content, a chunk with its size line, and pieces that wait together leave together.
+- *In their order.* The engine seals into another's buffer only while its own output is empty. What is found in that one was therefore queued later - a KeyUpdate, an alert, close_notify - and goes behind the buffer's records; the other way round the server would open those with the wrong key.
+- *What it holds.* A connection has the buffer, 65,908 octets, from the first that need it until the last have left: not while an answer is awaited, not while an upload waits for its writer, and over HTTP/2 not once no stream is open. An origin's TLS inside a proxy's has one for each of the two. Where there is no memory
+  for it the engine's output has to do, as it did.
+
+What it is worth: .NET's processor time over the workers' for the same requests over TLS, one core for the client, before and now (`benchmarks/results/2026-12-26-0431-httpclient.md`; above 1 ours is the cheaper). The blocking engine's figures are much the same:
+
+| The content | HTTP/1.1, EPYC 9V74 | HTTP/1.1, Xeon 6975P-C | HTTP/2, Xeon 6975P-C, twice |
+|---|---:|---:|---:|
+| 1 MiB, 4 in flight | 0.71 → **1.37** | 0.87 → **1.40** | 1.25 → **1.86**, 1.26 → **1.60** |
+| 64 KiB, 16 in flight | 0.78 → **1.74** | 0.95 → **1.64** | 1.22 → **1.64**, 1.24 → **1.59** |
+| 16 KiB, 16 in flight | 1.27 → **2.15** | 1.35 → **1.93** | 1.24 → **1.48**, 1.24 → **1.49** |
+| 1 KiB, 32 in flight | 1.32 → **1.90** | 1.34 → **1.77** | 1.37 → **1.43**, 1.37 → **1.42** |
+| 1 MiB of no declared length | 0.72 → **1.24** | | 1.11 → **1.28**, 1.15 → **1.44** |
+| messages of 100 octets, each flushed | 58 → **85** | | 29.2 → **30.7**, 28.8 → **30.0** |
+| none: 128 octets of answer | 1.88 → **1.86** | | 1.07 → **1.06**, 0.98 → **1.03** |
+
+*The tests.* `HttpsSendTests` counts the records that a server reads, and the client's sends by the segments that the server's socket got: on the loopback device each send of up to 65,483 octets is one. Ten of its first 18 cases fail with the library as it was. The others hold what the new code could break: a socket that takes a part, a
+KeyUpdate asked for while records wait, a server's small record_size_limit, pieces of every size, a request given up in the middle of its records. Whether a connection that waits still has its buffer is no question for a test in C#, whose heap is .NET's compiler's too: one of them passed though HTTP/2 connections kept theirs for good.
+`tests/native/faults.c` answers it, for it follows every block. Its scenario sends a content of 100,000 octets with each kind of client, asks at every moment when a client has said all whether a buffer is still out, and has every request answered with all of the buffers refused. Of 43 mutants 42 are caught, 35 at once and 7 by
+tests written or sharpened for them; the last changes nothing, for an engine that is given no buffer seals into its own output, which is what the branch behind a refused one asks for.
+
+*Left:* the head of an upload in pieces still goes by itself, over TLS as in the clear.

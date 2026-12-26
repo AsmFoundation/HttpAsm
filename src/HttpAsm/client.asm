@@ -606,6 +606,9 @@ free_client:
     je      .socket
     call    client_hangup                   ; close_notify (best effort) and the close
     mov     rdi, [rbx + client.tls]
+    mov     rdi, [rdi + tlsc.tout_bulk]     ; (C5: free(NULL) where it has none)
+    call    free wrt ..plt
+    mov     rdi, [rbx + client.tls]
     call    httpasm_tls13_wipe
     mov     rdi, [rbx + client.tls]
     call    free wrt ..plt
@@ -1180,14 +1183,18 @@ httpasm_client_send:
 .tls_send:
     mov     rsi, rax                        ; the head's octets
     mov     rdi, [rbx + client.wbuf]
+    mov     rdx, r14                        ; (C5) the body's come right behind them, in the same send as far as there is room
     call    ct_write
     test    rax, rax
     js      .io_error_rax
     mov     rdi, r13                        ; the body (none: ct_write sends nothing)
     mov     rsi, r14
+    xor     edx, edx
     call    ct_write
     test    rax, rax
     js      .io_error_rax
+    mov     rdi, [rbx + client.tls]
+    call    ha_seal_end                     ; (C5) the buffer that a large body went through
 .sent:
     call    client_unsecret                 ; (one that did not leave closes the connection: client_hangup wipes it)
 
@@ -2038,9 +2045,9 @@ ct_drop_session:
     ret
 
 ; -----------------------------------------------------------------------------
-; ct_flush: the engine's output to the socket (sendto, MSG_NOSIGNAL: a vanished server is an
-;   error code, not SIGPIPE), each part sent taken off it (httpasm_tls13_output_done), until it
-;   is empty.
+; ct_flush: the records that wait (ha_sealed: a large content's, then the engine's output) to the socket
+;   (sendto, MSG_NOSIGNAL: a vanished server is an error code, not SIGPIPE), each part sent taken off them
+;   (ha_sealed_sent), until there are none.
 ;   In: rbx = client, r12 = its tlsc, esi = 0 (wait as SO_SNDTIMEO allows) or MSG_DONTWAIT (send
 ;   what fits now: the best effort of an alert or a close). Called with rsp 16-aligned.
 ;   Out: rax = 0 when all of it went; -ETIMEDOUT (waiting: the timeout, or a send's deadline,
@@ -2056,7 +2063,7 @@ ct_flush:
 .more:
     mov     rdi, r12
     mov     rsi, rsp
-    call    httpasm_tls13_output
+    call    ha_sealed
     test    rax, rax
     jz      .out                            ; empty (rax 0)
     test    r13d, r13d
@@ -2089,7 +2096,7 @@ ct_flush:
     js      .error
     mov     rdi, r12
     mov     rsi, rax
-    call    httpasm_tls13_output_done
+    call    ha_sealed_sent
     jmp     .more
 .error:
     cmp     rax, -EAGAIN
@@ -2105,9 +2112,10 @@ ct_flush:
     ret
 
 ; -----------------------------------------------------------------------------
-; ct_write: plaintext sealed into records (httpasm_tls13_send takes what the output holds) and
-;   sent as they are sealed (ct_flush, waiting), until all of it went.
-;   In: rbx = client, rdi = the data, rsi = its octets (0: nothing). Called with rsp 16-aligned.
+; ct_write: plaintext sealed into records, (C5) as many as there is room for (ha_seal), and
+;   sent (ct_flush, waiting), until all of it went.
+;   In: rbx = client, rdi = the data, rsi = its octets (0: nothing), (C5) rdx = how many come right behind them, in the next
+;   call (0: none): the last records of this one wait for those then. Called with rsp 16-aligned.
 ;   Out: rax = 0, or ct_flush's -errno; -ENOTCONN when the engine takes no more data (after a
 ;   failure or our close_notify - which close the client first: httpasm_client_send never meets
 ;   it). Clobbers every caller-saved register.
@@ -2116,22 +2124,31 @@ align 16
 ct_write:
     push    r12
     push    r13
-    push    r14                             ; three pushes: aligned for the calls
+    push    r14
+    push    r15
+    sub     rsp, 8                          ; four pushes + 8: aligned for the calls
     mov     r12, [rbx + client.tls]
     mov     r13, rdi
     mov     r14, rsi
+    mov     r15, rdx
 .more:
     xor     eax, eax
     test    r14, r14
-    jz      .out                            ; all of it went
+    jz      .out                            ; all of it went, or waits for what comes behind it
     mov     rdi, r12
     mov     rsi, r13
     mov     rdx, r14
-    call    httpasm_tls13_send              ; the octets it took (0: the output is full)
+    lea     rcx, [r14 + r15]
+    call    ha_seal                         ; the octets it took (0: what is sealed goes first)
     test    rax, rax
     js      .refused
+    jz      .flush
     add     r13, rax
     sub     r14, rax
+    jnz     .more
+    test    r15, r15
+    jnz     .more                           ; (which answers 0)
+.flush:
     xor     esi, esi
     call    ct_flush
     test    rax, rax
@@ -2140,6 +2157,8 @@ ct_write:
 .refused:
     mov     rax, -ENOTCONN
 .out:
+    add     rsp, 8
+    pop     r15
     pop     r14
     pop     r13
     pop     r12

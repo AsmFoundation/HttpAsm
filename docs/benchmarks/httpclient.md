@@ -22,8 +22,8 @@ is a fresh array for each request, whose pages the garbage collector gives back 
 pool that finds no work yields the CPU again and again before it sleeps, 14 to 590 times a MiB of a streamed answer. A third is the machine under a virtual one, which moves
 its memory and its CPUs about as it likes: a round of 2026-12-24's counts only where that machine was quiet too.
 
-Each run is of its day's code: the runs of 2026-12-23 are of commit e16d156a, those of 2026-12-24 of a0a273b6, that of 2026-12-25 of 4b4e33c8, those of 2026-12-26 of 6131ce31, of 6a98a749 and of what
-follows 94fbe3e4. Redirects, cookies, credentials, content
+Each run is of its day's code: the runs of 2026-12-23 are of commit e16d156a, those of 2026-12-24 of a0a273b6, that of 2026-12-25 of 4b4e33c8, those of 2026-12-26 of 6131ce31, of 6a98a749, of what
+follows 94fbe3e4 and of what follows 9568f2b7. Redirects, cookies, credentials, content
 codings and proxies came after the first two. A request that needs none of these costs no more for them: it runs 15,909 of the client's own
 instructions at 91561467, and ran 16,947 before the first of them (280b7e55), counted on 2026-12-25 with small answers over HTTP/1.1.
 
@@ -234,6 +234,20 @@ reads of its length, up to 1 MiB each. In the clear:
 
 ## Over TLS
 
+**2026-12-26.** Requests with a content, over https with kept connections, one core of a virtual machine each: `SocketsHttpHandler`'s CPU over
+`Workers`', which offer `http/1.1` alone, or `h2`:
+
+| The content | HTTP/1.1, EPYC 9V74 | HTTP/1.1, Xeon 6975P-C | HTTP/2, Xeon 6975P-C |
+|---|---:|---:|---:|
+| 1 MiB, 4 in flight | **1.370** (1.214-1.527) | **1.396** (1.362-1.438) | **1.602** (1.551-1.656) |
+| 64 KiB, 16 in flight | **1.744** (1.726-1.768) | **1.641** (1.603-1.661) | **1.591** (1.511-1.815) |
+| 16 KiB, 16 in flight | **2.154** (2.141-2.174) | **1.926** (1.856-1.991) | **1.489** (1.440-1.649) |
+| 1 KiB, 32 in flight | **1.898** (1.869-1.947) | **1.772** (1.664-1.854) | **1.419** (1.381-1.448) |
+
+- **A content goes in whole records, four to a send** ([The upstream client](../architecture/engine/upstream.md#what-goes-out-over-tls)). Until that day each record held 10 KiB
+  and had a send to itself, and 1 MiB cost 1.2 to 1.9 times what it costs with `SocketsHttpHandler` over HTTP/1.1.
+- `Blocking` measured the same within a tenth or so: 1.504 and 1.358 for 1 MiB, 1.607 and 1.601 for 1 KiB.
+
 **2026-12-16.** Every request over https to the server's P-256 certificate, http/1.1 over ALPN, each handler trusting
 the same private root alone. Connections are kept alive - but in connect - so those windows time the records rather
 than the handshakes; connect's time a whole connection each request.
@@ -306,7 +320,7 @@ machine under the virtual one was quiet:
 
 - Over HTTP/3 `Workers` costs less in every scenario of its tables, on one core and on four, on a quiet machine and on a busy one: 1.2 to 6.8
   times less on one quiet core. One long answer read as it comes costs 1.4 times less on the E5-2690 v2, and as much as with `SocketsHttpHandler` on the Platinum.
-- `Workers` is the cheaper with requests in flight together, and over TLS in every scenario.
+- `Workers` is the cheaper with requests in flight together, over TLS with a content and without; in the clear contents of 1 MiB come out about even.
 - A content that flushes behind each small message costs `Workers` a thirtieth to a sixtieth of what it costs `SocketsHttpHandler`.
 - `Blocking` is the cheapest one request at a time, but it cannot keep many requests waiting: each holds a thread-pool
   thread for its whole exchange.

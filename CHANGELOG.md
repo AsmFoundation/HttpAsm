@@ -168,6 +168,13 @@ to the reader. A read gets all that is there now. Over TLS such an answer takes 
 - **Over HTTP/2** a server that sends a malformed answer and closes hears of it by a RST_STREAM. The connection used to close with that frame unsent.
 - **Chunks are decoded up to 21 times faster on Intel's processors** (`httpasm_h1_chunked_decode`: chunks of 16 KiB) and by a quarter and more on AMD's, in the server's requests too. A chunk's data was moved to its place by an instruction that is slow there where the two places are near each other. Not released yet.
 
+### Fixed: contents over TLS cost more than over .NET's handler (2026-12-26)
+
+A request's content went over TLS in records of some 10 KiB with a send for each, over HTTP/1.1 and HTTP/2 and with both clients. 1 MiB took up to 1.9 times the processor time that .NET's handler takes for it over HTTP/1.1, on one core. It goes in whole records now, four to a send: 1 MiB takes 1.2 to 1.5 times less than
+over .NET's handler over HTTP/1.1, by the machine, and 1.3 to 1.9 times less over HTTP/2; 16 KiB over HTTP/1.1 about half. A head leaves in one send with its small content, and a chunk with its size line, where these had taken two and three: 1 KiB costs 1.6 to 1.9 times less than over .NET's handler over HTTP/1.1, where it had been 1.1 to 1.4.
+
+- **What it takes:** a connection has 64 KiB for it while a content is on its way, and gives them back before its answer is awaited, while an upload waits for its writer, and over HTTP/2 once no stream is open. Not released yet.
+
 ### Changed: an answer with a length and in chunks is its connection's last (2026-12-26)
 
 Such an answer is read by its chunks, as before. Its connection was used again, by `HttpAsmHandler`, both clients and the reverse proxy; it closes now. Something between the client and the server may have gone by the length, and would hand on what lies behind the last chunk as the answer to

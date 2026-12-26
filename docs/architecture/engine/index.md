@@ -9,6 +9,7 @@ core's codecs and engines from them. It lives in `src/HttpAsm/`, one file per pa
 | `connection.asm` | One HTTP/1.1 connection: the request loop (head, body, trailers, the handler), answers into the output buffer, flushing with back-pressure, closing |
 | `h2.asm` | HTTP/2 on a connection: frames parsed in place, streams, flow control, SETTINGS, answers framed |
 | `tls.asm` | HTTPS: each connection's TLS layer between its socket and the HTTP layers, on both backends |
+| `seal.asm` | What a client sends over TLS: large contents in whole records, and in one send what belongs together |
 | `uring.asm` | The io_uring backend, in place of epoll when asked for and offered |
 | `udp.asm` | QUIC's datapath: each worker's UDP sockets, batched receiving and sending |
 | `xdp.asm` | AF_XDP's in its place, for a NIC with zero-copy where a program asks for it |

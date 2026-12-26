@@ -1,0 +1,1062 @@
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Http;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Security.Authentication;
+using System.Text;
+
+namespace HttpAsm.Tests;
+
+/// <summary>
+/// (M5's client, C5) What the two clients send over TLS (src/HttpAsm/seal.asm): a large content in whole records, four to a send, and what belongs together in one send. Until 2026-12-26 a mebibyte went
+/// in 98 records with a send for each. The server's TLS is .NET's (<see cref="TlsOrigin"/>), which reads the client's records through a <see cref="RecordTap"/>; over HTTP/2 it is our own engine's
+/// (<see cref="RawH2Origin"/>). How many sends there were is asked of the server's socket (<see cref="Segments"/>). When a connection gives its buffer back is <see cref="HttpsSendMemoryTests"/>' and tests/native/faults.c's, which
+/// follows each block, and there too that a client goes on without memory for one.
+/// </summary>
+public sealed class HttpsSendTests
+{
+    /// <summary>A record's content at the most (RFC 9846 5.1), which its sealed octets are always longer than.</summary>
+    private const int Whole = 16384;
+
+    /// <summary>A content of three records that one send takes with its head: more than the engine's own output holds.</summary>
+    private const int Several = 40_000;
+
+    /// <summary>A content of a mebibyte and a little goes in 64 whole records and one with the rest, whichever version of TLS, whichever client.</summary>
+    /// <param name="which">Whose client: the workers' or the blocking one.</param>
+    /// <param name="version">The version that the server takes.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.Workers, SslProtocols.Tls13)]
+    [InlineData(SideBySideHandler.Workers, SslProtocols.Tls12)]
+    [InlineData(SideBySideHandler.Blocking, SslProtocols.Tls13)]
+    [InlineData(SideBySideHandler.Blocking, SslProtocols.Tls12)]
+    public async Task SealsALargeContentIntoWholeRecords(SideBySideHandler which, SslProtocols version)
+    {
+        Platform.RequireLinuxX64();
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] content = UpstreamH2Tests.Pattern((64 * Whole) + 1234);
+        var taps = new ConcurrentQueue<RecordTap>();
+        using var pki = new TlsTestPki();
+        using TlsOrigin origin = Digesting(pki, version, taps);
+        using HttpClient client = SideBySide.Client(which, root: pki.Root);
+        using HttpResponseMessage answer = await client.PostAsync($"https://127.0.0.1:{origin.Port}/", new ByteArrayContent(content), ct);
+        Assert.Equal(UpstreamH2Tests.Digest(content), await answer.Content.ReadAsStringAsync(ct));
+        int[] records = Assert.Single(taps).Records;
+        Assert.Equal(64, records.Count(octets => octets > Whole));
+        Assert.Single(records, octets => octets is > 1234 and <= Whole);
+        Assert.Empty(origin.Failures);
+    }
+
+    /// <summary>
+    /// The same over HTTP/2, whose frames are sealed as they lie in the output: their nine octets each make the content no longer a multiple of a record's, and the head goes in the first. The server's windows are
+    /// open before the content comes, so that nothing but the client says how much goes at once.
+    /// </summary>
+    [Fact]
+    public unsafe void SealsHttp2FramesIntoWholeRecords()
+    {
+        Platform.RequireLinuxX64();
+        byte[] content = UpstreamH2Tests.Pattern(64 * Whole);
+        string? came = null;
+        int whole = 0, others = 0;
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake((InitialWindow, 1 << 24));
+            peer.SendU32(H2Peer.WindowUpdate, 0, 1 << 24);
+            peer.Respond(peer.Next().Stream, 200, "ready"u8.ToArray());     // (the client has the windows once it has this)
+            int before = 0;
+            peer.Tls!.Run(p => before = p.Events.Count);
+            H2Request request = peer.Next();
+            came = UpstreamH2Tests.Digest(request.Body);
+            peer.Tls.Run(p =>
+            {
+                int[] records = [.. p.Events.Skip(before).Where(e => e.Event.Kind == TlsEngine.EventData).Select(e => e.Data.Length)];
+                (whole, others) = (records.Count(octets => octets == Whole), records.Count(octets => octets != Whole));
+            });
+            peer.Respond(request.Stream, 200, "taken"u8.ToArray());
+            peer.WaitForClose();
+        }, tls: _ => UpstreamH2TlsTests.Engine("h2"));
+        using var config = new HttpsClientConfig(["h2"]);
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, UpstreamAbi.MemberTls | UpstreamAbi.MemberH2c, config.Pointer);
+        try
+        {
+            H2Call ready = engine.Send(upstream, "GET", "/");
+            ready.Wait();
+            H2Call taken = engine.Send(upstream, "POST", "/", content, borrowed: true);
+            taken.Wait();
+            Assert.Equal(("ready", "taken"), (ready.BodyText, taken.BodyText));
+            Assert.Equal(UpstreamH2Tests.Digest(content), came);
+            // (a flush ends in a record that is not whole, and there are as many of them as the output, or the socket, was full)
+            Assert.True(whole >= 48, $"{whole} whole records and {others} others");
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// A request leaves in one send, its content with its head, where 64 KiB hold both: a small one, whose records go through the engine's own output, and one of several records, the short one at its end among them. (The
+    /// small one took two, and the server a wake for each.)
+    /// </summary>
+    /// <param name="which">Whose client.</param>
+    /// <param name="octets">The content's length.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.Workers, 1024)]
+    [InlineData(SideBySideHandler.Workers, Several)]
+    [InlineData(SideBySideHandler.Blocking, 1024)]
+    [InlineData(SideBySideHandler.Blocking, Several)]
+    public async Task AHeadAndItsContentLeaveInOneSend(SideBySideHandler which, int octets)
+    {
+        Platform.RequireLinuxX64();
+        const int requests = 20;
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] content = UpstreamH2Tests.Pattern(octets);
+        var segments = new ConcurrentQueue<int>();
+        using var pki = new TlsTestPki();
+        using var origin = new TlsOrigin(pki.Server, connection =>
+        {
+            while (TlsOrigin.ReadHead(connection.Stream) is { } head)
+            {
+                byte[] came = TlsOrigin.ReadBody(connection.Stream, head);
+                segments.Enqueue(Segments(connection.Socket));
+                TlsOrigin.Answer(connection.Stream, Encoding.ASCII.GetBytes(UpstreamH2Tests.Digest(came)));
+            }
+        });
+        using HttpClient client = SideBySide.Client(which, root: pki.Root);
+        for (int i = 0; i <= requests; i++)
+        {
+            using HttpResponseMessage answer = await client.PostAsync($"https://127.0.0.1:{origin.Port}/", new ByteArrayContent(content), ct);
+            Assert.Equal(UpstreamH2Tests.Digest(content), await answer.Content.ReadAsStringAsync(ct));
+        }
+
+        Assert.Equal(1, origin.Connections);
+        Assert.Equal(requests, segments.Last() - segments.First());
+        Assert.Empty(origin.Failures);
+    }
+
+    /// <summary>
+    /// The same for every length around the one at which a content goes into the buffer and no more through the engine's own output: what goes there has to fit with its head and the records' own octets, or its end would have a send to itself.
+    /// </summary>
+    /// <param name="which">Whose client.</param>
+    /// <param name="version">The version that the server takes: its records' own octets are 22 or 29.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.Workers, SslProtocols.Tls13)]
+    [InlineData(SideBySideHandler.Workers, SslProtocols.Tls12)]
+    [InlineData(SideBySideHandler.Blocking, SslProtocols.Tls13)]
+    [InlineData(SideBySideHandler.Blocking, SslProtocols.Tls12)]
+    public async Task EveryLengthNearTheOutputsLeavesInOneSend(SideBySideHandler which, SslProtocols version)
+    {
+        Platform.RequireLinuxX64();
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] content = UpstreamH2Tests.Pattern(13_000);
+        var segments = new ConcurrentQueue<(int Octets, int Segments)>();
+        using var pki = new TlsTestPki();
+        using var origin = new TlsOrigin(pki.Server, connection =>
+        {
+            while (TlsOrigin.ReadHead(connection.Stream) is { } head)
+            {
+                int octets = TlsOrigin.ReadBody(connection.Stream, head).Length;
+                segments.Enqueue((octets, Segments(connection.Socket)));
+                TlsOrigin.Answer(connection.Stream, "taken"u8.ToArray());
+            }
+        }, version);
+        using HttpClient client = SideBySide.Client(which, root: pki.Root);
+        for (int octets = 9_000; octets < content.Length; octets += 16)
+        {
+            using HttpResponseMessage answer = await client.PostAsync($"https://127.0.0.1:{origin.Port}/", new ByteArrayContent(content, 0, octets), ct);
+            Assert.Equal("taken", await answer.Content.ReadAsStringAsync(ct));
+        }
+
+        Assert.Equal(1, origin.Connections);
+        Assert.Equal(250, segments.Count);
+        Assert.DoesNotContain(segments.Zip(segments.Skip(1), (one, next) => (next.Octets, Sends: next.Segments - one.Segments)), each => each.Sends != 1);
+        Assert.Empty(origin.Failures);
+    }
+
+    /// <summary>The same over HTTP/2: the head's frame and the content's three, sealed into three records, are one send.</summary>
+    [Fact]
+    public unsafe void AContentsFramesLeaveInOneSend()
+    {
+        Platform.RequireLinuxX64();
+        const int requests = 10;
+        byte[] content = UpstreamH2Tests.Pattern(Several);
+        var segments = new ConcurrentQueue<int>();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake((InitialWindow, 1 << 24));
+            peer.SendU32(H2Peer.WindowUpdate, 0, 1 << 24);
+            peer.Respond(peer.Next().Stream, 200, "ready"u8.ToArray());     // (the client has the windows once it has this)
+            for (int i = 0; i <= requests; i++)
+            {
+                H2Request request = peer.Next();
+                peer.Tls!.Run(p => segments.Enqueue(Segments(p.Socket)));
+                peer.Respond(request.Stream, 200, Encoding.ASCII.GetBytes(UpstreamH2Tests.Digest(request.Body)));
+            }
+
+            peer.WaitForClose();
+        }, tls: _ => UpstreamH2TlsTests.Engine("h2"));
+        using var config = new HttpsClientConfig(["h2"]);
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, UpstreamAbi.MemberTls | UpstreamAbi.MemberH2c, config.Pointer);
+        try
+        {
+            H2Call ready = engine.Send(upstream, "GET", "/");
+            ready.Wait();
+            Assert.Equal("ready", ready.BodyText);
+            for (int i = 0; i <= requests; i++)
+            {
+                H2Call taken = engine.Send(upstream, "POST", "/", content, borrowed: true);
+                taken.Wait();
+                Assert.Equal(UpstreamH2Tests.Digest(content), taken.BodyText);
+            }
+
+            Assert.Equal(1, origin.Connections);
+            Assert.Equal(requests, segments.Last() - segments.First());
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// A message that a content of no declared length flushes leaves in one send: its chunk's size line, its octets and their line's end. (Each of the three had a send of its own.) A large one's line does not go ahead through the engine's own
+    /// output either.
+    /// </summary>
+    /// <param name="octets">Its length.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(100)]
+    [InlineData(Several)]
+    public async Task AMessageLeavesInOneSend(int octets)
+    {
+        Platform.RequireLinuxX64();
+        const int messages = 20;
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] message = UpstreamH2Tests.Pattern(octets);
+        byte[] chunk = [.. Encoding.ASCII.GetBytes($"{octets:x}\r\n"), .. message, .. "\r\n"u8];
+        var segments = new ConcurrentQueue<int>();
+        using var heard = new SemaphoreSlim(0);
+        using var pki = new TlsTestPki();
+        using var origin = new TlsOrigin(pki.Server, connection =>
+        {
+            Assert.Contains("Transfer-Encoding: chunked", TlsOrigin.ReadHead(connection.Stream), StringComparison.OrdinalIgnoreCase);
+            byte[] came = new byte[chunk.Length];
+            for (int i = 0; i <= messages; i++)
+            {
+                connection.Stream.ReadExactly(came);
+                Assert.Equal(chunk, came);
+                segments.Enqueue(Segments(connection.Socket));
+                heard.Release();
+            }
+
+            Assert.Equal("0\r\n\r\n", Encoding.ASCII.GetString(ReadOf(connection.Stream, 5)));
+            TlsOrigin.Answer(connection.Stream, "heard"u8.ToArray());
+        });
+        using HttpClient client = SideBySide.Client(SideBySideHandler.Workers, root: pki.Root);
+        using var content = new Conversation(async stream =>
+        {
+            for (int i = 0; i <= messages; i++)
+            {
+                await stream.WriteAsync(message, ct);
+                await stream.FlushAsync(ct);
+                Assert.True(await heard.WaitAsync(20_000, ct), "the message never came");
+            }
+        });
+        using HttpResponseMessage answer = await client.PostAsync($"https://127.0.0.1:{origin.Port}/", content, ct);
+        Assert.Equal("heard", await answer.Content.ReadAsStringAsync(ct));
+        Assert.Empty(origin.Failures);
+        Assert.Equal(messages, segments.Last() - segments.First());
+    }
+
+    /// <summary>Pieces of an upload that wait together leave together: as many sends for three of them as for one, all of them lent before the connection was there.</summary>
+    /// <remarks>Every send of such a connection is counted, the handshake's two and the head's among them.</remarks>
+    [Fact]
+    public unsafe void PiecesThatWaitTogetherLeaveTogether()
+    {
+        Platform.RequireLinuxX64();
+        byte[] content = UpstreamH2Tests.Pattern(3000);
+        int Sends(int pieces)
+        {
+            int sends = 0;
+            using var begin = new ManualResetEventSlim();
+            using var pki = new TlsTestPki();
+            using var config = new HttpsClientConfig(["http/1.1"]);
+            using var origin = new TlsOrigin(pki.Server, connection =>
+            {
+                string head = TlsOrigin.ReadHead(connection.Stream)!;
+                byte[] came = TlsOrigin.ReadBody(connection.Stream, head);
+                sends = Segments(connection.Socket);
+                TlsOrigin.Answer(connection.Stream, Encoding.ASCII.GetBytes(UpstreamH2Tests.Digest(came)));
+            }, below: stream => new RecordTap(stream, begin));
+            using var engine = new StreamEngine(workers: 1);
+            nint upstream = Upstream(origin.Port, UpstreamAbi.MemberTls, config.Pointer);
+            try
+            {
+                StreamCall call = engine.PostUpload(upstream, "/", content.Length);
+                for (int i = 0, each = content.Length / pieces; i < pieces; i++)
+                {
+                    Assert.Equal(0, call.Send(content.AsSpan(i * each, each), last: i == pieces - 1));
+                }
+
+                begin.Set();                                                // (the server reads the client's hello now)
+                call.WaitSent(pieces);
+                AssertAnswered(call);
+                Assert.Empty(origin.Failures);
+                return sends;
+            }
+            finally
+            {
+                begin.Set();
+                Native.UpstreamDestroy(upstream);
+            }
+        }
+
+        Assert.Equal(Sends(1), Sends(3));
+    }
+
+    /// <summary>
+    /// Pieces of every size that wait together arrive in their order, whichever of them go through the engine's own output and which through the buffer: a large one behind a small one waits for that one to leave, and a small one behind
+    /// a large one goes into the buffer with it.
+    /// </summary>
+    [Fact]
+    public unsafe void PiecesOfEverySizeKeepTheirOrder()
+    {
+        Platform.RequireLinuxX64();
+        int[] sizes = [100, 40_000, 1, 20_000, 3_000, 70_000, 10];
+        byte[] content = UpstreamH2Tests.Pattern(sizes.Sum());
+        string? came = null;
+        using var begin = new ManualResetEventSlim();
+        using var pki = new TlsTestPki();
+        using var config = new HttpsClientConfig(["http/1.1"]);
+        using var origin = new TlsOrigin(pki.Server, connection =>
+        {
+            string head = TlsOrigin.ReadHead(connection.Stream)!;
+            came = UpstreamH2Tests.Digest(TlsOrigin.ReadBody(connection.Stream, head));
+            TlsOrigin.Answer(connection.Stream, "taken"u8.ToArray());
+        }, below: stream => new RecordTap(stream, begin));
+        using var engine = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port, UpstreamAbi.MemberTls, config.Pointer);
+        try
+        {
+            StreamCall call = engine.PostUpload(upstream, "/", content.Length);
+            for (int i = 0, at = 0; i < sizes.Length; at += sizes[i++])
+            {
+                Assert.Equal(0, call.Send(content.AsSpan(at, sizes[i]), last: i == sizes.Length - 1));
+            }
+
+            begin.Set();                                                    // (the server reads the client's hello now)
+            call.WaitSent(sizes.Length);
+            AssertAnswered(call);
+            Assert.Equal(UpstreamH2Tests.Digest(content), came);
+            Assert.Empty(origin.Failures);
+        }
+        finally
+        {
+            begin.Set();
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// The octets are right where the socket takes a part of what is sent, again and again: a server with little room that reads a little at a time. The buffer's records go on from where they stopped, and the next ones are
+    /// sealed only behind them.
+    /// </summary>
+    /// <param name="which">Whose client.</param>
+    /// <param name="chunked">Whether the content names no length.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.Workers, false)]
+    [InlineData(SideBySideHandler.Workers, true)]
+    [InlineData(SideBySideHandler.Blocking, false)]
+    public async Task GoesOnWhereTheSocketTookAPart(SideBySideHandler which, bool chunked)
+    {
+        Platform.RequireLinuxX64();
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] content = UpstreamH2Tests.Pattern((5 << 20) + 77);
+        using var pki = new TlsTestPki();
+        using var origin = new TlsOrigin(pki.Server, connection =>
+        {
+            while (TlsOrigin.ReadHead(connection.Stream) is { } head)
+            {
+                byte[] came = TlsOrigin.ReadBody(connection.Stream, head);
+                TlsOrigin.Answer(connection.Stream, Encoding.ASCII.GetBytes(UpstreamH2Tests.Digest(came)));
+            }
+        }, below: stream => new RecordTap(stream, most: 7000), receiveBuffer: 8192);
+        using HttpClient client = SideBySide.Client(which, root: pki.Root);
+        using HttpContent body = chunked
+            ? new Conversation(async stream =>
+            {
+                for (int at = 0; at < content.Length; at += 300_000)
+                {
+                    await stream.WriteAsync(content.AsMemory(at, Math.Min(300_000, content.Length - at)), ct);
+                }
+            })
+            : new ByteArrayContent(content);
+        using HttpResponseMessage answer = await client.PostAsync($"https://127.0.0.1:{origin.Port}/", body, ct);
+        Assert.Equal(UpstreamH2Tests.Digest(content), await answer.Content.ReadAsStringAsync(ct));
+        Assert.Empty(origin.Failures);
+    }
+
+    /// <summary>
+    /// A server that asks for a new key while the client's records wait for it to read on (RFC 9846 4.7.3): the client's KeyUpdate comes behind them, though it was made in the engine's own output and they lie in the buffer. In any
+    /// other order the server opens them with the wrong key. Over HTTP/2, where a client reads while it sends.
+    /// </summary>
+    [Fact]
+    public unsafe void AnswersAKeyUpdateBehindTheRecordsThatWait()
+    {
+        Platform.RequireLinuxX64();
+        byte[] content = UpstreamH2Tests.Pattern(8 << 20);                  // (more than both sockets hold)
+        string? came = null;
+        int updates = 0;
+        using var server = new EngineTlsServer(() => UpstreamH2TlsTests.Engine("h2"), peer =>
+        {
+            Assert.True(peer.Handshake());
+            byte[] window = [1, 0, 0, 0];
+            peer.Write([.. H2Peer.Frame(H2Peer.Settings, 0, 0, [0, InitialWindow, .. window]), .. H2Peer.Frame(H2Peer.WindowUpdate, 0, 0, window)]);
+            for (int i = 0; i < 3; i++)
+            {
+                Pause.AtLeast(200);                                         // the client sends until its socket is full, and reads what comes
+                Assert.Equal(0, peer.Tls.KeyUpdate(request: true));
+                peer.Flush();
+                Pause.AtLeast(100);
+                int before = peer.Plain.Count;
+                Assert.True(peer.Pump(p => p.Plain.Count > before + 500_000), "the content did not go on");
+            }
+
+            came = UpstreamH2Tests.Digest(ContentOf(peer));
+            updates = peer.Events.Count(e => e.Event.Kind == TlsEngine.EventNone);
+            peer.Write([.. H2Peer.Frame(H2Peer.Headers, H2Peer.EndStream | H2Peer.EndHeaders, 1, [0x88])]);     // (:status 200)
+            peer.WaitForEnd();
+        });
+        using var config = new HttpsClientConfig(["h2"]);
+        using (var engine = new H2Engine())
+        {
+            nint upstream = Upstream(server.Port, UpstreamAbi.MemberTls | UpstreamAbi.MemberH2c, config.Pointer);
+            try
+            {
+                H2Call call = engine.Send(upstream, "POST", "/", content, borrowed: true);
+                call.Wait();
+                Assert.Equal((0, 200), (call.Error, call.Status));
+            }
+            finally
+            {
+                Native.UpstreamDestroy(upstream);
+            }
+        }
+
+        server.Dispose();
+        Assert.Empty(server.Errors);
+        Assert.Equal(UpstreamH2Tests.Digest(content), came);
+        Assert.True(updates >= 3, $"the client changed its key {updates} times");
+    }
+
+    /// <summary>
+    /// A request that is given up while records of its content wait for the socket leaves them. No stream is open then, and the buffer goes back once it is empty, not sooner: what the server reads afterwards is whole, and the next request goes
+    /// over the same connection.
+    /// </summary>
+    [Fact]
+    public unsafe void ACancelLeavesTheRecordsThatWait()
+    {
+        Platform.RequireLinuxX64();
+        byte[] content = UpstreamH2Tests.Pattern(8 << 20);                  // (more than both sockets hold)
+        using var cancelled = new ManualResetEventSlim();
+        using var server = new EngineTlsServer(() => UpstreamH2TlsTests.Engine("h2"), peer =>
+        {
+            Assert.True(peer.Handshake());
+            byte[] window = [1, 0, 0, 0];
+            peer.Write([.. H2Peer.Frame(H2Peer.Settings, 0, 0, [0, InitialWindow, .. window]), .. H2Peer.Frame(H2Peer.WindowUpdate, 0, 0, window)]);
+            Assert.True(cancelled.Wait(20_000), "the test never went on");
+            int at = 24;                                                    // (the preface)
+            bool Second(EngineTlsPeer p)
+            {
+                ReadOnlySpan<byte> plain = CollectionsMarshal.AsSpan(p.Plain);
+                while (plain.Length - at >= 9)
+                {
+                    if (plain[at + 3] == H2Peer.Headers && plain[at + 8] == 3)
+                    {
+                        return true;
+                    }
+
+                    int next = at + 9 + (plain[at] << 16 | plain[at + 1] << 8 | plain[at + 2]);
+                    if (next > plain.Length)
+                    {
+                        return false;
+                    }
+
+                    at = next;
+                }
+
+                return false;
+            }
+
+            Assert.True(peer.Pump(Second, 20_000), $"the second request never came behind {peer.Plain.Count} octets");
+            peer.Write([.. H2Peer.Frame(H2Peer.Headers, H2Peer.EndStream | H2Peer.EndHeaders, 3, [0x88])]);     // (:status 200)
+            peer.WaitForEnd();
+        });
+        using var config = new HttpsClientConfig(["h2"]);
+        using (var engine = new H2Engine())
+        {
+            nint upstream = Upstream(server.Port, UpstreamAbi.MemberTls | UpstreamAbi.MemberH2c, config.Pointer);
+            try
+            {
+                H2Call given = engine.Send(upstream, "POST", "/", content, borrowed: true);
+                Pause.AtLeast(200);                                         // (the client sends until its socket is full)
+                Assert.Equal(0, engine.Cancel(given));
+                given.Wait();
+                Assert.True(given.Error < 0, "the content was gone before the request was given up");
+                cancelled.Set();
+                H2Call next = engine.Send(upstream, "GET", "/");
+                next.Wait();
+                Assert.Equal((0, 200), (next.Error, next.Status));
+            }
+            finally
+            {
+                cancelled.Set();
+                Native.UpstreamDestroy(upstream);
+            }
+        }
+
+        server.Dispose();
+        Assert.Empty(server.Errors);
+    }
+
+    /// <summary>
+    /// A server's record_size_limit is kept (RFC 8449): where a record may hold 64 octets, a whole one's place in the buffer takes as many of them as it has room for, and the content arrives as it was.
+    /// </summary>
+    [Fact]
+    public unsafe void KeepsAServersRecordSizeLimit()
+    {
+        Platform.RequireLinuxX64();
+        byte[] content = UpstreamH2Tests.Pattern(100_000);
+        string? came = null;
+        int most = 0;
+        using var origin = new RawUpstream((socket, _) =>
+        {
+            using var server = new Tls12TestServer("p256") { RecordSizeLimit = 64 };
+            void Take()
+            {
+                byte[] header = Exactly(socket, 5);
+                server.Take([.. header, .. Exactly(socket, BinaryPrimitives.ReadUInt16BigEndian(header.AsSpan(3)))]);
+            }
+
+            Take();
+            socket.Send(server.Flight());
+            while (!server.ClientFinished)
+            {
+                Take();
+            }
+
+            socket.Send(server.Finish());
+            int head = 0, octets = 0, taken = 0;
+            while (head == 0 || octets < head + content.Length)
+            {
+                Take();
+                for (; taken < server.Data.Count; taken++)
+                {
+                    octets += server.Data[taken].Length;
+                }
+
+                if (head == 0)
+                {
+                    int end = server.Data.SelectMany(d => d).ToArray().AsSpan().IndexOf("\r\n\r\n"u8);
+                    head = end < 0 ? 0 : end + 4;
+                }
+            }
+
+            came = UpstreamH2Tests.Digest([.. server.Data.SelectMany(d => d).Skip(head)]);
+            most = server.Data.Max(d => d.Length);
+            socket.Send(server.SealData("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\ntaken"u8.ToArray()));
+            RawUpstream.WaitForClose(socket);
+        });
+        using var config = new HttpsClientConfig(["http/1.1"]);
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, UpstreamAbi.MemberTls, config.Pointer);
+        try
+        {
+            H2Call call = engine.Send(upstream, "POST", "/", content, borrowed: true);
+            call.Wait();
+            Assert.Equal((0, "taken"), (call.Error, call.BodyText));
+            Assert.Equal(UpstreamH2Tests.Digest(content), came);
+            Assert.Equal(64, most);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>What a client's one HTTP/2 request has for a content, read to its end.</summary>
+    /// <param name="peer">The connection, its handshake done.</param>
+    /// <returns>The content.</returns>
+    private static byte[] ContentOf(EngineTlsPeer peer)
+    {
+        var content = new MemoryStream();
+        int at = 24;                                                        // (the preface)
+        bool whole = false;
+        bool Next(EngineTlsPeer p)
+        {
+            ReadOnlySpan<byte> plain = CollectionsMarshal.AsSpan(p.Plain);
+            while (plain.Length - at >= 9)
+            {
+                int length = plain[at] << 16 | plain[at + 1] << 8 | plain[at + 2];
+                if (plain.Length - at < 9 + length)
+                {
+                    break;
+                }
+
+                if (plain[at + 3] == H2Peer.Data)
+                {
+                    content.Write(plain.Slice(at + 9, length));
+                    whole |= (plain[at + 4] & H2Peer.EndStream) != 0;
+                }
+
+                at += 9 + length;
+            }
+
+            return whole;
+        }
+
+        Assert.True(peer.Pump(Next, 20_000), $"the content broke off at {content.Length} octets");
+        return content.ToArray();
+    }
+
+    /// <summary>So many octets of a socket.</summary>
+    /// <param name="socket">The socket.</param>
+    /// <param name="count">How many.</param>
+    /// <returns>The octets.</returns>
+    /// <exception cref="IOException">The other side ended first.</exception>
+    private static byte[] Exactly(Socket socket, int count)
+    {
+        byte[] octets = new byte[count];
+        for (int at = 0; at < count;)
+        {
+            int came = socket.Receive(octets, at, count - at, SocketFlags.None);
+            at += came > 0 ? came : throw new IOException("the client closed inside a record");
+        }
+
+        return octets;
+    }
+
+    /// <summary>
+    /// Inside a proxy's TLS the server's records are the proxy's content: both layers seal whole ones, and a mebibyte arrives as it was. (Four whole records of the inner layer are 88 octets longer than what they hold, which is a
+    /// fifth record of the outer one.)
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task SealsWholeRecordsInsideAProxysTls()
+    {
+        Platform.RequireLinuxX64();
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] content = UpstreamH2Tests.Pattern(64 * Whole);
+        var taps = new ConcurrentQueue<RecordTap>();
+        using var pki = new TlsTestPki(["origin.test", "localhost"]);
+        using TlsOrigin origin = Digesting(pki, SslProtocols.Tls13, taps);
+        using ScriptedProxy through = ScriptedProxy.Tunnels(origin.Port, pki.Server);
+        using HttpClient client = ProxyCases.Client(SideBySideHandler.Workers, ProxyCases.At(through, "https", host: "localhost"), pki.Root);
+        using HttpResponseMessage answer = await client.PostAsync("https://origin.test/", new ByteArrayContent(content), ct);
+        Assert.Equal(UpstreamH2Tests.Digest(content), await answer.Content.ReadAsStringAsync(ct));
+        Assert.Equal(64, Assert.Single(taps).Records.Count(octets => octets > Whole));
+        origin.Dispose();
+        through.AssertNoFailures();
+    }
+
+    /// <summary>
+    /// Nor is the outer layer behind: the three records that a content comes to inside leave in one send to the proxy, for all of them are its content. (Taken for little, each part of them that the engine's own output holds would have a send.)
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task AContentInsideAProxysTlsLeavesInOneSend()
+    {
+        Platform.RequireLinuxX64();
+        const int requests = 20;
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] content = UpstreamH2Tests.Pattern(Several);
+        var segments = new ConcurrentQueue<int>();
+        Socket? there = null;
+        using var pki = new TlsTestPki(["origin.test", "localhost"]);
+        using var origin = new TlsOrigin(pki.Server, connection =>
+        {
+            while (TlsOrigin.ReadHead(connection.Stream) is { } head)
+            {
+                byte[] came = TlsOrigin.ReadBody(connection.Stream, head);
+                segments.Enqueue(Segments(there!));                         // (whatever is here came through that one first)
+                TlsOrigin.Answer(connection.Stream, Encoding.ASCII.GetBytes(UpstreamH2Tests.Digest(came)));
+            }
+        });
+        using var through = new ScriptedProxy(hop =>
+        {
+            Assert.NotNull(hop.ReadHead());
+            there = hop.Socket;
+            hop.Send("HTTP/1.1 200 Connection established\r\n\r\n");
+            hop.Relay(origin.Port);
+        }, pki.Server);
+        using HttpClient client = ProxyCases.Client(SideBySideHandler.Workers, ProxyCases.At(through, "https", host: "localhost"), pki.Root);
+        for (int i = 0; i <= requests; i++)
+        {
+            using HttpResponseMessage answer = await client.PostAsync("https://origin.test/", new ByteArrayContent(content), ct);
+            Assert.Equal(UpstreamH2Tests.Digest(content), await answer.Content.ReadAsStringAsync(ct));
+        }
+
+        Assert.Equal((1, 1), (through.Connections, origin.Connections));
+        Assert.Equal(requests, segments.Last() - segments.First());
+        Assert.Empty(origin.Failures);
+        origin.Dispose();
+        through.AssertNoFailures();
+    }
+
+    /// <summary>SETTINGS_INITIAL_WINDOW_SIZE (RFC 9113 6.5.2).</summary>
+    private const int InitialWindow = 4;
+
+    /// <summary>An origin that answers each request with the digest of its content, its client's records counted.</summary>
+    /// <param name="pki">Its certificate's maker.</param>
+    /// <param name="version">The version of TLS that it takes.</param>
+    /// <param name="taps">Gets each connection's tap.</param>
+    /// <returns>The origin.</returns>
+    private static TlsOrigin Digesting(TlsTestPki pki, SslProtocols version, ConcurrentQueue<RecordTap> taps) => new(pki.Server, connection =>
+    {
+        while (TlsOrigin.ReadHead(connection.Stream) is { } head)
+        {
+            byte[] came = TlsOrigin.ReadBody(connection.Stream, head);
+            TlsOrigin.Answer(connection.Stream, Encoding.ASCII.GetBytes(UpstreamH2Tests.Digest(came)));
+        }
+    }, version, below: stream =>
+    {
+        var tap = new RecordTap(stream);
+        taps.Enqueue(tap);
+        return tap;
+    });
+
+    /// <summary>An upstream of one member on 127.0.0.1.</summary>
+    /// <param name="port">Its port.</param>
+    /// <param name="flags">Its kind.</param>
+    /// <param name="config">Its TLS configuration.</param>
+    /// <returns>The upstream, for the caller to destroy.</returns>
+    /// <exception cref="InvalidOperationException">The library refused it.</exception>
+    internal static unsafe nint Upstream(int port, uint flags, TlsClientConfig* config)
+    {
+        var member = new UpstreamMember { Address = HttpAsmAddress.Loopback(port), Flags = flags };
+        var settings = new UpstreamOptions { Members = &member, MemberCount = 1, Flags = UpstreamAbi.FailFast, Tls = config };
+        int error = 0;
+        nint upstream = Native.UpstreamCreate(&settings, &error);
+        return upstream != 0 ? upstream : throw new InvalidOperationException($"httpasm_upstream_create: {error}");
+    }
+
+    /// <summary>Asserts that a call was answered with a 200, and reads what it was answered: a stream that nobody ends would hold the engine's stop for its whole grace, five seconds.</summary>
+    /// <param name="call">The call.</param>
+    private static void AssertAnswered(StreamCall call)
+    {
+        call.WaitHead();
+        Assert.Equal((0, 200), (call.HeadError, call.Status));
+        if (call.Stream != 0)
+        {
+            Assert.Equal(1, call.ReadToEnd(4096));
+        }
+    }
+
+    /// <summary>
+    /// The segments with octets in them that a socket got so far (TCP_INFO's tcpi_data_segs_in). On the loopback device each send of up to 65,483 octets is one, whoever is how slow: so they count the other side's sends.
+    /// </summary>
+    /// <param name="socket">The socket.</param>
+    /// <returns>Their number.</returns>
+    private static int Segments(Socket socket)
+    {
+        Span<byte> info = stackalloc byte[232];
+        int length = socket.GetRawSocketOption(6, 11, info);                // IPPROTO_TCP, TCP_INFO
+        Assert.True(length >= 156, $"this kernel's TCP_INFO has {length} octets");
+        return BinaryPrimitives.ReadInt32LittleEndian(info[152..]);
+    }
+
+    /// <summary>So many octets of a stream.</summary>
+    /// <param name="stream">The stream.</param>
+    /// <param name="count">How many.</param>
+    /// <returns>The octets.</returns>
+    private static byte[] ReadOf(Stream stream, int count)
+    {
+        byte[] octets = new byte[count];
+        stream.ReadExactly(octets);
+        return octets;
+    }
+
+    /// <summary>A content of no declared length that writes itself.</summary>
+    /// <param name="writes">What it writes.</param>
+    private sealed class Conversation(Func<Stream, Task> writes) : HttpContent
+    {
+        /// <inheritdoc/>
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) => writes(stream);
+
+        /// <inheritdoc/>
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+}
+
+/// <summary>
+/// (M5's client, C5) That a connection's buffer for whole records (src/HttpAsm/seal.asm) goes, measured as the C library's heap in use (<see cref="Native.HeapInUse"/>): the whole process's, so these run beside no other test.
+/// </summary>
+/// <remarks>
+/// .NET's runtime has its memory from the same heap and takes or gives back megabytes when it likes, its compiler above all, so one look proves nothing, and rounds judged by the middle one see only what comes and goes in each of them.
+/// Whether a connection that waits for its answer, or for its writer, still has its buffer is therefore asked in tests/native/faults.c (seal_gone), which follows each block.
+/// </remarks>
+[Collection(nameof(SerialCollection))]
+public sealed class HttpsSendMemoryTests
+{
+    /// <summary>What each connection sends: more than the engine's own output takes at once.</summary>
+    private const int Octets = 100_000;
+
+    /// <summary>How often each state is looked at.</summary>
+    private const int Rounds = 7;
+
+    /// <summary>
+    /// A connection over HTTP/2 keeps its buffer while a stream is open, for the next content may come at any time, and gives it back with the last of them: seen in what 40 connections let go of when the one request that still waited on
+    /// each is answered.
+    /// </summary>
+    [Fact]
+    public unsafe void GivesItBackOnceNoStreamIsOpen()
+    {
+        Platform.RequireLinuxX64();
+        const int connections = 40;
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] content = UpstreamH2Tests.Pattern(Octets);
+        ManualResetEventSlim[] go = [.. Enumerable.Range(0, Rounds + 1).Select(_ => new ManualResetEventSlim())];
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake((4, 1 << 24));                                   // (SETTINGS_INITIAL_WINDOW_SIZE)
+            peer.SendU32(H2Peer.WindowUpdate, 0, 1 << 24);
+            foreach (ManualResetEventSlim each in go)
+            {
+                H2Request waits = peer.Next();
+                peer.Respond(peer.Next().Stream, 200, "taken"u8.ToArray());
+                Assert.True(each.Wait(20_000, ct), "the test never went on");
+                peer.Respond(waits.Stream, 200, "at last"u8.ToArray());
+            }
+
+            peer.WaitForClose();
+        }, tls: _ => UpstreamH2TlsTests.Engine("h2"));
+        using var config = new HttpsClientConfig(["h2"]);
+        using var engine = new H2Engine();
+        nint[] upstreams = [.. Enumerable.Range(0, connections).Select(_ => HttpsSendTests.Upstream(origin.Port, UpstreamAbi.MemberTls | UpstreamAbi.MemberH2c, config.Pointer))];
+        var gone = new List<long>();
+        try
+        {
+            foreach (ManualResetEventSlim each in go)
+            {
+                H2Call[] waiting = [.. upstreams.Select(upstream => engine.Send(upstream, "GET", "/"))];
+                H2Call[] posted = [.. upstreams.Select(upstream => engine.Send(upstream, "POST", "/", content, borrowed: true))];
+                foreach (H2Call call in posted)
+                {
+                    call.Wait();
+                    Assert.Equal("taken", call.BodyText);
+                }
+
+                long busy = (long)Native.HeapInUse();
+                each.Set();
+                foreach (H2Call call in waiting)
+                {
+                    call.Wait();
+                    Assert.Equal("at last", call.BodyText);
+                }
+
+                Pause.AtLeast(50);                                          // (the turn that told the last answer ends)
+                gone.Add((busy - (long)Native.HeapInUse()) / connections);
+            }
+
+            Assert.True(gone.Skip(1).Order().ElementAt(Rounds / 2) > 50_000, $"a connection with nothing left to do let go of {string.Join(", ", gone)} octets");
+            Assert.Equal(connections, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Array.ForEach(go, each => each.Set());
+            foreach (nint upstream in upstreams)
+            {
+                Native.UpstreamDestroy(upstream);
+            }
+        }
+    }
+
+    /// <summary>A connection that breaks while its records wait for the socket takes the buffer with it: rounds of eight that a server resets in the middle of a content leave nothing.</summary>
+    [Fact]
+    public unsafe void ABrokenConnectionTakesItsBufferWithIt()
+    {
+        Platform.RequireLinuxX64();
+        const int connections = 8;
+        byte[] content = UpstreamH2Tests.Pattern(8 << 20);                  // (more than both sockets hold)
+        GCHandle pinned = GCHandle.Alloc(content, GCHandleType.Pinned);     // (lent to the library until the calls' ends)
+        using var pki = new TlsTestPki();
+        using var config = new HttpsClientConfig(["http/1.1"]);
+        using var origin = new TlsOrigin(pki.Server, connection =>
+        {
+            _ = TlsOrigin.ReadHead(connection.Stream);
+            Pause.AtLeast(100);                                             // (the client's socket is full by then, and its buffer has records)
+            connection.Socket.LingerState = new LingerOption(true, 0);
+            connection.Socket.Close();
+        }, receiveBuffer: 8192);
+        using var engine = new StreamEngine(workers: 1);
+        nint upstream = HttpsSendTests.Upstream(origin.Port, UpstreamAbi.MemberTls, config.Pointer);
+        try
+        {
+            HeapRounds.AssertNoGrowth(connections * 30_000, () =>
+            {
+                StreamCall[] calls = [.. Enumerable.Range(0, connections).Select(_ => engine.Post(upstream, "/", pull: true, body: content, lent: true))];
+                foreach (StreamCall call in calls)
+                {
+                    call.WaitHead();
+                    Assert.True(call.HeadError < 0, $"a request whose connection was reset heard {call.HeadError}, {call.Status}");
+                }
+            });
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+            pinned.Free();
+        }
+    }
+}
+
+/// <summary>
+/// The stream under a server's TLS: it notes how long each record of application data is that the client sends (from TLS 1.3 on its last handshake message is one too, a short one), and may hold the first of them back, or give out a
+/// few octets at a time.
+/// </summary>
+/// <param name="below">The connection's stream.</param>
+/// <param name="begin">What the first read waits for; null: nothing.</param>
+/// <param name="most">The octets that one read gives at the most, after a little rest; 0: whatever it asks for, at once.</param>
+internal sealed class RecordTap(Stream below, ManualResetEventSlim? begin = null, int most = 0) : Stream
+{
+    /// <summary>The records' lengths, as their headers have them.</summary>
+    private readonly List<int> records = [];
+
+    /// <summary>The header that is being read.</summary>
+    private readonly byte[] header = new byte[5];
+
+    /// <summary>How much of it there is.</summary>
+    private int inHeader;
+
+    /// <summary>The octets that the record behind the last header still has.</summary>
+    private int left;
+
+    /// <summary>The lengths so far of the client's records of application data, sealed as they are.</summary>
+    public int[] Records
+    {
+        get
+        {
+            lock (records)
+            {
+                return [.. records];
+            }
+        }
+    }
+
+    /// <inheritdoc/>
+    public override bool CanRead => true;
+
+    /// <inheritdoc/>
+    public override bool CanSeek => false;
+
+    /// <inheritdoc/>
+    public override bool CanWrite => true;
+
+    /// <inheritdoc/>
+    public override long Length => throw new NotSupportedException();
+
+    /// <inheritdoc/>
+    public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+    /// <inheritdoc/>
+    public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+    /// <inheritdoc/>
+    public override int Read(Span<byte> buffer)
+    {
+        begin?.Wait(20_000);
+        if (most > 0 && buffer.Length > most)
+        {
+            Thread.SpinWait(200);
+            buffer = buffer[..most];
+        }
+
+        int count = below.Read(buffer);
+        Look(buffer[..count]);
+        return count;
+    }
+
+    /// <inheritdoc/>
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        int count = await below.ReadAsync(buffer, cancellationToken);
+        Look(buffer.Span[..count]);
+        return count;
+    }
+
+    /// <inheritdoc/>
+    public override void Write(byte[] buffer, int offset, int count) => below.Write(buffer, offset, count);
+
+    /// <inheritdoc/>
+    public override void Write(ReadOnlySpan<byte> buffer) => below.Write(buffer);
+
+    /// <inheritdoc/>
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) => below.WriteAsync(buffer, cancellationToken);
+
+    /// <inheritdoc/>
+    public override void Flush() => below.Flush();
+
+    /// <inheritdoc/>
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+    /// <inheritdoc/>
+    public override void SetLength(long value) => throw new NotSupportedException();
+
+    /// <inheritdoc/>
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            below.Dispose();
+        }
+
+        base.Dispose(disposing);
+    }
+
+    /// <summary>Reads the records' headers out of octets that go by.</summary>
+    /// <param name="octets">The next ones.</param>
+    private void Look(ReadOnlySpan<byte> octets)
+    {
+        while (!octets.IsEmpty)
+        {
+            if (left > 0)
+            {
+                int skipped = Math.Min(left, octets.Length);
+                left -= skipped;
+                octets = octets[skipped..];
+                continue;
+            }
+
+            header[inHeader++] = octets[0];
+            octets = octets[1..];
+            if (inHeader < header.Length)
+            {
+                continue;
+            }
+
+            inHeader = 0;
+            left = BinaryPrimitives.ReadUInt16BigEndian(header.AsSpan(3));
+            if (header[0] == 23)                                            // application data (RFC 9846 5.1)
+            {
+                lock (records)
+                {
+                    records.Add(left);
+                }
+            }
+        }
+    }
+}

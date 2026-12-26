@@ -1043,6 +1043,11 @@ uh2_settle:
     jne     .timer
     cmp     qword [r12 + uh2.queue], 0
     jne     .timer
+    cmp     qword [rbx + UPX + upx.tls], 0
+    je      .idles
+    mov     rdi, rbx
+    call    ha_up_seal_end                  ; (C5) no stream is open: its buffer for whole records goes back
+.idles:
     test    dword [r12 + uh2.flags], UH2F_GOAWAY | UH2F_CLOSING
     jnz     .last
     mov     rax, [rbx + conn.worker]
@@ -1464,7 +1469,7 @@ uh2_timer:
 ; uh2_flush: the output to the socket, as much as it takes now (sendto, MSG_NOSIGNAL | MSG_DONTWAIT; EINTR tried
 ;   again). A full socket leaves the rest for its OUT (ha_interest_mask asks for it while output waits); all sent, the
 ;   output is empty again (wlen and wsent 0). (Step 4) Over TLS the records sealed so far go first (utls_flush), then
-;   the frames not sealed yet are sealed (httpasm_tls13_send takes what the engine's output holds: 0 when full, so
+;   the frames not sealed yet are sealed, (C5) as many as there is room for (ha_seal: 0 when there is no more, so
 ;   the flush runs again) - until every frame is sealed and every record gone, or the socket is full: then
 ;   UH2F_TLS_OUT asks for OUT while records wait, wherever the frames are (wsent counts the octets sealed).
 ;   In: rdi = conn. Out: eax = 0, or -errno (the send failed: the connection is to fail; over TLS, -ENOTCONN when the
@@ -1525,18 +1530,24 @@ uh2_flush:
     test    rax, rax
     js      .out
     jnz     .tls_full
+    mov     rax, [rbx + conn.wlen]
+    cmp     rax, [rbx + conn.wsent]
+    je      .tls_empty
+.tls_seal:
     mov     rdx, [rbx + conn.wlen]
     mov     rsi, [rbx + conn.wsent]
     sub     rdx, rsi
-    jz      .tls_empty
+    jz      .tls                            ; all of them sealed: the records go
     add     rsi, [rbx + conn.wbuf]
+    mov     rcx, rdx
     mov     rdi, [rbx + UPX + upx.tls]
-    call    httpasm_tls13_send              ; the octets it sealed (0: its output is full); -1: it takes none any more
+    call    ha_seal                         ; the octets it sealed (0: what is sealed goes first); -1: it takes none any more
     test    rax, rax
     js      .tls_refused
+    jz      .tls
     add     [rbx + conn.wsent], rax
     add     [r12 + uh2.left], rax
-    jmp     .tls
+    jmp     .tls_seal
 .tls_full:
     mov     rax, [rbx + UPX + upx.h2]
     or      dword [rax + uh2.flags], UH2F_TLS_OUT

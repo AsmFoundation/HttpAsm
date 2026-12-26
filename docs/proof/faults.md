@@ -60,8 +60,8 @@ One run of the scenario is a whole life, through the public API as any caller dr
   to another connection; and HTTP/2 through a SOCKS 5 server that asks for a user name. Then the cleartext server as a proxy that reads the requests.
 - **The stop and the destroy.**
 - **HTTPS:** a second server under a TLS configuration that issues tickets; the client's requests over
-  TLS with the sessions they give; the upstream client's TLS members - one speaking HTTP/1.1, one speaking
-  HTTP/2 alone, and one offering both whose first connection the server answers with HTTP/1.1 and its next
+  TLS with the sessions they give, one with a content of 100,000 octets; the upstream client's TLS members - one speaking HTTP/1.1, one speaking
+  HTTP/2 alone, each with such a content too, the first also with one in two pieces, and one offering both whose first connection the server answers with HTTP/1.1 and its next
   with HTTP/2, so the member is marked HTTP/1.1 and then a connection dialled that way is taken over as
   HTTP/2; its TLS to a proxy, and the origin's TLS inside a proxy's, two layers on one socket; HTTP/2 over TLS; a cleartext request on the TLS port, answered
   with an alert.
@@ -102,7 +102,8 @@ One run of the scenario is a whole life, through the public API as any caller dr
    (its CPU over a second near zero, where a spinning worker uses all of it), then take the waiting
    connections once descriptors free and answer the request that waited, with both families' listeners.
 5. **The datapath's own rules,** under the conditions they answer: a route that cannot segment (every
-   send asking for GSO refused with `EIO`, as the kernel does), and the like.
+   send asking for GSO refused with `EIO`, as the kernel does), and the like. Among them a client that never gets the buffer into which
+   it seals a large content: each of its requests must be answered all the same.
 
 The sweep table holds 83 system-call failures over 33 system calls, among them `socket`, `bind`,
 `listen`, `accept4`, `epoll_ctl`, `epoll_wait`, `epoll_pwait2`, `io_uring_setup`, `recvmmsg`, `sendmmsg`,
@@ -116,6 +117,11 @@ the requests must still be served.
 **And it must leave nothing behind.** The program defines `free` too, follows every block the library asks for, and at the scenario's
 end, when every server, client and store is destroyed, none may be left, whatever failed on the way. The first run found a leak in the
 HTTP/2 server: the copy of an answer's rest that waited for a window, when the output then found no memory to grow (2026-12-23).
+
+**Nor may a client keep what it no longer needs.** The buffer for a large content over TLS is 64 KiB a connection
+([The upstream client](../architecture/engine/upstream.md#what-goes-out-over-tls)). At each moment when a client has said all it had to - a request waits for
+its answer, an upload for its next piece, a connection for a request - the program looks whether one is still out. A test in C# cannot: it shares its heap with
+.NET's compiler, and one passed while connections kept their buffers for good (2026-12-26).
 
 **What the client reads** meanwhile is another program's to judge: `edges` ([the native checks](native.md)) lets a server's answers find no memory
 at each of their octets, and holds what comes against what each handler was told.

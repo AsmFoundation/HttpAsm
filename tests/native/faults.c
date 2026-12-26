@@ -30,7 +30,8 @@
  * it went unanswered) and, in the same step, (M4 step 12c) over hq-interop (hq_client_steps: a key
  * update whose rounds poll, a 256 KiB answer, two requests in one send_many), the stop and the destroy. Then HTTPS (M2 step 5): a second server under a TLS configuration (tickets issued),
  * the httpasm client's same four requests over TLS (httpasm_client_connect_tls: the handshake,
- * the records both ways, the sessions its tickets give), an HTTP/2 request over TLS through the
+ * the records both ways, the sessions its tickets give) and (M5's client, C5) a content of 100,000
+ * octets echoed, which its TLS layer seals in a buffer of its own, an HTTP/2 request over TLS through the
  * engine as a client of its own (ALPN h2), an HTTP/1.1 request in the clear on the HTTPS port
  * (answered with an alert), and that server's stop and destroy. A sweep entry may run the HTTPS
  * steps first (scenario_https_first), so a system call's first calls are TLS paths' too.
@@ -62,7 +63,8 @@
  * echoed, /huge streamed both ways: h2c_steps) and a scripted origin of this program's own whose
  * bursts put each frame the client answers with where its output must grow (origin_steps) - and,
  * on the HTTPS server, its TLS members (tls_member_steps; C3d step 4: one speaking h2 alone, one
- * offering both protocols, downgraded and then adopted). (C4b) And its HTTP/3, right after its
+ * offering both protocols, downgraded and then adopted), (C5) the first two with a content of
+ * 100,000 octets as well. (C4b) And its HTTP/3, right after its
  * HTTP/2: an H3 member on the same server's UDP side (h3_member_steps: GETs over both families, a
  * 64 KB head, 2 MiB bodies whole and streamed, a POST echoed, an upload in pieces small and large)
  * and a scripted QUIC origin of this program's own that answers a request while its content is
@@ -159,7 +161,11 @@
  *      a route (one run of messages refused with EAGAIN: its rest dropped, not sent from its next
  *      message; the next run taken in part: its rest sent again from its next message); and
  *      every deferred answer's first call refused for memory (the exchange
- *      answerable again: a second call must succeed, over HTTP/1.1, HTTP/2 and QUIC). The
+ *      answerable again: a second call must succeed, over HTTP/1.1, HTTP/2 and QUIC); (M5's client, C5) and
+ *      clients that never get the 64 KiB into which they seal a large content (seal.asm), whose records are smaller
+ *      then and more, and whose every request must be answered all the same. (Where they do get them they must not keep
+ *      them: every scenario here asks, while a request waits for its answer, while an upload waits for its next piece and
+ *      while a connection has no request, whether one is still out - seal_gone.) The
  *      send-path children also read every message's ECN field (its IP_TOS or IPV6_TCLASS cmsg):
  *      never CE - a sender never marks it (RFC 3168 5) - nor ECT(1) or any DSCP bit (the server
  *      marks ECT(0) alone), and ECT(0) at least once (the server's ECN testing, RFC 9000 13.4.2).
@@ -169,7 +175,7 @@
  * check of a change to the listeners' resting (mutation testing's). (M4 step 6b) "faults sweep
  * NAME" runs one entry of part 4 whole and "faults lasting NAME" one call of part 2, by the names
  * the reports print: a mutation run's judges of one datapath's failures; "faults gso", "faults
- * eagain" and "faults defer-nomem" run part 5's checks one by one.
+ * eagain", "faults defer-nomem" and (M5's client, C5) "faults seal" run part 5's checks one by one.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -335,6 +341,65 @@ static _Thread_local int fail_next_here;
 /* starved_thread: (C4b) the thread (its kernel ID) whose next allocation is to fail, once, or 0: the one whose system call
  * the supervisor just failed under an entry marked STARVED - set before that call returns, so the thread meets it. */
 static _Atomic int starved_thread;
+
+/* seal_nomem: (M5's client, C5) non-zero in part 5's check of clients without a buffer for whole records (seal_check): every allocation of
+ * SEAL_BUFFER octets is refused (malloc). Set in the parent before the child's fork, inherited. SEAL_BUFFER is seal.asm's SEAL_ROOM, and nothing
+ * else in the library asks for as many: seal_check fails where nobody asked for them any more. seal_counts: in memory shared with the parent
+ * while seal_check runs, how many each step asked for (STEPS). */
+#define SEAL_BUFFER 65908
+static int seal_nomem;
+static _Atomic long *seal_counts;
+
+/* seal_blocks: (M5's client, C5) those buffers that are out, each from its malloc to its free: one for each layer of TLS that has a large content to
+ * send, a handful in this scenario. seal_kept: 1 once seal_gone found one where none may be; the scenario's answer is SCENARIO_KEPT then. */
+static _Atomic uintptr_t seal_blocks[16];
+static _Atomic int seal_kept;
+
+/* SEAL_IDLE_MS: (M5's client, C5) how long a connection without a request stays open where seal_gone asks for its buffer: longer than that waits. One that
+ * closes gives its buffer back with all else that it has, and by default (keepalive_ms) it did so after five seconds, just before the look gave up: a client
+ * that kept the buffers of its idle connections passed. */
+#define SEAL_IDLE_MS 60000
+
+/* seal_made, seal_freed: a buffer is out; p is freed, whatever it was. */
+static void seal_made(void *p)
+{
+    for (size_t i = 0; i < sizeof seal_blocks / sizeof seal_blocks[0]; i++) {
+        uintptr_t none = 0;
+        if (atomic_compare_exchange_strong(&seal_blocks[i], &none, (uintptr_t)p))
+            return;
+    }
+    atomic_store(&seal_kept, 1);                /* (more than the scenario ever has at once) */
+}
+
+static void seal_freed(void *p)
+{
+    for (size_t i = 0; p != NULL && i < sizeof seal_blocks / sizeof seal_blocks[0]; i++) {
+        uintptr_t held = (uintptr_t)p;
+        if (atomic_compare_exchange_strong(&seal_blocks[i], &held, 0))
+            return;
+    }
+}
+
+/* seal_gone: waits until none of those buffers is out, five seconds at the most, and notes it where one stays (seal_kept). Called when all that a client
+ * had to say has left it, which gives them back within its next few instructions: a connection that kept them would hold 64 KiB, inside a proxy's TLS
+ * twice as many, for as long as its server thinks or its writer writes. (Asked here, where the program follows every block: a test in C# shares its
+ * heap with .NET's compiler, and passed with buffers that were never given back.) A request that waits for its answer does so for a second at the most: it
+ * ends unanswered then, and the scenario is not whole; the line after half a second says why. who: what waits, for the report. */
+static void seal_gone(const char *who)
+{
+    for (int ms = 0; ms < 5000; ms++) {
+        int out = 0;
+        for (size_t i = 0; i < sizeof seal_blocks / sizeof seal_blocks[0]; i++)
+            out += atomic_load(&seal_blocks[i]) != 0;
+        if (out == 0)
+            return;
+        if (ms == 500)
+            fprintf(stderr, "faults: %s has its buffer for whole records still, after half a second\n", who);
+        usleep(1000);
+    }
+    atomic_store(&seal_kept, 1);
+    fprintf(stderr, "faults: %s keeps its buffer for whole records\n", who);
+}
 
 /* site_call: counts one call from the return address `address` in the role's table of step s, and
  * returns which call of that site this is (1-based), or 0 when the table is full. Lock-free: the
@@ -608,9 +673,18 @@ static long blocks_left(void)
  * the library is followed until it is freed (blocks). */
 void *malloc(size_t n)
 {
+    if (n == SEAL_BUFFER && seal_counts != NULL) {
+        atomic_fetch_add(&seal_counts[atomic_load(&step)], 1);
+        if (seal_nomem) {
+            errno = ENOMEM;
+            return NULL;
+        }
+    }
     if (!fails(__builtin_return_address(0))) {
         void *p = __libc_malloc(n);
         block_made(p, __builtin_return_address(0));
+        if (n == SEAL_BUFFER && p != NULL)
+            seal_made(p);
         return p;
     }
     failed_from(__builtin_return_address(0));
@@ -646,6 +720,7 @@ void *realloc(void *p, size_t n)
 void free(void *p)
 {
     block_gone(p);
+    seal_freed(p);
     __libc_free(p);
 }
 
@@ -707,6 +782,11 @@ static void step_enter(const char *name)
  * and HTTPASM_SERVER_* flags. */
 static uint32_t scenario_workers = 1;
 static uint16_t scenario_flags;
+
+/* sealed_body: (M5's client, C5) a content of more than a client's TLS layer holds in its own output, and of more than one flush of its buffer for
+ * whole records (seal.asm) takes: what each kind of client sends to /echo over TLS. Its octets are of no matter: the records' tags tell a wrong
+ * one, or one out of its place. */
+static const uint8_t sealed_body[100000];
 
 /* /big's answer: large enough that the output grows and the client's input does too. */
 static uint8_t big_body[256 << 10];
@@ -879,6 +959,8 @@ static void handler(void *context, httpasm_exchange *exchange)
     } else if (target_is(r, "/echo")) {
         size_t length = 0;
         const uint8_t *body = httpasm_exchange_body(exchange, &length);
+        if (length >= sizeof sealed_body && r->version == 11)
+            seal_gone("a request that waits for its answer");       /* (C5; over HTTP/2 a stream is open, and the next content may come) */
         httpasm_exchange_respond(exchange, 200, NULL, 0, body, length);
     } else if (target_is(r, "/big")) {
         httpasm_exchange_respond(exchange, 200, NULL, 0, big_body, sizeof big_body);
@@ -3395,6 +3477,7 @@ static httpasm_upstream *proxied(uint16_t port, const httpasm_upstream_proxy *pr
     uo.connect_timeout_ms = 500;
     uo.response_timeout_ms = 1000;
     uo.try_duration_ms = 300;
+    uo.keepalive_ms = SEAL_IDLE_MS;             /* (C5: tunnel_get looks at an idle one) */
     uo.flags = scenario_connect != 0 ? HTTPASM_UPSTREAM_FAIL_FAST : 0;
     uo.proxy = proxy;
     uo.tls = tls;
@@ -3403,8 +3486,11 @@ static httpasm_upstream *proxied(uint16_t port, const httpasm_upstream_proxy *pr
     return httpasm_upstream_create(&uo, &error);
 }
 
+static int post_sealed(httpasm_server *client, httpasm_upstream *upstream);     /* (with the TLS members' steps) */
+
 /* tunnel_get: this program's proxy started as script says, an upstream that goes through it as proxied's arguments say, GETs of / and
- * then of target (expected octets) over the tunnel, posted from client; the upstream released, the proxy stopped. Returns 0, or 16 when
+ * then of target (expected octets) over the tunnel, posted from client - and where TLS is spoken inside a content of its own (post_sealed), sealed twice -;
+ * the upstream released, the proxy stopped. Returns 0, or 16 when
  * the proxy could not be made, create refused, or an answer was another. */
 static int tunnel_get(httpasm_server *client, const pp_script *script, const httpasm_upstream_proxy *proxy, uint32_t flags,
                       const httpasm_tls13_client_config *tls, const httpasm_tls13_client_options *options, const char *target,
@@ -3415,6 +3501,10 @@ static int tunnel_get(httpasm_server *client, const pp_script *script, const htt
         return 16;
     httpasm_upstream *upstream = proxied((uint16_t)at, proxy, flags, tls, options);
     int result = upstream != NULL && post_wait(client, upstream, "/", 2) == 0 && post_wait(client, upstream, target, expected) == 0 ? 0 : 16;
+    if (tls != NULL && result == 0) {
+        result = post_sealed(client, upstream);
+        seal_gone("a connection through a proxy without a request");
+    }
     httpasm_upstream_destroy(upstream);
     pp_stop();
     return result;
@@ -3922,11 +4012,52 @@ static int cleartext_steps(void)
     return result != 0 ? result : quic_result != 0 ? quic_result : h3_client != 0 ? h3_client : upstream;
 }
 
+/* client_echo: (M5's client, C5) sealed_body by the httpasm client, a POST whose answer must be as long. Returns 0 when it was, else -1. */
+static int client_echo(httpasm_client *c)
+{
+    httpasm_request q = request_of("POST", "/echo", 0);
+    httpasm_client_response r;
+    return httpasm_client_send(c, &q, sealed_body, sizeof sealed_body, &r) == 0 && r.head.status == 200 && r.body_length == sizeof sealed_body ? 0 : -1;
+}
+
+/* post_sealed: (M5's client, C5) the same by the upstream client: posted to client's worker for upstream. Returns 0, or post_expect's 16. */
+static int post_sealed(httpasm_server *client, httpasm_upstream *upstream)
+{
+    httpasm_request q = request_of("POST", "/echo", 0);
+    return post_expect(client, upstream, &q, sealed_body, sizeof sealed_body, 0, 200, sizeof sealed_body);
+}
+
+/* tls_member_upload: (M5's client, C5) an upload in two pieces, the second lent once the first came back and the connection waits for more. Returns 0
+ * when both came back sent and the echo was whole, else 16. */
+static int tls_member_upload(httpasm_server *client, httpasm_upstream *upstream)
+{
+    struct stream_outcome o = STREAM_OUTCOME;
+    httpasm_request post = request_of("POST", "/echo", 0);
+    httpasm_upstream_stream *stream = NULL;
+    if (httpasm_upstream_post_upload(client, upstream, &post, sizeof sealed_body + 1, 0, stream_head, stream_body, stream_sent, &o, &stream) != 0)
+        return 16;
+    httpasm_upstream_piece pieces[2];
+    memset(pieces, 0, sizeof pieces);
+    pieces[0].octets = pieces[1].octets = sealed_body;
+    pieces[0].length = sizeof sealed_body;
+    pieces[1].length = 1;
+    pieces[1].flags = HTTPASM_UPSTREAM_PIECE_LAST;
+    int lent = upload_lend(client, stream, &o, pieces, 1);
+    pthread_mutex_lock(&o.lock);
+    while (o.sent < lent)                       /* (a failure gives it back too) */
+        pthread_cond_wait(&o.cond, &o.lock);
+    pthread_mutex_unlock(&o.lock);
+    seal_gone("an upload that waits for its next piece");
+    lent += upload_lend(client, stream, &o, pieces + 1, 1);
+    int end = stream_wait_final(&o, lent);
+    return lent == 2 && !o.sent_failed && end == 1 && o.status == 200 && o.total == sizeof sealed_body + 1 ? 0 : 16;
+}
+
 /* tls_member_steps: (M5's C1, 2026-12-16) the upstream client's TLS members, the coverage gate's allocation and system-call
  * paths of upstream.asm's utls_* functions: an upstream of one TLS member - the HTTPS server at port, under the
  * configuration the blocking client used (no trust store: any certificate is taken) and its server name (options, kept
  * by pointer until the upstream goes, here) - and a server that never listens posting / and then /big (256 KiB: many
- * records) on the kept connection. On the way: the TLS block (posix_memalign), the handshake in the worker's loop (its
+ * records) on the kept connection, (C5) and a content of its own, in one piece and in two (post_sealed, tls_member_upload). On the way: the TLS block (posix_memalign), the handshake in the worker's loop (its
  * sends and reads), the request sealed, the answers' records opened as they come, and at the end the close_notify of
  * the stop. Every allocation and system call fails in turn under the sweeps. Returns 0, or 17 when an API refused or a
  * request failed. */
@@ -3958,7 +4089,8 @@ static int tls_member_steps(uint16_t port, const httpasm_tls13_client_options *o
     httpasm_server *client = httpasm_server_create(&o, &error);
     if (client != NULL) {
         if (httpasm_server_start(client) == 0) {
-            if (post_wait(client, upstream, "/", 2) == 0 && post_wait(client, upstream, "/big", sizeof big_body) == 0)
+            if (post_wait(client, upstream, "/", 2) == 0 && post_wait(client, upstream, "/big", sizeof big_body) == 0
+                && post_sealed(client, upstream) == 0 && tls_member_upload(client, upstream) == 0)
                 result = 0;
             httpasm_server_stop(client);
         }
@@ -3986,6 +4118,7 @@ static httpasm_upstream *tls_h2_client(uint16_t port, uint32_t flags, const http
     uo.connect_timeout_ms = 500;
     uo.response_timeout_ms = 1000;
     uo.try_duration_ms = 300;
+    uo.keepalive_ms = SEAL_IDLE_MS;             /* (C5: tls_h2_member_steps looks at an idle one) */
     uo.tls = tls;
     uo.tls_options = options;
     uo.quic = (flags & HTTPASM_UPSTREAM_MEMBER_H3) != 0 ? &h3_upstream_quic : NULL;
@@ -4011,7 +4144,8 @@ static httpasm_upstream *tls_h2_client(uint16_t port, uint32_t flags, const http
 /* tls_h2_member_steps: (C3d step 4) the upstream client's HTTP/2 over TLS: a member of TLS | H2C (HTTP/2 alone, under
  * tls_h2_config offering h2) at the HTTPS server's port, options its server name: its block made at the dial
  * (ha_uh2_take), the handshake, the connection opened as HTTP/2 (ha_uh2_tls_open: the preface, then the records that
- * came behind the server's Finished read), / and then /big (256 KiB: many records, many DATA frames) posted on it.
+ * came behind the server's Finished read), / and then /big (256 KiB: many records, many DATA frames) posted on it, (C5) and a content of its
+ * own (post_sealed).
  * Every allocation and system call on the way fails in turn under the sweeps. Returns 0, or 17 when an API refused or
  * a request failed. */
 static int tls_h2_member_steps(uint16_t port, const httpasm_tls13_client_options *options)
@@ -4021,7 +4155,9 @@ static int tls_h2_member_steps(uint16_t port, const httpasm_tls13_client_options
                                                options, &client);
     if (upstream == NULL)
         return 17;
-    int result = post_wait(client, upstream, "/", 2) == 0 && post_wait(client, upstream, "/big", sizeof big_body) == 0 ? 0 : 17;
+    int result = post_wait(client, upstream, "/", 2) == 0 && post_wait(client, upstream, "/big", sizeof big_body) == 0
+                 && post_sealed(client, upstream) == 0 ? 0 : 17;
+    seal_gone("an HTTP/2 connection without a stream");
     httpasm_server_stop(client);
     httpasm_server_destroy(client);
     httpasm_upstream_destroy(upstream);
@@ -4175,8 +4311,9 @@ static int https_steps(void)
         result = 7;
     } else {
         /* the same four as in the clear: the records carry a 64 KB head, a 256 KiB body and a
-         * 5 KB request head; the tickets that came are saved as sessions on the way */
-        if (client_get(c, "/") != 0 || client_get(c, "/large-head") != 0 || client_get(c, "/big") != 0 || client_get_padded(c) != 0)
+         * 5 KB request head; the tickets that came are saved as sessions on the way; (C5) and a large content */
+        if (client_get(c, "/") != 0 || client_get(c, "/large-head") != 0 || client_get(c, "/big") != 0 || client_get_padded(c) != 0
+            || client_echo(c) != 0)
             result = 8;
         uint8_t session[1024];
         (void)httpasm_client_session(c, session, sizeof session);
@@ -4184,11 +4321,11 @@ static int https_steps(void)
     }
     /* (M5's C1) entered whatever came before, so the steps after keep their numbers; run only while the server answered
      * the client above (under a failure that keeps it from answering, the posts would wait their whole windows) */
-    step_enter("HTTPS: the upstream client's TLS member (posted GETs of / and /big)");
+    step_enter("HTTPS: the upstream client's TLS member (posted GETs of / and /big, a large content)");
     if (result == 0 && tls_member_steps(port, &options) != 0)
         result = 17;
     /* (C3d step 4) the client's HTTP/2 over TLS: entered, and run, as the TLS member's step above */
-    step_enter("HTTPS: the upstream client's TLS member speaking h2 alone (posted GETs of / and /big over HTTP/2)");
+    step_enter("HTTPS: the upstream client's TLS member speaking h2 alone (posted GETs of / and /big over HTTP/2, a large content)");
     if (result == 0 && tls_h2_member_steps(port, &options) != 0)
         result = 17;
     step_enter("HTTPS: a TLS member offering h2 and http/1.1, downgraded (http/1.1 chosen), then a connection adopted (h2)");
@@ -4245,6 +4382,9 @@ static int syscalls_fail;
 /* SCENARIO_LEAK: (M5's client, C4e) scenario's answer when a block the library asked for in it is left at its end: a failure (judge)
  * whatever was failing, never an outcome. */
 #define SCENARIO_LEAK 98
+
+/* SCENARIO_KEPT: (M5's client, C5) scenario's answer when a client kept a buffer for whole records while it waited (seal_gone): a failure (judge). */
+#define SCENARIO_KEPT 97
 
 /* trust_pem: der as one PEM block labelled label (RFC 7468: base64, 64 characters a line) into
  * out. Returns its length. */
@@ -4443,11 +4583,12 @@ static int cookie_steps(void)
  * fetches', 13 the online verification's -, 5-8 and 17 the HTTPS steps', 9-11 the trust and CRL
  * stores', 18 the cookie store's), as cleartext_steps, https_steps, trust_steps and cookie_steps report them - but
  * SCENARIO_PARTIAL from the last goes before what came before it, and (M5's client, C4e) SCENARIO_LEAK before all of them
- * when a block the library asked for is left (blocks_left prints which). */
+ * when a block the library asked for is left (blocks_left prints which), and (C5) SCENARIO_KEPT behind that one. */
 static int scenario(void)
 {
     step_reset();
     blocks_reset();
+    atomic_store(&seal_kept, 0);
     int trusted = scenario_trust_first ? trust_steps() : 0;
     int first = scenario_https_first ? https_steps() : cleartext_steps();
     int second = scenario_https_first ? cleartext_steps() : https_steps();
@@ -4456,6 +4597,8 @@ static int scenario(void)
     int cookies = cookie_steps();
     if (blocks_left() != 0)
         return SCENARIO_LEAK;
+    if (atomic_load(&seal_kept) != 0)
+        return SCENARIO_KEPT;
     if (cookies == SCENARIO_PARTIAL)
         return SCENARIO_PARTIAL;
     return first != 0 ? first : second != 0 ? second : trusted != 0 ? trusted : cookies;
@@ -4524,6 +4667,10 @@ static int judge(int status, const struct rusage *usage, char *how, size_t how_s
     }
     if (WEXITSTATUS(status) == SCENARIO_LEAK) {
         snprintf(how, how_size, "it left memory of the library's behind (its own lines say from where)");
+        return -1;
+    }
+    if (WEXITSTATUS(status) == SCENARIO_KEPT) {
+        snprintf(how, how_size, "a client that waited kept its buffer for whole records (its own lines say which)");
         return -1;
     }
     double cpu = (double)(usage->ru_utime.tv_sec + usage->ru_stime.tv_sec) + (usage->ru_utime.tv_usec + usage->ru_stime.tv_usec) / 1e6;
@@ -5713,6 +5860,7 @@ static void print_sites(int runs)
  *   "faults connects"                  (M5's client, C5) part 4's two connects refused by their place alone;
  *   "faults gso", "faults eagain"      (M4 step 6b) part 5's send-path checks;
  *   "faults defer-nomem"               (M4 step 6b) part 5's deferred-answer check;
+ *   "faults seal"                      (M5's client, C5) part 5's check of the clients' buffers for whole records, had and not had;
  *   "faults exhaustion"                (M4 step 6a) part 3 whole. */
 /* update_poll_check: (M5, 2026-12-22) section 4's one call failed by its place: the scenario, the QUIC client's step
  * first, with the first poll of the hq client's key update failing (ENOMEM). The update must answer that error at once
@@ -6069,6 +6217,58 @@ static int defer_check(void)
     return 0;
 }
 
+/* seal_child: (M5's client, C5) the scenario whole in one child, and how many steps of it asked for a buffer for whole records, into *steps, and how often all of
+ * them, into *asked. refused: none ever gets one (seal_nomem). Returns 0 when the scenario was served whole, else -1 (printed). */
+static int seal_child(int refused, int *steps, long *asked)
+{
+    char how[128];
+    const char *name = refused ? "clients without a buffer for whole records" : "clients with a buffer for whole records";
+    seal_counts = shared_longs(STEPS);
+    if (seal_counts == NULL)
+        return -1;
+    seal_nomem = refused;
+    quic_must_serve = 1;
+    long whole = outcomes[0];
+    int r = in_child(configure_nothing, 0, how, sizeof how);
+    seal_nomem = 0;
+    quic_must_serve = 0;
+    *steps = 0;
+    *asked = 0;
+    for (int i = 0; i < STEPS; i++) {
+        long here = atomic_load(&seal_counts[i]);
+        *asked += here;
+        *steps += here != 0;
+    }
+    munmap((void *)seal_counts, sizeof(_Atomic long) * STEPS);
+    seal_counts = NULL;
+    if (r != 0) {
+        fprintf(stderr, "faults: %s: %s\n", name, how);
+        return -1;
+    }
+    if (outcomes[0] == whole) {
+        fprintf(stderr, "faults: %s: the scenario did not run whole\n", name);
+        return -1;
+    }
+    return 0;
+}
+
+/* seal_check: (M5's client, C5) part 5's check of the clients' buffers for whole records: the scenario whole with them and - its requests answered all the same, for
+ * the engine's own output does as well, in smaller records - without them. Four steps must have asked for one: the httpasm client's, the upstream client's
+ * over HTTP/1.1, over HTTP/2, and through a proxy, or nothing was tried. Returns 0 when it held, else -1 (printed). */
+static int seal_check(void)
+{
+    int steps, steps_without;
+    long asked, refused;
+    if (seal_child(0, &steps, &asked) != 0 || seal_child(1, &steps_without, &refused) != 0)
+        return -1;
+    if (steps < 4 || steps_without < 4) {
+        fprintf(stderr, "faults: buffers for whole records: %d and %d steps asked for one, not four (is it still %d octets?)\n", steps, steps_without, SEAL_BUFFER);
+        return -1;
+    }
+    printf("faults: buffers for whole records: %ld in %d steps, none kept by a client that waits; with all of them refused, %ld times, the scenario was served whole too\n", asked, steps, refused);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     int failures = 0;
@@ -6263,6 +6463,8 @@ int main(int argc, char **argv)
     }
     if (argc == 2 && strcmp(argv[1], "defer-nomem") == 0)
         return defer_check() == 0 ? 0 : 1;     /* (M4 step 6b) part 5's deferred-answer check alone */
+    if (argc == 2 && strcmp(argv[1], "seal") == 0)
+        return seal_check() == 0 ? 0 : 1;      /* (M5's client, C5) part 5's check of the clients' buffers alone */
     if (argc == 2 && strcmp(argv[1], "exhaustion") == 0)
         return exhaustion_all() == 0 ? 0 : 1;      /* faults exhaustion: part 3 alone (seconds, not minutes) */
     if ((argc == 2 || argc == 3) && strcmp(argv[1], "sites") == 0) {
@@ -6338,8 +6540,8 @@ int main(int argc, char **argv)
         sweep_failures++;
     }
     /* 5. (M4 step 6b) The datapath's own rules under the conditions they answer: a route that cannot segment,
-     * a full send buffer, a deferred answer refused for memory. */
-    int datapath_failures = (datapath_check(0) != 0) + (datapath_check(1) != 0) + (defer_check() != 0);
+     * a full send buffer, a deferred answer refused for memory; (M5's client, C5) clients without memory for whole records. */
+    int datapath_failures = (datapath_check(0) != 0) + (datapath_check(1) != 0) + (defer_check() != 0) + (seal_check() != 0);
 
     printf("faults: the children's scenarios: %ld whole, %ld refused at create, %ld at start, %ld at the client's connect, "
            "%ld at its send; HTTPS: %ld at create, %ld at start, %ld at the client's TLS connect, %ld at its send; trust "

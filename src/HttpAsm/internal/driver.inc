@@ -630,6 +630,8 @@ struc tlsc
     .tin_len:           resq 1  ;  into, kept until .pt_len is 0)
     .pt:                resq 1  ; the last DATA record's plaintext not copied into rbuf yet
     .pt_len:            resq 1
+                                ; (M5's client, C5) A client's layer has no .tout: its records wait in the engine, and a large
+                                ; content's in .tout_bulk, [tout_sent, tout_len) of it (seal.asm)
     .tout:              resq 1  ; ciphertext for the socket: [tout_sent, tout_len) waiting - the
     .tout_len:          resq 1  ;  block's own TLS_OUT_SIZE octets, or .tout_bulk's while a large
     .tout_sent:         resq 1  ;  answer waits (switched only while empty: no SEND reads it then)
@@ -669,7 +671,7 @@ struc client
     .open:              resd 1  ; 1 while the connection may carry another request
     .chunked:           resb httpasm_h1_chunked_size
     .tls:               resq 1  ; HTTPS: the TLS block (driver.inc's struc tlsc: the engine, then
-                                ; its memory, then tin; tout unused - records leave as sealed),
+                                ; its memory, then tin; (C5) a large content's records in .tout_bulk: seal.asm),
                                 ; or 0 on a cleartext client
     .session:           resq 1  ; the newest session the server's tickets gave (malloc'd, exactly
                                 ; .session_length octets; a secret: wiped before it is freed)
@@ -2420,6 +2422,12 @@ extern ha_up_stream_release ; (rdi = usend): (C3a step 2) a streamed body's fina
 extern ha_up_tls_start      ; (rdi = conn, its dial done): (C4c) utls_start - its TLS handshake begins; may fail it
 extern ha_up_tls_free       ; (rdi = conn, upx.tls set): (C5) utls_free - close_notify as far as the socket takes it, then the layer and its keys go
 extern ha_up_tls_flush      ; (rdi = conn): (C3a step 4) utls_flush - a TLS connection's sealed records to the socket
+extern ha_up_seal_end       ; (rdi = conn, upx.tls set): (C5) utls_seal_end - its layers' buffers for whole records given back, but for one that waits
+; (C5) and seal.asm's, for whoever sends as a client: a layer's (struc tlsc) records, whole ones where there is much to say
+extern ha_seal              ; (rdi = layer, rsi = octets, rdx = count, rcx = all there are) -> rax those taken, 0 (what is sealed goes first), -1
+extern ha_sealed            ; (rdi = layer, rsi = where) -> rax the octets that go next (0: none), their address there: httpasm_tls13_output for both
+extern ha_sealed_sent       ; (rdi = layer, rsi = count): they are gone: httpasm_tls13_output_done for both
+extern ha_seal_end          ; (rdi = layer): its buffer given back, where nothing waits in it
 extern ha_up_tls_recv       ; (rdi = conn, rsi = where, rdx = room): (C3a step 4) utls_recv - plaintext into the input
 extern ha_up_piece_answer   ; (rdi = usend, rsi = piece, edx = status): (C3b) piece_answer - a lent piece back to its
                             ; caller (on_sent), the record freed when final with no piece out

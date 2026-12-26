@@ -297,6 +297,9 @@ internal sealed class EngineTlsPeer : IDisposable
     /// <summary>The server engine.</summary>
     public TlsServerHarness Tls { get; }
 
+    /// <summary>(M5's client, C5) The socket, for what the kernel counted of its connection: its octets are this peer's alone to read and to write.</summary>
+    public Socket Socket => socket;
+
     /// <summary>The plaintext the client sent and the script has not taken.</summary>
     public List<byte> Plain { get; } = [];
 

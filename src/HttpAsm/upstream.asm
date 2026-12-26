@@ -3018,6 +3018,11 @@ up_write:
     jnz     .upload                         ; (C2) an upload's head left: its pieces
 .response:
     ; All of it left: the response's turn.
+    cmp     qword [rbx + UPX + upx.tls], 0
+    je      .turn
+    mov     rdi, rbx
+    call    utls_seal_end                   ; (C5) nobody waits for an answer with 64 KiB in hand
+.turn:
     mov     dword [rbx + conn.state], US_HEAD
     mov     qword [rbx + UPX + upx.scan_from], 0
     mov     rdi, rbx
@@ -3100,15 +3105,18 @@ up_write:
     jmp     .sent
 .tls:
     ; (M5's client, C1) A TLS member's request: the records sealed so far go first (utls_flush);
-    ; then the next plaintext - the head's rest, else the body's (lent or in the block) - is
-    ; sealed (httpasm_tls13_send takes what its output holds: 0 when full, so the flush runs
-    ; again), until every octet is sealed and every record gone. upx.written counts the plaintext
+    ; then the next plaintext - the head's rest, then the body's (lent or in the block) - is
+    ; sealed (ha_seal: 0 when there is no more room, so the flush runs again), until every octet
+    ; is sealed and every record gone. (C5) The flush waits until that room is used, or the last octet sealed: a head and
+    ; a small body go in one send, a large body's records four at a time. upx.written counts the plaintext
     ; sealed: a failure with none sealed provably sent nothing, as in the clear.
     mov     rdi, rbx
     call    utls_flush                      ; rax = 0 all out, 1 the socket is full, < 0 its error
     test    rax, rax
     js      .failed
     jnz     .full
+    xor     r13d, r13d                      ; 1: something was sealed since
+.tls_next:
     mov     rax, [r12 + usend.length]
     add     rax, [r12 + usend.body_length]
     mov     rdx, [r12 + usend.hold]
@@ -3116,7 +3124,9 @@ up_write:
     cmovnz  rax, rdx                        ; (C2: Expect) the head alone while the body is held
     mov     rcx, [rbx + UPX + upx.written]
     cmp     rcx, rax
-    jae     .sent                           ; all of it sealed, and the records gone
+    jae     .tls_whole                      ; all of it sealed
+    mov     r8, rax
+    sub     r8, rcx                         ; what is left of it, head and body
     mov     rdx, [r12 + usend.length]       ; the head's octets
     cmp     rcx, rdx
     jae     .tls_body
@@ -3134,11 +3144,18 @@ up_write:
     sub     rdx, rcx
 .seal:
     mov     rdi, [rbx + UPX + upx.tls]
-    call    httpasm_tls13_send              ; the octets it took (0: its output is full)
+    mov     rcx, r8
+    call    ha_seal                         ; the octets it took (0: what is sealed goes first)
     test    rax, rax
     js      .refused
+    jz      .tls
     add     [rbx + UPX + upx.written], rax
-    jmp     .tls
+    mov     r13d, 1
+    jmp     .tls_next
+.tls_whole:
+    test    r13d, r13d
+    jnz     .tls                            ; its last records go
+    jmp     .sent                           ; they are gone
 .refused:
     mov     rax, -ENOTCONN                  ; the engine takes no data any more (it failed)
     jmp     .failed
@@ -3339,9 +3356,9 @@ utls_layer:
     ret
 
 ; -----------------------------------------------------------------------------
-; utls_flush: the engine's output to the socket, as much as it takes now (sendto, MSG_NOSIGNAL |
-;   MSG_DONTWAIT: a vanished server is an error code, never SIGPIPE, and nothing waits), each part
-;   sent taken off it (httpasm_tls13_output_done). (C5) A layer over another seals its records into that one instead, whose own
+; utls_flush: the records that wait (ha_sealed: a large content's, then the engine's output) to the socket, as much as it takes now (sendto,
+;   MSG_NOSIGNAL | MSG_DONTWAIT: a vanished server is an error code, never SIGPIPE, and nothing waits), each part
+;   sent taken off them (ha_sealed_sent). (C5) A layer over another seals its records into that one instead, whose own
 ;   then go the same way: all of it went once neither has any left.
 ;   In: rdi = conn (upx.tls set); (C5) utls_layer_flush: rsi = one of its layers. Out: rax = 0 when all of it went; 1 when the
 ;   socket is full (the
@@ -3363,7 +3380,7 @@ utls_layer_flush:
 .more:
     mov     rdi, r12
     mov     rsi, rsp
-    call    httpasm_tls13_output            ; rax = the octets queued (0: none)
+    call    ha_sealed                       ; rax = the octets that go next (0: none)
     cmp     qword [r12 + tlsc.under], 0
     jne     .layer
     test    rax, rax
@@ -3385,7 +3402,7 @@ utls_layer_flush:
     js      .out
     mov     rdi, r12
     mov     rsi, rax
-    call    httpasm_tls13_output_done
+    call    ha_sealed_sent
     jmp     .more
 .full:
     mov     eax, 1
@@ -3395,20 +3412,21 @@ utls_layer_flush:
     pop     rbx
     ret
 .layer:
-    ; (C5) Over another layer: into that one, as much as its output has room for; when it has none, or nothing is left here, its own
+    ; (C5) Over another layer: into that one, as much as it has room for; when it has none, or nothing is left here, its own
     ; records go first.
     test    rax, rax
     jz      .below
     mov     rdi, [r12 + tlsc.under]
     mov     rsi, [rsp]
     mov     rdx, rax
-    call    httpasm_tls13_send              ; the octets it took (0: its output is full); -1: it takes none any more
+    mov     rcx, rax
+    call    ha_seal                         ; the octets it took (0: what it has goes first); -1: it takes none any more
     test    rax, rax
     js      .closed
     jz      .room
     mov     rdi, r12
     mov     rsi, rax
-    call    httpasm_tls13_output_done
+    call    ha_sealed_sent
     jmp     .more
 .room:
     mov     rdi, rbx
@@ -3425,6 +3443,27 @@ utls_layer_flush:
 .closed:
     mov     rax, -ENOTCONN
     jmp     .out
+
+; -----------------------------------------------------------------------------
+; utls_seal_end: (C5) what a connection had to say is said, for now: each of its layers gives its buffer for whole records back (ha_seal_end), so that
+;   none waits for an answer or for a writer, or idles, with one. A layer whose records wait for the socket still keeps it until the next time, or until
+;   the connection closes (utls_free).
+;   In: rdi = conn (upx.tls set). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15. (ha_up_seal_end to uh2.asm.)
+; -----------------------------------------------------------------------------
+global ha_up_seal_end:function hidden
+align 16
+ha_up_seal_end:
+utls_seal_end:
+    push    rbx                             ; one push: aligned for the calls
+    mov     rbx, [rdi + UPX + upx.tls]
+.layer:
+    mov     rdi, rbx
+    call    ha_seal_end
+    mov     rbx, [rbx + tlsc.under]
+    test    rbx, rbx
+    jnz     .layer
+    pop     rbx
+    ret
 
 ; -----------------------------------------------------------------------------
 ; utls_record: one whole record from tin to the engine (httpasm_tls13_receive opens it in place),
@@ -3970,6 +4009,8 @@ utls_free:
 .wipe:
     mov     rax, [r12 + tlsc.under]
     mov     [rbx + UPX + upx.tls], rax      ; (0: that was all)
+    mov     rdi, [r12 + tlsc.tout_bulk]     ; (C5: free(NULL) where it has none)
+    call    free wrt ..plt
     mov     rdi, r12
     call    httpasm_tls13_wipe
     mov     rdi, r12
@@ -5433,8 +5474,8 @@ upload_fail:
 ; of it, fails the upload (-EMSGSIZE). Out of pieces before the last: starved - the connection waits for nothing
 ; (stream_pause: no interest, its timer never; usend.upload_conn names it for piece_take). The socket full: OUT, and the
 ; response's window from now (an upload that moves keeps it, as a body that moves does). Over TLS each part is sealed
-; into records (httpasm_tls13_send copies what it takes: the piece goes back once sealed), the records flushed first at
-; every turn; the last piece sealed and its records out, the upload is whole.
+; into records (ha_seal copies what it takes: the piece goes back once sealed), and they go when there is no more room for
+; others, or no more to seal; the last piece sealed and its records out, the upload is whole.
 ;   In: rdi = conn (US_SENDING, its head all left). Out: eax = 0 the body whole (the response's turn), 1 waiting (the
 ;   socket full, or starved), < 0 the error (the caller fails the connection). Clobbers the caller-saved registers.
 ;   Keeps rbx, rbp, r12-r15.
@@ -5581,16 +5622,23 @@ upload_write:
     add     [r12 + usend.piece_sent], rax
     jmp     .lined                          ; the rest, if the socket took part (the next sendmsg finds it full)
 .seal:
-    ; (TLS) The first part left into records: httpasm_tls13_send copies what it takes (0: its output is full - the
-    ; flush at .next makes room, or finds the socket full).
+    ; (TLS) The first part left into records: ha_seal copies what it takes (0: what is sealed goes first - the flush at .next
+    ; makes room, or finds the socket full). (C5) Then the next one behind it, until the piece is sealed: a chunk's size
+    ; line, its octets and their CRLF had a send each.
+    mov     rcx, [rsp + UPW_PART + 8]
+    add     rcx, [rsp + UPW_PART + 24]
+    add     rcx, [rsp + UPW_PART + 40]
+    add     rcx, [rsp + UPW_PART + 56]
+    sub     rcx, [r12 + usend.piece_sent]   ; what is left of the four
     mov     rdi, [rbx + UPX + upx.tls]
     mov     rsi, [rsp + UPW_IOV]
     mov     rdx, [rsp + UPW_IOV + 8]
-    call    httpasm_tls13_send
+    call    ha_seal
     test    rax, rax
     js      .refused
+    jz      .next
     add     [r12 + usend.piece_sent], rax
-    jmp     .next
+    jmp     .lined
 .refused:
     mov     eax, -ENOTCONN                  ; the engine takes no data any more (it failed)
     jmp     .out
@@ -5613,14 +5661,23 @@ upload_write:
     xor     edx, edx
     call    piece_answer                    ; (not final: it never frees the record)
     test    r15d, HTTPASM_UPSTREAM_PIECE_LAST
-    jz      .next
+    jz      .another
     lock or dword [r12 + usend.stream], UST_SENT
     jmp     .next                           ; (TLS: the last records' flush; then .empty finds the body whole)
+.another:
+    cmp     qword [r12 + usend.piece_first], 0
+    jne     .clear                          ; (C5) one more is here already: over TLS its records go with these
+    jmp     .next
 .empty:
     xor     eax, eax
     test    dword [r12 + usend.stream], UST_SENT
     jnz     .out                            ; the body whole: the response's turn
     ; Starved: the connection waits for the next piece, and looks at nothing meanwhile.
+    cmp     qword [rbx + UPX + upx.tls], 0
+    je      .starved
+    mov     rdi, rbx
+    call    utls_seal_end                   ; (C5) its writer may take a while
+.starved:
     mov     [r12 + usend.upload_conn], rbx
     mov     rdi, rbx
     call    stream_pause

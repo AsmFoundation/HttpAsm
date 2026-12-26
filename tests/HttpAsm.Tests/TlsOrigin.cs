@@ -94,6 +94,9 @@ internal sealed class TlsOrigin : IDisposable
     /// <summary>The handshake's settings.</summary>
     private readonly SslServerAuthenticationOptions options;
 
+    /// <summary>(C5) What a connection's octets go through below its TLS, or null.</summary>
+    private readonly Func<Stream, Stream>? below;
+
     /// <summary>Connections accepted so far.</summary>
     private int connections;
 
@@ -104,10 +107,13 @@ internal sealed class TlsOrigin : IDisposable
     /// <param name="protocols">The TLS versions allowed (None: the system's, TLS 1.2 and 1.3).</param>
     /// <param name="alpn">The protocols the server takes over ALPN, or null for none (then the client's choice is not
     /// asked for).</param>
+    /// <param name="below">(C5) Wraps each connection's own stream before the handshake: a look at the client's records as they come (<see cref="RecordTap"/>), say. Null: nothing between.</param>
+    /// <param name="receiveBuffer">(C5) The accepted sockets' receive buffer, set on the listener (0: the kernel's).</param>
     public TlsOrigin(X509Certificate2 certificate, Action<Connection> serve, SslProtocols protocols = SslProtocols.None,
-        List<SslApplicationProtocol>? alpn = null)
+        List<SslApplicationProtocol>? alpn = null, Func<Stream, Stream>? below = null, int receiveBuffer = 0)
     {
         this.serve = serve;
+        this.below = below;
         options = new SslServerAuthenticationOptions
         {
             // offline: the chain is the leaf alone under a private root - nothing to fetch
@@ -116,6 +122,8 @@ internal sealed class TlsOrigin : IDisposable
             ApplicationProtocols = alpn,
             ClientCertificateRequired = false,
         };
+        if (receiveBuffer > 0)
+            listener.Server.ReceiveBufferSize = receiveBuffer;              // (before the listen: what accepted sockets offer)
         listener.Start();
         Port = ((IPEndPoint)listener.LocalEndpoint).Port;
         Task.Factory.StartNew(Accept, TaskCreationOptions.LongRunning);
@@ -175,6 +183,7 @@ internal sealed class TlsOrigin : IDisposable
         {
             socket.ReceiveTimeout = 20_000;
             socket.SendTimeout = 20_000;
+            socket.NoDelay = true;                                          // (an answer's head and content in two writes waited 40 ms between them, for the client's acknowledgment)
             network = new NetworkStream(socket, ownsSocket: true);
         }
         catch (Exception e) when (e is IOException or SocketException or ObjectDisposedException)
@@ -182,7 +191,7 @@ internal sealed class TlsOrigin : IDisposable
             return;                                                         // the test ended as its client connected, or the client went at once
         }
 
-        using var stream = new SslStream(network);
+        using var stream = new SslStream(below?.Invoke(network) ?? network);
         try
         {
             stream.AuthenticateAsServer(options);

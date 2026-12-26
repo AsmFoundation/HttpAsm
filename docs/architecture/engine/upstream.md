@@ -21,6 +21,7 @@ the posts alone.
 | File | What it does |
 |---|---|
 | `upstream.asm` | Members, pools, dials, HTTP/1.1, TLS over TCP, streamed answers and uploads |
+| `seal.asm` | What goes out over TLS over TCP, for the blocking client too (see [below](#what-goes-out-over-tls)) |
 | `uh2.asm` | The engine for connections that carry many requests at once - the queue, the open streams, their windows, readers, retries and cancels - and HTTP/2's half of one |
 | `uh3.asm` | HTTP/3's half: the UDP socket, QUIC's timers, requests as QUIC streams |
 | `race.asm` | Which of HTTP/3 and TCP carries an origin's requests |
@@ -241,6 +242,19 @@ upstream loses its last owner, and with the answers' window, after two minutes a
 
 **Footgun:** a connection that was authenticated speaks for its user with every later request, and it goes back to a pool that all of the upstream's requests
 share. So they must all be that user's. Where they are not, the last message asks for the connection to be closed (`HTTPASM_REQUEST_CLOSE`).
+
+## What goes out over TLS
+
+A TLS connection's engine has room for a handshake's messages, some 10 KiB. A request without a content, or with a small one, goes through that room, and
+its head and its content are one send. Whatever is larger goes into a buffer beside it that holds four whole records of 16 KiB, and one send takes all
+that lies there, as the server's do. Nothing is sent before that room is used or everything is sealed, so a chunk leaves with its size line, and pieces of
+an upload that wait together leave together.
+
+**A connection has that buffer while it has something to say, and no longer:** it goes back before the answer is awaited, while an upload waits for its
+writer, and over HTTP/2 once no stream is open. An origin's TLS inside a proxy's has two of them. Where there is no memory for one the content goes in
+smaller records, and more sends.
+
+What it brings is measured in [the HttpClient handler's benchmarks](../../benchmarks/httpclient.md#over-tls).
 
 ## What a read of a streamed answer gets
 

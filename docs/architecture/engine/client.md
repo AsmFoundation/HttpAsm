@@ -29,6 +29,8 @@ answer stays valid until the next call on the client.
   `httpasm_client_session`; key updates), sixteen reads of it at the most: the connection of a server that
   talks on counts as ended. A body delimited by the close ends only at close_notify: a FIN
   without it is a truncation (RFC 9112 9.8).
+- **A content over TLS** goes in whole records, four to a send, and a small one in one send with its head
+  (see [The upstream client](upstream.md#what-goes-out-over-tls), which sends the same way).
 
 ## Bounds
 
