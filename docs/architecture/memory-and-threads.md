@@ -47,10 +47,10 @@ had one answer each (2026-12-27; the kernel's socket buffers are not the process
 | HTTP/1.1 | 12.7 KiB | **0.4 KiB** | 0.4 KiB |
 | HTTP/2 | 25.8 KiB | **1.6 KiB** | 3.1 KiB |
 | HTTP/1.1 and TLS 1.3 | 35.2 KiB | **4.8 KiB** | 4.8 KiB |
-| HTTP/2 and TLS 1.3 | 48.5 KiB | **5.9 KiB** | 7.5 KiB |
+| HTTP/2 and TLS 1.3 | 48.5 KiB | **5.9 KiB** | 7.4 KiB |
 
 **A worker keeps what it needs again soon.** Its buffers lie in stacks by size, 16 KiB to 4 MiB, the one used last on top: the next connection reads into
-lines that the caches still have, and with a thousand connections in use a small answer takes a fifth fewer CPU cycles than when each had buffers of its own.
+lines that the caches still have. A small answer costs the CPU cycles that it cost when each connection had buffers of its own ([Benchmarks](../benchmarks/http.md#what-a-connection-holds)).
 What nobody needed for a second goes back to the allocator, and its pages to the kernel, four megabytes a turn at the most: a server is as large as
 what it does now, not as its busiest moment was. A worker with nothing to do wakes a few times for that, and then no more.
 

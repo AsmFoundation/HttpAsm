@@ -21,6 +21,7 @@ Exit status: 0; 1 when a server or h2load did not do its work, with what it said
 import argparse
 import os
 import re
+import resource
 import statistics
 import subprocess
 import tempfile
@@ -174,6 +175,9 @@ def main():
     options.add_argument("servers", nargs=2, metavar="NAME=PROGRAM")
     options.add_argument("scenarios", nargs="+", metavar="SCENARIO")
     options = options.parse_args()
+    # As many open files as the system lets a program have: a shell's 1,024 are fewer than --connections may ask for, and the servers and h2load inherit them.
+    most = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    resource.setrlimit(resource.RLIMIT_NOFILE, (most, most))
     names, programs = zip(*(each.split("=", 1) for each in options.servers))
     cpus = [int(cpu) for cpu in options.server_cpus.split(",")]
     quiet = Quiet(options.quiet, options.patience)

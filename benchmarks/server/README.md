@@ -14,8 +14,11 @@ change to what every connection has or every request takes: whoever needs nothin
 benchmarks/server/server.sh memory  before=HEAD~1 now=here
 benchmarks/server/server.sh cycles  before=HEAD~1 now=here h1-128 h2-128 h2-128-tls
 benchmarks/server/server.sh answers before=HEAD~1 now=here
-OPTIONS="--connections 1000" benchmarks/server/server.sh cycles before=HEAD~1 now=here h2s-128
+OPTIONS="--connections 1000 --turn 2" benchmarks/server/server.sh cycles before=HEAD~1 now=here h2s-128
 ```
+
+With many connections a turn has their handshakes and their ends in it, which h2load does anew each time: let a turn last (`--turn 2`), and put the same library on
+both sides as well (`a=here b=here`) before a difference of some hundredths is believed.
 
 ## What is here
 

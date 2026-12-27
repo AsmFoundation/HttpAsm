@@ -32,24 +32,26 @@ server's resident memory for each:
 | HTTP/2 and TLS 1.3 | 48.5 KiB | 5.9 KiB |
 
 - **A connection that once carried a large message** is as small as any other afterwards: one of 1 MiB had left it with 1 MiB until it closed. What no connection needed for a second goes back to the allocator and its pages to the kernel, so a server is as large as what it does, not as its busiest moment was.
-- **It costs no speed.** With few connections a request takes the CPU that it took, with a thousand 21% less over HTTP/1.1 and 10% less over HTTP/2, with five thousand taking turns over HTTP/2 21% less: the buffers in use are few, and in the caches.
+- **It costs no speed.** A small answer takes the CPU cycles that it took, 0.96 to 1.01 times over HTTP/1.1 and HTTP/2, in the clear and over TLS.
 - **What a client can notice:** a HEADERS frame on a stream that had ended before its connection was quiet for a second or more is answered with a connection error `PROTOCOL_ERROR` and no longer `STREAM_CLOSED`.
 - **What does not change:** a TLS connection whose client gave a certificate, or which speaks TLS 1.2, keeps its configuration's memory. QUIC's connections and the clients' keep theirs.
 
 Not released yet.
 
-### Changed: ASP.NET Core over HTTP/2 costs 2.9 times less in the default model, and less than on Kestrel (2026-12-27)
+### Changed: ASP.NET Core over HTTP/2 costs 2.4 times less in the default model, and less than on Kestrel (2026-12-27)
 
 An answer from another thread than the worker's cost two system calls: one to wake the worker, also where it had been woken before and only waited for its processor, and one to send this answer alone, though over HTTP/2 dozens of a connection's streams are answered at once. The first two wake it
 for all that come until it runs now, and what it finds then leaves in one send a connection, 64 KiB of them at a time. It is so for whoever defers an exchange, and for the rings, on which `HttpAsm.AspNetCore.Kestrel` runs by default (`SinglethreadDecoupled`): there a small answer over HTTP/2 had
-taken twice the CPU that Kestrel takes. On one core of a Xeon E5-2690 v2, CPU cycles for a request of a minimal API:
+taken twice the CPU that Kestrel takes. On one core of a Xeon E5-2690 v2, the CPU time for a request of a minimal API:
 
 | over HTTP/2, 32 requests in flight a connection | before | now | Kestrel |
 |---|---:|---:|---:|
-| `SinglethreadDecoupled` | 37,100 | 12,900 | 18,800 |
-| `Inlined` | 14,000 | 13,900 | 18,800 |
+| `SinglethreadDecoupled` | 11.3 µs | 4.7 µs | 6.4 µs |
+| with `OffloadToThreadPool` | 12.0 µs | 4.1 µs | 6.4 µs |
+| `Inlined` | 4.4 µs | 4.4 µs | 6.4 µs |
 
-One core answers 217,000 such requests a second instead of 84,000. HTTP/1.1, which has one answer at a time under way on a connection, is as it was: 1.5 times less CPU than on Kestrel, and three times more where requests are pipelined. Not released yet.
+One core answers 215,000 such requests a second instead of 89,000 (Kestrel: 159,000). A C program that answers from another thread gets 5.6 times as many. HTTP/1.1, which has one answer at a time under way on a connection, is as it was: 1.5 times less CPU than on Kestrel, and four times
+more where requests are pipelined. Not released yet.
 
 ### Fixed: under a low limit on connections every request waited behind one long answer, once the server had retired its connection (2026-12-27)
 

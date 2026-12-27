@@ -31,8 +31,10 @@ through a `ConcurrentQueue` per worker drained by a pump (Kestrel's IOQueue shap
 Kestrel's CPU on HTTP/1.1 against the taker's 3.07x - and the library's batch delivery (one call into
 .NET per worker turn, still a pool thread woken per request: 1.19x).
 
-Every decoupled answer also gains from the library's wake-only-when-asleep: an answer posted while
-its worker is busy rings no eventfd, and the worker takes it at the end of its turn.
+What the rings cost depends on the library below them too: an answer posted while its worker is
+awake rings nobody, of those posted while it sleeps the first two ring, and the worker sends all that a
+connection's streams were answered in one go. Such a change to the library is measured behind the same app by
+`HTTPASM_BASE_LIB` (below).
 
 ## Running it
 
@@ -41,7 +43,15 @@ dotnet build benchmarks/aspnetcore/App -c Release        # on the host (Windows 
 dotnet build samples/Hello/Hello.asmproj -c Release
 benchmarks/aspnetcore/aspnetcore.sh 10                   # on Linux: ROUNDS=5 by default
 SERVERS="kestrel-minimal aspnet-ring-minimal" benchmarks/aspnetcore/aspnetcore.sh 10   # a subset
+HTTPASM_BASE_LIB=/path/of/a/folder benchmarks/aspnetcore/aspnetcore.sh   # beside another libhttpasm.so, which lies in that folder
+QUIET=4 benchmarks/aspnetcore/aspnetcore.sh              # on a machine that others use: wait until they keep fewer than 4 processors busy
 ```
+
+- **`HTTPASM_BASE_LIB`** runs `samples/Hello` and HttpAsm's three models on that library as well, and the report gets a table of what the library's
+  change is worth behind ASP.NET Core, paired round by round. The .NET side is this tree's on both.
+- **`QUIET`** makes every measurement wait for a quiet machine, `PATIENCE` seconds (900) altogether at the most, and the report says how quiet it was. Do not
+  publish a run without it from a machine that somebody else may use: one whose load rose to 79 while it ran had a library 1.3 times dearer than itself.
+- **`SERVER_CPUS`** (0) gives the server more than one processor, and it starts a worker for each.
 
 The report goes to `benchmarks/results/<date>-<hhmm>-aspnetcore.md`. Nothing may build while a
 run is going: servers start from the built files round after round, and a rebuilt library would
