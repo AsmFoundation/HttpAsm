@@ -14712,6 +14712,43 @@ Lesson: a test that has to be widened a second time is telling something. `Serve
 
 And one more: a mutant that survives is a question about the code, not about the tests alone. Of these seventeen, two were faults of the code.
 
+*The suite went inside gVisor whole* (2026-12-27, before any of this was on `main`; a07b5ede5). `untold` stands in for that kernel, and what it answers had come from a few tests run there by hand. Then all of them were: release-20261226.0, without a privilege, over its loopback. Three faults of the library showed that no test on Linux
+could have met:
+
+- **An HTTP/3 server answered nobody.** Its datagrams go in trains, which the kernel cuts (`UDP_SEGMENT`). Linux says `EIO` of a route that cannot take one, and the server sent the datagrams of such a train one by one then. gVisor's kernel has no such option and says `EINVAL`. The server dropped the train, each time that it came
+  again, so no handshake ended whose flight takes more than one datagram.
+- **The client had the opposite rule, and that was wrong on Linux.** It took every `EINVAL` for a kernel without the option, and sent one datagram a call from then on. Linux says `EINVAL` of a single train as well: its datagrams no longer fit the link (from 4.18 to 6.13; `EMSGSIZE` since), or the address that it leaves from has gone
+  (up to 5.3). After such a change of network a worker had lost its trains for as long as the program ran. Both sides ask now whether the kernel knows the option, by its value (`getsockopt`). To set it would not tell: gVisor takes any value, and does nothing.
+- **A content was cut whose answer came first.** An HTTP/2 connection that is to close asks how much of its output is on its way (`SIOCOUTQ`). gVisor answers that for no TCP socket. Its refusal counted as "nothing", and the connection closed at once: of a million octets 160,000 to 320,000 arrived. "Not told" is a value of its own now,
+  and each place that asks says what it means there: whoever closes waits for the server's close, a worker that stops gives it the whole window, and a PING goes by what our own socket took. Only a connection that sent no more than a first flight altogether closes at once (12,000 octets: ten segments of the smallest usual link), for
+  all of that left before its FIN.
+
+`faults` and `untold` answer in such a kernel's place, so CI asks all of this on every run. The library of before fails both, and each of the 24 mutants of the change is caught.
+
+What gVisor does otherwise besides, and nobody can ask it: it takes the ECN mark and the source address that are given with a datagram, and a program that steers datagrams between a port's sockets, and uses none of them. ECN is found to fail and given up, as on any path that loses the marks, and a datagram at the wrong worker is
+passed on, as ever. But a server on `0.0.0.0` answers QUIC from the address of its route, whichever its client used. The guide says so, and that a peer slower than a window for all that a socket holds is given up there still.
+
+100 of 13,122 tests fail there in the end, and none of them points at the library. 58 use or ask what that kernel does not have: its word on what waits or is on its way (27), seccomp's notifications, by which a test answers for the kernel (12), the steering program (8), ECN's marks (4), tools of the machine (3), trains (2) and a
+source address (1) of the test's own, and a socket's room as Linux gives it (1). 35 are the limits above: slow peers (31) and a close that waits for a server which never closes (4). 7 pass where they run alone. One of these had looked like a lost cancel: its round never came back from `GC.Collect(0)`. .NET's own background collections
+take up to 14 s there, and an induced one waits for them. (Over a whole pass on Linux one pause of more than 3,650 took 186 ms, and no other 150.)
+
+*CI refused two commits, for four tests of its own.* 52114524010 (c04d711b5) named the first two below, 52128215657 (a07b5ede5) the next two. Three whole passes of four copies each, on a machine with four to five times its load, named the others:
+
+- **A judge that looked at the floor.** `KeepsNothingOfAPlace` held the least memory in use behind the last three rounds against the least behind the first three. .NET's shared pool takes an array of 64 KiB for a thread that asks and keeps it, so the floor rises in steps, and eight steps failed a run. And one fall of the heap hid what
+  leaked: over 18 recorded cases of 44 rounds that judge would have let 500 octets a place pass in 39 of 100 looks. What leaks is in every round. So the middle one of all the differences between two rounds is judged now, and none of those leaks passes, nor does any of the 18 cases fail.
+- **Ten milliseconds were left for the machine.** The server of `UpstreamSlowServerTests` rested for 375 of the 500 ms that its client gives it, and up to 115 of them are told late. It rests for 250 now.
+- **A request that waited behind nothing.** Two tests of the same class send one behind a content of megabytes, as soon as the server has the first of it. Up to 65,535 octets go before the client has heard of the server's wide windows, and a request that follows at once lies behind those alone. They wait for more than that now.
+  `untold`'s new server had answered too soon for the same reason, and waits for the client's acknowledgment of its settings.
+- **A gap that was not over counted as none.** `OutlastsAPortThatIsNobodysForAMoment` had ten rounds on a machine that let none of them count. With thirty of them, and an end as soon as the client gives up, it judged one while the port was still away. The gap that there is counts as far as it came.
+- **The last octet read is not the last one taken.** The server's kernel asks a full one for room 200 ms behind it, then 600, and that one finds a little each time, with which a window rightly begins anew. `CutsAReaderThatStops` counted from its last read. It counts from the last octet that moved now, and each round stops at another
+  place of the window: where the 200 ms end at its edge, they do so every time.
+- **A bound on the wrong clock:** a PING's time was taken from the server's first word, which a busy machine delays.
+
+The mends had cost two judges. A server may forget to note where a window ended whose own count was enough, and give a client that fell silent one more: `CutsAReaderThatStops` had seen that, and saw it no longer. And the excuse for a machine that holds the server up had come to cover what one server pauses by itself. The mutants of
+c04d711b5, run once more, showed both. `CountsWhatAClientTookOnce` is new: its client falls off the network in the middle of a window, so that no kernel finds room for it.
+
+Lessons: add up what the times of a test take of its limit, and see what is left for the machine. And a test that was made fit for a busy machine has to meet its mutants again: whatever excuses a round may excuse the fault.
+
 *Left, on the owner's word: a QUIC handshake has no limit of its own.* TLS's over TCP counts against `idle_timeout_ms`, as a request's head does. Over QUIC the configuration's `max_idle_timeout` is all there is: each datagram of the client's begins it anew, and 0 is none. Measured with `idle_timeout_ms` at one second: the next client
 was still refused 20 s behind one datagram of a hello, and 20 s behind a client that had been served and fell silent, while with a `max_idle_timeout` of two seconds it was served after 3.1 and 2.0. The pages had promised `idle_timeout_ms` for every connection, and two of them that a client past the cap is dropped; they say what is so
 now. The lead would count a QUIC handshake against `idle_timeout_ms` as well.

@@ -23,8 +23,8 @@ internal sealed class VanishingPort : IDisposable
     /// <summary>The gap that was asked for and not made yet, in ms, and how many were made.</summary>
     private int asked, gaps;
 
-    /// <summary>The longest of them, in ticks of <see cref="Stopwatch"/>.</summary>
-    private long longest;
+    /// <summary>The longest of them, in ticks of <see cref="Stopwatch"/>, and when the one that there is now began (0: there is none).</summary>
+    private long longest, since;
 
     /// <summary>Set to end the gap that there is before its time (<see cref="Return"/>).</summary>
     private readonly ManualResetEventSlim returned = new();
@@ -56,8 +56,15 @@ internal sealed class VanishingPort : IDisposable
     /// <summary>How many gaps there were.</summary>
     public int Gaps => Volatile.Read(ref gaps);
 
-    /// <summary>How long the longest of them was: a busy machine may make one longer than was asked for.</summary>
-    public double LongestMs => Volatile.Read(ref longest) * 1000.0 / Stopwatch.Frequency;
+    /// <summary>How long the longest of them was, one that is not over counted as far as it came: a busy machine may make one longer than was asked for, and a client that gave its server up meanwhile is seen before the port is back.</summary>
+    public double LongestMs
+    {
+        get
+        {
+            long began = Volatile.Read(ref since), most = Volatile.Read(ref longest);
+            return (began == 0 ? most : Math.Max(most, Stopwatch.GetTimestamp() - began)) * 1000.0 / Stopwatch.Frequency;
+        }
+    }
 
     /// <summary>Whether the port is nobody's at this moment: false before the server's next datagram went by, and again once the port is back.</summary>
     public bool Away => away;
@@ -166,11 +173,13 @@ internal sealed class VanishingPort : IDisposable
     private void Leave(int milliseconds)
     {
         long begun = Stopwatch.GetTimestamp();
+        Volatile.Write(ref since, begun);
         near.Dispose();
         away = true;
         returned.Wait(milliseconds);
         near = Bound(Port);
         Volatile.Write(ref longest, Math.Max(longest, Stopwatch.GetTimestamp() - begun));
+        Volatile.Write(ref since, 0);      // (behind the longest: whoever looks between the two finds this one in either)
         Interlocked.Increment(ref gaps);
         returned.Reset();
         away = false;                       // (last: who waited for the port finds the gap counted)

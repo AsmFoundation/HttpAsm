@@ -787,12 +787,14 @@ public sealed class HttpsSendTests
     {
         Platform.RequireLinuxX64();
         byte[] content = UpstreamH2Tests.Pattern(8 << 20);                  // (more than both sockets hold)
+        using var open = new ManualResetEventSlim();
         using var cancelled = new ManualResetEventSlim();
         using var server = new EngineTlsServer(() => UpstreamH2TlsTests.Engine("h2"), peer =>
         {
             Assert.True(peer.Handshake());
             byte[] window = [1, 0, 0, 0];
             peer.Write([.. H2Peer.Frame(H2Peer.Settings, 0, 0, [0, InitialWindow, .. window]), .. H2Peer.Frame(H2Peer.WindowUpdate, 0, 0, window)]);
+            open.Set();
             Assert.True(cancelled.Wait(20_000), "the test never went on");
             int at = 24;                                                    // (the preface)
             bool Second(EngineTlsPeer p)
@@ -828,7 +830,9 @@ public sealed class HttpsSendTests
             try
             {
                 H2Call given = engine.Send(upstream, "POST", "/", content, borrowed: true);
-                Pause.AtLeast(200);                                         // (the client sends until its socket is full)
+                Assert.True(open.Wait(20_000, TestContext.Current.CancellationToken), "the server never had the connection");
+                int client = OwnSocket.To(server.Port);
+                Assert.True(SpinWait.SpinUntil(() => OwnSocket.IsFull(client), 20_000), "the client's socket was never full");     // (given up before its head left, it has no stream, and the next request takes the number 1: so it went inside gVisor, 200 ms behind the post)
                 Assert.Equal(0, engine.Cancel(given));
                 given.Wait();
                 Assert.True(given.Error < 0, "the content was gone before the request was given up");

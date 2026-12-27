@@ -35,7 +35,7 @@ while other threads run, since every tier computes the same results. See [CPU ti
   of all three versions work there, on epoll. Its kernel does less than Linux and says less:
   - A server on `0.0.0.0` answers QUIC from the address that the sandbox picks for the route, not from the one that its
     client used. Where a container has several addresses, name the one that clients come to.
-  - Datagrams go one a call and carry no ECN mark.
+  - QUIC's datagrams do not go in trains that the kernel cuts, and carry no ECN mark.
   - Nobody says what the other side's kernel has. A peer is seen to move only when our own socket has room again, so
     `idle_timeout_ms` and `response_timeout_ms` need time for all that a socket holds at the slowest pace you expect. And
     an HTTP/2 connection that carried requests' contents waits for its server's close when the client ends it, unless it

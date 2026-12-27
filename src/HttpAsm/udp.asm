@@ -302,10 +302,10 @@ ha_udp_room:
 ; apart from their host. Whoever goes on asking it gets nothing out that takes more than one datagram, as a server's
 ; first flight does. (Until 2026-12-27 the server did, and inside gVisor its handshakes had no end.) Linux means
 ; that train alone: its datagrams are larger than the link now (EINVAL up to 6.13, EMSGSIZE since), or its source address
-; has gone (up to 5.3, ENETUNREACH since). Whoever stopped asking for that would pay a system call for each datagram for
-; the rest of its life, because one route changed. The option's own value tells the two apart: Linux gives it since 4.18,
-; the version that brought trains; the other kernel knows no such option (ENOPROTOOPT). Setting it would not tell: gVisor
-; takes any value there and does nothing.
+; has gone (up to 5.3, ENETUNREACH since). Whoever stopped asking for that would have the kernel send each datagram by
+; itself for the rest of its life, because one route changed. The option's own value tells the two apart: Linux gives it
+; since 4.18, the version that brought trains; the other kernel knows no such option (ENOPROTOOPT). Setting it would not
+; tell: gVisor takes any value there and does nothing.
 ;   In: edi = a UDP socket. Out: eax = 1 (known: the refusal was about that train), 0 (unknown: none will pass).
 ;   Clobbers rcx, rdx, rsi, r8, r10, r11 and the flags.
 ; -----------------------------------------------------------------------------

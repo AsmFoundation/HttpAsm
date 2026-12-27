@@ -265,7 +265,7 @@ public sealed unsafe class UpstreamSlowServerTests
         try
         {
             H2Call content = engine.Send(upstream, "POST", "/content", body: new byte[Length]);
-            Assert.True(SpinWait.SpinUntil(() => server.Content(1) > 0 || content.Over, 20_000), "nothing of the content came");
+            AwaitContent(server, content);
             var clock = Stopwatch.StartNew();
             H2Call behind = engine.Send(upstream, "GET", "/behind");
             behind.Wait(60_000);
@@ -323,9 +323,9 @@ public sealed unsafe class UpstreamSlowServerTests
             Assert.Equal(0, content.Send(new byte[Behind], last: true));
             behind.WaitHead();
             content.WaitHead();
-            if ((behind.HeadError, content.HeadError) != (0, 0) && !last && server.LongestPause >= Limit - Early)
+            if ((behind.HeadError, content.HeadError) != (0, 0) && !last && server.LongestPause >= Limit * 9 / 10)
             {
-                return false;
+                return false;                                       // (at 40,000 octets a second its own pauses, from record to record, are 410 ms long, and excuse nothing)
             }
 
             Assert.True((behind.HeadError, content.HeadError) == (0, 0), $"{behind.HeadError} and {content.HeadError}: {server.Describe()}");
@@ -426,7 +426,7 @@ public sealed unsafe class UpstreamSlowServerTests
         try
         {
             H2Call before = engine.Send(upstream, "POST", "/before", body: new byte[Before]);
-            Assert.True(SpinWait.SpinUntil(() => server.Content(1) > 0 || before.Over, 20_000), "nothing of the first content came");
+            AwaitContent(server, before);
             H2Call unanswered = engine.Send(upstream, "GET", "/unanswered"), behind = engine.Send(upstream, "POST", "/behind", body: new byte[Behind]);
             unanswered.Wait();
             long gave = begins ? server.SinceBegan : server.SinceEnded(3);
@@ -501,6 +501,15 @@ public sealed unsafe class UpstreamSlowServerTests
             Native.UpstreamDestroy(upstream);
         }
     });
+
+    /// <summary>
+    /// Waits until as much of a content is on its way as the client's socket has room for: until the server has more of it than a client may send before it has heard of the wide windows. What is asked sooner goes behind those 64 KiB alone, which
+    /// the server took in 41 ms where a test counted on seconds (CI's run 52128215657, twice in eight passes).
+    /// </summary>
+    /// <param name="server">The server, over HTTP/2.</param>
+    /// <param name="content">The content's request, the connection's first.</param>
+    private static void AwaitContent(TakingServer server, H2Call content) =>
+        Assert.True(SpinWait.SpinUntil(() => server.Content(1) > 65_535 || content.Over, 20_000), "nothing of the content came behind its first window");
 
     /// <summary>A test whose verdict a busy machine can take from it, made again until a round shows what it is about: eight times at the most.</summary>
     /// <param name="round">One round, told whether it is the last; false: this one showed nothing.</param>

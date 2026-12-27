@@ -1111,6 +1111,56 @@ public sealed class ServerTests
         Assert.True(kept < 2 * Timeout, $"kept for {kept} ms at the least behind the last octet that moved");
     }
 
+    /// <summary>
+    /// What a client took counts once, in the window it took it in: one that reads as fast as any, and
+    /// falls off the network in the middle of a window, is cut at the end of the next one, in which
+    /// nothing moved. A server that does not note where a window ended whose own count was enough
+    /// gives it another.
+    /// </summary>
+    /// <remarks>
+    /// Off the network (<see cref="NetworkCable"/>), and not asleep: a sleeper's kernel is asked for
+    /// room and finds a little each time, which earns windows of its own (<see cref="CutsAReaderThatStops"/>).
+    /// Whenever in a window it falls off, it is kept for one window to two behind that, and for two to
+    /// three where the count was not noted: one and three quarters tell them apart. A round in which
+    /// it fell off in the first quarter of a window shows nothing, and is made again.
+    /// </remarks>
+    [Fact]
+    public void CountsWhatAClientTookOnce()
+    {
+        Platform.RequireLinuxX64();
+        NetworkCable.Require();
+        const int Timeout = 600;
+        byte[] big = RandomBytes(32 << 20);
+        using var server = new TestServer(x => x.Respond(200, big), idleMs: Timeout);
+        long kept = long.MaxValue;
+        for (int left = 8; left > 0 && kept >= Timeout * 7 / 4; left--)
+        {
+            using var c = new RawConnection(server.Port, receiveBuffer: 65536);
+            c.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+            bool reads = true;
+            for (var clock = Stopwatch.StartNew(); reads && clock.ElapsedMilliseconds < Timeout / 2;)
+            {
+                reads = c.ReadSlowly(1 << 18, 65536, 5).Length == 1 << 18;
+            }
+
+            if (!reads)
+            {
+                continue;                   // (the machine kept it from reading for a whole window)
+            }
+
+            c.PullTheCable();
+            var silent = Stopwatch.StartNew();
+            while (Waits(server.Port, c.LocalPort) is not null && silent.ElapsedMilliseconds < 4 * Timeout)
+            {
+                Pause.AtLeast(10);
+            }
+
+            kept = Math.Min(kept, silent.ElapsedMilliseconds);
+        }
+
+        Assert.True(kept < Timeout * 7 / 4, kept == long.MaxValue ? "cut while it read, each time" : $"kept for {kept} ms at the least behind the last octet that went through");
+    }
+
     /// <summary>What a server's side of a connection over 127.0.0.1 has to send still, or has sent and not heard of, by /proc/net/tcp: it changes with every
     /// octet that the client's kernel takes. A socket is ESTABLISHED (01) no longer once it is closed, whatever its kernel has left to send.</summary>
     /// <param name="server">The server's port.</param>
