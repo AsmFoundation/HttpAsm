@@ -59,7 +59,8 @@ independent: a deferred stream holds up nothing else.
 
 Answered from another thread, the answer is serialized on that thread - the writer touches no worker
 state - posted on the worker's lock-free stack (a compare-and-swap), and the worker's eventfd is written if
-the worker sleeps; a busy worker takes its stack at the end of its turn. Each worker's eventfd and stack
+the worker sleeps; a busy worker takes its stack at the end of its turn. One write wakes it for all that come until it runs again:
+whoever writes takes the worker's flag down first, and the others find it down. Each worker's eventfd and stack
 live as long as the server, not only while it runs: an answer may come at any time, after a stop too, and
 then waits for the next start or for `httpasm_server_destroy`, which frees it.
 

@@ -81,8 +81,8 @@ ends the connection either way.
 | `httpasm_cpu_limit` | Any thread, at any time: every tier computes the same results |
 
 A worker never waits for another thread: answers posted from other threads reach it through a lock-free
-stack (a compare-and-swap) and a wake-up of its event descriptor, and a ring's taker sleeps on a futex
-that the worker wakes when it publishes.
+stack (a compare-and-swap) and a wake-up of its event descriptor, one for all that are posted before it runs
+again, and a ring's taker sleeps on a futex that the worker wakes when it publishes.
 
 ## Stacks
 

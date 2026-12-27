@@ -105,8 +105,10 @@ typedef struct httpasm_server_options {
      * prior knowledge). Its alpn decides the protocol: "h2" chosen - HTTP/2, the connection
      * opening with HTTP/2's preface (RFC 9113 3.4: anything else closes it); "http/1.1" chosen,
      * or no ALPN - HTTP/1.1 (no HTTP/2 over TLS without ALPN: RFC 9113 3.3). Offer
-     * "\x02h2\x08http/1.1" to serve both. Each connection holds the configuration's memory and
-     * about 34 KiB of records besides. The configuration's callbacks (random, time, SNI,
+     * "\x02h2\x08http/1.1" to serve both. A connection borrows the configuration's memory from its
+     * worker for the handshake, and buffers for its records while there are any: idle, it holds
+     * about 5 KiB (with a client's certificate, or over TLS 1.2, the configuration's memory
+     * besides, until it closes). The configuration's callbacks (random, time, SNI,
      * tickets, key log) run on every worker thread at once: they must be thread-safe
      * (httpasm_tls_random and httpasm_tls_time are). 0-RTT is the configuration's choice
      * (max_early_data); the requests that came in it carry HTTPASM_REQUEST_EARLY_DATA.
