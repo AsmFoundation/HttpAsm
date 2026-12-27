@@ -2647,11 +2647,10 @@ member_h2:
 ; either), or fewer than max_conns open there, in the policy's order -
 ; FIRST from member 0, ROUND_ROBIN from the upstream's shared counter (lock xadd: every worker
 ; advances it, so requests alternate across the workers too).
-; (C5) And one at max_conns too where its requests are streams and no connection there takes them: each was sent away by its
-; server (GOAWAY) or is past its lifetime, and stays open for the answers it still carries. Requests waited for the last of
-; those until 2026-12-27, for ever behind an event stream's at a limit of one, though that connection had carried both till
-; then; .NET's handler, whose limit counts HTTP/1.1's connections alone, opens another at once. So a member always has a
-; connection that takes requests, and of such ones never more than max_conns.
+; (C5) Only a connection that takes requests holds a place there (upool.taking): one that its server sent away (GOAWAY), or
+; that is past its lifetime, stays open for the answers it still carries and is out of the count. Requests waited for the last
+; of those until 2026-12-27, for ever behind an event stream's at a limit of one, though that connection had carried both till
+; then; .NET's handler, whose limit counts HTTP/1.1's connections alone, opens another at once.
 ;   In: rdi = pool. Out: eax = the member, or -1 with edx = 1 (every member resting) or 2 (every
 ;   one that is not resting is full: a connection must free). Clobbers rcx, rdx, rsi, r8-r11.
 ; -----------------------------------------------------------------------------
@@ -2691,46 +2690,18 @@ member_pick:
     mov     rdx, [rdx + rax * 8]
     test    rdx, rdx
     jnz     .streams                        ; (C3a) its HTTP/2 connection takes it: a stream, or its queue
-    mov     rdx, [rdi + upool.open]
+    mov     rdx, [rdi + upool.taking]
     mov     edx, [rdx + rax * 4]
     cmp     edx, [r8 + upstream.max_conns]
     jb      .found
 .full:
-    ; (C5) Nothing here takes a request. Where the next one would be a stream (member_h2, ha_race_route) nothing will: one more is
-    ; dialled. An HTTP/1.1 connection takes the next behind its answer: that one waits.
-    imul    edx, eax, httpasm_upstream_member_size
-    add     rdx, [r8 + upstream.members]
-    mov     edx, [rdx + httpasm_upstream_member.flags]
-    test    edx, HTTPASM_UPSTREAM_MEMBER_H2C
-    jnz     .found                          ; HTTP/2 alone, in the clear or over TLS
-    test    edx, HTTPASM_UPSTREAM_MEMBER_H3
-    jnz     .http3
-    and     edx, [r8 + upstream.h2_alpn]    ; TLS (1) and h2 offered (1); PLAIN (0) never
-    jz      .waits
-    mov     rdx, [rdi + upool.h1]
-    cmp     dword [rdx + rax * 4], 0
-    je      .found                          ; its server has not chosen HTTP/1.1 here
-.waits:
-    mov     esi, 1
+    mov     esi, 1                          ; (each of them speaks HTTP/1.1, and takes the next request behind its answer)
     jmp     .next
-.http3:
-    mov     rdx, [rdi + upool.h1]
-    cmp     dword [rdx + rax * 4], 0
-    je      .found                          ; HTTP/3 alone, or raced with a TCP that has not chosen HTTP/1.1
-    ; It has. HTTP/3 leads the next dial all the same where it worked last time, unless it shakes hands in the background now.
-    mov     rdx, [rdi + upool.h2]
-    cmp     qword [rdx + rax * 8], 0
-    jne     .waits
-    imul    edx, eax, uknown_size
-    add     rdx, [r8 + upstream.known]
-    cmp     qword [rdx + uknown.until], 0
-    jne     .waits
-    ret
 .streams:
     mov     rdx, [rdx + UPX + upx.h2]
     test    dword [rdx + uh2.flags], UH2F_LATE
     jz      .found
-    mov     rdx, [rdi + upool.open]         ; (C4c) TCP's connections beside it: one fewer than are open
+    mov     rdx, [rdi + upool.taking]       ; (C4c) TCP's connections beside it: one fewer than are counted
     mov     edx, [rdx + rax * 4]
     cmp     edx, [r8 + upstream.max_conns]
     ja      .full
@@ -2738,7 +2709,7 @@ member_pick:
     ret
 .none:
     mov     eax, -1
-    lea     edx, [rsi + 1]                  ; 1: resting; 2: at max_conns, over HTTP/1.1
+    lea     edx, [rsi + 1]                  ; 1: resting; 2: at max_conns
     ret
 
 ; -----------------------------------------------------------------------------
@@ -2920,6 +2891,8 @@ up_open:
     mov     rcx, [rbx + upool.open]
     mov     eax, r14d
     inc     dword [rcx + rax * 4]
+    mov     rcx, [rbx + upool.taking]
+    inc     dword [rcx + rax * 4]           ; (C5)
     mov     rcx, [rbx + upool.upstream]
     mov     esi, [rcx + upstream.connect_ms]
     mov     rcx, [rbx + upool.worker]
@@ -6668,11 +6641,12 @@ up_close:
     mov     rdi, rbx
     call    ha_uh2_closing
 .books:
-    mov     rcx, [rbx + UPX + upx.pool]
-    mov     rcx, [rcx + upool.open]
-    mov     eax, [rbx + UPX + upx.member]
-    dec     dword [rcx + rax * 4]
     mov     rdi, [rbx + UPX + upx.pool]
+    mov     eax, [rbx + UPX + upx.member]
+    mov     rcx, [rdi + upool.taking]
+    dec     dword [rcx + rax * 4]           ; (C5: one that had left the count is in it again: ha_uh2_closing)
+    mov     rcx, [rdi + upool.open]
+    dec     dword [rcx + rax * 4]
     jnz     .others
     call    ha_pool_due                     ; (C5) the member's last: the pool may have none left (rdi kept)
 .others:

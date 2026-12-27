@@ -54,9 +54,10 @@ ha_pools_open:
 
 ; -----------------------------------------------------------------------------
 ; ha_pool_find: the worker's pool for an upstream, made on its first use, with what it keeps of each member behind it in the same block:
-;   the idle lists' heads, (C3a) the HTTP/2 connections, the open connections' counts, (C3a step 4) the marks of HTTP/1.1. A new pool takes a
-;   reference to the upstream (phase G2: upstream.refs' low half), so the upstream outlives every worker that may still touch it, whatever
-;   its owners do meanwhile. It is looked at when the turn ends: a request whose dial could not even begin leaves it empty.
+;   the idle lists' heads, (C3a) the HTTP/2 connections, the open connections' counts, (C3a step 4) the marks of HTTP/1.1, (C5) the counts of
+;   the connections that take requests. A new pool takes a reference to the upstream (phase G2: upstream.refs' low half), so the upstream
+;   outlives every worker that may still touch it, whatever its owners do meanwhile. It is looked at when the turn ends: a request whose dial
+;   could not even begin leaves it empty.
 ;   In: rdi = worker, rsi = upstream. Out: rax = the pool, or 0 (no memory).
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -82,8 +83,8 @@ ha_pool_find:
     mov     r12, rsi
     mov     r13d, [r12 + upstream.member_count]
     mov     edi, 1
-    lea     eax, [r13 + r13 * 2]            ; 24 octets a member (at most 64 of them)
-    lea     esi, [upool_size + rax * 8]
+    imul    esi, r13d, 28                   ; 28 octets a member (at most 64 of them)
+    add     esi, upool_size
     call    calloc wrt ..plt
     test    rax, rax
     jz      .out
@@ -97,6 +98,8 @@ ha_pool_find:
     mov     [rax + upool.open], rcx
     lea     rcx, [rcx + r13 * 4]
     mov     [rax + upool.h1], rcx
+    lea     rcx, [rcx + r13 * 4]
+    mov     [rax + upool.taking], rcx
     lock inc qword [r12 + upstream.refs]    ; the pool's reference (ha_pool_drop gives it back)
     mov     r13, rax                        ; the pool, from here on
     mov     rcx, [rbx + worker.pools]

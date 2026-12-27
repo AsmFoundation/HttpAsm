@@ -10593,14 +10593,13 @@ typedef struct httpasm_upstream_options {
                                            connection or a stream before that does not count */
     uint32_t max_connections;           /* per member and worker, idle ones included: past it,
                                            requests wait for one (and fail with -ETIMEDOUT after
-                                           response_timeout_ms); default 64. (M5's client, C5) An HTTP/2
-                                           or HTTP/3 connection that takes no more requests, past
-                                           lifetime_ms or sent away by its server (GOAWAY), stays
-                                           open for the answers it still carries, and nothing waits
-                                           for the end of those: where a member has no other, one
-                                           more is opened. So of connections that take requests
-                                           there are never more than this, and a server may see a
-                                           few more for as long as such answers last */
+                                           response_timeout_ms); default 64. (M5's client, C5) What
+                                           counts are connections that take requests. An HTTP/2 or
+                                           HTTP/3 one that takes no more, past lifetime_ms or sent
+                                           away by its server (GOAWAY), stays open for the answers
+                                           it still carries and holds no place meanwhile: another
+                                           may be opened at once, and a server may see a few more
+                                           than this for as long as such answers last */
     uint64_t max_response;              /* the largest answer read whole, its body's octets: past
                                            it, done() gets -EMSGSIZE. A Content-Length body's
                                            input grows once, to the message's end; any other

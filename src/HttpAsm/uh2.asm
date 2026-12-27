@@ -330,7 +330,7 @@ ha_uh2_take:
 ; -----------------------------------------------------------------------------
 ; uh2_may_dial: whether the member may have another connection beside its full ones on this worker: the flag of the protocol
 ;   they speak is set (HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS or _HTTP3_), and there is room under max_connections -
-;   where HTTP/3's dial in the background counts for none (C4c: as for member_pick).
+;   where HTTP/3's dial in the background counts for none, (C5) nor one that takes no more requests (C4c: as for member_pick).
 ;   In: rdi = pool, esi = member, rdx = the block of a full one. Out: CF set: it may. A leaf: clobbers rax, rcx, rdx, r8.
 ; -----------------------------------------------------------------------------
 align 16
@@ -343,7 +343,7 @@ uh2_may_dial:
     test    [rax + upstream.flags], ecx
     jz      .out                            ; (test cleared CF)
     mov     r8d, esi
-    mov     rcx, [rdi + upool.open]
+    mov     rcx, [rdi + upool.taking]
     mov     ecx, [rcx + r8 * 4]
     mov     rdx, [rdi + upool.h2]
     mov     rdx, [rdx + r8 * 8]
@@ -659,7 +659,8 @@ uh2_enqueue:
 ; -----------------------------------------------------------------------------
 ; uh2_leave_slot: the connection is no longer its member's - a request for the member goes to another of its
 ;   connections, or dials anew - when it was: off the member's list (upool.h2, through uh2.sibling: step 3), wherever
-;   it is on it.
+;   it is on it. (C5) And off the count of those that take requests (upool.taking): it holds no place under max_connections while it
+;   stays open for the answers it still carries. Requests waited for the last of those once, for ever behind an event stream's.
 ;   In: rdi = conn. Clobbers rax, rcx, rdx. (C4c: ha_uh2_leave to race.asm.)
 ; -----------------------------------------------------------------------------
 global ha_uh2_leave:function hidden
@@ -684,7 +685,30 @@ uh2_leave_slot:
     mov     rdx, [rcx + uh2.sibling]
     mov     [rax], rdx                      ; the link skips it
     mov     qword [rcx + uh2.sibling], 0
+    or      dword [rcx + uh2.flags], UH2F_AWAY
+    mov     rax, [rdi + UPX + upx.pool]
+    mov     rax, [rax + upool.taking]
+    mov     ecx, [rdi + UPX + upx.member]
+    dec     dword [rax + rcx * 4]
 .out:
+    ret
+
+; -----------------------------------------------------------------------------
+; uh2_counts: (C5) a connection that left its member's list (uh2_leave_slot) is one of those that take requests again, by upool.taking: it goes
+;   back on the list (race_front), it speaks HTTP/1.1 from here (ha_uh2_downgrade), or it closes, and up_close takes every connection off both
+;   counts. One that is on the list, or never was, counted all along. No branch: the flag's bit is what is added.
+;   In: rdi = conn, its block there still. Clobbers rax, rcx, rdx. (ha_uh2_counts to race.asm.)
+; -----------------------------------------------------------------------------
+global ha_uh2_counts:function hidden
+align 16
+ha_uh2_counts:
+uh2_counts:
+    mov     rdx, [rdi + UPX + upx.h2]
+    mov     rax, [rdi + UPX + upx.pool]
+    mov     rax, [rax + upool.taking]
+    mov     ecx, [rdi + UPX + upx.member]
+    btr     dword [rdx + uh2.flags], UH2B_AWAY
+    adc     dword [rax + rcx * 4], 0
     ret
 
 ; -----------------------------------------------------------------------------
@@ -949,6 +973,7 @@ ha_uh2_downgrade:
 .member:
     mov     rdi, rbx
     call    uh2_leave_slot
+    call    uh2_counts                      ; (C5: rdi) its answer done, it takes the next request: before the queue's others look for room
     mov     r15, [rbx + UPX + upx.pool]
     mov     ecx, [rbx + UPX + upx.member]
     mov     rax, [r15 + upool.h1]
@@ -5690,9 +5715,10 @@ uh2_goes_on:
 global ha_uh2_closing:function hidden (ha_uh2_closing.end - ha_uh2_closing)
 align 16
 ha_uh2_closing:
-    push    rbx                             ; one push: aligned for the call
+    push    rbx                             ; one push: aligned for the calls
     mov     rbx, rdi
     call    uh2_leave_slot
+    call    uh2_counts                      ; (C5: rdi) up_close's books have it on both counts
     mov     rax, [rbx + UPX + upx.h2]
     or      dword [rax + uh2.flags], UH2F_CLOSING
     xor     ecx, ecx

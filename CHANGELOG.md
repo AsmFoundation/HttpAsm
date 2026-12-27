@@ -56,9 +56,9 @@ more where requests are pipelined. Not released yet.
 ### Fixed: under a low limit on connections every request waited behind one long answer, once the server had retired its connection (2026-12-27)
 
 A server sends an HTTP/2 or HTTP/3 connection away (`GOAWAY`) before it restarts, or after so many requests (nginx: a thousand). What is under way there goes on, and the next request takes another connection. The C client and `HttpAsmHandler` counted the old one for as long as it was open. So
-where that reached `MaxConnectionsPerOrigin` (`max_connections`), as it does at once with a limit of 1, every request waited for the last answer on the old connection, and for ever where that was an event stream's. Another connection opens at once now, as with .NET's handler, whose limit counts
-HTTP/1.1's connections alone, and as with ours where a connection's lifetime had ended. A server may see one connection more than the limit for as long as such an answer lasts; of those that take requests there are never more. Over HTTP/1.1, whose connections take the next request behind their
-answer, nothing changes. Not released yet.
+where that reached `MaxConnectionsPerOrigin` (`max_connections`), as it does at once with a limit of 1, every request waited for the last answer on the old connection, and for ever where that was an event stream's. What counts now are the connections that take requests, so another opens at once,
+as with .NET's handler, whose limit counts HTTP/1.1's connections alone, and as with ours where a connection's lifetime had ended. A server may see one connection more than the limit for as long as such an answer lasts; of those that take requests there are never more. Over HTTP/1.1, whose
+connections take the next request behind their answer, nothing changes. Not released yet.
 
 ### Fixed: inside a gVisor sandbox an HTTP/3 server answered nobody (2026-12-27)
 

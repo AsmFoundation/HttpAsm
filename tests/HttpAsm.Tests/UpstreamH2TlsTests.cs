@@ -415,6 +415,80 @@ public sealed unsafe class UpstreamH2TlsTests
     }
 
     /// <summary>
+    /// (C5) What holds a place under the limit is a connection that takes requests, whatever its server speaks since. The first connection chose h2 and was sent away with an answer on it, as by a server that another without HTTP/2
+    /// replaces; the next three choose http/1.1, and each is over behind its answer: every request has one at once, though the member may have one connection and the first answer lasts. And once that connection is gone too, the limit holds
+    /// as it did: one more request waits for the connection that there is.
+    /// </summary>
+    [Fact]
+    public void CountsNoConnectionThatWasSentAwayWhateverItsServerSpeaksSince()
+    {
+        Platform.RequireLinuxX64();
+        using var held = new UpstreamH2Tests.Holds();
+        using var origin = new RawH2Origin((peer, index) =>
+        {
+            if (index == 1)
+            {
+                int came = 0;
+                UpstreamH2Tests.ServeSentAway(peer, index, held, sentAway: true, "", ref came);
+                return;
+            }
+
+            try
+            {
+                do
+                {
+                    string path = peer.ReadHttp11Head().Split(' ', 3)[1];
+                    if (path.StartsWith("/held", StringComparison.Ordinal))
+                    {
+                        held.Hold(path, index);
+                    }
+
+                    string body = $"{index} {path}";
+                    peer.SendRaw(Encoding.Latin1.GetBytes($"HTTP/1.1 200 OK\r\n{(index < 5 ? "Connection: close\r\n" : "")}Content-Length: {body.Length}\r\n\r\n{body}"));
+                }
+                while (index >= 5);
+            }
+            catch (IOException)
+            {
+                // the client closed
+            }
+        }, tls: index => Engine(index == 1 ? "h2" : "http/1.1"));
+        using var config = new HttpsClientConfig(["h2", "http/1.1"]);
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, UpstreamAbi.MemberTls, config.Pointer, change: o => o with { MaxConnections = 1 });
+        try
+        {
+            H2Call one = engine.Send(upstream, "GET", "/held");
+            Assert.Equal(1, held.Arrived("/held"));
+            for (int i = 2; i <= 4; i++)
+            {
+                H2Call next = engine.Send(upstream, "GET", $"/{i}");
+                next.Wait();
+                Assert.Equal((0, $"{i} /{i}"), (next.Error, next.BodyText));
+            }
+
+            Assert.Equal(-1, one.Status);                           // (what held it lets go after ten seconds: a request that had waited for its end would have come behind it)
+            held.Release("/held");
+            one.Wait();
+            Assert.Equal((0, "1 /held"), (one.Error, one.BodyText));
+            H2Call five = engine.Send(upstream, "GET", "/held/5");
+            Assert.Equal(5, held.Arrived("/held/5"));
+            H2Call six = engine.Send(upstream, "GET", "/6");
+            Pause.AtLeast(400);                                     // (longer than a waiting request's own look, a quarter of a second)
+            Assert.Equal((-1, 5), (six.Status, origin.Connections));
+            held.Release("/held/5");
+            five.Wait();
+            six.Wait();
+            Assert.Equal((0, "5 /held/5", 0, "5 /6"), (five.Error, five.BodyText, six.Error, six.BodyText));
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
     /// A member requiring HTTP/2 over TLS whose server chooses http/1.1: the connection fails with both requests that
     /// waited for its handshake, -EPROTO each, and neither goes again - the next connection would meet the same server.
     /// </summary>

@@ -160,6 +160,9 @@ bursts keeps as many as its largest burst had requests.
   wait for a stream, or open another connection (`HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS`, `_HTTP3_`). An HTTP/2 server
   says its limit in its first frame; until that is there a hundred streams open at most, the number that RFC 9113 asks every
   server to allow.
+- **What holds a place under the limit is a connection that takes requests.** An HTTP/2 or HTTP/3 connection that is past its lifetime, or that its server sent
+  away (`GOAWAY`), stays open for the answers it still carries and counts no more: the next request has another at once. It would wait for the end of an
+  event stream otherwise. An HTTP/1.1 connection counts to its close, for it takes the next request behind its answer.
 - **A dial that requests share outlives the one that began it by five seconds at most.** Requests that come while an HTTP/2 or HTTP/3 connection to their
   server is on its way wait for that one. When the request that began it is cancelled it goes on, for it may serve the others yet, or whoever comes next. One that hangs
   ends after five seconds all the same. That is nobody's failure: the requests that wait begin another, and none of them hears of it. .NET's handler has the
