@@ -189,7 +189,8 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// request's failure (<see cref="WorkersEngine"/>'s SendUploadAsync reports it).</summary>
     internal Exception? ContentFailure { get; private set; }
 
-    /// <summary>(C5) With a <see cref="ContentFailure"/>: the content had been sent before, and did not write as much again. It can be read once, and what its server refused is gone.</summary>
+    /// <summary>(C5) With a <see cref="ContentFailure"/>: the content had been sent before, and did not write as much again. It can be read once, and what its server refused is gone. False for one that came as far as before and failed
+    /// there: that failure is its own, and what became of the request.</summary>
     internal bool FellShort { get; private set; }
 
     /// <summary>(C5) The octets the content wrote. Footgun: for whoever waited until the content was through; before that it is the writer's alone.</summary>
@@ -247,7 +248,10 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
             // content to a stream", as often as that was heard first, and an answer that a server gave without waiting for the rest of a content was thrown away.)
             if (!IsOver())
             {
-                FellShort = _written <= before;
+                // (C5) As far as before is not short of it: whatever ends the content there each time, its server has nothing to do with it. The refusal may have come between its last write and that end, and then nobody saw the failure the first
+                // time. (Until 2026-12-27 the program heard the refusal for it, on a busy machine.) An empty content that says now that it was read already has as much as before, too: with nothing written either time the two look alike, and it counts as
+                // short.
+                FellShort = _written < before || (_written == 0 && before == 0);
                 ContentFailure = e;
                 if (!FailUnposted(e))
                     owner.Cancel();

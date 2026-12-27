@@ -445,7 +445,7 @@ public sealed class HttpClientRefusedContentTests
             {
                 await stream.WriteAsync(Encoding.ASCII.GetBytes(time == 1 ? First : First[..^1]), token);
                 await stream.FlushAsync(token);
-                await Task.Delay(60, token);                                // (the second time: until it left)
+                await Task.Delay(time == 1 ? Timeout.Infinite : 60, token);     // (the first time until the refusal is here, which ends the token; the second until it left)
             }
 
             if (time == 1)
@@ -456,7 +456,8 @@ public sealed class HttpClientRefusedContentTests
             ObjectDisposedException.ThrowIf(time == 2 && how == "throws", typeof(Once));
         }
 
-        using HttpContent content = how == "says so" ? new StreamContent(new Once(static token => Task.Delay(60, token))) : new Told(Writes);
+        // (Its second read waits until the refusal is here, which ends the token. It had waited 60 ms: on a busy machine the content was through by then, before anything of it had left, and the library sent it again by itself.)
+        using HttpContent content = how == "says so" ? new StreamContent(new Once(static token => Task.Delay(Timeout.Infinite, token))) : new Told(Writes);
         content.Headers.ContentLength = how == "writes less than its length" ? First.Length + Second.Length : null;
         using HttpRequestMessage request = server.Post(content);
         await IsToldAsync(client.SendAsync(request, Ends), H2Peer.RefusedStream, how);
@@ -466,6 +467,75 @@ public sealed class HttpClientRefusedContentTests
         using HttpResponseMessage response = await client.SendAsync(next, Ends);
         Assert.Equal("heard: the next", await response.Content.ReadAsStringAsync(Ends));
         Assert.Equal((how, how.StartsWith("writes less", StringComparison.Ordinal) ? 1 : 0), (how, server.Cut.Count));
+        server.AssertNoFailures();
+    }
+
+    /// <summary>
+    /// A content that fails by itself, at the same octet each time that it is asked: the program hears of that failure from both handlers, though the server had refused the request first and the content failed behind the refusal. (Ours told the
+    /// refusal until 2026-12-27, for the content had come no further than before: by that the program may ask again, and hears of its content then.)
+    /// </summary>
+    /// <param name="leavesOut">The server refuses it by a GOAWAY.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TellsAContentsOwnFailureBehindARefusal(bool leavesOut)
+    {
+        Platform.RequireLinuxX64();
+        foreach (SideBySideHandler which in Both)
+        {
+            await RoundAsync(which, async () =>
+            {
+                using var server = new Refuser(1, leavesOut);
+                using HttpClient client = SideBySide.Client(which);
+                var content = new Told(async (time, stream, token) =>
+                {
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes(First), CancellationToken.None);
+                    await stream.FlushAsync(CancellationToken.None);
+                    if (time == 1)
+                    {
+                        await Task.Delay(Timeout.Infinite, token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);    // until the refusal is here, which ends the token
+                    }
+
+                    throw new FormatException("The content's own.");
+                });
+                using HttpRequestMessage request = server.Post(content);
+                var failure = await Assert.ThrowsAsync<FormatException>(() => client.SendAsync(request, Ends));
+                Assert.Equal("The content's own.", failure.Message);
+
+                // (.NET's handler has two ways to it: the failure of the first sending, where it hears of that before the refusal, else the second's.)
+                Assert.True(content.Asked == 2 || (which == SideBySideHandler.DotNet && content.Asked == 1), $"{which} asked it {content.Asked} times");
+                server.AssertNoFailures();
+            });
+        }
+    }
+
+    /// <summary>
+    /// A content that turned out empty and can be read once: refused at its end, it says when it is asked again that it was read, and has written as much as before, which is nothing. The program hears the refusal there too, by which it may open its
+    /// source anew.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task TellsTheRefusalOfAnEmptyContentThatCanBeReadOnce()
+    {
+        Platform.RequireLinuxX64();
+        using var server = new Refuser(1, whole: true);
+        using HttpClient client = SideBySide.Client(SideBySideHandler.Workers);
+        var content = new Told(async (time, _, _) =>
+        {
+            if (time > 1)
+            {
+                throw new InvalidOperationException("It was read already.");
+            }
+
+            while (server.Began == 0)
+            {
+                await Task.Delay(5, Ends);                                  // (until the server has the head: a content that ends sooner goes as a whole, and the library sends it again by itself)
+            }
+        });
+        using HttpRequestMessage request = server.Post(content);
+        await IsToldAsync(client.SendAsync(request, Ends), H2Peer.RefusedStream, "an empty content");
+        Assert.Equal((2, 1), (content.Asked, server.Refused.CurrentCount));
         server.AssertNoFailures();
     }
 

@@ -296,7 +296,8 @@ It was so in everything here that speaks QUIC: the server, both HTTP/3 clients, 
 
 A server over HTTP/2 or HTTP/3 that retires a connection leaves out by its `GOAWAY` what it did not take, and one with too much to do refuses a stream. `HttpAsmHandler` sent such a request again while it had the whole content still: one that is kept, or
 that is written in less than 20 ms. Any other failed. Now the content is asked for the same once more, three times at the most, as by .NET's handler. One that cannot say it again fails the request with the refusal, where .NET's
-handler sends what is left: a gRPC call that streams its messages reaches its service without them. Not released yet.
+handler sends what is left: a gRPC call that streams its messages reaches its service without them. A content that fails by itself fails the request with its own exception there too. (Until 2026-12-27 the program heard the refusal instead, where that had come between
+the content's last octet and its failure.) Not released yet.
 
 ### Fixed: a request that had waited longer than five seconds was not sent again (2026-12-25)
 

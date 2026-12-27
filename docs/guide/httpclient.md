@@ -235,6 +235,7 @@ other differences: [Content codings](httpclient-moving.md#content-codings).
   - A content that cannot say it again - a `StreamContent` over a stream that does not seek, a gRPC call that streams its messages - fails its request with
     that refusal, by which the program may open its source anew and ask again. So does one that writes less than it had written, or that does not
     come to its end within a second of the refusal.
+  - A content that fails by itself is told by its own exception, whether its server had refused the request before or not.
   - Footgun: a content of your own that passes on what it has left when it is asked again sends its server the rest for the whole. Give it a length
     (`Content-Length`), which is held to, or have it throw.
 - **A content that writes more or fewer octets than it declared** fails its request with an
