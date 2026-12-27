@@ -2602,6 +2602,7 @@ ha_tls_settle:
     jnz     .done
     cmp     dword [rdi + httpasm_tls13_connection.auth_state], TA_NONE
     jne     .done
+    ; (The HTTPS server never asks while tickets are owed or output waits: it takes both as they come. These looks are for a caller that does.)
     cmp     byte [rdi + httpasm_tls13_connection.tickets_owed], 0
     jne     .done
     mov     rcx, [rdi + httpasm_tls13_connection.quic]

@@ -245,16 +245,18 @@ void free(void *p)
 
 void *realloc(void *p, size_t n)
 {
-    if (p != NULL && atomic_load(&begins[(uintptr_t)p % PAGE / 16]) != 0) {
+    if (p == NULL)
+        return malloc(n);
+    if (atomic_load(&begins[(uintptr_t)p % PAGE / 16]) != 0) {
         pthread_mutex_lock(&blocks_lock);
         for (int i = 0; i < BLOCKS; i++)
             if (blocks[i].at == p)
                 broken("a worker's buffer of %zu octets was reallocated, where it is given back and a larger one taken", blocks[i].size);
         pthread_mutex_unlock(&blocks_lock);
     }
-    if (p != NULL && ((uint64_t *)p)[-2] == MARK) {     /* (one that malloc made: realloc's own are the allocator's from the beginning) */
+    if (((uint64_t *)p)[-2] == MARK) {          /* (one of the workers': what becomes of it is counted as well) */
         size_t had = (size_t)((uint64_t *)p)[-1];
-        void *larger = __libc_malloc(n);
+        void *larger = malloc(n);
         if (larger == NULL)
             return NULL;
         memcpy(larger, p, had < n ? had : n);
@@ -1192,6 +1194,39 @@ static long wakes(int tid)
     return n;
 }
 
+/* ran: how long a thread ran since it began, in ms, as coarsely as the kernel says it (10 ms). One that polls without ever waiting is not woken, and runs. */
+static long ran(int tid)
+{
+    char path[64], line[1000];
+    unsigned long user, kernel;
+    snprintf(path, sizeof path, "/proc/self/task/%d/stat", tid);
+    FILE *file = fopen(path, "r");
+    if (file == NULL || fgets(line, sizeof line, file) == NULL)
+        unready("no times of a worker's thread");
+    fclose(file);
+    const char *behind = strrchr(line, ')');    /* (the name before it may have anything in it) */
+    if (behind == NULL || sscanf(behind + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu", &user, &kernel) != 2)
+        unready("no times in a worker's stat");
+    return (long)(user + kernel) * 1000 / sysconf(_SC_CLK_TCK);
+}
+
+/* asleep: nothing is there for the workers to look at any more, so nothing wakes them, and they do not run. (The connections' idle timeout is a minute.) */
+static void asleep(void)
+{
+    long woke[2], ran_for[2];
+    for (int secure = 0; secure < 2; secure++) {
+        woke[secure] = wakes(tids[secure]);
+        ran_for[secure] = ran(tids[secure]);
+    }
+    pause_ms(REST * 3 / 2);
+    for (int secure = 0; secure < 2; secure++) {
+        if (wakes(tids[secure]) != woke[secure])
+            broken("a worker with nothing to do woke up %ld times in %d ms", wakes(tids[secure]) - woke[secure], REST * 3 / 2);
+        if (ran(tids[secure]) - ran_for[secure] > REST / 10)
+            broken("a worker with nothing to do ran for %ld of %d ms", ran(tids[secure]) - ran_for[secure], REST * 3 / 2);
+    }
+}
+
 /* idle: connections that were served and say nothing. */
 static void idle(void)
 {
@@ -1212,12 +1247,7 @@ static void idle(void)
     if (alive() > 8)
         broken("%d buffers are alive for %d connections that say nothing", alive(), MANY);
     settled(0, 0);
-    /* Nothing is there to look at any more, so nothing wakes the workers. (The connections' idle timeout is a minute.) */
-    long were[2] = { wakes(tids[0]), wakes(tids[1]) };
-    pause_ms(REST * 3 / 2);
-    for (int secure = 0; secure < 2; secure++)
-        if (wakes(tids[secure]) != were[secure])
-            broken("a worker with nothing to do woke up %ld times in %d ms", wakes(tids[secure]) - were[secure], REST * 3 / 2);
+    asleep();
     /* And each of them is as good as new. */
     for (int i = 0; i < MANY; i++) {
         ask(lanes[i], i % 3 == 0 ? 'e' : 'g', 5000, "");
@@ -1376,6 +1406,7 @@ static void gathered(int secure)
         leaves[i] = opened(secure, 1);
         for (int k = 0; k < REQUESTS; k++)
             ask(leaves[i], 'h', 100 + (size_t)k, "");
+        put(leaves[i], "\0\0\4", 3);            /* (and a part of a frame, which lies unread in its input as it closes) */
         sent(leaves[i], 0);
     }
     large = opened(secure, 1);
@@ -1497,14 +1528,23 @@ static void steady(void)
         broken("%d requests had %d buffers made for them, and not %d at the most", asked, made() - before, most);
 }
 
-/* kept: ten connections in the middle of a request at once, again and again: between two looks of the worker's all ten buffers were needed, so none of them goes, and none has to be made anew. */
+/* kept: ten connections in the middle of a request at once, again and again: between two looks of the worker's all ten buffers were needed, so none of them goes, and none has to be made anew. Beside
+ * them lie six of a megabyte, which nobody needs: more than one turn gives back, so that a look at them ends in a later turn, where the ten were looked at already. */
 static void kept(void)
 {
-    enum { AT_ONCE = 10, ROUNDS = 9 };
+    enum { AT_ONCE = 10, ROUNDS = 9, LARGE = 6 };
     running = "buffers that are needed again within a second";
     for (int again = 0;; again++) {
         int before = 0;
         long longest = 0, last = 0;
+        struct lane *large[LARGE];
+        for (int i = 0; i < LARGE; i++)
+            large[i] = begun(0, 0, 'u', 1000000, 1000, 1, 0);
+        pause_ms(20);
+        for (int i = 0; i < LARGE; i++) {
+            driven(large[i]);
+            closed(large[i], 1);
+        }
         for (int round = 0; round < ROUNDS; round++) {
             struct lane *lanes[AT_ONCE];
             for (int i = 0; i < AT_ONCE; i++)
@@ -1591,7 +1631,7 @@ static int without_memory(int secure, int two)
 {
     static char name[100];
     int met = 0, survived = 0;
-    for (int k = 0;; k++) {
+    for (int k = 0;; k++) {                     /* (an answer that came whole is not enough: a connection that closes sends what it can of it) */
         snprintf(name, sizeof name, "no memory for buffer %d of a connection over HTTP/%s%s", k + 1, two ? "2" : "1.1", secure ? " and TLS" : "");
         running = name;
         httpasm_server_stop(servers[secure]);   /* its worker's buffers go with it: the next one has to ask for each */
@@ -1607,6 +1647,10 @@ static int without_memory(int secure, int two)
         int whole = driven(l);
         refusing = 0;
         int was = refused;
+        if (whole && was != 0) {
+            ask(l, 'g', 100, "");
+            whole = driven(l);
+        }
         closed(l, 0);
         if (was == 0 && !whole)
             broken("it was not answered, and nothing was refused");
@@ -1779,10 +1823,18 @@ static void folded(void)
         arrived(lanes[i]);
         driven(lanes[i]);
     }
+    int worker = tids[0];                       /* (the server's own again) */
 
     /* And those that something is special about. The first three wait for something that only an unfolded state has. */
     running = exceptions;
     answers_up_to(numbers);
+    struct lane *pieced = opened(0, 1);         /* a head came in two frames: its room goes with the state that has it */
+    uint32_t pieced_whose = ++numbers;
+    n = head_of(head, 'g', pieced_whose, 700);
+    frame(pieced, 1, 1, 1, head, 10);
+    frame(pieced, 9, 4, 1, head + 10, n - 10);
+    noted(pieced, 'g', pieced_whose, 700);
+    driven(pieced);
     struct lane *cut = opened(1, 1);            /* a head's first frame came, and its CONTINUATION did not */
     ask(cut, 'g', 5, "");
     driven(cut);
@@ -1810,15 +1862,22 @@ static void folded(void)
     too_much->told = 1;
     ask(too_much, 'g', 5, "");
     driven(too_much);
+    struct lane *trailed = opened(0, 1);        /* and one more such, whose client had begun its trailers by then: no stream has them, and the table that they change must wait for the rest */
+    trailed->told = 1;
+    struct lane *refusals[2] = { too_much, trailed };
     n = head_of(head, 'e', ++numbers, 9000000);
     memcpy(head + n, "\x0f\x0d\x07" "9000000", 10);     /* (content-length, the static table's 28th name) */
-    frame(too_much, 1, 4, spent(too_much), head, n + 10);
-    for (long until = now() + PATIENCE * 1000; too_much->resets == 0; pause_ms(1)) {
-        push(too_much, 1 << 20);
-        pull(too_much, 1 << 16);
-        if (now() > until)
-            broken("a request with too large a content was not refused");
+    for (int i = 0; i < 2; i++) {
+        frame(refusals[i], 1, 4, spent(refusals[i]), head, n + 10);
+        for (long until = now() + PATIENCE * 1000; refusals[i]->resets == 0; pause_ms(1)) {
+            push(refusals[i], 1 << 20);
+            pull(refusals[i], 1 << 16);
+            if (now() > until)
+                broken("a request with too large a content was not refused");
+        }
     }
+    frame(trailed, 1, 1, 1, "\x40\x01" "a", 3);    /* (a: b, for the table; its value comes later) */
+    arrived(trailed);
     struct lane *again[2];                      /* a stream that has ended gets another head: at once, and once the state was folded */
     for (int i = 0; i < 2; i++) {
         again[i] = opened(i, 1);
@@ -1838,6 +1897,8 @@ static void folded(void)
 
     /* The one that is used all the time is not folded in between, for that would take one block more each second: the one that idles beside it may take one, once. */
     int requests = 0;
+    ask(used, 'g', 5, "");
+    driven(used);                               /* (its worker's handler was the last again: tids says which thread that is) */
     small_ones = 0;
     watched = tids[0];
     for (long until = now() + REST * 3; now() < until; pause_ms(REST / 8)) {
@@ -1849,8 +1910,22 @@ static void folded(void)
     if (small_ones > requests * for_each + 1)
         broken("a connection that is used all the time was folded meanwhile: %d requests took %d blocks, and not %d each", requests, small_ones, for_each);
     closed(used, 1);
-    settled(0, 3);                              /* (all but the first three) */
+    settled(0, 4);                              /* (all but the three that wait, and the one with half its trailers) */
+    tids[0] = worker;
+    asleep();
 
+    /* The trailers' rest: nothing is said, and the field that they brought is where the next request finds it: at the table's first place. */
+    frame(trailed, 9, 4, 1, "\x01" "b", 2);
+    uint32_t trailed_whose = ++numbers;
+    n = head_of(head, 'g', trailed_whose, 700);
+    head[n] = (char)0xbe;
+    frame(trailed, 1, 5, 3, head, n + 1);
+    noted(trailed, 'g', trailed_whose, 700);
+    driven(trailed);
+    if (trailed->resets != 1 || trailed->goaways != 0)
+        broken("trailers for a stream that the server had reset: %u streams reset, the last %u with error %u", trailed->resets, trailed->reset, trailed->reset_code);
+    ask(pieced, 'g', 900, "");
+    driven(pieced);
     ask(prefaced, 'g', 900, "");
     driven(prefaced);
     n = head_of(head, 'g', cut_whose, 700);
@@ -1898,7 +1973,7 @@ static void folded(void)
     static const uint8_t credit[4] = { 0, 0, 0x38, 0x81 };      /* 14,465 */
     frame(narrow, 8, 0, 0, credit, 4);
     driven(narrow);
-    struct lane *special[] = { prefaced, cut, waits, left, gave_up, too_much, again[0], again[1], narrow };
+    struct lane *special[] = { prefaced, cut, waits, left, gave_up, too_much, again[0], again[1], narrow, pieced, trailed };
     for (size_t i = 0; i < sizeof special / sizeof special[0]; i++)
         closed(special[i], i & 1);
 

@@ -2435,7 +2435,8 @@ handle_completions:
     mov     rdi, r15
     call    free wrt ..plt
 .applied:
-    ; r13: a connection with something new in its output - or closed, its client gone.
+    ; r13: a connection with something new in its output - or closed, its client gone (a zombie, as long as an answer was owed on it: a
+    ; drive would do nothing for it, and is spared).
     test    dword [r13 + conn.flags], C_CLOSED | C_ZOMBIE
     jnz     .reversed
     cmp     dword [r13 + conn.deferred], 0
@@ -2490,7 +2491,8 @@ handle_completions:
     call    free wrt ..plt
     jmp     .reversed
 .drive:
-    ; The batch is applied. One that closed since (its own drive's failed send) is passed over: its memory is there until the reap.
+    ; The batch is applied. One that closed since (its own drive's failed send) is passed over: its memory is there until the reap, but
+    ; not its HTTP/2 state, and its input may have a part of a frame.
     mov     rdi, [rsp + HC_DUE]
     test    rdi, rdi
     jz      .out

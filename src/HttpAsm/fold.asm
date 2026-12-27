@@ -214,7 +214,8 @@ ha_h2_crowded:
     cmp     r13d, H2R_AGAIN
     jne     .fold
     dec     r12d
-    js      .fold                           ; all of them are in use: this one as well as another
+    js      .fold                           ; all of them are in use: this one as well as another (each that is passed over loses its mark, so
+                                            ; this would end without the count too, after as many as there are)
     call    h2_listed
     jmp     .front
 .fold:

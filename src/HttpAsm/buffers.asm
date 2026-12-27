@@ -253,6 +253,7 @@ buffer_freed:
 ; -----------------------------------------------------------------------------
 ; ha_buffers_free: every buffer that the worker keeps goes back to the allocator: as its thread ends, and once more when its server is
 ;   destroyed (a zombie freed after the worker's end gives its own back to the stacks). Those that connections hold are not among them.
+;   Looks one after another do it: the first gives back what was not needed lately, the next one the rest, which nobody asked for in between.
 ;   In: rdi = worker. Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_buffers_free:function hidden (ha_buffers_free.end - ha_buffers_free)
@@ -261,18 +262,10 @@ ha_buffers_free:
     push    rbx                             ; (aligned for the call)
     mov     rbx, rdi
 .look:
-    xor     ecx, ecx
-    mov     [rbx + worker.buffer_look], ecx ; from the first class on, wherever a look was
-.class:
-    mov     eax, [rbx + worker.buffer_count + rcx*4]
-    mov     [rbx + worker.buffer_low + rcx*4], eax  ; none of them is needed any more
-    inc     ecx
-    cmp     ecx, HA_BUFFER_STACKS
-    jb      .class
     mov     rdi, rbx
     call    ha_buffers_trim
     cmp     qword [rbx + worker.buffer_due], 0
-    jne     .look                           ; there were more than go in one turn
+    jne     .look                           ; (0: every stack was looked at, and none has any)
     pop     rbx
     ret
 .end:
