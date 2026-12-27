@@ -309,20 +309,27 @@ public sealed class UpstreamRefusalTests
         nint upstream = server.Upstream();
         try
         {
-            var rounds = new List<double[]>();
-            for (int round = 0; round < Rounds; round++)
+            double[] pauses = [];
+            for (int attempt = 0; attempt < 10 && !Right(pauses); attempt++)    // (a busy machine draws out even the middle one of five rounds; a client whose pauses are others has them in every attempt)
             {
-                H2Call call = engine.Send(upstream, "POST", $"/{round}", "content"u8.ToArray());
-                call.Wait();
-                Assert.Equal(Eagain, call.Error);
-                Came[] came = server.Of($"/{round}");
-                Assert.Equal(Enumerable.Repeat("content", 4), came.Select(c => c.Body));
-                rounds.Add(Between(came));
+                var rounds = new List<double[]>();
+                for (int round = attempt * Rounds; round < (attempt + 1) * Rounds; round++)
+                {
+                    H2Call call = engine.Send(upstream, "POST", $"/{round}", "content"u8.ToArray());
+                    call.Wait();
+                    Assert.Equal(Eagain, call.Error);
+                    Came[] came = server.Of($"/{round}");
+                    Assert.Equal(Enumerable.Repeat("content", 4), came.Select(c => c.Body));
+                    rounds.Add(Between(came));
+                }
+
+                pauses = Middle(rounds);
             }
 
-            double[] pauses = Middle(rounds);
-            Assert.True(pauses is [< Second, >= Second and < 3 * Second, >= Third and < 3 * Third / 2], $"asked again after {Show(pauses)} ms");
+            Assert.True(Right(pauses), $"asked again after {Show(pauses)} ms");
             server.AssertNoFailures();
+
+            static bool Right(double[] pauses) => pauses is [< Second, >= Second and < 3 * Second, >= Third and < 3 * Third / 2];
         }
         finally
         {
@@ -391,18 +398,22 @@ public sealed class UpstreamRefusalTests
                 H2Call call = engine.Send(upstream, "POST", $"/{round}", "content"u8.ToArray());
                 call.Wait();
                 late?.Wait();
-                Assert.Equal(busy ? $"{round} /late/{round}" : null, late?.BodyText);
                 Came[] came = server.Of($"/{round}");
-                if (server.Left[round] - came[2].At >= Third || (call.Error == Eagain && came.Length == 4))
+                double left = 0;
+                Assert.True(came.Length >= 3 && server.Left.TryGetValue(came[2].Connection, out left), $"round {round} ended with {call.Error} \"{call.BodyText}\": it had come over connection "
+                    + $"{string.Join(", ", came.Select(c => $"{c.Connection} at {c.At:F0} ms"))}, and the server had left {string.Join(", ", server.Left.OrderBy(l => l.Key).Select(l => $"{l.Key} at {l.Value:F0} ms"))}");
+                int first = came[0].Connection;                             // (the round's own number, but where a busy machine had a dial given up before)
+                Assert.Equal(busy ? $"{first} /late/{round}" : null, late?.BodyText);
+                if (left - came[2].At >= Third || (call.Error == Eagain && came.Length == 4))
                 {
                     // (a busy machine: the server left, or its client heard of that, when the pause was over already, and the fourth try was refused as well. A client that never goes elsewhere has every round
                     // end so, and no best one)
                     continue;
                 }
 
-                Assert.Equal((0, $"{round + 1} /{round}"), (call.Error, call.BodyText));
-                Assert.Equal([round, round, round, round + 1], came.Select(c => c.Connection));
-                best = Math.Min(best, came[3].At - server.Left[round]);
+                Assert.Equal((0, $"{first + 1} /{round}"), (call.Error, call.BodyText));
+                Assert.Equal([first, first, first, first + 1], came.Select(c => c.Connection));
+                best = Math.Min(best, came[3].At - left);
             }
 
             server.AssertNoFailures();
@@ -531,7 +542,7 @@ public sealed class UpstreamRefusalTests
         try
         {
             bool sure = false;
-            for (int round = 0; round < 20 && !sure; round++)
+            for (int round = 0; round < 60 && !sure; round++)
             {
                 H2Call call = engine.Send(upstream, "GET", $"/{round}");
                 double refused = server.Await($"/{round}", 3).At;
@@ -572,7 +583,7 @@ public sealed class UpstreamRefusalTests
         try
         {
             bool sure = false;
-            for (int round = 0; round < 20 && !sure; round++)
+            for (int round = 0; round < 60 && !sure; round++)
             {
                 using var engine = new H2Engine();
                 H2Call call = engine.Send(upstream, "GET", $"/{round}");
@@ -692,26 +703,26 @@ public sealed class UpstreamRefusalTests
         nint upstream = server.Upstream(o => o with { TryDurationMs = 250 });
         try
         {
-            bool sure = false;
-            for (int round = 0; round < 20 && !sure; round++)
+            bool shown = false;
+            for (int round = 0; round < 60 && !shown; round++)
             {
                 H2Call call = engine.Send(upstream, "GET", $"/{round}");
-                double refused = server.Await($"/{round}", 3).At;
+                double refused = server.Await($"/{round}", 3).At, begun;
                 Pause.AtLeast(100);
                 using (engine.Gather())
                 {
+                    begun = server.Now - refused;
                     Pause.AtLeast(200);
                 }
 
-                sure = server.Now - refused < 340;                          // (else it was held for longer than even the later window lasts)
                 call.Wait();
-                if (sure)
-                {
-                    Assert.Equal((0, $"1 /{round}", 4), (call.Error, call.BodyText, server.Of($"/{round}").Length));
-                }
+
+                // One such round is the proof: a window that began with the refusal ends within the hold, provided that this began before the request's time. A round without a fourth try says nothing: a busy machine wakes the worker
+                // so late behind the hold, where it sleeps once more, that the right window is over too.
+                shown = begun < 150 && (call.Error, call.BodyText, server.Of($"/{round}").Length) == (0, $"1 /{round}", 4);
             }
 
-            Assert.True(sure, "the machine held the worker for longer than the test did, each time");
+            Assert.True(shown, "in none of 60 rounds did the request go for a fourth time behind the long turn");
             server.AssertNoFailures();
         }
         finally

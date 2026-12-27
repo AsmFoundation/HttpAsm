@@ -318,28 +318,34 @@ public sealed unsafe partial class UpstreamRaceTests
     /// Once HTTP/3 worked, the next dial is QUIC's alone: the first connection closed at its keep-alive's end, the next request
     /// makes a second one, and no other TCP connection came.
     /// </summary>
+    /// <remarks>TCP joins a dial whose handshake takes longer than the one before it did, which a busy machine brings about at will. So it is tried again where that came more than once: a client that dials both ways each time has four TCP
+    /// connections in every try.</remarks>
     [Fact]
     public void DialsHttp3AloneOnceItWorked()
     {
         Platform.RequireLinuxX64();
-        (TcpProbe tcp, RawH3Origin udp) = OnePort(() => new TcpProbe(), p => p.Port, port => Udp(port));
-        using (tcp)
-        using (udp)
+        for (int attempt = 1, came = int.MaxValue; came > 2; attempt++)
         {
-            Race(udp.Port, upstream =>
+            Assert.True(attempt <= 20, "TCP was dialled beside HTTP/3 more than once in each of 20 tries");
+            (TcpProbe tcp, RawH3Origin udp) = OnePort(() => new TcpProbe(), p => p.Port, port => Udp(port));
+            using (tcp)
+            using (udp)
             {
-                using var engine = new H2Engine();
-                for (int i = 1; i <= 4; i++)
+                Race(udp.Port, upstream =>
                 {
-                    H2Call call = Get(engine, upstream);
-                    Assert.Equal((0, 30), (call.Error, call.Version));
-                    Assert.Equal((ulong)H3Codes.NoError, udp.CloseCode(i));
-                    Assert.Equal(i, udp.Peers().Count);
-                }
+                    using var engine = new H2Engine();
+                    for (int i = 1; i <= 4; i++)
+                    {
+                        H2Call call = Get(engine, upstream);
+                        Assert.Equal((0, 30), (call.Error, call.Version));
+                        Assert.Equal((ulong)H3Codes.NoError, udp.CloseCode(i));
+                        Assert.Equal(i, udp.Peers().Count);
+                    }
 
-                // The first dial's own, and at most one of a handshake that took longer than its predecessor on a busy machine.
-                Assert.InRange(tcp.Connections().Count, 1, 2);
-            }, o => o with { KeepaliveMs = 60 }, udp: udp);
+                    came = tcp.Connections().Count;                         // (the first dial's own, and one of a late handshake at most)
+                    Assert.NotEqual(0, came);
+                }, o => o with { KeepaliveMs = 60 }, udp: udp);
+            }
         }
     }
 
@@ -619,26 +625,32 @@ public sealed unsafe partial class UpstreamRaceTests
     public void HoldsTheTlsHandshakeForQuicsAnswer(bool heard, int least, int most)
     {
         Platform.RequireLinuxX64();
-        (TcpProbe tcp, UdpProbe udp) = OnePort(() => new TcpProbe(accept: false), p => p.Port, port => new UdpProbe(port, answers: heard));
-        using (tcp)
-        using (udp)
+        double took = -1;
+        for (int attempt = 0; attempt < 8 && (took < least || took > most); attempt++)  // (a busy machine takes the connection late, or reads late from it; a client that holds nothing, or for too long, does so in every attempt)
         {
-            tcp.Fill();
-            Race(tcp.Port, upstream =>
+            (TcpProbe tcp, UdpProbe udp) = OnePort(() => new TcpProbe(accept: false), p => p.Port, port => new UdpProbe(port, answers: heard));
+            using (tcp)
+            using (udp)
             {
-                using var engine = new H2Engine();
-                H2Call call = engine.Send(upstream, "GET", "/");
-                Until(() => udp.Clients == 1, "the dial");
-                Pause.AtLeast(50);
-                tcp.Accept();                                       // the fillers', then the client's own
-                Until(() => tcp.Connections().Exists(c => c.Octets > 0), "the ClientHello");
-                TcpProbe.Connection client = tcp.Connections().Single(c => c.Octets > 0);
-                Assert.InRange(client.FirstOctetAt!.Value - client.AcceptedAt, least, most);
-                engine.Cancel(call);
-                call.Wait();
-                Assert.Equal(Ecanceled, call.Error);
-            }, o => o with { ConnectTimeoutMs = 8_000 });
+                tcp.Fill();
+                Race(tcp.Port, upstream =>
+                {
+                    using var engine = new H2Engine();
+                    H2Call call = engine.Send(upstream, "GET", "/");
+                    Until(() => udp.Clients == 1, "the dial");
+                    Pause.AtLeast(50);
+                    tcp.Accept();                                   // the fillers', then the client's own
+                    Until(() => tcp.Connections().Exists(c => c.Octets > 0), "the ClientHello");
+                    TcpProbe.Connection client = tcp.Connections().Single(c => c.Octets > 0);
+                    took = client.FirstOctetAt!.Value - client.AcceptedAt;
+                    engine.Cancel(call);
+                    call.Wait();
+                    Assert.Equal(Ecanceled, call.Error);
+                }, o => o with { ConnectTimeoutMs = 8_000 });
+            }
         }
+
+        Assert.InRange(took, least, most);
     }
 
     // --------------------------------------------------------------------------------------------------- HTTP/3, late

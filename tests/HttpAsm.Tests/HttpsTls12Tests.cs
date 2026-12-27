@@ -669,7 +669,7 @@ public sealed class HttpsTls12Tests
             using var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
             using var model = new Tls12TestServer("p256");
-            Task serving = Task.Run(() => Serve(listener, model, record), TestContext.Current.CancellationToken);
+            Task serving = OwnThread.Run(() => Serve(listener, model, record));
             using (var settings = new HttpsClientConfig(Http11))
             using (AsmClient client = Connect(((IPEndPoint)listener.LocalEndpoint).Port, settings))
             {
@@ -708,8 +708,8 @@ public sealed class HttpsTls12Tests
         using var model = new Tls12TestServer("p256");
         // the HelloRequest and the first answer in reply to the first request; the second answer after the client's next
         // record that carries data (its warning comes first, then its second request)
-        Task serving = Task.Run(() => Serve(listener, model, m => [.. m.HelloRequest(), .. m.SealData(answer)], m =>
-            m.Data.Count >= 2 ? m.SealData(answer) : null), TestContext.Current.CancellationToken);
+        Task serving = OwnThread.Run(() => Serve(listener, model, m => [.. m.HelloRequest(), .. m.SealData(answer)], m =>
+            m.Data.Count >= 2 ? m.SealData(answer) : null));
         using (var settings = new HttpsClientConfig(Http11))
         using (AsmClient client = Connect(((IPEndPoint)listener.LocalEndpoint).Port, settings))
         {
@@ -755,7 +755,7 @@ public sealed class HttpsTls12Tests
             using var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
             using var model = new Tls12TestServer("p256") { SessionTicket = true };
-            Task serving = Task.Run(() => Serve(listener, model, record), TestContext.Current.CancellationToken);
+            Task serving = OwnThread.Run(() => Serve(listener, model, record));
             using (var settings = new HttpsClientConfig(Http11))
             using (AsmClient client = Connect(((IPEndPoint)listener.LocalEndpoint).Port, settings))
             {

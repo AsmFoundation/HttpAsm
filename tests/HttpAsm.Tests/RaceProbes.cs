@@ -49,6 +49,28 @@ internal static class OriginPorts
         }
     }
 
+    /// <summary>Binds something to a port that its last holder just let go of, and asks again while it is still taken: a child process has a
+    /// copy of every open socket between its fork and its exec, and a test beside this one may be starting one.</summary>
+    /// <typeparam name="T">What is bound.</typeparam>
+    /// <param name="port">The port, one of <see cref="Bind"/>'s: no other caller has it meanwhile.</param>
+    /// <param name="bind">Binds it to the port, or throws <see cref="SocketException"/> with nothing left behind.</param>
+    /// <returns>It.</returns>
+    /// <exception cref="SocketException">The port was taken for five seconds, or could not be bound for another reason.</exception>
+    public static T Again<T>(int port, Func<int, T> bind)
+    {
+        for (var clock = Stopwatch.StartNew(); ; Thread.Sleep(1))
+        {
+            try
+            {
+                return bind(port);
+            }
+            catch (SocketException e) when (e.SocketErrorCode == SocketError.AddressAlreadyInUse && clock.ElapsedMilliseconds < 5_000)
+            {
+                // still a child's
+            }
+        }
+    }
+
     /// <summary>A port nothing holds at this moment, over TCP or UDP: for a server that makes its own sockets from a number. No other
     /// caller of this process is given it; another process's would have to begin at the same place.</summary>
     /// <returns>Its number.</returns>

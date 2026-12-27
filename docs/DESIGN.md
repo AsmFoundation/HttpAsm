@@ -14601,4 +14601,32 @@ behind a ring, and every connection of that worker's waited along, for as long a
 Measured, old and new in eight paired rounds on one core: a minimal API's request costs the same CPU as before, 0.988 times in the median where the app runs on the worker (0.840 to 1.056) and 1.005 behind a ring (0.985 to 1.013).
 *Left there:* an OnStarting callback that is not over when it returns is waited for in the same way, until answers can be streamed (P2), and the code says so.
 
+*What three processes at once took away* (2026-12-27). The first commit whose tests ran in that shape was green on its branch, and red on `main` right after it: in five of 23 jobs, for four reasons.
+
+- **A script read a file that its background job had yet to empty.** `tests/interop/run.sh` starts a server with its output in a file and looks there for the port. The `>` that empties the file is the job's own; where that got its turn late, the script read the line of the server before, and four cases met a port on which nobody
+  listened any more. The script empties the file itself now, before the job begins, there and in five more places.
+- **A heap was asked for four quiet rounds of five** (two jobs). A thread that .NET's pool starts takes 8 to 12 KB of the C library's heap, and on a busy machine it starts one in nearly every round. `KeepsNothingOfADial` goes by the middle one of the last seven rounds now, as the others of its kind do (`HeapRounds`).
+- **A scripted server took one acknowledgment for another:** that of the handshake's SETTINGS for that of its next ones, and asked for a large request before the client knew of these. (The jobs were started again, and one met it again.)
+- **A content waited 60 ms for a refusal,** and was through before anything of it had left. It waits for the refusal now, which ends its token.
+
+*Margins, looked for on purpose* (2026-12-27). Rather than have CI find the next ones, the suite was tried harder than CI tries it: sixteen tests at a time in four processes beside eight busy loops (53,360 tests); the hundred tests whose windows are shorter than half a second, by themselves, 36 times; and CI's own shape, twelve
+passes on the lab, four of CI's machines at once there, and thirty on GitHub's (560,262 tests). Each found some, and so did the 36 passes that were to prove the mends. Four were no test's fault, and have the four records before the last. Of the others, these kinds were not among the night's:
+
+- **Its round could not be judged.** Where a busy machine holds a worker up, a client that does everything right may have to give up, and a test that asks for a success in each round fails. `LosesNoTryToALateTurn`, `OutlastsAPortThatIsNobodysForAMoment` and five more ask for one round that shows what they are about, and make those
+  again that cannot. The mutants of the library that these tests are for are still caught.
+- **It was the first test of its process,** and paid for the compiler: `SaysGoAwayBeforeClosingIdle` had 300 ms between its two requests, which were not enough in 16 of 36 processes.
+- **Its peer waited for a thread.** A scripted server on .NET's thread pool got none for more than five seconds, for the tests beside it had blocked them all. Such peers have threads of their own now (`OwnThread`).
+- **Its port was still taken** by the socket that had just been closed. A child process has a copy of every open socket between its fork and its exec, and a test beside this one was starting one. Measured on CI's machines: with children being started all the time, 17,029 of 491,811 ports that were let go could not be bound
+  again at once, for up to 7 ms, and up to 13 beside four busy loops; without them, none of 706,430. `OriginPorts.Again` asks again.
+- **Its server died of a request that nobody wanted any more.** TCP had won a race whose request had gone in QUIC's early data as well. The client takes such a request back, and says so along with its next one. A scripted server that had no turn for as long met the request and its STOP_SENDING at once: its answer was refused, and that
+  ended its thread. (The first try to make this happen showed nothing, for it woke the server before the next request had left.)
+- **Its client had the port of the one before.** A new client's socket may draw the port of one whose connection has just closed, once in 28,232 dials, for so many the kernel has to give. The scripted HTTP/3 server gave its first datagrams to the old connection, which was closing yet and dropped them, and by the time of the next ones
+  TCP had won the race that the test is about: nine times in 293,765 rounds of `TakesEarlyDataAgainWhenItLeadsAgain`'s own work, each with one port twice. An Initial whose client gives itself another connection ID begins a connection of its own now,
+  and 275,064 rounds more met none.
+- **The measure moved.** .NET's handler reads from a new HTTP/2 connection before its pool has it. A GOAWAY in the place of the server's preface may end the connection by then, and the program hears of no code (`HttpConnectionPool.ReturnHttp2Connection`): twice in 330 runs. That side is asked again there.
+
+Lesson: to find thin margins, repeat the tests that have them, not the suite: the hundred with short windows showed five in six minutes, which three whole passes of the suite had not.
+Eight whole passes with all of these mends, four at once on the lab and each in a network with 6,000 ports to dial from in the place of 28,232, had 106,880 tests and no failure, but for a test that looks for the library's object files beside its own folder,
+which was a copy there.
+
 *Left, for C6 and on the owner's word:* what the records above name under "Left"; the questions for the owner are written down as pages. Next: C6, parity.

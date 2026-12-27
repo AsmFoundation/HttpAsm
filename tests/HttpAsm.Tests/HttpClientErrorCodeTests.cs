@@ -245,6 +245,8 @@ public sealed class HttpClientErrorCodeTests
     }
 
     /// <summary>A server that wants no connection says so in the place of its preface, or is none that speaks HTTP/2: a GOAWAY's code is told, and any other beginning is PROTOCOL_ERROR.</summary>
+    /// <remarks>.NET's handler reads from a new connection before its pool has it. Where the server's word has ended the connection by then, its pool knows only that it can do nothing with it, and the request fails without a cause
+    /// (<c>HttpConnectionPool.ReturnHttp2Connection</c>): twice in 330 runs, on CI's machines. It is asked again then.</remarks>
     /// <param name="says">What it says.</param>
     /// <param name="code">The code that a program hears.</param>
     /// <returns>The test.</returns>
@@ -257,7 +259,17 @@ public sealed class HttpClientErrorCodeTests
     public async Task TellsWhatAServerSaysInThePlaceOfItsPreface(string says, long code)
     {
         Platform.RequireLinuxX64();
-        foreach (SideBySideHandler which in new[] { SideBySideHandler.DotNet, SideBySideHandler.Workers })
+        (SideBySideHandler, HttpRequestError, long?) heard = default;
+        for (int attempt = 1; attempt <= 20 && heard.Item3 is null; attempt++)
+        {
+            heard = await ToldAsync(SideBySideHandler.DotNet);
+        }
+
+        Assert.Equal((SideBySideHandler.DotNet, HttpRequestError.HttpProtocolError, code), heard);
+        Assert.Equal((SideBySideHandler.Workers, HttpRequestError.HttpProtocolError, code), await ToldAsync(SideBySideHandler.Workers));
+
+        // One request over a handler of its own, and what the program hears; no code where the exception has no cause.
+        async Task<(SideBySideHandler, HttpRequestError, long?)> ToldAsync(SideBySideHandler which)
         {
             using var origin = new RawH2Origin((peer, _) =>
             {
@@ -278,9 +290,16 @@ public sealed class HttpClientErrorCodeTests
                 peer.WaitForClose();
             });
             using HttpClient client = SideBySide.Client(which);
-            Heard heard = await AskAsync(client, new Uri($"http://127.0.0.1:{origin.Port}/"), HttpVersion.Version20, At.Waiting, () => { }, which.ToString());
-            Assert.Equal((which, HttpRequestError.HttpProtocolError, code), (which, heard.Error, heard.Code));
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{origin.Port}/") { Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionExact };
+            HttpRequestException failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.SendAsync(request, Ends));
             origin.AssertNoFailures();
+            if (which == SideBySideHandler.DotNet && failure.InnerException is null)
+            {
+                return (which, failure.HttpRequestError, null);
+            }
+
+            Heard told = Heard.From(failure, which.ToString());
+            return (which, told.Error, told.Code);
         }
     }
 

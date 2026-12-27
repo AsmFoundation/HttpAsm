@@ -760,7 +760,7 @@ public sealed class H3ClientEdgesTests
             System.Net.Sockets.ProtocolType.Udp);
         socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
         int port = ((IPEndPoint)socket.LocalEndPoint!).Port;
-        Task<long> responder = Task.Run(() => Negotiate(socket));
+        Task<long> responder = OwnThread.Run(() => Negotiate(socket));
         using HttpsClientConfig config = H3ClientTests.ClientConfig();
         Assert.Equal(-111, AsmClient.ConnectQuic(port, config, timeoutMs: 5000).Error);   // -ECONNREFUSED
         Assert.True(await responder > 0, "the Version Negotiation was made");

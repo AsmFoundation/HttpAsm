@@ -2020,6 +2020,7 @@ public sealed unsafe partial class UpstreamRaceTests
     {
         Platform.RequireLinuxX64();
         int hangsUp = 1;
+        using var opened = new ManualResetEventSlim();
         (RawH2Origin tcp, RawH3Origin udp) = OnePort(() => new RawH2Origin((peer, index) =>
         {
             if (Volatile.Read(ref hangsUp) == 1)
@@ -2032,7 +2033,11 @@ public sealed unsafe partial class UpstreamRaceTests
             {
                 peer.Respond(request.Stream, 200, "h2"u8.ToArray());
             }
-        }, tls: _ => Volatile.Read(ref hangsUp) == 1 ? throw new IOException("hangs up") : UpstreamH2TlsTests.Engine("h2")), t => t.Port,
+        }, tls: _ =>
+        {
+            opened.Wait(20_000);                                    // (not before HTTP/3 has opened, which has 100 ms more from the moment that TCP fails, and a busy machine lets them pass)
+            return Volatile.Read(ref hangsUp) == 1 ? throw new IOException("hangs up") : UpstreamH2TlsTests.Engine("h2");
+        }), t => t.Port,
             port => Udp(port, (peer, request) =>
             {
                 if (request.Path == "/lower")
@@ -2051,7 +2056,9 @@ public sealed unsafe partial class UpstreamRaceTests
             {
                 using var engine = new H2Engine();
                 Assert.Equal(30, Get(engine, upstream).Version);
+                opened.Set();
                 H2Call lower = engine.Send(upstream, "GET", "/lower");
+                Until(() => tcp.Connections == 2, "TCP's dial for the request that may not go over HTTP/3");     // (the first was beside HTTP/3's)
                 Pause.AtLeast(400);
                 int connections = tcp.Connections;
                 Volatile.Write(ref hangsUp, 0);
@@ -2120,7 +2127,9 @@ public sealed unsafe partial class UpstreamRaceTests
         Platform.RequireLinuxX64();
         using var wrong = new UdpProbe();
         using var told = new Alternatives();
-        using RawH3Origin raced = At("raced");
+        (TcpProbe listens, RawH3Origin answers) = OnePort(() => new TcpProbe(), p => p.Port, on => At("raced", on));
+        using TcpProbe silent = listens;                            // (TCP is taken there, and never answered: where it is refused, HTTP/3 has 100 ms from then on, and a busy machine lets them pass)
+        using RawH3Origin raced = answers;
         string own = $"h3=\":{wrong.Port}\"", another = $"h3=\"other.example:{wrong.Port}\"";
         Func<string, (string, string)[]> says = target => Says(target is "/0" or "/4" ? own : another);
         using IDisposable other = protocol == "h3" ? At("other", fields: says) : Saying(protocol, says,

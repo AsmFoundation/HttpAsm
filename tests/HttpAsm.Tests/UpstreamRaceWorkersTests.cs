@@ -331,12 +331,12 @@ public sealed unsafe class UpstreamRaceWorkersTests
                 {
                     using var engine = new H2Engine(workers: 4);
                     Assert.Equal(4, Workers(engine, upstream, 20));
-                    Pause.AtLeast(500);                                             // every dial given up
+                    Pause.AtLeast(1_900);                                           // every dial given up
                     first = udp.Clients;
                     Pause.AtLeast(1_000);                                           // and the rest over
                     Assert.Equal(4, Workers(engine, upstream, 20));
                     second = udp.Clients;
-                }, o => o with { ConnectTimeoutMs = 400, QuicRestMs = 1_000 });
+                }, o => o with { ConnectTimeoutMs = 1_500, QuicRestMs = 1_000 });    // (TCP's handshakes have to be done within the first, on a busy machine too)
                 if (second == first + 1)
                 {
                     return;

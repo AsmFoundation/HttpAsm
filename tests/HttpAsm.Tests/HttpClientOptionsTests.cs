@@ -251,13 +251,13 @@ public sealed class HttpClientOptionsTests
         }
 
         listener.Listen();
-        var serve = Task.Run(() =>
+        var serve = OwnThread.Run(() =>
         {
             using var socket = listener.Accept();
             RawUpstream.ReadHead(socket);
             socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nback"u8.ToArray());
             RawUpstream.WaitForClose(socket);
-        }, TestContext.Current.CancellationToken);
+        });
         Assert.Equal("back", await client.GetStringAsync($"http://127.0.0.1:{port}/", TestContext.Current.CancellationToken));
         client.Dispose();
         await serve.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);

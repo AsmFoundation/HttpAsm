@@ -507,7 +507,7 @@ public sealed unsafe partial class UpstreamH3Tests
             if (stream)
             {
                 Assert.Equal((2, 0), call.Read(100));
-                Until(() => origin.Peers()[peer - 1].Ended(0), "the whole request");
+                Until(() => origin.Peers()[peer - 1].Ended(0), "the whole request", 60);    // (every loss halves the client's window: it goes a few packets for each round trip of a busy machine)
                 origin.Do(p => p.Write(0, H3Peer.Data("rly"u8.ToArray())), peer);
                 Assert.Equal(1, call.ReadToEnd(100));
             }
@@ -516,7 +516,7 @@ public sealed unsafe partial class UpstreamH3Tests
                 Assert.Equal(1, call.ReadToEnd(100));                           // its own content still went: streamed, then
             }
 
-            Until(() => origin.Peers()[peer - 1].Ended(0), "the whole request");
+            Until(() => origin.Peers()[peer - 1].Ended(0), "the whole request", 60);
             byte[] received = origin.Peers()[peer - 1].Request(0).Body;
             Assert.Equal(UpstreamH2Tests.Digest(body), UpstreamH2Tests.Digest(received));
         });
@@ -544,7 +544,7 @@ public sealed unsafe partial class UpstreamH3Tests
             H2Call kept = engine.Send(upstream, "POST", "/kept", body);
             kept.Wait();
             Assert.Equal((0, "early"), (kept.Error, kept.BodyText));
-            Until(() => origin.Peers()[0].Ended(4), "the kept request");
+            Until(() => origin.Peers()[0].Ended(4), "the kept request", 60);
             Assert.Equal(UpstreamH2Tests.Digest(body), UpstreamH2Tests.Digest(origin.Peers()[0].Request(4).Body));
             H2Call cut = engine.Send(upstream, "POST", "/cut", new byte[7_000_000], borrowed: true);
             cut.Wait();

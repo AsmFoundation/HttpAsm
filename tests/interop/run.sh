@@ -295,7 +295,10 @@ serve_pid=""; serve_port=""
 # start pass the 5 s this waited before, and its case ran gnutls-cli against port 0 with nothing
 # to show why (the same commit had passed on its CI branch).
 start_serve() {
-  "$work/serve" --port 0 "$@" > "$work/serve.out" 2>&1 &
+  # The file is emptied here, not by the background job's own ">": that job may begin behind this shell's first look, which then
+  # reads the last server's line, and a port on which nobody listens any more (CI, 2026-12-27: four cases "Connection refused").
+  : > "$work/serve.out"
+  "$work/serve" --port 0 "$@" >> "$work/serve.out" 2>&1 &
   serve_pid=$!
   local i
   for i in $(seq 1 400); do grep -q listening "$work/serve.out" && break; sleep 0.05; done
@@ -2131,8 +2134,9 @@ aioquic_serve() {
       || { skip "$peer" "aioquic $aioquic_version could not be installed (python3 -m venv, pip)"; return 1; }
   fi
   aioquic_port="$(free_port)"
+  : > "$out"                                # (before the job begins: start_serve says why)
   "$venv/bin/python" "$here/tests/interop/h3serve.py" 127.0.0.1 "$aioquic_port" "$pki/rsa.crt" "$pki/rsa.key" "$@" \
-    > "$out" 2>&1 &
+    >> "$out" 2>&1 &
   peer_pid=$!
   for i in $(seq 1 200); do grep -q "^ready " "$out" && return 0; sleep 0.05; done
   result "$peer: h3serve.py started" 1 "$(head -c 300 "$out" | tr '\n' ' ')"
@@ -2971,7 +2975,8 @@ dotnet_h3_ready() {
 lossy_pid=""; lossy_port=""
 lossy_start() {
   local i
-  python3 "$here/tests/interop/lossy.py" "$@" > "$work/lossy.out" 2>&1 &
+  : > "$work/lossy.out"                     # (before the job begins: start_serve says why)
+  python3 "$here/tests/interop/lossy.py" "$@" >> "$work/lossy.out" 2>&1 &
   lossy_pid=$!
   for i in $(seq 1 200); do grep -q "^ready " "$work/lossy.out" && break; sleep 0.05; done
   lossy_port="$(sed -n 's/^ready //p' "$work/lossy.out")"
@@ -3020,7 +3025,8 @@ peer_dotnet_h3() {
   # Kestrel
   local port
   port="$(free_port)"
-  "${dotnet_h3[@]}" server "$port" "$pki/rsa.crt" "$pki/rsa.key" > "$work/dotnet_h3.out" 2>&1 &
+  : > "$work/dotnet_h3.out"                 # (before the job begins: start_serve says why)
+  "${dotnet_h3[@]}" server "$port" "$pki/rsa.crt" "$pki/rsa.key" >> "$work/dotnet_h3.out" 2>&1 &
   peer_pid=$!
   for i in $(seq 1 400); do grep -q "^ready " "$work/dotnet_h3.out" && break; sleep 0.05; done
   if ! grep -q "^ready " "$work/dotnet_h3.out"; then

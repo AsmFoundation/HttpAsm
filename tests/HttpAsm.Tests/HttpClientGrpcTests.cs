@@ -303,7 +303,7 @@ public sealed class HttpClientGrpcTests
     public async Task GivesUpAtItsDeadline(string way, bool ours)
     {
         await using Channel channel = await Channel.OpenAsync(way, ours);
-        using AsyncServerStreamingCall<byte[]> call = channel.Invoker.AsyncServerStreamingCall(Calls.Wait, null, Options(deadline: TimeSpan.FromMilliseconds(700)), []);
+        using AsyncServerStreamingCall<byte[]> call = channel.Invoker.AsyncServerStreamingCall(Calls.Wait, null, Options(deadline: TimeSpan.FromSeconds(3)), []);     // (the first answer has to come within it, on a busy machine too)
         Assert.True(await call.ResponseStream.MoveNext(Ends));
         RpcException late = await Assert.ThrowsAsync<RpcException>(() => call.ResponseStream.MoveNext(Ends));
         Assert.Equal(StatusCode.DeadlineExceeded, late.StatusCode);

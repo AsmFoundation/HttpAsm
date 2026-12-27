@@ -716,7 +716,7 @@ public sealed class Http2FrameTests
     public void SaysGoAwayBeforeClosingIdle()
     {
         Platform.RequireLinuxX64();
-        using var server = NewServer(idleMs: 300);
+        using var server = NewServer(idleMs: 1500);                 // (between its two requests this thread may be compiled for longer than 300 ms: as the first test of its process, on a busy machine, it was in 16 of 36)
         using var c = new H2Connection(server.Port);
 
         c.SendRequest(1);
@@ -1889,7 +1889,7 @@ public sealed class Http2FrameTests
     public void CancelsAnswersStuckOnTheirWindows()
     {
         Platform.RequireLinuxX64();
-        using var server = NewServer(idleMs: 300);
+        using var server = NewServer(idleMs: 1000);                 // (a busy machine holds this thread up for longer than 300 ms, and then the whole connection was idle)
         using var c = new H2Connection(server.Port);
         c.SendRequest(1, path: "/big");
         c.SendRequest(3, path: "/big");
@@ -1917,7 +1917,7 @@ public sealed class Http2FrameTests
 
         Assert.Equal([1, 3], reset.Order());
         Assert.True(answered > 0);
-        Assert.InRange(clock.ElapsedMilliseconds, 250, 3000);
+        Assert.InRange(clock.ElapsedMilliseconds, 950, 6000);
     }
 
     /// <summary>

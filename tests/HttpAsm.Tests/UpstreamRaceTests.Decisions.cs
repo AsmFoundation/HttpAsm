@@ -136,9 +136,9 @@ public sealed unsafe partial class UpstreamRaceTests
                 H2Call first = engine.Send(upstream, "GET", "/a");
                 Pause.AtLeast(30);
                 int dialled = tcp.Connections;
-                if (clock.ElapsedMilliseconds < 200)
+                if (clock.ElapsedMilliseconds < 100)
                 {
-                    Assert.Equal(1, dialled);                               // QUIC's dial, TCP's joining in 250 ms at the most
+                    Assert.Equal(1, dialled);                               // QUIC's dial, TCP's joining 250 ms behind the beginning of the turn that took the request, which a busy machine draws out
                 }
 
                 released.Set();

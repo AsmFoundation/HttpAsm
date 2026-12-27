@@ -77,8 +77,10 @@ cpu_ticks() {
 run() {
   local mode="$1" extra=() log="$work/serve.log" before after start end octets ns mbs
   [ "$mode" = xdp ] && extra=(--xdp "$dev" --xdp-copy on)
+  # (Emptied here, not by the background job's own ">", which may come behind the first look: that would read the last server's port.)
+  : > "$log"
   ip netns exec "$srv" taskset -c "$server_cpus" "$bin/serve" --cert "$work/cert.pem" --key "$work/key.pem" --h3 on \
-    --port 0 --bind 10.99.9.1 --workers "$workers" "${extra[@]}" > "$log" 2>&1 &
+    --port 0 --bind 10.99.9.1 --workers "$workers" "${extra[@]}" >> "$log" 2>&1 &
   server_pid=$!
   local tries=50
   while ! grep -q "listening on" "$log"; do

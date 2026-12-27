@@ -206,7 +206,9 @@ running() {
 # case leaves a process behind).
 start_server() {
   local log="$1"; shift
-  ip netns exec "$srv" "$bin/serve" --cert "$work/cert.pem" --key "$work/key.pem" --h3 on --port 0 "$@" > "$log" 2>&1 &
+  # (Emptied here, not by the background job's own ">", which may come behind the first look: that would read an earlier server's line.)
+  : > "$log"
+  ip netns exec "$srv" "$bin/serve" --cert "$work/cert.pem" --key "$work/key.pem" --h3 on --port 0 "$@" >> "$log" 2>&1 &
   server_pid=$!
   local tries=50
   while [ $tries -gt 0 ]; do

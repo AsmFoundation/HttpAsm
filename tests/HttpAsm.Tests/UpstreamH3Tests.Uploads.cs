@@ -1006,6 +1006,18 @@ public sealed unsafe partial class UpstreamH3Tests
     public void OutlastsAPortThatIsNobodysForAMoment(bool gone)
     {
         Platform.RequireLinuxX64();
+        for (int left = 10; !OutlastsAPort(gone, last: left == 1); left--)
+        {
+        }
+    }
+
+    /// <summary>One round of <see cref="OutlastsAPortThatIsNobodysForAMoment"/>: an upload whose server's port is away while the rest of the content comes.</summary>
+    /// <param name="gone">Away once, for several probes; false: again and again, for some milliseconds.</param>
+    /// <param name="last">The round has to show it. False: one in which a busy machine kept the port away for longer than the client has to outlast may be made again.</param>
+    /// <returns>False: such a round. Two of QUIC's probes in a row met nobody (the library's UH3_REFUSED_FOR, 20 ms between them), and the client gave its server up, as it should.</returns>
+    /// <exception cref="Xunit.Sdk.XunitException">The server never had the whole content though its port was away for a moment alone, or had it otherwise than over the one connection.</exception>
+    private static bool OutlastsAPort(bool gone, bool last)
+    {
         byte[] body = UpstreamH2Tests.Pattern(200_000);
         using RawH3Origin origin = Tight((_, _) => { }, 16_384);
         using var port = new VanishingPort(origin.Port);
@@ -1051,11 +1063,17 @@ public sealed unsafe partial class UpstreamH3Tests
             Assert.Equal(gone, stops is not null);
             Assert.True(stops?.Join(10_000) ?? true, "the stop never ended");
             port.AssertNoFailure();
+            if (!gone && !last && !server.Ended(0) && port.LongestMs >= 20)
+            {
+                return false;
+            }
+
             Assert.True(port.Gaps >= (gone ? 1 : 3), $"the port was nobody's {port.Gaps} times: nothing was tried");
             Assert.True(server.Ended(0), $"the server never had the whole request ({server.Raw(0).Length} octets of it) though its port was away for {port.LongestMs} ms at the most: {origin.Describe()}");
             Assert.Equal(UpstreamH2Tests.Digest(body), UpstreamH2Tests.Digest(server.Request(0).Body));
             Assert.Single(origin.Peers());
             origin.AssertNoFailure();
+            return true;
         }
         finally
         {

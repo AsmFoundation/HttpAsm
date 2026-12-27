@@ -35,16 +35,27 @@ public sealed unsafe class UpstreamH2PingTests
     {
         Platform.RequireLinuxX64();
         var pings = new ConcurrentQueue<(long Quiet, H2Frame Frame)>();
+        int early = 0;
+        var asked = new Stopwatch();
         using var origin = new RawH2Origin((peer, _) =>
         {
             peer.Handshake();
             int s = peer.Next().Stream;
             var quiet = Stopwatch.StartNew();                       // before the last octets go: the client's silence begins later, however long this thread then waits for a CPU
             peer.SendHeaders(s, false, (":status", "200"));
-            for (int i = 0; i < 2; i++)
+            bool late = asked.ElapsedMilliseconds >= 180;           // (a busy machine: the client may have asked already whether anybody is there, before it had these)
+            while (pings.Count < 2)
             {
                 H2Frame ping = peer.ExpectFrame(H2Peer.Ping);
-                pings.Enqueue((quiet.ElapsedMilliseconds, ping));
+                if (late && early == 0 && pings.IsEmpty && quiet.ElapsedMilliseconds < 180)
+                {
+                    early = 1;
+                }
+                else
+                {
+                    pings.Enqueue((quiet.ElapsedMilliseconds, ping));
+                }
+
                 quiet.Restart();
                 peer.SendFrame(H2Peer.Ping, H2Peer.Ack, 0, ping.Payload);
             }
@@ -56,12 +67,13 @@ public sealed unsafe class UpstreamH2PingTests
         nint upstream = Upstream(origin.Port, o => o with { PingDelayMs = 200 });
         try
         {
+            asked.Start();
             H2Call call = engine.Send(upstream, "GET", "/slow");
             call.Wait();
             Assert.Equal((0, 200, "pong"), (call.Error, call.Status, call.BodyText));
             origin.AssertNoFailures();
             Assert.Equal(2, pings.Count);
-            long count = 0;
+            long count = early;
             foreach ((long quiet, H2Frame frame) in pings)
             {
                 Assert.Equal((0, 0, 8), (frame.Flags, frame.Stream, frame.Payload.Length));
@@ -105,11 +117,15 @@ public sealed unsafe class UpstreamH2PingTests
         nint upstream = Upstream(origin.Port, o => o with { PingDelayMs = 100, PingTimeoutMs = 1_500 });
         try
         {
+            long asked = clock.ElapsedMilliseconds;
             H2Call call = engine.Send(upstream, "GET", "/unanswered");
             call.Wait();
             Assert.Equal(Etimedout, call.Error);
             Assert.True(ended.Wait(10_000, TestContext.Current.CancellationToken), "the connection was kept");
-            Assert.InRange(Volatile.Read(ref closed) - Volatile.Read(ref pinged), 1_400, 2_900);
+
+            // (At the least from the request on, the delay and the ping's time: a busy origin reads the ping late. At the most from there: the second end of the ping's time would come 3 s behind it.)
+            Assert.InRange(Volatile.Read(ref closed) - asked, 1_590, long.MaxValue);
+            Assert.InRange(Volatile.Read(ref closed) - Volatile.Read(ref pinged), 0, 2_900);
             Assert.Equal(1, origin.Connections);
             origin.AssertNoFailures();
         }
@@ -264,7 +280,7 @@ public sealed unsafe class UpstreamH2PingTests
             peer.WaitForClose();
         });
         using var engine = new H2Engine();
-        nint upstream = Upstream(origin.Port, o => o with { PingDelayMs = 100, PingTimeoutMs = 300 });
+        nint upstream = Upstream(origin.Port, o => o with { PingDelayMs = 500, PingTimeoutMs = 1_500 });  // (the origin has as long for each answer over its second connection, which 400 ms were not on a busy machine)
         try
         {
             H2Call first = engine.Send(upstream, "GET", "/first");
@@ -388,8 +404,9 @@ public sealed unsafe class UpstreamH2PingTests
     public void AwaitsAPingThatWentAfterTheLastStreamEnded()
     {
         Platform.RequireLinuxX64();
-        long waited = -1;
+        long waited = -1, asked = -1;
         var ended = new ManualResetEventSlim();
+        var clock = Stopwatch.StartNew();
         using var origin = new RawH2Origin((peer, index) =>
         {
             peer.Handshake();
@@ -397,10 +414,9 @@ public sealed unsafe class UpstreamH2PingTests
             if (index == 1)
             {
                 peer.ExpectFrame(H2Peer.Ping);                      // sent while the stream waited: never answered
-                var clock = Stopwatch.StartNew();
                 peer.Respond(request.Stream, 200, "answered"u8.ToArray());
                 peer.WaitForClose();
-                Volatile.Write(ref waited, clock.ElapsedMilliseconds);
+                Volatile.Write(ref waited, clock.ElapsedMilliseconds - Volatile.Read(ref asked));
                 ended.Set();
                 return;
             }
@@ -412,11 +428,12 @@ public sealed unsafe class UpstreamH2PingTests
         nint upstream = Upstream(origin.Port, o => o with { KeepaliveMs = 30_000, PingDelayMs = 100, PingTimeoutMs = 400 });
         try
         {
+            Volatile.Write(ref asked, clock.ElapsedMilliseconds);
             H2Call first = engine.Send(upstream, "GET", "/first");
             first.Wait();
             Assert.Equal("answered", first.BodyText);
             Assert.True(ended.Wait(10_000, TestContext.Current.CancellationToken), "the connection was kept");
-            Assert.InRange(Volatile.Read(ref waited), 300, 5_000);
+            Assert.InRange(Volatile.Read(ref waited), 490, 5_000);  // from the request on, the delay and the ACK's time: a busy origin reads the ping late
             H2Call second = engine.Send(upstream, "GET", "/second");
             second.Wait();
             Assert.Equal("second", second.BodyText);

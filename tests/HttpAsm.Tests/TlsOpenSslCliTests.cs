@@ -212,8 +212,15 @@ public sealed class TlsOpenSslCliTests
                 Assert.True(records.Wait(TimeSpan.FromSeconds(20)), $"no record after line {i}");
             }
 
-            p.StandardInput.Write(lines[i]);
-            p.StandardInput.Flush();
+            try
+            {
+                p.StandardInput.Write(lines[i]);
+                p.StandardInput.Flush();
+            }
+            catch (IOException)
+            {
+                break;                                                      // (it is gone already, refused before it read a line: why, the server or its own words tell below)
+            }
         }
 
         if (!p.WaitForExit(60000))

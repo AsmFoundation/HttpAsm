@@ -280,7 +280,7 @@ public sealed partial class H3ServerTests
                     break;
             }
         }, workers: 1, edit: quic.Options());
-        Task answering = Task.Run(() =>
+        Task answering = OwnThread.Run(() =>
         {
             foreach (Exchange x in later.GetConsumingEnumerable())
             {
@@ -293,7 +293,7 @@ public sealed partial class H3ServerTests
                     Assert.Equal(0, x.Respond(201, "later", ("x-thread", "other")));
                 }
             }
-        }, TestContext.Current.CancellationToken);
+        });
         using (var client = new H3Client(server.Port))
         {
             Assert.True(client.Connect());

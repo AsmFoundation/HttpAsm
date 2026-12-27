@@ -748,7 +748,7 @@ public sealed class ClientTests
             Visit(["timeout=4", null, "", null], 1_800, goesOn: true));
 
         // One request for each answer's Keep-Alive ("": none), and a last one after a pause; null: a pause between two answers.
-        static Task Visit(string?[] said, int pauseMs, bool goesOn) => Task.Run(() =>
+        static Task Visit(string?[] said, int pauseMs, bool goesOn) => OwnThread.Run(() =>
         {
             string[] answers = [.. said.OfType<string>().Append("").Select((word, i) => $"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n{(word.Length == 0 ? "" : $"Keep-Alive: {word}\r\n")}\r\n{i}")];
             using var server = new CannedServer(answers, close: true);
@@ -773,7 +773,7 @@ public sealed class ClientTests
 
             ClientResult last = client.Send("GET", "/");
             Assert.Equal(goesOn ? (0, $"{answered}") : (-107, ""), (last.Result, last.Text));
-        }, TestContext.Current.CancellationToken);
+        });
     }
 
     /// <summary>

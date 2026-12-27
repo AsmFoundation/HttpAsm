@@ -3665,7 +3665,7 @@ public sealed unsafe class UpstreamH2Tests
 
     /// <summary>
     /// (C3a step 3) Each stream's response window is its own: one the server stalls fails alone, -ETIMEDOUT once its
-    /// window (400 ms) passed - its RST_STREAM CANCEL seen by the origin - while another stream on the same connection,
+    /// window (1.5 s) passed - its RST_STREAM CANCEL seen by the origin - while another stream on the same connection,
     /// whose frames come every 100 ms, goes on to its end; the connection stays (one dial).
     /// </summary>
     [Fact]
@@ -3686,9 +3686,9 @@ public sealed unsafe class UpstreamH2Tests
             H2Request first = peer.Next(), second = peer.Next();
             int moving = first.Pseudo(":path") == "/moving" ? first.Stream : second.Stream;
             peer.SendHeaders(moving, false, (":status", "200"));
-            for (int i = 0; i < 12; i++)
+            for (int i = 0; i < 28; i++)
             {
-                Pause.AtLeast(100);                                 // 1.2 s of progress, 100 ms apart
+                Pause.AtLeast(100);                                 // 2.8 s of progress, 100 ms apart, or what a busy machine makes of that: 400 ms were not enough there
                 peer.SendData(moving, "x"u8, false);
             }
 
@@ -3696,7 +3696,7 @@ public sealed unsafe class UpstreamH2Tests
             peer.WaitForClose();
         });
         using var engine = new H2Engine();
-        nint upstream = Upstream(origin.Port, o => o with { ResponseTimeoutMs = 400 });
+        nint upstream = Upstream(origin.Port, o => o with { ResponseTimeoutMs = 1_500 });
         try
         {
             var clock = Stopwatch.StartNew();
@@ -3705,10 +3705,10 @@ public sealed unsafe class UpstreamH2Tests
             stalled.Wait();
             long stalledAt = clock.ElapsedMilliseconds;
             Assert.Equal(Etimedout, stalled.Error);
-            Assert.InRange(stalledAt, 350, 1100);                   // its own window, not the moving stream's
+            Assert.InRange(stalledAt, 1_450, 4_000);                // its own window, not the moving stream's, which would end it at 4.3 s
             moving.Wait();
             Assert.Equal(0, moving.Error);
-            Assert.Equal("xxxxxxxxxxxx", moving.BodyText);
+            Assert.Equal(new string('x', 28), moving.BodyText);
             Assert.Equal(1, origin.Connections);
             Assert.True(SpinWait.SpinUntil(() => resets.Any(r => r.Code == H2Peer.Cancel), 5_000), "no RST_STREAM CANCEL came");
             origin.AssertNoFailures();
@@ -3775,9 +3775,9 @@ public sealed unsafe class UpstreamH2Tests
 
     /// <summary>
     /// (C3a step 3) A request waiting for a stream - the server allows one at a time, and the one open keeps moving - waits
-    /// no longer than its response window (400 ms) from its queueing: it fails -ETIMEDOUT, never sent, while the open
+    /// no longer than its response window (1.5 s) from its queueing: it fails -ETIMEDOUT, never sent, while the open
     /// stream goes on to its end. A second request queued 150 ms behind it keeps its own window: still running when the
-    /// first's ends (the expiry stops at it), it fails at its own end, 400 ms from its own queueing, never sent either.
+    /// first's ends (the expiry stops at it), it fails at its own end, 1.5 s from its own queueing, never sent either.
     /// </summary>
     [Fact]
     public void TimesOutARequestWaitingForAStream()
@@ -3791,9 +3791,9 @@ public sealed unsafe class UpstreamH2Tests
             peer.Respond(peer.Next().Stream, 200, "warm"u8.ToArray());   // the client learns the limit
             int s = peer.Next().Stream;
             peer.SendHeaders(s, false, (":status", "200"));
-            for (int i = 0; i < 10; i++)
+            for (int i = 0; i < 25; i++)
             {
-                Pause.AtLeast(100);                                 // 1 s, moving
+                Pause.AtLeast(100);                                 // 2.5 s, moving, or what a busy machine makes of that: a window of 400 ms was over between two of them there
                 peer.SendData(s, "y"u8, false);
             }
 
@@ -3803,7 +3803,7 @@ public sealed unsafe class UpstreamH2Tests
             peer.WaitForClose();
         });
         using var engine = new H2Engine();
-        nint upstream = Upstream(origin.Port, o => o with { ResponseTimeoutMs = 400 });
+        nint upstream = Upstream(origin.Port, o => o with { ResponseTimeoutMs = 1_500 });
         try
         {
             H2Call warm = engine.Send(upstream, "GET", "/warm");
@@ -3817,13 +3817,13 @@ public sealed unsafe class UpstreamH2Tests
             H2Call later = engine.Send(upstream, "GET", "/later");
             queued.Wait();
             Assert.Equal(Etimedout, queued.Error);
-            Assert.InRange(clock.ElapsedMilliseconds, 350, 1100);
+            Assert.InRange(clock.ElapsedMilliseconds, 1_450, 3_900);
             later.Wait();
             Assert.Equal(Etimedout, later.Error);
-            Assert.InRange(laterClock.ElapsedMilliseconds, 350, 1100);   // its own window, not the first's
+            Assert.InRange(laterClock.ElapsedMilliseconds, 1_450, 3_900);    // its own window, not the first's
             open.Wait();
             Assert.Equal(0, open.Error);
-            Assert.Equal("yyyyyyyyyy", open.BodyText);
+            Assert.Equal(new string('y', 25), open.BodyText);
             Assert.True(checkedQueue.Wait(10_000, TestContext.Current.CancellationToken), "the origin never checked");
             Assert.False(sentAnyway, "a queued request was sent after its window ended");
             origin.AssertNoFailures();
@@ -4387,6 +4387,7 @@ public sealed unsafe class UpstreamH2Tests
             peer.Handshake();
             H2Request warm = peer.Next();
             peer.Respond(warm.Stream, 200, "warm"u8.ToArray());
+            peer.AwaitAcknowledgment();                             // (the handshake's SETTINGS': read for the next ones', it let the large request go before the client knew of these, once on CI)
             peer.SendSettings((1, 0), (2, 0), (5, 20000), (6, 50_000), (0x55, 7));
             H2Frame ack = peer.ExpectFrame(H2Peer.Settings);
             Assert.Equal(H2Peer.Ack, ack.Flags);
@@ -5549,6 +5550,7 @@ public sealed unsafe class UpstreamH2Tests
             peer.Handshake();
             H2Request warm = peer.Next();
             peer.Respond(warm.Stream, 200, "warm"u8.ToArray());
+            peer.AwaitAcknowledgment();                             // (the handshake's: the next one is that of these)
             peer.SendSettings((3, 0));
             Assert.Equal(H2Peer.Ack, peer.ExpectFrame(H2Peer.Settings).Flags);
             ready.Set();
@@ -5722,6 +5724,7 @@ public sealed unsafe class UpstreamH2Tests
             peer.Respond(request.Stream, 200, Encoding.ASCII.GetBytes($"{index} {request.Pseudo(":path")}"));
             if (index == 1)
             {
+                peer.AwaitAcknowledgment();                         // (the handshake's: the next one is that of these)
                 peer.SendSettings((3, 0));
                 Assert.Equal(H2Peer.Ack, peer.ExpectFrame(H2Peer.Settings).Flags);
                 closed.Set();

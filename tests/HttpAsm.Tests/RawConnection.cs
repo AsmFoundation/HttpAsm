@@ -100,9 +100,11 @@ internal sealed class RawConnection : IDisposable
     /// <param name="total">The octets wanted.</param>
     /// <param name="piece">The most one read takes.</param>
     /// <param name="pauseMs">The pause after each read.</param>
+    /// <param name="came">Called behind each read with the number of octets so far: for a test that asks how fast
+    /// this machine let it read (null: nobody asks).</param>
     /// <returns>Every octet read, in order: fewer than <paramref name="total"/> when the
     /// connection ended first.</returns>
-    public byte[] ReadSlowly(int total, int piece, int pauseMs)
+    public byte[] ReadSlowly(int total, int piece, int pauseMs, Action<long>? came = null)
     {
         var all = new MemoryStream(Math.Min(total, 1 << 20));       // total may be "to the end": int.MaxValue
         all.Write(buffer, start, end - start);
@@ -126,6 +128,7 @@ internal sealed class RawConnection : IDisposable
             }
 
             all.Write(chunk, 0, n);
+            came?.Invoke(all.Length);
             Pause.AtLeast(pauseMs);
         }
 

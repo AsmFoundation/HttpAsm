@@ -503,7 +503,7 @@ public sealed partial class H3ServerTests
                     break;
             }
         }, workers: 1, edit: quic.Options());
-        Task answering = Task.Run(() =>
+        Task answering = OwnThread.Run(() =>
         {
             foreach (Exchange x in later.GetConsumingEnumerable())
             {
@@ -513,7 +513,7 @@ public sealed partial class H3ServerTests
                 codes.Enqueue(x.Respond(200, "", ("bad name", "v")));
                 codes.Enqueue(x.Respond(201, "later"));
             }
-        }, TestContext.Current.CancellationToken);
+        });
         using (var client = new H3Client(server.Port))
         {
             Assert.True(client.Connect());
@@ -580,13 +580,13 @@ public sealed partial class H3ServerTests
             codes.Enqueue(x.Respond(200, "big", ("x-big", big)));
             codes.Enqueue(x.Respond(200, "small"));
         }, workers: 1, limits: new H1Limits { MaxHead = 2048 }, edit: quic.Options());
-        Task answering = Task.Run(() =>
+        Task answering = OwnThread.Run(() =>
         {
             foreach (Exchange x in later.GetConsumingEnumerable())
             {
                 codes.Enqueue(x.Respond(200, "big", ("x-big", big)));   // posted: the worker finds it too large
             }
-        }, TestContext.Current.CancellationToken);
+        });
         using (var client = new H3Client(server.Port))
         {
             Assert.True(client.Connect((H3.MaxFieldSectionSize, 250)));

@@ -437,9 +437,11 @@ internal sealed unsafe class RawH3Origin : IDisposable
     {
         // The newest of that address. A new client's socket may draw the port of one whose connection is over - once in some
         // 28,000 dials, the ephemeral ports' number -: its Initial begins a connection of its own, where the old one would drop
-        // it and the dial time out.
+        // it and the dial time out. While the old connection is closing yet, for three probe timeouts behind its close, its own
+        // client may send an Initial again: only one that names itself otherwise is another client.
         H3Peer? peer = peers.LastOrDefault(p => p.Client.Equals(from));
-        bool reused = peer?.Connection.State >= QuicApi.StateDraining && datagram.Length >= 1200 && (datagram[0] & 0xC0) == 0xC0;
+        bool reused = datagram.Length >= 1200 && (datagram[0] & 0xC0) == 0xC0 && (peer?.Connection.State >= QuicApi.StateDraining
+            || (peer?.Connection.State == QuicApi.StateClosing && !SourceId(datagram).SequenceEqual(SourceId(peer.First))));
         if (peer is not null && !reused)
         {
             peer.Connection.Receive(datagram, Now);
@@ -464,6 +466,15 @@ internal sealed unsafe class RawH3Origin : IDisposable
         {
             Assert.Equal(0, accepted.Close(error, application: false));
         }
+    }
+
+    /// <summary>The connection ID that the sender of a long header gave itself (RFC 9000 17.2): the same in every Initial of one client.</summary>
+    /// <param name="datagram">A datagram that begins with a long header, 1,200 octets at the least: whatever lengths it names lie within it.</param>
+    /// <returns>The ID; empty for a client that has none.</returns>
+    private static ReadOnlySpan<byte> SourceId(ReadOnlySpan<byte> datagram)
+    {
+        int at = 6 + datagram[5];                                   // (behind the first octet, the version, and the destination's ID)
+        return datagram.Slice(at + 1, datagram[at]);
     }
 
     /// <summary>A connection's SETTINGS before its handshake ends, when they are asked for so (<see cref="TellsEarly"/>): with the datagram that
@@ -611,13 +622,22 @@ internal sealed class H3Peer : IDisposable
         }
     }
 
-    /// <summary>A whole answer: its head, a DATA frame when it has content, the FIN.</summary>
+    /// <summary>A whole answer: its head, a DATA frame when it has content, the FIN. One to a request that its client took back
+    /// goes nowhere: where this thread had no turn for a while, the STOP_SENDING is here as soon as the request is. (So it is behind
+    /// a race that TCP won: the client takes back what had gone in QUIC's early data too, and says so along with its next request.)</summary>
     /// <param name="stream">The stream.</param>
     /// <param name="content">The content (empty: no DATA frame).</param>
     /// <param name="status">The status.</param>
     /// <param name="fields">More fields.</param>
-    public void Answer(ulong stream, byte[] content, int status = 200, params (string Name, string Value)[] fields) =>
-        Write(stream, [.. Head(stream, [(":status", $"{status}"), .. fields]), .. content.Length > 0 ? Data(content) : []]);
+    /// <exception cref="InvalidOperationException">The connection refused it for another reason.</exception>
+    public void Answer(ulong stream, byte[] content, int status = 200, params (string Name, string Value)[] fields)
+    {
+        int answered = Connection.Write(stream, [.. Head(stream, [(":status", $"{status}"), .. fields]), .. content.Length > 0 ? Data(content) : []], fin: true);
+        if (answered != 0 && !Connection.Events.Exists(e => e.Kind == QuicApi.EventStopSending && e.A == stream))
+        {
+            throw new InvalidOperationException($"httpasm_quic_stream_write({stream}): {answered}");
+        }
+    }
 
     /// <summary>Opens a unidirectional stream of the origin's and writes octets on it.</summary>
     /// <param name="content">The octets (its type first, as the test wants it).</param>

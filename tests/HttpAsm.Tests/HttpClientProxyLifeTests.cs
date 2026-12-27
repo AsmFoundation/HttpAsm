@@ -295,23 +295,8 @@ public sealed class HttpClientProxyLifeTests
             return await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
         }
 
-        static ulong Heap()
-        {
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            return Native.HeapInUse();
-        }
-
         await Round(100);
         int sockets = Sockets();
-        long[] grown = new long[5];
-        for (int i = 0; i < grown.Length; i++)
-        {
-            ulong before = Heap();
-            await Round(100);
-            grown[i] = (long)Heap() - (long)before;
-        }
-
         string due = scheme[0] switch
         {
             "carries a request over SOCKS" or "reads a request" => "ok",
@@ -322,11 +307,17 @@ public sealed class HttpClientProxyLifeTests
             "answered in no HTTP" => "HttpRequestException: InvalidResponse",
             _ => nameof(TaskCanceledException),                             // given up, out of time
         };
-        Assert.Equal([$"{due}: 600"], said.Select(entry => $"{entry.Key}: {entry.Value}"));
+        Assert.Equal([$"{due}: 100"], said.Select(entry => $"{entry.Key}: {entry.Value}"));
+        // (The smallest piece of the C library's memory has 32 octets: kept by each dial, a hundred of them are twice this, in every round. A thread that .NET's pool starts because the machine is busy takes 8 to 12 KB of it for as long as it lives, in
+        // the one round where it begins. Of five rounds four had such a one on CI, 2026-12-27, when three processes ran beside each other there: so the middle one of the last seven is judged now, of thirty at the most.)
+        await HeapRounds.AssertNoGrowthAsync(1_600, async () =>
+        {
+            await Round(100);
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        });
+        Assert.Equal([due], said.Keys);
         Assert.Empty(guard?.Violations ?? []);
-        // (The smallest piece of the C library's memory has 32 octets: kept by each dial, a hundred of them are twice this, in every round. A thread that .NET's pool starts because the machine is busy takes 8 to 12 KB of it for as long as it lives, but
-        // in the one round where it begins.)
-        Assert.True(grown.Order().ElementAt(1) < 1_600, $"the heap grew by {string.Join(", ", grown)} octets in rounds of 100 dials");
         long end = Environment.TickCount64 + 10_000;
         int left;
         while ((left = Sockets()) > sockets && Environment.TickCount64 < end)
@@ -334,7 +325,7 @@ public sealed class HttpClientProxyLifeTests
             await Task.Delay(20, ct);
         }
 
-        Assert.True(left <= sockets, $"{left} sockets after 500 dials more, {sockets} after the first hundred");
+        Assert.True(left <= sockets, $"{left} sockets after {said.Values.Sum() - 100} dials more, {sockets} after the first hundred");
     }
 
     /// <summary>

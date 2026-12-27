@@ -763,19 +763,25 @@ public sealed unsafe partial class UpstreamH3Tests
             using var engine = new H2Engine();
             First(origin, engine, upstream);
             origin.Origin.Deaf = true;
+            var clock = Stopwatch.StartNew();
             H2Call get = engine.Send(upstream, "GET", "/get"), post = engine.Send(upstream, "POST", "/post", "content"u8.ToArray());
-            Pause.AtLeast(500);
-            Assert.Equal(failFast ? (DialError.Of(-110), DialError.Of(-110)) : (int.MinValue, int.MinValue), (failFast ? get.Error : int.MinValue, failFast ? post.Error : int.MinValue));
+            if (failFast)
+            {
+                get.Wait();
+                post.Wait();
+                Assert.Equal((DialError.Of(-110), DialError.Of(-110)), (get.Error, post.Error));
+                Assert.InRange(clock.ElapsedMilliseconds, 950, 10_000);     // (with the dial, not once its 20 s for another try are over)
+                return;
+            }
+
+            Pause.AtLeast(1_300);                                   // (the dial's second is over)
             origin.Origin.Deaf = false;
             get.Wait();
             post.Wait();
-            if (!failFast)
-            {
-                Assert.Equal((0, "2 /get", 0, "2 /post"), (get.Error, get.BodyText, post.Error, post.BodyText));
-                Assert.False(Resumed(origin.Origin, 2));            // (the failed handshake took the sessions with it)
-                Assert.Equal(["1 GET /first", "2 GET /get", "2 POST /post"], origin.Requests());
-            }
-        }, o => Early(o) with { Flags = UpstreamAbi.EarlyData | (failFast ? UpstreamAbi.FailFast : 0), ConnectTimeoutMs = 300, FailDurationMs = 400, TryDurationMs = 5_000 });
+            Assert.Equal((0, "2 /get", 0, "2 /post"), (get.Error, get.BodyText, post.Error, post.BodyText));
+            Assert.False(Resumed(origin.Origin, 2));                // (the failed handshake took the sessions with it)
+            Assert.Equal(["1 GET /first", "2 GET /get", "2 POST /post"], origin.Requests());
+        }, o => Early(o) with { Flags = UpstreamAbi.EarlyData | (failFast ? UpstreamAbi.FailFast : 0), ConnectTimeoutMs = 1_000, FailDurationMs = 400, TryDurationMs = 20_000 });
     }
 
     /// <summary>
@@ -959,6 +965,7 @@ public sealed unsafe partial class UpstreamH3Tests
             {
                 if (request.Path == "/lost")
                 {
+                    Volatile.Write(ref held, 0);                            // (TCP goes on from here: before, it would have the request itself where a busy machine is slow with QUIC's handshake, and nothing would be lost)
                     peer.Connection.Close(0x0102, application: true);       // (H3_INTERNAL_ERROR, nothing answered: HTTP/3 rests)
                 }
 
@@ -971,7 +978,6 @@ public sealed unsafe partial class UpstreamH3Tests
             {
                 using var engine = new H2Engine();
                 First(udp, engine, upstream);
-                Volatile.Write(ref held, 0);
                 H2Call lost = engine.Send(upstream, "DELETE", "/lost");     // (not early, so that the connection opens: a failed handshake leaves no session)
                 lost.Wait();
                 Assert.Equal((0, "h2 /lost"), (lost.Error, lost.BodyText));

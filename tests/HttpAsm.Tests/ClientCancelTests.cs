@@ -239,7 +239,7 @@ public sealed class ClientCancelTests
         Assert.Equal(0, client.Open(server.Port, null, Patient));
         Assert.Equal((0, "ok"), Answer(client.Send("GET", "/")));
         Pause.AtLeast(200);                                                     // (so that the reset is there; where it is not yet, the same must hold)
-        Assert.Equal(0, await OnAThread(client.Cancel).WaitAsync(TimeSpan.FromMilliseconds(Prompt), TestContext.Current.CancellationToken));
+        Assert.Equal(0, await OwnThread.Run(client.Cancel).WaitAsync(TimeSpan.FromMilliseconds(Prompt), TestContext.Current.CancellationToken));
         Assert.Equal(Ecanceled, client.Send("GET", "/").Result);
     }
 
@@ -309,7 +309,7 @@ public sealed class ClientCancelTests
         }
 
         byte[] body = where == "room" ? new byte[64 << 20] : [];
-        Task<int> request = OnAThread(() => client.Send("PUT", "/", body).Result);
+        Task<int> request = OwnThread.Run(() => client.Send("PUT", "/", body).Result);
         Assert.True(there.Wait(10_000, TestContext.Current.CancellationToken), "the server has no connection");
         Pause.AtLeast(100);                                                     // (so that it waits; where it does not yet, the same must hold)
         Assert.False(request.IsCompleted, "the request ended by itself");
@@ -333,7 +333,7 @@ public sealed class ClientCancelTests
         using var mute = new RawUpstream((socket, _) => RawUpstream.WaitForClose(socket));
         using var config = new HttpsClientConfig(["http/1.1"]);
         using AsmClient client = AsmClient.Make();
-        Task<int> opening = OnAThread(() => client.Open(tls ? mute.Port : full.Port, tls ? config : null, Patient));
+        Task<int> opening = OwnThread.Run(() => client.Open(tls ? mute.Port : full.Port, tls ? config : null, Patient));
         Pause.AtLeast(200);
         Assert.False(opening.IsCompleted, "the opening ended by itself");
         CancelAndJoin(client, opening);
@@ -398,7 +398,7 @@ public sealed class ClientCancelTests
             }
         });
         using var stop = new CancellationTokenSource();
-        Task<int>[] others = [.. Enumerable.Range(0, 2).Select(_ => OnAThread(() =>
+        Task<int>[] others = [.. Enumerable.Range(0, 2).Select(_ => OwnThread.Run(() =>
         {
             int pairs = 0;
             using var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
@@ -424,7 +424,7 @@ public sealed class ClientCancelTests
         int refused = 0;
         var begin = new Barrier(Cancels + 1);
         var done = new Barrier(Cancels + 1);
-        Task<int>[] cancels = [.. Enumerable.Range(0, Cancels).Select(i => OnAThread(() =>
+        Task<int>[] cancels = [.. Enumerable.Range(0, Cancels).Select(i => OwnThread.Run(() =>
         {
             for (int round = 0; ; round++)
             {
@@ -476,11 +476,6 @@ public sealed class ClientCancelTests
     /// <param name="result">The call's outcome.</param>
     /// <returns>Both.</returns>
     private static (int Result, string Text) Answer(ClientResult result) => (result.Result, result.Text);
-
-    /// <summary>Runs a call that blocks on a thread of its own: the pool's are the servers'.</summary>
-    /// <param name="call">The call.</param>
-    /// <returns>Its end.</returns>
-    private static Task<int> OnAThread(Func<int> call) => Task.Factory.StartNew(call, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
     /// <summary>Cancels a client whose thread is in a call, and holds the call's end to it.</summary>
     /// <param name="client">The client.</param>

@@ -222,7 +222,7 @@ public sealed unsafe class UpstreamStreamTests
     /// <summary>
     /// A fill read (HTTPASM_UPSTREAM_READ_FILL) is answered only once its buffer is full: the octets that came with the
     /// head first, then the socket, read after read as the upstream sends - no answer while it is short, however long
-    /// (a window kept: the read waits past the response timeout's 300 ms) - then the next fill read takes the rest and
+    /// (a window kept: the read waits past the response timeout's 1.5 s) - then the next fill read takes the rest and
     /// the end (status 1) with fewer octets than its room.
     /// </summary>
     [Fact]
@@ -242,16 +242,16 @@ public sealed unsafe class UpstreamStreamTests
             return StreamOrigin.Next.Serve;
         });
         using var engine = new StreamEngine(workers: 1);
-        nint up = TestProxy.Upstream(origin.Port, o => o with { ResponseTimeoutMs = 300 });
+        nint up = TestProxy.Upstream(origin.Port, o => o with { ResponseTimeoutMs = 1_500 });
         try
         {
             var call = engine.Post(up, "/", pull: true);
             call.WaitHead();
             Assert.Equal(0, call.StartRead(100_000, fill: true));
-            Pause.AtLeast(200);
+            Pause.AtLeast(1_000);
             Assert.Empty(call.Calls);                                       // 1,000 of 100,000: not answered
             first.Open();
-            Pause.AtLeast(250);
+            Pause.AtLeast(1_000);
             Assert.Empty(call.Calls);                                       // 51,000: still not
             second.Open();
             Assert.Equal((100_000, 0), call.WaitRead());

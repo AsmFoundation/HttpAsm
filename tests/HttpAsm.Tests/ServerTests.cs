@@ -873,7 +873,7 @@ public sealed class ServerTests
     public void ClosesIdleConnections()
     {
         Platform.RequireLinuxX64();
-        using var server = new TestServer(x => x.Respond(200, "ok"), idleMs: 300);
+        using var server = new TestServer(x => x.Respond(200, "ok"), idleMs: 1000);
         using var idle = new RawConnection(server.Port);
         using var slow = new RawConnection(server.Port);
         using var busy = new RawConnection(server.Port);
@@ -884,13 +884,13 @@ public sealed class ServerTests
         {
             busy.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
             Assert.Equal("ok", busy.ReadResponse().Text);
-            Pause.AtLeast(150);
+            Pause.AtLeast(500);             // half the timeout: a busy machine may be late by as much
         }
 
         Assert.True(idle.ServerClosed());
         Assert.True(slow.ServerClosed());
-        Assert.InRange(clock.ElapsedMilliseconds, 250, 5000);
-        Assert.True(busy.QuietFor(50));     // 750 ms in, past the timeout, and still open
+        Assert.InRange(clock.ElapsedMilliseconds, 950, 10_000);
+        Assert.True(busy.QuietFor(50));     // 2.5 s in, past the timeout, and still open
     }
 
     /// <summary>
@@ -922,7 +922,10 @@ public sealed class ServerTests
     /// 6,222,039 of 8,388,608 octets came); 2 s and 16 MiB after CI's coverage run on main
     /// (50355655063, 2026-12-18: 7,895,416 of 8,388,608 came, in its first of six passes), where
     /// the instrumented library and the parallel suite on four CPUs slowed the reader past what
-    /// 700 ms allows for the burst gap above.
+    /// 700 ms allows for the burst gap above. 32 tests at a time on a loaded machine did the same to
+    /// 2 s (2026-12-27: 5,229,338 came). So the reader measures its own pace now: where it needed
+    /// more than those 2 s for 1.4 MB, the server was right to close, and it is read again. Where it
+    /// was fast enough and the answer is cut all the same, the server is at fault.
     /// </para>
     /// </remarks>
     [Fact]
@@ -932,49 +935,79 @@ public sealed class ServerTests
         Platform.RequireLinuxX64();
         byte[] big = RandomBytes(16 << 20);
         using var server = new TestServer(x => x.Respond(200, big), idleMs: 2000);
-        using var c = new RawConnection(server.Port, receiveBuffer: 65536);
-        c.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
-        var clock = Stopwatch.StartNew();
+        for (int attempt = 1; ; attempt++)
+        {
+            using var c = new RawConnection(server.Port, receiveBuffer: 65536);
+            c.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+            var clock = Stopwatch.StartNew();
+            var pace = new List<(long At, long Octets)> { (0, 0) };
 
-        byte[] got = c.ReadSlowly(int.MaxValue, 65536, 25);         // to the close, or the timeout
+            byte[] got = c.ReadSlowly(int.MaxValue, 65536, 25, octets => pace.Add((clock.ElapsedMilliseconds, octets)));    // to the close, or the timeout
 
-        int head = got.AsSpan().IndexOf("\r\n\r\n"u8) + 4;
-        Assert.True(head > 4, "no answer");
-        Assert.True(big.AsSpan().SequenceEqual(got.AsSpan(head)), $"{got.Length - head} of {big.Length} octets came");
-        // At least 256 reads of at most 64 KiB, each followed by 25 ms: three windows and more.
-        Assert.True(clock.ElapsedMilliseconds > 6000, $"{clock.ElapsedMilliseconds} ms: the read was not slow");
+            int head = got.AsSpan().IndexOf("\r\n\r\n"u8) + 4;
+            Assert.True(head > 4, "no answer");
+            long slowest = Slowest(pace, 1_400_000);
+            if (got.Length - head < big.Length && slowest >= 2000 && attempt < 8)
+            {
+                continue;                   // (this machine held the reader up, not the server the answer)
+            }
+
+            Assert.True(big.AsSpan().SequenceEqual(got.AsSpan(head)), $"{got.Length - head} of {big.Length} octets came, to a reader that needed {slowest} ms at the most for 1.4 MB");
+            // At least 256 reads of at most 64 KiB, each followed by 25 ms: three windows and more.
+            Assert.True(clock.ElapsedMilliseconds > 6000, $"{clock.ElapsedMilliseconds} ms: the read was not slow");
+            return;
+        }
+    }
+
+    /// <summary>The longest time that a reader needed for so many octets, wherever in its reading.</summary>
+    /// <param name="pace">When how many octets had come to it, in order, the beginning first.</param>
+    /// <param name="octets">How many.</param>
+    /// <returns>The time in the clock's unit; 0 when it never had so many.</returns>
+    private static long Slowest(List<(long At, long Octets)> pace, long octets)
+    {
+        long slowest = 0;
+        for (int from = 0, to = 0; to < pace.Count; to++)
+        {
+            for (; pace[to].Octets - pace[from].Octets >= octets; from++)
+            {
+                slowest = Math.Max(slowest, pace[to].At - pace[from].At);
+            }
+        }
+
+        return slowest;
     }
 
     /// <summary>
     /// A request body sent slowly is taken whole however long it takes, as long as it keeps
-    /// moving: 2 MiB in 32 KiB pieces every 25 ms takes about five times the 300 ms timeout,
+    /// moving: 2 MiB in 16 KiB pieces every 25 ms takes more than three times the 1 s timeout,
     /// and is answered. The head's deadline used to run on through the body, and closed the
-    /// connection in the middle of the upload.
+    /// connection in the middle of the upload. (The timeout was 300 ms until 2026-12-27: a busy
+    /// machine held the sender up for as long.)
     /// </summary>
     [Fact]
     [Requirement("RFC9112-9.5-4")]
     public void TakesBodiesLongerThanTheIdleTimeout()
     {
         Platform.RequireLinuxX64();
-        using var server = new TestServer(x => x.Respond(200, x.Body.Length.ToString(CultureInfo.InvariantCulture)), idleMs: 300, maxBody: 4 << 20);
+        using var server = new TestServer(x => x.Respond(200, x.Body.Length.ToString(CultureInfo.InvariantCulture)), idleMs: 1000, maxBody: 4 << 20);
         using var c = new RawConnection(server.Port);
-        byte[] piece = RandomBytes(32768);
+        byte[] piece = RandomBytes(16384);
         var clock = Stopwatch.StartNew();
 
         c.Send("POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 2097152\r\n\r\n");
-        for (int i = 0; i < 64; i++)
+        for (int i = 0; i < 128; i++)
         {
             Pause.AtLeast(25);
             c.Send(piece);
         }
 
         Assert.Equal("2097152", c.ReadResponse().Text);
-        Assert.True(clock.ElapsedMilliseconds > 900, $"{clock.ElapsedMilliseconds} ms: the upload was not slow");
+        Assert.True(clock.ElapsedMilliseconds > 3000, $"{clock.ElapsedMilliseconds} ms: the upload was not slow");
     }
 
     /// <summary>
     /// min_data_rate is the server's to choose. The upload the default rate keeps
-    /// (<see cref="TakesBodiesLongerThanTheIdleTimeout"/>: about 1.3 MB/s) is cut after its
+    /// (<see cref="TakesBodiesLongerThanTheIdleTimeout"/>: about 0.6 MB/s) is cut after its
     /// first window when the server asks for 10 MB/s.
     /// </summary>
     [Fact]

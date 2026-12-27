@@ -539,7 +539,7 @@ public sealed class HttpClientHostileTests : IDisposable
             Assert.Equal(1, early);                                         // (the second one came in early data, so the third one would)
         }
 
-        using RawH3Origin impostor = GivesTickets(others, origin.Port, (peer, request) => peer.Answer(request.Stream, "mine"u8.ToArray()));
+        using RawH3Origin impostor = OriginPorts.Again(origin.Port, port => GivesTickets(others, port, (peer, request) => peer.Answer(request.Stream, "mine"u8.ToArray())));
         Assert.Equal("HttpRequestException: SecureConnectionError", await ProxyCases.AskAsync(client, url, "3.0", HttpVersionPolicy.RequestVersionExact));
         List<H3Peer> met = impostor.Peers();
         Assert.NotEmpty(met);

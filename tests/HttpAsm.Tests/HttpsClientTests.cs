@@ -99,7 +99,7 @@ public sealed class HttpsClientTests
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         using var model = new TlsTestServer();
-        Task serving = Task.Run(() =>
+        Task serving = OwnThread.Run(() =>
         {
             using Socket socket = listener.AcceptSocket();
             socket.ReceiveTimeout = 10_000;
@@ -133,7 +133,7 @@ public sealed class HttpsClientTests
             {
                 // the client's end, a FIN or a reset
             }
-        }, TestContext.Current.CancellationToken);
+        });
         using (var settings = new HttpsClientConfig(Http11))
         using (AsmClient client = Connect(((IPEndPoint)listener.LocalEndpoint).Port, settings))
         {
@@ -160,7 +160,7 @@ public sealed class HttpsClientTests
         listener.Start();
         using var model = new TlsTestServer();
         using var full = new ManualResetEventSlim();
-        Task<int> serving = Task.Run(() =>
+        Task<int> serving = OwnThread.Run(() =>
         {
             using Socket socket = listener.AcceptSocket();
             socket.ReceiveTimeout = 10_000;
@@ -205,7 +205,7 @@ public sealed class HttpsClientTests
                     model.Take(HttpsTls12Tests.ReadRecord(socket));
                 }
             }
-        }, TestContext.Current.CancellationToken);
+        });
         using (var settings = new HttpsClientConfig(Http11))
         using (AsmClient client = Connect(((IPEndPoint)listener.LocalEndpoint).Port, settings))
         {
