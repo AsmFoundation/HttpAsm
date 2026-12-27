@@ -13,8 +13,12 @@
 ; read. A client that sends requests but never reads the responses cannot make the server
 ; buffer without bound.
 ;
+; Both buffers are the worker's (buffers.asm): the connection has an input while octets of a
+; message are in it and an output while octets wait to be sent, and between requests neither, so an idle
+; connection costs its record alone (struct conn), whatever it once carried.
+;
 ; A request's pointers (httpasm_request, the field records) point into the input buffer. When
-; the buffer must grow (a body larger than it), realloc may move it, and conn_rebase moves every
+; the buffer must grow (a body larger than it), the input moves into a larger one, and conn_rebase moves every
 ; such pointer by the same distance.
 ; =============================================================================
 default rel
@@ -545,7 +549,8 @@ ha_conn_reap:
 ; ha_conn_free: frees a closed connection's memory - with its TLS layer, whose secrets are wiped
 ; first (ha_tls_free) - and (M5's client, C3a) an HTTP/2 upstream connection's block (upx.h2: kept
 ; until here so a routine that closed the connection may still read it until the batch ends), its output wiped
-; where requests' credentials still stood in it (C5: uh2.secret).
+; where requests' credentials still stood in it (C5: uh2.secret). A server's connection gives its worker the buffers back
+; that it holds (closed in the middle of a message, or of an answer), rather than free them.
 ; In: rdi = conn. Keeps rbx, rbp, r12-r15.
 global ha_conn_free:function hidden (ha_conn_free.end - ha_conn_free)
 align 16
@@ -553,10 +558,19 @@ ha_conn_free:
     push    rbx
     mov     rbx, rdi
     call    ha_tls_free                     ; (nothing without one)
-    ; An upstream connection's input past HA_UP_MAP_THRESHOLD is a mapping (upstream.asm's
-    ; input_grow), which munmap frees; every other input is a heap block.
     test    dword [rbx + conn.flags], C_UPSTREAM
-    jz      .heap_input
+    jnz     .upstream
+    cmp     qword [rbx + conn.rcap], 0
+    je      .no_input
+    mov     rdi, rbx
+    call    ha_input_give
+.no_input:
+    mov     rdi, rbx
+    call    ha_output_give                  ; (nothing without one)
+    jmp     .record
+.upstream:
+    ; An upstream connection's input past HA_UP_MAP_THRESHOLD is a mapping (upstream.asm's
+    ; input_grow), which munmap frees; every other input of one is a heap block.
     mov     rdi, [rbx + UPX + upx.h2]       ; (C3a: 0 for HTTP/1.1's: free takes NULL)
     test    rdi, rdi
     jz      .free_block
@@ -590,6 +604,7 @@ ha_conn_free:
     call    free wrt ..plt
     mov     rdi, [rbx + conn.fields]
     call    free wrt ..plt
+.record:
     mov     rdi, rbx
     call    free wrt ..plt
     pop     rbx
@@ -602,6 +617,8 @@ ha_conn_free:
 ;   and returns 0; with nothing left to send it does the same work under both backends.
 ;   In: rdi = conn. Out: eax = 0 (still open), 1 (closed: a send failed, or the last answer
 ;   went out after the peer's end).
+;   When everything is sent, the output goes back to the worker (ha_output_give): what it grew to for
+;   one large answer is no longer this connection's.
 ;   When everything is sent after a closing response, the connection half-closes (FIN) and
 ;   reads and discards until the peer closes or the linger ends (RFC 9112 9.6: closing at once
 ;   could turn the unread request bytes into a reset that destroys the response in flight).
@@ -649,9 +666,8 @@ ha_conn_flush:
     xor     eax, eax
     jmp     .out
 .sent:
-    xor     eax, eax
-    mov     [rbx + conn.wlen], rax
-    mov     [rbx + conn.wsent], rax
+    mov     rdi, rbx
+    call    ha_output_give
     and     dword [rbx + conn.flags], ~C_WANT_WRITE
     test    dword [rbx + conn.flags], C_CLOSE_AFTER
     jz      .interest
@@ -693,9 +709,11 @@ ha_conn_flush:
 .end:
 
 ; -----------------------------------------------------------------------------
-; output_reserve: makes room for rsi more octets after the output's end.
-;   In: rdi = conn, rsi = octets. Out: eax = 0, or -ENOMEM. Sent octets at the front are
-;   dropped first; the buffer doubles (or more) only when that is not enough.
+; output_reserve: makes room for rsi more octets after the output's end; a server's connection without an output
+;   gets one here.
+;   In: rdi = conn, rsi = octets. Out: eax = 0, or -ENOMEM (the output is what it was). Sent octets at the front are
+;   dropped first; the buffer doubles (or more) only when that is not enough: a server's into a larger one of its
+;   worker's, which has the old one back at once.
 ;   Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
 ;   Also ha_output_reserve, for h2.asm. Any pointer into the output is stale afterwards (the
 ;   octets may move, or the buffer): callers reserve a whole frame first, then write it.
@@ -740,6 +758,26 @@ output_reserve:
     cmovb   r13, rax                        ; at least what is needed
     test    dword [rbx + conn.flags], C_UPSTREAM
     jnz     .upstream
+    mov     rdi, [rbx + conn.worker]
+    mov     rsi, r13
+    call    ha_buffer_take
+    test    rax, rax
+    jz      .no_memory
+    mov     r12, rax                        ; the larger one (the octets asked for were counted into r13),
+    mov     r13, rdx                        ; and all that it has
+    mov     rdx, [rbx + conn.wcap]
+    test    rdx, rdx
+    jz      .taken                          ; the first: nothing to move
+    mov     rdi, r12
+    mov     rsi, [rbx + conn.wbuf]
+    mov     rcx, [rbx + conn.wlen]          ; (.wsent is 0: what was sent left above)
+    rep     movsb
+    mov     rdi, [rbx + conn.worker]
+    mov     rsi, [rbx + conn.wbuf]
+    call    ha_buffer_give                  ; (rdx: its octets)
+.taken:
+    mov     rax, r12
+    jmp     .grown
 .plain:
     mov     rdi, [rbx + conn.wbuf]
     mov     rsi, r13
@@ -781,9 +819,10 @@ output_reserve:
     jmp     .grown
 
 ; -----------------------------------------------------------------------------
-; input_reserve: makes the input buffer hold at least rsi octets in all, moving the request's
-; pointers if realloc moved the buffer.
-;   In: rdi = conn, rsi = the capacity needed. Out: eax = 0, or -ENOMEM.
+; input_reserve: makes the input buffer hold at least rsi octets in all: what it holds moves into a larger one of the
+; worker's, and the request's pointers with it. Its fields' records stay where they are, in the connection's first buffer; one
+; that the input had grown into before goes back at once.
+;   In: rdi = conn (a server's, its input borrowed), rsi = the capacity needed. Out: eax = 0, or -ENOMEM (nothing moved).
 ;   Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
 ;   Also ha_input_reserve, for h2.asm (whose frames keep no pointer into the input: the
 ;   rebase finds nothing to move for an HTTP/2 connection, whose conn.state stays CS_HEAD).
@@ -799,23 +838,32 @@ input_reserve:
     mov     r12, rsi
     cmp     r12, [rbx + conn.rcap]
     jbe     .ok
-    mov     r13, [rbx + conn.rcap]
-    shl     r13, 1
-    cmp     r13, r12
-    cmovb   r13, r12
-    mov     rdi, [rbx + conn.rbuf]
-    mov     rsi, r13
-    call    realloc wrt ..plt
+    mov     rsi, [rbx + conn.rcap]
+    shl     rsi, 1
+    cmp     rsi, r12
+    cmovb   rsi, r12
+    mov     rdi, [rbx + conn.worker]
+    call    ha_buffer_take
     test    rax, rax
     jz      .no_memory
-    mov     rsi, rax
-    sub     rsi, [rbx + conn.rbuf]          ; how far the buffer moved
-    mov     [rbx + conn.rbuf], rax
-    mov     [rbx + conn.rcap], r13
-    test    rsi, rsi
-    jz      .ok
+    mov     r12, rax                        ; the larger one,
+    mov     r13, rdx                        ; and all that it has
+    mov     rdi, rax
+    mov     rsi, [rbx + conn.rbuf]
+    mov     rcx, [rbx + conn.rlen]
+    rep     movsb
     mov     rdi, rbx
+    mov     rsi, r12
+    sub     rsi, [rbx + conn.rbuf]          ; how far the input moved
     call    conn_rebase
+    mov     rsi, [rbx + conn.rbuf]
+    mov     rdx, [rbx + conn.rcap]
+    mov     [rbx + conn.rbuf], r12
+    mov     [rbx + conn.rcap], r13
+    cmp     rdx, HA_BUFFER_INITIAL
+    je      .ok                             ; it lay behind the records, whose buffer the connection keeps
+    mov     rdi, [rbx + conn.worker]
+    call    ha_buffer_give
 .ok:
     xor     eax, eax
     jmp     .out
@@ -1147,6 +1195,8 @@ send_continue:
 ; plaintext all in, ends the input as a FIN does (C_PEER_DONE); a TLS failure sends its alert
 ; (the engine queued it) and closes after it, with a closing response's linger. So every caller
 ; - a read's completion, a send's, a deferred answer - moves the records too.
+; At the end the input goes back to the worker unless a message is still in it (ha_conn_rest): this is the one
+; place that every octet read passes through before the worker turns to something else.
 ;   In: rdi = conn (open: neither closed nor a zombie). Clobbers every caller-saved register.
 ;   Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -1207,10 +1257,11 @@ ha_conn_drive:
     mov     rdi, rbx
     call    ha_conn_flush                   ; the alert, then FIN and the linger (or the close)
 .out:
+    mov     rdi, rbx                        ; (closed by its flush or not: its memory is there until the reap)
     pop     r13
     pop     r12
     pop     rbx
-    ret
+    jmp     ha_conn_rest                    ; (a tail call: it keeps to this contract)
 .end:
 
 ; -----------------------------------------------------------------------------

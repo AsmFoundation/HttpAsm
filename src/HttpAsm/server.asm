@@ -10,7 +10,8 @@
 ; IPv4 on the options' address4, IPv6 (IPV6_V6ONLY) on address6, each family its own SO_REUSEPORT
 ; group on the one port (httpasm.h, HTTPASM_SERVER_IPV4's rule decides which). A worker sleeps
 ; until an event arrives or the earliest idle deadline is due; with no connection it waits without
-; a timeout at all. Nothing ticks.
+; a timeout at all. Nothing ticks, but for the last buffers of a worker that has nothing to do any more: it wakes
+; for them once a second until they are gone, twice at the most (buffers.asm).
 ;
 ; Waiting and I/O, per worker: through epoll by default (epoll_wait, then recv and send per
 ; ready connection), or through the worker's own io_uring when the options ask for it with
@@ -397,8 +398,15 @@ httpasm_server_create:
     mov     rax, rdx
     mov     [rbx + server.workers], rax
     mov     ecx, [rbx + server.worker_count]
+    ; What a buffer has past its class' size (buffers.asm): the records of as many fields as a head may have
+    mov     edx, [rbx + server.limits + httpasm_h1_limits.max_fields]
+    shl     rdx, 5                          ; (0, the default's, is covered by HA_BUFFER_EXTRA)
+    mov     esi, HA_BUFFER_EXTRA
+    cmp     rdx, rsi
+    cmovb   rdx, rsi
 .worker:
     mov     [rax + worker.server], rbx
+    mov     [rax + worker.buffer_extra], rdx
     mov     dword [rax + worker.epfd], -1
     mov     dword [rax + worker.listen_fd], -1
     mov     dword [rax + worker.listen6_fd], -1
@@ -951,7 +959,7 @@ detach_udp:
     ret
 
 ; -----------------------------------------------------------------------------
-; free_server: closes every worker's eventfd and frees the workers (their HTTP/2 scratch, ring
+; free_server: closes every worker's eventfd and frees the workers (the buffers they kept, their HTTP/2 scratch, ring
 ; delivery's lists and rings, and (M4 step 6b) their QUIC state) and the server. The server must
 ; not run, no completion may wait on a queue (drain_queues), and no thread may be in
 ; httpasm_ring_take.
@@ -999,6 +1007,10 @@ free_server:
     imul    rdi, r13, worker_size
     add     rdi, r12
     call    ha_qd_free
+    ; The buffers that zombies gave back after the worker's end (drain_queues); it gave up its own as it ended.
+    imul    rdi, r13, worker_size
+    add     rdi, r12
+    call    ha_buffers_free
 .next:
     inc     r13d
     jmp     .worker
@@ -2066,7 +2078,8 @@ arm_listener:
 ; -----------------------------------------------------------------------------
 ; accept_all: accepts every pending connection of one listener (a new connection per accept4 until
 ; EAGAIN). When accept4 runs out of descriptors or memory, the worker's listeners rest
-; (pause_accept). Each connection keeps its client's address (phase G: httpasm_exchange_peer, and
+; (pause_accept). A new connection has no buffers: it borrows them when it has something to read (buffers.asm), so one that
+; never says anything costs its record alone. Each connection keeps its client's address (phase G: httpasm_exchange_peer, and
 ; the options' tls_select before its handshake): accept4 writes it as part of the call, the kernel
 ; copying octets it holds anyway, so there is no getpeername later. (Phase G merged into M5's
 ; branch, 2026-12-12: M4's IPv6 listener gives a sockaddr_in6, so the room is 28 octets. Since
@@ -2136,28 +2149,6 @@ accept_all:
     mov     eax, [rsp + AA_ADDRESS + 4]     ; sockaddr_in: the address at 4, network order
     mov     [r14 + conn.peer + httpasm_address.address], eax
 .addressed:
-    mov     edi, HA_BUFFER_INITIAL
-    call    malloc wrt ..plt
-    mov     [r14 + conn.rbuf], rax
-    test    rax, rax
-    jz      .free_conn
-    mov     qword [r14 + conn.rcap], HA_BUFFER_INITIAL
-    mov     edi, HA_BUFFER_INITIAL
-    call    malloc wrt ..plt
-    mov     [r14 + conn.wbuf], rax
-    test    rax, rax
-    jz      .free_conn
-    mov     qword [r14 + conn.wcap], HA_BUFFER_INITIAL
-    mov     eax, [r12 + server.limits + httpasm_h1_limits.max_fields]
-    mov     ecx, HA_H1_DEFAULT_MAX_FIELDS
-    test    eax, eax
-    cmovz   eax, ecx
-    shl     eax, 5
-    mov     edi, eax
-    call    malloc wrt ..plt
-    mov     [r14 + conn.fields], rax
-    test    rax, rax
-    jz      .free_conn
     ; HTTPS: the connection's TLS layer (tls.asm). A configuration the engine refuses now (edited
     ; since create checked it) or no memory: the connection closes, nothing said.
     cmp     qword [r12 + server.tls], 0
@@ -2233,7 +2224,9 @@ accept_all:
 
 ; -----------------------------------------------------------------------------
 ; read_ready: a connection's socket is readable (or its peer half-closed). HTTPS (conn.tls): the
-; records land in tlsc.tin instead of the input, and ha_conn_drive takes them in (tls.asm).
+; records land in tlsc.tin instead of the input, and ha_conn_drive takes them in (tls.asm). What it reads into is borrowed
+; first (ha_read_borrow), and goes back at once where the socket had nothing after all. Without memory for that the
+; connection closes: left open, its socket would stay readable, and the worker would come back to it for good.
 ;   In: rdi = conn, esi = the epoll events. Keeps rbx, rbp, r12-r15 (r13 saved here). Clobbers
 ;   the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -2245,6 +2238,9 @@ read_ready:
     jnz     .drain
     test    dword [r13 + conn.flags], C_DEFERRED
     jnz     .deferred_event
+    call    ha_read_borrow                  ; (rdi: the connection)
+    test    eax, eax
+    jnz     .close
     mov     rax, [r13 + conn.tls]
     test    rax, rax
     jnz     .tls
@@ -2270,7 +2266,7 @@ read_ready:
     cmp     rax, -EINTR
     je      .read
     cmp     rax, -EAGAIN
-    je      .out
+    je      .nothing
     test    rax, rax
     jz      .eof
     js      .close
@@ -2296,7 +2292,7 @@ read_ready:
     cmp     rax, -EINTR
     je      .tls_again
     cmp     rax, -EAGAIN
-    je      .out
+    je      .nothing
     test    rax, rax
     jz      .eof
     js      .close
@@ -2329,6 +2325,9 @@ read_ready:
     ; that sends as fast as it is read had the worker for itself here until 2026-12-25, for as long as it liked - every other
     ; connection of that worker waited, and the linger's end too, which the worker looks at between its turns. (Under io_uring each
     ; of these reads is a turn of its own.)
+    call    ha_read_borrow                  ; (rdi: the connection)
+    test    eax, eax
+    jnz     .close
     push    r14                             ; (a register that a system call leaves alone; nothing is called with it here)
     mov     r14d, HA_LINGER_READS
 .drain_read:
@@ -2349,10 +2348,13 @@ read_ready:
 .drained:
     pop     r14
     cmp     rax, -EAGAIN
-    je      .out
+    je      .nothing
     test    rax, rax
-    jg      .out                            ; its reads are used up: the rest is the next turn's
-    jmp     .close                          ; the peer closed, or its connection broke
+    jle     .close                          ; the peer closed, or its connection broke
+.nothing:                                   ; (or its reads are used up: the rest is the next turn's)
+    mov     rdi, r13
+    call    ha_conn_rest
+    jmp     .out
 .deferred_event:
     ; Deferred: only EPOLLRDHUP was asked for. The peer finished sending, but may still read
     ; the answer (a half-close after the request): keep the connection, stop asking. Its FIN
@@ -2858,6 +2860,18 @@ worker_main:
 .take_pause:
     mov     rdx, rax
 .accepting:
+    ; The next look at the buffers it keeps (ha_buffers_trim), while it keeps any.
+    mov     rax, [rbx + worker.buffer_due]
+    test    rax, rax
+    jz      .buffers_looked
+    sub     rax, [rbx + worker.now_ms]
+    jns     .look_left
+    xor     eax, eax
+.look_left:
+    cmp     rax, rdx
+    jae     .buffers_looked                 ; (unsigned: none, -1, is later than any)
+    mov     rdx, rax
+.buffers_looked:
     ; (M4 step 6b) Resting UDP sockets' return (ha_udp_rest), as a resting listener's.
     mov     rax, [rbx + worker.quic]
     test    rax, rax
@@ -3312,6 +3326,15 @@ worker_main:
     ja      .quic_output_done
     call    udp_resume
 .quic_output_done:
+    ; The buffers that nobody needed since the last look go back to the allocator (buffers.asm).
+    mov     rax, [rbx + worker.buffer_due]
+    test    rax, rax
+    jz      .buffers_kept
+    cmp     rax, [rbx + worker.now_ms]
+    ja      .buffers_kept
+    mov     rdi, rbx
+    call    ha_buffers_trim
+.buffers_kept:
     ; A resting listener (pause_accept) whose pause is over is watched again; its backlog is
     ; reported by the next wait.
     mov     rax, [rbx + worker.accept_resume]
@@ -3395,6 +3418,8 @@ worker_main:
     call    ha_uring_close                  ; nothing under epoll
     mov     rdi, rbx
     call    ha_conn_reap
+    mov     rdi, rbx
+    call    ha_buffers_free                 ; the last connections' among them
     xor     eax, eax
     add     rsp, 8
     pop     r15
