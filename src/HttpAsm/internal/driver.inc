@@ -1705,7 +1705,7 @@ endstruc
 ; One worker's dealings with one upstream (pools.asm: found by its upstream, made on its first use,
 ; freed once it is empty, or with the worker): its idle connections, the requests waiting for one, the
 ; connections open per member. It holds one of the upstream's references. What it has of each member
-; (.idle, .open, .h2, .h1) is behind it in the same block.
+; (.idle, .h2, .open, .h1, .taking) is behind it in the same block.
 struc upool
     .next:              resq 1  ; the worker's list, both ways
     .prev:              resq 1
@@ -1734,11 +1734,14 @@ struc upool
                                 ; the protocol ALPN chooses. A connection leaves the list when it may
                                 ; take no new stream (GOAWAY, its lifetime, a stop, its close, a
                                 ; downgrade), so a request then goes to the next, or dials a new one;
-                                ; it counts in .open while it is open
+                                ; it counts in .open while it is open, and in .taking no longer
     .h1:                resq 1  ; (C3a step 4) uint32_t[member_count]: 1 once a TLS member's server chose
                                 ; HTTP/1.1 on this worker (the downgrade, uh2.asm): its requests go the
                                 ; HTTP/1.1 way from then, as .NET's pool stops trying HTTP/2 - until a
                                 ; connection of it chooses h2 again (ha_uh2_adopt clears it)
+    .taking:            resq 1  ; (C5) uint32_t[member_count]: of the open ones those that take requests, which is what
+                                ; max_connections holds for: all but the ones that left .h2's list and are open for the
+                                ; answers on them alone (uh2_leave_slot, uh2_counts)
     .pinned:            resq 1  ; (C5) its connections that wait for a request that names them (US_PINNED, chained as idle ones are,
                                 ; by upx.next_idle and .prev_idle): pinned.asm's. On no idle list, so no other request finds one
     ; (C5) What its worker tells those who post (idle.asm)
@@ -2089,6 +2092,9 @@ UH2F_READS_ON       equ 134217728 ; (C5) a content was on its way yet as its ans
                                 ; count of its kernel's says how far it is. So the connection closes in stages (uh2_parts), until a later request is answered
 UH2F_CONTENT        equ 67108864 ; (C5) a stream may be open whose content is not all sent: uh2_pump goes through them once a turn. Without it there is none, however
                                 ; many are open
+UH2B_AWAY           equ 28
+UH2F_AWAY           equ 1 << UH2B_AWAY ; (C5) it left its member's list, and with it the count of those that take requests (upool.taking), until it
+                                ; closes or goes on otherwise (uh2_counts)
 UH2F_GONE           equ 33554432 ; (C5) HTTP/3: the server is gone: its port refused what was sent, and again a probe later, and nothing was heard since
                                 ; (uh3_refused). The rest of a content waits for it no longer (uh2_lingers); a request still does, for its own window
 
@@ -2573,6 +2579,7 @@ extern ha_race_gather       ; (rdi = conn): (C4d) it speaks in streams: they go 
 extern ha_uh2_dial          ; (rdi = pool, esi = member) -> as ha_up_open: a TCP connection with its block, on no list
 extern ha_uh2_link          ; (rdi = conn): onto its member's list, last (but before one UH2F_LATE)
 extern ha_uh2_leave         ; (rdi = conn): off it
+extern ha_uh2_counts        ; (C5) (rdi = conn): one of those that take requests again, by upool.taking
 extern ha_uh2_enqueue       ; (rdi = block, rsi = usend): it waits there, its window from now; clobbers rax, rcx
 extern ha_uh2_attach        ; (rdi = pool, rsi = conn, rdx = usend) -> eax 0: it waits there, started when it can be
 ; (M5's client, C4c) altsvc.asm's entries: what is known of a raced member's HTTP/3, under its lock

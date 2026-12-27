@@ -1557,10 +1557,10 @@ public sealed unsafe class UpstreamH2Tests
 
     /// <summary>
     /// (C4d) A connection past its lifetime takes no request more, one that waits on another connection among them: when its last stream
-    /// ends it closes, and what waited gets a new one in the room it leaves.
+    /// ends it closes. (C5) Nor does it hold a place until then. Of the two that the member may have, the first is past its lifetime with an answer on it and the second has its one stream taken: the next request has a third at once,
+    /// and the one behind that waits, past the end of the first, for a stream of the others.
     /// </summary>
-    /// <remarks>Where the second is past its lifetime too, by a machine that was late, nothing takes requests there any more, and the third has a connection at once
-    /// (<see cref="WaitsForNoAnswerOfAConnectionThatTakesNoMore"/>): such a round says nothing and is made again.</remarks>
+    /// <remarks>Where the second is past its lifetime too, by a machine that was late, it holds no place either: such a round says nothing and is made again. (Until 2026-12-27 the third request waited for the first one's end.)</remarks>
     [Fact]
     public void ClosesWhatIsPastItsLifetimeThoughOthersWait()
     {
@@ -1581,15 +1581,20 @@ public sealed unsafe class UpstreamH2Tests
                 H2Call two = engine.Send(upstream, "GET", "/held/2");
                 Assert.Equal(2, held.Arrived("/held/2"));
                 Pause.AtLeast(250);                                 // (the first past it, the second not)
-                H2Call three = engine.Send(upstream, "GET", "/3");
-                Pause.AtLeast(50);
-                int answered = three.Status;
-                bool late = young.ElapsedMilliseconds >= Lifetime && attempt < 10;
-                Assert.True(late || answered == -1, $"/3 was answered with {answered} while both connections were full");
+                H2Call three = engine.Send(upstream, "GET", "/held/3");
+                Assert.Equal((3, -1), (held.Arrived("/held/3"), one.Status));      // (what holds an answer lets go after ten seconds)
+                H2Call four = engine.Send(upstream, "GET", "/4");
                 held.Release("/held/1");
                 one.Wait();
+                Pause.AtLeast(50);
+                int answered = four.Status;
+                held.Release("/held/3");
                 three.Wait();
-                Assert.Equal((0, "1 /held/1", 0, "3 /3"), (one.Error, one.BodyText, three.Error, three.BodyText));
+                four.Wait();
+                bool late = young.ElapsedMilliseconds >= Lifetime && attempt < 10;
+                Assert.Equal((0, "1 /held/1", 0, "3 /held/3", 0), (one.Error, one.BodyText, three.Error, three.BodyText, four.Error));
+                Assert.True(late || (answered, four.BodyText, origin.Connections) == (-1, "3 /4", 3),
+                    $"/4 was answered with {answered} while both connections were full, then with {four.BodyText}, over {origin.Connections} connections");
                 Assert.Equal(-1, two.Status);
                 held.Release("/held/2");
                 two.Wait();
@@ -1650,8 +1655,58 @@ public sealed unsafe class UpstreamH2Tests
     }
 
     /// <summary>
+    /// (C5) Such a connection holds no place among several either: of the two that the member may have, the first was sent away with an answer on it and the second has its one stream taken, and the next request has a third at once. The one behind
+    /// that waits: two take requests.
+    /// </summary>
+    [Fact]
+    public void CountsNoConnectionThatWasSentAwayAmongSeveral()
+    {
+        Platform.RequireLinuxX64();
+        using var held = new Holds();
+        using var origin = new RawH2Origin((peer, index) =>
+        {
+            if (index == 1)
+            {
+                ServeSentAway(peer, index, held, sentAway: true);
+            }
+            else
+            {
+                ServeHeld(peer, index, held, _ => true);
+            }
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, o => o with { Flags = o.Flags | UpstreamAbi.MultipleHttp2Connections, MaxConnections = 2 });
+        try
+        {
+            H2Call one = engine.Send(upstream, "GET", "/held");
+            Assert.Equal(1, held.Arrived("/held"));
+            H2Call two = engine.Send(upstream, "GET", "/held/2");
+            Assert.Equal(2, held.Arrived("/held/2"));
+            H2Call three = engine.Send(upstream, "GET", "/held/3");
+            Assert.Equal((3, -1, -1), (held.Arrived("/held/3"), one.Status, two.Status));
+            H2Call four = engine.Send(upstream, "GET", "/4");
+            Pause.AtLeast(400);
+            Assert.Equal((-1, 3), (four.Status, origin.Connections));
+            held.Release("/held/3");
+            held.Release("/held/2");
+            held.Release("/held");
+            H2Call[] all = [one, two, three, four];
+            Assert.All(all, call => call.Wait());
+            Assert.Equal(("1 /held", "2 /held/2", "3 /held/3"), (one.BodyText, two.BodyText, three.BodyText));
+            Assert.Contains(four.BodyText, new[] { "2 /4", "3 /4" });
+            Assert.Equal(3, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
     /// (C5) So does each of several members that take turns, whichever its place: two have their one connection sent away with an answer on it, and each has another for its share of the requests that follow. (One alone would carry them all until
-    /// the other's answer ended.) The first of the three speaks HTTP/1.1, whose connection takes the next request behind its answer: it has no other, and its turns go to the member behind it.
+    /// the other's answer ended.) The first of the three speaks HTTP/1.1, whose connection takes the next request behind its answer: it has no other, and its turns go to the member behind it. And once more, for a connection that closed is off its
+    /// own member's count, and no other's.
     /// </summary>
     [Fact]
     public void GivesEveryMemberAConnectionThatTakesRequests()
@@ -1661,10 +1716,10 @@ public sealed unsafe class UpstreamH2Tests
         int came = 0;
         using var plain = new RawUpstream((socket, _) =>
         {
-            while (RawUpstream.TryReadHead(socket, out string _, out List<byte> _))
+            while (RawUpstream.TryReadHead(socket, out string head, out List<byte> _))
             {
                 Interlocked.Increment(ref came);
-                held.Hold("/held", 1);
+                held.Hold(head.Split(' ', 3)[1], 1);
                 socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nplain"u8);
             }
         });
@@ -1681,21 +1736,26 @@ public sealed unsafe class UpstreamH2Tests
         Assert.Equal(0, error);
         try
         {
-            H2Call[] last = [engine.Send(upstream, "GET", "/held"), engine.Send(upstream, "GET", "/held"), engine.Send(upstream, "GET", "/held")];
-            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref came) == 3, 10_000), "the three requests never came");
-            string[] answers = [.. Enumerable.Range(0, 6).Select(_ =>
+            for (int round = 1; round <= 2; round++)
             {
-                H2Call call = engine.Send(upstream, "GET", "/");
-                call.Wait();
-                Assert.Equal(0, call.Error);
-                return call.BodyText;
-            })];
-            Assert.Equal(["a2 /", "a2 /", "a2 /", "a2 /", "b2 /", "b2 /"], answers.Order(StringComparer.Ordinal));
-            Assert.All(last, call => Assert.Equal(-1, call.Status));
-            held.Release("/held");
-            Assert.All(last, call => call.Wait());
-            Assert.Equal(["a1 /held", "b1 /held", "plain"], last.Select(call => call.BodyText).Order(StringComparer.Ordinal));
-            Assert.Equal((1, 2, 2), (plain.Connections, first.Connections, second.Connections));
+                string path = $"/held/{round}", a = $"a{round + 1} /", b = $"b{round + 1} /";
+                H2Call[] last = [engine.Send(upstream, "GET", path), engine.Send(upstream, "GET", path), engine.Send(upstream, "GET", path)];
+                Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref came) == 3 * round, 10_000), "the three requests never came");
+                string[] answers = [.. Enumerable.Range(0, 6).Select(_ =>
+                {
+                    H2Call call = engine.Send(upstream, "GET", "/");
+                    call.Wait();
+                    Assert.Equal(0, call.Error);
+                    return call.BodyText;
+                })];
+                Assert.Equal([a, a, a, a, b, b], answers.Order(StringComparer.Ordinal));
+                Assert.All(last, call => Assert.Equal(-1, call.Status));
+                held.Release(path);
+                Assert.All(last, call => call.Wait());
+                Assert.Equal([$"a{round} {path}", $"b{round} {path}", "plain"], last.Select(call => call.BodyText).Order(StringComparer.Ordinal));
+            }
+
+            Assert.Equal((1, 3, 3), (plain.Connections, first.Connections, second.Connections));
             first.AssertNoFailures();
             second.AssertNoFailures();
         }
@@ -1705,7 +1765,7 @@ public sealed unsafe class UpstreamH2Tests
         }
     }
 
-    /// <summary>(C5) Serves a connection whose request for "/held" is answered when the test says so, and which may be sent away with it: each answer is the connection's number and the target.</summary>
+    /// <summary>(C5) Serves a connection whose request for "/held..." is answered when the test says so, and which may be sent away with it: each answer is the connection's number and the target.</summary>
     /// <param name="peer">The connection.</param>
     /// <param name="index">Its number.</param>
     /// <param name="held">What holds the answer.</param>
@@ -1716,7 +1776,7 @@ public sealed unsafe class UpstreamH2Tests
         ServeSentAway(peer, index, held, sentAway, "", ref came);
     }
 
-    /// <summary>(C5) The same for a server of a name, which counts the requests for "/held" that came.</summary>
+    /// <summary>(C5) The same for a server of a name, which counts the requests for "/held..." that came.</summary>
     /// <param name="peer">The connection.</param>
     /// <param name="index">Its number.</param>
     /// <param name="held">What holds the answer.</param>
@@ -1729,7 +1789,7 @@ public sealed unsafe class UpstreamH2Tests
         while (peer.ReadRequest() is { } request)
         {
             string path = request.Pseudo(":path")!;
-            if (path == "/held")
+            if (path.StartsWith("/held", StringComparison.Ordinal))
             {
                 if (sentAway)
                 {

@@ -665,8 +665,9 @@ race_front:
     mov     rax, [rdi + UPX + upx.h2]
     test    dword [rax + uh2.flags], UH2F_CLOSING
     jnz     .out
-    push    rdi                             ; one push: aligned for the call
+    push    rdi                             ; one push: aligned for the calls
     call    ha_uh2_leave
+    call    ha_uh2_counts                   ; (C5) it is back on it in a moment
     pop     rdi
     mov     rax, [rdi + UPX + upx.h2]
     mov     rcx, [rdi + UPX + upx.pool]

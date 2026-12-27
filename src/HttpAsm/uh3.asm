@@ -743,6 +743,8 @@ ha_uh3_dial:
     inc     qword [rax + worker.conn_count]
     mov     rcx, [r14 + upool.open]
     inc     dword [rcx + r15 * 4]           ; (r15d: the member, zero-extended)
+    mov     rcx, [r14 + upool.taking]
+    inc     dword [rcx + r15 * 4]
     mov     rcx, [rax + worker.now_ms]
     mov     [rbx + UPX + upx.born_ms], rcx  ; the lifetime counts from the dial
     mov     rdi, rbx

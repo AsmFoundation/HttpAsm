@@ -1150,8 +1150,10 @@ public sealed unsafe partial class UpstreamRaceTests
                 Assert.Equal("h2#1 /1", Get(engine, upstream, "/1").BodyText);
                 H2Call last = engine.Send(upstream, "GET", "/held");
                 Assert.Equal(1, held.Arrived("/held"));
+                var clock = Stopwatch.StartNew();
                 H2Call next = Get(engine, upstream, "/2");
                 Assert.Equal((0, "h2#2 /2", -1), (next.Error, next.BodyText, last.Status));
+                Assert.InRange(clock.ElapsedMilliseconds, 0, 5_000);            // (nor for the end of HTTP/3's dial, which has nine seconds)
                 held.Release("/held");
                 last.Wait();
                 Assert.Equal((0, "h2#1 /held", 2), (last.Error, last.BodyText, tcp.Connections));
