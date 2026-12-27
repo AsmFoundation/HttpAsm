@@ -308,12 +308,17 @@ ha_output_give:
 ;   whatever read for it or handled what it held (ha_conn_drive, and a read that brought nothing). A message that is not whole or not
 ;   answered yet lies in the input, so it stays with its request's pointers into it. The output goes back where its last octet left
 ;   (ha_conn_flush).
+;   Nothing goes back while io_uring's RECV for the connection is not accounted for (U_RECV): the octets are in the buffer since the submission, and
+;   only the completion says how many, so the connection looks as if nothing were in it. Who comes between the two is an upstream's
+;   answer that drives its client's connection in the middle of a batch (upstream.asm, drive_client); the completion's own drive ends here again.
 ;   In: rdi = conn (not an upstream's; closed or a zombie just as well: its descriptor's end changes nothing here). Clobbers every caller-saved
 ;   register. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_conn_rest:function hidden (ha_conn_rest.end - ha_conn_rest)
 align 16
 ha_conn_rest:
+    test    dword [rdi + conn.uflags], U_RECV
+    jnz     .out
     cmp     qword [rdi + conn.rlen], 0
     jne     .records
     cmp     qword [rdi + conn.rcap], 0
@@ -324,5 +329,6 @@ ha_conn_rest:
 .records:
     cmp     qword [rdi + conn.tls], 0
     jne     ha_tls_rest                     ; HTTPS: the records' as well (a tail call: it keeps to this contract)
+.out:
     ret
 .end:
