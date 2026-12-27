@@ -92,6 +92,15 @@ internal sealed class RawConnection : IDisposable
         LocalPort = ((IPEndPoint)socket.LocalEndPoint!).Port;
     }
 
+    /// <summary>(C5) From now on nothing goes from the server to this client or back, and neither
+    /// is told (<see cref="NetworkCable"/>, whose <see cref="NetworkCable.Require"/> the test asks first).</summary>
+    /// <exception cref="SocketException">The kernel refused it.</exception>
+    public void PullTheCable() => NetworkCable.Pull(socket);
+
+    /// <summary>(C5) The network is there again: what was lost comes when its sender repeats it next.</summary>
+    /// <exception cref="SocketException">It was there.</exception>
+    public void PlugItIn() => NetworkCable.Plug(socket);
+
     /// <summary>
     /// Reads like a slow client: at most <paramref name="piece"/> octets at a time, pausing
     /// after each, until <paramref name="total"/> octets have come, the server closed (or reset)

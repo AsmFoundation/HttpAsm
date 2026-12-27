@@ -7053,7 +7053,10 @@ ha_up_deadline:
 ; (upload_write's and up_write's .full), so the window began too soon for a server that takes it
 ; slowly. The kernel is asked how long ago that was (ha_conn_way), and the window runs from then.
 ; (Until 2026-12-27 an upload to a server that read 500,000 octets a second failed at a
-; response_timeout_ms of a second.) An answer's content is read as it comes, without lumps.
+; response_timeout_ms of a second.) So does the window of an answer that has begun: a server may send its
+; head at once, and the rest when it has read the request. But an answer that its caller gave up has the
+; time for that alone, and no more of it for a request that nobody wants an answer to
+; (httpasm_upstream_drain).
 ;   In: rdi = worker. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_up_expire:function hidden (ha_up_expire.end - ha_up_expire)
@@ -7134,8 +7137,9 @@ ha_up_expire:
     call    ha_tunnel_over                  ; (C5) the proxy's, or in the open tunnel the origin's
     jmp     .timers
 .window_over:
-    cmp     eax, US_HEAD
-    ja      .timed_out                      ; an answer's content that stood still (edx: UF_NONE)
+    mov     rax, [r12 + UPX + upx.send]
+    test    dword [rax + usend.stream], UST_DRAIN
+    jnz     .timed_out                      ; the drain's own window (edx: UF_NONE)
     mov     rdi, r12
     call    ha_conn_way                     ; ecx = how long ago the server let octets of the request through
     mov     rax, [r12 + UPX + upx.pool]

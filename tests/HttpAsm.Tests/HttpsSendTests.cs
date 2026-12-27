@@ -1287,8 +1287,15 @@ public sealed class HttpsSendMemoryTests
 /// <param name="below">The connection's stream.</param>
 /// <param name="begin">What the first read waits for; null: nothing.</param>
 /// <param name="most">The octets that one read gives at the most, after a little rest; 0: whatever it asks for, at once.</param>
-internal sealed class RecordTap(Stream below, ManualResetEventSlim? begin = null, int most = 0) : Stream
+/// <param name="perSecond">The octets a second that all reads together give at the most; 0: any. Of the reads that wait alone (<see cref="Read(Span{byte})"/>).</param>
+internal sealed class RecordTap(Stream below, ManualResetEventSlim? begin = null, int most = 0, int perSecond = 0) : Stream
 {
+    /// <summary>Since its first read at a pace, or null.</summary>
+    private Stopwatch? since;
+
+    /// <summary>The octets read at that pace.</summary>
+    private long paced;
+
     /// <summary>The records' lengths, as their headers have them.</summary>
     private readonly List<int> records = [];
 
@@ -1341,7 +1348,14 @@ internal sealed class RecordTap(Stream below, ManualResetEventSlim? begin = null
             buffer = buffer[..most];
         }
 
+        since ??= Stopwatch.StartNew();
+        while (perSecond > 0 && paced > since.ElapsedMilliseconds * perSecond / 1_000)
+        {
+            Thread.Sleep(5);                                                // (what it fell behind it makes up)
+        }
+
         int count = below.Read(buffer);
+        paced += count;
         Look(buffer[..count]);
         return count;
     }

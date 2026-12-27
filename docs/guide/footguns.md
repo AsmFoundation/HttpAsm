@@ -15,7 +15,7 @@
   takes a share of the connections or datagrams. A second HttpAsm server fails to start there with QUIC, and shares the
   port over TCP alone ([Ports](server.md#ports)).
 - **A short `idle_timeout_ms` cuts clients that read slowly, however steadily.** They are seen to read only when their
-  kernel says that there is room again, which takes a good part of their receive buffer
+  kernel says that there is room again, which may take nearly all of their receive buffer
   ([what moved](../architecture/engine/timers.md#what-moved)). The default of 60 seconds leaves them time; a second or two
   may not. Over HTTP/3 no client is judged yet ([HTTP/3](http3.md#footguns)).
 - **On Linux 6.14 to 7.2, io_uring's rings are charged to `RLIMIT_MEMLOCK`,** and a worker past it silently runs on

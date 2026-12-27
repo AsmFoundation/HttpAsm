@@ -3951,6 +3951,31 @@ internal static unsafe partial class Native
     [LibraryImport(Libc, EntryPoint = "getpeername", SetLastError = true)]
     internal static partial int PeerName(int fd, byte* address, ref int length);
 
+    /// <summary>int connect(int fd, const struct sockaddr *addr, socklen_t addrlen): a UDP socket that is connected already is connected anew.</summary>
+    /// <param name="fd">The socket.</param>
+    /// <param name="address">The address.</param>
+    /// <param name="length">Its octets.</param>
+    /// <returns>0, or -1 with errno set.</returns>
+    [LibraryImport(Libc, EntryPoint = "connect", SetLastError = true)]
+    internal static partial int ConnectSocket(int fd, byte* address, int length);
+
+    /// <summary>ssize_t send(int fd, const void *buf, size_t len, int flags).</summary>
+    /// <param name="fd">The socket, connected.</param>
+    /// <param name="octets">The octets.</param>
+    /// <param name="length">How many.</param>
+    /// <param name="flags">MSG_*.</param>
+    /// <returns>How many went, or -1 with errno set: a refusal that came before is told here too, and nothing goes then.</returns>
+    [LibraryImport(Libc, EntryPoint = "send", SetLastError = true)]
+    internal static partial nint SendSocket(int fd, byte* octets, nuint length, int flags);
+
+    /// <summary>int poll(struct pollfd *fds, nfds_t nfds, int timeout), of one descriptor.</summary>
+    /// <param name="record">A struct pollfd: the descriptor's 4 octets, the events waited for in the next 2, and room for those there are.</param>
+    /// <param name="count">1.</param>
+    /// <param name="milliseconds">The longest wait; 0: a look.</param>
+    /// <returns>1 where it has something, 0 at the wait's end, or -1 with errno set.</returns>
+    [LibraryImport(Libc, EntryPoint = "poll", SetLastError = true)]
+    internal static partial int PollOne(ref long record, nuint count, int milliseconds);
+
     /// <summary>struct mallinfo2 mallinfo2(void) (glibc 2.33) - (M4 step 6b) the C library's heap in use, every arena's
     /// (the server's workers allocate from arenas of their own): a test that bounds what a server keeps after it answered
     /// reads it before and after.</summary>

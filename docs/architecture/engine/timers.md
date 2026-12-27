@@ -42,9 +42,10 @@ Where the kernel does not say what was acknowledged, as in a gVisor sandbox, the
 An upstream's `response_timeout_ms` goes by the same two ([the upstream client](upstream.md#connections)).
 
 **Footgun:** a client whose program reads slowly is seen to read only when its kernel says that there is room again,
-which takes a good part of its receive buffer: on Linux a sixteenth, and a whole segment (64 KiB over loopback). One
-that needs longer than a window for so much is cut, however steady it is. The default window of 60 seconds leaves it
-time; one of a second or two may not.
+and that may take nearly all of its receive buffer. A packet's memory is free once its last octet was read, and over
+loopback packets have up to 64 KiB: of the 128 KiB that Linux gives a connection at first, 127,000 octets had to be
+read. One that needs longer than a window for so much is cut, however steady it is. The default window of 60 seconds
+leaves it time; one of a second or two may not.
 
 ## TCP's deadlines: an ordered list
 

@@ -47,6 +47,9 @@ internal sealed unsafe class AsmClient : IDisposable
     /// failed).</summary>
     private int calls;
 
+    /// <summary>(C5) Set as <see cref="Dispose"/> begins: a call that comes later is refused (<see cref="Enter"/>).</summary>
+    private volatile bool disposed;
+
     /// <summary>Connects to the loopback address of a family.</summary>
     /// <param name="port">The server's port.</param>
     /// <param name="timeoutMs">The connect and I/O timeout.</param>
@@ -67,6 +70,21 @@ internal sealed unsafe class AsmClient : IDisposable
     /// <param name="handle">The native client (not 0).</param>
     private AsmClient(nint handle) => client = handle;
 
+    /// <summary>(C5) A call enters the client: from here to its end <see cref="Dispose"/> waits for it, or it finds the client gone and is refused. A
+    /// test may have started it on the thread pool, where it waited until the test had failed and unwound: the library would have read through
+    /// NULL then, and the process with every other test in it was over (CI run 52104823098: the same test as at <see cref="calls"/>, whose send
+    /// had not begun after five seconds).</summary>
+    /// <exception cref="ObjectDisposedException">The client is freed, or is about to be.</exception>
+    private void Enter()
+    {
+        Interlocked.Increment(ref calls);           // (a full fence, as in Dispose: either this call sees that it is disposed, or Dispose sees the call)
+        if (disposed)
+        {
+            Interlocked.Decrement(ref calls);
+            throw new ObjectDisposedException(nameof(AsmClient));
+        }
+    }
+
     /// <summary>(M5's client, C5) httpasm_client_create: a client without a connection, for <see cref="Open"/>.</summary>
     /// <returns>The client.</returns>
     /// <exception cref="OutOfMemoryException">The library had no memory for one.</exception>
@@ -81,9 +99,10 @@ internal sealed unsafe class AsmClient : IDisposable
     /// <param name="config">The configuration of a TLS client (it must outlive the client), which asks for "localhost"; null: in the clear.</param>
     /// <param name="timeoutMs">The connect's and every I/O's timeout.</param>
     /// <returns>What the call reported.</returns>
+    /// <exception cref="ObjectDisposedException">The client is disposed.</exception>
     public int Open(int port, HttpsClientConfig? config = null, uint timeoutMs = 10000)
     {
-        Interlocked.Increment(ref calls);
+        Enter();
         try
         {
             var address = HttpAsmAddress.Loopback(port);
@@ -211,6 +230,7 @@ internal sealed unsafe class AsmClient : IDisposable
     /// <param name="flags">HTTPASM_REQUEST_CLOSE or _EXPECT_CONTINUE.</param>
     /// <param name="fields">The fields.</param>
     /// <returns>What the call reported.</returns>
+    /// <exception cref="ObjectDisposedException">The client is disposed.</exception>
     public ClientResult Send(string method, string target, string body = "", uint flags = 0, params (string, string)[] fields) =>
         Send(method, target, Encoding.UTF8.GetBytes(body), flags, fields);
 
@@ -221,6 +241,7 @@ internal sealed unsafe class AsmClient : IDisposable
     /// <param name="flags">HTTPASM_REQUEST_CLOSE or _EXPECT_CONTINUE.</param>
     /// <param name="fields">The fields.</param>
     /// <returns>What the call reported.</returns>
+    /// <exception cref="ObjectDisposedException">The client is disposed.</exception>
     public ClientResult Send(string method, string target, byte[] body, uint flags = 0, params (string, string)[] fields)
     {
         using var native = new NativeFields(fields);
@@ -244,7 +265,7 @@ internal sealed unsafe class AsmClient : IDisposable
             ClientResponse response;
             // (9d) Counted in until the answer is copied out: the response points into the client's buffers, which a
             // Dispose on another thread would free.
-            Interlocked.Increment(ref calls);
+            Enter();
             try
             {
                 int result = Native.ClientSend(client, &request, bp, (nuint)body.Length, &response);
@@ -284,6 +305,7 @@ internal sealed unsafe class AsmClient : IDisposable
     /// </summary>
     /// <param name="requests">Each request's method, target, flags and fields (every one with <see cref="Authority"/>).</param>
     /// <returns>The call's answer, and each request's result in order.</returns>
+    /// <exception cref="ObjectDisposedException">The client is disposed.</exception>
     public (int Result, ClientResult[] Responses) SendMany(IReadOnlyList<(string Method, string Target, uint Flags, (string, string)[] Fields)> requests)
     {
         var strings = new List<NativeOctets>();
@@ -292,7 +314,7 @@ internal sealed unsafe class AsmClient : IDisposable
         var responses = new ClientResponse[Math.Max(requests.Count, 1)];
         // (9d) Counted in for the whole call, the answers' copying included (they point into the client's buffers): a
         // Dispose on another thread waits for it.
-        Interlocked.Increment(ref calls);
+        Enter();
         try
         {
             NativeOctets Keep(string s)
@@ -384,10 +406,13 @@ internal sealed unsafe class AsmClient : IDisposable
     /// Closes the client - once no call is in it (<see cref="calls"/>): a test that failed while a send of its own was
     /// still waiting on another thread disposes the client as it unwinds, and that send ends by itself within its
     /// timeout_ms of silence. One still in after a minute never ends; the client is then left unfreed rather than freed
-    /// under the call, which would take the whole test process down with the failure unreported.
+    /// under the call, which would take the whole test process down with the failure unreported. (C5) No other one comes
+    /// in from here on (<see cref="Enter"/>).
     /// </summary>
     public void Dispose()
     {
+        disposed = true;
+        Interlocked.MemoryBarrier();
         long giveUp = Environment.TickCount64 + 60_000;
         while (Volatile.Read(ref calls) != 0)
         {
@@ -578,6 +603,24 @@ public sealed class ClientTests
         Platform.RequireLinuxX64();
         Assert.Equal(96, Unsafe.SizeOf<ClientResponse>());
         Assert.Equal((uint)Unsafe.SizeOf<ClientResponse>(), Native.StructSize(9));
+    }
+
+    /// <summary>
+    /// (C5) A call of the tests' own client that comes behind its disposal is refused with ObjectDisposedException, whichever it is: it never
+    /// reaches the library, which reads through the pointer that it is given.
+    /// </summary>
+    [Fact]
+    public void RefusesACallOnceDisposed()
+    {
+        Platform.RequireLinuxX64();
+        using var server = new TestServer(x => x.Respond(200, "ok"));
+        var client = new AsmClient(server.Port);
+        Assert.Equal("ok", client.Send("GET", "/").Text);
+        client.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => client.Send("GET", "/"));
+        Assert.Throws<ObjectDisposedException>(() => client.SendMany([("GET", "/", 0, [])]));
+        Assert.Throws<ObjectDisposedException>(() => client.Open(server.Port));
+        client.Dispose();                                                   // (a second time: nothing)
     }
 
     /// <summary>

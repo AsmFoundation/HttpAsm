@@ -595,7 +595,7 @@ public sealed class H3ClientEdgesTests
         using HttpsClientConfig config = H3ClientTests.ClientConfig();
         using AsmClient client = Connect(server, config, timeoutMs: 1000);
         AssertOk(client);
-        Task<ClientResult> answer = Task.Run(() => client.Send("GET", "/slow"));
+        Task<ClientResult> answer = OwnThread.Run(() => client.Send("GET", "/slow"));
         ulong stream = AwaitRequest(server, () => slow);
         for (int i = 0; i < 5; i++)
         {
@@ -610,7 +610,7 @@ public sealed class H3ClientEdgesTests
         ClientResult whole = await answer;
         Assert.Equal((0, 200, "abcde"), (whole.Result, whole.Status, whole.Text));
         server.Do(_ => slow = null);
-        Task<ClientResult> cut = Task.Run(() => client.Send("GET", "/stops"));
+        Task<ClientResult> cut = OwnThread.Run(() => client.Send("GET", "/stops"));
         stream = AwaitRequest(server, () => slow);
         Pause.AtLeast(300);
         server.Do(s =>

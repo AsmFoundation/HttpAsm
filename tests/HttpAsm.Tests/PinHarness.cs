@@ -332,6 +332,61 @@ internal static unsafe class OwnSocket
     /// <summary>SIOCINQ of linux/sockios.h.</summary>
     private const nuint InputNotRead = 0x541B;
 
+    /// <summary>POLLERR: a socket has an error to tell.</summary>
+    private const int PollErr = 8;
+
+    /// <summary>
+    /// Has the kernel tell a connected UDP socket of the library's that nobody took a datagram of it (ICMP), though the library sent none: an octet goes from it to a port of the loopback address that is nobody's. Returns once the library has
+    /// read that. So a refusal comes when a test wants it, and not when a datagram leaves.
+    /// </summary>
+    /// <param name="socket">The socket (<see cref="To"/>). It has to be quiet: what its peer says meanwhile is lost.</param>
+    /// <exception cref="InvalidOperationException">A call failed, port 1 is somebody's here, or the library did not look within five seconds.</exception>
+    public static void Refuse(int socket)
+    {
+        using (var probe = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp) { ReceiveTimeout = 5_000 })
+        {
+            probe.Connect(IPAddress.Loopback, 1);
+            probe.Send([0]);
+            try
+            {
+                probe.Receive(new byte[1]);
+                throw new InvalidOperationException("somebody answers at port 1");
+            }
+            catch (SocketException e) when (e.SocketErrorCode == SocketError.ConnectionRefused)
+            {
+                // nobody's, as it should be: only root could take it
+            }
+        }
+
+        byte* peer = stackalloc byte[128];                                  // sockaddr_storage
+        byte* nobody = stackalloc byte[16];                                 // sockaddr_in: 127.0.0.1, port 1
+        ReadOnlySpan<byte> port1 = [2, 0, 0, 1, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        port1.CopyTo(new Span<byte>(nobody, 16));
+        int length = 128;
+        byte octet = 0;
+        if (Native.PeerName(socket, peer, ref length) != 0 || Native.ConnectSocket(socket, nobody, 16) != 0 || Native.SendSocket(socket, &octet, 1, 0) != 1)
+        {
+            throw new InvalidOperationException("the socket could not be sent from");
+        }
+
+        long look = 0;
+        bool read = SpinWait.SpinUntil(() => Native.PollOne(ref Asked(ref look, socket), 1, 0) >= 0 && ((look >> 48) & PollErr) == 0, 5_000);
+        if (Native.ConnectSocket(socket, peer, length) != 0 || !read)
+        {
+            throw new InvalidOperationException(read ? "the socket could not be connected to its peer again" : "the library never read the refusal");
+        }
+    }
+
+    /// <summary>A struct pollfd that asks for errors alone, which poll always tells.</summary>
+    /// <param name="record">Its room.</param>
+    /// <param name="socket">The descriptor.</param>
+    /// <returns>The same.</returns>
+    private static ref long Asked(ref long record, int socket)
+    {
+        record = (uint)socket;
+        return ref record;
+    }
+
     /// <summary>Ends the sending side of the library's end of a connection: it goes on looking open to a read, and the next write fails at once, with
     /// nothing written. No server can bring that about at a moment of a test's choosing.</summary>
     /// <param name="port">The port it is bound to: the origin's peer.</param>

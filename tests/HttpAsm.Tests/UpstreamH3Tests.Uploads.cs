@@ -947,11 +947,14 @@ public sealed unsafe partial class UpstreamH3Tests
     /// for a server that is there and takes nothing: <see cref="LeavesAServerThatNeverTakesTheRest"/>.)
     /// </summary>
     /// <param name="stops">The client stops; else it goes on, and the connection closes by itself.</param>
+    /// <param name="singly">Its kernel cuts no trains of datagrams, as on a route whose device adds no checksums: each of them leaves by a call of its own.</param>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void LeavesAServerThatIsGone(bool stops)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void LeavesAServerThatIsGone(bool stops, bool singly)
     {
+        const int SolSocket = 1, SoNoCheck = 11;                                // (a socket without checksums gets EINVAL for a train)
         Platform.RequireLinuxX64();
         bool deaf = false;
         var origin = new RawH3Origin((peer, request) =>
@@ -971,6 +974,10 @@ public sealed unsafe partial class UpstreamH3Tests
                 call.WaitHead();
                 Assert.Equal((0, "early"), (call.HeadError, TextOf(call)));
                 Assert.Equal(1, (int)Native.UpstreamInUse(upstream));
+                if (singly)
+                {
+                    Assert.Equal(0, Native.SetSocketOption(OwnSocket.To(origin.Port), SolSocket, SoNoCheck, 1, sizeof(int)));
+                }
             }
             finally
             {
@@ -1099,6 +1106,59 @@ public sealed unsafe partial class UpstreamH3Tests
         Platform.RequireLinuxX64();
         for (int left = 3; !OutlastsALateLook(last: left == 1); left--)
         {
+        }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) Over a network that takes its time the refusals of one burst come one by one, and the client reads the second after the first. Both are of datagrams that had left before either was read, so they say one thing. Here the
+    /// client is silent - its server has what its window has room for, and acknowledged it - when the kernel tells its socket of two refusals, 30 ms apart (<see cref="OwnSocket.Refuse"/>). Then the server goes on, and has the whole request in the
+    /// end. (<see cref="TakesTheRefusalsOfOneBurstForOne"/> has those that a worker reads late.)
+    /// </summary>
+    [Fact]
+    public void TakesRefusalsThatComeOneByOneForOne()
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = UpstreamH2Tests.Pattern(60_000);
+        using RawH3Origin origin = Tight((_, _) => { }, 16_384);
+        using var client = new H3UpstreamConfig();
+        nint upstream = client.Upstream(origin.Port, o => o with { KeepaliveMs = 30_000, LifetimeMs = 100 });
+        try
+        {
+            using var engine = new H2Engine(1);
+            H2Call call = engine.Send(upstream, "POST", "/up", body: body);
+            Until(() => origin.Peers().Count == 1 && origin.Peers()[0].Raw(0).Length >= 16_000, "the first window");
+            H3Peer server = origin.Peers()[0];
+            origin.Do(peer => peer.Answer(0, "early"u8.ToArray()));
+            call.Wait();
+            Assert.Equal((0, "early"), (call.Error, call.BodyText));
+            Pause.AtLeast(200);                                                 // (its lifetime is over: nothing but the content keeps the connection. And each side has the other's last acknowledgment)
+
+            int socket = OwnSocket.To(origin.Port);
+            for (int i = 0; i < 2; i++)
+            {
+                OwnSocket.Refuse(socket);
+                Pause.AtLeast(30);
+            }
+
+            var clock = Stopwatch.StartNew();
+            for (int consumed = 0; !server.Ended(0) && clock.ElapsedMilliseconds < 10_000; Pause.AtLeast(2))
+            {
+                int come = server.Raw(0).Length;
+                if (come > consumed)
+                {
+                    origin.Do(peer => _ = peer.Connection.Consumed(0, (ulong)(come - consumed)));
+                    consumed = come;
+                }
+            }
+
+            Assert.True(server.Ended(0), $"the server never had the whole request ({server.Raw(0).Length} octets of it) though it was there all the time: {origin.Describe()}");
+            Assert.Equal(UpstreamH2Tests.Digest(body), UpstreamH2Tests.Digest(server.Request(0).Body));
+            Assert.Single(origin.Peers());
+            origin.AssertNoFailure();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
         }
     }
 

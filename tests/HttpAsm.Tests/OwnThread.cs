@@ -3,7 +3,7 @@ namespace HttpAsm.Tests;
 /// <summary>
 /// (M5's client, C5) Threads of their own for the tests' scripted peers, and for calls that block. The thread pool has as many threads as the machine has processors, and adds one or two a second:
 /// a peer that is started there waits behind whatever the tests beside it block. On one of CI's machines it waited for more than five seconds, all the time that its client gave it
-/// (H3ClientEdgesTests.RefusesAServerOfNoVersionInCommon, 2026-12-27).
+/// (H3ClientEdgesTests.RefusesAServerOfNoVersionInCommon, 2026-12-27). Since then the pool begins with more (<see cref="PoolThreads"/>), which helps what a test did not think of; a thread of one's own depends on nobody.
 /// </summary>
 internal static class OwnThread
 {

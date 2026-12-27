@@ -339,12 +339,17 @@ ha_conn_expire:
 ;   the socket for the peer to make room, else 0; ecx = the ms since the peer last let some through: since
 ;   octets last left for it (a peer whose program reads nothing answers the kernel's probes, but takes
 ;   none), or, where they are repeated because nothing comes back, since it last acknowledged anything.
-;   A kernel that does not say (gVisor leaves the structure all but empty): 0, 0 and 2^32 - 1, longer ago
-;   than any window. Clobbers rsi, rdi, r8, r10, r11. Keeps the rest.
+;   A kernel that does not say: 0, 0 and 2^32 - 1, longer ago than any window. It refuses the question, or
+;   answers it without these fields, as gVisor does, which tells its round trips and its congestion window
+;   there and none of this. Its times must not be read then: "0 ms ago", where nobody wrote anything, is just
+;   now, and a window that begins just now each time it ends never ends (tests/native/untold.c). What gives
+;   it away is that all three counts are 0. Where they are told they are so on no connection of a client's,
+;   whose SYN counts as acknowledged. (On an accepted one they may be, before its first answer: ecx is wrong
+;   then, which the server does not read.)
+;   Clobbers rsi, rdi, r8, r10, r11. Keeps the rest.
 ; -----------------------------------------------------------------------------
 TCP_INFO            equ 11          ; IPPROTO_TCP's option: struct tcp_info, of which these are read:
 TCPI_RETRANSMITS    equ 2           ; u8: how often in a row the oldest octets went again without an answer
-TCPI_SND_MSS        equ 16          ; u32: never 0 on a connection
 TCPI_UNACKED        equ 24          ; u32: segments that left and were not acknowledged
 TCPI_LAST_DATA_SENT equ 44          ; u32, ms
 TCPI_LAST_ACK_RECV  equ 56          ; u32, ms
@@ -372,14 +377,14 @@ ha_conn_way:
     mov     ecx, [rsp + TCPI_LAST_DATA_SENT]
     cmp     byte [rsp + TCPI_RETRANSMITS], 0
     cmovne  ecx, [rsp + TCPI_LAST_ACK_RECV]
-    mov     esi, -1
-    cmp     dword [rsp + TCPI_SND_MSS], 0
-    cmove   ecx, esi
-    mov     eax, [rsp + TCPI_UNACKED]
-    or      eax, [rsp + TCPI_NOTSENT_BYTES]
+    mov     esi, [rsp + TCPI_UNACKED]
+    or      esi, [rsp + TCPI_NOTSENT_BYTES]
     setnz   dl
     movzx   edx, dl
     mov     rax, [rsp + TCPI_BYTES_ACKED]
+    or      rsi, rax
+    mov     esi, -1                         ; (mov leaves the flags)
+    cmovz   ecx, esi                        ; nothing told
     add     rsp, WAY_ROOM
     ret
 .end:

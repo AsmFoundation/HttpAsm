@@ -503,7 +503,7 @@ public sealed class HttpsServerTests
     }
 
     /// <summary>
-    /// The idle timeout's windows over TLS: a 3 MiB answer that a client reads in 64 KiB pieces every 80 ms takes seven
+    /// The idle timeout's windows over TLS: a 3 MiB answer that a client reads in 64 KiB pieces every 100 ms takes nine
     /// times the 500 ms timeout, and arrives whole. The records between the answer and the socket count neither for the
     /// client nor against it: what its kernel acknowledged does (ServerTests' test of the same name says why).
     /// </summary>
@@ -536,7 +536,7 @@ public sealed class HttpsServerTests
                     if (got.Length / piece.Length > paused)
                     {
                         paused++;
-                        Pause.AtLeast(80);
+                        Pause.AtLeast(100);
                     }
                 }
             }
@@ -554,7 +554,7 @@ public sealed class HttpsServerTests
             }
 
             Assert.True(big.AsSpan().SequenceEqual(all.AsSpan(head)), $"{all.Length - head} of {big.Length} octets came, cut by {cut}, to a reader that needed {slowest} ms at the most for 200 KB");
-            Assert.True(pace.ElapsedMs > 7 * Timeout, $"{pace.ElapsedMs} ms: the read was not slow");
+            Assert.True(pace.ElapsedMs > 9 * Timeout, $"{pace.ElapsedMs} ms: the read was not slow");
             return;
         }
     }

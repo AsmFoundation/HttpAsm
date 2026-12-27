@@ -894,14 +894,15 @@ public sealed class ServerTests
     }
 
     /// <summary>
-    /// The idle timeout is for idleness, not for the length of a transfer. A 4 MiB answer read in
-    /// 64 KiB pieces every 80 ms (at least 64 reads, so at least 5.1 s) takes ten times the 500 ms
-    /// timeout, and arrives whole: each window in which it moves at least min_data_rate (240 octets
-    /// a second by default) earns another (RFC9112-9.5-4: the transport's flow control resolves a
-    /// slow reader, not a close). What moves is what the client's kernel acknowledges. The server's
-    /// own makes room on a full socket only once a third of its send buffer is free again
-    /// (sk_stream_min_wspace), 0.9 to 1.4 MB over loopback, and this reader needs two windows and
-    /// more for so much: there are windows in which the server can send nothing, and the client reads.
+    /// The idle timeout is for idleness, not for the length of a transfer. A 3 MiB answer read in
+    /// 64 KiB pieces every 100 ms (at least 48 reads, so at least 4.8 s) takes nine times the 500 ms
+    /// timeout, and arrives whole: each window in which it moves at least min_data_rate (100,000
+    /// octets a second here, a sixth of what this client reads) earns another (RFC9112-9.5-4: the
+    /// transport's flow control resolves a slow reader, not a close). What moves is what the
+    /// client's kernel acknowledges. The server's own makes room on a full socket only once a third
+    /// of its send buffer is free again (sk_stream_min_wspace), 0.9 to 1.4 MB over loopback, and
+    /// this reader needs two windows and more for so much: there are windows in which the server
+    /// can send nothing, and the client reads.
     /// </summary>
     /// <remarks>
     /// The deadline was once set as the answer was queued, and the connection closed with the answer
@@ -917,15 +918,15 @@ public sealed class ServerTests
     {
         Platform.RequireLinuxX64();
         const int Timeout = 500;
-        byte[] big = RandomBytes(4 << 20);
-        using var server = new TestServer(x => x.Respond(200, big), idleMs: Timeout);
+        byte[] big = RandomBytes(3 << 20);
+        using var server = new TestServer(x => x.Respond(200, big), idleMs: Timeout, minDataRate: 100_000);
         for (int attempt = 1; ; attempt++)
         {
             using var c = new RawConnection(server.Port, receiveBuffer: 65536);
             c.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
             var pace = new ReadingPace();
 
-            byte[] got = c.ReadSlowly(int.MaxValue, 65536, 80, pace.Came);    // to the close, or the timeout
+            byte[] got = c.ReadSlowly(int.MaxValue, 65536, 100, pace.Came);   // to the close, or the timeout
 
             int head = got.AsSpan().IndexOf("\r\n\r\n"u8) + 4;
             Assert.True(head > 4, "no answer");
@@ -936,7 +937,7 @@ public sealed class ServerTests
             }
 
             Assert.True(big.AsSpan().SequenceEqual(got.AsSpan(head)), $"{got.Length - head} of {big.Length} octets came, to a reader that needed {slowest} ms at the most for 200 KB");
-            Assert.True(pace.ElapsedMs > 5000, $"{pace.ElapsedMs} ms: the read was not slow");
+            Assert.True(pace.ElapsedMs > 9 * Timeout, $"{pace.ElapsedMs} ms: the read was not slow");
             return;
         }
     }
@@ -946,9 +947,10 @@ public sealed class ServerTests
     /// more to do for it: 2 MiB that the server's kernel took at once, read in 64 KiB pieces every
     /// 40 ms, take more than twice the 500 ms timeout, and a request that comes behind the first
     /// 1.5 MiB of them is answered as any other. Then nothing is in progress, and the timeout closes
-    /// the connection. (Until 2026-12-27 it did so at the first window's end: the kernel would have
-    /// sent the rest by itself, but the client's next octets met a closed socket, whose reset took
-    /// it.)
+    /// the connection, one window behind that request and not two: the megabyte that the client
+    /// took in it is no reason to wait once all of it is there. (Until 2026-12-27 the connection
+    /// closed at the first window's end: the kernel would have sent the rest by itself, but the
+    /// client's next octets met a closed socket, whose reset took it.)
     /// </summary>
     [Fact]
     [Requirement("RFC9112-9.5-4")]
@@ -968,20 +970,129 @@ public sealed class ServerTests
             Assert.True(head > 4, "no answer");
 
             bool taken = TrySend(c, "GET /next HTTP/1.1\r\nHost: t\r\n\r\n");
+            var window = Stopwatch.StartNew();
             byte[] rest = c.ReadSlowly(head + big.Length - Before, 65536, 40, octets => pace.Came(Before + octets));
             byte[] next = c.ReadSlowly(int.MaxValue, 65536, 0);             // to the close: the timeout's
-            long slowest = pace.Slowest(200_000);
-            if ((!taken || next.Length == 0) && slowest >= Timeout && attempt < 8)
+            long closed = window.ElapsedMilliseconds, slowest = pace.Slowest(200_000);
+            if ((((!taken || next.Length == 0) && slowest >= Timeout) || closed > Timeout * 8 / 5) && attempt < 8)
             {
-                continue;                   // (as above)
+                continue;                   // (as above; or the machine was late with the last of it)
             }
 
             byte[] body = [.. first.AsSpan(head), .. rest];
             Assert.True(big.AsSpan().SequenceEqual(body), $"{body.Length} of {big.Length} octets came, to a reader that needed {slowest} ms at the most for 200 KB");
             Assert.EndsWith("\r\n\r\nnext", Encoding.Latin1.GetString(next), StringComparison.Ordinal);
             Assert.True(pace.ElapsedMs > 2 * Timeout, $"{pace.ElapsedMs} ms: the answer was not long on its way");
+            Assert.True(closed <= Timeout * 8 / 5, $"closed {closed} ms behind its last request, idle since the client had all of it");
             return;
         }
+    }
+
+    /// <summary>
+    /// An answer is on its way until the client acknowledged it, though all of it left: one that the
+    /// network lost, and that the server's kernel repeats for a client which is off the network for
+    /// 550 ms, across the end of a 500 ms window, arrives then, and the client's next request is
+    /// answered. (Until 2026-12-27 the server closed at that window's end.) What the client
+    /// acknowledged of an earlier answer earns it that second window; there is no third.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9112-9.5-4")]
+    public void KeepsAConnectionWhoseAnswerWasLost()
+    {
+        Platform.RequireLinuxX64();
+        NetworkCable.Require();
+        const int Timeout = 500;
+        Exchange? asked = null;
+        using var came = new ManualResetEventSlim();
+        using var server = new TestServer(x =>
+        {
+            if (x.Target != "/lost")
+            {
+                x.Respond(200, new byte[x.Target == "/first" ? 5_000 : 5]);
+                return;
+            }
+
+            asked = x;
+            x.Defer();
+            came.Set();
+        }, idleMs: Timeout);
+        for (int left = 8; ; left--)
+        {
+            using var c = new RawConnection(server.Port, timeoutMs: 5_000);
+            c.Send("GET /first HTTP/1.1\r\nHost: t\r\n\r\n");
+            Assert.Equal(5_000, c.ReadResponse().Body.Length);
+            came.Reset();
+            c.Send("GET /lost HTTP/1.1\r\nHost: t\r\n\r\n");
+            Assert.True(came.Wait(5_000, TestContext.Current.CancellationToken), "the request never came");
+            Pause.AtLeast(50);              // (the client has the acknowledgment of its request)
+            c.PullTheCable();
+            var clock = Stopwatch.StartNew();
+            Assert.Equal(0, asked!.Respond(200, new byte[20_000]));
+            Pause.AtLeast(Timeout + 50);
+            c.PlugItIn();
+            byte[] lost = c.ReadResponse().Body;
+            long arrived = clock.ElapsedMilliseconds;
+            bool answered = TrySend(c, "GET /next HTTP/1.1\r\nHost: t\r\n\r\n") && !c.ServerClosed(1);
+            if (!answered && left > 1 && arrived > Timeout * 9 / 5)
+            {
+                continue;                   // (it came only with the next repetition, behind the second window: nothing had moved in that one)
+            }
+
+            Assert.Equal(20_000, lost.Length);
+            Assert.True(answered, $"the connection was closed {arrived} ms behind an answer that had not come");
+            Assert.Equal(5, c.ReadResponse().Body.Length);
+            return;
+        }
+    }
+
+    /// <summary>
+    /// A client that reads as fast as any, and then stops with megabytes on their way, is cut at the
+    /// end of the first window in which it took nothing, so two windows behind its last read at the
+    /// most: what it had taken before is counted once, in the window it took it in. It cannot see
+    /// the close itself, behind all that it has not read; the kernel's table of connections says
+    /// that the server let go of it.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9112-9.5-3")]
+    public void CutsAReaderThatStops()
+    {
+        Platform.RequireLinuxX64();
+        const int Timeout = 500;
+        byte[] big = RandomBytes(32 << 20);
+        using var server = new TestServer(x => x.Respond(200, big), idleMs: Timeout);
+        long kept = long.MaxValue;
+        for (int left = 8; left > 0 && kept >= 2 * Timeout; left--)
+        {
+            using var c = new RawConnection(server.Port, receiveBuffer: 65536);
+            c.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+            for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < Timeout * 3 / 2;)
+            {
+                Assert.Equal(1 << 18, c.ReadSlowly(1 << 18, 65536, 5).Length);
+            }
+
+            var silent = Stopwatch.StartNew();
+            Assert.True(Holds(server.Port, c.LocalPort), "the connection was cut while its client read");
+            while (Holds(server.Port, c.LocalPort) && silent.ElapsedMilliseconds < 4 * Timeout)
+            {
+                Pause.AtLeast(10);
+            }
+
+            kept = Math.Min(kept, silent.ElapsedMilliseconds);
+        }
+
+        Assert.True(kept < 2 * Timeout, $"kept for {kept} ms at the least behind the last read");
+    }
+
+    /// <summary>Whether a server's side of a connection over 127.0.0.1 is open still, by /proc/net/tcp: ESTABLISHED (01), which a socket is no longer once
+    /// it is closed, whatever its kernel has left to send.</summary>
+    /// <param name="server">The server's port.</param>
+    /// <param name="client">The client's port.</param>
+    /// <returns>True while it is.</returns>
+    private static bool Holds(int server, int client)
+    {
+        // "  sl  local_address rem_address   st ...": addresses and ports in hexadecimal
+        string sides = string.Create(CultureInfo.InvariantCulture, $" 0100007F:{server:X4} 0100007F:{client:X4} 01 ");
+        return File.ReadLines("/proc/net/tcp").Any(line => line.Contains(sides, StringComparison.Ordinal));
     }
 
     /// <summary>

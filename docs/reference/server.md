@@ -240,9 +240,10 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * head or a body, holds its connection, its streams and what they keep for as long as it likes. How
  * much that is, max_body, quic_connections and params.initial_max_streams_bidi say.
  * Footgun: a program that reads slowly is seen to read only when its kernel says that there is
- * room again, which takes a good part of its receive buffer (on Linux a sixteenth, and a whole
- * segment, 64 KiB over loopback). One that needs longer than a window for so much is cut, however
- * steady it is. The default window of a minute leaves it time; one of a second or two may not. */
+ * room again, and that may take nearly all of its receive buffer: on Linux, over loopback, 127,000
+ * octets of the 128 KiB that it has at first, for a packet's memory is free once its last octet was
+ * read, and packets have up to 64 KiB there. One that needs longer than a window for so much is cut,
+ * however steady it is. The default window of a minute leaves it time; one of a second or two may not. */
 ```
 
 ```c

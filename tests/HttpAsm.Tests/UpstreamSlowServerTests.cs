@@ -16,35 +16,58 @@ namespace HttpAsm.Tests;
 public sealed unsafe class UpstreamSlowServerTests
 {
     /// <summary>The client's response_timeout_ms.</summary>
-    private const int Limit = 400;
+    private const int Limit = 500;
 
-    /// <summary>What a slow server takes, octets a second: 0.6 s or more for each room that the client's kernel makes.</summary>
-    private const int Slowly = 1_500_000;
+    /// <summary>What a slow server takes, octets a second: 0.7 s or more for each room that the client's kernel makes.</summary>
+    private const int Slowly = 1_250_000;
+
+    /// <summary>How much sooner than the limit a server may be given up by its own account, ms: the last octets left for it when its kernel said last that there is room, which it says once nearly all of its buffer's 128 KiB are read, 105 ms at that
+    /// pace; and the client's kernel tells the time in ticks of up to 10 ms.</summary>
+    private const int Early = 115;
 
     /// <summary>-ETIMEDOUT.</summary>
     private const int Etimedout = -110;
 
+    /// <summary>-ECANCELED.</summary>
+    private const int Ecanceled = -125;
+
     /// <summary>
-    /// A request goes on for as long as its server takes some of it, and once it has the last octet the server has the whole limit for its answer: this one takes three quarters of that. Six megabytes stand for a content that the socket has no
+    /// A request goes on for as long as its server takes some of it, and once it has the last octet the server has the whole limit for its answer: this one takes three quarters of that. Four and a half megabytes stand for a content that the socket has no
     /// room for, two for one that lies there whole at once, when nothing of it is left to write and the answer is all that is waited for.
     /// </summary>
     /// <param name="h2">HTTP/2 with windows wide open, so that the server has nothing to say before its answer; false: HTTP/1.1.</param>
     /// <param name="tls">Over TLS, where records lie between the output and the socket.</param>
     /// <param name="length">The content's octets.</param>
+    /// <param name="begins">The server sends its answer's head as soon as it has the request's, and the rest when it has the whole request, as one does that streams: that rest is waited for in the same way.</param>
     [Theory]
-    [InlineData(false, false, 6_000_000)]
-    [InlineData(false, false, 2_000_000)]
-    [InlineData(false, true, 6_000_000)]
-    [InlineData(true, false, 6_000_000)]
-    [InlineData(true, false, 2_000_000)]
-    [InlineData(true, true, 6_000_000)]
-    public void GoesOnWithAServerThatTakesItSlowly(bool h2, bool tls, int length) => Rounds(last =>
+    [InlineData(false, false, 4_500_000, false)]
+    [InlineData(false, false, 2_000_000, false)]
+    [InlineData(false, false, 2_000_000, true)]
+    [InlineData(false, true, 4_500_000, false)]
+    [InlineData(true, false, 4_500_000, false)]
+    [InlineData(true, false, 2_000_000, false)]
+    [InlineData(true, false, 2_000_000, true)]
+    [InlineData(true, true, 4_500_000, false)]
+    public void GoesOnWithAServerThatTakesItSlowly(bool h2, bool tls, int length, bool begins) => Rounds(last =>
     {
         using var server = new TakingServer(h2, tls, s =>
         {
+            if (begins)
+            {
+                s.Take(() => s.Content(1) > 0, 0);
+                s.Begin(1);
+            }
+
             s.Take(() => s.Ended(1), Slowly);
             Pause.AtLeast(Limit * 3 / 4);
-            s.Answer(1);
+            if (begins)
+            {
+                s.End(1);
+            }
+            else
+            {
+                s.Answer(1);
+            }
         });
         using var engine = new H2Engine();
         nint upstream = server.Upstream(Limit);
@@ -78,19 +101,29 @@ public sealed unsafe class UpstreamSlowServerTests
     /// <param name="h2">HTTP/2, or HTTP/1.1.</param>
     /// <param name="tls">Over TLS.</param>
     /// <param name="takes">The content's octets that it takes: a million at its slow pace, or all three at once.</param>
+    /// <param name="begins">Its answer's head came first, and its content is two million, which the client's kernel has whole by then: the answer's rest is all that is waited for.</param>
+    /// <remarks>The kernel asks a server whose buffer is full whether there is room, 200 ms behind the last octet, then 600, and its kernel answers each time or every other: whoever goes by its last word waits for 700 ms here, and in a limit
+    /// of 30 s for a minute and a half.</remarks>
     [Theory]
-    [InlineData(false, false, 1_000_000)]
-    [InlineData(false, false, 3_000_000)]
-    [InlineData(false, true, 1_000_000)]
-    [InlineData(true, false, 1_000_000)]
-    [InlineData(true, false, 3_000_000)]
-    [InlineData(true, true, 1_000_000)]
-    public void GivesUpAServerThatTakesNoMore(bool h2, bool tls, int takes) => Rounds(last =>
+    [InlineData(false, false, 1_000_000, false)]
+    [InlineData(false, false, 1_000_000, true)]
+    [InlineData(false, false, 3_000_000, false)]
+    [InlineData(false, true, 1_000_000, false)]
+    [InlineData(true, false, 1_000_000, false)]
+    [InlineData(true, false, 3_000_000, false)]
+    [InlineData(true, true, 1_000_000, false)]
+    public void GivesUpAServerThatTakesNoMore(bool h2, bool tls, int takes, bool begins) => Rounds(last =>
     {
         const int Whole = 3_000_000;
         using var over = new ManualResetEventSlim();
         using var server = new TakingServer(h2, tls, s =>
         {
+            if (begins)
+            {
+                s.Take(() => s.Content(1) > 0, 0);
+                s.Begin(1);
+            }
+
             s.Take(() => s.Content(1) >= takes, takes == Whole ? 0 : Slowly);
             over.Wait(20_000);
         });
@@ -98,17 +131,17 @@ public sealed unsafe class UpstreamSlowServerTests
         nint upstream = server.Upstream(Limit);
         try
         {
-            H2Call call = engine.Send(upstream, "POST", "/stops", body: new byte[Whole]);
+            H2Call call = engine.Send(upstream, "POST", "/stops", body: new byte[begins ? 2_000_000 : Whole]);
             call.Wait();
             long gave = server.SinceLast;
             Assert.Equal(Etimedout, call.Error);
-            if (!last && (server.Content(1) < takes || gave > Limit * 3 / 2))
+            if (!last && (server.Content(1) < takes || gave is < Limit - Early or > Limit * 13 / 10))
             {
-                return false;                                       // the server was held up in what it did take, or this thread behind it
+                return false;                                       // the server was held up in what it did take, or behind the last octets that its kernel had room for, or this thread behind it
             }
 
             Assert.True(server.Content(1) >= takes, server.Describe());
-            Assert.InRange(gave, Limit - 50, Limit * 3 / 2);        // (the kernel counts in its own ticks, of up to 10 ms)
+            Assert.InRange(gave, Limit - Early, Limit * 13 / 10);
             return true;
         }
         finally
@@ -119,6 +152,98 @@ public sealed unsafe class UpstreamSlowServerTests
     });
 
     /// <summary>
+    /// An answer that its caller gave up is read to its end for the connection's sake, for as long as the caller said and no longer. This server took the request's first octets, began its answer, and goes on taking the request, for a
+    /// second and a half: nobody waits for that.
+    /// </summary>
+    [Fact]
+    public void DrainsAnAnswerForNoLongerThanItWasTold() => Rounds(last =>
+    {
+        const int Told = 300;
+        using var server = new TakingServer(false, false, s =>
+        {
+            s.Take(() => s.Content(1) > 0, 0);
+            s.Begin(1);
+            s.Take(() => s.Ended(1), Slowly);
+        });
+        using var streams = new StreamEngine(1);
+        nint upstream = server.Upstream(Limit);
+        try
+        {
+            StreamCall call = streams.Post(upstream, "/dropped", pull: false, body: new byte[2_000_000]);
+            call.WaitHead();
+            Assert.Equal((0, 200), call.Outcome);
+            var clock = Stopwatch.StartNew();
+            Assert.Equal(0, call.Drain(1024 * 1024, Told));
+            Assert.Equal(Etimedout, call.WaitEnd());
+            long gave = clock.ElapsedMilliseconds;
+            if (!last && gave > Limit)
+            {
+                return false;                                       // (this machine held somebody up)
+            }
+
+            Assert.InRange(gave, Told - 10, Limit);
+            Assert.False(server.Ended(1), "the server had the whole request: nothing was on its way when the drain's time was over");
+            return true;
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    });
+
+    /// <summary>
+    /// A server that fell off the network while its connection was idle takes nothing of the next request and refuses nothing. That one has the limit from the server's last word on, so from when it was sent: not from the last time that the
+    /// client's kernel repeated it, which it goes on doing for a quarter of an hour. It does so 200 ms behind the request, 400 or 600, and 800 or more: whoever goes by when octets left finds none that are 500 ms old before the third time.
+    /// </summary>
+    /// <param name="h2">HTTP/2, or HTTP/1.1.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void GivesUpAServerThatFellSilent(bool h2)
+    {
+        Platform.RequireLinuxX64();
+        NetworkCable.Require();
+        Rounds(last =>
+        {
+            using var over = new ManualResetEventSlim();
+            using var server = new TakingServer(h2, false, s =>
+            {
+                s.Take(() => s.Ended(1), 0);
+                s.Answer(1);
+                over.Wait(20_000);
+            });
+            using var engine = new H2Engine();
+            nint upstream = server.Upstream(Limit);
+            try
+            {
+                H2Call first = engine.Send(upstream, "POST", "/first", body: new byte[10]);
+                first.Wait();
+                Assert.Equal((0, "took"), (first.Error, first.BodyText));
+                Pause.AtLeast(100);                                 // (each side has the other's last acknowledgment)
+                server.FallSilent();
+                var clock = Stopwatch.StartNew();
+                H2Call call = engine.Send(upstream, "POST", "/silent", body: new byte[100_000]);
+                call.Wait();
+                long gave = clock.ElapsedMilliseconds;
+                Assert.Equal(Etimedout, call.Error);
+                if (!last && gave > Limit * 3 / 2)
+                {
+                    return false;                                   // (this machine held somebody up)
+                }
+
+                Assert.InRange(gave, Limit - 10, Limit * 3 / 2);
+                Assert.Equal(1, server.Connections);
+                return true;
+            }
+            finally
+            {
+                over.Set();
+                Native.UpstreamDestroy(upstream);
+            }
+        });
+    }
+
+    /// <summary>
     /// Over HTTP/2 a request goes behind what waits in the output and in the socket, some megabytes of another one's content here: it does not count against its own time how long the server needs to come to it.
     /// </summary>
     /// <param name="tls">Over TLS.</param>
@@ -127,7 +252,7 @@ public sealed unsafe class UpstreamSlowServerTests
     [InlineData(true)]
     public void WaitsForAServerThatComesToARequestLate(bool tls) => Rounds(last =>
     {
-        const int Length = 6_000_000;
+        const int Length = 4_500_000;
         using var server = new TakingServer(true, tls, s =>
         {
             s.Take(() => s.Ended(3), Slowly);
@@ -164,19 +289,80 @@ public sealed unsafe class UpstreamSlowServerTests
     });
 
     /// <summary>
+    /// Over TLS a request may lie a while in the records that the socket has no room for, up to 64 KiB of them. They have left the output, and whoever takes them for gone thinks the request there long before it is. The client's socket has room for
+    /// 16 KiB here, as towards a far server whose connection is young, and the server takes 40,000 octets a second. The request stands in the middle of a batch that is sealed at once, so that a second passes between the sealing and its coming:
+    /// two windows' ends at the least.
+    /// </summary>
+    /// <remarks>Such a server is slow below its TLS, which reads whole records, and has a receive buffer of 16 KiB: its kernel says that there is room again once most of that was read. With the 128 KiB of the other tests that would take six limits.
+    /// </remarks>
+    [Fact]
+    public void WaitsForARequestThatLiesAmongSealedRecords() => Rounds(last =>
+    {
+        const int SolSocket = 1, SoSndbuf = 7, Batch = 65_536, Before = Batch + 30_000, Behind = 60_000;
+        using var server = new TakingServer(true, true, s =>
+        {
+            foreach (int stream in new[] { 1, 5, 3 })
+            {
+                s.Take(() => s.Ended(stream), 0);
+                s.Answer(stream);
+            }
+        }, paced: 40_000);
+        using var streams = new StreamEngine(1);
+        nint upstream = server.Upstream(Limit);
+        try
+        {
+            StreamCall first = streams.PostWhole(upstream, "/first");       // (there is a connection from here on)
+            first.WaitHead();
+            Assert.Equal((0, "took"), (first.HeadError, first.WholeBody));
+            Assert.Equal(0, Native.SetSocketOption(OwnSocket.To(server.Port), SolSocket, SoSndbuf, 8_192, sizeof(int)));
+
+            StreamCall content = streams.PostUpload(upstream, "/content", Before + Behind, pull: false);
+            Assert.Equal(0, content.Send(new byte[Before]));
+            Assert.True(SpinWait.SpinUntil(() => server.Content(3) > 0 || content.HeadOver, 20_000), "nothing of the content came");
+            StreamCall behind = streams.PostWhole(upstream, "/behind");     // (the first batch is sealed, and 30,000 octets lie in the output: posted with them, it would go before them)
+            Assert.Equal(0, content.Send(new byte[Behind], last: true));
+            behind.WaitHead();
+            content.WaitHead();
+            if ((behind.HeadError, content.HeadError) != (0, 0) && !last && server.LongestPause >= Limit * 9 / 10)
+            {
+                return false;
+            }
+
+            Assert.True((behind.HeadError, content.HeadError) == (0, 0), $"{behind.HeadError} and {content.HeadError}: {server.Describe()}");
+            Assert.Equal(("took", "took", Before + Behind), (behind.WholeBody, content.Finish().Text, server.Content(3)));
+            Assert.Equal(1, server.Connections);
+            return true;
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    });
+
+    /// <summary>
     /// A request that the server has and does not answer has its own limit, whatever else moves over the connection, and fails alone: neither do another one's octets keep it, nor does a server that takes them without a word pass for silent. (Until
-    /// 2026-12-27 the first one's end was the connection's, and the other's with it.)
+    /// 2026-12-27 the first one's end was the connection's, and the other's with it.) So does one whose answer begins, a moment behind the content's own window, and stops: the content's ends first, and the content goes on, but behind the one
+    /// that is due next.
     /// </summary>
     /// <param name="tls">Over TLS.</param>
+    /// <param name="begins">The server sends the unanswered request's head, 50 ms behind the content's first octets.</param>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void GivesUpOneRequestBesideAContentThatMoves(bool tls) => Rounds(last =>
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void GivesUpOneRequestBesideAContentThatMoves(bool tls, bool begins) => Rounds(last =>
     {
         const int Length = 4_000_000;
         using var server = new TakingServer(true, tls, s =>
         {
             s.Take(() => s.Ended(1), 0);
+            if (begins)
+            {
+                s.Take(() => s.Content(3) > 0, 0);
+                Pause.AtLeast(50);
+                s.Begin(1);
+            }
+
             s.Take(() => s.Ended(3), Slowly);
             s.Answer(3);
         });
@@ -189,7 +375,7 @@ public sealed unsafe class UpstreamSlowServerTests
             Assert.True(SpinWait.SpinUntil(() => server.Ended(1) || unanswered.Over, 20_000), "the first request never came");
             H2Call content = engine.Send(upstream, "POST", "/content", body: new byte[Length]);
             unanswered.Wait();
-            long gave = clock.ElapsedMilliseconds;
+            long gave = begins ? server.SinceBegan : clock.ElapsedMilliseconds;
             content.Wait(60_000);
             if (!last && (gave > Limit * 3 / 2 || (content.Error != 0 && server.LongestPause >= Limit * 9 / 10)))
             {
@@ -197,7 +383,7 @@ public sealed unsafe class UpstreamSlowServerTests
             }
 
             Assert.Equal(Etimedout, unanswered.Error);
-            Assert.InRange(gave, Limit - 50, Limit * 3 / 2);
+            Assert.InRange(gave, Limit - Early, Limit * 3 / 2);
             Assert.True(content.Error == 0, $"the other one: {content.Error}: {server.Describe()}");
             Assert.Equal(Length, server.Content(3));
             Assert.Equal(1, server.Connections);
@@ -205,6 +391,113 @@ public sealed unsafe class UpstreamSlowServerTests
         }
         finally
         {
+            Native.UpstreamDestroy(upstream);
+        }
+    });
+
+    /// <summary>
+    /// A request that came to the server late, behind another one's content, and is not answered then, has the limit from there on, twice at the most, and no longer for the content behind it, which the server goes on taking for six times as
+    /// long. That it was on its way once is an excuse for one window, and none once its answer has begun: then it has the limit from there.
+    /// </summary>
+    /// <param name="begins">The server sends its head as soon as it has it, and nothing more.</param>
+    /// <remarks>The windows of a request on its way end every 450 ms or so. The server has this one 2.1 s behind its sending, in the middle between two of these ends: the last one found it on its way.</remarks>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void GivesUpARequestThatCameLateBesideAContentThatMoves(bool begins) => Rounds(last =>
+    {
+        const int Before = 2_700_000, Behind = 4_000_000;
+        long most = begins ? Limit * 3 / 2 : Limit * 5 / 2;
+        using var server = new TakingServer(true, false, s =>
+        {
+            s.Take(() => s.Ended(1), Slowly);
+            s.Answer(1);
+            s.Take(() => s.Ended(3), Slowly);
+            if (begins)
+            {
+                s.Begin(3);
+            }
+
+            s.Take(() => s.Ended(5), Slowly);
+            s.Answer(5);
+        });
+        using var engine = new H2Engine();
+        nint upstream = server.Upstream(Limit);
+        try
+        {
+            H2Call before = engine.Send(upstream, "POST", "/before", body: new byte[Before]);
+            Assert.True(SpinWait.SpinUntil(() => server.Content(1) > 0 || before.Over, 20_000), "nothing of the first content came");
+            H2Call unanswered = engine.Send(upstream, "GET", "/unanswered"), behind = engine.Send(upstream, "POST", "/behind", body: new byte[Behind]);
+            unanswered.Wait();
+            long gave = begins ? server.SinceBegan : server.SinceEnded(3);
+            behind.Wait(60_000);
+            before.Wait();
+            if (!last && (gave < Limit - Early || gave > most || ((before.Error, behind.Error) != (0, 0) && server.LongestPause >= Limit * 9 / 10)))
+            {
+                return false;
+            }
+
+            Assert.Equal(Etimedout, unanswered.Error);
+            Assert.True((before.Error, behind.Error) == (0, 0), $"the others: {before.Error} and {behind.Error}: {server.Describe()}");
+            Assert.InRange(gave, Limit - Early, most);
+            Assert.Equal((Before, Behind), (server.Content(1), server.Content(5)));
+            Assert.Equal(1, server.Connections);
+            return true;
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    });
+
+    /// <summary>
+    /// A server that stops has the limit from its last word on, whatever else is asked of it meanwhile. A content whose window ends while it is on its way takes a new place among the requests that wait, by when each one's window ends: before
+    /// one that was sent since and has more time, which would hide it otherwise. And it keeps that place when others come behind it and go.
+    /// </summary>
+    /// <param name="stops">When the server stops, ms behind the request: in the content's first window, or in its second.</param>
+    /// <param name="asks">When another request follows, ms behind the first.</param>
+    /// <param name="cancels">The other one is cancelled 50 ms later.</param>
+    [Theory]
+    [InlineData(100, 425, false)]
+    [InlineData(650, 550, true)]
+    public void GivesUpAServerThatStopsWhateverIsAskedMeanwhile(int stops, int asks, bool cancels) => Rounds(last =>
+    {
+        var clock = new Stopwatch();
+        using var over = new ManualResetEventSlim();
+        using var server = new TakingServer(true, false, s =>
+        {
+            s.Take(() => clock.ElapsedMilliseconds >= stops, Slowly);
+            over.Wait(20_000);
+        });
+        using var engine = new H2Engine();
+        nint upstream = server.Upstream(Limit);
+        try
+        {
+            clock.Start();
+            H2Call content = engine.Send(upstream, "POST", "/content", body: new byte[2_000_000]);      // (the client's socket takes all of it at once)
+            Pause.AtLeast(asks);
+            H2Call other = engine.Send(upstream, "GET", "/other");
+            if (cancels)
+            {
+                Pause.AtLeast(50);
+                Assert.Equal(0, engine.Cancel(other));
+            }
+
+            content.Wait();
+            long gave = server.SinceLast;
+            other.Wait();
+            Assert.Equal((Etimedout, cancels ? Ecanceled : Etimedout), (content.Error, other.Error));
+            if (!last && gave is < Limit - Early or > Limit * 3 / 2)
+            {
+                return false;                                       // the server was held up, or this thread
+            }
+
+            Assert.InRange(gave, Limit - Early, Limit * 3 / 2);
+            return true;
+        }
+        finally
+        {
+            over.Set();
             Native.UpstreamDestroy(upstream);
         }
     });
@@ -254,8 +547,11 @@ public sealed unsafe class UpstreamSlowServerTests
         /// <summary>How many octets of content each request had so far, by its stream (HTTP/1.1's: 1).</summary>
         private readonly Dictionary<int, int> _content = [];
 
-        /// <summary>The requests that came whole.</summary>
-        private readonly HashSet<int> _ended = [];
+        /// <summary>The requests that came whole, and when they had.</summary>
+        private readonly Dictionary<int, long> _ended = [];
+
+        /// <summary>The connection's socket in the clear, or null.</summary>
+        private Socket? _socket;
 
         /// <summary>The connection.</summary>
         private Stream _stream = Stream.Null;
@@ -266,8 +562,8 @@ public sealed unsafe class UpstreamSlowServerTests
         /// <summary>The frame in hand: its type, its flags and its stream.</summary>
         private (int Type, int Flags, int Stream) _frame;
 
-        /// <summary>When it last took octets, or answered; the longest time between two such moments; and how many connections came.</summary>
-        private long _last, _longest, _connections;
+        /// <summary>When it last took octets, or answered; the longest time between two such moments; how many connections came; and when it began an answer.</summary>
+        private long _last, _longest, _connections, _began;
 
         /// <summary>What ended the script before its end.</summary>
         private volatile Exception? _failure;
@@ -276,14 +572,16 @@ public sealed unsafe class UpstreamSlowServerTests
         /// <param name="h2">HTTP/2, or HTTP/1.1.</param>
         /// <param name="tls">Over TLS.</param>
         /// <param name="script">What it does with the connection.</param>
-        internal TakingServer(bool h2, bool tls, Action<TakingServer> script)
+        /// <param name="paced">Over TLS alone: how many octets a second it takes from its socket, which has a receive buffer of 16 KiB then, however fast its script asks for what is in them; 0: the script's pace alone, which is that of whole records.</param>
+        internal TakingServer(bool h2, bool tls, Action<TakingServer> script, int paced = 0)
         {
             _h2 = h2;
             _script = script;
             if (tls)
             {
                 _pki = new TlsTestPki();
-                _origin = new TlsOrigin(_pki.Server, c => Serve(c.Stream), alpn: [h2 ? SslApplicationProtocol.Http2 : SslApplicationProtocol.Http11], receiveBuffer: 65_536);
+                _origin = new TlsOrigin(_pki.Server, c => Serve(c.Stream), alpn: [h2 ? SslApplicationProtocol.Http2 : SslApplicationProtocol.Http11], receiveBuffer: paced == 0 ? 65_536 : 8_192,
+                    below: paced == 0 ? null : s => new RecordTap(s, most: paced / 50, perSecond: paced));
                 _config = new HttpsClientConfig([h2 ? "h2" : "http/1.1"]);
                 Port = _origin.Port;
                 return;
@@ -299,7 +597,8 @@ public sealed unsafe class UpstreamSlowServerTests
                 {
                     while (true)
                     {
-                        Serve(new NetworkStream(_listener.Accept(), ownsSocket: true));
+                        _socket = _listener.Accept();
+                        Serve(new NetworkStream(_socket, ownsSocket: true));
                     }
                 }
                 catch (Exception e) when (e is SocketException or ObjectDisposedException)
@@ -352,9 +651,46 @@ public sealed unsafe class UpstreamSlowServerTests
         {
             lock (_content)
             {
-                return _ended.Contains(stream);
+                return _ended.ContainsKey(stream);
             }
         }
+
+        /// <summary>How long ago a request came whole, ms.</summary>
+        /// <param name="stream">Its stream (HTTP/1.1's: 1).</param>
+        /// <returns>The time; -1 before it did.</returns>
+        internal long SinceEnded(int stream)
+        {
+            lock (_content)
+            {
+                return _ended.TryGetValue(stream, out long at) ? _clock.ElapsedMilliseconds - at : -1;
+            }
+        }
+
+        /// <summary>How long ago it began an answer that it does not end, ms.</summary>
+        internal long SinceBegan => _clock.ElapsedMilliseconds - Volatile.Read(ref _began);
+
+        /// <summary>Begins an answer, which goes on with <see cref="End"/> or not at all: its head, 200, and over HTTP/1.1 half of its content.</summary>
+        /// <param name="stream">Its stream (HTTP/1.1's: 1).</param>
+        /// <exception cref="IOException">The client is gone.</exception>
+        internal void Begin(int stream)
+        {
+            Moved();
+            Volatile.Write(ref _began, _clock.ElapsedMilliseconds);
+            _stream.Write(_h2 ? H2Peer.Frame(H2Peer.Headers, H2Peer.EndHeaders, stream, [0x88]) : [.. "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nto"u8]);     // (0x88: ":status: 200", HPACK's static table)
+        }
+
+        /// <summary>The rest of an answer that <see cref="Begin"/> began: with it, "took" is its content.</summary>
+        /// <param name="stream">Its stream (HTTP/1.1's: 1).</param>
+        /// <exception cref="IOException">The client is gone.</exception>
+        internal void End(int stream)
+        {
+            Moved();
+            _stream.Write(_h2 ? H2Peer.Frame(H2Peer.Data, H2Peer.EndStream, stream, [.. "took"u8]) : [.. "ok"u8]);
+        }
+
+        /// <summary>It falls off the network (<see cref="NetworkCable"/>): nothing goes from the client to it or back from now on. In the clear alone.</summary>
+        /// <exception cref="SocketException">The kernel refused it.</exception>
+        internal void FallSilent() => NetworkCable.Pull(_socket!);
 
         /// <summary>What a test that fails says of it.</summary>
         /// <returns>How far it came, how long its longest pause was, and what ended it.</returns>
@@ -489,7 +825,7 @@ public sealed unsafe class UpstreamSlowServerTests
             _content[1] += octets.Length;
             if (_content[1] >= _left)
             {
-                _ended.Add(1);
+                _ended.TryAdd(1, _clock.ElapsedMilliseconds);
             }
 
             return octets.Length;
@@ -553,7 +889,7 @@ public sealed unsafe class UpstreamSlowServerTests
             else if (_frame.Type is H2Peer.Data or H2Peer.Headers && (_frame.Flags & H2Peer.EndStream) != 0)
             {
                 _content.TryAdd(_frame.Stream, 0);
-                _ended.Add(_frame.Stream);
+                _ended.TryAdd(_frame.Stream, _clock.ElapsedMilliseconds);
             }
         }
     }

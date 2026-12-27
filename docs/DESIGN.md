@@ -14678,12 +14678,27 @@ fifteen above. The sixth had found a fault of HTTP/3's. The seventh, `Http2Frame
 
 The kernel is asked as a window ends (`ha_conn_way`, one `getsockopt` of `TCP_INFO`): how much the other side acknowledged in all, whether more is on its way, and how long ago octets last left for it. What moved there counts as what moved here does; an answer is in progress until the client's kernel has it whole; a request's window
 runs from the last octet that left. Over HTTP/2 each stream notes where its last frame ends in the output (`usend.h2_went`), so one that lies behind another's content has its own time from when the server came to it, and one that the server has and does not answer is given up alone, whatever else moves. That note is all that a request
-pays: eight octets, and a few instructions a frame. Where a kernel tells nothing (gVisor's leaves the structure all but empty) our own count decides alone, as before.
+pays: eight octets, and a few instructions a frame. Where a kernel tells nothing (a sandbox that refuses the question, or gVisor, which tells its round trips there and none of this) our own count decides alone, as before.
 
-What stays: a client is seen to read only when its kernel says that there is room again, and Linux says so once a sixteenth of the receive buffer is free and a whole segment, 64 KiB over loopback. At a window of one second, readers of 100,000 octets a second and less are still cut there, those of 200,000 and more no longer. The
-default is a minute; the footguns say it.
+What stays: a client is seen to read only when its kernel says that there is room again. Linux frees a packet's memory once its last octet was read, and over loopback a packet has up to 64 KiB: a slow reader had to read 127,000 octets of the default buffer's 128 KiB before anything left for it again, and 364,000 of one of 416 KiB
+(measured on Linux 6.12). So at a window of one second readers of 100,000 octets a second and less are still cut there, those of 200,000 and more no longer. The default is a minute; the footguns say it.
 
-Shown by 23 tests on each backend, `UpstreamSlowServerTests` first, of which 20 fail over the library of before; the other three hold there too, as they should. `OutlastsAPortThatIsNobodysForAMoment`, alone over held workers, failed in 40 of 120 rounds before, and in none of 120 since.
+Shown by 38 tests on each backend, `UpstreamSlowServerTests` first, of which 30 fail over the library of before; the other eight hold there too, as they should. `OutlastsAPortThatIsNobodysForAMoment`, alone over held workers, failed in 40 of 120 rounds before, and in none of 120 since.
+
+*What the mutants asked* (2026-12-27, before any of it was on `main`). Of the first 39 mutants of the change 16 survived its tests, a 17th when they were asked again, and three of the answers were more than a missing test:
+
+- **A kernel that tells nothing** was known by a segment size of 0, as gVisor had it in release-20260601.0. No test had such a kernel, so the suite's tests were run inside gVisor by hand, and its release-20261226.0 tells the segment size. There "0 ms ago" was believed: a window that begins just now each time it ends never ends, and a
+  request to a server that never answers was waited for until its test gave up. What is looked at now is the three counts themselves: on a client's connection one of them is above 0 wherever they are told, for its SYN counts as acknowledged. `tests/native/untold.c` answers in the kernel's place, as gVisor does and as a sandbox that
+  refuses.
+- **An answer that had begun was given up whatever went,** over HTTP/1.1, and the mutant that asked the kernel there as well was right. A server that sends its head at once and reads the request then had one window for the rest of its answer, however steadily it read. It has the time that the request needs now, as it had over HTTP/2
+  and HTTP/3. An answer that its caller gave up keeps to its own time (`httpasm_upstream_drain`).
+- **Two were set aside at first, by reasoning alone:** loopback seemed to bring neither a request that lies among sealed records for long, nor refusals that come one by one. Far servers bring both. A socket of 16 KiB and a server that takes 40,000 octets a second show the first; for the second the test sends from the client's own
+  socket to a port that is nobody's.
+
+The change as it stands has 41 mutants. All of them are caught, one by `untold` alone.
+
+*CI's first run of these commits lost a process* (52104823098) to a segmentation fault, and it was the tests' own. `WaitsForEachPieceOfASlowAnswer` had queued a request to the thread pool, which had not begun it after five seconds; the test failed and freed its client, and then the request began, on NULL. Step 9d had met the same end
+(run 48292673837) and mended half of it. A call behind `Dispose` is refused now, as `TestServer`'s are, and the pool begins with 128 threads (`PoolThreads`): past one for each processor it adds one or two a second else, and the tests block theirs.
 
 The four that had raced themselves: a key update that has to be refused, because nothing was sent since the last one, was allowed by a probe of the client's to a late server (the test reads the numbers now); a bucket fills as its worker reads the clock, once a turn, and a worker held up through the pause in between has the flood and
 what follows in one turn; "within 50 ms" had to be so the first time; and a client that is to open a window every 100 ms was silent for 300 itself.
@@ -14693,6 +14708,8 @@ HTTP/2 connection that ends as idle closes right behind its GOAWAY, though the c
 
 Lesson: a test that has to be widened a second time is telling something. `ServerTests.SendsAnswersLongerThanTheIdleTimeout` met the first of these faults whenever a busy machine slowed its reader down. It was given 300 ms, then 700, then two seconds and 16 MiB, then a reader that measures its own pace before it blames the server
 (7156535b1, f5db1ea90, beeb6389e, fdb9e8533), each time for a machine that was too busy. What a client at that pace would see was not asked.
+
+And one more: a mutant that survives is a question about the code, not about the tests alone. Of these seventeen, two were faults of the code.
 
 *Left, on the owner's word: a QUIC handshake has no limit of its own.* TLS's over TCP counts against `idle_timeout_ms`, as a request's head does. Over QUIC the configuration's `max_idle_timeout` is all there is: each datagram of the client's begins it anew, and 0 is none. Measured with `idle_timeout_ms` at one second: the next client
 was still refused 20 s behind one datagram of a hello, and 20 s behind a client that had been served and fell silent, while with a `max_idle_timeout` of two seconds it was served after 3.1 and 2.0. The pages had promised `idle_timeout_ms` for every connection, and two of them that a client past the cap is dropped; they say what is so

@@ -152,7 +152,8 @@ bursts keeps as many as its largest burst had requests.
   member rests after a failed dial there is nothing to wait for but time: it is tried again every quarter of a second, for `try_duration_ms` (5 seconds).
 - **A content has the time it needs,** a request's as well as an answer's. `response_timeout_ms` (30 seconds) bounds the wait for an answer's head, and
   how long a content may stand still. A request's content moves for as long as its server's kernel takes octets of it, though the socket on this side has
-  them all, or has no room for more. The wait for the head begins when the last of them has left ([what moved](timers.md#what-moved)).
+  them all, or has no room for more. The wait for the head begins when the last of them has left ([what moved](timers.md#what-moved)), and so does the wait
+  for the rest of an answer that began sooner.
 - **HTTP/2 and HTTP/3:** one connection to a member on each worker that sends to it. With `HTTPASM_UPSTREAM_ONE_WORKER`
   every post of the upstream goes to one worker, so there is one connection per origin, as .NET's handler keeps:
   `HttpAsmHandler`'s default, cheaper a request in every scenario measured. Requests past the server's stream limit

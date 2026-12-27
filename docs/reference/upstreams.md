@@ -422,7 +422,8 @@ typedef struct httpasm_upstream_options {
                                            request's as well as the answer's; default 30000. (C5) A
                                            request has left once the server's kernel has it, not
                                            before: one of many megabytes to a server that takes them
-                                           slowly has this long from its last octets on */
+                                           slowly has this long from its last octets on, for its
+                                           answer's rest too, where that began before them */
     uint32_t keepalive_ms;              /* an idle connection closes after this; default 5000. (C5) Sooner
                                            where its server says how long it keeps one (an answer's
                                            Keep-Alive: timeout=N): a second before that, so that no
