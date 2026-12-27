@@ -699,7 +699,8 @@ public sealed unsafe class UpstreamH2Tests
         var leaves = new Thread(() =>
         {
             using Socket socket = listener.AcceptSocket();
-            listener.Stop();                                // (whoever dials again is refused)
+            listener.Stop();
+            OriginPorts.AwaitRefusal(port);                 // (whoever dials again is refused)
             _ = RawUpstream.ReadHead(socket);
             socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nserved"u8);
             taken = RawUpstream.TryReadHead(socket, out string head, out _) && head.StartsWith("GET /again ", StringComparison.Ordinal);
@@ -6526,8 +6527,14 @@ internal sealed class RawH2Origin : IDisposable
     public bool Failed => !failures.IsEmpty;
 
     /// <summary>(C4c) Stops listening, the connections there are left as they are: a connect to the port is refused from here
-    /// on.</summary>
-    public void Refuse() => listener.Stop();
+    /// on (<see cref="OriginPorts.AwaitRefusal"/>).</summary>
+    /// <exception cref="TimeoutException">The port still let clients in five seconds later.</exception>
+    public void Refuse()
+    {
+        int port = Port;
+        listener.Stop();
+        OriginPorts.AwaitRefusal(port);
+    }
 
     /// <summary>Stops listening and closes every connection (over TLS, the peers first, then their bridges). Footgun: once -
     /// the bridges' native memory is freed each time.</summary>

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
@@ -367,26 +368,32 @@ public sealed class ListenerTests
     /// them (a receive timeout), which is what a listener with nothing behind it does.</exception>
     private static string? Reach(IPAddress address, int port)
     {
-        using var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { ReceiveTimeout = 10_000 };
-        try
+        for (var clock = Stopwatch.StartNew(); ; Thread.Sleep(1))
         {
-            socket.Connect(address, port);
-        }
-        catch (SocketException e) when (e.SocketErrorCode == SocketError.ConnectionRefused)
-        {
-            return null;
-        }
+            using var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { ReceiveTimeout = 10_000 };
+            try
+            {
+                socket.Connect(address, port);
+                socket.Send("GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"u8);
+                var answer = new MemoryStream();
+                byte[] buffer = new byte[4096];
+                int n;
+                while ((n = socket.Receive(buffer)) > 0)
+                {
+                    answer.Write(buffer, 0, n);
+                }
 
-        socket.Send("GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"u8);
-        var answer = new MemoryStream();
-        byte[] buffer = new byte[4096];
-        int n;
-        while ((n = socket.Receive(buffer)) > 0)
-        {
-            answer.Write(buffer, 0, n);
+                return Encoding.Latin1.GetString(answer.ToArray());
+            }
+            catch (SocketException e) when (e.SocketErrorCode == SocketError.ConnectionRefused)
+            {
+                return null;
+            }
+            catch (SocketException e) when (e.SocketErrorCode == SocketError.ConnectionReset && clock.ElapsedMilliseconds < 5_000)
+            {
+                // let in by a child process's copy of a listener that is closed, until its program began (OriginPorts.AwaitRefusal)
+            }
         }
-
-        return Encoding.Latin1.GetString(answer.ToArray());
     }
 
     /// <summary>

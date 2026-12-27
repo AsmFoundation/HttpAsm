@@ -71,6 +71,34 @@ internal static class OriginPorts
         }
     }
 
+    /// <summary>Waits until whoever dials a port of 127.0.0.1 is refused, once its listener was closed. A child process that a test beside
+    /// this one starts has a copy of the listener between its fork and its exec: it lets clients in for as long, and they are reset as
+    /// the child's program begins. One refusal is the end of it, for no later child has a copy.</summary>
+    /// <param name="port">The port. Nobody else may listen there meanwhile, or the wait is in vain.</param>
+    /// <exception cref="TimeoutException">Somebody was still let in after five seconds.</exception>
+    /// <exception cref="SocketException">A dial failed for another reason than a refusal or a reset.</exception>
+    public static void AwaitRefusal(int port)
+    {
+        for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < 5_000; Thread.Sleep(1))
+        {
+            using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            try
+            {
+                client.Connect(IPAddress.Loopback, port);
+            }
+            catch (SocketException e) when (e.SocketErrorCode == SocketError.ConnectionRefused)
+            {
+                return;
+            }
+            catch (SocketException e) when (e.SocketErrorCode == SocketError.ConnectionReset)
+            {
+                // let in by a child, whose program began just then
+            }
+        }
+
+        throw new TimeoutException($"port {port} still let clients in five seconds after its listener was closed");
+    }
+
     /// <summary>A port nothing holds at this moment, over TCP or UDP: for a server that makes its own sockets from a number. No other
     /// caller of this process is given it; another process's would have to begin at the same place.</summary>
     /// <returns>Its number.</returns>

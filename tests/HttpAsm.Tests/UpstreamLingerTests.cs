@@ -504,12 +504,14 @@ public sealed unsafe class UpstreamLingerTests
             {
                 Assert.True(answered.Wait(8_000), "the client never had the answer");
                 int socket = OwnSocket.To(Volatile.Read(ref port));
-                while (OwnSocket.NotSent(socket) > 65_536 || !SpinWait.SpinUntil(() => OwnSocket.NotSent(socket) == 0, 20))
+
+                // Its socket is full while the client's has something unsent: one piece taken makes room. Where the client's has nothing for a moment, the library's output may have the rest yet, of which more comes than there is room for: then the
+                // acknowledgment of it stays away, and it goes on. (Until that was asked in here, one of 36 passes of the suite on CI's machines waited for it for ever.)
+                while (left() > 0 && (OwnSocket.NotSent(socket) > 65_536 || !SpinWait.SpinUntil(() => OwnSocket.NotSent(socket) == 0, 20) || !SpinWait.SpinUntil(() => OwnSocket.OnTheWay(socket) == 0, 500)))
                 {
-                    take(1);                                    // (its socket is full, and the client's has the rest)
+                    take(1);
                 }
 
-                Assert.True(SpinWait.SpinUntil(() => OwnSocket.OnTheWay(socket) == 0, 8_000), "the server's kernel never acknowledged it");
                 unread = Math.Max(0, left());
                 if (how == Ends.Goaway)
                 {
