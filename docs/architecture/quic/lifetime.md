@@ -33,6 +33,10 @@ at the limit it still waits at, and the peer's acknowledgment restarts both time
 limit, the frames stop. With no idle timeout at all (neither side announced one) nothing ends the connection,
 and nothing is said again.
 
+**Footgun:** a server needs one. In a handshake it goes by its own alone, and no other limit ends a handshake that
+its client left in the middle: with `max_idle_timeout` 0 such a client keeps its place among `quic_connections` for
+good.
+
 ## The last packet number
 
 A packet number space never sends 2^62 - 1 (RFC 9000 12.3): a connection that reaches it drains at once -

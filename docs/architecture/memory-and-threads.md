@@ -15,8 +15,8 @@
   allocates blocks for its cookies and keeps every one, to use again, until it is destroyed.
 - **The sizes are the options'.** An HTTPS connection holds its TLS configuration's memory and about 34 KiB
   of records besides; a QUIC connection holds `quic->memory` and about 9 KiB; a server holds
-  `quic_connections` QUIC connections per worker at most (1,024 by default), and drops a client's first
-  datagram past that (the client tries again).
+  `quic_connections` QUIC connections per worker at most (1,024 by default), and refuses the next client
+  (CONNECTION_REFUSED).
 
 An allocation that fails is an error the call returns (`-ENOMEM`, or the record's error), never a crash:
 the fault-injection suite fails every allocation of a server's whole life in turn and checks each one (see

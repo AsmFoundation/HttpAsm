@@ -56,6 +56,8 @@
 - **A stream never consumed to its end, or never finished, keeps its slot** - and a slot of the peer's is a stream it
   may not open.
 - **An idle connection stays only by sending** (`httpasm_quic_ping`), never by calling more often.
+- **A server without an idle timeout keeps whoever vanished:** `params.max_idle_timeout` 0 is none, in a handshake too, and
+  each such client holds one of `quic_connections` for good. `idle_timeout_ms` is TCP's alone.
 - **A datagram queued for a larger path that the connection left is dropped unsent.**
 - **`httpasm_quic_open_ct` leaves the plaintext 4 octets past the packet number's start,** not where
   `httpasm_quic_open` leaves it.

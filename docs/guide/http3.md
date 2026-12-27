@@ -33,6 +33,7 @@ behind a balancer, say. See [Alt-Svc](../architecture/http/alt-svc.md).
 | `config.cc`, `config.slow_start` | CUBIC with HyStart++ | the default measured best across 216 simulated networks |
 | `config.flight` | 256 packets | paths whose bandwidth times round trip passes what 256 datagrams carry (about 30 Mbit/s at 80 ms) |
 | `HTTPASM_QUIC_CF_RESUME` | off | Careful Resume: returning clients start near the rate they had |
+| `params.max_idle_timeout` | none: yours to set | always (30,000 ms, say): it ends the connection of a client that vanished. Without it such a client keeps its place among `quic_connections` for good, in the middle of its handshake too |
 | `params.initial_max_data` | none: yours to set | it bounds what a connection may hold when packets are lost: up to that and a quarter more, from the heap, for as long as a gap is open |
 | `config.window_most` | 0: a stream's receive window stays as `params` gave it | clients far away that upload: the window doubles, up to this, while the client waits for it (the library's clients set 16 MiB for what they download) |
 | `config.room` | the heap | that memory's source: a pool of your own, or a budget over all connections (answer NULL and the packet is dropped, for the client to send again) |

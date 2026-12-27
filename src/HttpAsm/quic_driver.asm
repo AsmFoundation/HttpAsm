@@ -1358,8 +1358,9 @@ qd_new:
 ; client ends at once rather than sending its Initial again into silence; (M5's client, C5) refused as well while its
 ; client is one refused lately (quicw.refused): a hello with a post-quantum key share takes two datagrams, as a
 ; browser's does, and a slot may be free again between the two. The second alone opened a connection then, for a client
-; that had been told to go, and that held the slot for the idle timeout, 30 s (until 2026-12-27; in 11 of 64,000 rounds
-; in which clients came to a server of one connection until its slot was free); answered with a Retry when the server asks
+; that had been told to go, and that held the slot until the configuration's idle timeout (until 2026-12-27; in 11 of
+; 64,000 rounds in which clients came to a server of one connection until its slot was free); answered with a Retry when
+; the server asks
 ; every client for one (HTTPASM_SERVER_QUIC_RETRY) or holds quic_retry_above handshakes, and the Initial carries no
 ; token (a token is a Retry's or a NEW_TOKEN's: httpasm_quic_accept validates it); else a connection
 ; (httpasm_quic_accept), routed by its handshake ID and the client's original Destination ID.

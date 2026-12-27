@@ -19,11 +19,12 @@ The body is read whole before the handler runs, on every version: streaming bodi
 
 | Limit | Default | Past it |
 |---|---|---|
-| Idle, or a head not complete | 60 s (`idle_timeout_ms`) | the connection closes |
+| Idle, or a head not complete (HTTP/1.1 and HTTP/2) | 60 s (`idle_timeout_ms`) | the connection closes |
+| Nothing comes over a QUIC connection, its handshake complete or not | none, unless `quic->params.max_idle_timeout` names one, or the client's own does | the connection ends, silently |
 | A transfer's pace | 240 octets a second (`min_data_rate`) | the connection closes at its window's end |
 | Output waiting to be sent | 1 MiB | the connection is not read until it drains |
 | A stop's grace for exchanges in flight | 5 s | whatever remains closes |
-| QUIC connections a worker holds | 1,024 (`quic_connections`) | a client's first datagram is dropped; it tries again |
+| QUIC connections a worker holds | 1,024 (`quic_connections`) | the next client is refused (CONNECTION_REFUSED), and what else comes of its hello within half a second |
 | Handshakes in progress on a worker before new clients must prove their address | never (`quic_retry_above`: 0) | above the number set, a new client whose first Initial carries no token gets a Retry first |
 
 See [Timers and timeouts](../engine/timers.md) for how the windows are judged.

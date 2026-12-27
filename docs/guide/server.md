@@ -28,7 +28,7 @@ httpasm_server_destroy(server);
 | `address4`, `address6`, `scope_id`, `flags` | both families, unspecified addresses | which families listen and on what (below) |
 | `workers` | one per CPU the process may run on | the worker threads |
 | `max_body` | 1 MiB | a request body past it is answered 413 |
-| `idle_timeout_ms` | 60,000 | a connection idle, or a head not complete, this long is closed |
+| `idle_timeout_ms` | 60,000 | an HTTP/1.1 or HTTP/2 connection idle, or a head not complete, this long is closed (HTTP/3: `params.max_idle_timeout`, see [HTTP/3](http3.md)) |
 | `min_data_rate` | 240 octets a second | a transfer slower than this is closed at its window's end |
 | `limits` | 65,536-octet heads, 8,192-octet targets, 128 fields | HTTP's head limits (431, 414) |
 | `refusal_status`, `refusal_retry_after` | 503, none | a full ring's answer over HTTP/1.1 |

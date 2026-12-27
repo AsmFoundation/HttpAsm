@@ -38,7 +38,7 @@ sent the alert - it refused something of the client's - rather than the client's
 | Symptom | Cause |
 |---|---|
 | Clients never use HTTP/3 | they did not see Alt-Svc - it rides HTTPS answers only, not cleartext ones - or a firewall drops UDP |
-| A client ends with CONNECTION_REFUSED (0x02) | the worker holds `quic_connections` connections already, or it stops |
+| A client ends with CONNECTION_REFUSED (0x02) | the worker holds `quic_connections` connections already - a vanished client's counts until `max_idle_timeout` ends it, and for good without one -, or it stops |
 | A client's first datagram unanswered | it is under 1,200 octets; or its worker has more than some thousand of them to refuse a second, and answers no more than that |
 | `httpasm_client_connect_quic` fails `-ECONNREFUSED` | nothing listens on the UDP port, or no QUIC version in common |
 | Answers time out under loss | see [Loss recovery](../architecture/quic/loss-recovery.md); `-ETIMEDOUT` comes after `timeout_ms` of silence |

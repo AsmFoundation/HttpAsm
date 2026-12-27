@@ -70,7 +70,8 @@ typedef struct httpasm_server_options {
     uint64_t max_body;          /* request bodies past this get 413; default 1 MiB */
     uint32_t workers;           /* worker threads; default: the CPUs this process may run on */
     uint32_t idle_timeout_ms;   /* a connection idle, or a request head not complete, this long
-                                   is closed; default 60000 (see min_data_rate) */
+                                   is closed; default 60000 (see min_data_rate). TCP's alone: a QUIC
+                                   connection goes by quic->params.max_idle_timeout */
     uint32_t address4;          /* (6a) the IPv4 address to listen on, network byte order (0:
                                    0.0.0.0); whether IPv4 listens: HTTPASM_SERVER_IPV4 */
     uint16_t port;              /* 0: any free port (httpasm_server_port tells which); every
@@ -138,7 +139,9 @@ typedef struct httpasm_server_options {
      * reset key and - for Retry -
      * token key set, and cid_length 0 or 8 (the steering program reads 8-octet IDs); kept by pointer
      * and left as it is while the server runs, its steer, steer_shift and worker left 0: each start
-     * copies it per worker and steers each copy's IDs to that worker. NULL: TCP alone - and then
+     * copies it per worker and steers each copy's IDs to that worker. Footgun: a client that vanishes
+     * keeps its place among quic_connections until params.max_idle_timeout ends its connection, in the
+     * middle of its handshake too: with 0, none, for good. NULL: TCP alone - and then
      * QUIC's options (HTTPASM_SERVER_QUIC_RETRY, quic_connections, quic_retry_above) must be 0:
      * create refuses them (-EINVAL), as it refuses a flag it does not know. */
     const httpasm_quic_config *quic;

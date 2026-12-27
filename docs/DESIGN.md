@@ -14633,12 +14633,16 @@ which was a copy there.
 *Half of a hello* (2026-12-27). Then 36 passes over the commits of these records, on CI's machines (480,960 tests), had two failures. One was a slip of a new test's: its scripted server took "all that was handed over has left" for "all has left". The other was the QUIC server's. `QuicServerTests.RefusesFirstDatagramsPastTheConnectionCap` has a
 server of one connection refuse a client, ends the connection that it holds, and sends clients until one is served; of forty, none was.
 
-A hello with a post-quantum key share takes two datagrams, as a browser's does. The first was refused at the cap, the slot became free in the next moment, and the second opened a connection by itself: for a client that had been told to go, of which nothing more would come, and which held the slot until the idle timeout. It happened in 11 of 63,990
-rounds of that test's work. Made on purpose - the second datagram held back until the slot was free -, the next client was served 29.9 seconds later. A worker of the usual 1,024 connections lost one slot of many so, but it did while it had none to spare.
+A hello with a post-quantum key share takes two datagrams, as a browser's does. The first was refused at the cap, the slot became free in the next moment, and the second opened a connection by itself: for a client that had been told to go, of which nothing more would come, and which held the slot until the idle timeout (30 s in these
+tests; for good where the configuration names none). It happened in 11 of 63,990 rounds of that test's work. Made on purpose - the second datagram held back until the slot was free -, the next client was served 29.9 seconds later. A worker of the usual 1,024 connections lost one slot of many so, but it did while it had none to spare.
 
 Each worker remembers its last 64 refusals for half a second now, by the first 8 octets of the Destination ID, which a client draws at random and names in every datagram until it is answered. What else comes under them is refused as well, room or not (`qd_start_connection`). Half a second is far more than lies between a hello's two datagrams, and
 less than the 999 ms behind which a client that missed its refusal says its hello again. One that is refused for being known is not noted anew, so nobody is refused for longer than that once there is room. A server that refused nobody in the last half second compares two times for each new connection, and that is all.
 *Not taken:* to let a hello's first octets alone begin a connection. The order of the datagrams is the network's, and a client whose second came first would wait for its probe timeout.
-Shown by `RefusesTheRestOfAHelloThatItRefused`, which the driver of before fails each time, and by `ServesAClientThatMissedItsRefusal`; 14 mutants, all caught.
+Shown by `RefusesTheRestOfAHelloThatItRefused`, which the driver of before fails each time, and by `ServesAClientThatMissedItsRefusal`; 14 mutants, all caught. Sixteen whole passes on CI's machines behind it (213,808 tests) had no failure.
+
+*Left, on the owner's word: a QUIC handshake has no limit of its own.* TLS's over TCP counts against `idle_timeout_ms`, as a request's head does. Over QUIC the configuration's `max_idle_timeout` is all there is: each datagram of the client's begins it anew, and 0 is none. Measured with `idle_timeout_ms` at one second: the next client
+was still refused 20 s behind one datagram of a hello, and 20 s behind a client that had been served and fell silent, while with a `max_idle_timeout` of two seconds it was served after 3.1 and 2.0. The pages had promised `idle_timeout_ms` for every connection, and two of them that a client past the cap is dropped; they say what is so
+now. The lead would count a QUIC handshake against `idle_timeout_ms` as well.
 
 *Left, for C6 and on the owner's word:* what the records above name under "Left"; the questions for the owner are written down as pages. Next: C6, parity.
