@@ -309,7 +309,7 @@ public sealed unsafe class UpstreamRaceWorkersTests
                 Assert.Equal((0, 20), (call.Error, call.Version));
             });
             Assert.Single(calls.Select(call => call.Thread).Distinct());
-        }, o => o with { Flags = o.Flags | UpstreamAbi.OneWorker | UpstreamAbi.MultipleHttp2Connections, MaxConnections = ForAll });
+        }, o => o with { Flags = o.Flags | UpstreamAbi.OneWorker | UpstreamAbi.MultipleHttp2Connections, MaxConnections = ForAll, ResponseTimeoutMs = 120_000 });     // (else the first of the seventy ends where they take half a minute, and the next one goes to its connection, whose server reads no more)
     }
 
     /// <summary>

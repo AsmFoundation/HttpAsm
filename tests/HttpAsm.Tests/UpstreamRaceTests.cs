@@ -883,7 +883,12 @@ public sealed unsafe partial class UpstreamRaceTests
             {
                 using var engine = new H2Engine();
                 var clock = Stopwatch.StartNew();
-                H2Call[] calls = [.. Enumerable.Range(0, 2).Select(i => engine.Send(upstream, "GET", $"/{i}"))];
+                H2Call[] calls;
+                using (engine.Gather())                                     // (together: a thread that stops between the two finds the first one failed, and the second dials anew)
+                {
+                    calls = [.. Enumerable.Range(0, 2).Select(i => engine.Send(upstream, "GET", $"/{i}"))];
+                }
+
                 int expected = tcp switch { "refused" => DialError.Of(Econnrefused), "alert" => NoApplicationProtocol, _ => Eproto };
                 foreach (H2Call call in calls)
                 {

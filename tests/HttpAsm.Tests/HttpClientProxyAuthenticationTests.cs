@@ -813,7 +813,7 @@ public sealed class HttpClientProxyAuthenticationTests
         using HttpClient client = ProxyCases.Client(which, ProxyCases.At(through, credentials: credentials), pki.Root);
         string url = tunnel ? "https://origin.test/" : "http://origin.test/";
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ends);
-        Task<HttpResponseMessage> sending = client.GetAsync(url, cancel.Token);
+        Task<HttpResponseMessage> sending = Task.Run(() => client.GetAsync(url, cancel.Token), Ends);   // (not on this thread: an answer that is there before the call has returned goes on in it, and the credentials would block the one that lets them go)
         Assert.True(await asked.WaitAsync(10_000, Ends), "the credentials were never asked");
         await cancel.CancelAsync();
         if (!tunnel)

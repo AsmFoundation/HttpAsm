@@ -14641,6 +14641,27 @@ less than the 999 ms behind which a client that missed its refusal says its hell
 *Not taken:* to let a hello's first octets alone begin a connection. The order of the datagrams is the network's, and a client whose second came first would wait for its probe timeout.
 Shown by `RefusesTheRestOfAHelloThatItRefused`, which the driver of before fails each time, and by `ServesAClientThatMissedItsRefusal`; 14 mutants, all caught. Sixteen whole passes on CI's machines behind it (213,808 tests) had no failure.
 
+*A thread that stops between two calls* (2026-12-27). The next run of CI's had three red tests that nobody had seen fail before, and none was the library's fault. `AdoptsAnHttp11DialWhoseServerChoosesH2` posts two requests that have to reach their upstream together; its thread stopped between the two, the first was answered, and the
+second found that connection idle. `TellsTheRefusalOfAnEmptyContentThatCanBeReadOnce` read a count that its server's thread takes behind the octets of its refusal, and had not taken yet. `GivesUpADialItsFirstRequestLeft` waited for a second client at a silent port, where the new dial had drawn the old one's port ("Its client had the
+port of the one before", above, in a probe that still told its clients by their addresses). That one could have been the library's, so it was made on purpose: 79,888 rounds of its work had a new dial each, 38 ms behind its request at the latest, and in two of them the port was the same. The probe tells a dial by the connection ID that
+it draws now.
+
+So the whole suite was asked at once which of its tests depend on how fast a thread goes: with a thread held up for 30 ms behind each call by which a test asks the client library for something, then behind each send of a .NET socket, so of the scripted servers and the raw clients, then behind each receipt; on both backends, on CI's
+machines and on the lab, and once with the same patches and nothing held, which had no failure. 32 test methods were named by any of these runs. 17 had raced themselves, or stood on a window that such a stall takes away, and are mended:
+
+- **Two requests that belong together** are posted while the worker is held (`H2Engine.Gather`), so that it takes them as one batch: three tests.
+- **What the other side does behind its answer** is waited for: a record that it takes, a connection that it closes (`httpasm_upstream_in_use` says 0 then), where 50 ms had been given for it.
+- **A time is taken before what begins it.** Behind it, a silence of 200 ms looked like one of 171.
+- **A raw client whose send fails reads on:** the server's last word had come before the reset, and the test stopped without it.
+- **A callback that blocks was called on the very thread that was to let it go.** An answer that is there before `SendAsync` has returned goes on inside that call, credentials and all; the test sends from another thread.
+- **HTTP/3 has 100 ms from TCP's refusal,** and two tests asked it to be that fast each time; one good try of ten is enough now, as in the tests beside them.
+- **A window that was shorter than a stall** is longer, or judged with the time that went by: a try window of 100 ms, an idle time of 300, a second for twenty requests, half a minute for seventy.
+- **.NET's handler sends its next request into the end of a connection** that an HTTP/1.0 answer closes without saying so (the guide has that difference). The scenarios that all handlers go through knew it by the name that failure has where the end comes at once, not by the one it has a moment later.
+
+The other 15 judge the best of several rounds, or ask how many rounds took place: a thread that stops costs them a round, and one that stops every time costs them all. None of the 32 pointed at the library.
+
+Lesson: a race that shows once in some hundred passes of a suite need not be waited for. Threads that are held up where they can lose one asked every test within an hour what more than two hundred whole passes had asked by chance.
+
 *Left, on the owner's word: a QUIC handshake has no limit of its own.* TLS's over TCP counts against `idle_timeout_ms`, as a request's head does. Over QUIC the configuration's `max_idle_timeout` is all there is: each datagram of the client's begins it anew, and 0 is none. Measured with `idle_timeout_ms` at one second: the next client
 was still refused 20 s behind one datagram of a hello, and 20 s behind a client that had been served and fell silent, while with a `max_idle_timeout` of two seconds it was served after 3.1 and 2.0. The pages had promised `idle_timeout_ms` for every connection, and two of them that a client past the cap is dropped; they say what is so
 now. The lead would count a QUIC handshake against `idle_timeout_ms` as well.

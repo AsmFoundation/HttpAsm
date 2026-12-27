@@ -535,7 +535,9 @@ public sealed class HttpClientRefusedContentTests
         });
         using HttpRequestMessage request = server.Post(content);
         await IsToldAsync(client.SendAsync(request, Ends), H2Peer.RefusedStream, "an empty content");
-        Assert.Equal((2, 1), (content.Asked, server.Refused.CurrentCount));
+        Assert.Equal(2, content.Asked);
+        Assert.True(await server.Refused.WaitAsync(20_000, Ends), "nothing was refused");       // (it counts behind its refusal's octets: the client may hear of it first)
+        Assert.Equal(0, server.Refused.CurrentCount);
         server.AssertNoFailures();
     }
 

@@ -1400,7 +1400,7 @@ public sealed unsafe partial class UpstreamRaceTests
                 using (udp)
                 {
                     udp.Asleep = true;
-                    Pause.AtLeast(50);                                              // TCP's connection closed
+                    Until(() => Native.UpstreamInUse(upstream) == 0, "TCP's connection closed");
                     var clock = Stopwatch.StartNew();
                     H2Call call = engine.Send(upstream, "GET", "/2");
                     Until(() => tcp.Connections == 2, "TCP's dial");

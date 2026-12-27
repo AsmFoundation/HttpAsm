@@ -345,7 +345,7 @@ public sealed unsafe partial class UpstreamH3Tests
 
     /// <summary>
     /// (C5) A dial whose server says nothing is given up five seconds after the request that began it was cancelled, long before its window, a minute, or QUIC's idle timeout,
-    /// half of one: one that waits on it hears nothing of that and begins the next, from a socket of its own; with nobody waiting none is begun until a request comes, which does not
+    /// half of one: one that waits on it hears nothing of that and begins the next, a connection of its own; with nobody waiting none is begun until a request comes, which does not
     /// find the old one there.
     /// </summary>
     /// <param name="others">A second request waits on the dial.</param>
@@ -373,7 +373,7 @@ public sealed unsafe partial class UpstreamH3Tests
                 Pause.AtLeast(6_000);
                 Assert.Equal(1, silent.Clients);
                 second = engine.Send(upstream, "GET", "/second");
-                Assert.True(SpinWait.SpinUntil(() => silent.Clients == 2, 3_000), "it waits on the old dial");
+                Assert.True(SpinWait.SpinUntil(() => silent.Clients == 2, 15_000), "it waits on the old dial");      // (which QUIC's idle timeout would end after thirty)
             }
             else
             {

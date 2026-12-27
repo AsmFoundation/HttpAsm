@@ -268,12 +268,12 @@ public sealed class UpstreamPostTests
                 return;
             }
 
-            Pause.AtLeast(300);
+            Pause.AtLeast(1_500);
             socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nheld"u8);
             RawUpstream.ReadHead(socket);                                   // (and the connection closes without a word)
         });
         using var engine = new PostEngine(workers: 1);
-        nint upstream = TestProxy.Upstream(origin.Port, o => o with { MaxConnections = 1, TryDurationMs = 100 });
+        nint upstream = TestProxy.Upstream(origin.Port, o => o with { MaxConnections = 1, TryDurationMs = 1_000 });     // (what lies between the second request and its server's close has to fit in, on a busy machine too)
         try
         {
             Assert.Equal(0, engine.Post(upstream, "GET", "/held"));

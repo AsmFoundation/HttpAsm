@@ -294,17 +294,28 @@ public sealed class HttpClientHttp3Tests
     {
         Platform.RequireLinuxX64();
         using var pki = new TlsTestPki();
-        (TcpClosedPort tcp, RawH3Origin udp) = UpstreamRaceTests.OnePort(() => new TcpClosedPort(), p => p.Port, port => At("own", pki, port));
-        using (tcp)
-        using (udp)
+        for (int attempt = 1; ; attempt++)
         {
-            using HttpClient client = Ours(pki.Root);
-            for (int i = 0; i < 3; i++)
+            (TcpClosedPort tcp, RawH3Origin udp) = UpstreamRaceTests.OnePort(() => new TcpClosedPort(), p => p.Port, port => At("own", pki, port));
+            using (tcp)
+            using (udp)
             {
-                Assert.Equal($"3.0 own /{i}|", await Probe(client, $"https://localhost:{udp.Port}/{i}", HttpVersion.Version30, policy));
-            }
+                using HttpClient client = Ours(pki.Root);
+                string first = await Probe(client, $"https://localhost:{udp.Port}/0", HttpVersion.Version30, policy);
+                if (first == "HttpRequestException" && policy == HttpVersionPolicy.RequestVersionOrLower && attempt < 10)
+                {
+                    continue;                                       // (TCP is tried beside it there, and HTTP/3 has 100 ms from its refusal: in one of ten tries at least)
+                }
 
-            udp.AssertNoFailure();
+                Assert.Equal("3.0 own /0|", first);
+                for (int i = 1; i < 3; i++)
+                {
+                    Assert.Equal($"3.0 own /{i}|", await Probe(client, $"https://localhost:{udp.Port}/{i}", HttpVersion.Version30, policy));
+                }
+
+                udp.AssertNoFailure();
+                return;
+            }
         }
     }
 

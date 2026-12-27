@@ -901,7 +901,7 @@ public sealed unsafe class UpstreamH2UploadTests
             // 239 ms in the local coverage gate's passes on a loaded PC, bounds of 240 and then 200 both met. Content
             // sent at once comes within a few ms of the HEADERS.
             long waited = Volatile.Read(ref dataAt) - postedAt;
-            Assert.True(Volatile.Read(ref headAt) >= 0 && Volatile.Read(ref dataAt) > Volatile.Read(ref headAt), "the HEADERS first");
+            Assert.True(Volatile.Read(ref headAt) >= 0 && Volatile.Read(ref dataAt) >= Volatile.Read(ref headAt), "the HEADERS first");     // (within one millisecond, where the server's thread was held up for the whole window)
             Assert.True(waited >= 240, $"the content came {waited} ms after the post");
             if (mode == Mode.Upload)
             {

@@ -167,10 +167,10 @@ public sealed unsafe class UpstreamH2PingTests
         var clock = Stopwatch.StartNew();
         using var origin = new RawH2Origin((peer, _) =>
         {
+            Volatile.Write(ref begun, clock.ElapsedMilliseconds);   // (before this side's first word: the client's times begin behind it, and none seems shorter than it was)
             peer.Handshake((4, 0x7FFFFFFF));                        // SETTINGS_INITIAL_WINDOW_SIZE
             peer.AutoGrant = false;
             peer.SendU32(H2Peer.WindowUpdate, 0, 0x7FFFFFFFu - 65535);
-            Volatile.Write(ref begun, clock.ElapsedMilliseconds);
             if (way == Way.Blocked)
             {
                 over.Wait(20_000);
@@ -185,8 +185,13 @@ public sealed unsafe class UpstreamH2PingTests
                 {
                     if (frame.Type == H2Peer.Ping && (frame.Flags & H2Peer.Ack) == 0)
                     {
-                        Interlocked.CompareExchange(ref pinged, clock.ElapsedMilliseconds, 0);
-                        if (way == Way.Slow)
+                        bool behind = octets.Count > 0;             // (else it waited for nothing: this side's first words were slow to come)
+                        if (behind)
+                        {
+                            Interlocked.CompareExchange(ref pinged, clock.ElapsedMilliseconds, 0);
+                        }
+
+                        if (way == Way.Slow || !behind)
                         {
                             peer.SendFrame(H2Peer.Ping, H2Peer.Ack, 0, frame.Payload);
                         }
@@ -462,13 +467,14 @@ public sealed unsafe class UpstreamH2PingTests
         {
             peer.Handshake();
             int s = peer.Next().Stream;
+            var clock = Stopwatch.StartNew();                       // (each time from before what the client hears last: its silence begins behind that, and never seems shorter than it was)
             peer.SendHeaders(s, false, (":status", "200"), ("content-length", "30000"));
             peer.SendData(s, body.AsSpan(0, 10_000), false);
             for (int i = 0; i < 2; i++)
             {
-                var clock = Stopwatch.StartNew();
                 H2Frame ping = peer.ExpectFrame(H2Peer.Ping);
                 quiet.Enqueue(clock.ElapsedMilliseconds);
+                clock.Restart();
                 peer.SendFrame(H2Peer.Ping, H2Peer.Ack, 0, ping.Payload);
             }
 

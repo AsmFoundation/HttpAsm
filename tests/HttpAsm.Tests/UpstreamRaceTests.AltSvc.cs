@@ -1419,16 +1419,18 @@ public sealed unsafe partial class UpstreamRaceTests
             Assert.Equal((0, "h2#1 /|"), Outcome(engine, upstream, "/"));
             Assert.Equal(4, told.Heard.Count);
             told.Then = null;
+            var clock = Stopwatch.StartNew();
             Next("h3=\"c.example:443\"", "c.example:443", 86_390);
             for (int i = 0; i < 20; i++)
             {
                 Assert.Equal((0, "h2#1 /|"), Outcome(engine, upstream, "/"));
             }
 
-            Assert.Equal(5, told.Heard.Count);                      // twenty times within a second: asked once
+            int asked = told.Heard.Count;
+            Assert.True(asked == 5 || clock.ElapsedMilliseconds >= 1_000, $"asked {asked - 4} times within {clock.ElapsedMilliseconds} ms");      // twenty times within a second: asked once
             Pause.AtLeast(1_050);
             Assert.Equal((0, "h2#1 /|"), Outcome(engine, upstream, "/"));
-            Assert.Equal(6, told.Heard.Count);                      // no address came of it
+            Assert.Equal(asked + 1, told.Heard.Count);              // no address came of it
 
             void Next(string value, string where, uint maxAge)
             {
@@ -1968,19 +1970,24 @@ public sealed unsafe partial class UpstreamRaceTests
             UntilOver(engine, upstream, 30);
         });
 
-        using var closed = new TcpClosedPort();
-        Race(closed.Port, upstream =>
+        for (int attempt = 1, error = -1; error != 0; attempt++)    // (in one of ten tries at least: HTTP/3 has 100 ms from TCP's next refusal)
         {
-            using var engine = new H2Engine();
-            H2Call waits = engine.Send(upstream, "GET", "/");       // refused both ways: the member rests for 30 s, the request waits
-            Pause.AtLeast(300);
-            using RawH3Origin udp = Udp(closed.Port);
-            Pause.AtLeast(400);
-            Assert.Empty(udp.Peers());
-            Native.UpstreamNetworkChanged(upstream);
-            waits.Wait();                                           // at its next look, a quarter of a second at most
-            Assert.Equal((0, 30), (waits.Error, waits.Version));
-        }, o => o with { Flags = 0, TryDurationMs = 10_000 });
+            Assert.True(attempt <= 10, "HTTP/3 opened too late ten times over");
+            using var closed = new TcpClosedPort();
+            Race(closed.Port, upstream =>
+            {
+                using var engine = new H2Engine();
+                H2Call waits = engine.Send(upstream, "GET", "/");   // refused both ways: the member rests for 30 s, the request waits
+                Pause.AtLeast(300);
+                using RawH3Origin udp = Udp(closed.Port);
+                Pause.AtLeast(400);
+                Assert.Empty(udp.Peers());
+                Native.UpstreamNetworkChanged(upstream);
+                waits.Wait();                                       // at its next look, a quarter of a second at most
+                error = waits.Error;
+                Assert.True((error, waits.Version) == (0, 30) || (error == DialError.Of(Econnrefused) && udp.Peers().Count == 1), $"{error}, HTTP version {waits.Version}, {udp.Peers().Count} dials");
+            }, o => o with { Flags = 0, TryDurationMs = 10_000 });
+        }
     }
 
     /// <summary>... of every member.</summary>

@@ -268,8 +268,8 @@ internal sealed class TcpProbe : IDisposable
 }
 
 /// <summary>
-/// (M5's client, C4c) The UDP side of an origin that has no HTTP/3 though something holds the port: it counts who wrote to it -
-/// a QUIC dial is a socket of its own, so a client address each - and answers nothing, or one octet that is no packet at
+/// (M5's client, C4c) The UDP side of an origin that has no HTTP/3 though something holds the port: it counts the dials that reached
+/// it, each by the connection ID it drew (<see cref="Dial"/>), and answers nothing, or one octet that is no packet at
 /// all: enough for a client to know that something is there.
 /// </summary>
 internal sealed class UdpProbe : IDisposable
@@ -280,8 +280,8 @@ internal sealed class UdpProbe : IDisposable
     /// <summary>Whether each datagram is answered with an octet.</summary>
     private readonly bool answers;
 
-    /// <summary>Who wrote, in the order they first did, and how many datagrams each.</summary>
-    private readonly List<(EndPoint Client, int Datagrams)> clients = [];
+    /// <summary>The dials that wrote, each by its mark (<see cref="Dial"/>), in the order they first did, and how many datagrams each.</summary>
+    private readonly List<(string Dial, int Datagrams)> clients = [];
 
     /// <summary>Binds and reads.</summary>
     /// <param name="port">The port (0: one the kernel chooses).</param>
@@ -325,6 +325,19 @@ internal sealed class UdpProbe : IDisposable
     /// <summary>Closes the socket: from then on the port refuses (ICMP).</summary>
     public void Dispose() => socket.Dispose();
 
+    /// <summary>
+    /// Whose a datagram is: the Destination Connection ID's, which a dial draws at random and keeps until its server says something (RFC 9000 7.2), so for good here. Its address is no
+    /// mark of it: a new socket may draw the port of one that is closed, once in some 28,000 dials (the ephemeral ports' number; 2 of 79,888 on purpose), and a test that waited for the
+    /// second dial waited in vain (CI, 2026-12-27).
+    /// </summary>
+    /// <param name="datagram">The datagram.</param>
+    /// <param name="from">Its sender's address: the mark of what does not begin with a long header (RFC 8999 5.1), which nothing that a dial sends before it is answered does.</param>
+    /// <returns>The mark.</returns>
+    private static string Dial(ReadOnlySpan<byte> datagram, EndPoint from) =>
+        datagram.Length > 6 && datagram[0] >= 0x80 && datagram.Length >= 6 + datagram[5]
+            ? Convert.ToHexString(datagram.Slice(6, datagram[5]))
+            : from.ToString()!;
+
     /// <summary>Reads until disposed.</summary>
     private void Read()
     {
@@ -334,17 +347,18 @@ internal sealed class UdpProbe : IDisposable
             try
             {
                 EndPoint from = new IPEndPoint(socket.AddressFamily == AddressFamily.InterNetwork ? IPAddress.Any : IPAddress.IPv6Any, 0);
-                socket.ReceiveFrom(buffer, ref from);
+                int length = socket.ReceiveFrom(buffer, ref from);
+                string dial = Dial(buffer.AsSpan(0, length), from);
                 lock (clients)
                 {
-                    int i = clients.FindIndex(c => c.Client.Equals(from));
+                    int i = clients.FindIndex(c => c.Dial == dial);
                     if (i < 0)
                     {
-                        clients.Add((from, 1));
+                        clients.Add((dial, 1));
                     }
                     else
                     {
-                        clients[i] = (from, clients[i].Datagrams + 1);
+                        clients[i] = (dial, clients[i].Datagrams + 1);
                     }
                 }
 

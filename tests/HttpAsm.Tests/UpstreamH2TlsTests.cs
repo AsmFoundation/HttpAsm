@@ -355,8 +355,13 @@ public sealed unsafe class UpstreamH2TlsTests
         nint upstream = Upstream(origin.Port, UpstreamAbi.MemberTls | UpstreamAbi.MemberH2c, config.Pointer);
         try
         {
-            H2Call a = engine.Send(upstream, "GET", "/a");
-            H2Call b = engine.Send(upstream, "GET", "/b");
+            H2Call a, b;
+            using (engine.Gather())                                 // (both wait for the one handshake, however slow this thread is)
+            {
+                a = engine.Send(upstream, "GET", "/a");
+                b = engine.Send(upstream, "GET", "/b");
+            }
+
             a.Wait();
             b.Wait();
             Assert.Equal((Eproto, Eproto), (a.Error, b.Error));
@@ -403,8 +408,13 @@ public sealed unsafe class UpstreamH2TlsTests
             H2Call a = engine.Send(upstream, "GET", "/a");          // downgraded: the member marked HTTP/1.1
             a.Wait();
             Assert.Equal("h1 /a", a.BodyText);
-            H2Call b = engine.Send(upstream, "GET", "/b");          // the idle HTTP/1.1 connection
-            H2Call c = engine.Send(upstream, "GET", "/c");          // a dial of its own, the HTTP/1.1 way: h2 chosen
+            H2Call b, c;
+            using (engine.Gather())                                 // (together: a thread that stops between the two finds /b answered, and its connection idle again, for /c)
+            {
+                b = engine.Send(upstream, "GET", "/b");             // the idle HTTP/1.1 connection
+                c = engine.Send(upstream, "GET", "/c");             // a dial of its own, the HTTP/1.1 way: h2 chosen
+            }
+
             b.Wait();
             c.Wait();
             Assert.Equal(("h1 /b", "h2 /c"), (b.BodyText, c.BodyText));

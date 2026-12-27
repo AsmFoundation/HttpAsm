@@ -794,7 +794,8 @@ public sealed class Http2FrameTests
         Assert.Equal(200, c.ReadResponse(1).Status);
 
         uint? code = null;
-        for (int i = 0; i < 60 && code is null; i++)
+        bool closed = false;
+        for (int i = 0; i < 60 && code is null && !closed; i++)
         {
             try
             {
@@ -802,7 +803,7 @@ public sealed class Http2FrameTests
             }
             catch (SocketException)
             {
-                break;                                              // closed already
+                closed = true;                                      // (behind its last word, which is there to read)
             }
 
             foreach (H2Frame frame in c.FramesWithin(50))
@@ -849,7 +850,8 @@ public sealed class Http2FrameTests
         }
 
         uint? code = null;
-        for (int i = 0; i < 60 && code is null; i++)
+        bool closed = false;
+        for (int i = 0; i < 60 && code is null && !closed; i++)
         {
             try
             {
@@ -864,7 +866,7 @@ public sealed class Http2FrameTests
             }
             catch (SocketException)
             {
-                break;
+                closed = true;                                      // (behind its last word, which is there to read: it came between the last look and this send)
             }
 
             foreach (H2Frame frame in c.FramesWithin(50))
@@ -2541,7 +2543,7 @@ public sealed class Http2FrameTests
     public void AnswersAStuckUploadOnceThenCancelsItsStuckAnswer()
     {
         Platform.RequireLinuxX64();
-        using var server = NewServer(idleMs: 300);
+        using var server = NewServer(idleMs: 900);                  // (a thread that stops for as long between two of the requests below loses the connection)
         using var c = new H2Connection(server.Port, true, (4, 0));
         c.SendRequest(1, endStream: false, "POST", "/echo", ("content-length", "1000"));
         c.SendFrame(Data, 0, 1, new byte[10]);                      // 10 octets of 1,000, then nothing

@@ -228,6 +228,9 @@ public sealed partial class HttpClientScenarioTests
         /// <summary>The port of the SOCKS proxy that carries them, while the scenario runs.</summary>
         private int socks;
 
+        /// <summary>An answer of the server's ended its connection without saying so, as HTTP/1.0's do (RFC 9112 9.3): .NET's handler may have sent its next request into that end.</summary>
+        private volatile bool endsUnsaid;
+
         /// <summary>The handler's settings.</summary>
         private readonly Action<SocketsHttpHandler> settings;
 
@@ -381,9 +384,10 @@ public sealed partial class HttpClientScenarioTests
                 }
 
                 // And where it fails a request each time that ours has an answer to, there is nothing to compare: its handler sends the next request into a connection that the server is closing - after an HTTP/1.0 answer
-                // above all, which ends its connection without saying so - and can send no content twice (2 of 60,000 scenarios). Behind the SOCKS proxy that end comes a moment later, and is ResponseEnded (2 of 4,000).
+                // above all, which ends its connection without saying so - and can send no content twice (2 of 60,000 scenarios). Behind the SOCKS proxy that end comes a moment later, and is ResponseEnded (2 of 4,000);
+                // so it is where the server's thread was held up between its answer and its close (scenarios 30, 50 and 109, 2026-12-27).
                 if (got != expected && !got.Contains("HttpRequestException", StringComparison.Ordinal)
-                    && (expected.Contains("HttpRequestException: Unknown", StringComparison.Ordinal) || (way == Way.OverSocks && expected.Contains("HttpRequestException: ResponseEnded", StringComparison.Ordinal))))
+                    && (expected.Contains("HttpRequestException: Unknown", StringComparison.Ordinal) || ((way == Way.OverSocks || endsUnsaid) && expected.Contains("HttpRequestException: ResponseEnded", StringComparison.Ordinal))))
                 {
                     continue;
                 }
@@ -652,7 +656,7 @@ public sealed partial class HttpClientScenarioTests
         /// <param name="status">The status and its phrase.</param>
         /// <param name="fields">The lines it must have, each with its end.</param>
         /// <returns>It.</returns>
-        private static UpstreamReply Reply(Random random, UpstreamRequest request, string status, string fields)
+        private UpstreamReply Reply(Random random, UpstreamRequest request, string status, string fields)
         {
             bool isHead = request.Method == "HEAD", hasContent = !isHead && status[..3] is not ("204" or "304");
             var lines = new List<string>();
@@ -702,6 +706,7 @@ public sealed partial class HttpClientScenarioTests
             }
 
             closes |= isOld;                                                // (HTTP/1.0 keeps no connection unasked)
+            endsUnsaid |= isOld;
             if (closes && !isOld)
             {
                 lines.Add("Connection: close");
