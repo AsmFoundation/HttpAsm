@@ -14645,4 +14645,10 @@ Shown by `RefusesTheRestOfAHelloThatItRefused`, which the driver of before fails
 was still refused 20 s behind one datagram of a hello, and 20 s behind a client that had been served and fell silent, while with a `max_idle_timeout` of two seconds it was served after 3.1 and 2.0. The pages had promised `idle_timeout_ms` for every connection, and two of them that a client past the cap is dropped; they say what is so
 now. The lead would count a QUIC handshake against `idle_timeout_ms` as well.
 
+*Left, on the owner's word: HTTP/3 has none of the server's rules for slow clients.* "Timeouts are windows" was decided on 2026-11-26 for HTTP/1.1 and HTTP/2, and milestone 4 left it out for HTTP/3 without a word: `idle_ms` and `min_rate` are read in `connection.asm` and `h2.asm` alone, and the pages promised them for every transfer.
+Measured with a window of 300 ms: a head that never ends, a content of an octet every 50 ms and a connection that only PINGs were all there after ten seconds, where over HTTP/2 each ends within two (`Http2FrameTests`). An answer of 1 MiB of which the client took 16 KiB was there after forty, past the idle timeout of both sides: a
+sender that flow control holds keeps its connection by itself (RFC 9000 4.1). What one client holds so is bounded by `max_body`, `initial_max_streams_bidi` and `quic_connections`; for how long, by nothing. The pages, `httpasm.h` and the footguns say so since that day. To build it: a window for each connection in the driver's heap
+beside QUIC's own deadlines, judged as over HTTP/2 stream by stream (408 for a request that stopped arriving, a reset for an answer that nobody takes, GOAWAY for a connection that only PINGs), and the octets counted where streams are read and answers acknowledged. That is on every request's way, so it is measured before it is kept. It
+belongs with the server's .NET side, whose limits (Kestrel's) ask for the same.
+
 *Left, for C6 and on the owner's word:* what the records above name under "Left"; the questions for the owner are written down as pages. Next: C6, parity.

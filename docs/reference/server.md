@@ -94,7 +94,8 @@ typedef struct httpasm_server_options {
     uint16_t flags;             /* HTTPASM_SERVER_* */
     httpasm_h1_limits limits;   /* the heads' limits */
     uint32_t min_data_rate;     /* octets a second a transfer must keep to outlive the idle
-                                   timeout; default 240 (ASP.NET Core Kestrel's) */
+                                   timeout; default 240 (ASP.NET Core Kestrel's); HTTP/1.1's and
+                                   HTTP/2's (see Timeouts, below) */
     uint32_t scope_id;          /* (6a) address6's interface index, which a link-local address
                                    (fe80::/10) needs; 0 otherwise */
     /* HTTPS (M2 step 5): every connection speaks TLS 1.3 under this configuration, initialized
@@ -231,6 +232,10 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  *   whose request stopped arriving is answered 408 and reset; one whose answer stopped leaving
  *   (its window never opened) is reset with CANCEL.
  * - A deferred exchange (httpasm_exchange_defer) holds its connection open: the handler decides.
+ * Footgun: HTTP/3 has none of these rules yet. A QUIC connection ends when nothing came for its
+ * max_idle_timeout, and a PING is something: a client that sends one now and then, or an octet of a
+ * head or a body, holds its connection, its streams and what they keep for as long as it likes. How
+ * much that is, max_body, quic_connections and params.initial_max_streams_bidi say.
  * Footgun: min_data_rate counts octets the kernel took; a client with a large receive buffer
  * takes the first megabytes of an answer at once, and is then judged on how it reads the rest. */
 ```

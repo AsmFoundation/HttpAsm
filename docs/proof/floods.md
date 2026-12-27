@@ -69,5 +69,5 @@ are each refused before any handler sees them.
 ## Also held
 
 The HTTP/1.1 parser's differential fuzzer compares every input with llhttp and picohttpparser (see
-[Fuzzing](fuzzing.md)), and the server's slow-client rules (the idle window and the minimum data rate) are
-described in [Limits, floods and timeouts](../architecture/http/limits.md).
+[Fuzzing](fuzzing.md)), and the server's slow-client rules for HTTP/1.1 and HTTP/2 (the idle window and the minimum
+data rate) are described in [Limits, floods and timeouts](../architecture/http/limits.md).

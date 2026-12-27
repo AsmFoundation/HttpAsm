@@ -15,7 +15,7 @@
   takes a share of the connections or datagrams. A second HttpAsm server fails to start there with QUIC, and shares the
   port over TCP alone ([Ports](server.md#ports)).
 - **`min_data_rate` counts what the kernel took.** A client with a large receive buffer takes the first megabytes at
-  once and is judged on how it reads the rest.
+  once and is judged on how it reads the rest. Over HTTP/3 no client is judged yet ([HTTP/3](http3.md#footguns)).
 - **On Linux 6.14 to 7.2, io_uring's rings are charged to `RLIMIT_MEMLOCK`,** and a worker past it silently runs on
   epoll: check `httpasm_server_io`.
 - **The thread that started a server on io_uring can meet an `EINTR` without a signal** some tens of milliseconds after the

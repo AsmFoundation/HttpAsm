@@ -21,13 +21,18 @@ The body is read whole before the handler runs, on every version: streaming bodi
 |---|---|---|
 | Idle, or a head not complete (HTTP/1.1 and HTTP/2) | 60 s (`idle_timeout_ms`) | the connection closes |
 | Nothing comes over a QUIC connection, its handshake complete or not | none, unless `quic->params.max_idle_timeout` names one, or the client's own does | the connection ends, silently |
-| A transfer's pace | 240 octets a second (`min_data_rate`) | the connection closes at its window's end |
+| A transfer's pace (HTTP/1.1 and HTTP/2) | 240 octets a second (`min_data_rate`) | the connection closes at its window's end |
 | Output waiting to be sent | 1 MiB | the connection is not read until it drains |
 | A stop's grace for exchanges in flight | 5 s | whatever remains closes |
 | QUIC connections a worker holds | 1,024 (`quic_connections`) | the next client is refused (CONNECTION_REFUSED), and what else comes of its hello within half a second |
 | Handshakes in progress on a worker before new clients must prove their address | never (`quic_retry_above`: 0) | above the number set, a new client whose first Initial carries no token gets a Retry first |
 
 See [Timers and timeouts](../engine/timers.md) for how the windows are judged.
+
+**HTTP/3 has no limit for slow clients yet.** Any packet of its client's keeps a QUIC connection, a PING or an
+acknowledgment too: a head that never ends, a body of an octet now and then and an answer that is never read hold their
+streams for as long as the client likes. How much one client holds so is bounded: `max_body` for each request's body,
+the size of each answer, `initial_max_streams_bidi` streams a connection, `quic_connections` connections a worker.
 
 ## HTTP/2
 
@@ -59,5 +64,5 @@ refused so: REFUSED_STREAM tells the client it may send the request again.
 
 The published attacks have a corpus each, and HttpAsm is held to all of them: HTTP/2's floods (each frame at
 most 4 times a baseline's CPU per octet, the heap bounded), HPACK bombs, CONTINUATION floods, rapid reset and
-MadeYouReset, slowloris, slow bodies and slow reads, and request smuggling (see
+MadeYouReset, slowloris, slow bodies and slow reads (over HTTP/1.1 and HTTP/2), and request smuggling (see
 [Floods and smuggling](../../proof/floods.md)).

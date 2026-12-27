@@ -56,6 +56,10 @@ the static table alone, so its answers never block a stream.
   on many systems as installed. What finds no room is dropped, and its sender slows down. That is enough for a client uploading alone. With
   eight at once a busy server took 474 uploads of 1 MiB a second with all it asks for, and 328 with 208 KiB:
   `sysctl -w net.core.rmem_max=4194304` where clients upload over HTTP/3.
+- **A slow client is not cut yet.** `idle_timeout_ms` and `min_data_rate` are for HTTP/1.1 and HTTP/2: over HTTP/3 a client
+  that sends a PING now and then keeps its connection and its streams for as long as it likes, whatever it has sent or
+  read of them. `quic_connections`, `initial_max_streams_bidi`, `max_body` and the size of your answers bound what it
+  holds ([Limits](../architecture/http/limits.md#connections)).
 - **One server per port:** another program's SO_REUSEPORT UDP socket on the port, under the same user, joins the group
   and takes a share of the datagrams.
 - **A fork keeps a copy of the UDP sockets** until it execs; HttpAsm takes its sockets out of the port's group when it

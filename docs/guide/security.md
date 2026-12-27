@@ -15,7 +15,8 @@ request rules are one text, so the versions cannot read one request two ways. Se
 Every resource has a bound, with a protocol answer past it: heads, targets, fields, bodies, idle time, slow
 transfers, output not read, HTTP/2's streams, resets and glitches, HPACK bombs, CONTINUATION floods, QUIC connections
 per worker, handshakes before Retry, stateless replies. HTTP/2's published floods each cost at most 4 times a baseline's
-CPU per octet. See [Limits, floods and timeouts](../architecture/http/limits.md).
+CPU per octet. See [Limits, floods and timeouts](../architecture/http/limits.md). Idle time and slow transfers have
+theirs over HTTP/1.1 and HTTP/2 alone: over HTTP/3 [no client is cut for being slow yet](http3.md#footguns).
 
 ## Secrets
 

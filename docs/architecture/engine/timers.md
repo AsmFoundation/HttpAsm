@@ -2,8 +2,9 @@
 
 ## Idle timeouts are windows
 
-A server's `idle_timeout_ms` (60 seconds by default) is a window for each TCP connection, judged when it ends
-(a QUIC connection has [its own idle timeout](../quic/lifetime.md#the-idle-timeout)):
+A server's `idle_timeout_ms` (60 seconds by default) is a window for each TCP connection, judged when it ends.
+(A QUIC connection has [its own idle timeout](../quic/lifetime.md#the-idle-timeout), and HTTP/3
+[none of the rules below yet](../http/limits.md#connections).)
 
 - **Nothing in progress:** the connection closes. That covers HTTP/1.1 between requests or within a request
   head - a head must be whole within one window, which ends slowloris - and HTTP/2 with no active stream.
