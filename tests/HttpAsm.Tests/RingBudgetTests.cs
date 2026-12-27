@@ -4,11 +4,30 @@ namespace HttpAsm.Tests;
 
 /// <summary>
 /// The tests that change process-wide state (a resource limit, the C library's environment, the
-/// library's CPU cap), and so must not run beside any other test: xunit runs this collection
-/// alone, after every parallel collection has finished.
+/// library's CPU cap) or measure the process (its heap, what its memory holds), and so must not
+/// run beside any other test of it: xunit runs this collection alone, after every parallel
+/// collection has finished.
 /// </summary>
+/// <remarks>
+/// Alone in their process, not on the machine: tests/run-linux.sh finds them by the trait and gives
+/// them a process of their own beside that of all the others. A test that needs its CPU to
+/// itself belongs in <see cref="QuietCollection"/>.
+/// </remarks>
 [CollectionDefinition(nameof(SerialCollection), DisableParallelization = true)]
+[Trait("Runs", "alone")]
 public sealed class SerialCollection;
+
+/// <summary>
+/// The tests that need the machine to themselves: what they look at is whether a thread gets its
+/// CPU in time, which the work of any other process takes from it as another test's would.
+/// tests/run-linux.sh runs them once the suite's other processes have ended; in a run of one
+/// process they are alone behind the others, as <see cref="SerialCollection"/>'s are.
+/// </summary>
+/// <remarks>Each one costs a pass its whole length, for nothing runs beside it: a test that is only slow
+/// does not belong here.</remarks>
+[CollectionDefinition(nameof(QuietCollection), DisableParallelization = true)]
+[Trait("Runs", "quiet")]
+public sealed class QuietCollection;
 
 /// <summary>
 /// io_uring's memory budget. Some kernels charge every page of a ring to the user's

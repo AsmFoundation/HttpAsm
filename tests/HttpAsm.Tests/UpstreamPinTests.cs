@@ -1631,6 +1631,10 @@ public sealed unsafe class UpstreamPinTests
     /// strangers' requests between all of it. Whatever comes, no message is ever on a connection that did not see the one before, no stranger ever in between or
     /// behind a proof that was not judged, no exchange that ran through is anybody else's, and each request hears one of the endings the header names.
     /// </summary>
+    /// <remarks>
+    /// None of them is a timeout: this server always answers, or closes. Its answers have twenty seconds, though they take a moment. With 400 ms, as it was until 2026-12-27, a machine that was busy elsewhere had every request give up and dial
+    /// again, and the server, which makes a thread for each connection, never caught up with them: a thousand stood in its queue, and no exchange ran through any more.
+    /// </remarks>
     [Fact]
     public void NeverMixesTwoExchanges()
     {
@@ -1673,9 +1677,9 @@ public sealed unsafe class UpstreamPinTests
             AwaitAll(threads, ref over, "the exchanges took too long");
             Assert.Empty(failures);
             Assert.Empty(session.Violations);
-            Assert.All(endings.Keys, e => Assert.Contains(e, new[] { 0, Enotconn, Econnreset, Epipe, Ecanceled, Etimedout }));
+            Assert.All(endings.Keys, e => Assert.Contains(e, new[] { 0, Enotconn, Econnreset, Epipe, Ecanceled }));
             Assert.True(entered > 300, $"{entered} exchanges ran through: {string.Join(", ", endings.OrderBy(p => p.Key))}");
-        }, o => o with { ResponseTimeoutMs = 400, KeepaliveMs = 200, TryDurationMs = 20_000 });
+        }, o => o with { ResponseTimeoutMs = 20_000, KeepaliveMs = 200, TryDurationMs = 20_000 });
 
         void Exchange(nint up, string name, Random random)
         {

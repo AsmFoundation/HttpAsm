@@ -43,6 +43,12 @@ internal sealed unsafe class QpackDecoder : IDisposable
         }
     }
 
+    /// <summary>
+    /// The records and the strings' memory of the last <see cref="Decode"/>, for the next one that asks for as much, whatever is in them: a corpus has a hundred thousand sections, and a megabyte for each was half of all that the suite allocated
+    /// (160 GB of 322, 2026-12-27), with a full collection for every hundred, which stops every test that runs beside.
+    /// </summary>
+    private (HttpField[] Records, byte[] Strings) kept = ([], []);
+
     /// <summary>The octets httpasm_qpack_decoder_size asked for (the memory's size).</summary>
     public nuint Size { get; }
 
@@ -68,19 +74,29 @@ internal sealed unsafe class QpackDecoder : IDisposable
     /// <param name="maxFields">The records' room.</param>
     /// <param name="space">The strings' room.</param>
     /// <param name="room">The strings' memory when the test inspects it afterwards (at least <paramref name="space"/>
-    /// octets); null for a fresh array.</param>
+    /// octets); null for this decoder's own.</param>
     /// <returns>What the call reported (records only for results 0 and 1).</returns>
     /// <exception cref="ArgumentException"><paramref name="room"/> is shorter than <paramref name="space"/>.</exception>
     public HpackDecoded Decode(ulong stream, byte[] section, int maxFields = 256, int space = 65536, byte[]? room = null)
     {
-        var records = new HttpField[Math.Max(maxFields, 1)];
         if (room != null && room.Length < space)
         {
             throw new ArgumentException("The room is shorter than the space it must hold.", nameof(room));
         }
 
-        // At least one octet everywhere, so `fixed` yields pointers even for an empty section or no space.
-        room ??= new byte[Math.Max(space, 1)];
+        // At least one octet everywhere, so `fixed` yields pointers even for an empty section or no space. (No longer than asked for: a write past the end meets whatever lies there, as in a fresh array.)
+        if (kept.Records.Length != Math.Max(maxFields, 1))
+        {
+            kept.Records = new HttpField[Math.Max(maxFields, 1)];
+        }
+
+        if (room is null && kept.Strings.Length != Math.Max(space, 1))
+        {
+            kept.Strings = new byte[Math.Max(space, 1)];
+        }
+
+        HttpField[] records = kept.Records;
+        room ??= kept.Strings;
         byte[] input = section.Length == 0 ? [0] : section;
         fixed (byte* s = input)
         fixed (HttpField* f = records)

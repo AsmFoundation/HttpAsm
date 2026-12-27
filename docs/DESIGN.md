@@ -14535,4 +14535,38 @@ Four parts were planned. Most of the work was under them: whatever a part met of
 
 CI prints all of a failure now. The log of that run had 80 lines of the scenario, and the half that told what .NET's handler had done was not among them.
 
+*Tests that a busy machine failed* (2026-12-27). Rather than wait for CI to meet the next of them, the lab ran the whole suite four times at once beside eight busy loops: 13,337 tests each, in 26 to 27 minutes. There were 28 failures, of 13 tests, and none of them a fault of the library's. What the
+tests had in common:
+
+- **The test came to look late, and judged by that.** It measured a window from where its origin had read the head, or asked for the time between two things when it saw the second. Now the time is taken where the thing happens (`H3Peer.ClosedBehind`), or from the request on.
+- **It waited for a while instead of for what it needed.** 100 ms for an origin's SETTINGS to have come, say: `H2Peer.AwaitAcknowledgment` waits until the client has said that it knows them.
+- **It took a chance event for granted**: that somebody has to wait at a limit when eight come at once. Where the thread pool has one thread for them, each is done before the next comes. The test holds the limit's places itself now until somebody gave up.
+- **It was held to a quiet machine's time**: a second for an honest answer behind a hostile one, five for an upload whose client sends a few packets for each round trip.
+- **It counted what it had not asked for.** `GivesEachWorkerItsShareAndNoMore` allows 130 connections, and its origin counted up to 136. A dial that is given up within its handshake is made anew, and the origin counts both: with a limit of 1.5 s for a dial, on a busy lab, it counted 135, 137, 131 and
+  132, and 5, 7, 1 and 2 of them had been given up. A dial has a minute there now.
+- **Its clients buried its server.** `UpstreamPinTests.NeverMixesTwoExchanges` failed in all four processes. Its scripted server has a thread for each connection, and came to some thirty of them a second where the garbage collector stopped the process for half of the time; each request gave up after 400 ms and dialled
+  again. A thousand connections stood in the kernel's queue, and in two minutes the server came to hardly one whose request was still wanted. The answers have 20 s now, and no timeout counts as an end that the test expects.
+- **It took a port that was anybody's.** One test closed its server and gave the port to another, which a stranger had taken by then ("Address already in use", on CI). Another took the UDP port of a number that it had for TCP. Both ask for the port the way the others do now (`OriginPorts.Bind`, `UpstreamRaceTests.OnePort`).
+
+Lesson: the company matters. xunit orders the tests by a number that it makes of the assembly's path, so every folder has an order of its own: what failed on the lab under one path did not fail under another, and could be called again by giving the process the first one's path (a mount namespace).
+
+*What the suite allocates, and how long CI takes* (2026-12-27). Counted test by test, the suite allocated 354 GB, and 160 of them were one test's: `QpackInteropTests.DecodesEveryEncodersFiles` made a new array of a MiB for each of some 150,000 sections. That one and four more make do with less now (an array that is kept, a
+length without a copy of the octets), and a run allocates 147 GB. No setting of the garbage collector's gained anything beside that: 256 MB for its youngest generation took 20 s off its pauses and nothing off the run.
+
+A pass of the suite took 608 and 661 s on CI's machines, and kept about one of their four CPUs busy: most tests wait, for a timeout to pass or a server's grace to end. So more of them wait side by side now, eight instead of four; and the 261 that have to be alone in their process (they measure its heap, search its memory, or
+change what all of it shares) have one of their own beside the others', where they used to come behind them, a third of every pass. That takes 278 and 283 s on epoll, 293 and 297 on io_uring. Twelve at a time took 288 to 354. The twelve tests of a worker's scheduling policy need the machine to themselves: one of them failed
+in eight of thirteen passes beside the other process. They come last, in a quarter of a minute. `tests/run-linux.sh` tells the three apart by a trait of the tests' collections, and a process of the three that finds no test fails.
+
+*A hash on a stack* (2026-12-27). Among the first passes in that shape one failed otherwise: `HttpClientCredentialsMemoryTests.LeavesNoPasswordBehind`, which searches the whole process for what is left of a password, had found half of Digest's first hash. On the lab 61 runs of the test found nothing; on CI's machines 21 of
+348 did. Twenty of those finds were written down with everything around them, and each lay on the stack of the thread that searched. The search had found itself: whoever looks for sixteen octets has them in a vector register, .NET's garbage collector stops a thread by a signal, and at a signal the kernel writes every
+register on the stack of the thread. It holds the complement of what it looks for now, and turns over what it reads: 324 runs since found nothing.
+
+The question it had raised was a good one, though: what does a signal leave of the library's registers? With one signal after another at random, 7 of 100 that came while a Digest session was made and used once left sixteen digits of H(A1) on the stack, where they stay until somebody writes there. The clean-up at the end
+of Digest's functions did wipe the stack, but before the registers, and the digits stood in `xmm2` all that while. `ha_auth_scrub` clears the registers first, and then 10 KiB of the stack, which reaches all that such a signal can have written: up to 9,572 octets down, on a processor with AVX-512, with the second copy that .NET's
+handler makes. `httpasm_basic_write` ends with it, and so do a Digest session's functions that hash. It costs a request 70 to 190 ns on CI's machines. `tests/native/residue` has a signal come behind every instruction of each of these functions, and compares what it finds for two secrets. (Its first figures were wrong on
+Intel's processors with AMX: they leave the memory of a state that is not in use as it was, and a response's digest that had been there was taken for a register's. What differs has to be looked at before it is explained.)
+
+*A limit that counted requests which had been answered* (2026-12-27). Two tests of the ASP.NET Core server's admission failed once each in the same passes. `MaxRequestsInFlight` is about requests "received and not yet answered", but one was counted out only when its end was over, behind its OnCompleted callbacks and
+hosting's clean-up: a client that sent its next request as soon as it had its answer could be refused at the limit. It is counted out before its answer leaves now. `CountsARequestOutWithItsAnswer` holds the first request in such a callback and sends two more; the code of before answers them with 503, in all three models.
+
 *Left, for C6 and on the owner's word:* what the records above name under "Left"; the questions for the owner are written down as pages. Next: C6, parity.

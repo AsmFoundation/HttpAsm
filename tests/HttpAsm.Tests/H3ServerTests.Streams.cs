@@ -37,7 +37,7 @@ public sealed partial class H3ServerTests
             var lost = new FirstLost(client.Quic.Connection, true, 0, 500_000);
             client.Quic.DropOutgoing = lost.Judge;
             Assert.Equal(0UL, client.Send(H3Client.Request("POST", "/up"), body));
-            Assert.Equal("whole", client.Await(0).Text);
+            Assert.Equal("whole", client.Await(0, 60_000).Text);                // (each copy that is lost halves the client's window: it goes a few packets at a time, a busy machine's round trip for each few)
             Assert.True(lost.Passed && lost.Lost > 0, $"{lost.Lost} lost, passed: {lost.Passed}");
             Assert.True(body.AsSpan().SequenceEqual(seen), $"the body differs at {body.AsSpan().CommonPrefixLength(seen)}");
             await StopPromptly(server, client, TestContext.Current.CancellationToken);

@@ -6672,6 +6672,9 @@ internal sealed class H2Peer : IDisposable
     /// <summary>Frames read while waiting for something else, handed out first.</summary>
     private readonly Queue<H2Frame> kept = new();
 
+    /// <summary>Whether a frame read so far acknowledged this side's SETTINGS.</summary>
+    private bool acknowledged;
+
     /// <summary>Each open stream's fields so far (decoded at its block's end).</summary>
     private readonly Dictionary<int, IReadOnlyList<HpackField>> fields = [];
 
@@ -7050,6 +7053,17 @@ internal sealed class H2Peer : IDisposable
     /// <exception cref="IOException">The client closed first, or a field block of its did not decode.</exception>
     public H2Frame NextFrame() => ReadFrame() ?? throw new IOException("The client closed before a frame came.");
 
+    /// <summary>(M5's client, C5) Reads frames until the client acknowledged this side's SETTINGS, and keeps what else came for the next read, in order. It goes by them from then on (RFC 9113 6.5.3): a test that waits for a time instead has a client
+    /// that knows nothing of them yet, on a busy machine.</summary>
+    /// <exception cref="IOException">The client closed before it did.</exception>
+    public void AwaitAcknowledgment()
+    {
+        while (!acknowledged)
+        {
+            kept.Enqueue(ReadRaw() ?? throw new IOException("The client closed before it acknowledged the SETTINGS."));
+        }
+    }
+
     /// <summary>(M5's client, C5) Reads frames until they brought so many octets of content, and keeps them for the next read, in order: room for as much of the client's output, and for no more.</summary>
     /// <param name="octets">How many.</param>
     /// <returns>How many they brought: so many, and what else the last of them had.</returns>
@@ -7309,6 +7323,7 @@ internal sealed class H2Peer : IDisposable
         byte[] payload = buffer.AsSpan(start + 9, length).ToArray();
         start += 9 + length;
         var frame = new H2Frame(type, flags, stream, payload);
+        acknowledged |= type == Settings && (flags & Ack) != 0;
         OnFrame?.Invoke(frame);
         if (type == WindowUpdate && payload.Length == 4)
         {

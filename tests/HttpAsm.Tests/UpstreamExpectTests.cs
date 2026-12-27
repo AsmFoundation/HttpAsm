@@ -98,8 +98,9 @@ public sealed unsafe class UpstreamExpectTests
 
     /// <summary>
     /// A server that never sends a 100 gets the body anyway once the window passed - 250 ms set, and 1 s by default
-    /// (expect_timeout_ms 0, .NET's Expect100ContinueTimeout) - not sooner: the origin measures from the head to the
-    /// body's first octet. An upload hears on_sent's pieceless call at the window's end.
+    /// (expect_timeout_ms 0, .NET's Expect100ContinueTimeout) - not sooner: measured from the post to the body's first
+    /// octet, for an origin on a busy machine sees the head late. An upload hears on_sent's pieceless call at the
+    /// window's end.
     /// </summary>
     /// <param name="mode">How the body is handed over.</param>
     /// <param name="windowMs">The upstream's expect_timeout_ms (0: its default).</param>
@@ -112,11 +113,11 @@ public sealed unsafe class UpstreamExpectTests
     {
         Platform.RequireLinuxX64();
         byte[] body = Pattern(50_000);
-        long waited = -1;
+        long came = -1;
+        var clock = Stopwatch.StartNew();
         using var origin = new RawUpstream((socket, _) =>
         {
             var (head, rest) = RawUpstream.ReadHead(socket);
-            var clock = Stopwatch.StartNew();
             if (rest.Count == 0)
             {
                 byte[] first = new byte[65536];
@@ -124,7 +125,7 @@ public sealed unsafe class UpstreamExpectTests
                 rest.AddRange(first.AsSpan(0, n).ToArray());
             }
 
-            Volatile.Write(ref waited, clock.ElapsedMilliseconds);
+            Volatile.Write(ref came, clock.ElapsedMilliseconds);
             AnswerBody(socket, head, rest);
             RawUpstream.WaitForClose(socket);
         });
@@ -132,13 +133,14 @@ public sealed unsafe class UpstreamExpectTests
         nint up = TestProxy.Upstream(origin.Port, o => o with { ExpectTimeoutMs = windowMs });
         try
         {
+            long posted = clock.ElapsedMilliseconds;
             StreamCall call = Post(engine, up, mode, body);
             call.WaitHead();
             Assert.Equal(0, call.HeadError);
             Assert.Equal($"100-continue|{Digest(body)}", AnswerOf(call));
             long window = windowMs == 0 ? 1000 : windowMs;
-            long after = Volatile.Read(ref waited);
-            Assert.True(after >= window - 50 && after < window + 10_000, $"the body came {after} ms after the head, the window {window} ms");
+            long after = Volatile.Read(ref came) - posted;
+            Assert.True(after >= window - 50 && after < window + 10_000, $"the body came {after} ms after the post, the window {window} ms");
             if (mode == Mode.Upload)
             {
                 Assert.Equal((-1, 0), call.SentPieces[0]);

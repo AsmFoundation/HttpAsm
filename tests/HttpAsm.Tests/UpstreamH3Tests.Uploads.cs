@@ -879,11 +879,10 @@ public sealed unsafe partial class UpstreamH3Tests
             Assert.True(server.Ended(0), $"the server never had the whole request ({server.Raw(0).Length} octets of it): {origin.Describe()}");
             Assert.True(clock.ElapsedMilliseconds > 400, $"the content came within {clock.ElapsedMilliseconds} ms: nothing was tried");
             Assert.Equal(UpstreamH2Tests.Digest(body), UpstreamH2Tests.Digest(server.Request(0).Body));
-            clock.Restart();
             Assert.Equal((ulong)H3Codes.NoError, origin.CloseCode(1));
             if (what == Closes.Keepalive)
             {
-                Assert.InRange(clock.ElapsedMilliseconds, 50, 4_000);           // (from the last acknowledgment on, which the loop above sees up to 100 ms late, and not UH2_LINGER_LEAST any more)
+                Assert.InRange(server.ClosedBehind(0).TotalMilliseconds, 50, 4_000);    // (its keep-alive from the last acknowledgment on, and not UH2_LINGER_LEAST any more)
             }
 
             Assert.Equal(what == Closes.LifetimeAndRequest ? 2 : 1, origin.Peers().Count);

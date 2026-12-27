@@ -531,8 +531,11 @@ internal sealed class H3Peer : IDisposable
     /// <summary>The requests handed to the script already.</summary>
     private readonly HashSet<ulong> given = [];
 
-    /// <summary>The request streams whose FIN came, their octets all in <see cref="octets"/>.</summary>
-    private readonly HashSet<ulong> ended = [];
+    /// <summary>The request streams whose FIN came, their octets all in <see cref="octets"/>, and when (<see cref="Stopwatch.GetTimestamp"/>).</summary>
+    private readonly Dictionary<ulong, long> ended = [];
+
+    /// <summary>When the connection closed (<see cref="Stopwatch.GetTimestamp"/>); null: it has not.</summary>
+    private long? closed;
 
     /// <summary>The events handled so far.</summary>
     private int handled;
@@ -713,8 +716,27 @@ internal sealed class H3Peer : IDisposable
     {
         lock (origin.Gate)
         {
-            return ended.Contains(stream);
+            return ended.ContainsKey(stream);
         }
+    }
+
+    /// <summary>How long behind a request stream's FIN the connection closed, by when the origin's thread met the two: a test that looks for each of them itself is late for the first by as much as it was away, and then the time between them is short.
+    /// Waits for both, ten seconds at most. From any thread.</summary>
+    /// <param name="stream">The stream.</param>
+    /// <returns>The time.</returns>
+    /// <exception cref="TimeoutException">One of them did not come.</exception>
+    public TimeSpan ClosedBehind(ulong stream)
+    {
+        TimeSpan? behind = null;
+        return SpinWait.SpinUntil(() =>
+        {
+            lock (origin.Gate)
+            {
+                behind = closed is { } at && ended.TryGetValue(stream, out long end) ? Stopwatch.GetElapsedTime(end, at) : null;
+            }
+
+            return behind is not null;
+        }, 10_000) ? behind!.Value : throw new TimeoutException($"stream {stream}'s end or its connection's did not come within 10 s: {origin.Describe()}");
     }
 
     /// <summary>The request streams that began and whose FIN has not come.</summary>
@@ -733,6 +755,10 @@ internal sealed class H3Peer : IDisposable
             {
                 origin.OnConnected(this);
             }
+            else if (e.Kind == QuicApi.EventClosed)
+            {
+                closed ??= Stopwatch.GetTimestamp();
+            }
             else if (e.Kind == QuicApi.EventStream && e.A % 4 == 0)
             {
                 if (!octets.TryGetValue(e.A, out List<byte>? so))
@@ -744,7 +770,7 @@ internal sealed class H3Peer : IDisposable
                 bool fin = (e.Flags & QuicApi.EfFin) != 0;
                 if (fin)
                 {
-                    ended.Add(e.A);
+                    ended.TryAdd(e.A, Stopwatch.GetTimestamp());
                 }
 
                 if (given.Contains(e.A) || (!fin && !origin.Early))

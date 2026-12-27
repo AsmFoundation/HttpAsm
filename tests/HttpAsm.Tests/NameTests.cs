@@ -472,6 +472,9 @@ public sealed unsafe class NameTests
 
     // ---- the library -----------------------------------------------------------------------
 
+    /// <summary>Room for whatever a call writes, whatever the one before left in it: a mebibyte for each of a quarter of a million calls was 25 GB. (A class's tests run one after the other.)</summary>
+    private static readonly byte[] Room = new byte[1 << 20];
+
     /// <summary>httpasm_x500_prepare into a buffer of capacity octets.</summary>
     /// <param name="type">The value's string type.</param>
     /// <param name="value">Its contents octets.</param>
@@ -479,7 +482,7 @@ public sealed unsafe class NameTests
     /// <returns>The result and the output's octets (empty unless the result is a length).</returns>
     private static (long Result, byte[] Output) Prepare(uint type, byte[] value, int capacity = 1 << 16)
     {
-        byte[] output = new byte[capacity];
+        byte[] output = capacity <= Room.Length ? Room : new byte[capacity];
         long n;
         fixed (byte* o = output)
         fixed (byte* v = value)
@@ -508,11 +511,10 @@ public sealed unsafe class NameTests
     /// <returns>The octets written, or -1 or -2.</returns>
     private static long CanonicalResult(byte[] name)
     {
-        byte[] output = new byte[1 << 20];
-        fixed (byte* o = output)
+        fixed (byte* o = Room)
         fixed (byte* n = name)
         {
-            return Native.NameCanonical(o, (nuint)output.Length, n, (nuint)name.Length);
+            return Native.NameCanonical(o, (nuint)Room.Length, n, (nuint)name.Length);
         }
     }
 
@@ -521,16 +523,15 @@ public sealed unsafe class NameTests
     /// <returns>The canonical form.</returns>
     private static byte[] Canonical(byte[] name)
     {
-        byte[] output = new byte[1 << 20];
         long n;
-        fixed (byte* o = output)
+        fixed (byte* o = Room)
         fixed (byte* p = name)
         {
-            n = Native.NameCanonical(o, (nuint)output.Length, p, (nuint)name.Length);
+            n = Native.NameCanonical(o, (nuint)Room.Length, p, (nuint)name.Length);
         }
 
         Assert.True(n > 0, $"httpasm_name_canonical: {n}");
-        return output.AsSpan(0, (int)n).ToArray();
+        return Room.AsSpan(0, (int)n).ToArray();
     }
 
     /// <summary>A certificate's issuer and subject encodings, by httpasm_certificate_read.</summary>

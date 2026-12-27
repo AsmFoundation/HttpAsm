@@ -285,7 +285,7 @@ public sealed class HttpClientRefusedContentTests
     /// sends again by itself it spaces in the same way: <see cref="UpstreamRefusalTests"/>.)
     /// </summary>
     /// <returns>The test.</returns>
-    /// <remarks>A busy machine makes a time longer. So the middle one of five rounds is asked for each.</remarks>
+    /// <remarks>A busy machine makes a time longer: what must not take longer is judged by the least of five rounds. It makes one shorter too, where the server sees the first of two requests late: what must take its time is judged by the middle one.</remarks>
     [Fact]
     public async Task AsksLaterEachTime()
     {
@@ -308,9 +308,10 @@ public sealed class HttpClientRefusedContentTests
                 });
             }
 
-            double[] pauses = [.. Enumerable.Range(0, 3).Select(i => rounds.Select(r => r[i]).Order().ElementAt(2))];
-            bool asItShould = which == SideBySideHandler.DotNet ? pauses is [< 35, < 35, < 35] : pauses is [< 35, >= 35 and < 120, >= 155 and < 240];
-            Assert.True(asItShould, $"{which} asked again after {string.Join(", ", pauses)} ms");
+            double[] Each(int place) => [.. Enumerable.Range(0, 3).Select(i => rounds.Select(r => r[i]).Order().ElementAt(place))];
+            (double[] least, double[] middle) = (Each(0), Each(2));
+            bool asItShould = which == SideBySideHandler.DotNet ? least is [< 35, < 35, < 35] : least is [< 35, < 120, < 240] && middle is [_, >= 35, >= 155];
+            Assert.True(asItShould, $"{which} asked again after {string.Join(", ", least)} ms at the least, and {string.Join(", ", middle)} in the middle");
         }
     }
 

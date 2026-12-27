@@ -502,7 +502,7 @@ public sealed unsafe class UpstreamTests
 
         Assert.Equal(200, response.Status);
         Assert.Equal(Size, response.Body.Length);
-        Assert.All(response.Body, b => Assert.Equal((byte)'y', b));
+        Assert.Equal(-1, response.Body.AsSpan().IndexOfAnyExcept((byte)'y'));
         Assert.Equal("small", after.Text);
         Assert.Equal(1, upstream.Connections);
     }

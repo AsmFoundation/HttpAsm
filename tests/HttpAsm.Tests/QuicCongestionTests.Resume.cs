@@ -1625,7 +1625,7 @@ public sealed unsafe partial class QuicCongestionTests
             QuicEndpoint s = link.Server!;
             QuicEndpoint c = link.Client;
             Respond(s, 2 << 20);
-            Flow(link, () => c.Delivered(ServerStream).Data.Length == 2 << 20);
+            Flow(link, () => c.DeliveredLength(ServerStream) == 2 << 20);
             Assert.Equal(2 << 20, c.Delivered(ServerStream).Data.Length);
             List<byte[]> tokens = [.. c.Events.Where(e => e.Kind == QuicApi.EventNewToken).Select(e => e.Data!)];
             Assert.True(tokens.Count >= 3, $"{tokens.Count} tokens");
@@ -1667,7 +1667,7 @@ public sealed unsafe partial class QuicCongestionTests
         QuicEndpoint s = link.Server!;
         QuicEndpoint c = link.Client;
         Respond(s, 1 << 20);
-        Flow(link, () => c.Delivered(ServerStream).Data.Length == 1 << 20);
+        Flow(link, () => c.DeliveredLength(ServerStream) == 1 << 20);
         Assert.Equal(1 << 20, c.Delivered(ServerStream).Data.Length);
         Assert.Equal((0UL, 0UL, 0UL), (QuicCc.Observation(s).Acked, QuicCc.Observation(s).Cwnd, QuicCc.Observation(s).Told));
         Assert.All(c.Events.Where(e => e.Kind == QuicApi.EventNewToken), e => Assert.Equal(13, OpenToken(server, e.Data!)!.Length));
@@ -1707,7 +1707,7 @@ public sealed unsafe partial class QuicCongestionTests
             HashSet<int> phases = [QuicCc.ResumePhase(s)];
             Respond(s, 2 << 20);
             ulong start = link.Now;
-            Flow(link, () => c.Delivered(ServerStream).Data.Length == 2 << 20, watch: () => phases.Add(QuicCc.ResumePhase(s)));
+            Flow(link, () => c.DeliveredLength(ServerStream) == 2 << 20, watch: () => phases.Add(QuicCc.ResumePhase(s)));
             Assert.Equal(2 << 20, c.Delivered(ServerStream).Data.Length);
             ulong time = link.Now - start;
             now = link.Now + 1_000_000;

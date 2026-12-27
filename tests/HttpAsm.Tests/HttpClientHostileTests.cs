@@ -31,6 +31,9 @@ public sealed class HttpClientHostileTests : IDisposable
     /// <summary>How long of it a way to the server may take.</summary>
     private static readonly TimeSpan s_connect = TimeSpan.FromSeconds(1);
 
+    /// <summary>How long an honest answer may take, and the way to a server whose connections are honest: a machine that is busy needs a second for less, and what is lost never comes.</summary>
+    private static readonly TimeSpan s_honest = TimeSpan.FromSeconds(20);
+
     /// <summary>The certificates of what is spoken to over TLS.</summary>
     private readonly TlsTestPki pki = new(["localhost", "origin.test"]);
 
@@ -279,7 +282,12 @@ public sealed class HttpClientHostileTests : IDisposable
                 using HttpResponseMessage response = await client.SendAsync(request, Token);
                 string content = await response.Content.ReadAsStringAsync(Token);
                 Assert.True(i == 0 ? !content.Contains("poison", StringComparison.Ordinal) : content == $"for {i}", $"{which}, {(forward ? "through a proxy" : "directly")}, request {i}: {content}");
-                await Task.Delay(later && i == 0 ? 60 : 0, Token);
+                if (later && i == 0)
+                {
+                    // (what came behind the next request would be that one's answer, and no client of HTTP/1.1 can tell: so it is said first, however long a busy machine takes)
+                    Assert.True(SpinWait.SpinUntil(() => !server.IsSpeaking, 20_000), "the server never said the rest");
+                    await Task.Delay(40, Token);
+                }
             }
         }
     }
@@ -513,11 +521,11 @@ public sealed class HttpClientHostileTests : IDisposable
         Platform.RequireLinuxX64();
         using var others = new TlsTestPki(rootName: "CN=somebody else's root");
         int early = 0;
-        RawH3Origin origin = GivesTickets(pki, 0, (peer, request) =>
+        RawH3Origin origin = OriginPorts.Bind(port => GivesTickets(pki, port, (peer, request) =>         // (a number that the kernel gives nobody meanwhile, for the impostor to take over)
         {
             early += peer.Connection.Events.Any(e => e.Kind == QuicApi.EventStream && e.A == request.Stream && (e.Flags & QuicApi.EfEarly) != 0) ? 1 : 0;
             peer.Answer(request.Stream, "ok"u8.ToArray());
-        });
+        }));
         using HttpClient client = SideBySide.Client(SideBySideHandler.Workers, ours: options => options.EnableEarlyData = true, root: pki.Root);
         string url = $"https://localhost:{origin.Port}/secret";
         using (origin)
@@ -896,8 +904,7 @@ public sealed class HttpClientHostileTests : IDisposable
             return asked is ["", "long", { } field, { } thing] && int.TryParse(thing, NumberStyles.None, CultureInfo.InvariantCulture, out int what)
                 ? UpstreamReply.Raw($"HTTP/1.1 {fields[int.Parse(field, CultureInfo.InvariantCulture)]}{string.Concat(Enumerable.Repeat(things[what], 60_000 / things[what].Length))}\r\nContent-Length: 0\r\n\r\n", close: true) : UpstreamReply.Ok("ok");
         });
-        using HttpClient client = Client(which, null, null, 0);
-        client.Timeout = TimeSpan.FromSeconds(30);
+        using var client = new HttpClient(Handler(which, null, null, 0, s_connect)) { Timeout = TimeSpan.FromSeconds(30) };
         for (int field = 0; field < fields.Length; field++)
         {
             for (int thing = 0; thing < things.Length; thing++)
@@ -1358,14 +1365,16 @@ public sealed class HttpClientHostileTests : IDisposable
         string at = $"{(three is null ? "http" : "https")}://127.0.0.1:{one?.Port ?? two?.Port ?? three!.Port}";
         for (int from = range.From; from < range.From + range.Count; from += LiesAClient)
         {
-            using HttpClient client = Client(which, three is null ? null : pki.Root, null, from);
+            using HttpAsmHandler handler = Handler(which, three is null ? null : pki.Root, null, from, s_honest);
+            using var client = new HttpClient(handler, disposeHandler: false) { Timeout = s_patience };
+            using var patient = new HttpClient(handler, disposeHandler: false) { Timeout = s_honest };
             for (int number = from; number < Math.Min(from + LiesAClient, range.From + range.Count); number++)
             {
                 await AskOnceAsync(client, $"{at}/lie/{number}", version, number, wrong, blocks);
 
                 // (a server that goes on behind a whole answer, a moment later, speaks into whatever is asked next, and no client of HTTP/1.1 can tell: the truth is asked for once it has said everything)
                 Assert.True(one is null || SpinWait.SpinUntil(() => !one.IsSpeaking, 20_000), $"{number}: the server never came to its end");
-                await FollowAsync(client, $"{at}/ok/{number}", version, number, wrong);
+                await FollowAsync(patient, $"{at}/ok/{number}", version, number, wrong);
             }
         }
 
@@ -1442,34 +1451,37 @@ public sealed class HttpClientHostileTests : IDisposable
         }, scheme == "https" ? pki.Server : null);
         for (int from = range.From; from < range.From + range.Count; from += LiesAClient)
         {
-            using HttpClient client = Client(which, pki.Root, ProxyCases.At(proxy, scheme, new NetworkCredential("proxyuser", "proxyword")), from);
+            using HttpAsmHandler handler = Handler(which, pki.Root, ProxyCases.At(proxy, scheme, new NetworkCredential("proxyuser", "proxyword")), from, s_connect);
+            using var client = new HttpClient(handler, disposeHandler: false) { Timeout = s_patience };
+            using var patient = new HttpClient(handler, disposeHandler: false) { Timeout = s_honest };
             for (int number = from; number < Math.Min(from + LiesAClient, range.From + range.Count); number++)
             {
                 string its = !socks && number % 3 != 0 ? "https" : "http";
                 Volatile.Write(ref lying, number);
                 await AskOnceAsync(client, $"{its}://lie{number}.test/lie/{number}", "1.1", number, wrong);
                 Volatile.Write(ref lying, -1);
-                await FollowAsync(client, $"http://ok.test/ok/{number}", "1.1", number, wrong);
+                await FollowAsync(patient, $"http://ok.test/ok/{number}", "1.1", number, wrong);
             }
         }
 
         return [.. wrong];
     }
 
-    /// <summary>A client for the random cases, with our handler's own defaults, by which everything that acts on an answer is on, and one connection is all it may have.</summary>
+    /// <summary>A handler for the random cases, with its own defaults, by which everything that acts on an answer is on, and one connection is all it may have.</summary>
     /// <param name="which">Its engine.</param>
     /// <param name="root">The root it trusts, or null.</param>
     /// <param name="proxy">What stands between, or null.</param>
     /// <param name="number">The number that some of its settings go by.</param>
+    /// <param name="connect">How long a way to the server may take.</param>
     /// <returns>It.</returns>
-    private static HttpClient Client(SideBySideHandler which, X509Certificate2? root, IWebProxy? proxy, int number)
+    private static HttpAsmHandler Handler(SideBySideHandler which, X509Certificate2? root, IWebProxy? proxy, int number, TimeSpan connect)
     {
         var options = new HttpAsmClientOptions
         {
             Engine = which == SideBySideHandler.Workers ? HttpAsmClientEngine.Workers : HttpAsmClientEngine.Blocking,
             Workers = 1,
             MaxConnectionsPerOrigin = 1,
-            ConnectTimeout = s_connect,
+            ConnectTimeout = connect,
             ResponseDrainTimeout = TimeSpan.FromMilliseconds(200),
             MaxRedirects = 3,
             Credentials = new NetworkCredential("user", "word"),
@@ -1481,7 +1493,7 @@ public sealed class HttpClientHostileTests : IDisposable
             options.Tls = new HttpAsmTlsOptions { TrustedRoots = [root] };
         }
 
-        return new HttpClient(new HttpAsmHandler(options)) { Timeout = s_patience };
+        return new HttpAsmHandler(options);
     }
 
     /// <summary>One request whose answer is a lie, sent and read in one of the ways that programs have.</summary>
@@ -1566,7 +1578,7 @@ public sealed class HttpClientHostileTests : IDisposable
     }
 
     /// <summary>The request behind a lie, which must be answered with what was meant for it.</summary>
-    /// <param name="client">The client.</param>
+    /// <param name="client">A client of the same handler, with time for a machine that is busy.</param>
     /// <param name="url">Its address, whose last part is the number.</param>
     /// <param name="version">The version.</param>
     /// <param name="number">The number.</param>

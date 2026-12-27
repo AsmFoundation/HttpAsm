@@ -10,10 +10,10 @@ namespace HttpAsm.Tests;
 /// <summary>
 /// (M5's client, C3e and C4g) How a client engine's worker is scheduled (upstream.asm's up_schedule): SCHED_BATCH while many requests a second come to
 /// it and it is woken in time, SCHED_OTHER otherwise. Each test reads the worker's policy from /proc while requests that post the next one from
-/// their own done(), on the worker, keep a rate no other thread's scheduling takes away. Alone, after every other class: another test's threads on the
-/// worker's CPU are what makes it leave SCHED_BATCH.
+/// their own done(), on the worker, keep a rate no other thread's scheduling takes away. Alone on the machine: another test's threads on the
+/// worker's CPU are what makes it leave SCHED_BATCH, whichever process they are of.
 /// </summary>
-[Collection(nameof(SerialCollection))]
+[Collection(nameof(QuietCollection))]
 public sealed unsafe class UpstreamSchedulingTests
 {
     /// <summary>sched(7)'s SCHED_OTHER.</summary>

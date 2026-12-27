@@ -976,6 +976,20 @@ internal sealed unsafe class QuicEndpoint : IDisposable
         return ([.. data], fin);
     }
 
+    /// <summary>How many octets a stream delivered so far: for whoever waits for them, step by step, and needs no copy of them each time.</summary>
+    /// <param name="stream">The stream.</param>
+    /// <returns>The octets of its STREAM events, whatever their order (<see cref="Delivered"/> judges that).</returns>
+    public long DeliveredLength(ulong stream)
+    {
+        long octets = 0;
+        foreach (QuicSeen e in Events)
+        {
+            octets += e.Kind == QuicApi.EventStream && e.A == stream ? e.Data?.Length ?? 0 : 0;
+        }
+
+        return octets;
+    }
+
     /// <summary>TLS's secret of a level and direction as httpasm_tls13_quic_secret gives it now (the connection's TLS
     /// forgets a level's secrets when its keys are discarded).</summary>
     /// <param name="level">1 0-RTT, 2 Handshake, 3 1-RTT.</param>

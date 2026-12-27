@@ -127,7 +127,8 @@ public sealed unsafe class UpstreamRaceWorkersTests
         }, o => o with { Flags = o.Flags | (one ? UpstreamAbi.OneWorker : 0), MaxConnections = most });
     }
 
-    /// <summary>(C5) A share is a share: spread over two workers, 2 * 65 connections allowed are 65 for each, and 160 requests at once have 130.</summary>
+    /// <summary>(C5) A share is a share: spread over two workers, 2 * 65 connections allowed are 65 for each, and 160 requests at once have 130. (A dial has a minute here: one that is given up within its handshake is made anew, and the
+    /// origin counts both. A busy machine does not end so many handshakes in the three seconds a dial has by itself.)</summary>
     [Fact]
     public void GivesEachWorkerItsShareAndNoMore()
     {
@@ -141,7 +142,7 @@ public sealed unsafe class UpstreamRaceWorkersTests
             {
                 if (head.StartsWith("GET /held ", StringComparison.Ordinal))
                 {
-                    released.Wait(20_000);
+                    released.Wait(90_000);
                 }
 
                 connection.Stream.Write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8);
@@ -152,16 +153,16 @@ public sealed unsafe class UpstreamRaceWorkersTests
             using var engine = new H2Engine(workers: 2);
             Assert.Equal(11, Get(engine, upstream).Version);
             H2Call[] calls = [.. Enumerable.Range(0, 160).Select(_ => engine.Send(upstream, "GET", "/held"))];
-            Until(() => tcp.Connections >= 130, "every connection it may have");
+            Assert.True(SpinWait.SpinUntil(() => tcp.Protocols.Count >= 130, 60_000), $"{tcp.Protocols.Count} connections after a minute, and not every one it may have");
             Pause.AtLeast(150);
-            Assert.Equal(130, tcp.Connections);
+            Assert.True(tcp.Connections == 130, $"{tcp.Connections} connections, {tcp.HandshakeFailures.Count} of them given up within the handshake");
             released.Set();
             Assert.All(calls, call =>
             {
                 call.Wait();
                 Assert.Equal((0, 11), (call.Error, call.Version));
             });
-        }, o => o with { Flags = o.Flags | UpstreamAbi.OneWorker, MaxConnections = 2 * 65 });
+        }, o => o with { Flags = o.Flags | UpstreamAbi.OneWorker, MaxConnections = 2 * 65, ConnectTimeoutMs = 60_000, ResponseTimeoutMs = 120_000 });
     }
 
     /// <summary>

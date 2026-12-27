@@ -217,7 +217,7 @@ public sealed unsafe class UpstreamH2PingTests
                 case Way.Unanswered:
                     Assert.Equal(Etimedout, call.Error);
                     Assert.InRange(Volatile.Read(ref pinged) - begun, 1_300, 15_000);
-                    Assert.InRange(ended - pinged, 900, 2_900);     // (the rest of the content would take longer than that)
+                    Assert.InRange(ended - pinged, 500, 2_900);     // (its second counts from when the server's kernel had the ping, and the server reads it later, on a busy machine by some hundred milliseconds; the rest of the content would take longer than this)
                     Assert.True(over.Wait(10_000, TestContext.Current.CancellationToken), "the connection was kept");
                     break;
                 default:

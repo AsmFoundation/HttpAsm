@@ -965,7 +965,13 @@ public sealed unsafe partial class UpstreamRaceTests
             Assert.StartsWith("own /until|", UntilFrom(engine, upstream, "own"), StringComparison.Ordinal);
             Assert.Equal(dialled, wrong.Clients);
             EndHttp3(own, 1);
-            Assert.StartsWith("own /again|", Outcome(engine, upstream, "/again").Body, StringComparison.Ordinal);  // it works: no rest
+            // It works: no rest. (TCP may answer first where a machine is busy, but then HTTP/3 was dialled beside it, as it is not during a rest.)
+            string again = Outcome(engine, upstream, "/again").Body;
+            if (!again.StartsWith("own /again|", StringComparison.Ordinal))
+            {
+                Assert.StartsWith("h2#", again, StringComparison.Ordinal);
+                Until(() => own.Peers().Count == 2, "HTTP/3's dial beside TCP's");
+            }
         }, o => o with { QuicRestMs = named ? 0u : 300u });
     }
 

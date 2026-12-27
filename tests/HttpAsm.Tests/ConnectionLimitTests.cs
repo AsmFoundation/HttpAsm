@@ -242,6 +242,11 @@ public sealed class ConnectionLimitTests
     public async Task CountsWhateverComesAtOnce(int most)
     {
         var limit = new ConnectionLimit(most);
+        for (int i = 0; i < most; i++)
+        {
+            Assert.True(limit.TryEnter());                                  // (until somebody gave up, below: a pool that has one thread for them runs one to its end before the next, and then nobody ever waits)
+        }
+
         int inside = 0, highest = 0, gaveUp = 0;
         async Task ComeAsync(int seed)
         {
@@ -280,9 +285,15 @@ public sealed class ConnectionLimitTests
             }
         }
 
-        await Task.WhenAll(Enumerable.Range(0, 8).Select(seed => Task.Run(() => ComeAsync(seed)))).WaitAsync(TimeSpan.FromSeconds(60), TestContext.Current.CancellationToken);
+        Task all = Task.WhenAll(Enumerable.Range(0, 8).Select(seed => Task.Run(() => ComeAsync(seed))));
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref gaveUp) != 0, 60_000), "nobody gave up");
+        for (int i = 0; i < most; i++)
+        {
+            limit.Leave();
+        }
+
+        await all.WaitAsync(TimeSpan.FromSeconds(60), TestContext.Current.CancellationToken);
         Assert.Equal((0, most), (inside, limit.Free));
         Assert.InRange(highest, 1, most);
-        Assert.NotEqual(0, gaveUp);
     }
 }

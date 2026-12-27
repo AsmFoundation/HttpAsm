@@ -888,6 +888,7 @@ public sealed class TunnelLifeTests
     {
         Platform.RequireLinuxX64();
         using var both = new CountdownEvent(1);
+        using var knows = new ManualResetEventSlim();
         using var origin = new RawH2Origin((peer, _) =>
         {
             peer.Handshake((3, 1));                                                     // SETTINGS_MAX_CONCURRENT_STREAMS 1
@@ -895,6 +896,8 @@ public sealed class TunnelLifeTests
             {
                 if (r.Pseudo(":path") == "/0")
                 {
+                    peer.AwaitAcknowledgment();
+                    knows.Set();
                     both.Wait(TunnelAbi.Patience);
                 }
 
@@ -920,8 +923,7 @@ public sealed class TunnelLifeTests
         }.Open();
         using var engine = new H2Engine();
         H2Call first = engine.Send(upstream.Pointer, "GET", "/0");
-        Assert.True(SpinWait.SpinUntil(() => origin.Connections == 1, TunnelAbi.Patience));
-        Pause.AtLeast(100);                                                             // (its SETTINGS came)
+        Assert.True(knows.Wait(TunnelAbi.Patience, TestContext.Current.CancellationToken), "the origin's SETTINGS were never acknowledged");
         H2Call second = engine.Send(upstream.Pointer, "GET", "/1");
         first.Wait();
         second.Wait();
@@ -940,6 +942,7 @@ public sealed class TunnelLifeTests
     {
         Platform.RequireLinuxX64();
         using var free = new ManualResetEventSlim();
+        using var knows = new ManualResetEventSlim();
         using var origin = new RawH2Origin((peer, index) =>
         {
             peer.Handshake((3, 1));                                                     // SETTINGS_MAX_CONCURRENT_STREAMS 1
@@ -947,6 +950,8 @@ public sealed class TunnelLifeTests
             {
                 if (r.Pseudo(":path") == "/0")
                 {
+                    peer.AwaitAcknowledgment();
+                    knows.Set();
                     free.Wait(TunnelAbi.Patience);
                 }
 
@@ -972,8 +977,7 @@ public sealed class TunnelLifeTests
             OnTunnel = ask => ask.Status == 0 ? 0 : TunnelUpstream.Authorize(engine.Server, ask.Tunnel, "Again") == 0 ? 1 : 0,
         }.Open();
         H2Call first = engine.Send(upstream.Pointer, "GET", "/0");
-        Assert.True(SpinWait.SpinUntil(() => origin.Connections == 1, TunnelAbi.Patience));
-        Pause.AtLeast(100);                                                             // (its SETTINGS came)
+        Assert.True(knows.Wait(TunnelAbi.Patience, TestContext.Current.CancellationToken), "the origin's SETTINGS were never acknowledged");
         foreach (string target in new[] { "/1", "/2" })
         {
             H2Call second = engine.Send(upstream.Pointer, "GET", target);

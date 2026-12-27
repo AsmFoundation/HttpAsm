@@ -31,6 +31,8 @@
 #      (cpu.inc), and each tier runs on epoll and then with every server asking for io_uring.
 #      A tier above what the CPU has would only repeat the best one it has: v4 on a CPU without
 #      AVX-512 is left to step 2, which can emulate it, since the .NET runtime hangs under SDE.
+#      Each such pass is three processes (run_suite says why), each line of theirs behind its
+#      process' name; with arguments of one's own, which choose what runs, it is one.
 #   2. tests/native/fallback: a seccomp filter refuses io_uring_setup, as Docker's does; a server
 #      asking for io_uring must run on epoll and serve. Then tests/native/tiers: every
 #      multi-version routine at every tier in one process, against oracles and guard pages;
@@ -147,16 +149,19 @@ else
   on_linux "grep -qw avx512bw /proc/cpuinfo" && avx512=1 || true
 fi
 
-# run_suite IO CPU [args]: the .NET suite once. IO: "epoll" (the default) or "uring" (every
+# How many of the suite's tests run side by side (run_suite): eight, or one for each CPU of the Linux side where it has more.
+if [ "$runner" = docker ]; then side_by_side="$(docker run --rm mcr.microsoft.com/dotnet/aspnet:10.0 nproc)"; else side_by_side="$(on_linux nproc)"; fi
+[ "$side_by_side" -ge 8 ] || side_by_side=8
+
+# suite_process IO CPU [args]: one process of the .NET suite. IO: "epoll" (the default) or "uring" (every
 # server asks for io_uring: HTTPASM_TEST_IO=uring). WSL's and a Linux host's kernels allow
 # io_uring, so a server asking for it and silently falling back to epoll fails either run there
 # (HTTPASM_REQUIRE_URING=1); Docker's seccomp refuses it, so there they fall back by design.
-run_suite() {
+suite_process() {
   local io="$1" cpu="$2" require_uring=0 test_io=""
   shift 2
   if [ "$io" = uring ]; then test_io=uring; fi
   if [ "$runner" != docker ]; then require_uring=1; fi
-  echo "run-linux.sh: the suite at $cpu, servers on $io" >&2
   case "$runner" in
     native|wsl)
       local dotnet=dotnet
@@ -179,6 +184,46 @@ run_suite() {
         dotnet HttpAsm.Tests.dll "$@"
       ;;
   esac
+}
+
+# labelled NAME: its standard input, NAME in front of each line, as it comes: of two processes that write at once every line says whose
+# it is, and one that hangs has said how far it came. Fails where no test ran: a trait renamed in the tests alone would otherwise leave
+# a process without any, and a pass that is green for it.
+labelled() {
+  local line ran=1
+  while IFS= read -r line || [ -n "$line" ]; do
+    printf '%s: %s\n' "$1" "$line"
+    case "$line" in *"Total: "[1-9]*) ran=0;; esac
+  done
+  [ "$ran" = 0 ] || echo "$1: run-linux.sh: no test ran in this process"
+  return "$ran"
+}
+
+# run_suite IO CPU [args]: the .NET suite once (suite_process), whole: in three processes, told apart by the trait "Runs" of the tests'
+# collections (RingBudgetTests.cs). Most of its time is waiting - for a timeout to pass, for a server's grace to end -, so
+# what it lasts is decided by what may wait side by side:
+#   - all tests that may run beside others, eight at a time at least: at one for each CPU a pass kept about one of a runner's four busy;
+#   - beside them, in a process of their own, those that have to be alone in theirs, one after the other ("alone"): behind the others
+#     they were a third of every pass;
+#   - then those that need the machine to themselves ("quiet"): a quarter of a minute.
+# (Measured on CI's runners, 2026-12-27: 278 to 297 s a pass, where one process took 608 to 661. Twelve at a time gained nothing more.)
+# The three are all tests there are, whatever the traits say: the first takes what has neither. Arguments of the caller's choose tests
+# themselves, and are one process.
+run_suite() {
+  local io="$1" cpu="$2" code=0 c alone others
+  shift 2
+  echo "run-linux.sh: the suite at $cpu, servers on $io" >&2
+  if [ $# -gt 0 ]; then
+    suite_process "$io" "$cpu" "$@"
+    return
+  fi
+  # (each in a subshell: "wait" has its pipeline's status then, the tests' own and labelled's)
+  (suite_process "$io" "$cpu" -trait- Runs=alone -trait- Runs=quiet -maxThreads "$side_by_side" 2>&1 < /dev/null | labelled "side by side") & others=$!
+  (suite_process "$io" "$cpu" -trait Runs=alone 2>&1 < /dev/null | labelled "alone in its process") & alone=$!
+  wait "$others" || code=$?
+  wait "$alone" || { c=$?; [ "$code" -ne 0 ] || code=$c; }
+  suite_process "$io" "$cpu" -trait Runs=quiet 2>&1 < /dev/null | labelled "alone on the machine" || { c=$?; [ "$code" -ne 0 ] || code=$c; }
+  return "$code"
 }
 
 # run_heap IO: (M4 step 6b) the tests tagged Heap=checked once more, at the first tier, servers

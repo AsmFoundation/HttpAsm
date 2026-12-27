@@ -687,7 +687,7 @@ public sealed class HttpClientDisposeTests
         Platform.RequireLinuxX64();
         using var pki = new TlsTestPki();
         using var goOn = new ManualResetEventSlim();
-        using var origin = new TlsOrigin(pki.Server, connection =>
+        (TlsOrigin Tcp, UdpProbe Udp) both = UpstreamRaceTests.OnePort(() => new TlsOrigin(pki.Server, connection =>
         {
             if (TlsOrigin.ReadHead(connection.Stream) is null)
             {
@@ -697,9 +697,9 @@ public sealed class HttpClientDisposeTests
             goOn.Wait(20_000);
             TlsOrigin.Answer(connection.Stream, "over TCP"u8.ToArray());
             _ = connection.Stream.ReadByte();                               // (until the other side closes)
-        });
-        using var silent = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-        silent.Bind(new IPEndPoint(IPAddress.Loopback, origin.Port));
+        }), tcp => tcp.Port, port => new UdpProbe(port));
+        using TlsOrigin origin = both.Tcp;
+        using UdpProbe silent = both.Udp;
         using var handler = new HttpAsmHandler(new HttpAsmClientOptions { Workers = 2, Tls = new HttpAsmTlsOptions { TrustedRoots = [pki.Root] } });
         using var client = new HttpClient(handler, disposeHandler: false) { DefaultRequestVersion = HttpVersion.Version30, DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower };
         Task<string> sending = client.GetStringAsync($"https://localhost:{origin.Port}/", Ends);

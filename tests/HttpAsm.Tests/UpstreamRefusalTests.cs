@@ -393,9 +393,11 @@ public sealed class UpstreamRefusalTests
                 late?.Wait();
                 Assert.Equal(busy ? $"{round} /late/{round}" : null, late?.BodyText);
                 Came[] came = server.Of($"/{round}");
-                if (server.Left[round] - came[2].At >= Third)
+                if (server.Left[round] - came[2].At >= Third || (call.Error == Eagain && came.Length == 4))
                 {
-                    continue;                                               // (a busy machine: the server left when the pause was over already, and may have refused the fourth try with that)
+                    // (a busy machine: the server left, or its client heard of that, when the pause was over already, and the fourth try was refused as well. A client that never goes elsewhere has every round
+                    // end so, and no best one)
+                    continue;
                 }
 
                 Assert.Equal((0, $"{round + 1} /{round}"), (call.Error, call.BodyText));

@@ -556,10 +556,11 @@ public sealed unsafe partial class UpstreamRaceTests
         for (int attempt = 1; ; attempt++)
         {
             using RawH2Origin tcp = Tcp(protocol);
-            bool taken = false;
+            bool again = false;
             Race(tcp.Port, upstream =>
             {
                 using var engine = new H2Engine();
+                var rest = Stopwatch.StartNew();                        // (it begins within the first request, a moment later than this)
                 Assert.NotEqual(30, Get(engine, upstream).Version);
                 RawH3Origin udp;
                 try
@@ -568,14 +569,21 @@ public sealed unsafe partial class UpstreamRaceTests
                 }
                 catch (SocketException)
                 {
-                    taken = true;                                       // another process's by now: again, on another port
+                    again = true;                                       // another process's by now: again, on another port
                     return;
                 }
 
                 using (udp)
                 {
                     Assert.NotEqual(30, Get(engine, upstream).Version); // resting
-                    Assert.Empty(udp.Peers());
+                    int came = udp.Peers().Count;
+                    if (rest.ElapsedMilliseconds >= 300)
+                    {
+                        again = true;                                   // (a busy machine: the rest was over by then, or nearly)
+                        return;
+                    }
+
+                    Assert.Equal(0, came);
                     Pause.AtLeast(400);
                     H2Call trial = Get(engine, upstream);
                     Assert.Equal(0, trial.Error);
@@ -586,12 +594,12 @@ public sealed unsafe partial class UpstreamRaceTests
                     udp.AssertNoFailure();
                 }
             }, o => o with { QuicRestMs = 350 });
-            if (!taken)
+            if (!again)
             {
                 return;
             }
 
-            Assert.True(attempt < 20, "the port was taken every time");
+            Assert.True(attempt < 20, "the port was taken, or the rest over, every time");
         }
     }
 

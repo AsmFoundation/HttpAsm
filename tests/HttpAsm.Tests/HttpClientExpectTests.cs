@@ -110,8 +110,9 @@ public sealed class HttpClientExpectTests
     }
 
     /// <summary>
-    /// A server that never sends a 100 gets the body once the handler's window passed - 250 ms - not sooner: the origin
-    /// measures from the head to the body's first octet, and a content that writes itself begins only then.
+    /// A server that never sends a 100 gets the body once the handler's window passed - 250 ms - not sooner: measured from
+    /// the send to the body's first octet, for an origin on a busy machine sees the head late; and a content that writes
+    /// itself begins only then.
     /// </summary>
     [Fact]
     public async Task SendsTheBodyWhenTheWindowPasses()
@@ -119,11 +120,11 @@ public sealed class HttpClientExpectTests
         Platform.RequireLinuxX64();
         byte[] body = Pattern(50_000);
         var watched = new WatchedContent(body, declared: true);
-        long waited = -1;
+        long came = -1;
+        var clock = Stopwatch.StartNew();
         using var origin = new RawUpstream((socket, _) =>
         {
             var (head, rest) = RawUpstream.ReadHead(socket);
-            var clock = Stopwatch.StartNew();
             if (rest.Count == 0)
             {
                 byte[] first = new byte[65536];
@@ -131,7 +132,7 @@ public sealed class HttpClientExpectTests
                 rest.AddRange(first.AsSpan(0, n).ToArray());
             }
 
-            Volatile.Write(ref waited, clock.ElapsedMilliseconds);
+            Volatile.Write(ref came, clock.ElapsedMilliseconds);
             AnswerBody(socket, head, rest);
             RawUpstream.WaitForClose(socket);
         });
@@ -142,12 +143,13 @@ public sealed class HttpClientExpectTests
         }));
         using var request = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{origin.Port}/up") { Content = watched };
         request.Headers.ExpectContinue = true;
+        long sent = clock.ElapsedMilliseconds;
 
         using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
 
         Assert.Equal($"100-continue|{Digest(body)}", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
-        long after = Volatile.Read(ref waited);
-        Assert.True(after >= 200 && after < 10_000, $"the body came {after} ms after the head, the window 250 ms");
+        long after = Volatile.Read(ref came) - sent;
+        Assert.True(after >= 200 && after < 10_000, $"the body came {after} ms after the send, the window 250 ms");
     }
 
     /// <summary>
