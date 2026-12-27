@@ -67,8 +67,14 @@ between two blocks, is worth as much as the password it came from. So `tests/nat
 one painted stretch of stack and from the same registers. Whatever differs afterwards, in any octet of the stack or in any
 register, was made of the password. Nothing may differ but the response itself, which goes over the network. The writers of a request's
 head, for HTTP/1.1, HTTP/2 and HTTP/3, run the same way with two `Authorization` fields: nothing may differ on their stack, nor in what an encoder remembers for
-the requests to come, for these fields never enter a table (RFC 7541 7.1.3, RFC 9204 7.1.3), not even as a hash. Three controls must be seen first:
-a function that forgets its frame, one that forgets a vector register, and an encoder that remembers a field that is no credential's.
+the requests to come, for these fields never enter a table (RFC 7541 7.1.3, RFC 9204 7.1.3), not even as a hash.
+
+A signal leaves more than the function does. The kernel writes every register on the stack of the thread the signal comes to, below what that has in
+use, and there they stay when the handler is done. So each function of Basic and Digest runs once more with a signal behind every one of its
+instructions, some ten thousand of them, and whatever those find of the password must be wiped by the time it returns.
+
+Four controls must be seen first: a function that forgets its frame, one that forgets a vector register, an encoder that remembers a field that is no
+credential's, and a function that leaves nothing itself, but would to a signal.
 
 What the clients keep on the heap is checked whole. `tests/native/leftovers` gives the upstream client a proxy's credentials in every way there is - for
 CONNECT, for SOCKS, in requests to a proxy that reads them, from a callback - and then searches everything the process can read and write, freed blocks and

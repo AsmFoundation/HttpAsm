@@ -124,6 +124,9 @@ extern ha_base64_in_place   ; rsi octets that lie at the end of the room of thei
 extern ha_auth_refused      ; eax = 1 when rsi[0..rcx) holds a control character or the octet r8d, in
                             ; constant time; clobbers rcx, rdx, xmm0, xmm1, xmm3, xmm4, which the
                             ; caller clears (semantics/basic.asm; C5)
+extern ha_auth_scrub        ; what a password left in registers, and in the 10 KiB of stack below the
+                            ; caller's frame, a signal's copy of the registers included: zeros; keeps
+                            ; rax, rbx, rbp, r12-r15 (semantics/digest.asm; C5)
 extern ha_aes_ct_encrypt8   ; v1 AES of eight blocks: keys rdi (expanded), esi rounds, rdx in, rcx
                             ; out (crypto/aes.asm); keeps rdi, rsi, rdx, rcx, rbx, rbp, r12-r15
 extern ha_aes_ct_expand     ; v1's round keys from key rdi to rsi ((rounds + 1) * 128 octets)

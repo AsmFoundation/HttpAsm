@@ -446,7 +446,7 @@ public sealed class HttpClientProxyLifeTests
             }
         }
 
-        Assert.Equal([], forms.Search());
+        forms.AssertNone();
     }
 
     /// <summary>What the engine does for an upstream behind a proxy, and nothing of what comes before and behind it in a request.</summary>
@@ -505,7 +505,7 @@ public sealed class HttpClientProxyLifeTests
             Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref made) != 0, 20_000));
             Assert.StartsWith("the password at ", Assert.Single(forms.Search()), StringComparison.Ordinal);
             Native.UpstreamDestroy(made);
-            Assert.Equal([], forms.Search());
+            forms.AssertNone();
         }
         finally
         {

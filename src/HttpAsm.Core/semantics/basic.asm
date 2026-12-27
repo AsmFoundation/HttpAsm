@@ -253,15 +253,7 @@ httpasm_basic_write:
 .password:
     mov     rax, -HTTPASM_ERROR_AUTH_PASSWORD
 .clean:
-    ; What the look at the octets, the copies and the encoder left of them in registers (tests/native/residue.c).
-    pxor    xmm0, xmm0
-    pxor    xmm1, xmm1
-    pxor    xmm2, xmm2
-    pxor    xmm4, xmm4
-    xor     ecx, ecx
-    xor     edx, edx
-    xor     r8d, r8d
-    xor     r9d, r9d
+    call    ha_auth_scrub                   ; what the look at the octets, the copies and the encoder left of them in registers, and a signal of those
     jmp     .out
 .short:
     xor     eax, eax

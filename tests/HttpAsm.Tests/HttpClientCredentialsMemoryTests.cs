@@ -29,12 +29,17 @@ public sealed class HttpClientCredentialsMemoryTests
     /// The forms in which a password could lie around once the handler had it, and the search for them through all the memory that the process can write. The forms are made in one block of native memory and never leave it, so that
     /// the search does not find itself; that block it passes over.
     /// </summary>
+    /// <remarks>
+    /// Whoever looks for sixteen octets has them in a register, and .NET's garbage collector stops a thread by a signal, at which the kernel writes every register on that thread's stack: the search found there what it had left itself, the two
+    /// forms that fill a register exactly, in 21 of 348 runs on CI's machines (2026-12-27; all twenty that were looked at lay on the stack of the thread that searched). So a form is not held as it is once it is made: the forms are kept as their complement, and what is
+    /// read is searched as its own. This object's block is not looked at, for its complement is the forms.
+    /// </remarks>
     internal sealed unsafe class Forms : IDisposable
     {
         /// <summary>The octets read at a time, and the room for the forms before them.</summary>
         private const int Piece = 1 << 20, Room = 16384;
 
-        /// <summary>The block: the forms, then what is read.</summary>
+        /// <summary>The block: the forms' complements, then that of what is read.</summary>
         private readonly byte* block = (byte*)NativeMemory.AllocZeroed(Room + Piece);
 
         /// <summary>What the kernel tells of some pages at a time: one array for all searches, for one that made garbage by the megabyte would call the garbage collector whose work it looks at.</summary>
@@ -118,6 +123,24 @@ public sealed class HttpClientCredentialsMemoryTests
                 hex[2 * i] = "0123456789abcdef"u8[hash[i] >> 4];
                 hex[(2 * i) + 1] = "0123456789abcdef"u8[hash[i] & 15];
             }
+
+            Complement(new Span<byte>(block, used));
+        }
+
+        /// <summary>Turns every bit of some memory over.</summary>
+        /// <param name="octets">The memory, from a boundary of eight octets on.</param>
+        private static void Complement(Span<byte> octets)
+        {
+            Span<ulong> words = MemoryMarshal.Cast<byte, ulong>(octets);
+            for (int i = 0; i < words.Length; i++)
+            {
+                words[i] = ~words[i];
+            }
+
+            for (int i = words.Length * sizeof(ulong); i < octets.Length; i++)
+            {
+                octets[i] = (byte)~octets[i];
+            }
         }
 
         /// <summary>Room for one more form.</summary>
@@ -133,10 +156,22 @@ public sealed class HttpClientCredentialsMemoryTests
             return room;
         }
 
-        /// <summary>One of the forms.</summary>
+        /// <summary>One of the forms, as it is kept: each octet's complement. Good for its length, and for a look at how two of them end.</summary>
         /// <param name="index">Which.</param>
-        /// <returns>Its octets, in the block.</returns>
+        /// <returns>The complements, in the block.</returns>
         public ReadOnlySpan<byte> this[int index] => new(block + all[index].At, all[index].Length);
+
+        /// <summary>Writes one of the forms itself, an octet at a time.</summary>
+        /// <param name="index">Which.</param>
+        /// <param name="there">Where to: at least as long as it is.</param>
+        public void Plant(int index, Span<byte> there)
+        {
+            ReadOnlySpan<byte> kept = this[index];
+            for (int i = 0; i < kept.Length; i++)
+            {
+                there[i] = (byte)~kept[i];
+            }
+        }
 
         /// <summary>The forms' names, in their order.</summary>
         public IEnumerable<string> Names => all.Select(form => form.Name);
@@ -183,9 +218,67 @@ public sealed class HttpClientCredentialsMemoryTests
             return parts;
         }
 
+        /// <summary>Parts of the memory without this object's own block.</summary>
+        /// <param name="parts">The parts.</param>
+        /// <returns>They, in their order; the one that the block lies in, cut in two.</returns>
+        private List<(long From, long To)> Others(List<(long From, long To)> parts)
+        {
+            long own = (long)block, behind = own + Room + Piece;
+            var others = new List<(long From, long To)>(parts.Count + 1);
+            foreach ((long from, long to) in parts)
+            {
+                if (from < Math.Min(to, own))
+                {
+                    others.Add((from, Math.Min(to, own)));
+                }
+
+                if (Math.Max(from, behind) < to)
+                {
+                    others.Add((Math.Max(from, behind), to));
+                }
+            }
+
+            return others;
+        }
+
         /// <summary>Looks for every form (<see cref="Find"/>).</summary>
         /// <returns>What was found: the form's name, and the kind of memory with the place in it.</returns>
         public string[] Search() => [.. Find().Values.Select(one => one.Text)];
+
+        /// <summary>Fails where any form lies anywhere, and tells of each whose memory it is in (an assertion about the list would cut that off).</summary>
+        /// <exception cref="Xunit.Sdk.XunitException">One does.</exception>
+        public void AssertNone()
+        {
+            string[] found = Search();
+            Assert.True(found.Length == 0, $"{found.Length} found:\n{string.Join("\n", found)}");
+        }
+
+        /// <summary>Whose stack a part of the memory is. A name tells more than an address does: a copy on a stack is somebody's register, written out where that thread was interrupted or called something.</summary>
+        /// <param name="from">The mapping's first address.</param>
+        /// <param name="to">Its end.</param>
+        /// <returns>", on the stack of NAME, which is at ADDRESS", for as many threads as have theirs there; "": no waiting thread's.</returns>
+        private static string Owner(long from, long to)
+        {
+            var owners = new StringBuilder();
+            foreach (string task in Directory.EnumerateDirectories("/proc/self/task"))
+            {
+                try
+                {
+                    // "202 0x7f0a12345678 0x80 ... 0x7ffd12345678 0x7f0a12345679": the call it waits in, the stack's pointer and the next instruction; "running" where it runs
+                    string[] call = File.ReadAllText($"{task}/syscall").Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                    if (call.Length > 2 && long.TryParse(call[^2].AsSpan(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out long at) && at >= from && at < to)
+                    {
+                        owners.Append(CultureInfo.InvariantCulture, $", on the stack of {File.ReadAllText($"{task}/comm").Trim()}, which is at {at:x}");
+                    }
+                }
+                catch (IOException)
+                {
+                    // it ended meanwhile
+                }
+            }
+
+            return owners.ToString();
+        }
 
         /// <summary>Looks for every form, by its last half (<see cref="Part"/>).</summary>
         /// <returns>
@@ -208,7 +301,7 @@ public sealed class HttpClientCredentialsMemoryTests
                 }
 
                 long[] ends = [.. parts[0].Split('-').Select(a => long.Parse(a, NumberStyles.HexNumber, CultureInfo.InvariantCulture))];
-                foreach ((long first, long end) in Written(pages, ends[0], ends[1]))
+                foreach ((long first, long end) in Others(Written(pages, ends[0], ends[1])))
                 {
                     for (long at = first; at < end; at += Piece - longest)
                     {
@@ -222,15 +315,16 @@ public sealed class HttpClientCredentialsMemoryTests
                             break;                                          // (a region that went meanwhile)
                         }
 
+                        Complement(new Span<byte>(block + Room, read));
                         foreach ((string name, int start, int length) in all)
                         {
                             var form = new ReadOnlySpan<byte>(block + start + length - Part(length), Part(length));
                             for (int from = 0, next; (next = new ReadOnlySpan<byte>(block + Room + from, read - from).IndexOf(form)) >= 0; from += next + 1)
                             {
                                 long place = at + from + next, behind = place + form.Length;
-                                if ((place < (long)block || place >= (long)block + Room + Piece) && (!found.TryGetValue(behind, out (int Length, string Text) other) || other.Length > length))
+                                if (!found.TryGetValue(behind, out (int Length, string Text) other) || other.Length > length)
                                 {
-                                    found[behind] = (length, $"{name} at {place:x} in {(parts.Length > 5 ? parts[5] : "memory without a name")} ({parts[0]})");
+                                    found[behind] = (length, $"{name} at {place:x} in {(parts.Length > 5 ? parts[5] : "memory without a name")} ({parts[0]}){(parts.Length > 5 ? "" : Owner(ends[0], ends[1]))}");
                                 }
                             }
                         }
@@ -374,12 +468,12 @@ public sealed class HttpClientCredentialsMemoryTests
     {
         Platform.RequireLinuxX64();
         using var forms = new Forms($"user{Random.Shared.Next()}", Convert.ToHexString(RandomNumberGenerator.GetBytes(20)), "r");
-        Assert.Equal([], forms.Search());
+        forms.AssertNone();
         string[] names = [.. forms.Names];
         byte[] planted = GC.AllocateUninitializedArray<byte>(256 * names.Length, pinned: true);
         for (int form = 0; form < names.Length; form++)
         {
-            forms[form].CopyTo(planted.AsSpan((256 * form) + 64));
+            forms.Plant(form, planted.AsSpan((256 * form) + 64));
         }
 
         void Finds(IEnumerable<int> which)
@@ -402,7 +496,7 @@ public sealed class HttpClientCredentialsMemoryTests
 
         Finds(Enumerable.Range(0, names.Length).Where(form => names[form] != "its hash"));
         CryptographicOperations.ZeroMemory(planted);
-        Assert.Equal([], forms.Search());
+        forms.AssertNone();
     }
 
     /// <summary>
@@ -453,7 +547,7 @@ public sealed class HttpClientCredentialsMemoryTests
 
             if (scheme == "Basic" || !kept)
             {
-                Assert.Equal([], forms.Search());
+                forms.AssertNone();
                 return;
             }
 
@@ -461,7 +555,7 @@ public sealed class HttpClientCredentialsMemoryTests
             Assert.NotEmpty(forms.Search());
         }
 
-        Assert.Equal([], forms.Search());
+        forms.AssertNone();
     }
 
     /// <summary>What the engine does for one CONNECT whose proxy asks who is there: two questions, the answer to the second taken over and wiped, and the dial's end, no tunnel having come of it.</summary>
@@ -516,7 +610,7 @@ public sealed class HttpClientCredentialsMemoryTests
         try
         {
             Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref answered) != 0, 20_000));
-            Assert.Equal([], forms.Search());
+            forms.AssertNone();
         }
         finally
         {
@@ -564,7 +658,7 @@ public sealed class HttpClientCredentialsMemoryTests
         {
             slow.Answers.Set();
             CryptographicOperations.ZeroMemory(await late);
-            Assert.Equal([], forms.Search());
+            forms.AssertNone();
         }
         finally
         {
@@ -597,7 +691,7 @@ public sealed class HttpClientCredentialsMemoryTests
         Forget(user, password, forms);
         GC.Collect();
         GC.WaitForPendingFinalizers();
-        Assert.Equal([], forms.Search());
+        forms.AssertNone();
     }
 
     /// <summary>Sessions and conversations by the hundred leave no native memory behind: Digest's, one for each request without PreAuthenticate, those that a next nonce replaced, and NTLM's with its connection; and no connection either.</summary>

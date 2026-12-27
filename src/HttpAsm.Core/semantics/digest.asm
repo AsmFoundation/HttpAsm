@@ -22,8 +22,8 @@
 ;
 ; Secrets: the password, H(A1) - who has it needs no password (5.2) -, the running hash, and the user name where userhash hides
 ; it. No branch and no address depends on them. The password is hashed where the caller has it, copied nowhere; the hashes'
-; own frames, registers and contexts are cleared before the session's functions return (dg_scrub); the session itself holds
-; H(A1), and httpasm_digest_wipe ends that.
+; own frames, registers and contexts are cleared before the session's functions return, and so is what a signal wrote of them on the
+; stack meanwhile (ha_auth_scrub); the session itself holds H(A1), and httpasm_digest_wipe ends that.
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
@@ -41,7 +41,11 @@ DG_QOP          equ HTTPASM_DIGEST_AUTH | HTTPASM_DIGEST_AUTH_INT       ; .flags
 
 DG_LONGEST      equ 1 << 24     ; no challenge, user name or field value has as many octets: offsets stay far below 2^32
 DG_CNONCE_MOST  equ 48          ; the random octets a cnonce is made of, at most: 64 characters
-DG_DEEP         equ 2048        ; what the hashes' frames reach below their caller (SHA-512's v3 schedule: some 1,700)
+DG_PART         equ 2048        ; ha_auth_scrub's step: under a page, so the guard page is met before it is passed
+DG_PARTS        equ 5           ; its steps. The hashes' frames reach some 1,700 octets below their caller (SHA-512's v3 schedule); a signal
+                                ; that comes there has the kernel write its frame below them: 128 octets left alone, 2,700 of vector registers
+                                ; with AVX-512, some 450 more; and .NET's handler, by which its garbage collector stops a thread, copies
+                                ; all the registers once more, into the 3,300 below that: 8,300 in all
 
 ; -----------------------------------------------------------------------------
 ; A session. The parts of its text lie behind it, each at an offset from its first octet; the nonce's part is the last, so that a
@@ -399,36 +403,49 @@ dg_feed_param:
     ret
 
 ; -----------------------------------------------------------------------------
-; dg_scrub: what hashing a secret may have left where nobody looks after it: the frames below its caller's, where SHA-2's message
-; schedule stands - from its last words the whole last block can be computed back -, the vector registers, and the scratch ones.
-; dg_scrub_registers: the registers alone.
-;   Keeps rax, rbx, rbp, r12-r15; clears the others, and the flags.
+; ha_auth_scrub: what a user name, a password and their hashes left where nobody looks after it: in the registers, and on the stack below
+; its caller's frame, where SHA-2's message schedule stands - from its last words the whole last block can be computed back - and
+; what a signal wrote. httpasm_basic_write ends with this, and so do a session's _init, _write, _verify and _next.
+;   Keeps rax, rbx, rbp, r12-r15; clears the other registers, the vector registers and the flags.
+;   A signal has the kernel write every register on the stack of the thread it comes to, below what that has in use, and there they
+;   stay when its handler is done. So the registers go first, the stack behind them: a signal that comes before this has its frame wiped with the
+;   rest, and one that comes later finds nothing. (Until 2026-12-27 the stack went first. The digits of H(A1) stood in xmm2 all
+;   that while, and of 100 signals that came while a session was made and used once, 7 left them there. tests/native/residue.c has
+;   one come behind every instruction.)
 ; -----------------------------------------------------------------------------
+global ha_auth_scrub:function hidden (ha_auth_scrub.end - ha_auth_scrub)
 align 16
-dg_scrub:
-    sub     rsp, DG_DEEP + 8                ; 16-aligned; under a page, so the guard page is met before it is passed
-    pxor    xmm0, xmm0
-    mov     ecx, DG_DEEP
-.line:
-    movdqa  [rsp + rcx - 16], xmm0
-    sub     ecx, 16
-    jnz     .line
-    add     rsp, DG_DEEP + 8
-dg_scrub_registers:
+ha_auth_scrub:
 %assign i 0
 %rep 16
     pxor    xmm%[i], xmm%[i]
   %assign i i + 1
 %endrep
     xor     ecx, ecx
-    xor     edx, edx
     xor     esi, esi
     xor     edi, edi
     xor     r8d, r8d
     xor     r9d, r9d
     xor     r10d, r10d
     xor     r11d, r11d
+    sub     rsp, 8                          ; 16-aligned
+    mov     edx, DG_PARTS
+.part:
+    sub     rsp, DG_PART
+    mov     ecx, DG_PART
+.lines:
+%assign i 1
+%rep 8
+    movdqa  [rsp + rcx - 16 * i], xmm0      ; (downwards)
+  %assign i i + 1
+%endrep
+    sub     ecx, 8 * 16
+    jnz     .lines
+    dec     edx
+    jnz     .part
+    add     rsp, DG_PART * DG_PARTS + 8
     ret
+.end:
 
 ; -----------------------------------------------------------------------------
 ; dg_qop: the options of a qop value (RFC 7616 3.3: "one or more tokens", any others than the two known ones ignored).
@@ -1020,7 +1037,7 @@ httpasm_digest_init:
 .nonce:
     lea     rsi, [rsp + IN_READ + DP.nonce]
     call    dg_nonce
-    call    dg_scrub
+    call    ha_auth_scrub
     xor     eax, eax
     jmp     .out
 .bad_challenge:
@@ -1028,7 +1045,7 @@ httpasm_digest_init:
     jmp     .out
 .bad_user:
     mov     eax, -HTTPASM_ERROR_AUTH_USER
-    call    dg_scrub_registers              ; what the look at the name left of it
+    call    ha_auth_scrub                   ; what the look at the name left of it
     jmp     .out
 .bad_memory:
     mov     eax, -HTTPASM_ERROR_AUTH_MEMORY
@@ -1298,13 +1315,8 @@ httpasm_digest_write:
     mov     ecx, [rbx + DG.tail_length]
     call    dg_copy
     mov     rax, r13
-    cmp     r15d, DG_SHA512_256
-    je      .deep
-    call    dg_scrub_registers
-    jmp     .out
-.deep:
-    call    dg_scrub                        ; its last block still held H(A1), and so its schedule did
-    jmp     .out
+    call    ha_auth_scrub                   ; (SHA-512/256's last block still held H(A1), and so its schedule did; the others' only the copy of the
+    jmp     .out                            ; running hash, whose buffer has the digits of H(A1), in registers: a signal's to write)
 .bad_target:
     mov     rax, -HTTPASM_ERROR_TARGET
     jmp     .out
@@ -1488,7 +1500,7 @@ httpasm_digest_verify:
     movdqa  [rsp + VR_WORK + WK.raw + 16 * i], xmm0
   %assign i i + 1
 %endrep
-    call    dg_scrub
+    call    ha_auth_scrub
 .out:
     add     rsp, VR_FRAME
     pop     r15
@@ -1626,7 +1638,7 @@ httpasm_digest_next:
     mov     r15d, [rbx + DG.hash]
     lea     rsi, [rsp + NX_FOUND]
     call    dg_nonce
-    call    dg_scrub
+    call    ha_auth_scrub
     mov     eax, 1
     jmp     .out
 .short:

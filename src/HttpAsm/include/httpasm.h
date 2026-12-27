@@ -6524,7 +6524,9 @@ int httpasm_alt_svc_next(const uint8_t *value, size_t length, size_t *offset,
  *
  * No branch, address or system call depends on a password, on H(A1), or on a user name that goes out
  * hashed (Digest's userhash) or encoded (Basic), and every buffer, register and stack frame they
- * passed through is wiped before a function returns.
+ * passed through is wiped before a function returns. So is what a signal wrote meanwhile: it has the
+ * kernel put every register on the stack, where they stay when its handler is done. For that
+ * httpasm_basic_write and httpasm_digest_init, _write, _verify and _next need 11 KiB of stack each.
  * ------------------------------------------------------------------------------------------ */
 
 /* The schemes with an id: a bit each, so that several make a set (httpasm_auth_choose). */
