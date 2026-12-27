@@ -10046,7 +10046,9 @@ wins"; built on the branch `wins`, beside M5's client):
 - *Found on the way, on `main` since M2:* a server that closed an HTTP/2 connection over TLS sent what its output still held, and its GOAWAY, as plaintext (d7605dcc9: `ha_h2_goodbye` knew nothing of TLS). A download that a stop cut leaked as much as the socket took, 913,250
   octets in the test. It is sealed now, with a close_notify where nothing is cut. The registry's row for that MUST (RFC9846-6.1-4) had a test, of the closes that a client brings about alone.
 - *Proof.* `tests/native/buffers.c`: the library's malloc and free are the program's own, each block ends at a page that nobody may touch, all are counted, and no connection may hold more than it needs in any of some thirty states, on epoll and
-  io_uring at once. 70 mutants of the change: 65 caught, 3 equivalent, 1 of time alone, 1 of a race of microseconds, each said beside its code. The first round found eight gaps in the test, three of them judges that could not fail (9b7b0bf00).
+  io_uring at once. 77 mutants of the change: 72 caught, 2 that change nothing, 2 of time alone, 1 of a race of microseconds. The first round found eight gaps in the test, three of them judges that could not fail (9b7b0bf00).
+  The coverage gate found thirty branches more that nothing took (e28b70254): four ways that this change itself had left dead, and are gone; the moments in which a worker has no buffer left at all, which a connection by itself never
+  meets, for it finds there the one that it gave back a moment ago; and half a KeyUpdate behind a client's Finished, for which the handshake's memory must stay. That look was in the code, and no test had ever needed it.
 - *Measured and not built:*
   - a rewrite for io_uring: what it could save at the most was measured first, 13% with 64 connections and 1% with a thousand;
   - large answers sent from the caller's memory at once, sparing the copy into the output: 0.89 of the cycles at 64 KiB, 0.81 at 256 KiB, 0.79 at 1 MiB, but 1.38 at 16 KiB. It belongs to an answer that its caller lends (below);
