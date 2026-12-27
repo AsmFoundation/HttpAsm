@@ -3,10 +3,10 @@ using System.Text;
 namespace HttpAsm.Tests;
 
 /// <summary>
-/// (M5's client, C4b) What the upstream client over HTTP/3 gives back, measured as the C library's heap in use (glibc's
-/// mallinfo2: <see cref="Native.HeapInUse"/>). In the serial collection, as that measure is the whole process's: beside
-/// the parallel tests, whose frees offset what a round of requests kept, the test passed over a client that kept every
-/// request's block (mutation testing's A2).
+/// (M5's client, C4b) What the upstream client over HTTP/3 gives back, counted at the library's own calls
+/// (<see cref="OwnHeap"/>). In the serial collection, as that count is the whole process's: beside the parallel tests, whose
+/// frees offset what a round of requests kept, the test passed over a client that kept every request's block (mutation
+/// testing's A2).
 /// </summary>
 [Collection(nameof(SerialCollection))]
 public sealed class UpstreamH3MemoryTests
@@ -30,8 +30,8 @@ public sealed class UpstreamH3MemoryTests
     /// <summary>
     /// Requests that are done keep nothing: rounds of 100 GETs, 100 uploads - of small pieces enough for three blocks of
     /// copies, and a lent one - and 100 bodies the server refuses to read (413 and a STOP_SENDING) on one connection to the
-    /// library's own server leave the heap as it was. A block a request leaves behind is a hundred of them in every round,
-    /// which the runtime's own allocations cannot hide (<see cref="HeapRounds"/>). Every stream's block
+    /// library's own server leave the heap as it was. A block that a request leaves behind is a hundred of them in every
+    /// round (<see cref="HeapRounds"/>). Every stream's block
     /// goes back to the connection's pool with its request's last acknowledgment, every block of copies and every kept rest is
     /// freed.
     /// </summary>
@@ -76,7 +76,7 @@ public sealed class UpstreamH3MemoryTests
                 }
             }
 
-            HeapRounds.AssertNoGrowth(32_768, Round);
+            HeapRounds.AssertNoGrowth(1_000, Round);                                // (malloc's smallest block has 24 octets)
         }
         finally
         {

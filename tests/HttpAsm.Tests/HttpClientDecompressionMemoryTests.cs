@@ -8,8 +8,8 @@ namespace HttpAsm.Tests;
 
 /// <summary>
 /// (M5's client, C5) What <see cref="HttpAsmHandler"/>'s decoded contents leave behind: nothing, wherever they end and whoever ends them. A decoder lives in memory of the C library's, which no garbage
-/// collector watches: a content that forgot it would leak it, and one that gave it back too early would let two contents write into one block. In the serial collection, for the heap measured is the whole
-/// process's (<see cref="Native.HeapInUse"/>), and so are the kept decoders.
+/// collector watches: a content that forgot it would leak it, and one that gave it back too early would let two contents write into one block. In the serial collection, for the memory counted is the whole
+/// process's (<see cref="OwnHeap"/>), and so are the kept decoders.
 /// </summary>
 [Collection(nameof(SerialCollection))]
 public sealed class HttpClientDecompressionMemoryTests
@@ -19,9 +19,10 @@ public sealed class HttpClientDecompressionMemoryTests
 
     /// <summary>A client over the handler, one worker.</summary>
     /// <param name="engine">What carries its requests.</param>
+    /// <param name="drain">How much of an answer given up is read on for the sake of its connection; the default as it is.</param>
     /// <returns>The client.</returns>
-    private static HttpClient Client(HttpAsmClientEngine engine = HttpAsmClientEngine.Workers) =>
-        new(new HttpAsmHandler(new HttpAsmClientOptions { Engine = engine, Workers = 1 })) { Timeout = TimeSpan.FromSeconds(30) };
+    private static HttpClient Client(HttpAsmClientEngine engine = HttpAsmClientEngine.Workers, int drain = 1024 * 1024) =>
+        new(new HttpAsmHandler(new HttpAsmClientOptions { Engine = engine, Workers = 1, MaxResponseDrainSize = drain })) { Timeout = TimeSpan.FromSeconds(30) };
 
     /// <summary>
     /// A content may end at every point there is - its end, its middle, before its first octet, at a fault in it, at a token, at a disposal while it waits - and gives its decoder back there, not when a
@@ -73,7 +74,9 @@ public sealed class HttpClientDecompressionMemoryTests
                     return StreamOrigin.Next.Serve;
             }
         });
-        using HttpClient client = Client();
+        // ("/greedy" never ends. A disposal that comes between two reads of its body has the worker read it on for two seconds, and its connection stays as long: on a fast machine with twice as much to do as it can,
+        // where thirty rounds take no more than that, one or several of twenty did so in every round, 75,040 octets each, and it looked like growth: one run of twenty-four, 2026-12-27.)
+        using HttpClient client = Client(drain: end == "a window for nothing" ? 0 : 1024 * 1024);
         using HttpClient narrow = Client();
         narrow.MaxResponseContentBufferSize = 200_000;
         string url = $"http://127.0.0.1:{origin.Port}";
@@ -161,9 +164,39 @@ public sealed class HttpClientDecompressionMemoryTests
             }
         }
 
-        // (A decoder is 129,536 octets at the least, so a round that kept its twenty is 2.6 MB. What .NET itself holds until a collection - the origin's threads and sockets, one of each a connection - was
-        // some 120,000 octets a round, measured with contents that were not coded as well.)
-        await HeapRounds.AssertNoGrowthAsync(1_000_000, Round);
+        // (A decoder is 129,536 octets at the least: a round that left one of its twenty behind would show. What is kept for the next contents comes and goes with the collections.)
+        await HeapRounds.AssertNoGrowthAsync(100_000, Round);
+        long left = await LeftWithoutCollectionAsync(async () =>
+        {
+            for (int i = 0; i < 10; i++)
+            {
+                await Once();
+            }
+        });
+        Assert.True(left < ContentDecoder.MostKept + 100_000, $"ten contents left {left} octets to the collector");        // (one decoder may be new, and is kept)
+    }
+
+    /// <summary>
+    /// What some work leaves of the library's and the handler's memory before the garbage collector comes. A decoder that its content forgot goes with the next collection, which may come in the midst of any round, and the rounds say nothing: with a handler that forgot every decoder
+    /// two of eleven of them did (2026-12-27).
+    /// </summary>
+    /// <param name="work">The work: some 150 MB of .NET's memory at the most, for a collection that comes after all ends the test.</param>
+    /// <returns>The octets.</returns>
+    private static async Task<long> LeftWithoutCollectionAsync(Func<Task> work)
+    {
+        using var heap = new OwnHeap();
+        Assert.True(GC.TryStartNoGCRegion(200_000_000), "the collector does not wait");
+        try
+        {
+            GC.WaitForPendingFinalizers();                          // (the region began with a collection: what that found goes before the count begins)
+            long before = heap.InUse;
+            await work();
+            return heap.InUse - before;
+        }
+        finally
+        {
+            GC.EndNoGCRegion();                                     // (it throws where a collection came)
+        }
     }
 
     /// <summary>Begins to read contents, and keeps nothing of them but what it returns.</summary>
@@ -199,23 +232,24 @@ public sealed class HttpClientDecompressionMemoryTests
             return StreamOrigin.Next.Serve;
         });
         using HttpClient client = Client();
-        ulong before = Native.HeapInUse();
+        using var heap = new OwnHeap();
+        long before = heap.InUse;
         const int Count = 60;
         Stream[]? streams = await Begin(client, $"http://127.0.0.1:{origin.Port}/", Count);
-        long held = (long)Native.HeapInUse() - (long)before;
+        long held = heap.InUse - before;
         Assert.True(held > Count * 100_000L, $"{held} octets held by {Count} decoders: this measures nothing");
         GC.KeepAlive(streams);
         streams = null;                                             // (a field of this method's state: nobody holds them from here on)
         long left = held;
-        for (int i = 0; i < 200 && left > Count * 20_000L; i++)
+        for (int i = 0; i < 200 && left > 100_000; i++)             // (less than one decoder)
         {
             GC.Collect();
             GC.WaitForPendingFinalizers();
             await Task.Delay(20, ct);
-            left = (long)Native.HeapInUse() - (long)before;
+            left = heap.InUse - before;
         }
 
-        Assert.True(left <= Count * 20_000L, $"{left} of {held} octets are still held");
+        Assert.True(left <= 100_000, $"{left} of {held} octets are still held");
     }
 
     /// <summary>
@@ -409,7 +443,9 @@ public sealed class HttpClientDecompressionMemoryTests
 
         await Task.WhenAll([.. Enumerable.Range(0, 4).Select(i => Read(i)), .. Enumerable.Range(10, 4).Select(i => Disturb(i))]);
         Assert.InRange(disposedInTime, 10, 800);                                            // (else the disposals came too late to disturb anybody)
-        // (Four hundred a round. A decoder is 129,536 octets at the least, so a round that left eight of them behind would show. What is kept for the next contents, a block a processor, comes and goes with the collections.)
-        await HeapRounds.AssertNoGrowthAsync(1_000_000, () => Task.WhenAll(Enumerable.Range(20, 4).Select(i => Disturb(i, 100))));
+        // (Four hundred a round. A decoder is 129,536 octets at the least, so a round that left one of them behind would show. What is kept for the next contents, a block a processor, comes and goes with the collections.)
+        await HeapRounds.AssertNoGrowthAsync(100_000, () => Task.WhenAll(Enumerable.Range(20, 4).Select(i => Disturb(i, 100))));
+        long left = await LeftWithoutCollectionAsync(() => Task.WhenAll(Enumerable.Range(20, 4).Select(i => Disturb(i, 50))));
+        Assert.True(left < 12_000_000, $"two hundred contents left {left} octets to the collector");      // (some eight decoders are kept, of a MiB at the most; a handler that forgot them all left 24 and 43 MB)
     }
 }

@@ -502,7 +502,9 @@ The handler copies the options when it is built: changing them afterwards change
   in the order they came. Where a request leaves the protocol to its server (`https`, and version 2.0 or 3.0 with
   `RequestVersionOrLower`), a limit that gives each worker fewer than 64 connections, below 1,024 on a machine with 16 CPUs, has one
   worker carry that server's requests: enough for HTTP/2, and a ceiling where the server chooses HTTP/1.1. Such a program asks for
-  1.1 if it needs the speed of all its CPUs.
+  1.1 if it needs the speed of all its CPUs. An HTTP/2 or HTTP/3 connection that takes no more requests, past its `ConnectionLifetime` or
+  sent away by its server, stays open for the answers still on it, and another opens in its place meanwhile: the server may see one more
+  than the limit for as long as such an answer lasts, an event stream's say.
 - **A server that no request came for in a while is forgotten,** once its connections closed: a program may reach as many in its
   life as it likes, and pays for those that it still asks. The next request there begins as the first one did.
 - **`MaxResponseDrainSize` or `ResponseDrainTimeout` at zero** drains nothing: a response disposed before its end

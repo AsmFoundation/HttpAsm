@@ -34,8 +34,9 @@ such fault loud.
   (`tests/native/leaks.c`), which follows every block the library asks for: once the tests have destroyed their
   servers, clients and upstreams, none may be left, and what is left is named by the function that asked for it.
   And the fault program asks the same of every run in which something failed (see [Faults](faults.md)): it found the
-  copy of an HTTP/2 answer's rest forgotten when the output could not grow. Tests that must free per request count the
-  process's heap with `mallinfo2` before and after many requests.
+  copy of an HTTP/2 answer's rest forgotten when the output could not grow. What must go with each request, connection or
+  place, while a server or a handler lives on, is counted to the octet: at the calls of `malloc` and `free` that the library and
+  the .NET code over it make, from one round of many requests to the next.
 - **Bounded memory under attack.** The flood program interposes `malloc` and `free` and holds the peak
   heap of a server whose peer never reads under a fixed limit (see [Floods and smuggling](floods.md)).
 

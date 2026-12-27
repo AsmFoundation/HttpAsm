@@ -1,9 +1,9 @@
 namespace HttpAsm.Tests;
 
 /// <summary>
-/// (M4 step 9d) What the C client over QUIC gives back, measured as the process's malloc'd memory (glibc's mallinfo2:
-/// <see cref="Native.MallocInUse"/>). In the serial collection, as that measure is the whole process's: run beside the
-/// parallel tests, the test once saw malloc's memory grow by 91 MB of their allocations over its sixteen requests.
+/// (M4 step 9d) What the C client over QUIC gives back, counted at the library's own calls (<see cref="OwnHeap"/>). In the
+/// serial collection, as that count is the whole process's: run beside the parallel tests, the test once saw malloc's
+/// memory grow by 91 MB of their allocations over its sixteen requests.
 /// </summary>
 [Collection(nameof(SerialCollection))]
 public sealed class H3ClientMemoryTests
@@ -12,15 +12,15 @@ public sealed class H3ClientMemoryTests
     /// (Mutation testing's E4 and A1) A request's octets are the client's to keep only until the server acknowledged them
     /// all: its block - head and body as written to the stream - is freed at its FIN's acknowledgment (qc_acked), not
     /// kept to the client's end. Sixteen POSTs of 2 MiB on one connection, after a first that made every room the client
-    /// keeps, leave the process's malloc'd memory within 16 MiB of where it began (the last requests' blocks still waiting
-    /// for their acknowledgment, the runtime's own allocations); kept, the blocks would hold 32 MiB. (M4 step 12a) The bound
-    /// was 8 MiB until CI run 48611554259 and a local run of the whole suite each saw 8.2-8.7 MB - four blocks' worth -
-    /// while every run alone stayed under it: half of what keeping them would hold still tells the two apart.
+    /// keeps, leave the library's memory within 3 MiB of where it began (the last request's block may still wait for its
+    /// acknowledgment); kept, the blocks would hold 32 MiB. (The bound was 16 MiB until 2026-12-27, and 8 before CI run
+    /// 48611554259: what was read then was the whole process's heap, the runtime's own memory with it.)
     /// </summary>
     [Fact]
     public void FreesEachRequestOnceAcknowledged()
     {
         Platform.RequireLinuxX64();
+        using var heap = new OwnHeap();
         using var server = new H3ScriptServer((s, r) => s.Write(r.Stream, s.Head(r.Stream, (":status", "200"), ("content-length", "0"))),
             settings: []);
         using HttpsClientConfig config = H3ClientTests.ClientConfig();
@@ -32,15 +32,15 @@ public sealed class H3ClientMemoryTests
         // server's side held then (H3ScriptServer.Describe): which side went quiet, and why.
         int first = client.Send("POST", "/first", body).Result;
         Assert.True(first == 0, $"the first POST: {first}; {server.Describe()}; client: {ClientCore(client)}");
-        long before = Native.MallocInUse();
+        long before = heap.InUse;
         for (int i = 0; i < 16; i++)
         {
             int next = client.Send("POST", "/next", body).Result;
             Assert.True(next == 0, $"POST {i + 2}: {next}; {server.Describe()}; client: {ClientCore(client)}");
         }
 
-        long grown = Native.MallocInUse() - before;
-        Assert.True(grown < 16 << 20, $"malloc'd memory grew by {grown} octets over sixteen 2 MiB requests");
+        long grown = heap.InUse - before;
+        Assert.True(grown < 3 << 20, $"the library's memory grew by {grown} octets over sixteen 2 MiB requests");
     }
 
     /// <summary>(The HTTP/3 upload stall) The C client's QUIC connection, read white-box for a failure message

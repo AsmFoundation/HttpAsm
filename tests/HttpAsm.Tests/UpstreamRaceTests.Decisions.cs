@@ -1128,6 +1128,125 @@ public sealed unsafe partial class UpstreamRaceTests
     }
 
     /// <summary>
+    /// (C5) A raced member that may have one connection waits for no answer on one that its server sent away: the race dials another at once, while HTTP/3 shakes hands in the background and where it rests.
+    /// </summary>
+    /// <param name="rests">HTTP/3 was refused and is not tried for a while; else its server says nothing, and its first dial is still under way.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DialsAnotherWhereItsOneWasSentAway(bool rests)
+    {
+        Platform.RequireLinuxX64();
+        using var held = new UpstreamH2Tests.Holds();
+        int came = 0;
+        RawH2Origin Origin() => Tcp("h2", (peer, index) => UpstreamH2Tests.ServeSentAway(peer, index, held, sentAway: true, "h2#", ref came));
+        (RawH2Origin tcp, IDisposable udp) = rests ? (Origin(), (IDisposable)new MemoryStream()) : OnePort<RawH2Origin, IDisposable>(Origin, t => t.Port, port => new UdpProbe(port));
+        using (tcp)
+        using (udp)
+        {
+            Race(tcp.Port, upstream =>
+            {
+                using var engine = new H2Engine();
+                Assert.Equal("h2#1 /1", Get(engine, upstream, "/1").BodyText);
+                H2Call last = engine.Send(upstream, "GET", "/held");
+                Assert.Equal(1, held.Arrived("/held"));
+                H2Call next = Get(engine, upstream, "/2");
+                Assert.Equal((0, "h2#2 /2", -1), (next.Error, next.BodyText, last.Status));
+                held.Release("/held");
+                last.Wait();
+                Assert.Equal((0, "h2#1 /held", 2), (last.Error, last.BodyText, tcp.Connections));
+            }, o => o with { MaxConnections = 1, ConnectTimeoutMs = 9_000 });
+        }
+    }
+
+    /// <summary>
+    /// (C5) One whose TCP side speaks HTTP/1.1, and whose HTTP/3 was refused and rests, has the next request wait for the connection that it has: that one takes it behind its answer. (Another member stands before it, in the clear and as full: what is
+    /// known of HTTP/3 is known of each.)
+    /// </summary>
+    [Fact]
+    public void WaitsForHttp11sOneWhereHttp3Rests()
+    {
+        Platform.RequireLinuxX64();
+        using var released = new ManualResetEventSlim();
+        using var over = new ManualResetEventSlim();
+        using var before = new RawUpstream((socket, _) =>
+        {
+            if (RawUpstream.TryReadHead(socket, out string _, out List<byte> _))
+            {
+                over.Wait(20_000);
+                socket.Send("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\nbusy"u8);
+            }
+        });
+        using RawH2Origin tcp = Numbered(_ => "http/1.1", released);
+        UpstreamMember* members = stackalloc UpstreamMember[2];
+        members[0] = new UpstreamMember { Address = HttpAsmAddress.Loopback(before.Port) };
+        members[1] = new UpstreamMember { Address = HttpAsmAddress.Loopback(tcp.Port), Flags = UpstreamAbi.MemberRaced };
+        Race(tcp.Port, upstream =>
+        {
+            using var engine = new H2Engine();
+            H2Call busy = engine.Send(upstream, "GET", "/busy");
+            Assert.Equal("h1#1 /1", Get(engine, upstream, "/1").BodyText);
+            H2Call last = engine.Send(upstream, "GET", "/held"), next = engine.Send(upstream, "GET", "/2");
+            Pause.AtLeast(400);                                                 // (longer than a waiting request's own look, a quarter of a second)
+            Assert.Equal((-1, 1), (next.Status, tcp.Connections));
+            released.Set();
+            last.Wait();
+            next.Wait();
+            Assert.Equal((0, "h1#1 /held", 0, "h1#1 /2", 1), (last.Error, last.BodyText, next.Error, next.BodyText, tcp.Connections));
+            over.Set();
+            busy.Wait();
+            Assert.Equal((0, "busy", 1), (busy.Error, busy.BodyText, before.Connections));
+        }, o => o with { Members = members, MemberCount = 2, MaxConnections = 1 });
+    }
+
+    /// <summary>
+    /// (C5) But where HTTP/3 carried the requests to the last, and its connection was sent away, that leads the next dial at once, whatever TCP speaks.
+    /// </summary>
+    [Fact]
+    public void DialsHttp3AnewWhereItsOneWasSentAway()
+    {
+        Platform.RequireLinuxX64();
+        bool deaf = true;
+        Tuple<H3Peer, ulong>? held = null;
+        (RawH2Origin tcp, RawH3Origin udp) = OnePort(() => Tcp("http/1.1", (peer, _) =>
+        {
+            string body = "h1 " + peer.ReadHttp11Head().Split(' ', 3)[1];
+            peer.SendRaw(Encoding.Latin1.GetBytes($"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {body.Length}\r\n\r\n{body}"));
+        }), t => t.Port, port => Udp(port, (peer, request) =>
+        {
+            if (request.Path != "/held")
+            {
+                peer.Answer(request.Stream, Encoding.Latin1.GetBytes($"h3#{peer.Number} {request.Path}"));
+                return;
+            }
+
+            peer.Write(peer.Control!.Value, H3Wire.Value(H3.Goaway, request.Stream + 4), fin: false);
+            Volatile.Write(ref held, Tuple.Create(peer, request.Stream));
+        }, lose: (_, _) => Volatile.Read(ref deaf)));
+        using (tcp)
+        using (udp)
+        {
+            Race(tcp.Port, upstream =>
+            {
+                using var engine = new H2Engine();
+                Assert.Equal("h1 /1", Get(engine, upstream, "/1").BodyText);
+                Volatile.Write(ref deaf, false);
+                UntilOver(engine, upstream, 30);
+                H2Call last = engine.Send(upstream, "GET", "/held");
+                Until(() => Volatile.Read(ref held) is not null, "the request whose answer lasts");
+                Pause.AtLeast(50);                                              // GOAWAY read
+                H2Call next = Get(engine, upstream, "/2");
+                Assert.Equal((0, -1), (next.Error, last.Status));
+                Assert.EndsWith(" /2", next.BodyText, StringComparison.Ordinal);        // (over HTTP/3, but where a late machine let TCP join the race and win it)
+                Assert.NotEqual("h3#1 /2", next.BodyText);
+                udp.Do(peer => peer.Answer(held!.Item2, "h3#1 /held"u8.ToArray()), held!.Item1.Number);
+                last.Wait();
+                Assert.Equal((0, "h3#1 /held"), (last.Error, last.BodyText));
+            }, o => o with { MaxConnections = 1, ConnectTimeoutMs = 9_000 }, udp: udp);
+        }
+    }
+
+    /// <summary>
     /// (C4d) What was sent lower and waits for TCP, whose only stream is taken, is not HTTP/3's to take, though that has streams free and the
     /// member may have several connections, one's free stream taking what waits on another.
     /// </summary>

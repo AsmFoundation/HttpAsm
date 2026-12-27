@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Text;
 using HttpAsm.Net.Http;
 
 namespace HttpAsm.Tests;
@@ -366,6 +367,60 @@ public sealed class HttpClientConnectionsTests
         }
 
         Assert.Equal(connections, origin.Connections);
+        origin.AssertNoFailures();
+    }
+
+    /// <summary>
+    /// A server sends its HTTP/2 connection away (GOAWAY, as nginx does after a thousand requests) with an answer on it that lasts, an event stream's, and the program allows one connection: what it asks next is answered over another at once, with .NET's
+    /// handler, whose limit counts HTTP/1.1's connections, and with ours. (With ours every request waited for the end of that answer until 2026-12-27.)
+    /// </summary>
+    /// <param name="sender">Who sends them.</param>
+    /// <param name="exact">HTTP/2 or nothing; else what the server chooses over TLS.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(Sender.DotNet, false)]
+    [InlineData(Sender.DotNet, true)]
+    [InlineData(Sender.OneWorker, false)]
+    [InlineData(Sender.OneWorker, true)]
+    [InlineData(Sender.FourWorkers, false)]
+    [InlineData(Sender.FourWorkers, true)]
+    public async Task AsksOnWhileAnAnswerLastsOnAConnectionThatWasSentAway(Sender sender, bool exact)
+    {
+        Platform.RequireLinuxX64();
+        CancellationToken token = TestContext.Current.CancellationToken;
+        using var pki = new TlsTestPki();
+        using var over = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, number) =>
+        {
+            peer.Handshake();
+            while (peer.ReadRequest() is { } request)
+            {
+                if (request.Pseudo(":path") != "/events")
+                {
+                    peer.Respond(request.Stream, 200, Encoding.ASCII.GetBytes($"over {number}"));
+                    continue;
+                }
+
+                peer.SendHeaders(request.Stream, endStream: false, (":status", "200"));
+                peer.SendData(request.Stream, "one "u8, endStream: false);
+                peer.SendGoAway(request.Stream, H2Peer.NoError);
+                over.Wait(20_000);
+                peer.SendData(request.Stream, "two"u8, endStream: true);
+            }
+        }, tls: _ => UpstreamH2TlsTests.Engine(HttpClientHttp3Tests.CredentialOf(pki), "h2"));
+        using HttpClient client = Limited(sender, 1, Way.AsHttp2OrLower, origin.Port, pki);
+        client.DefaultVersionPolicy = exact ? HttpVersionPolicy.RequestVersionExact : HttpVersionPolicy.RequestVersionOrLower;
+        string url = $"https://localhost:{origin.Port}/";
+        using HttpResponseMessage events = await client.GetAsync(url + "events", HttpCompletionOption.ResponseHeadersRead, token);
+        await using Stream stream = await events.Content.ReadAsStreamAsync(token);
+        byte[] first = new byte[4];
+        await stream.ReadExactlyAsync(first, token);
+        string[] answers = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => client.GetStringAsync(url, token))).WaitAsync(TimeSpan.FromSeconds(10), token);
+        Assert.All(answers, answer => Assert.Equal("over 2", answer));
+        over.Set();
+        using var rest = new StreamReader(stream);
+        Assert.Equal("two", await rest.ReadToEndAsync(token));
+        Assert.Equal(2, origin.Connections);
         origin.AssertNoFailures();
     }
 

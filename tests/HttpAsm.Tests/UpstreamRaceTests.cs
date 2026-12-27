@@ -816,7 +816,8 @@ public sealed unsafe partial class UpstreamRaceTests
 
     /// <summary>
     /// An origin with HTTP/3 alone, nothing over TCP: refused there, the request waits for QUIC and is answered - also when TCP's
-    /// server speaks a protocol the member may not use, or breaks the handshake.
+    /// server speaks a protocol the member may not use, or breaks the handshake. In one of ten tries at least: QUIC has 100 ms and more from TCP's
+    /// failure, and a machine that lets its server wait for longer shows the other case (<see cref="FailsAsTcpDidWhenBothFail"/>).
     /// </summary>
     /// <param name="tcp">What meets the TCP side.</param>
     [Theory]
@@ -826,33 +827,44 @@ public sealed unsafe partial class UpstreamRaceTests
     public void AnswersOverHttp3WhateverTcpDoes(string tcp)
     {
         Platform.RequireLinuxX64();
-        bool deaf = tcp != "refused";                               // TCP's failure first, for certain: QUIC's server reads nothing
-        (IDisposable side, RawH3Origin udp) = OnePort<IDisposable, RawH3Origin>(        // until then, and loses nothing
-            () => tcp == "refused" ? new TcpClosedPort() : Tcp(tcp == "alert" ? "spdy/3" : tcp),
-            s => s is TcpClosedPort c ? c.Port : ((RawH2Origin)s).Port, port => Udp(port, lose: (_, _) =>
-            {
-                SpinWait.SpinUntil(() => !Volatile.Read(ref deaf), 5_000);
-                return false;
-            }));
-        using (side)
-        using (udp)
+        for (int attempt = 1; ; attempt++)
         {
-            Race(udp.Port, upstream =>
+            bool deaf = tcp != "refused", late = false;             // TCP's failure first, for certain: QUIC's server reads nothing
+            (IDisposable side, RawH3Origin udp) = OnePort<IDisposable, RawH3Origin>(        // until then, and loses nothing
+                () => tcp == "refused" ? new TcpClosedPort() : Tcp(tcp == "alert" ? "spdy/3" : tcp),
+                s => s is TcpClosedPort c ? c.Port : ((RawH2Origin)s).Port, port => Udp(port, lose: (_, _) =>
+                {
+                    SpinWait.SpinUntil(() => !Volatile.Read(ref deaf), 5_000);
+                    return false;
+                }));
+            using (side)
+            using (udp)
             {
-                using var engine = new H2Engine();
-                H2Call[] calls = [.. Enumerable.Range(0, 3).Select(i => engine.Send(upstream, "GET", $"/{i}"))];
-                if (side is RawH2Origin origin)
+                Race(udp.Port, upstream =>
                 {
-                    Until(() => origin.Protocols.Count == 1, "TCP's handshake");
-                }
+                    using var engine = new H2Engine();
+                    var clock = Stopwatch.StartNew();
+                    H2Call[] calls = [.. Enumerable.Range(0, 3).Select(i => engine.Send(upstream, "GET", $"/{i}"))];
+                    if (side is RawH2Origin origin)
+                    {
+                        Until(() => origin.Protocols.Count == 1, "TCP's handshake");
+                        clock.Restart();
+                    }
 
-                Volatile.Write(ref deaf, false);                    // (QUIC has 100 ms and more from TCP's failure)
-                for (int i = 0; i < calls.Length; i++)
-                {
-                    calls[i].Wait();
-                    Assert.Equal((0, $"h3 /{i}"), (calls[i].Error, calls[i].BodyText));
-                }
-            }, flags: UpstreamAbi.MemberRacedH2, udp: udp);
+                    Volatile.Write(ref deaf, false);
+                    Assert.All(calls, call => call.Wait());
+                    late = calls.Any(call => call.Error != 0) && clock.ElapsedMilliseconds >= 100 && attempt < 10;
+                    for (int i = 0; i < calls.Length && !late; i++)
+                    {
+                        Assert.Equal((0, $"h3 /{i}"), (calls[i].Error, calls[i].BodyText));
+                    }
+                }, flags: UpstreamAbi.MemberRacedH2, udp: udp);
+            }
+
+            if (!late)
+            {
+                return;
+            }
         }
     }
 

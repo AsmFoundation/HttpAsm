@@ -38,11 +38,25 @@ server's resident memory for each:
 
 Not released yet.
 
-### Changed: answers that other threads give leave together (2026-12-27)
+### Changed: ASP.NET Core over HTTP/2 costs 2.9 times less in the default model, and less than on Kestrel (2026-12-27)
 
-An answer given from another thread than the worker's was sent as soon as the worker had taken it: over HTTP/2, where dozens of a connection's streams are answered at once, a system call and a packet for each. The worker takes all that are there now and sends a connection's in one go, 64 KiB of them at a time. Small
-answers over HTTP/2, 32 in flight and each given by another thread, take 5.8 times less CPU (8,500 cycles instead of 49,300), and one core gives 3.7 times as many. It is so for whoever defers an exchange, and for the rings, on which ASP.NET Core runs. HTTP/1.1, which has one answer at a time under way on a
-connection, is as it was. Not released yet.
+An answer from another thread than the worker's cost two system calls: one to wake the worker, also where it had been woken before and only waited for its processor, and one to send this answer alone, though over HTTP/2 dozens of a connection's streams are answered at once. The first one wakes it
+for all that come until it runs now, and what it finds then leaves in one send a connection, 64 KiB of them at a time. It is so for whoever defers an exchange, and for the rings, on which `HttpAsm.AspNetCore.Kestrel` runs by default (`SinglethreadDecoupled`): there a small answer over HTTP/2 had
+taken twice the CPU that Kestrel takes. On one core of a Xeon E5-2690 v2, CPU cycles for a request of a minimal API:
+
+| over HTTP/2, 32 requests in flight a connection | before | now | Kestrel |
+|---|---:|---:|---:|
+| `SinglethreadDecoupled` | 37,100 | 12,900 | 18,800 |
+| `Inlined` | 14,000 | 13,900 | 18,800 |
+
+One core answers 217,000 such requests a second instead of 84,000. HTTP/1.1, which has one answer at a time under way on a connection, is as it was: 1.5 times less CPU than on Kestrel, and three times more where requests are pipelined. Not released yet.
+
+### Fixed: under a low limit on connections every request waited behind one long answer, once the server had retired its connection (2026-12-27)
+
+A server sends an HTTP/2 or HTTP/3 connection away (`GOAWAY`) before it restarts, or after so many requests (nginx: a thousand). What is under way there goes on, and the next request takes another connection. The C client and `HttpAsmHandler` counted the old one for as long as it was open. So
+where that reached `MaxConnectionsPerOrigin` (`max_connections`), as it does at once with a limit of 1, every request waited for the last answer on the old connection, and for ever where that was an event stream's. Another connection opens at once now, as with .NET's handler, whose limit counts
+HTTP/1.1's connections alone, and as with ours where a connection's lifetime had ended. A server may see one connection more than the limit for as long as such an answer lasts; of those that take requests there are never more. Over HTTP/1.1, whose connections take the next request behind their
+answer, nothing changes. Not released yet.
 
 ### Fixed: inside a gVisor sandbox an HTTP/3 server answered nobody (2026-12-27)
 

@@ -149,7 +149,7 @@ public sealed class HttpClientDisposeEndTests
 
     /// <summary>
     /// Engines by the hundred, each with a place of every sort that has memory of its own: TLS's options for a server's name and for an https proxy's, the way through a proxy, the context of one that asks who is there. None of it is left behind. (No request goes there and no
-    /// server is needed: what .NET's runtime takes for those and gives back as it likes is a hundred times what is looked for here.)
+    /// server is needed.)
     /// </summary>
     /// <param name="which">Whose.</param>
     [Theory]
@@ -158,7 +158,7 @@ public sealed class HttpClientDisposeEndTests
     public void LeavesNothingOfManyEngines(HttpAsmClientEngine which)
     {
         Platform.RequireLinuxX64();
-        const int Engines = 800, Most = 50;
+        const int Engines = 800, Most = 10;
         using var pki = new TlsTestPki();
         HttpAsmClientOptions options = new HttpAsmClientOptions { Engine = which, Workers = 1, Tls = new HttpAsmTlsOptions { TrustedRoots = [pki.Root] } }.Clone();
         using var request = new HttpRequestMessage(HttpMethod.Get, "https://a.example/");
@@ -194,7 +194,7 @@ public sealed class HttpClientDisposeEndTests
             GC.WaitForPendingFinalizers();
         }
 
-        // (The least that one of them could leave, TLS's options for one name, takes 112 octets of the heap: together more than twice what is borne. And that is more than .NET's runtime was seen to take from one round to the next for a while, up to thirty thousand octets.)
+        // (malloc's smallest block has 24 octets: more than twice what is borne of each)
         HeapRounds.AssertNoGrowth(Engines * Most, Round);
     }
 

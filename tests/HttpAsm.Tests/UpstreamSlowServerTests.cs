@@ -299,16 +299,22 @@ public sealed unsafe class UpstreamSlowServerTests
     public void WaitsForARequestThatLiesAmongSealedRecords() => Rounds(last =>
     {
         const int SolSocket = 1, SoSndbuf = 7, Batch = 65_536, Before = Batch + 30_000, Behind = 60_000;
+        int stood = 0;                                                      // (how much of the content came before the request)
         using var server = new TakingServer(true, true, s =>
         {
             foreach (int stream in new[] { 1, 5, 3 })
             {
                 s.Take(() => s.Ended(stream), 0);
+                if (stream == 5)
+                {
+                    Volatile.Write(ref stood, s.Content(3));
+                }
+
                 s.Answer(stream);
             }
         }, paced: 40_000);
         using var streams = new StreamEngine(1);
-        nint upstream = server.Upstream(Limit);
+        nint upstream = server.Upstream(Limit), nowhere = TestProxy.Upstream(ScriptedUpstream.ClosedPort(), o => o with { Flags = UpstreamAbi.FailFast });
         try
         {
             StreamCall first = streams.PostWhole(upstream, "/first");       // (there is a connection from here on)
@@ -320,15 +326,18 @@ public sealed unsafe class UpstreamSlowServerTests
             Assert.Equal(0, content.Send(new byte[Before]));
             Assert.True(SpinWait.SpinUntil(() => server.Content(3) > 0 || content.HeadOver, 20_000), "nothing of the content came");
             StreamCall behind = streams.PostWhole(upstream, "/behind");     // (the first batch is sealed, and 30,000 octets lie in the output: posted with them, it would go before them)
+            streams.OnWorker(nowhere, () => { }).Finish();                  // (the worker has it: a busy one took it together with the content's end, which went before it, and nothing was asked of anybody)
             Assert.Equal(0, content.Send(new byte[Behind], last: true));
             behind.WaitHead();
             content.WaitHead();
-            if ((behind.HeadError, content.HeadError) != (0, 0) && !last && server.LongestPause >= Limit * 9 / 10)
+            bool amid = Volatile.Read(ref stood) is >= Before and < Before + Behind;
+            if (!last && (!amid || ((behind.HeadError, content.HeadError) != (0, 0) && server.LongestPause >= Limit * 9 / 10)))
             {
                 return false;                                       // (at 40,000 octets a second its own pauses, from record to record, are 410 ms long, and excuse nothing)
             }
 
             Assert.True((behind.HeadError, content.HeadError) == (0, 0), $"{behind.HeadError} and {content.HeadError}: {server.Describe()}");
+            Assert.True(amid, $"the request stood behind {stood} octets of the content, not amid it");
             Assert.Equal(("took", "took", Before + Behind), (behind.WholeBody, content.Finish().Text, server.Content(3)));
             Assert.Equal(1, server.Connections);
             return true;
@@ -336,6 +345,7 @@ public sealed unsafe class UpstreamSlowServerTests
         finally
         {
             Native.UpstreamDestroy(upstream);
+            Native.UpstreamDestroy(nowhere);
         }
     });
 

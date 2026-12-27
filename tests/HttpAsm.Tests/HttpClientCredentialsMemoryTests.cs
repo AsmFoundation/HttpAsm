@@ -699,17 +699,6 @@ public sealed class HttpClientCredentialsMemoryTests
     /// <param name="scheme">What the server asks for.</param>
     /// <param name="kept">With PreAuthenticate.</param>
     /// <returns>The test.</returns>
-    /// <remarks>
-    /// <para>
-    /// The median of fifteen rounds is the handler's. The rest is .NET's runtime, whose compiler takes the heap by the megabyte in the first rounds and gives it back as it likes, whichever handler runs. (Until 2026-12-25 the smallest of five rounds
-    /// was judged, after two: on CI the compiler was at work in all five; and one large gift back would have hidden any leak.)
-    /// </para>
-    /// <para>
-    /// The heap is read once a round, at its end, and what a round added is the difference to the last one's end. Read before a round and again after it, it had grown by 23,000 octets each time on a busy machine, and by 100,000 under a tool that slows
-    /// malloc down, though after 4,500 conversations it stood where it had begun: the server here has a thread for each connection, and what the runtime keeps of a hundred that have ended it frees a moment after the round. The reading behind the round came before that
-    /// moment, the next one's first behind it.
-    /// </para>
-    /// </remarks>
     [Theory]
     [InlineData(SideBySideHandler.Workers, "Digest", false)]
     [InlineData(SideBySideHandler.Workers, "Digest", true)]
@@ -753,31 +742,7 @@ public sealed class HttpClientCredentialsMemoryTests
             GC.WaitForPendingFinalizers();
         }
 
-        for (int i = 0; i < 8; i++)
-        {
-            await Round();
-        }
-
-        // (a session is some 700 octets: one left behind by each request would be 70,000 a round)
-        const int Most = 20_000;
-        long usual = long.MaxValue;
-        // (up to three times, for a slow machine may be compiling still; what leaks does so each time)
-        for (int times = 0; times < 3 && usual >= Most; times++)
-        {
-            long[] grown = new long[15];
-            await Round();
-            long last = (long)Native.HeapInUse();
-            for (int i = 0; i < grown.Length; i++)
-            {
-                await Round();
-                long now = (long)Native.HeapInUse();
-                (grown[i], last) = (now - last, now);
-            }
-
-            Array.Sort(grown);
-            usual = grown[grown.Length / 2];
-        }
-
-        Assert.True(usual < Most, $"the heap grows by {usual} octets in a round of 100 requests, as the median of fifteen has it");
+        // (a session is some 700 octets: one left behind by every tenth request would be 7,000 a round)
+        await HeapRounds.AssertNoGrowthAsync(1_000, Round);
     }
 }

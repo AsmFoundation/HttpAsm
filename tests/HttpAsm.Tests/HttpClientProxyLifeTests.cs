@@ -13,7 +13,7 @@ using Interop = HttpAsm.Net.Http.Interop;
 namespace HttpAsm.Tests;
 
 /// <summary>
-/// (M5's client, C5) What is left of a handler's ways through proxies when they are over, however they ended: no memory of the C library's (<see cref="Native.HeapInUse"/>), no descriptor, no connection, and no handler that its program
+/// (M5's client, C5) What is left of a handler's ways through proxies when they are over, however they ended: no memory of the C library's (<see cref="OwnHeap"/>), no descriptor, no connection, and no handler that its program
 /// forgot. And many ways at once, given up at any moment, whose requests never get into one another's. In the serial collection, for the heap and the descriptors are the whole process's.
 /// </summary>
 [Collection(nameof(SerialCollection))]
@@ -308,9 +308,8 @@ public sealed class HttpClientProxyLifeTests
             _ => nameof(TaskCanceledException),                             // given up, out of time
         };
         Assert.Equal([$"{due}: 100"], said.Select(entry => $"{entry.Key}: {entry.Value}"));
-        // (The smallest piece of the C library's memory has 32 octets: kept by each dial, a hundred of them are twice this, in every round. A thread that .NET's pool starts because the machine is busy takes 8 to 12 KB of it for as long as it lives, in
-        // the one round where it begins. Of five rounds four had such a one on CI, 2026-12-27, when three processes ran beside each other there: so the middle one of the last seven is judged now, of thirty at the most.)
-        await HeapRounds.AssertNoGrowthAsync(1_600, async () =>
+        // (malloc's smallest block has 24 octets: one kept by each dial would be 2,400 a round)
+        await HeapRounds.AssertNoGrowthAsync(1_000, async () =>
         {
             await Round(100);
             GC.Collect();

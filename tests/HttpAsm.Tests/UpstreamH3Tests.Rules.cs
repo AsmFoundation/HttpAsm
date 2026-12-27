@@ -1031,6 +1031,40 @@ public sealed unsafe partial class UpstreamH3Tests
     }
 
     /// <summary>
+    /// (M5's client, C5) A server sends its connection away (GOAWAY) with an answer on it that lasts, and the member may have one connection: the next request is answered over another meanwhile, and does not wait for that answer's end.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9114-5.2-3#1")]
+    public void WaitsForNoAnswerOfAConnectionThatWasSentAway()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH3Origin((peer, request) =>
+        {
+            if (request.Path == "/held")
+            {
+                peer.Write(peer.Control!.Value, H3Wire.Value(H3.Goaway, 4), fin: false);
+            }
+            else if (peer.Number > 1)                               // (what came behind the GOAWAY on the first goes again)
+            {
+                peer.Answer(request.Stream, Encoding.ASCII.GetBytes($"{peer.Number} {request.Path}"));
+            }
+        }, RawH3Origin.NoSettings);
+        Against(origin, upstream =>
+        {
+            using var engine = new H2Engine();
+            H2Call held = engine.Send(upstream, "GET", "/held");
+            Until(() => origin.Peers() is [{ Requests.Count: 1 }], "the first request");
+            H2Call next = engine.Send(upstream, "GET", "/next"), after = engine.Send(upstream, "GET", "/after");
+            next.Wait();
+            after.Wait();
+            Assert.Equal((0, "2 /next", 0, "2 /after", -1), (next.Error, next.BodyText, after.Error, after.BodyText, held.Status));
+            origin.Do(peer => peer.Answer(0, "held"u8.ToArray()));
+            held.Wait();
+            Assert.Equal((0, "held", 2), (held.Error, held.BodyText, origin.Peers().Count));
+        }, o => o with { MaxConnections = 1 });
+    }
+
+    /// <summary>
     /// (M5's client, C5) A server whose connections take no request and end is not dialled for ever: what only waited there counts an attempt each time, for no stream was ever opened, and fails when its try window is over.
     /// </summary>
     [Fact]

@@ -1415,7 +1415,7 @@ public sealed class HttpClientRedirectTests
 }
 
 /// <summary>
-/// (M5's client, C5) What redirects leave behind, measured as the C library's heap in use (<see cref="Native.HeapInUse"/>); in the serial collection, as that is the whole process's.
+/// (M5's client, C5) What redirects leave behind, counted at the library's own calls (<see cref="OwnHeap"/>); in the serial collection, as that count is the whole process's.
 /// </summary>
 [Collection(nameof(SerialCollection))]
 public sealed class HttpClientRedirectMemoryTests
@@ -1425,8 +1425,7 @@ public sealed class HttpClientRedirectMemoryTests
     /// none leaves an answer, a stream or a connection behind.
     /// </summary>
     /// <remarks>
-    /// The runtime's own memory is in the same heap and grows for a while, by hundreds of KiB a round, its compiler's above all; and blocks of a MiB come and go with single rounds. What a request leaves behind, every
-    /// round adds again. So rounds are made until the middle one of the last seven is small, which a leak never lets happen.
+    /// Blocks of a MiB come with one round and go with another. What a request leaves behind, every round adds again (<see cref="HeapRounds"/>).
     /// </remarks>
     /// <param name="version">The requests' version, exactly.</param>
     /// <returns>The test.</returns>
@@ -1487,16 +1486,7 @@ public sealed class HttpClientRedirectMemoryTests
             }
         }
 
-        var grown = new List<long>();
-        long last = (long)Native.HeapInUse();
-        while (grown.Count < 7 || grown[^7..].Order().ElementAt(3) >= 20_000)
-        {
-            Assert.True(grown.Count < 60, $"the heap grew with the rounds of 20 requests led on, 20 failed and 20 given up, by {string.Join(", ", grown)} octets");
-            await Round();
-            long now = (long)Native.HeapInUse();
-            grown.Add(now - last);
-            last = now;
-        }
+        await HeapRounds.AssertNoGrowthAsync(5_000, Round);                 // (some 340 answers a round)
     }
 }
 

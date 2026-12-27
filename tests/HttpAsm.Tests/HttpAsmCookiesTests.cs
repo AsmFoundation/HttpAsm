@@ -718,7 +718,7 @@ public sealed class HttpAsmCookiesTests
 }
 
 /// <summary>
-/// (M5's client, C5) The memory of cookie stores that nobody disposes, measured as the process's malloc'd memory (<see cref="Native.MallocInUse"/>); in the serial collection, as that is the whole process's.
+/// (M5's client, C5) The memory of cookie stores that nobody disposes, counted at the library's own calls (<see cref="OwnHeap"/>); in the serial collection, as that count is the whole process's.
 /// </summary>
 [Collection(nameof(SerialCollection))]
 public sealed class HttpAsmCookiesMemoryTests
@@ -727,7 +727,6 @@ public sealed class HttpAsmCookiesMemoryTests
     /// A store's memory is the library's, which the collector does not see, and goes with the store when it collects that: stores made, filled and forgotten, some 1.3 MB each, leave nothing behind; nor do the lists
     /// made of one.
     /// </summary>
-    /// <remarks>The smallest growth of five rounds is the stores' (<see cref="CookieStoreMemoryTests"/> says why).</remarks>
     [Fact]
     public void ForgottenStoresGiveTheirMemoryBack()
     {
@@ -746,16 +745,7 @@ public sealed class HttpAsmCookiesMemoryTests
             }
         }
 
-        Round();
-        long smallest = long.MaxValue;
-        for (int round = 0; round < 5; round++)
-        {
-            long before = Native.MallocInUse();
-            Round();
-            smallest = Math.Min(smallest, Native.MallocInUse() - before);
-        }
-
-        Assert.True(smallest < 1_000_000, $"malloc's memory grew by {smallest} octets at least in each round of 20 stores forgotten");
+        HeapRounds.AssertNoGrowth(400, Round);                      // (malloc's smallest block has 24 octets: one of each store would be 480)
     }
 
     /// <summary>One store of 300 cookies of 4 KB, listed, saved and forgotten. In a method of its own, so that no register of its caller holds it on.</summary>

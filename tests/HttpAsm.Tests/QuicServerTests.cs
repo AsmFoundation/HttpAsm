@@ -2621,10 +2621,10 @@ public sealed class QuicServerTests
 }
 
 /// <summary>
-/// (M4 step 6b) What the QUIC server leaves of the C library's heap, measured across a scenario with glibc's mallinfo2
-/// (<see cref="Native.HeapInUse"/>). These tests run alone (<see cref="SerialCollection"/>): every other test's
-/// servers allocate from the same heap, and their passing allocations - 43 MiB beside one of these tests in a full run
-/// of 2026-12-08, the coverage gate's - drown what a scenario leaves.
+/// (M4 step 6b) What the QUIC server leaves of the C library's heap, counted across a scenario at the library's own calls
+/// (<see cref="OwnHeap"/>). These tests run alone (<see cref="SerialCollection"/>): every other test's servers would be in
+/// the count, and their passing allocations - 43 MiB beside one of these tests in a full run of 2026-12-08, the coverage
+/// gate's - drown what a scenario leaves.
 /// </summary>
 [Collection(nameof(SerialCollection))]
 public sealed class QuicServerHeapTests
@@ -2632,7 +2632,7 @@ public sealed class QuicServerHeapTests
     /// <summary>
     /// Every zombie connection a stop leaves - 64 here, each owing one answer its client will never read - is freed with
     /// its answer when the server is destroyed (drain_queues: hq.asm's drop), whatever the TCP side's way with its own:
-    /// the C library's heap comes back to where it was before the server was made, within 8 MiB. A QUIC answer taken the
+    /// the library holds what it held before the server was made, within less than one of them. A QUIC answer taken the
     /// TCP side's way at destroy (mutation testing's V14 of step 6b: the completion's kind not looked at) would leave
     /// every zombie - its connection's memory, about 260 KiB each, 17 MiB in all - or crash on the HTTP/2 stream it is
     /// not.
@@ -2644,10 +2644,11 @@ public sealed class QuicServerHeapTests
         Platform.RequireLinuxX64();
         var ct = TestContext.Current.CancellationToken;
         const int Zombies = 64;
+        using var heap = new OwnHeap();
         using var quic = new QuicServerConfig();
         using var world = QuicServerTests.HqWorld();
         var held = new ConcurrentQueue<Exchange>();
-        ulong before = SettledHeap();
+        long before = Settled(heap);
         var server = new TestServer(x =>
         {
             x.Defer();
@@ -2676,18 +2677,19 @@ public sealed class QuicServerHeapTests
             server.Dispose();                                       // drain_queues frees the answers, then the zombies
         }
 
-        ulong after = SettledHeap();
-        Assert.True(after < before + (8UL << 20), $"the heap held {before} octets before the server and {after} after it");
+        long after = Settled(heap);
+        Assert.True(after < before + 200_000, $"the library held {after - before} octets more after the server than before it");
     }
 
     /// <summary>Each answer's copy (hq.asm keeps the body until the client acknowledges the stream's FIN) is freed once
-    /// acknowledged: 100 answers of 256 KiB leave the C library's heap - which the server's workers allocate from - no more
-    /// than 8 MiB above where it was (a copy never freed, mutation testing's Q12 of step 6b, leaves 25 MiB).</summary>
+    /// acknowledged: 100 answers of 256 KiB leave the library with less than one of them above what it held (copies never
+    /// freed, mutation testing's Q12 of step 6b, leave 25 MiB).</summary>
     [Fact]
     public void FreesEveryAnswersCopy()
     {
         Platform.RequireLinuxX64();
         byte[] body = new byte[256 << 10];
+        using var heap = new OwnHeap();
         using var quic = new QuicServerConfig();
         using var server = new TestServer(x => x.Respond(200, body), workers: 1, edit: quic.Options());
         using var world = QuicServerTests.HqWorld();
@@ -2695,27 +2697,27 @@ public sealed class QuicServerHeapTests
         Assert.True(client.Connect());
         Assert.Equal(body.Length, client.Get("/warm", timeoutMs: 10000).Body.Length);
         client.Run(100);
-        ulong before = SettledHeap();
+        long before = Settled(heap);
         for (int i = 0; i < 100; i++)
         {
             Assert.Equal(body.Length, client.Get($"/a{i}", timeoutMs: 10000).Body.Length);
         }
 
         client.Run(200);                                            // the last acknowledgments reach the server
-        ulong after = SettledHeap();
-        Assert.True(after < before + (8UL << 20), $"the heap grew from {before} to {after} octets");
+        long after = Settled(heap);
+        Assert.True(after < before + 200_000, $"the library's memory grew by {after - before} octets");
     }
 
-    /// <summary>The C library's heap in use at its lowest over ten samples 30 ms apart: other test classes' servers run
-    /// beside this one's and allocate from the same heap, their passing allocations raising any one sample - what a
-    /// server keeps for good stays in every sample.</summary>
-    /// <returns>The octets (<see cref="Native.HeapInUse"/>).</returns>
-    private static ulong SettledHeap()
+    /// <summary>The library's memory at its lowest over ten samples 30 ms apart: what a worker is about to free is in one
+    /// sample and not in a later one, what a server keeps for good stays in every sample.</summary>
+    /// <param name="heap">The count.</param>
+    /// <returns>The octets (<see cref="OwnHeap.InUse"/>).</returns>
+    private static long Settled(OwnHeap heap)
     {
-        ulong least = ulong.MaxValue;
+        long least = long.MaxValue;
         for (int i = 0; i < 10; i++)
         {
-            least = Math.Min(least, Native.HeapInUse());
+            least = Math.Min(least, heap.InUse);
             Thread.Sleep(30);
         }
 

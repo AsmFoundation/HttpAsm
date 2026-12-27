@@ -14732,7 +14732,7 @@ passed on, as ever. But a server on `0.0.0.0` answers QUIC from the address of i
 source address (1) of the test's own, and a socket's room as Linux gives it (1). 35 are the limits above: slow peers (31) and a close that waits for a server which never closes (4). 7 pass where they run alone. One of these had looked like a lost cancel: its round never came back from `GC.Collect(0)`. .NET's own background collections
 take up to 14 s there, and an induced one waits for them. (Over a whole pass on Linux one pause of more than 3,650 took 186 ms, and no other 150.)
 
-*CI refused two commits, for four tests of its own.* 52114524010 (c04d711b5) named the first two below, 52128215657 (a07b5ede5) the next two. Three whole passes of four copies each, on a machine with four to five times its load, named the others:
+*CI refused three commits, for tests of its own.* 52114524010 (c04d711b5) named the first two below, 52128215657 (a07b5ede5) the next two. Three whole passes of four copies each, on a machine with four to five times its load, named the others:
 
 - **A judge that looked at the floor.** `KeepsNothingOfAPlace` held the least memory in use behind the last three rounds against the least behind the first three. .NET's shared pool takes an array of 64 KiB for a thread that asks and keeps it, so the floor rises in steps, and eight steps failed a run. And one fall of the heap hid what
   leaked: over 18 recorded cases of 44 rounds that judge would have let 500 octets a place pass in 39 of 100 looks. What leaks is in every round. So the middle one of all the differences between two rounds is judged now, and none of those leaks passes, nor does any of the 18 cases fail.
@@ -14745,9 +14745,48 @@ take up to 14 s there, and an induced one waits for them. (Over a whole pass on 
 - **A bound on the wrong clock:** a PING's time was taken from the server's first word, which a busy machine delays.
 
 The mends had cost two judges. A server may forget to note where a window ended whose own count was enough, and give a client that fell silent one more: `CutsAReaderThatStops` had seen that, and saw it no longer. And the excuse for a machine that holds the server up had come to cover what one server pauses by itself. The mutants of
-c04d711b5, run once more, showed both. `CountsWhatAClientTookOnce` is new: its client falls off the network in the middle of a window, so that no kernel finds room for it.
+c04d711b5, run once more, showed both. `CountsWhatAClientTookOnce` is new: its client falls off the network in the middle of a window, so that no kernel finds room for it. The second mutant lived on in four of seven runs: a busy worker had taken the request and the content's end together, the end went first, and nothing lay behind the
+request any more. `WaitsForARequestThatLiesAmongSealedRecords` makes sure of its own arrangement now, and says so if it was not there (12 of 12 caught beside 24 busy loops, and 12 of 12 passed without the mutant).
 
-Lessons: add up what the times of a test take of its limit, and see what is left for the machine. And a test that was made fit for a busy machine has to meet its mutants again: whatever excuses a round may excuse the fault.
+*What the tests had read for the library's memory was not the library's.* CI refused a third commit, 6e2da83e8 (52133543951), for two tests of what requests leave behind: 101 and 103 octets a connection over TLS, where 100 were borne, and 24,160 octets in a round of a hundred conversations of NTLM's, where 20,000 were. An allocator
+loaded in front of the C library's, which kept every live block with the place that had asked for it, said at 43 and at 46 readings that `libhttpasm.so` held the same 6,328 and 3,584 octets at each. Two others grew:
+
+- **.NET's compiler.** It keeps records of every method that it compiles anew (Microsoft's symbols name them: `CodeVersionManager::AddNativeCodeVersion`, `CallCountingManager::SetCodeEntryPoint`, `JITInlineTrackingMap`), and on CI's machines, of four processors, that goes on for as long as such a test does: up to 262 methods in a
+  round of a hundred conversations.
+- **glibc's own count.** `mallinfo2` has among the octets in use what a thread freed and keeps for its next need. Over TLS nothing was compiled in 33 to 37 of 38 rounds on CI's machines and no block stayed, and the heap grew by 3,700 to 9,100 octets in the middle one of them. With those caches switched off
+  (`GLIBC_TUNABLES=glibc.malloc.tcache_count=0`) it grew by none.
+
+So the tests count at the source now. A shared object reaches `malloc` and its kin through a table that the loader filled, a word for each function; while a test measures, these words of `libhttpasm.so` and of .NET's `libSystem.Native.so`, which `NativeMemory` goes through, lead to counters (`tests/HttpAsm.Tests/OwnHeap.cs`). All
+fifteen classes that had read the heap go by it, and nobody reads the heap any more. Nearly every round leaves exactly nothing, over both backends and beside twelve busy loops as well; what a pool keeps comes in one round and goes in another. So the bounds could follow: where a request might have left hundreds of octets behind unseen,
+malloc's smallest block, 24 octets, is seen now in most of these tests. Of sixteen requests of 2 MiB over HTTP/3 448 octets are left, where two runs of M4's had read 8.2 to 8.7 MB, and the bound had been raised to 16.
+
+.NET's side of the first test had the same flaw, which only showed beside busy loops on GitHub's runners: 55 to 58 octets a place, where 50 were borne, in 5 of 8 loaded passes. That was .NET's shared pool of arrays, which keeps one of each size for each thread, and the suite's process had up to 119 threads there. Without the pool's
+arrays (`ManagedHeap`) the middle one of 38 rounds has 20 octets a place at the most in 54 loaded cases, and 95 at the least where the handler leaves an entry of 97.
+
+And one loaded pass in 24 was red by the new count: steps of 75,040 octets, one to nine in every round of the contents that ask for a large window and never end. Such an answer, given up between two reads of its body, is read on for two seconds so that its connection may be used again, and a fast machine made its thirty rounds in
+less: a row of connections that were about to go looked like growth. The test's handler reads no such answer on. With a decoder that takes 3 ms to grow, which puts a disposal between two reads, the test as it was shows the same steps, and as it is now no round leaves an octet.
+
+The controls: a handler that leaves 16 octets of each forgotten place is told as 24, the block's real room, for every way through the engine that leaks, on both backends. With every fiftieth freed block lost, 50 of 61 cases say so; the other eleven free fewer in a round, or ask something else. A cookie store that never uses a domain's
+block again is seen. A handler that forgets its decoders was not, by nine of the eleven ways in which a content ends, before today either: such a decoder goes with the next collection, which may come in the midst of any round. So these tests read a few contents more in a region where .NET may not collect, and each way that takes a
+decoder says so.
+
+Lessons: add up what the times of a test take of its limit, and see what is left for the machine. And a test that was made fit for a busy machine has to meet its mutants again: whatever excuses a round may excuse the fault. And an instrument has to read what is judged and nothing else: a bound above everybody else's noise hides what
+the test was made for.
+
+*A connection that took no more requests held its place* (2026-12-27). The suite ran whole twelve times more, four copies at once at five times the lab's load, and four of its 13,397 tests failed there. Two of them time how long the server keeps a client, and looked for its end in the kernel's table of connections: with 10,000 in it,
+nearly all of them closed, a look takes 38 ms of a processor, and the tests were late by hundreds. The server lives in the test's own process, so they ask its socket now (`OwnSocket.Waits`). A third gave the QUIC side of a race the 100 ms that it has there, and the machine did not; it has ten tries now, as the test beside it. The runs
+over the mend of the fourth brought out two more. One asked the same table whether the origin's port still had a client, and for a minute the closed connection of another copy's origin, which had had the same number, is one there: with such a connection to every other port that the origins take it failed in 12 of 24 runs, and in none
+since it asks the socket. The other compared how long two decodings take by the clock on the wall, which stretches the longer one alone where four threads share a processor (32 times for eight times as many); it counts its own thread's processor time now.
+
+The fourth had found a fault of the library's. A request that was to wait for room had been answered, because the second connection of two was past its lifetime by then as well: nothing on the member's list was left to take it, and the library dialled past `max_connections`. That was right. The case beside it was not: where a server
+had sent the connection away (GOAWAY), the list was as empty, `member_pick` counted what was open still, and the request waited for the last answer there. At a limit of one, with an event stream on that connection, every request waited for ever, though the connection had carried both until then. So a member whose requests are streams
+always has a connection that takes them now, and of those never more than the limit.
+
+*Weighed:* the limit to the letter, after a lifetime's end too, as `httpasm.h` had it ("past it, requests wait for one"). It keeps what it promises, and a program with a low limit works until its connection is replaced for the first time, and hangs then. .NET's handler counts HTTP/1.1's connections alone, and of the 5,784 public files
+that name its limit 1,710 set it to 1. An HTTP/1.1 connection takes the next request behind its answer, so there the limit is as strict as it was: in the clear, over TLS where the server chose HTTP/1.1, and for a raced member while HTTP/3 rests or shakes hands behind it. The header, the option and the guide say what a server may see.
+
+*Its proof:* `UpstreamH2Tests.WaitsForNoAnswerOfAConnectionThatTakesNoMore` and `GivesEveryMemberAConnectionThatTakesRequests`, their kin over TLS, HTTP/3 and for the race, and `HttpClientConnectionsTests.AsksOnWhileAnAnswerLastsOnAConnectionThatWasSentAway` beside .NET's handler: 13 of their cases fail with the library of before, on
+either backend, and each of the 14 mutants of the change is caught (`docs/proof/mutation.md`).
 
 *Left, on the owner's word: a QUIC handshake has no limit of its own.* TLS's over TCP counts against `idle_timeout_ms`, as a request's head does. Over QUIC the configuration's `max_idle_timeout` is all there is: each datagram of the client's begins it anew, and 0 is none. Measured with `idle_timeout_ms` at one second: the next client
 was still refused 20 s behind one datagram of a hello, and 20 s behind a client that had been served and fell silent, while with a `max_idle_timeout` of two seconds it was served after 3.1 and 2.0. The pages had promised `idle_timeout_ms` for every connection, and two of them that a client past the cap is dropped; they say what is so

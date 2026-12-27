@@ -702,7 +702,7 @@ public sealed class UpstreamTrailerMemoryTests
                 }
             }
 
-            HeapRounds.AssertNoGrowth(100_000, Round);
+            HeapRounds.AssertNoGrowth(400, Round);                      // (malloc's smallest block has 24 octets: one of each stream of one way would be 480)
         });
     }
 }
