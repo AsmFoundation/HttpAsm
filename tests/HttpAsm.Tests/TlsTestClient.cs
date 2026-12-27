@@ -1575,6 +1575,21 @@ internal sealed class TlsTestClient : IDisposable
         return record;
     }
 
+    /// <summary>Our KeyUpdate cut into two records, which 5.1 lets every handshake message be (with none of another type
+    /// between them), then our next key: what comes before the second one must find the first half still there.</summary>
+    /// <param name="request">update_requested.</param>
+    /// <param name="first">So many octets of the message, 1 to 4 of its five, go in the first record.</param>
+    /// <returns>The two records, in their order.</returns>
+    public (byte[] First, byte[] Second) KeyUpdateInTwo(bool request, int first)
+    {
+        byte[] message = Message(24, [(byte)(request ? 1 : 0)]);
+        byte[] begins = Seal(22, message[..first]);
+        byte[] ends = Seal(22, message[first..]);
+        ClientApplication = ExpandLabel(ClientApplication, "traffic upd", [], Hash.Length);
+        write = Keys(ClientApplication);
+        return (begins, ends);
+    }
+
     /// <summary>A plaintext record.</summary>
     /// <param name="type">Its content type.</param>
     /// <param name="content">Its content.</param>

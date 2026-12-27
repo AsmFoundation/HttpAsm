@@ -416,7 +416,6 @@ httpasm_exchange_respond:
     mov     r12, [rax + conn.worker]
     mov     dword [r12 + worker.cb_answered], 1
     mov     rdi, r13
-    xor     esi, esi
     call    ha_completion_apply
     mov     rax, r12
     call    .release

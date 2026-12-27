@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Sockets;
 using System.Text;
 
@@ -612,6 +613,148 @@ public sealed class HttpsWireTests
         }
 
         Assert.Equal(0, Volatile.Read(ref requests));
+    }
+
+    /// <summary>
+    /// A handshake message that says it is long, on a connection that serves requests: by then the server has given the memory of
+    /// the handshake back and keeps room for a KeyUpdate alone, the one message that may still come (ha_tls_settle). It is refused
+    /// for what it is and not for its size, with the alert that a server with all the room would send: a NewSessionTicket, which is
+    /// nothing a client says, with unexpected_message (RFC 9846 4), and a KeyUpdate of 100 octets, whose body is one, with
+    /// decode_error. Nothing comes behind the alert but the end.
+    /// </summary>
+    /// <param name="type">The message's type.</param>
+    /// <param name="alert">The alert that is due.</param>
+    /// <remarks>The client is the tests' model (<see cref="TlsTestClient"/>), for our engine sends no such message. That the server
+    /// gave the memory back before is not seen here: tests/native/buffers.c counts it, and the coverage gate holds this test to
+    /// the branch.</remarks>
+    [Theory]
+    [InlineData(4, 10)]
+    [InlineData(24, 50)]
+    public void RefusesALongMessageBehindTheHandshake(byte type, byte alert)
+    {
+        Platform.RequireLinuxX64();
+        using HttpsConfig config = HttpsServerTests.Config();
+        using var server = new TestServer(Early, tls: config);
+        using var wire = new Model13Wire(server.Port);
+        wire.Send(wire.Model.Hello());
+        Assert.True(wire.Take(() => wire.Model.ServerFinished), "the handshake did not end");
+        wire.Send(wire.Model.Finished());
+        wire.Send(wire.Model.SealData(Encoding.ASCII.GetBytes(Get(4))));
+        Assert.True(wire.Take(() => wire.Responses.Count == 1), "the request was not answered");
+        Assert.Equal(HttpsServerTests.Pattern(4), wire.Responses[0].Body);
+
+        wire.Send(wire.Model.Seal(22, TlsTestClient.Message(type, new byte[100])));
+        Assert.False(wire.Take(() => false), "(it reads to the end)");
+        Assert.Equal([((byte)2, alert)], wire.Model.Alerts);
+        Assert.Single(wire.Responses);
+    }
+
+    /// <summary>
+    /// Half a message holds the handshake's memory: a client sends the first three octets of a KeyUpdate in the same segment as its
+    /// Finished, and the rest only once the server's tickets came - so after the drive in which the server would have given that memory
+    /// back, with what it holds of the message in it (ha_tls_settle asks for that). The rest completes the message, the request behind
+    /// it is read under the next key, and so is one more after that, by when the memory is gone.
+    /// </summary>
+    [Fact]
+    public void KeepsHalfAMessageThatComesWithTheFinished()
+    {
+        Platform.RequireLinuxX64();
+        (TlsTickets world, HttpsConfig config) = EarlyConfig(Http11);           // (for its tickets: they say that the Finished was read)
+        using (world)
+        using (config)
+        using (var server = new TestServer(Early, tls: config))
+        using (var wire = new Model13Wire(server.Port))
+        {
+            wire.Send(wire.Model.Hello());
+            Assert.True(wire.Take(() => wire.Model.ServerFinished), "the handshake did not end");
+            byte[] finished = wire.Model.Finished();
+            (byte[] first, byte[] rest) = wire.Model.KeyUpdateInTwo(false, 3);
+            wire.Send([.. finished, .. first]);
+            Assert.True(wire.Take(() => wire.Model.Tickets.Count > 0), "no ticket came");
+            wire.Send(rest);
+            for (int n = 1; n <= 2; n++)
+            {
+                wire.Send(wire.Model.SealData(Encoding.ASCII.GetBytes(Get(n))));
+                Assert.True(wire.Take(() => wire.Responses.Count == n), $"request {n} was not answered");
+                Assert.Equal(HttpsServerTests.Pattern(n), wire.Responses[n - 1].Body);
+            }
+
+            Assert.Empty(wire.Model.Alerts);
+        }
+    }
+
+    /// <summary>
+    /// The tests' TLS 1.3 client (<see cref="TlsTestClient"/>) over a socket: what it makes goes out as it is, record by record or
+    /// several at once, and what comes is taken a whole record at a time. For what our engine as a client never sends.
+    /// </summary>
+    private sealed class Model13Wire : IDisposable
+    {
+        /// <summary>The socket, connected to 127.0.0.1.</summary>
+        private readonly Socket socket;
+
+        /// <summary>What came and is no whole record yet.</summary>
+        private readonly List<byte> pending = [];
+
+        /// <summary>Connects; nothing is said yet (<see cref="TlsTestClient.Hello"/> is the caller's to send).</summary>
+        /// <param name="port">The server's port on 127.0.0.1.</param>
+        /// <exception cref="SocketException">The connection was refused.</exception>
+        public Model13Wire(int port)
+        {
+            socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true, ReceiveTimeout = 10_000 };
+            socket.Connect(IPAddress.Loopback, port);
+        }
+
+        /// <summary>The client: it makes the records, and knows what came.</summary>
+        public TlsTestClient Model { get; } = new();
+
+        /// <summary>The HTTP/1.1 answers that came whole, in order.</summary>
+        public List<HttpsPlain.Response> Responses => HttpsPlain.Responses([.. Model.Data.SelectMany(d => d)]);
+
+        /// <summary>Sends octets as they are, in one segment while they are few.</summary>
+        /// <param name="octets">The octets.</param>
+        /// <exception cref="SocketException">The server closed the connection before.</exception>
+        public void Send(ReadOnlySpan<byte> octets)
+        {
+            while (octets.Length > 0)
+            {
+                octets = octets[socket.Send(octets)..];
+            }
+        }
+
+        /// <summary>Takes what comes until a condition holds.</summary>
+        /// <param name="until">The condition, judged before each read.</param>
+        /// <returns>True once it holds; false when the server's end came before.</returns>
+        /// <exception cref="SocketException">Nothing came for 10 s, or a reset did.</exception>
+        /// <exception cref="InvalidDataException">A record does not open or verify.</exception>
+        public bool Take(Func<bool> until)
+        {
+            byte[] buffer = new byte[1 << 16];
+            while (!until())
+            {
+                int n = socket.Receive(buffer);
+                if (n == 0)
+                {
+                    return false;
+                }
+
+                pending.AddRange(buffer.AsSpan(0, n));
+                while (pending.Count >= 5 && pending.Count >= 5 + (pending[3] << 8 | pending[4]))
+                {
+                    int length = 5 + (pending[3] << 8 | pending[4]);
+                    Model.Take(pending.GetRange(0, length).ToArray());
+                    pending.RemoveRange(0, length);
+                }
+            }
+
+            return true;
+        }
+
+        /// <summary>Closes the socket.</summary>
+        public void Dispose()
+        {
+            socket.Dispose();
+            Model.Dispose();
+        }
     }
 
     /// <summary>

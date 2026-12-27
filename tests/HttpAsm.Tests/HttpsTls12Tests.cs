@@ -501,7 +501,8 @@ public sealed class HttpsTls12Tests
     /// A TLS renegotiation is HTTP/2's connection error (RFC 9113 9.2.1: renegotiation disabled, and one treated as a
     /// PROTOCOL_ERROR): after a request on stream 1 is answered, the client's ClientHello under its key gets the engine's
     /// warning no_renegotiation, then GOAWAY with PROTOCOL_ERROR and the last stream 1, then close_notify and the end
-    /// (ha_h2_renegotiation); one before HTTP/2 began (no preface yet: nothing may come before the server's SETTINGS)
+    /// (ha_h2_renegotiation), and the same on a connection that was quiet for two seconds, whose HTTP/2 state the server has
+    /// packed away by then (fold.asm); one before HTTP/2 began (no preface yet: nothing may come before the server's SETTINGS)
     /// ends the connection with nothing said in HTTP/2. Under HTTP/1.1 the warning is all (RFC 5746 4.4): a request after
     /// it is answered and the connection stays open.
     /// </summary>
@@ -512,11 +513,13 @@ public sealed class HttpsTls12Tests
         Platform.RequireLinuxX64();
         using HttpsConfig config = HttpsServerTests.Config();
         using var server = new TestServer(Described, tls: config);
-        using (var model = new Tls12TestClient { Alpn = Http2 })
-        using (var wire = new ModelWire(server.Port, model))
+        foreach (int quietMs in new[] { 0, 2_500 })                              // (a second quiet, and the look that finds it so within one more)
         {
+            using var model = new Tls12TestClient { Alpn = Http2 };
+            using var wire = new ModelWire(server.Port, model);
             Handshake(wire);
             Served(wire, 9);
+            Thread.Sleep(quietMs);
             wire.Send(model.Seal(22, Renegotiation));
             Assert.True(wire.Pump(w => w.Ended), "still open after the renegotiation");
             Assert.Equal([((byte)1, (byte)100), ((byte)1, (byte)0)], model.Alerts);  // no_renegotiation, then close_notify

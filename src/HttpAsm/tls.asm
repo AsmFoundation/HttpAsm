@@ -137,10 +137,10 @@ ha_tls_open:
 
 ; -----------------------------------------------------------------------------
 ; ha_tls_free: the connection's TLS layer gone: the engine's secrets wiped
-;   (httpasm_tls13_wipe: its keys and secrets), the buffers given back that a server's connection
+;   (httpasm_tls13_wipe: its keys and secrets), the buffers given back that the connection still
 ;   holds (closed with records half read, or half sent; its engine's memory, when the handshake was not over or
-;   the connection never settled), an upstream's large content's freed, the block freed, conn.tls 0.
-;   Nothing when the connection has none. Called as the connection's memory goes (ha_conn_free:
+;   the connection never settled), the block freed, conn.tls 0. Nothing when the connection has none - as an
+;   upstream's, whose layers are upx.tls and go in ha_up_tls_free. Called as the connection's memory goes (ha_conn_free:
 ;   no event or io_uring operation names it any more, so no SEND still reads tout).
 ;   In: rdi = conn. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -155,8 +155,6 @@ ha_tls_free:
     jz      .out
     mov     qword [rdi + conn.tls], 0
     mov     r12, [rdi + conn.worker]
-    test    dword [rdi + conn.flags], C_UPSTREAM
-    jnz     .wipe                           ; (an upstream's tin lies in its block, and it has no tout)
     mov     rdi, r12
     mov     rsi, [rbx + tlsc.tin]
     test    rsi, rsi
@@ -180,8 +178,6 @@ ha_tls_free:
     mov     rdx, [rbx + tlsc.memory_octets]
     call    ha_buffer_give
 .settled:
-    mov     rdi, [rbx + tlsc.tout_bulk]     ; (an upstream closed in the middle of a large
-    call    free wrt ..plt                  ; content: free(NULL) does nothing otherwise)
     mov     rdi, rbx
     call    free wrt ..plt
 .out:

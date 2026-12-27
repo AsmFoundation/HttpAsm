@@ -2590,7 +2590,7 @@ extern ha_up_stop           ; (rdi = worker): a stop begins: idle upstream conne
 extern ha_up_free           ; (rdi = worker): the worker ends: every upstream connection and pool goes
 extern ha_up_posted         ; (rbx = worker): (M5's client) takes the requests posted to it and starts each
 extern ha_up_cancel_posts   ; (rdi = worker): (M5's client) closes its posts' stack; what it held hears -ECANCELED
-extern ha_completion_apply  ; (rdi = completion, esi = 1 drive now / 0 the caller drives): an answer applied on the worker
+extern ha_completion_apply  ; (rdi = completion): an answer applied on the worker; the caller drives its connection
 extern ha_up_retain         ; (rdi = upstream): one more owner (a proxy table routes to it; G2)
 ; (and httpasm_upstream_destroy releases an owner: the creator's, or a proxy table's)
 ; (M5's client, C3a) upstream.asm's routines that HTTP/2's connections (uh2.asm) share - each keeps its contract there

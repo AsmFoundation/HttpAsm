@@ -2583,8 +2583,8 @@ tls_wipe_spans:
 ;   place any more: httpasm_tls13_request_certificate answers -1.
 ;   Not settled, and nothing changed: a handshake not over; a client's connection (session tickets still come to it); TLS 1.2 (a renegotiation's
 ;   hello is read before it is refused), QUIC (its span has the peer's parameters); one whose client gave a certificate
-;   (httpasm_tls13_peer_certificates reads the chain where it is); an answer to a certificate's request, or a message, half there; tickets owed or
-;   output waiting. Ask again when the output has gone.
+;   (httpasm_tls13_peer_certificates reads the chain where it is); an answer to a certificate's request, or a message, half there; output
+;   waiting, as the tickets do that were made when the client's Finished was read. Ask again when the output has gone.
 ;   In: rdi = the connection, rsi = the room, which has to outlive it, rdx = its octets. Out: eax = 0, or -1 (as above, or a room of less
 ;   than TE_SETTLED_MESSAGE + TE_SETTLED_OUTPUT octets). A leaf but for tls_wipe_spans: clobbers rcx, rdx, rsi, rdi, r8.
 ; -----------------------------------------------------------------------------
@@ -2602,9 +2602,8 @@ ha_tls_settle:
     jnz     .done
     cmp     dword [rdi + httpasm_tls13_connection.auth_state], TA_NONE
     jne     .done
-    ; (The HTTPS server never asks while tickets are owed or output waits: it takes both as they come. These looks are for a caller that does.)
-    cmp     byte [rdi + httpasm_tls13_connection.tickets_owed], 0
-    jne     .done
+    ; (Half a message: a client may cut its KeyUpdate into two records, and send the first one right behind its Finished. The HTTPS server never asks
+    ; while output waits, for it takes that as it comes: this look is for a caller that does.)
     mov     rcx, [rdi + httpasm_tls13_connection.quic]
     or      rcx, [rdi + httpasm_tls13_connection.message_length]
     or      rcx, [rdi + httpasm_tls13_connection.output_end]    ; (0 once all of it was taken: httpasm_tls13_output_done)

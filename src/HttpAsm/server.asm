@@ -2449,7 +2449,6 @@ handle_completions:
     ; A TCP exchange's answer: ha_completion_apply's steps, its connection driven below.
     mov     r13, [r15 + completion.conn]
     mov     rdi, r15
-    xor     esi, esi                        ; not now
     call    ha_completion_apply             ; (the completion stays ours to free, as the next two's)
     mov     rdi, r15
     call    free wrt ..plt
@@ -2543,23 +2542,19 @@ handle_completions:
 ;     the answer - once what its output holds is sent: answers before this one, which their
 ;     handlers were told had gone. (Until 2026-12-26 it closed outright, and an answer that the
 ;     socket had not taken yet, or whose SEND io_uring had not begun, was lost with it.)
-;   Then the connection is driven (the answer goes out, and pipelined requests already read are
-;   handled), unless the caller drives it itself: an upstream done() is followed by its drive,
-;   so that no handler runs nested inside another's callback.
-;   In: rdi = the completion, esi = 1 to drive now, 0 when the caller drives. The completion stays the
-;   caller's to free (M5's client, C5: one that was built in done() may lie in the worker's own room).
-;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+;   The connection is not driven here: nothing of the answer goes, and no pipelined request is handled, before the caller drives it.
+;   handle_completions does so once for all the answers of its batch, and an upstream done() is followed by its drive, so that no
+;   handler runs nested inside another's callback.
+;   In: rdi = the completion. It stays the caller's to free (M5's client, C5: one that was built in done() may lie in the worker's
+;   own room). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_completion_apply:function hidden (ha_completion_apply.end - ha_completion_apply)
 align 16
 ha_completion_apply:
     push    rbx
-    push    r12
     push    r13
-    push    r14
-    push    r15                             ; five pushes: aligned for the calls
+    push    r15                             ; three pushes: aligned for the calls
     mov     r15, rdi                        ; the completion
-    mov     r12d, esi                       ; drive now?
     mov     r13, [r15 + completion.conn]
     mov     rbx, [r13 + conn.worker]
     dec     dword [r13 + conn.deferred]     ; one answer fewer outstanding on its connection
@@ -2577,16 +2572,12 @@ ha_completion_apply:
     jmp     .out
 .h2:
     ; An HTTP/2 stream's answer: the worker encodes and frames it (a stream detached meanwhile
-    ; is freed and the answer dropped), then the output goes.
+    ; is freed and the answer dropped).
     mov     rdi, r13
     mov     rsi, r15
     call    ha_h2_completion
     test    dword [r13 + conn.flags], C_ZOMBIE
     jnz     .zombie_answered
-    test    r12d, r12d
-    jz      .out
-    mov     rdi, r13
-    call    ha_conn_drive
     jmp     .out
 .live:
     and     dword [r13 + conn.flags], ~C_DEFERRED
@@ -2605,24 +2596,14 @@ ha_completion_apply:
     call    ha_conn_finish
     mov     rdi, r13
     call    ha_set_interest                 ; reading resumes
-    test    r12d, r12d
-    jz      .out
-    mov     rdi, r13
-    call    ha_conn_drive                   ; the answer, and pipelined requests already here
     jmp     .out
 .append_failed:
     ; No memory for the response: the client can never get it, so the connection closes behind its
     ; output rather than leave it waiting (no longer deferred: no zombie either).
     or      dword [r13 + conn.flags], C_CLOSE_AFTER
-    test    r12d, r12d
-    jz      .out
-    mov     rdi, r13
-    call    ha_conn_drive
 .out:
     pop     r15
-    pop     r14
     pop     r13
-    pop     r12
     pop     rbx
     ret
 .end:

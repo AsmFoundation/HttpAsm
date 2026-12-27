@@ -318,7 +318,8 @@ h2_fold:
 ; -----------------------------------------------------------------------------
 ; ha_h2_unfold: a folded connection's state in a block of its worker's again, as it was but for the streams that it forgot (this file's header).
 ;   Whoever wants a stream or a table of a connection that may have idled calls this first, where conn.h2 is 0.
-;   In: rdi = conn. Out: eax = 0 (conn.h2 is set, or the connection speaks no HTTP/2), or -ENOMEM (still folded: it can only close).
+;   In: rdi = conn, a folded one (conn.h2_folded is not looked at: for any other, a copy of nothing would be read at address 0).
+;   Out: eax = 0 (conn.h2 is set), or -ENOMEM (still folded: it can only close).
 ;   Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_h2_unfold:function hidden (ha_h2_unfold.end - ha_h2_unfold)
@@ -329,8 +330,6 @@ ha_h2_unfold:
     push    r13                             ; three pushes: aligned for the calls
     mov     rbx, rdi
     mov     r13, [rbx + conn.h2_folded]
-    test    r13, r13
-    jz      .there
     mov     rdi, [rbx + conn.worker]
     call    ha_h2_state_take
     test    rax, rax
@@ -358,7 +357,6 @@ ha_h2_unfold:
     mov     qword [rbx + conn.h2_folded], 0
     mov     rdi, r13
     call    free wrt ..plt
-.there:
     xor     eax, eax
     jmp     .out
 .no_memory:
