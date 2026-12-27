@@ -15,7 +15,10 @@
 # another libhttpasm.so: httpasm-base runs samples/Hello on it, the paired A/B of a library change
 # on the plain native path, and aspnet-<model>-base-minimal the app, the same change behind ASP.NET
 # Core; without it they are left out), HTTPASM_BASE_NAME (what the report calls that library, its
-# commit for instance; default the folder's name).
+# commit for instance; default the folder's name), QUIET (for a machine that others use too: every
+# measurement waits until they keep fewer than so many processors busy, and the report says how
+# quiet it was; not set: nothing waits), PATIENCE (with QUIET: the seconds that all these waits
+# may take together, default 900; after them a measurement starts in whatever noise there is).
 #
 # The measurements, every round, interleaved:
 #   httpasm           samples/Hello, one worker: HttpAsm's network side (and the kernel's) for a
@@ -137,6 +140,28 @@ done
 # What each answers, for the report: the header lines that differ between servers.
 answers="$(for entry in "${servers[@]}"; do IFS=: read -r name h1 _ _ <<<"$entry"; echo "  - $name: $(curl -s -i "http://127.0.0.1:$h1/" | tr -d '\r' | grep -i -E '^(content-type|content-length|transfer-encoding|server):' | tr '\n' ' ')"; done)"
 
+# quiet: with QUIET, returns once the rest of the machine keeps fewer than so many of its processors
+# busy, with a look every second, or once the patience is used up. What the last look saw goes to
+# $work/busy, for the report. The measurements run in subshells, where a variable's change is lost: what
+# is left of the patience is kept in a file.
+quiet() {
+  [ -n "${QUIET:-}" ] || return 0
+  local left now a b
+  left="$(cat "$work/patience" 2>/dev/null || echo "${PATIENCE:-900}")"
+  while :; do
+    read -r a </proc/stat; sleep 0.1; read -r b </proc/stat
+    now="$(printf '%s\n%s\n' "$a" "$b" | awk -v n="$(nproc --all)" '
+      { all = 0; for (i = 2; i <= NF; i++) all += $i; idle = $5 + $6 }
+      NR == 1 { all1 = all; idle1 = idle }
+      END { printf "%.1f", (1 - (idle - idle1) / (all - all1)) * n }')"
+    awk -v x="$now" -v q="$QUIET" 'BEGIN { exit !(x < q) }' && break
+    [ "$left" -gt 0 ] || break
+    left=$((left - 1)); sleep 1
+  done
+  echo "$left" >"$work/patience"
+  echo "$now" >>"$work/busy"
+}
+
 # cpu_ticks PID: utime + stime of the process (every thread's), in ticks.
 cpu_ticks() {
   sed -E 's/^[0-9]+ \(.*\) //' "/proc/$1/stat" | awk '{print $12 + $13}'
@@ -162,6 +187,7 @@ load() {
 # run SCENARIO PORT PATH PID: one measured run; prints "requests/s cpu-µs-per-request".
 run() {
   local before after rps requests
+  quiet
   before="$(cpu_ticks "$4")"
   read -r rps requests < <(load "$1" "$2" "$3" "$seconds")
   after="$(cpu_ticks "$4")"
@@ -172,6 +198,7 @@ run() {
 # alone APP PATH: the app driven in-process on the server CPUs; prints "requests/s cpu-µs-per-request".
 alone() {
   local line requests cpu
+  quiet
   line="$(taskset -c "$server_cpus" "$dotnet" "$app" alone "$1" "$2" "$seconds")"
   requests="$(echo "$line" | awk '{print $1}')"
   cpu="$(echo "$line" | awk '{print $2}')"
@@ -234,6 +261,10 @@ ratio_median() {
   echo "- Servers and the in-process runs on CPU $server_cpus (one core); load generators on CPUs $client_cpus"
   echo "- Versions: HttpAsm $measured; ASP.NET Core $("$dotnet" --list-runtimes | awk '/AspNetCore.App/ {v = $2} END {print v}'); $(wrk -v 2>&1 | head -1 | awk '{print "wrk " $2}'), h2load $(h2load --version | awk '{print $2}')"
   if [ -n "${HTTPASM_BASE_LIB:-}" ]; then echo "- The base library: $base_name"; fi
+  if [ -n "${QUIET:-}" ]; then
+    echo "- The machine is shared: each measurement waited until others kept fewer than $QUIET processors busy (${PATIENCE:-900} s altogether at the most). As they began, others kept busy: $(
+      sort -g "$work/busy" | awk '{ v[NR] = $1 } END { printf "median %.1f, at the most %.1f", v[int((NR + 1) / 2)], v[NR] }') of $(nproc --all)"
+  fi
   echo "- $rounds rounds of ${seconds} s per measurement, interleaved; medians, the CPU range over the rounds, and paired ratios (round by round); DOTNET_TC_CallCountingDelayMs=0 and a warm-up"
   echo "- What each server answers to GET /:"
   echo "$answers"
