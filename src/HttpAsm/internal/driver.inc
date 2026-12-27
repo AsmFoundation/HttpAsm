@@ -108,6 +108,8 @@ HA_BUFFER_EXTRA     equ 4096        ; ... that room, where the server's max_fiel
     times -(HA_H1_DEFAULT_MAX_FIELDS * httpasm_field_size > HA_BUFFER_EXTRA) db 0
 HA_BUFFER_REST_MS   equ 1000        ; buffers that no connection needed for so long go back to the allocator
 HA_OUTPUT_HIGH      equ 1048576     ; output pending past this: stop reading the connection
+HA_OUTPUT_GATHER    equ 65536       ; answers of other threads gather in an output up to here before they are sent (server.asm,
+                                    ; handle_completions): many small ones are one send, and large ones do not pile up
 HA_DEFAULT_MAX_BODY equ 1048576     ; request body limit: 413 beyond
 HA_DEFAULT_IDLE_MS  equ 60000       ; idle and request-head timeout
 HA_DEFAULT_MIN_RATE equ 240         ; octets a second a transfer keeps to earn another idle window
@@ -385,6 +387,8 @@ struc conn
                                 ; plaintext the HTTP layers parse and write, as on cleartext
     .acked:             resq 1  ; the octets that the client's kernel had acknowledged since the connection opened when
                                 ; ha_conn_expire last asked ours (ha_conn_way); 0: it never did
+    .due_next:          resq 1  ; the next connection whose answers were applied in this batch and that is to be driven at its
+                                ; end (C_DRIVE_DUE: handle_completions)
     ; Phase G: the client's address as accept4 gave it (httpasm_exchange_peer; the server's
     ; tls_select, before the handshake), all zero on an upstream connection (it has a member).
     ; (2026-12-18, one address type everywhere: an httpasm_address, either family whole - the 8
@@ -443,6 +447,9 @@ C_FIN_SEEN          equ 0x0800
 ; The dispatchers send its events to ha_up_event, and ha_interest_mask gives its events from its
 ; state; the generic close, reap and free apply to it unchanged.
 C_UPSTREAM          equ 0x1000
+; On handle_completions' list of the connections to drive once every answer of the batch was applied (conn.due_next), so that the
+; answers of one connection leave in one send however many came: it is there once.
+C_DRIVE_DUE         equ 0x2000
 
 ; conn.uflags (io_uring only)
 U_PENDING           equ 0x01    ; on the worker's pending list

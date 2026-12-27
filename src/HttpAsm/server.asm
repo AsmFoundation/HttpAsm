@@ -2377,14 +2377,22 @@ read_ready:
 ; same order, so a promise goes before any answer posted after it. A TCP exchange's answer (EK_TCP:
 ; HTTP/1.1's, or an HTTP/2 stream's) goes through ha_completion_apply (phase G, merged into M5's
 ; branch on 2026-12-12), whose steps an answer given inside an upstream done() shares.
+;   A connection on which other answers are owed still is driven once the whole batch was applied, for they may be in it: the answers
+; of an HTTP/2 connection's streams leave in one send. (Until 2026-12-27 each was sent by itself, a system call and a segment an
+; answer, which is nearly all that a small answer costs.) One that waits for no other - HTTP/1.1's always -, or has
+; HA_OUTPUT_GATHER octets to send, is driven at once.
 ;   In: rbx = worker. Keeps rbx, rbp, r12-r15 (r13-r15 saved here). Clobbers the caller-saved
 ;   registers.
 ; -----------------------------------------------------------------------------
+HC_DUE      equ 0       ; the connections to drive (conn.due_next), the last one added first
+HC_FRAME    equ 16      ; three pushes + 16: rsp is 16-byte aligned for the calls
 align 16
 handle_completions:
     push    r13
     push    r14
-    push    r15                             ; three pushes: rsp is 16-byte aligned for the calls
+    push    r15
+    sub     rsp, HC_FRAME
+    mov     qword [rsp + HC_DUE], 0
     ; (M5's client, C0) Requests posted to this worker from other threads (httpasm_upstream_post)
     ; ride the same wake as posted answers: taken here, so every call - a wake, a busy turn's end, the
     ; exit - starts them too (ha_up_posted: each to its pool, or failed when the worker's upstream
@@ -2404,7 +2412,7 @@ handle_completions:
     jmp     .reverse
 .reversed:
     test    r14, r14
-    jz      .out
+    jz      .drive
     mov     r15, r14
     mov     r14, [r15 + completion.next]
     ; (M4 step 6b) A QUIC exchange's answer (hq-interop's): its .conn is a QUIC connection, whose
@@ -2419,12 +2427,33 @@ handle_completions:
     je      .promise
     cmp     dword [r15 + completion.kind], EK_H3_PROMISE
     je      .h3_promise
-    ; A TCP exchange's answer: ha_completion_apply's steps, driving its connection now.
+    ; A TCP exchange's answer: ha_completion_apply's steps, its connection driven below.
+    mov     r13, [r15 + completion.conn]
     mov     rdi, r15
-    mov     esi, 1                          ; drive its connection now
+    xor     esi, esi                        ; not now
     call    ha_completion_apply             ; (the completion stays ours to free, as the next two's)
     mov     rdi, r15
     call    free wrt ..plt
+.applied:
+    ; r13: a connection with something new in its output - or closed, its client gone.
+    test    dword [r13 + conn.flags], C_CLOSED | C_ZOMBIE
+    jnz     .reversed
+    cmp     dword [r13 + conn.deferred], 0
+    je      .now                            ; nothing more to gather
+    mov     rax, [r13 + conn.wlen]
+    sub     rax, [r13 + conn.wsent]
+    cmp     rax, HA_OUTPUT_GATHER
+    jae     .now
+    test    dword [r13 + conn.flags], C_DRIVE_DUE
+    jnz     .reversed                       ; on the list already
+    or      dword [r13 + conn.flags], C_DRIVE_DUE
+    mov     rax, [rsp + HC_DUE]
+    mov     [r13 + conn.due_next], rax
+    mov     [rsp + HC_DUE], r13
+    jmp     .reversed
+.now:
+    mov     rdi, r13                        ; (on the list or not: a drive with nothing to do costs little)
+    call    ha_conn_drive
     jmp     .reversed
 .quic:
     mov     rdi, r15
@@ -2449,11 +2478,7 @@ handle_completions:
     call    ha_h2_promised
     mov     rdi, r15
     call    free wrt ..plt
-    test    dword [r13 + conn.flags], C_ZOMBIE
-    jnz     .reversed
-    mov     rdi, r13
-    call    ha_conn_drive
-    jmp     .reversed
+    jmp     .applied
 .h3_promise:
     ; (M4 step 8b) An HTTP/3 promise posted from another thread: as HTTP/2's, nothing is counted down - the promised
     ; exchange's answer is owed from now on (ha_h3_promised counts it up). Its PUSH_PROMISE joins its request stream's
@@ -2464,7 +2489,20 @@ handle_completions:
     mov     rdi, r15
     call    free wrt ..plt
     jmp     .reversed
+.drive:
+    ; The batch is applied. One that closed since (its own drive's failed send) is passed over: its memory is there until the reap.
+    mov     rdi, [rsp + HC_DUE]
+    test    rdi, rdi
+    jz      .out
+    mov     rax, [rdi + conn.due_next]
+    mov     [rsp + HC_DUE], rax
+    and     dword [rdi + conn.flags], ~C_DRIVE_DUE
+    test    dword [rdi + conn.flags], C_CLOSED | C_ZOMBIE
+    jnz     .drive
+    call    ha_conn_drive
+    jmp     .drive
 .out:
+    add     rsp, HC_FRAME
     pop     r15
     pop     r14
     pop     r13
