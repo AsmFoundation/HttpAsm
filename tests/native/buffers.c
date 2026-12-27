@@ -14,7 +14,7 @@
  *              through the same workers, and then goes on as if nobody had been there;
  *   gathered   what another thread answered while the worker was busy with something else leaves in one segment a connection, however many answers it is and whether or not others are still owed, and those
  *              of a client that has gone meanwhile hurt nobody (src/HttpAsm/server.asm, handle_completions);
- *   rung       a worker that sleeps is woken once for all the answers that come until it runs again (ha_notify_worker), not once for each;
+ *   rung       a worker that sleeps is woken twice at the most for all the answers that come until it runs again (ha_notify_worker), not once for each;
  *   crossed    clients over HTTP/2 whose requests are relayed to a third server: an answer of that one's may come between the moment in which a client's next octets reached the buffer and the one in which
  *              they are counted (io_uring), when the connection looks as if nothing were in it;
  *   steady     large answers and large contents, one after another over a connection: the worker makes its buffers once, not once a request;
@@ -1499,11 +1499,12 @@ static long rings(void)
     return sum;
 }
 
-/* rung: whatever is posted to a worker that sleeps wakes it once until it runs again: who posts first rings, and all who post after find that it was rung. It does not run meanwhile here: it has one processor
- * with this thread, which gives the answers, and as a batch thread it takes that from nobody when it wakes. */
+/* rung: whatever is posted to a worker that sleeps wakes it twice at the most until it runs again: the first two who post ring, and all who post after find that it was rung. (Why two and not one is what claims.c
+ * shows: who posts must not wait for one thread that stands still before its write.) The worker does not run meanwhile here: it has one processor with this thread, which gives the answers, and as a batch thread it
+ * takes that from nobody when it wakes. */
 static void rung(void)
 {
-    enum { MANY = 40, ATTEMPTS = 20 };
+    enum { MANY = 40, ATTEMPTS = 20, RINGS = 2 };
     running = "a sleeping worker for which many answers come";
     cpu_set_t any, one;
     const struct sched_param none = { 0 };
@@ -1511,7 +1512,7 @@ static void rung(void)
         unready("no processors");
     long fewest = MANY + 1;
     /* (A busy machine may let the worker run in between all the same, and then it is rung once more, or has looked before the count is taken: another attempt says it.) */
-    for (int attempt = 0; attempt < ATTEMPTS && fewest != 1; attempt++) {
+    for (int attempt = 0; attempt < ATTEMPTS && fewest > RINGS; attempt++) {
         answers_up_to(numbers);
         struct lane *l = opened(0, 1);
         ask(l, 'g', 1, "");
@@ -1549,8 +1550,8 @@ static void rung(void)
         driven(l);
         closed(l, 1);
     }
-    if (fewest != 1)
-        broken("%d answers rang a worker that slept %ld times at the least, where the first one wakes it", MANY, fewest);
+    if (fewest > RINGS)
+        broken("%d answers rang a worker that slept %ld times at the least, where the first two wake it", MANY, fewest);
     answers_up_to(UINT32_MAX);
 }
 

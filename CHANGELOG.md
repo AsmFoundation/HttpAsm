@@ -40,7 +40,7 @@ Not released yet.
 
 ### Changed: ASP.NET Core over HTTP/2 costs 2.9 times less in the default model, and less than on Kestrel (2026-12-27)
 
-An answer from another thread than the worker's cost two system calls: one to wake the worker, also where it had been woken before and only waited for its processor, and one to send this answer alone, though over HTTP/2 dozens of a connection's streams are answered at once. The first one wakes it
+An answer from another thread than the worker's cost two system calls: one to wake the worker, also where it had been woken before and only waited for its processor, and one to send this answer alone, though over HTTP/2 dozens of a connection's streams are answered at once. The first two wake it
 for all that come until it runs now, and what it finds then leaves in one send a connection, 64 KiB of them at a time. It is so for whoever defers an exchange, and for the rings, on which `HttpAsm.AspNetCore.Kestrel` runs by default (`SinglethreadDecoupled`): there a small answer over HTTP/2 had
 taken twice the CPU that Kestrel takes. On one core of a Xeon E5-2690 v2, CPU cycles for a request of a minimal API:
 

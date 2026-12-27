@@ -1417,23 +1417,30 @@ ha_wake_worker:
 ; answer. The pair cannot lose a wake: the push is a locked instruction (a full barrier) before
 ; this load, and the worker's announcement is an xchg (a full barrier) before its last look at
 ; the queue - either the worker sees the completion, or this sees it about to sleep.
-;   Of all who post while it sleeps one rings: the one that takes the flag down. A worker that was rung runs again only once
-; a processor is free for it, and until then it had looked asleep to every one that posted, who rang again for nothing: 0.3 system calls a
-; request where a ring's taker shares its processor with the worker (ASP.NET Core over HTTP/2), 0.01 now, and a third of all the CPU
-; that a request took (2026-12-27). Whoever finds the flag down leaves its post to a worker that is awake, or to one whose
-; ring is on its way: the write follows the xchg at once. A flag taken down as the worker wakes by itself rings once for nothing.
+;   Of all who post while it sleeps two ring, the first and the next: each says so in the flag, which goes from HA_ASLEEP up to HA_RUNG, and then
+; writes. A worker that was rung runs again only once a processor is free for it, and until then it had looked asleep to every one that
+; posted, who rang again for nothing: 0.3 system calls a request where a ring's taker shares its processor with the worker (ASP.NET Core over
+; HTTP/2), some hundredths now, and a third of all the CPU that a request took (2026-12-27).
+;   Why two: between its word in the flag and its write a thread may stand still, taken from its processor or starved by others, and
+; whoever trusts that one ring waits as long as it does. With two, one thread that stands holds up nobody; it takes two at once in those few
+; instructions, and then their posts wait until either goes on. (tests/native/claims makes one stand before every instruction of its post.)
+; Nobody can say "my write is done" instead, and spare the second: that would touch the worker behind the write, when what was posted may be over
+; and its server gone.
 ;   (Measured beside it and dropped: a taker that wakes the worker only at every 16th of its answers, with a worker that sleeps for a millisecond at
 ; the most meanwhile. As good with one, two and four processors, but for 8% less CPU with four and few connections.)
 ;   In: rdi = worker, after the push. Clobbers caller-saved registers.
 ; -----------------------------------------------------------------------------
 global ha_notify_worker:function hidden (ha_notify_worker.end - ha_notify_worker)
 ha_notify_worker:
-    cmp     dword [rdi + worker.sleeping], 0
-    je      .out                            ; (a look first: the line of a worker that is awake stays where it is)
-    xor     eax, eax
-    xchg    eax, [rdi + worker.sleeping]
-    test    eax, eax
-    jnz     ha_wake_worker
+    mov     eax, [rdi + worker.sleeping]    ; (a look first: the line of a worker that is awake stays where it is)
+.seen:
+    lea     ecx, [rax - HA_ASLEEP]
+    cmp     ecx, HA_RUNG - HA_ASLEEP
+    jae     .out                            ; awake (0 less HA_ASLEEP is above every other), or two ring already
+    lea     ecx, [rax + 1]
+    lock cmpxchg [rdi + worker.sleeping], ecx
+    jne     .seen                           ; it changed meanwhile: awake now, or asleep again, or somebody else rings
+    jmp     ha_wake_worker                  ; (a tail call, and the last touch of the worker)
 .out:
     ret
 .end:
@@ -2985,7 +2992,7 @@ worker_main:
     ; barrier, so the look at the queue below cannot happen before the store - then look at the
     ; answers' stack once more. One posted meanwhile turns the wait into a poll that returns at
     ; once (its poster may have seen the flag clear and rung nothing); the turn's end takes it.
-    mov     eax, 1
+    mov     eax, HA_ASLEEP
     xchg    eax, [rbx + worker.sleeping]
     ; (M5's client, C0) Requests posted to this worker (worker.up_posted) follow the same protocol:
     ; either stack non-empty makes the wait a poll.
@@ -3012,8 +3019,8 @@ worker_main:
     jns     .woken
     xor     ebp, ebp                        ; EINTR: no events
 .woken:
-    ; Awake: posters stop ringing until the next announcement (one that took the flag down just before
-    ; this rang the eventfd once more, which only makes a later wait return at once).
+    ; Awake: posters stop ringing until the next announcement (one that said it would ring just before
+    ; this writes the eventfd once more, which only makes a later wait return at once).
     mov     dword [rbx + worker.sleeping], 0
     call    refresh_clock
     cmp     qword [rbx + worker.sched_from], 0

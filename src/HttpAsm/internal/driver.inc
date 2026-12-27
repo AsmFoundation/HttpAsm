@@ -496,13 +496,16 @@ HA_POOL_FIRST_BITS  equ 3       ; (M5's client, C5) a worker's own slots for its
 ; defined further down: the check stands there).
 HA_ANSWER_HEAD      equ 1024
 HA_SPARE            equ HA_ANSWER_HEAD + 128
+; What worker.sleeping says (0: awake). Between the two: as many ring as it is above HA_ASLEEP.
+HA_ASLEEP           equ 1       ; the worker waits, or is about to, and nobody rings yet
+HA_RUNG             equ 3       ; two ring: who posts from now on leaves it to them (ha_notify_worker says why two)
 struc worker
     .server:            resq 1
     .thread:            resq 1  ; pthread_t
     .queue:             resq 1  ; completions posted by other threads (a lock-free stack)
-    .sleeping:          resq 1  ; 1 (low dword) while the worker waits or is about to: a thread that
-                                ; posts a completion rings the eventfd only then, and sets it to 0 for all who
-                                ; post after it (ha_notify_worker);
+    .sleeping:          resq 1  ; HA_ASLEEP (low dword) while the worker waits or is about to: a thread that
+                                ; posts a completion rings the eventfd only then, and counts it up to HA_RUNG,
+                                ; at which nobody else does (ha_notify_worker);
                                 ; a busy worker takes its queue at the end of every turn instead
     .batch:             resq 1  ; HA_DELIVER_RING: the turn's deferred exchanges (HA_BATCH_MAX
                                 ; pointers), published into the ring at the turn's end
