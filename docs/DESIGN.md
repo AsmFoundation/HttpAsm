@@ -14595,4 +14595,10 @@ memory speed, and where the client's worker waits for that server's own processo
 acknowledgment still ends the wait: QUIC closes both sides at once, and a program that reads later than its own QUIC has to have read before the client goes. Shown by `UpstreamLingerTests.WaitsForAServerThatReadsWhatItsKernelHas`,
 whose server has the last of the content unread in its socket as the end comes, and `ClosesAtOnceBehindALaterAnswer`; the library of before fails the first in all of its eight rows, each time. 14 mutants, all caught, one of them by a longer pause of that server's.
 
+*A callback that held a worker* (2026-12-27). The test of the ASP.NET Core server's admission limit, some hours old, failed in three of thirty passes on CI's machines. Its first request had an OnCompleted callback that blocked, on a thread of .NET's pool, as its author thought. Where the pool is quicker than the worker, the worker finds the
+app's task done, and runs the rest itself. A callback that returns a task which is not over yet blocks nobody, so the test was given one, and failed every time. `RequestContext.Finish` waited for each callback (`GetAwaiter().GetResult()`): on the worker's own thread where the app runs there, on its ring's only taker where it runs
+behind a ring, and every connection of that worker's waited along, for as long as the callback took. It is awaited now, as Kestrel does, and one that fails keeps no other from running (`RunsEveryOnCompletedCallback`).
+Measured, old and new in eight paired rounds on one core: a minimal API's request costs the same CPU as before, 0.988 times in the median where the app runs on the worker (0.840 to 1.056) and 1.005 behind a ring (0.985 to 1.013).
+*Left there:* an OnStarting callback that is not over when it returns is waited for in the same way, until answers can be streamed (P2), and the code says so.
+
 *Left, for C6 and on the owner's word:* what the records above name under "Left"; the questions for the owner are written down as pages. Next: C6, parity.

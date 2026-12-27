@@ -314,19 +314,13 @@ public sealed class AspNetCoreServerTests
     public async Task CountsARequestOutWithItsAnswer(string model)
     {
         Platform.RequireLinuxX64();
-        using var over = new ManualResetEventSlim();
+        var over = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         int requests = 0;
-        await using var host = await AppHost.StartAsync(model, app => app.MapGet("/", async (HttpContext context) =>
+        await using var host = await AppHost.StartAsync(model, app => app.MapGet("/", (HttpContext context) =>
         {
-            await Task.Yield();                 // (it ends on the thread pool then: what waits below holds no worker and no taker)
+            // (The client's next request is the same worker's, and its ring's only taker's: neither may wait for the callback.)
             if (Interlocked.Increment(ref requests) == 1)
-            {
-                context.Response.OnCompleted(() =>
-                {
-                    over.Wait(TimeSpan.FromSeconds(60), Ct);
-                    return Task.CompletedTask;
-                });
-            }
+                context.Response.OnCompleted(() => over.Task);
             return "served";
         }), options => options.Admission.MaxRequestsInFlight = 1);
         try
@@ -336,7 +330,69 @@ public sealed class AspNetCoreServerTests
         }
         finally
         {
-            over.Set();                         // (the server waits for the end of every request before it frees itself)
+            over.SetResult();                   // (the server waits for the end of every request before it frees itself)
+        }
+    }
+
+    /// <summary>
+    /// Whatever becomes of an OnCompleted callback, the others run, last registered first and each behind the end of the one before it, and the server goes on: one of them throws, one gives no task,
+    /// one fails later, one is cancelled.
+    /// </summary>
+    /// <param name="model">The model: "inlined", "ring" or "ringpool".</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("inlined")]
+    [InlineData("ring")]
+    [InlineData("ringpool")]
+    public async Task RunsEveryOnCompletedCallback(string model)
+    {
+        Platform.RequireLinuxX64();
+        var ran = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var last = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var host = await AppHost.StartAsync(model, app => app.MapGet("/", (HttpContext context) =>
+        {
+            var response = context.Response;
+            response.OnCompleted(() =>
+            {
+                ran.Enqueue("last");
+                last.TrySetResult();
+                return Task.CompletedTask;
+            });
+            response.OnCompleted(() => Cancelled("cancelled"));
+            response.OnCompleted(() => LaterAsync("fails later"));
+            response.OnCompleted(() => null!);
+            response.OnCompleted(() =>
+            {
+                ran.Enqueue("throws");
+                throw new InvalidOperationException("thrown");
+            });
+            response.OnCompleted(async () =>
+            {
+                await Task.Delay(50, Ct);
+                ran.Enqueue("first");
+            });
+            return "served";
+        }));
+        for (int i = 0; i < 2; i++)
+        {
+            Assert.Equal("served", await host.Client.GetStringAsync("/", Ct).WaitAsync(TimeSpan.FromSeconds(20), Ct));
+            await last.Task.WaitAsync(TimeSpan.FromSeconds(20), Ct);
+            Assert.Equal(["first", "throws", "fails later", "cancelled", "last"], ran);
+            ran.Clear();
+            last = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        async Task LaterAsync(string name)
+        {
+            await Task.Delay(50, Ct);
+            ran.Enqueue(name);
+            throw new InvalidOperationException(name);
+        }
+
+        Task Cancelled(string name)
+        {
+            ran.Enqueue(name);
+            return Task.FromCanceled(new CancellationToken(canceled: true));
         }
     }
 

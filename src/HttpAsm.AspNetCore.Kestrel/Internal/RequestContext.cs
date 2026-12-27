@@ -78,8 +78,14 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     private RouteValueDictionary? _routeValues;
     /// <summary>Resumes a request whose app task went asynchronous; cached so registering it allocates nothing.</summary>
     private readonly Action _finishLater;
-    /// <summary>The app's task while it runs asynchronously.</summary>
+    /// <summary>Goes on behind an OnCompleted callback that was not over when it returned; cached likewise.</summary>
+    private readonly Action _completeLater;
+    /// <summary>The app's task while it runs asynchronously, and after the answer an OnCompleted callback's.</summary>
     private Task? _pending;
+    /// <summary>The next of <see cref="_onCompleted"/> to run, counted down (-1: none is left).</summary>
+    private int _nextCompleted;
+    /// <summary>What the app failed with, for hosting's end of the request, while the OnCompleted callbacks run (null: nothing).</summary>
+    private Exception? _error;
 
     /// <summary>A context for one dispatcher's requests.</summary>
     /// <param name="dispatcher">The dispatcher that rents and returns it.</param>
@@ -89,6 +95,7 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         _writer = new BodyWriter(this);
         _stream = new BodyStream(this);
         _finishLater = FinishPending;
+        _completeLater = CompletePending;
         // A new context starts as Reset leaves a returned one: the options' switch, not the default.
         AllowSynchronousIO = dispatcher.Options.AllowSynchronousIO;
     }
@@ -184,7 +191,8 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     /// <summary>
     /// Ends the request, on whichever thread the app finished: the answer started (OnStarting), handed
     /// to the worker, the OnCompleted callbacks run, hosting's context disposed, this context returned.
-    /// Never throws: a failure is logged and the client gets a 500 if nothing was answered yet.
+    /// Never throws: a failure is logged and the client gets a 500 if nothing was answered yet. The last three
+    /// may come later, from another thread: a callback that is not over yet is awaited (<see cref="Complete"/>).
     /// </summary>
     /// <param name="processing">The app's completed task.</param>
     private void Finish(Task processing)
@@ -207,15 +215,65 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         }
         _dispatcher.Answering();
         Respond();
-        try
+        _error = error;
+        _nextCompleted = _onCompleted.Count - 1;
+        Complete();
+    }
+
+    /// <summary>
+    /// Runs the OnCompleted callbacks, last registered first, and ends the request behind them. One that is not over when it
+    /// returns is awaited, never waited for: this thread is the worker itself (Inlined) or its ring's only taker, and every
+    /// connection of the worker's would wait with it. (Until 2026-12-27 they did, for as long as an app's callback took.) One that fails is
+    /// logged, and the others run, as with Kestrel. Never throws.
+    /// </summary>
+    private void Complete()
+    {
+        while (_nextCompleted >= 0)
         {
-            for (int i = _onCompleted.Count - 1; i >= 0; i--)
-                _onCompleted[i].Callback(_onCompleted[i].State).GetAwaiter().GetResult();
+            (Func<object, Task> callback, object state) = _onCompleted[_nextCompleted--];
+            Task task;
+            try
+            {
+                task = callback(state) ?? throw new InvalidOperationException("an OnCompleted callback returned null, not a task");
+            }
+            catch (Exception e)
+            {
+                task = Task.FromException(e);
+            }
+            if (!task.IsCompleted)
+            {
+                _pending = task;
+                task.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(_completeLater);
+                return;
+            }
+            LogCompleted(task);
         }
-        catch (Exception e)
-        {
-            _dispatcher.Logger.LogError(e, "An OnCompleted callback threw.");
-        }
+        End();
+    }
+
+    /// <summary>Goes on behind a callback that was awaited (the cached continuation).</summary>
+    private void CompletePending()
+    {
+        Task task = _pending!;
+        _pending = null;
+        LogCompleted(task);
+        Complete();
+    }
+
+    /// <summary>Logs what an OnCompleted callback failed with, if it did: the answer has left, and nobody else hears of it.</summary>
+    /// <param name="task">Its task, over.</param>
+    private void LogCompleted(Task task)
+    {
+        if (!task.IsCompletedSuccessfully)
+            _dispatcher.Logger.LogError(task.Exception?.InnerException ?? new TaskCanceledException(task), "An OnCompleted callback threw.");
+    }
+
+    /// <summary>The request's end, behind its answer and the callbacks: hosting's context disposed, this context returned to the pool -
+    /// nothing may touch it after. Never throws.</summary>
+    private void End()
+    {
+        Exception? error = _error;
+        _error = null;
         try
         {
             if (_hasApplication)
@@ -278,7 +336,9 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
 
     /// <summary>
     /// Starts the answer once: its OnStarting callbacks, last registered first, then the headers frozen
-    /// (as Kestrel makes them read-only once sent).
+    /// (as Kestrel makes them read-only once sent). Footgun, until answers can be streamed (P2): a callback that is not over
+    /// when it returns is waited for here, on the worker's own thread where the app runs there, and every connection of
+    /// the worker's waits with it.
     /// </summary>
     /// <exception cref="Exception">Whatever a callback throws.</exception>
     internal void StartIfNeeded()
