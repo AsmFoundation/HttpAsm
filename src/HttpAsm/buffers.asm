@@ -27,6 +27,9 @@
 ; the last HA_BUFFER_REST_MS, which are the ones that nobody asked for, and gives so many back to the allocator. So a steady load
 ; allocates nothing, a burst's buffers are gone two looks later, and a worker that has none sleeps without a timer.
 ;
+; HTTP/2's states (h2.asm, fold.asm) are lent in the same way, from a stack of their own: 21 KiB, from the preface until the connection was quiet
+; for a second, and again from its next octets on.
+;
 ; Footguns:
 ;   - A buffer comes as its last holder left it: another connection's octets are in it. Read nothing that was not written first, as with
 ;     malloc's. (No key comes here: the TLS engine's lie in its connection's own block, and the memory of its handshake is wiped before
@@ -113,6 +116,7 @@ ha_buffer_give:
     bsr     rcx, rdx                        ; 14, 16, 18, ...
     sub     ecx, 14
     shr     ecx, 1
+.stack:
     mov     rax, [rdi + worker.buffers + rcx*8]
     mov     [rsi], rax
     mov     [rdi + worker.buffers + rcx*8], rsi
@@ -133,9 +137,33 @@ ha_buffer_give:
 .end:
 
 ; -----------------------------------------------------------------------------
+; ha_h2_state_take: a block for an HTTP/2 connection's state (HA_H2_STATE_OCTETS), from the stack that has nothing else, or a new one.
+;   In: rdi = worker. Out: rax = the block, whatever is in it (ha_h2_state_made), or 0 without memory. Clobbers every caller-saved register.
+; -----------------------------------------------------------------------------
+global ha_h2_state_take:function hidden (ha_h2_state_take.end - ha_h2_state_take)
+align 16
+ha_h2_state_take:
+    mov     ecx, HA_BUFFER_CLASSES
+    mov     edx, HA_H2_STATE_OCTETS
+    jmp     ha_buffer_take.class            ; (a tail call into it)
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_h2_state_give: such a block back onto its stack. In: rdi = worker, rsi = the block, on no list any more. Clobbers rax, rcx (kept: rdi).
+; -----------------------------------------------------------------------------
+global ha_h2_state_give:function hidden (ha_h2_state_give.end - ha_h2_state_give)
+align 16
+ha_h2_state_give:
+    mov     ecx, HA_BUFFER_CLASSES
+    jmp     ha_buffer_give.stack            ; (a tail call into it)
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_buffers_trim: the worker's look at its buffers, once HA_BUFFER_REST_MS passed since the last: so many of each class go
-;   back to the allocator as lay on its stack all that time (worker.buffer_low). The next look is set only while a stack has any left, so an idle
-;   worker wakes twice for its last buffers and then no more.
+;   back to the allocator as lay on its stack all that time (worker.buffer_low), their pages to the kernel. After HA_BUFFER_TRIM octets the
+;   look goes on in the worker's next turn, which comes at once (worker.buffer_due is now, worker.buffer_look where it goes on): thousands of
+;   buffers that a burst left would keep the worker from its connections for tens of milliseconds. The next look is set only while a stack has any
+;   left, so an idle worker wakes twice for its last buffers and then no more.
 ;   In: rdi = worker (worker.buffer_due reached). Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_buffers_trim:function hidden (ha_buffers_trim.end - ha_buffers_trim)
@@ -145,37 +173,82 @@ ha_buffers_trim:
     push    r12
     push    r13                             ; three pushes: aligned for the calls
     mov     rbx, rdi
-    mov     qword [rbx + worker.buffer_due], 0
-    xor     r12d, r12d                      ; the class
+    mov     r13d, HA_BUFFER_TRIM            ; the octets that may still go in this turn
+    mov     r12d, [rbx + worker.buffer_look]    ; the class
 .class:
-    mov     r13d, [rbx + worker.buffer_low + r12*4]
-.unneeded:
+    cmp     dword [rbx + worker.buffer_low + r12*4], 0
+    je      .looked
     test    r13d, r13d
-    jz      .looked
+    jle     .later
     mov     rdi, [rbx + worker.buffers + r12*8]
     mov     rax, [rdi]
     mov     [rbx + worker.buffers + r12*8], rax
     dec     dword [rbx + worker.buffer_count + r12*4]
-    call    free wrt ..plt
-    dec     r13d
-    jmp     .unneeded
+    dec     dword [rbx + worker.buffer_low + r12*4]
+    ; Its octets: a class' and the extra ones, or a state's.
+    mov     esi, HA_H2_STATE_OCTETS
+    cmp     r12d, HA_BUFFER_CLASSES
+    je      .sized
+    lea     ecx, [r12 + r12]
+    mov     esi, HA_BUFFER_INITIAL
+    shl     esi, cl
+    add     rsi, [rbx + worker.buffer_extra]
+.sized:
+    sub     r13d, esi
+    call    buffer_freed
+    jmp     .class
 .looked:
     mov     eax, [rbx + worker.buffer_count + r12*4]
     mov     [rbx + worker.buffer_low + r12*4], eax
+    inc     r12d
+    cmp     r12d, HA_BUFFER_STACKS
+    jb      .class
+    xor     r12d, r12d                      ; every class was looked at: the next look begins with the first
+    xor     eax, eax
+    xor     ecx, ecx
+.left:
+    or      eax, [rbx + worker.buffer_count + rcx*4]
+    inc     ecx
+    cmp     ecx, HA_BUFFER_STACKS
+    jb      .left
     test    eax, eax
-    jz      .next
+    jz      .due                            ; and there is none while there is nothing to look at
     mov     rax, [rbx + worker.now_ms]
     add     rax, HA_BUFFER_REST_MS
+    jmp     .due
+.later:
+    mov     rax, [rbx + worker.now_ms]
+.due:
     mov     [rbx + worker.buffer_due], rax
-.next:
-    inc     r12d
-    cmp     r12d, HA_BUFFER_CLASSES
-    jb      .class
+    mov     [rbx + worker.buffer_look], r12d
     pop     r13
     pop     r12
     pop     rbx
     ret
 .end:
+
+; -----------------------------------------------------------------------------
+; buffer_freed: a buffer to the allocator, and before that its pages to the kernel. free alone makes a process smaller only at the end of its
+;   heap: one small block that lives on behind them keeps every buffer below it in the process, unused, and a server would keep the size of its
+;   busiest moment for good. (Measured 2026-12-27: 400 HTTP/2 connections whose states had been folded and freed cost what they had cost
+;   before.) The allocator's own notes lie before the buffer and, once it is free, in its first octets: that page stays, and the last one, which the
+;   next block shares.
+;   In: rdi = the buffer, rsi = its octets. Clobbers every caller-saved register.
+; -----------------------------------------------------------------------------
+align 16
+buffer_freed:
+    push    rdi
+    lea     rax, [rdi + rsi]
+    and     rax, -4096                      ; the end of its last whole page
+    add     rdi, 64 + 4095
+    and     rdi, -4096                      ; the first whole page behind the notes
+    mov     rsi, rax
+    sub     rsi, rdi                        ; (each is 21 KiB at the least: some pages always)
+    mov     edx, MADV_DONTNEED
+    mov     eax, SYS_madvise
+    syscall                                 ; (refused, in a sandbox: then the process stays as large, no more)
+    pop     rdi
+    jmp     free wrt ..plt                  ; (a tail call)
 
 ; -----------------------------------------------------------------------------
 ; ha_buffers_free: every buffer that the worker keeps goes back to the allocator: as its thread ends, and once more when its server is
@@ -185,14 +258,23 @@ ha_buffers_trim:
 global ha_buffers_free:function hidden (ha_buffers_free.end - ha_buffers_free)
 align 16
 ha_buffers_free:
+    push    rbx                             ; (aligned for the call)
+    mov     rbx, rdi
+.look:
     xor     ecx, ecx
+    mov     [rbx + worker.buffer_look], ecx ; from the first class on, wherever a look was
 .class:
-    mov     eax, [rdi + worker.buffer_count + rcx*4]
-    mov     [rdi + worker.buffer_low + rcx*4], eax  ; none of them is needed any more
+    mov     eax, [rbx + worker.buffer_count + rcx*4]
+    mov     [rbx + worker.buffer_low + rcx*4], eax  ; none of them is needed any more
     inc     ecx
-    cmp     ecx, HA_BUFFER_CLASSES
+    cmp     ecx, HA_BUFFER_STACKS
     jb      .class
-    jmp     ha_buffers_trim                 ; (a tail call)
+    mov     rdi, rbx
+    call    ha_buffers_trim
+    cmp     qword [rbx + worker.buffer_due], 0
+    jne     .look                           ; there were more than go in one turn
+    pop     rbx
+    ret
 .end:
 
 ; -----------------------------------------------------------------------------
@@ -311,6 +393,7 @@ ha_output_give:
 ;   Nothing goes back while io_uring's RECV for the connection is not accounted for (U_RECV): the octets are in the buffer since the submission, and
 ;   only the completion says how many, so the connection looks as if nothing were in it. Who comes between the two is an upstream's
 ;   answer that drives its client's connection in the middle of a batch (upstream.asm, drive_client); the completion's own drive ends here again.
+;   An HTTP/2 connection's state notes the time, by which the worker knows the quiet ones later (ha_h2_rest).
 ;   In: rdi = conn (not an upstream's; closed or a zombie just as well: its descriptor's end changes nothing here). Clobbers every caller-saved
 ;   register. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -319,6 +402,10 @@ align 16
 ha_conn_rest:
     test    dword [rdi + conn.uflags], U_RECV
     jnz     .out
+    cmp     qword [rdi + conn.h2], 0
+    je      .input
+    call    ha_h2_rest                      ; (keeps rdi)
+.input:
     cmp     qword [rdi + conn.rlen], 0
     jne     .records
     cmp     qword [rdi + conn.rcap], 0

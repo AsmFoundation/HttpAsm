@@ -151,6 +151,101 @@ httpasm_hpack_table_size:
 .end:
 
 ; -----------------------------------------------------------------------------
+; ha_hpack_packed: the octets of a table's packed copy (ha_hpack_pack): the header and the entries that it has, so some hundred for most
+;   clients, where the table's memory is 9,344.
+;   In: rdi = the table. Out: eax, a multiple of 8. A leaf: clobbers nothing else.
+; -----------------------------------------------------------------------------
+global ha_hpack_packed:function hidden (ha_hpack_packed.end - ha_hpack_packed)
+align 16
+ha_hpack_packed:
+    mov     eax, [rdi + hpack.end]
+    sub     eax, [rdi + hpack.first]
+    add     eax, HA_HPACK_HEADER + 7
+    and     eax, -8
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_hpack_pack: a table that nobody uses for a while, copied without its empty memory: the header, then the entries from the oldest to the
+;   newest, as they lie one behind the other in the data area (hp_commit appends, eviction moves .first alone). The ring is left out: the entries' lengths
+;   say where each begins.
+;   In: rdi = the table, rsi = the copy's place, 8-aligned, ha_hpack_packed(table) octets. Out: rax = the copy's end. The table is as it was.
+;   A leaf: clobbers rcx, rdx, rsi, rdi, xmm0-xmm3.
+; -----------------------------------------------------------------------------
+global ha_hpack_pack:function hidden (ha_hpack_pack.end - ha_hpack_pack)
+align 16
+ha_hpack_pack:
+    movdqu  xmm0, [rdi]
+    movdqu  xmm1, [rdi + 16]
+    movdqu  xmm2, [rdi + 32]
+    movdqu  xmm3, [rdi + 48]
+    movdqu  [rsi], xmm0
+    movdqu  [rsi + 16], xmm1
+    movdqu  [rsi + 32], xmm2
+    movdqu  [rsi + 48], xmm3
+    mov     edx, [rdi + hpack.first]
+    mov     ecx, [rdi + hpack.end]
+    sub     ecx, edx                        ; the entries' octets
+    mov     dword [rsi + hpack.first], 0    ; they begin at the front in the copy, and in the table that is made of it
+    mov     [rsi + hpack.end], ecx
+    mov     eax, [rdi + hpack.data_offset]
+    add     rdx, rax
+    add     rdx, rdi                        ; where they lie
+    lea     rdi, [rsi + HA_HPACK_HEADER]
+    lea     rax, [rdi + rcx + 7]
+    and     rax, -8
+    mov     rsi, rdx
+    rep     movsb
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_hpack_unpack: a packed copy made a table again, the same to every block that is decoded or encoded with it: its entries at the data
+;   area's front, their places in the ring found from their lengths.
+;   In: rdi = the memory of a table with the limit that the packed one had (httpasm_hpack_size), whatever is in it; rsi = the copy.
+;   Out: rax = the copy's end. A leaf: clobbers rcx, rdx, rsi, rdi, r8, r9, xmm0-xmm3.
+; -----------------------------------------------------------------------------
+global ha_hpack_unpack:function hidden (ha_hpack_unpack.end - ha_hpack_unpack)
+align 16
+ha_hpack_unpack:
+    movdqu  xmm0, [rsi]
+    movdqu  xmm1, [rsi + 16]
+    movdqu  xmm2, [rsi + 32]
+    movdqu  xmm3, [rsi + 48]
+    movdqu  [rdi], xmm0
+    movdqu  [rdi + 16], xmm1
+    movdqu  [rdi + 32], xmm2
+    movdqu  [rdi + 48], xmm3
+    mov     r8d, [rdi + hpack.count]
+    lea     eax, [r8 - 1]
+    and     eax, [rdi + hpack.ring_mask]
+    mov     [rdi + hpack.head], eax         ; the newest in the last slot of theirs, the oldest in the first (none: as httpasm_hpack_init has it)
+    mov     ecx, [rdi + hpack.end]
+    mov     r9, rdi
+    mov     eax, [rdi + hpack.data_offset]
+    lea     rdx, [rdi + rax]                ; the data area
+    add     rsi, HA_HPACK_HEADER
+    lea     rax, [rsi + rcx + 7]
+    and     rax, -8
+    mov     rdi, rdx
+    rep     movsb
+    ; the ring: each entry's offset, from the oldest on
+    xor     ecx, ecx                        ; the entry
+    xor     esi, esi                        ; its offset
+.entry:
+    cmp     ecx, r8d
+    jae     .done
+    mov     [r9 + HA_HPACK_HEADER + rcx * 4], esi
+    mov     edi, [rdx + rsi]                ; its name's octets
+    add     edi, [rdx + rsi + 4]            ; and its value's
+    lea     esi, [rsi + rdi + HA_HPACK_ENTRY_HEADER]
+    inc     ecx
+    jmp     .entry
+.done:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; int httpasm_hpack_entry(const httpasm_hpack *table, uint32_t index, httpasm_field *field)
 ;   The entry at an index of HPACK's index space (1-61 the static table, 62 on the dynamic
 ;   one, newest first) into *field: its name, value and field id; flags 0. The pointers are

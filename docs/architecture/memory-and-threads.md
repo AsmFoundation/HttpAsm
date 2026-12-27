@@ -13,10 +13,9 @@
   into memory the library allocates (`httpasm_trust_store_load`, freed by `httpasm_trust_store_free`). The
   online verifier (`httpasm_online_create`) allocates its caches. A cookie store (`httpasm_cookies_create`)
   allocates blocks for its cookies and keeps every one, to use again, until it is destroyed.
-- **The sizes are the options'.** An HTTPS connection holds its TLS configuration's memory and about 34 KiB
-  of records besides; a QUIC connection holds `quic->memory` and about 9 KiB; a server holds
+- **The sizes are the options'.** A QUIC connection holds `quic->memory` and about 9 KiB; a server holds
   `quic_connections` QUIC connections per worker at most (1,024 by default), and refuses the next client
-  (CONNECTION_REFUSED).
+  (CONNECTION_REFUSED). What a TCP connection holds goes by what it is doing (below).
 
 An allocation that fails is an error the call returns (`-ENOMEM`, or the record's error), never a crash:
 the fault-injection suite fails every allocation of a server's whole life in turn and checks each one (see
@@ -26,6 +25,42 @@ the fault-injection suite fails every allocation of a server's whole life in tur
 handler that hears `-ENOMEM` may answer again, with less: nothing of the first try is left in the connection, which the client would
 read as a part of the second. Where there is no memory even for the server's own word, the client hears of it by the
 connection's close (HTTP/1.1) or its stream's reset (HTTP/2, HTTP/3).
+
+## A server's buffers
+
+A connection is idle nearly all of its life, and a worker is busy with one at a time. So a server's TCP connection owns
+no buffer. Its worker does, and lends it one for as long as something is in it:
+
+| What is lent | It is taken for | It goes back when |
+|---|---|---|
+| The input | the read that brings octets | the last of them is taken: the message answered, HTTP/2's frames handled. A request that its handler deferred keeps it, and so does half a head |
+| The output | the first octet written | the last one was sent |
+| Over TLS, a buffer for the records from the socket and one for those to it | a record that comes, or one that goes | none is in it |
+| Over TLS, the memory of the handshake (`httpasm_tls13_server_config.memory`) | the accept | the client's Finished was read and the tickets have left. A connection whose client gave a certificate keeps it, for a handler may ask for the chain, and so does TLS 1.2 |
+| Over HTTP/2, 21 KiB for the streams and HPACK's two tables | the client's preface, and its next frames after a pause | the connection was quiet for a second |
+
+**What an idle connection costs** is its record and, over HTTP/2, some hundred octets more. Resident memory of the server, one worker, 5,000 connections that
+had one answer each (2026-12-27; the kernel's socket buffers are not the process's and not in it):
+
+| A connection over | before | now | at the most, while they came |
+|---|---:|---:|---:|
+| HTTP/1.1 | 12.7 KiB | **0.4 KiB** | 0.4 KiB |
+| HTTP/2 | 25.8 KiB | **1.6 KiB** | 3.1 KiB |
+| HTTP/1.1 and TLS 1.3 | 35.2 KiB | **4.8 KiB** | 4.8 KiB |
+| HTTP/2 and TLS 1.3 | 48.5 KiB | **5.9 KiB** | 7.5 KiB |
+
+**A worker keeps what it needs again soon.** Its buffers lie in stacks by size, 16 KiB to 4 MiB, the one used last on top: the next connection reads into
+lines that the caches still have, and with a thousand connections in use a small answer takes a fifth fewer CPU cycles than when each had buffers of its own.
+What nobody needed for a second goes back to the allocator, and its pages to the kernel, four megabytes a turn at the most: a server is as large as
+what it does now, not as its busiest moment was. A worker with nothing to do wakes a few times for that, and then no more.
+
+**HTTP/2's state is folded.** A connection without a stream needs little of its 21 KiB: its windows and counts, and the entries that HPACK's tables have. Once it was quiet for a
+second they are packed into one small block, and its next frame unpacks them: both together take half a microsecond. A worker keeps the states of the
+1,024 connections used last ready and no more, so 100,000 clients that come back at once after a restart need 21 MiB of each worker for it at the most, and not 1.3 GB.
+Clients cannot tell, but for one thing: a HEADERS frame on a stream that had ended before the pause is answered with PROTOCOL_ERROR, as on a stream that was never opened, and not with STREAM_CLOSED. It
+ends the connection either way.
+
+**Footgun:** an answer that its client does not read waits in a buffer as large as what is left of it. The kernel takes some megabytes; the rest is the worker's.
 
 ## Threads
 
@@ -76,6 +111,8 @@ measurements, and each function's own comment in `httpasm.h` carries them.
   matrix), for example.
 - **State that held secrets is wiped by a call:** `httpasm_tls13_wipe`, `httpasm_quic_wipe` and
   `httpasm_hpke_wipe` leave their objects closed and zeroed. A server and a client wipe each connection's
-  TLS or QUIC state before they free its memory, and a QUIC client wipes the session it resumed from.
+  TLS or QUIC state before they free its memory, a server the memory of a handshake before the next connection
+  borrows it, and a QUIC client wipes the session it resumed from. What a connection read or wrote in the clear - a
+  request, its credentials, an answer - stays in its worker's buffer until something is written over it, as in memory that was freed.
 - `tests/native/stack` also checks that no octet of a key is left on the stack after its use (see
   [Memory safety](../proof/memory.md)).

@@ -267,7 +267,7 @@ ha_conn_expire:
     jne     .transfer                       ; output waiting: its pace decides
     mov     rax, [rbx + conn.h2]
     test    rax, rax
-    jz      .http1
+    jz      .http1                          ; (or a folded state: no stream, and conn.state says between requests)
     cmp     dword [rax + h2.stream_count], 0
     jne     .transfer
     jmp     .ask                            ; HTTP/2 with no active stream: idle, but for what is on its way
@@ -438,7 +438,7 @@ ha_conn_close:
     ; timeout, a stop, the end of a stop's grace, the peer's own end. A connection error
     ; wrote and flushed its GOAWAY already, and then this sends nothing.
     mov     rdi, rbx
-    call    ha_h2_goodbye                   ; nothing for HTTP/1.1 (conn.h2 = 0)
+    call    ha_h2_goodbye                   ; nothing for HTTP/1.1
     mov     rdi, rbx
     call    ha_tls_goodbye                  ; HTTPS: sealed, with a close_notify; nothing without TLS
     ; epoll: the registration first, by hand (the header says why); every connection that
@@ -467,8 +467,9 @@ ha_conn_close:
     mov     rdi, rbx
     call    ha_uring_pending
 .no_ring:
-    cmp     qword [rbx + conn.h2], 0
-    je      .state_freed
+    mov     rax, [rbx + conn.h2]
+    or      rax, [rbx + conn.h2_folded]
+    jz      .state_freed
     mov     rdi, rbx                        ; HTTP/2: its streams go; deferred ones are detached
     call    ha_h2_free                      ; and wait for their answers
 .state_freed:

@@ -14,7 +14,8 @@ connection's state and spans in memory the caller gives, randomness and the cloc
 So the same engine runs:
 
 - **in the server's workers,** between each HTTPS connection's socket and its HTTP layer, on both I/O
-  backends (each connection holds its configuration's memory and about 34 KiB of records besides);
+  backends (a connection borrows the configuration's memory for its handshake and is left with 256 octets of it: see
+  [A server's buffers](../memory-and-threads.md#a-servers-buffers));
 - **in the client** (`httpasm_client_connect_tls`, HTTP/1.1 over TLS);
 - **inside QUIC,** in its QUIC mode, which hands the handshake over by encryption level instead of records
   (see [QUIC's mode](quic-mode.md));

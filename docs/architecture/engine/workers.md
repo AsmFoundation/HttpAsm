@@ -26,10 +26,14 @@ waits without a timeout at all. Nothing ticks. A turn:
 3. **QUIC's input:** datagrams other workers handed over, the timers that came due.
 4. **Ring delivery,** when the server uses it: the turn's requests published together.
 5. **Answers posted from other threads:** the worker takes its lock-free stack whole and appends each answer
-   to its connection; requests pipelined behind them are parsed and go in this turn too.
+   to its connection; requests pipelined behind them are parsed and go in this turn too. A connection's answers leave together, 64 KiB
+   of them at a time: over HTTP/2, where many streams are answered at once, one send for all of them costs a sixth of the CPU that one for each did
+   (32 in flight, 2026-12-27).
 6. **QUIC's output:** every connection with something to send, the turn's answers included, then one
    `sendmmsg` per family.
-7. **Deadlines:** each TCP connection whose window ended is judged (see [Timers and timeouts](timers.md)).
+7. **Memory:** once a second, while there is any, buffers that no connection needed since go back to the allocator, and HTTP/2 connections that were quiet since are
+   folded (see [A server's buffers](../memory-and-threads.md#a-servers-buffers)): a bounded number of each a turn.
+8. **Deadlines:** each TCP connection whose window ended is judged (see [Timers and timeouts](timers.md)).
 
 ## Handlers and rings
 
@@ -66,8 +70,9 @@ then waits for the next start or for `httpasm_server_destroy`, which frees it.
 - The listeners stop at once: each is shut before it is closed, so that a copy of its descriptor in a
   forked child cannot keep it listening. Connections to the port are refused from then on, or taken by a
   restart's listeners alone.
-- Connections between requests close; exchanges in flight - deferred ones too, even when their client is
-  gone - may finish for 5 seconds; then whatever remains closes.
+- Connections between requests close, over TLS with a close_notify; exchanges in flight - deferred ones too, even when their client is
+  gone - may finish for 5 seconds; then whatever remains closes. HTTP/2's hear of it first: a GOAWAY and a PING, and the connection closes once the PING came
+  back, so that no request on its way is lost.
 - QUIC connections close once their exchanges are answered or the grace ends; an HTTP/3 one after its
   GOAWAY is acknowledged.
 - The UDP sockets stay open until their worker exits, and then leave the port's SO_REUSEPORT group before

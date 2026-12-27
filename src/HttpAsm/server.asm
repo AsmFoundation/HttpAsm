@@ -2758,8 +2758,7 @@ close_idle:
     jnz     .skip                           ; output waits: the socket's (epoll) or the ring's
     cmp     dword [r13 + conn.deferred], 0
     jne     .skip                           ; HTTP/2: a stream's answer is still to come
-    mov     rax, [r13 + conn.h2]
-    test    rax, rax
+    H2_STATE_KEPT rax, r13                  ; (a folded one is told of the stop as every other: a request may be on its way to it)
     jz      .idle
     cmp     dword [rax + h2.stream_count], 0
     jne     .skip                           ; HTTP/2: requests in progress
@@ -2777,7 +2776,7 @@ close_idle:
     ; Kept open for its requests: an HTTP/2 client is told the stop has begun (once; the
     ; notice may close the connection when its flush fails, which r14 already stepped past).
     mov     rdi, r13
-    call    ha_h2_notice                    ; nothing for HTTP/1.1 (conn.h2 = 0)
+    call    ha_h2_notice                    ; nothing for HTTP/1.1
 .advance:
     mov     r13, r14
     jmp     .next
@@ -2910,6 +2909,18 @@ worker_main:
     jae     .buffers_looked                 ; (unsigned: none, -1, is later than any)
     mov     rdx, rax
 .buffers_looked:
+    ; The next look at the HTTP/2 connections that may be folded (ha_h2_look), while there are any.
+    mov     rax, [rbx + worker.h2_due]
+    test    rax, rax
+    jz      .states_looked
+    sub     rax, [rbx + worker.now_ms]
+    jns     .fold_left
+    xor     eax, eax
+.fold_left:
+    cmp     rax, rdx
+    jae     .states_looked
+    mov     rdx, rax
+.states_looked:
     ; (M4 step 6b) Resting UDP sockets' return (ha_udp_rest), as a resting listener's.
     mov     rax, [rbx + worker.quic]
     test    rax, rax
@@ -3373,6 +3384,20 @@ worker_main:
     mov     rdi, rbx
     call    ha_buffers_trim
 .buffers_kept:
+    ; HTTP/2 connections that were quiet for a while give up the room for their streams and tables (fold.asm).
+    mov     rax, [rbx + worker.h2_due]
+    test    rax, rax
+    jz      .states_kept
+    cmp     rax, [rbx + worker.now_ms]
+    ja      .states_kept
+    mov     rdi, rbx
+    call    ha_h2_look
+.states_kept:
+    cmp     dword [rbx + worker.h2_resting_count], HA_H2_HOT
+    jbe     .states_few
+    mov     rdi, rbx
+    call    ha_h2_crowded
+.states_few:
     ; A resting listener (pause_accept) whose pause is over is watched again; its backlog is
     ; reported by the next wait.
     mov     rax, [rbx + worker.accept_resume]

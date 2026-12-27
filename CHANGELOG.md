@@ -10,6 +10,40 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Security: a server could send the rest of an HTTPS answer unencrypted as it closed the connection (2026-12-27)
+
+A server that ends an HTTP/2 connection says GOAWAY first, and sends with it what waits in the connection's output. Over TLS that output is plaintext which waits to be encrypted, and it left as it was. A client that was still reading an answer when a stop's grace of five seconds ended, or its
+window, got what was left of the answer in the clear, as much as the socket had room for: in a test 913,250 octets of a download of 64 MiB on epoll, 337,112 on io_uring. An idle client got a GOAWAY of 17 octets that way, at which its TLS failed. It was so since the server has HTTPS (2026-12-01),
+on both backends; HTTP/1.1 and HTTP/3 never sent plaintext. Whoever runs a build from before this should stop its servers only once their HTTPS/2 clients are done, or update.
+
+What is left goes out as records now, as far as one send takes it, with a `close_notify` behind it. Where an answer is cut there is none, so that its client can tell. HTTP/1.1's connections get it as well when the server ends them, an idle one or at a stop: they had ended with a bare FIN, against RFC 9846 6.1. Not
+released yet.
+
+### Changed: an idle connection costs a server next to nothing (2026-12-27)
+
+A connection had buffers of its own from its accept to its close, HTTP/2's streams and HPACK tables, and over TLS its handshake's memory; what had grown for one large message stayed. A worker owns all of that now and lends it for as long as something is in it. With 5,000 idle connections on one worker, in the
+server's resident memory for each:
+
+| | before | now |
+|---|---:|---:|
+| HTTP/1.1 | 12.7 KiB | 0.4 KiB |
+| HTTP/2 | 25.8 KiB | 1.6 KiB |
+| HTTP/1.1 and TLS 1.3 | 35.2 KiB | 4.8 KiB |
+| HTTP/2 and TLS 1.3 | 48.5 KiB | 5.9 KiB |
+
+- **A connection that once carried a large message** is as small as any other afterwards: one of 1 MiB had left it with 1 MiB until it closed. What no connection needed for a second goes back to the allocator and its pages to the kernel, so a server is as large as what it does, not as its busiest moment was.
+- **It costs no speed.** With few connections a request takes the CPU that it took, with a thousand 21% less over HTTP/1.1 and 10% less over HTTP/2, with five thousand taking turns over HTTP/2 21% less: the buffers in use are few, and in the caches.
+- **What a client can notice:** a HEADERS frame on a stream that had ended before its connection was quiet for a second or more is answered with a connection error `PROTOCOL_ERROR` and no longer `STREAM_CLOSED`.
+- **What does not change:** a TLS connection whose client gave a certificate, or which speaks TLS 1.2, keeps its configuration's memory. QUIC's connections and the clients' keep theirs.
+
+Not released yet.
+
+### Changed: answers that other threads give leave together (2026-12-27)
+
+An answer given from another thread than the worker's was sent as soon as the worker had taken it: over HTTP/2, where dozens of a connection's streams are answered at once, a system call and a packet for each. The worker takes all that are there now and sends a connection's in one go, 64 KiB of them at a time. Small
+answers over HTTP/2, 32 in flight and each given by another thread, take 5.8 times less CPU (8,500 cycles instead of 49,300), and one core gives 3.7 times as many. It is so for whoever defers an exchange, and for the rings, on which ASP.NET Core runs. HTTP/1.1, which has one answer at a time under way on a
+connection, is as it was. Not released yet.
+
 ### Fixed: inside a gVisor sandbox an HTTP/3 server answered nobody (2026-12-27)
 
 The server sends several datagrams in one call where the kernel can cut them (`UDP_SEGMENT`). gVisor, the sandbox in which some platforms run containers, refuses such a call with `EINVAL`. The server knew `EIO` alone for a refusal of that kind and dropped those datagrams each time, so its
