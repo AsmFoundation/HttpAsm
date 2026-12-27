@@ -571,7 +571,7 @@ public sealed class H3ClientRulesTests
 
     /// <summary>
     /// The connection's end mid-request: the server's close instead of an answer (its code), and the idle timeout of a
-    /// server that never answers (its max_idle_timeout 300 ms: -ETIMEDOUT from the connection's end, not from a wait's
+    /// server that never answers (its max_idle_timeout 1.5 s: -ETIMEDOUT from the connection's end, not from a wait's
     /// bound - so the client is closed after it, -ENOTCONN). (M4 step 12a) A connection that ends without a GOAWAY leaves
     /// its requests as ones that may have been processed (RFC 9114 5.4-2): the close's code, never -EAGAIN's safe to retry.
     /// </summary>
@@ -581,15 +581,28 @@ public sealed class H3ClientRulesTests
     {
         Platform.RequireLinuxX64();
         using HttpsClientConfig config = H3ClientTests.ClientConfig();
-        using (var closing = new H3ScriptServer((s, r) => s.Connection.Close(H3Codes.NoError, application: true), settings: []))
-        using (AsmClient client = H3ClientTests.Connect(closing.Port, config))
+        using (var closing = new H3ScriptServer((s, r) =>
         {
-            Assert.Equal(CodeError.Ended(H3Codes.NoError), client.Send("GET", "/").Result);
+            s.Connection.Close(H3Codes.NoError, application: true);
+            Pause.AtLeast(200);
+        }, settings: []))
+        {
+            // The server is held up behind its close for longer than three of its probe timeouts, some 80 ms, by which its closing period was over before its next call, and it hears nothing of its client meanwhile: what it sent behind the
+            // handshake is lost, so there is nothing to acknowledge, and its first word was slow, so the client's own probe timeout is long. (Until 2026-12-27 the close never left then, and the client waited out its ten seconds: -110.)
+            int sent = 0;
+            closing.LoseSent = _ =>
+            {
+                Pause.AtLeast(sent++ == 0 ? 100 : 0);
+                return closing.Connection.State == QuicApi.StateConnected;
+            };
+            using AsmClient client = H3ClientTests.Connect(closing.Port, config);
+            int ended = client.Send("GET", "/").Result;
+            Assert.True(ended == CodeError.Ended(H3Codes.NoError), $"it ended with {ended}: {closing.Describe()}");
             Assert.Equal(Enotconn, client.Send("GET", "/").Result);
         }
 
         QuicParams brief = QuicSide.DefaultParams();
-        brief.MaxIdleTimeout = 300;
+        brief.MaxIdleTimeout = 1_500;                                   // (the handshake has to be done within it, on a busy machine too)
         using var silent = new H3ScriptServer((s, r) => { }, settings: [], parameters: brief);
         using AsmClient quiet = H3ClientTests.Connect(silent.Port, config);
         Assert.Equal(-110, quiet.Send("GET", "/").Result);              // the idle timeout: the connection's end

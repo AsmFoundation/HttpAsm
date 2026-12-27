@@ -2066,6 +2066,26 @@ ha_quic_close_deadline:
 .end:
 
 ; -----------------------------------------------------------------------------
+; ha_quic_close_dated - a closing connection's first httpasm_quic_send or _expire (.now set): the period
+; of an httpasm_quic_close, which has no clock, is counted from here (QF_CLOSE_UNDATED), once. The last
+; call before a close may lie far behind it - a quiet connection's - and three PTOs from that one were over
+; already: the closing state ended as it began, against RFC 9000 10.2-5, and where a timer's run came
+; before the send, with its CONNECTION_CLOSE never sent, so that the peer heard nothing until its own
+; timeouts. (httpasm_quic_receive leaves it to them: one of the two follows it, the deadline being past.)
+;   In: rbx the connection, closing or draining. Clobbers rax, rcx.
+; -----------------------------------------------------------------------------
+global ha_quic_close_dated:function hidden (ha_quic_close_dated.end - ha_quic_close_dated)
+align 16
+ha_quic_close_dated:
+    test    dword [rbx + ha_quic_conn.flags], QF_CLOSE_UNDATED
+    jz      .dated
+    and     dword [rbx + ha_quic_conn.flags], ~QF_CLOSE_UNDATED
+    jmp     ha_quic_close_deadline
+.dated:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_quic_drain - the peer ended the connection (its CONNECTION_CLOSE, or a stateless reset):
 ; DRAINING (RFC 9000 10.2.2: nothing more is sent), the CLOSED event with its error, frame type,
 ; flags and reason - or, in a server's first datagram (httpasm_quic_accept has no events array) or in a call
@@ -2625,7 +2645,9 @@ httpasm_quic_close:
     mov     rdi, [rbx + ha_quic_conn.reason]
     mov     rcx, r8
     rep     movsb
-    or      dword [rbx + ha_quic_conn.flags], QF_CLOSE_OWED
+    ; Its end, from the last call's time: past already on a quiet connection, so httpasm_quic_deadline has
+    ; its caller call at once, and the next send or timer's run counts it from there.
+    or      dword [rbx + ha_quic_conn.flags], QF_CLOSE_OWED | QF_CLOSE_UNDATED
     call    ha_quic_close_deadline
     xor     eax, eax
     pop     rbx
@@ -2789,6 +2811,7 @@ httpasm_quic_expire:
     call    ha_quic_reclaim                 ; (4b) the blocks the last call's events pointed into
     cmp     dword [rbx + ha_quic_conn.state], QC_CLOSING
     jb      .ack
+    call    ha_quic_close_dated             ; (rax, rcx: a close since the last call begins its period now)
     cmp     rsi, [rbx + ha_quic_conn.close_deadline]
     jb      .count
     mov     dword [rbx + ha_quic_conn.state], QC_CLOSED

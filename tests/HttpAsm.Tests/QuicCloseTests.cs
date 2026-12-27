@@ -342,6 +342,66 @@ public sealed unsafe class QuicCloseTests
     }
 
     /// <summary>
+    /// (M5's client, C5) The closing period of a connection that was quiet before its close: httpasm_quic_close brings no time, and the last call that did is five
+    /// seconds back, far more than three PTOs. The period begins with the first send or timer's run after it, whichever that is and whatever came before
+    /// it, and is kept whole from there (RFC 9000 10.2-5). Until then the deadline is a past one, which has a loop call at once; and the timer's run that
+    /// this brings leaves the CONNECTION_CLOSE owed. (Until 2026-12-27 the period was counted from the last call. The timer's run, where it came first, ended the
+    /// connection there, its close never sent, and the client heard nothing until its own timeouts: H3ClientRulesTests.ReportsTheConnectionsEnd
+    /// failed that way now and then on a busy machine, and holds its server up right behind the close since.)
+    /// </summary>
+    /// <param name="first">The first call after the close.</param>
+    [Theory]
+    [InlineData("send")]
+    [InlineData("expire")]
+    [InlineData("receive")]
+    [Requirement("RFC9000-10.2-5", "RFC9000-10.2-6#2")]
+    public void CountsTheClosingPeriodFromTheClose(string first)
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using QuicSide server = QuicPaths.Side(world, true);
+        using QuicSide client = QuicPaths.Side(world, false);
+        using QuicLink link = QuicPaths.Connected(client, server);
+        QuicEndpoint c = link.Client, s = link.Server!;
+        link.Now += 5_000_000;
+        Assert.Equal(0, s.Close(0x99, true));
+        Assert.True(s.Deadline() < link.Now, $"{s.Deadline()} at {link.Now}");
+        if (first == "expire")
+        {
+            Assert.Empty(s.Expire(link.Now));
+        }
+        else if (first == "receive")
+        {
+            Assert.Equal(0, c.Ping());                                  // what the client sent before it heard of the close
+            foreach ((byte[] d, QuicPath p) in c.SendAll(link.Now))
+            {
+                link.Cross(true, d, p);
+            }
+
+            link.Now += link.Delay;                                     // (they were on their way for as long)
+        }
+
+        Assert.Equal(QuicApi.StateClosing, s.State);
+        int mark = link.Wire.Count;
+        foreach ((byte[] d, QuicPath p) in s.SendAll(link.Now))
+        {
+            link.Cross(false, d, p);
+        }
+
+        (int type, QuicModel.Frame close) = Assert.Single(Closes(link, fromClient: false, mark));
+        Assert.Equal((3, 0x1dUL, 0x99UL), (type, close.Type, close.V1));
+        Assert.Equal(QuicApi.StateDraining, c.State);
+
+        // Three PTOs from here: each the smoothed round trip, 1 ms at least for its variation, and the client's max_ack_delay, 25 ms.
+        ulong end = s.Deadline();
+        Assert.Equal(link.Now + 3 * (QuicPaths.SmoothedRtt(s) + Math.Max(4 * QuicPaths.RttVar(s), 1000) + 25_000), end);
+        s.Expire(end - 1);
+        Assert.Equal(QuicApi.StateClosing, s.State);
+        s.Expire(end);
+        Assert.Equal(QuicApi.StateClosed, s.State);
+    }
+
+    /// <summary>
     /// A fatal error is told in a CONNECTION_CLOSE (RFC 9000 10.3-2: never by going silent or by a stateless reset while
     /// a frame can carry it): a packet whose frame type is unknown (0x21: FRAME_ENCODING_ERROR, 12.4-16) makes the server
     /// send CONNECTION_CLOSE in a 1-RTT packet with that error and that frame type, which the client takes and drains.

@@ -12,7 +12,9 @@ and a reason of up to 512 octets, cut before a UTF-8 character it would split. B
 confirmed the close goes in every packet type the connection can send, an application's turned into
 APPLICATION_ERROR without its reason in Initial and Handshake packets (RFC 9000 10.2.3), so no application
 detail leaks before the peer is authenticated. While closing, each packet that comes gets the close again, and
-then the connection is closed.
+then the connection is closed: three probe timeouts on, counted from the first `httpasm_quic_send` or
+`httpasm_quic_expire` after the close (which brings no time itself), however long the connection was quiet
+before it.
 
 ## The idle timeout
 

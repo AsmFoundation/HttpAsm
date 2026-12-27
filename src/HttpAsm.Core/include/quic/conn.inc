@@ -71,6 +71,9 @@ QF_BLOCKED_TOLD     equ 0x04000000  ; (M4 step 12a) a DATA_BLOCKED or STREAM_DAT
                                     ; again where it still waits (RFC 9000 4.1-10#2: quic_conn.asm's
                                     ; ha_quic_blocked_at, quic_flow.asm's ha_quic_blocked_again, which clears
                                     ; it once nothing waits at a limit it told)
+QF_CLOSE_UNDATED    equ 0x08000000  ; httpasm_quic_close closed, which has no clock: .close_deadline is counted
+                                    ; from the last call's time until the next send or timer's run counts it
+                                    ; anew (quic_conn.asm's ha_quic_close_dated)
 
 ; Packet number spaces (.spaces[]): Initial, Handshake, Application (0-RTT and 1-RTT share it).
 QS_INITIAL          equ 0

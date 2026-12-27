@@ -128,6 +128,7 @@ extern ha_quic_pmtu_due
 extern ha_quic_pmtu_sent
 extern ha_quic_ku_limit
 extern ha_quic_numbers_spent             ; (M4 step 12a) quic_conn.asm: a space at 2^62 - 1
+extern ha_quic_close_dated
 extern ha_quic_loss_timer
 extern ha_quic_held_timer
 extern ha_quic_cc_gate
@@ -253,8 +254,9 @@ httpasm_quic_send:
     movzx   eax, byte [rbx + ha_quic_conn.active]
     mov     [rsp + 8], rax
     mov     qword [rsp], HTTPASM_QUIC_MIN_DATAGRAM
-    cmp     dword [rbx + ha_quic_conn.state], QC_DRAINING
-    je      .told                           ; draining: nothing is sent (10.2.2)
+    cmp     dword [rbx + ha_quic_conn.state], QC_CLOSING
+    jae     .ending
+.live:
     ; A datagram needs HTTPASM_QUIC_MIN_DATAGRAM octets of the caller's room even when a limit gives
     ; it fewer: nothing writes past the room it is given, and that room never passes the caller's.
     cmp     r13, HTTPASM_QUIC_MIN_DATAGRAM
@@ -497,6 +499,10 @@ httpasm_quic_send:
     pop     r12
     pop     rbx
     ret
+.ending:
+    ja      .told                           ; draining: nothing is sent (10.2.2)
+    call    ha_quic_close_dated             ; (rax, rcx: a close since the last call begins its period now)
+    jmp     .live
 .end:
 
 ; -----------------------------------------------------------------------------

@@ -390,6 +390,7 @@ public sealed unsafe class QuicConnPathTests
         link.Client.Expire(deadline);
         Assert.Single(link.Client.Send(deadline));
         Assert.Equal(0, link.Client.Close(5, false));
+        link.Client.Expire(deadline);                                   // (the close has no clock: its period begins with the first call that brings one)
         ulong end = link.Client.Deadline();
         Assert.True(end > deadline);
         // three PTOs: smoothed + max(4 rttvar, 1 ms) + max_ack_delay (25 ms); the fast path's rttvar is far under 1 ms

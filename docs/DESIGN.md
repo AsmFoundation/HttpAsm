@@ -14573,4 +14573,13 @@ hosting's clean-up: a client that sent its next request as soon as it had its an
 exception, ours the refusal, three times in a row. The content is asked once more behind a refusal, and has to write as many octets again as it had; one that "did not write more" counted as one that can be read once. But a content that fails by itself comes exactly as far each time, and where the refusal arrived between its last
 write and its exception, nobody had seen that exception the first time. As far as before is not short of it now, unless there was nothing to write at all. `HttpClientRefusedContentTests.TellsAContentsOwnFailureBehindARefusal` holds both handlers to it.
 
+*A close has no clock* (2026-12-27). One failure of those runs had no cause at first: a client heard "timed out" where its scripted server had closed the connection (`H3ClientRulesTests.ReportsTheConnectionsEnd`, once in 36 runs on a busy lab, and once in a whole run two days before). That exchange alone, 385,585 times
+beside busy loops, showed nothing. The code did. `httpasm_quic_close` takes no time, so the end of its closing period, three probe timeouts on (some 80 ms on the loopback device), was counted from the last call that had brought one. A program that closed a connection which had been quiet for longer had no closing period at all, where RFC
+9000 10.2 asks for three: its CONNECTION_CLOSE left with the next send, and what came behind it met nobody. A loop that runs its timers before it sends lost the close itself, for that run found the period over and ended the connection, and its peer heard nothing until its own timeouts. The library's clients send behind each close at
+once. Its server runs a turn's timers before the turn's sends, so there a connection that a late answer closes could have lost its close too, had a timer of its own been due in that very turn.
+
+The period begins with the first `httpasm_quic_send` or `httpasm_quic_expire` behind the close now. `QuicCloseTests.CountsTheClosingPeriodFromTheClose` holds both to it, and a datagram that comes first. That this had been the cause took three tries to show. A server held up behind its close for 200 ms was not enough: its client
+owes an acknowledgment, or sends its probe, and either wakes the server's loop in time. It takes a client that has nothing to say meanwhile, so the HTTP/3 test loses what its server sent behind the handshake, and makes its first word slow. The core of before fails that each time, with the words of that day. Lesson: a cause that
+was found by reading is a guess until it has been made to happen.
+
 *Left, for C6 and on the owner's word:* what the records above name under "Left"; the questions for the owner are written down as pages. Next: C6, parity.

@@ -711,9 +711,11 @@ int64_t httpasm_quic_expire(httpasm_quic_connection *c, uint64_t now, httpasm_qu
  * cut before the UTF-8 character the cut would split): its CONNECTION_CLOSE goes out with the
  * next httpasm_quic_send - before the handshake is confirmed in every packet type it can send, an
  * application's turned into APPLICATION_ERROR without its reason in Initial and Handshake packets
- * (RFC 9000 10.2.3) - and again for each packet that comes while it closes, then it closes. A
- * reason that does not fit a packet's room is left out of it. Returns 0, or -1 when already
- * closing or closed, or for an error of 2^62 or more (no variable-length integer holds it). */
+ * (RFC 9000 10.2.3) - and again for each packet that comes while it closes, then it closes: three
+ * probe timeouts on (10.2), counted from the next httpasm_quic_send or httpasm_quic_expire, for this
+ * call brings no time. A reason that does not fit a packet's room is left out of it. Returns 0, or -1
+ * when already closing or closed, or for an error of 2^62 or more (no variable-length integer holds
+ * it). */
 int httpasm_quic_close(httpasm_quic_connection *c, uint64_t error, int application,
                        const uint8_t *reason, size_t length);
 ```
