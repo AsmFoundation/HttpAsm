@@ -301,6 +301,46 @@ public sealed class AspNetCoreServerTests
     }
 
     /// <summary>
+    /// A request counts against the limit until it is answered, not until everything is over that comes behind its
+    /// answer: a client that has its answer is let in with its next request at a limit of one, though the first one's
+    /// OnCompleted callback still runs.
+    /// </summary>
+    /// <param name="model">The model: "inlined", "ring" or "ringpool".</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("inlined")]
+    [InlineData("ring")]
+    [InlineData("ringpool")]
+    public async Task CountsARequestOutWithItsAnswer(string model)
+    {
+        Platform.RequireLinuxX64();
+        using var over = new ManualResetEventSlim();
+        int requests = 0;
+        await using var host = await AppHost.StartAsync(model, app => app.MapGet("/", async (HttpContext context) =>
+        {
+            await Task.Yield();                 // (it ends on the thread pool then: what waits below holds no worker and no taker)
+            if (Interlocked.Increment(ref requests) == 1)
+            {
+                context.Response.OnCompleted(() =>
+                {
+                    over.Wait(TimeSpan.FromSeconds(60), Ct);
+                    return Task.CompletedTask;
+                });
+            }
+            return "served";
+        }), options => options.Admission.MaxRequestsInFlight = 1);
+        try
+        {
+            for (int i = 0; i < 3; i++)
+                Assert.Equal("served", await host.Client.GetStringAsync("/", Ct).WaitAsync(TimeSpan.FromSeconds(20), Ct));
+        }
+        finally
+        {
+            over.Set();                         // (the server waits for the end of every request before it frees itself)
+        }
+    }
+
+    /// <summary>
     /// SinglethreadDecoupled's full ring is refused by the worker itself, before .NET sees the request: a
     /// request that blocks holds the one taker and the ring's 16 slots fill behind it; then an HTTP/2
     /// stream is reset with REFUSED_STREAM (the client may retry it), and an HTTP/1.1 request gets the

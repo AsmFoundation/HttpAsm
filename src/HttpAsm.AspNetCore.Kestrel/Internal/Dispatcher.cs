@@ -32,7 +32,7 @@ internal abstract unsafe class Dispatcher
     /// <param name="exchange">The exchange the handler was given.</param>
     public abstract void OnRequest(nint exchange);
 
-    /// <summary>Requests received and not yet answered (counted always: the server waits on it before freeing).</summary>
+    /// <summary>Requests received whose end is not over (counted always: the server waits on it before freeing).</summary>
     public abstract int InFlight { get; }
 
     /// <summary>How the library must hand requests to this dispatcher, from the execution model.</summary>
@@ -79,8 +79,12 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     private readonly DefaultObjectPool<RequestContext<TContext>> _pool;
     /// <summary>The admission limit, or int.MaxValue for none.</summary>
     private readonly int _limit;
-    /// <summary>Requests received and not yet answered.</summary>
+    /// <summary>Requests received whose end is not over: each may still give the library its answer, which is why the server waits
+    /// for them before it frees what the library has (<see cref="HttpAsmServer.Dispose"/>).</summary>
     private int _inFlight;
+    /// <summary>Requests received and not yet answered: what the limit is about. Counted only where there is one, for
+    /// every request of every worker would write here.</summary>
+    private int _unanswered;
     /// <summary>How the library hands requests over: Handler for Inlined, Ring for SinglethreadDecoupled.</summary>
     private readonly NativeDelivery _delivery;
     /// <summary>Ring delivery: whether a taker runs each request itself (the default) or queues it to the
@@ -205,9 +209,8 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     /// await; false queues it to the thread pool (<see cref="HttpAsmServerOptions.OffloadToThreadPool"/>).</param>
     private void Admit(nint exchange, bool runHere)
     {
-        if (Interlocked.Increment(ref _inFlight) > _limit)
+        if (!TryCountIn())
         {
-            Interlocked.Decrement(ref _inFlight);
             RespondRefusal(exchange);
             return;
         }
@@ -223,10 +226,9 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     public override void OnRequest(nint exchange)
     {
         InlineState.EnterWorker();
-        if (Interlocked.Increment(ref _inFlight) > _limit)
+        if (!TryCountIn())
         {
             // Over the limit: answered here, inline, before .NET does anything for the request.
-            Interlocked.Decrement(ref _inFlight);
             RespondRefusal(exchange);
             return;
         }
@@ -248,7 +250,32 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     internal void RespondRefusal(nint exchange) =>
         Native.ExchangeRefuse(exchange, (ushort)RefusalStatus, RefusalRetryAfterSeconds);
 
-    /// <summary>A request was answered: counted out, its context back in the pool.</summary>
+    /// <summary>Counts a request in, against the limit where there is one.</summary>
+    /// <returns>False: it is one more than the limit has room for, and was not counted.</returns>
+    private bool TryCountIn()
+    {
+        if (_limit != int.MaxValue && Interlocked.Increment(ref _unanswered) > _limit)
+        {
+            Interlocked.Decrement(ref _unanswered);
+            return false;
+        }
+        Interlocked.Increment(ref _inFlight);
+        return true;
+    }
+
+    /// <summary>
+    /// A request's answer is about to leave: from here on it counts against the limit no more. Called before the library has the
+    /// answer, never after: a client may send its next request the moment the answer comes, and at the limit
+    /// that one would be refused for the sake of one that is answered. (Until 2026-12-27 it was, now and then on a busy
+    /// machine: a request was counted out with its context.)
+    /// </summary>
+    internal void Answering()
+    {
+        if (_limit != int.MaxValue)
+            Interlocked.Decrement(ref _unanswered);
+    }
+
+    /// <summary>A request's end is over: its context goes back to the pool.</summary>
     /// <param name="context">The context, done with.</param>
     internal void Release(RequestContext<TContext> context)
     {

@@ -205,6 +205,7 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
             error ??= e;
             ClearForError();
         }
+        _dispatcher.Answering();
         Respond();
         try
         {
