@@ -7,8 +7,8 @@ using HandlersPiece = HttpAsm.Net.Http.Internal.UploadPiece;
 namespace HttpAsm.Tests;
 
 /// <summary>
-/// (M5's client, C4h) What <see cref="HttpAsmHandler"/> gives back, measured as the C library's heap in use (glibc's mallinfo2: <see cref="Native.HeapInUse"/>). In the
-/// serial collection, for that measure is the whole process's (<see cref="UpstreamH3MemoryTests"/> says what became of a test beside others).
+/// (M5's client, C4h) What <see cref="HttpAsmHandler"/> gives back, counted at the library's own calls and the handler's (<see cref="OwnHeap"/>). In the serial collection, for that
+/// count is the whole process's (<see cref="UpstreamH3MemoryTests"/> says what became of a test beside others).
 /// </summary>
 [Collection(nameof(SerialCollection))]
 public sealed class HttpClientMemoryTests
@@ -51,7 +51,7 @@ public sealed class HttpClientMemoryTests
             }
         }
 
-        await HeapRounds.AssertNoGrowthAsync(100_000, Round);
+        await HeapRounds.AssertNoGrowthAsync(1_000, Round);         // (malloc's smallest block has 24 octets: one of each request would be 3,600)
     }
 
     /// <summary>

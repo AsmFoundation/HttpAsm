@@ -529,9 +529,8 @@ public sealed class HttpClientForgettingTests
     }
 
     /// <summary>
-    /// A place that was forgotten costs nothing, in the C library's memory and in .NET's: what each of many left behind is a small part of the 500 octets and more that one of them takes as long as it is known. Judged by the middle one of all the differences between a round and the one before,
-    /// for what leaks is in each of them. What else moves the two heaps is in a few: .NET's shared pool takes an array of 64 KiB and keeps it, and the C library's falls by a hundred thousand octets or by millions at once. Eighteen cases of 44 rounds on a busy machine had 40 octets a place at
-    /// most in the C library's middle and 2 in .NET's. (Until 2026-12-27 the least of the last three rounds was held against the least of the first three: eight such arrays failed a run of CI's, and in four of ten looks one fall would have hidden 500 octets a place.)
+    /// A place that was forgotten costs nothing: each of many left nothing behind of the library's memory (<see cref="OwnHeap"/>), and of .NET's (<see cref="ManagedHeap"/>) a small part of the 500 octets and more that one of them takes as long as it is known. Judged by the middle one of all the
+    /// differences between a round and the one before, for what leaks is in each of them, and what else moves .NET's heap in a few. (Until 2026-12-27 the least of the last three rounds was held against the least of the first three, and the shared pool's arrays counted: eight of them failed a run of CI's.)
     /// </summary>
     /// <param name="way">The way.</param>
     /// <param name="engine">The engine.</param>
@@ -542,6 +541,7 @@ public sealed class HttpClientForgettingTests
     {
         Platform.RequireLinuxX64();
         int many = way is "directly" or "read by a proxy" ? 500 : 150;
+        using var heap = new OwnHeap();
         using var walk = new Walk(way, engine);
         var native = new List<long>();
         var managed = new List<long>();
@@ -565,16 +565,16 @@ public sealed class HttpClientForgettingTests
                 continue;
             }
 
-            native.Add((long)Native.HeapInUse());
-            managed.Add(GC.GetTotalMemory(true));
-            if (native.Count >= 8 && LeftOfEach(native) < 100 && LeftOfEach(managed) < 50)
+            native.Add(heap.InUse);
+            managed.Add(ManagedHeap.InUse());
+            if (native.Count >= 8 && LeftOfEach(native) < 10 && LeftOfEach(managed) < 50)
             {
                 return;
             }
         }
 
         double LeftOfEach(List<long> rounds) => rounds.Skip(1).Zip(rounds, (now, before) => now - before).Order().ElementAt((rounds.Count - 1) / 2) / (double)many;
-        Assert.Fail(string.Create(CultureInfo.InvariantCulture, $"left of each place: {LeftOfEach(native):0} octets of the C library's and {LeftOfEach(managed):0} of .NET's. In use behind each round of {many}: {string.Join(' ', native.Zip(managed, (c, net) => $"{c}+{net}"))}"));
+        Assert.Fail(string.Create(CultureInfo.InvariantCulture, $"left of each place: {LeftOfEach(native):0} octets of the library's and {LeftOfEach(managed):0} of .NET's. In use behind each round of {many}: {string.Join(' ', native.Zip(managed, (c, net) => $"{c}+{net}"))}"));
     }
 
     /// <summary>Nobody has to make a handler look: it does so by itself, as often as .NET's does, and begins again with the next place when it had nothing left to look at.</summary>

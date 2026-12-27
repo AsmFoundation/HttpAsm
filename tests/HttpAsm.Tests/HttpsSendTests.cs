@@ -1162,11 +1162,10 @@ public sealed class HttpsSendTests
 }
 
 /// <summary>
-/// (M5's client, C5) That a connection's buffer for whole records (src/HttpAsm/seal.asm) goes, measured as the C library's heap in use (<see cref="Native.HeapInUse"/>): the whole process's, so these run beside no other test.
+/// (M5's client, C5) That a connection's buffer for whole records (src/HttpAsm/seal.asm) goes, counted at the library's own calls (<see cref="OwnHeap"/>): the whole process's, so these run beside no other test.
 /// </summary>
 /// <remarks>
-/// .NET's runtime has its memory from the same heap and takes or gives back megabytes when it likes, its compiler above all, so one look proves nothing, and rounds judged by the middle one see only what comes and goes in each of them.
-/// Whether a connection that waits for its answer, or for its writer, still has its buffer is therefore asked in tests/native/faults.c (seal_gone), which follows each block.
+/// Whether a connection that waits for its answer, or for its writer, still has its buffer is asked in tests/native/faults.c (seal_gone), which follows each block.
 /// </remarks>
 [Collection(nameof(SerialCollection))]
 public sealed class HttpsSendMemoryTests
@@ -1187,6 +1186,7 @@ public sealed class HttpsSendMemoryTests
         Platform.RequireLinuxX64();
         const int connections = 40;
         CancellationToken ct = TestContext.Current.CancellationToken;
+        using var heap = new OwnHeap();
         byte[] content = UpstreamH2Tests.Pattern(Octets);
         ManualResetEventSlim[] go = [.. Enumerable.Range(0, Rounds + 1).Select(_ => new ManualResetEventSlim())];
         using var origin = new RawH2Origin((peer, _) =>
@@ -1219,7 +1219,7 @@ public sealed class HttpsSendMemoryTests
                     Assert.Equal("taken", call.BodyText);
                 }
 
-                long busy = (long)Native.HeapInUse();
+                long busy = heap.InUse;
                 each.Set();
                 foreach (H2Call call in waiting)
                 {
@@ -1228,7 +1228,7 @@ public sealed class HttpsSendMemoryTests
                 }
 
                 Pause.AtLeast(50);                                          // (the turn that told the last answer ends)
-                gone.Add((busy - (long)Native.HeapInUse()) / connections);
+                gone.Add((busy - heap.InUse) / connections);
             }
 
             Assert.True(gone.Skip(1).Order().ElementAt(Rounds / 2) > 50_000, $"a connection with nothing left to do let go of {string.Join(", ", gone)} octets");
@@ -1266,7 +1266,7 @@ public sealed class HttpsSendMemoryTests
         nint upstream = HttpsSendTests.Upstream(origin.Port, UpstreamAbi.MemberTls, config.Pointer);
         try
         {
-            HeapRounds.AssertNoGrowth(connections * 30_000, () =>
+            HeapRounds.AssertNoGrowth(connections * 20, () =>           // (malloc's smallest block has 24 octets)
             {
                 StreamCall[] calls = [.. Enumerable.Range(0, connections).Select(_ => engine.Post(upstream, "/", pull: true, body: content, lent: true))];
                 foreach (StreamCall call in calls)
