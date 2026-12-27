@@ -326,6 +326,9 @@ internal static unsafe class OwnSocket
     /// <summary>SIOCOUTQNSD of linux/sockios.h.</summary>
     private const nuint OutputNotSent = 0x894B;
 
+    /// <summary>SIOCOUTQ of linux/sockios.h.</summary>
+    private const nuint OutputNotAcknowledged = 0x5411;
+
     /// <summary>SIOCINQ of linux/sockios.h.</summary>
     private const nuint InputNotRead = 0x541B;
 
@@ -360,6 +363,13 @@ internal static unsafe class OwnSocket
     /// <exception cref="InvalidOperationException">The kernel does not say.</exception>
     public static int NotSent(int socket) =>
         Native.SocketQueue(socket, OutputNotSent, out int octets) == 0 ? octets : throw new InvalidOperationException("the kernel does not say what waits");
+
+    /// <summary>What of a socket's output its peer's kernel has not acknowledged, sent or not. Footgun: 0 says nothing of the peer's program, which may have read none of it.</summary>
+    /// <param name="socket">The descriptor.</param>
+    /// <returns>The octets.</returns>
+    /// <exception cref="InvalidOperationException">The kernel does not say.</exception>
+    public static int OnTheWay(int socket) =>
+        Native.SocketQueue(socket, OutputNotAcknowledged, out int octets) == 0 ? octets : throw new InvalidOperationException("the kernel does not say what is on its way");
 
     /// <summary>Whether a socket has octets that its peer's window has no room for: only what its own buffer has left goes in still. It takes 50 ms where there are any, for a look that falls into a write sees such octets too
     /// (<see cref="NotSent"/>): what waits for room is still there at the second look, as much as before.</summary>

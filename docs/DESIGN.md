@@ -14582,4 +14582,17 @@ The period begins with the first `httpasm_quic_send` or `httpasm_quic_expire` be
 owes an acknowledgment, or sends its probe, and either wakes the server's loop in time. It takes a client that has nothing to say meanwhile, so the HTTP/3 test loses what its server sent behind the handshake, and makes its first word slow. The core of before fails that each time, with the words of that day. Lesson: a cause that
 was found by reading is a guess until it has been made to happen.
 
+*What a kernel has, its program need not have read* (2026-12-27). One of 36 passes of the whole suite on CI's machines failed in a test of the connections that stay for a content (`UpstreamLingerTests`): the server answers first and reads on, and it met a reset in the middle of the rest. The test lets its server pause for
+300 ms before it reads, so that the connection is told to close before; there the close had come while the server was reading. Outside of a test that is the usual case. Tried on purpose - the server reads at once, and the end comes at a random moment of the next three milliseconds -, 13 of 600 contents lost their end.
+
+`uh2_parts` asked the kernel whether some of the content was on its way (`SIOCOUTQ`), and closed at once where nothing was. But what the server's kernel has acknowledged, its program need not have read. As much as its socket holds lay there unread, and the server's next word, a WINDOW_UPDATE say, met a closed socket, whose reset is the connection's
+end for that program. (RFC 9112 9.6 is content with the acknowledgment. The promise here is that the content arrives.) So the engine notes, as an answer ends, whether its request's content was on its way yet (`UH2F_READS_ON`). Such a server reads on behind its answer, and nothing but its close says that it has come to the end: the
+connection closes in stages, whatever the kernel says. The answer to a later request ends that, for a server reads a connection's frames in their order. And a worker that stops had gone at the first look that found nothing on the way, which may be a millisecond behind the last octet. It gives such a server a second now to read and to
+close.
+
+The note costs a system call for each content of 64 KiB and more. Shorter ones are with the server's kernel before their answer can be, and nobody asks. *Not covered:* a content that the server's kernel had whole by the time that the client reads the answer's end, for nothing tells it from one that was read. That moment is the client's. A server on the same machine reads on at
+memory speed, and where the client's worker waits for that server's own processor it asks right behind the last acknowledgment, mostly within 25 microseconds: 17 of 432 rounds beside two busy loops, none of 144 without them. The first form of the test met that, and its server lets the client have the answer first now. And over HTTP/3 the last
+acknowledgment still ends the wait: QUIC closes both sides at once, and a program that reads later than its own QUIC has to have read before the client goes. Shown by `UpstreamLingerTests.WaitsForAServerThatReadsWhatItsKernelHas`,
+whose server has the last of the content unread in its socket as the end comes, and `ClosesAtOnceBehindALaterAnswer`; the library of before fails the first in all of its eight rows, each time. 14 mutants, all caught, one of them by a longer pause of that server's.
+
 *Left, for C6 and on the owner's word:* what the records above name under "Left"; the questions for the owner are written down as pages. Next: C6, parity.

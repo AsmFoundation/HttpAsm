@@ -1980,7 +1980,8 @@ struc uh2
                                 ; HTTP/3 a count of the acknowledgments that came for contents behind their answers (uh3.lingering)
     .acks_from:         resq 1  ; (C5) where the first of the acknowledgments that .acks counts begins, in octets of output since then
     .acks:              resd 1  ; (C5) acknowledgments of the server's SETTINGS and PINGs written from there on (uh2_count_ack)
-    .acks_pad:          resd 1
+    .reads_id:          resd 1  ; (C5) with UH2F_READS_ON: the first stream whose HEADERS went behind the content that the server reads on. Its answer, or a later
+                                ; one's, says that the content was read
     .left_due:          resq 1  ; (C5) while it dials: when it is given up, the request that began it having left (uh2_left); 0: that one waits yet
     .lingered:          resq 1  ; (C5) with no stream open: .left and one more as its window began, where a content was on its way behind its answer
                                 ; then (uh2_lingers); 0: none was. Once it closes in stages (UH2F_PARTED): what was on its way at the last look that found it changed
@@ -2004,6 +2005,10 @@ UH2_LEFT_MS         equ 5000        ; (C5) a dial goes on this long without the 
 UH2_LINGER_LEAST    equ 5000        ; (C5) ms that a connection with no stream open waits at the least for the next octets of a content to leave that goes
                                     ; on behind its answer (uh2_lingers), however short the keep-alive: over HTTP/3 what was lost is sent again after a
                                     ; few round trips, and later each time (RFC 9002 6.2)
+UH2_PARTED_STOP     equ 1000        ; (C5) ms that a worker which stops gives a server that has all of a content, and our FIN behind it, to read it and to close: a slow
+                                    ; one is at the last 128 KiB of its socket for some tenths of a second. Every other connection has its whole window for that
+UH2_AT_ONCE         equ 65536       ; (C5) octets of a content that a server's kernel takes whether its program reads or not: a socket's first receive window. So
+                                    ; long a content has to be before anybody asks whether it is on its way as its answer ends, for the question is a system call
 UH2_PARTED_LOOK     equ 250         ; (C5) ms from one look after a connection that closes in stages to the next (ha_uh2_expire): nothing else says that
                                     ; the server's kernel has all of it
 UH2_PING_AHEAD      equ 65536       ; (C5) octets: so few that wait before our PING need no time beside its answer's (uh2_ping_send)
@@ -2053,6 +2058,8 @@ UH2F_LOWER          equ 8388608 ; (C5) its GOAWAY's code was HTTP_1_1_REQUIRED: 
                                 ; connection of HTTP/2 would hear the same: it ends -HTTPASM_ERROR_HTTP11_REQUIRED
 UH2F_PARTED         equ 16777216 ; (C5) it closes in stages (uh2_parts): our FIN went behind the last content, what comes is discarded, and it
                                 ; closes once its server has
+UH2F_READS_ON       equ 134217728 ; (C5) a content was on its way yet as its answer ended (uh2_content_wanted): the server reads on behind its answer, and no
+                                ; count of its kernel's says how far it is. So the connection closes in stages (uh2_parts), until a later request is answered
 UH2F_CONTENT        equ 67108864 ; (C5) a stream may be open whose content is not all sent: uh2_pump goes through them once a turn. Without it there is none, however
                                 ; many are open
 UH2F_GONE           equ 33554432 ; (C5) HTTP/3: the server is gone: its port refused what was sent, and again a probe later, and nothing was heard since

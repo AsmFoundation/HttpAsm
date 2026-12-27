@@ -183,6 +183,9 @@ bursts keeps as many as its largest burst had requests.
   What was sent for a request that was given up, or that failed, keeps nobody.
 - **An HTTP/2 connection closes in stages where the end of a content may be on its way.** Closed at once, the kernel would answer the server's next `WINDOW_UPDATE`
   with a reset and drop what it still had to send. So the FIN goes behind the content, what comes is discarded, and the connection is gone once the server has closed.
+  The same goes for a server that was reading yet as its answer ended, until it answers a later request: what its kernel has acknowledged, its program need not have read.
+  Whether it was, the client's kernel tells as the answer's end is read: some of a content of 64 KiB or more was on its way. What the server's kernel had whole by then passes for read.
+  A worker that stops gives such a server a second for the last of it.
 - **A reader that waits holds back its own stream:** a streamed body's window is granted back as its reader takes octets,
   while the connection's other streams go on.
 - **An answer whose end came before its reader** leaves its connection and waits on the worker with what it holds. Reads

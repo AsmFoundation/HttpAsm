@@ -466,7 +466,133 @@ public sealed unsafe class UpstreamLingerTests
     }
 
     /// <summary>
-    /// A server that has all of the content, and the client's FIN behind it, and does not close: it may be reading still, so the connection waits for it, five seconds here (UH2_LINGER_LEAST), and then goes. A worker that stops does not wait for that.
+    /// What the server's kernel has, its program need not have read. This one answers first and reads on, and what ends the connection comes as the last of the content has just come to its socket and lies there unread. Then it pauses for longer than
+    /// the client's looks are apart, says PING, and reads the rest: the connection waited for it. (Until 2026-12-27 nothing was on its way any more there, so it closed at once, and the server's next word met a reset.)
+    /// </summary>
+    /// <remarks>It reads on once the client has the answer. What its kernel had whole by then passes for read (uh2_content_wanted), and a client that waits for a processor may be that late: a server that read on at once met the reset in 17 of 432 rounds
+    /// beside two busy loops, where the client's worker had waited for the server's own processor.</remarks>
+    /// <param name="how">What ends it.</param>
+    /// <param name="tls">Over TLS.</param>
+    /// <param name="waits">The content's end waits in the client's output as the answer ends; else the socket has all of it.</param>
+    /// <param name="held">Another request, sent before this one, is answered behind it: that says nothing of a content which came after it.</param>
+    [Theory]
+    [InlineData(Ends.Goaway, false, false, false)]
+    [InlineData(Ends.Keepalive, false, false, false)]
+    [InlineData(Ends.Keepalive, true, false, false)]
+    [InlineData(Ends.Release, false, false, false)]                 // (its worker hears of that with the PING. Over TLS the octets around that PING's acknowledgment would pass for some of the content: nothing would be shown)
+    [InlineData(Ends.Release, false, true, false)]
+    [InlineData(Ends.Release, false, false, true)]
+    [InlineData(Ends.Stop, false, false, false)]
+    [InlineData(Ends.Stop, true, false, false)]
+    public void WaitsForAServerThatReadsWhatItsKernelHas(Ends how, bool tls, bool waits, bool held)
+    {
+        Platform.RequireLinuxX64();
+        for (int round = 1; !Round(); round++)
+        {
+            Assert.True(round < 10, "in each of ten rounds the server had read it all by then, or was away for longer than a worker that stops waits for it");
+        }
+
+        bool Round()
+        {
+            byte[] heard = [];
+            int port = 0, unread = -1;
+            long took = 0;
+            using var answered = new ManualResetEventSlim();
+            using var had = new ManualResetEventSlim();
+            using var over = new ManualResetEventSlim();
+            using var filling = new Filling(tls, o => o with { KeepaliveMs = how == Ends.Keepalive ? 1_500u : 30_000 }, false, (take, send, left) =>
+            {
+                Assert.True(answered.Wait(8_000), "the client never had the answer");
+                int socket = OwnSocket.To(Volatile.Read(ref port));
+                while (OwnSocket.NotSent(socket) > 65_536 || !SpinWait.SpinUntil(() => OwnSocket.NotSent(socket) == 0, 20))
+                {
+                    take(1);                                    // (its socket is full, and the client's has the rest)
+                }
+
+                Assert.True(SpinWait.SpinUntil(() => OwnSocket.OnTheWay(socket) == 0, 8_000), "the server's kernel never acknowledged it");
+                unread = Math.Max(0, left());
+                if (how == Ends.Goaway)
+                {
+                    send(H2Peer.Frame(H2Peer.GoAway, 0, 0, [0, 0, 0, 1, 0, 0, 0, 0]));
+                }
+
+                var since = Stopwatch.StartNew();
+                had.Set();
+                try
+                {
+                    Pause.AtLeast(how switch { Ends.Keepalive => 2_000, Ends.Stop => 600, _ => 400 });      // (a worker that stops looks after 250 ms, and after 500 again)
+                    send(H2Peer.Frame(H2Peer.Ping, 0, 0, new byte[8]));
+                    Pause.AtLeast(20);                              // (a closed socket answers this one with a reset, and the next one fails)
+                    TalkAndTake(take, send, left);
+                }
+                finally
+                {
+                    Volatile.Write(ref took, since.ElapsedMilliseconds);
+                }
+            }, peer =>
+            {
+                heard = peer.Next().Body;                           // (it throws where the connection ends in the middle of the content)
+                peer.WaitForClose();
+                over.Set();
+            }, most: waits ? 0 : 16, held: held);
+            Volatile.Write(ref port, filling.Origin.Port);
+            filling.Send();
+            answered.Set();
+            Assert.True(SpinWait.SpinUntil(() => had.IsSet || filling.Origin.Failed, 20_000), "the server's socket never had all of it");
+            var clock = Stopwatch.StartNew();
+            if (how == Ends.Release)
+            {
+                filling.Release();
+            }
+            else if (how == Ends.Stop)
+            {
+                filling.Stop();
+            }
+
+            long stopped = clock.ElapsedMilliseconds;
+            Assert.True(SpinWait.SpinUntil(() => over.IsSet || filling.Origin.Failed, 30_000), "the connection stayed");
+            if (unread == 0 || (how == Ends.Stop && Volatile.Read(ref took) > 1_000))
+            {
+                return false;                                       // (nothing was shown: the server had read it all, or a stopping worker's second was over, on a machine that had no processor for the server)
+            }
+
+            filling.Origin.AssertNoFailures();                      // (a connection that did not wait: the server's second word met its reset)
+            Assert.Equal(UpstreamH2Tests.Digest(filling.Content), UpstreamH2Tests.Digest(heard));
+            Assert.Equal(1, filling.Origin.Connections);
+            Assert.InRange(stopped, 0, 4_500);                      // (a stop does not wait to its grace's end)
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// The answer to a later request says that the server has read what came before it. So a connection owes a content that was answered early nothing any more: it closes at once when its server says GOAWAY, though this one keeps its own side open, for
+    /// which it would wait thirty seconds else.
+    /// </summary>
+    [Fact]
+    public void ClosesAtOnceBehindALaterAnswer()
+    {
+        Platform.RequireLinuxX64();
+        byte[] heard = [];
+        using var over = new ManualResetEventSlim();
+        using var filling = new Filling(false, o => o with { KeepaliveMs = 30_000 }, false, null, peer =>
+        {
+            heard = peer.Next().Body;
+            H2Request next = peer.Next();
+            peer.Respond(next.Stream, 200, "next"u8.ToArray());
+            peer.SendGoAway(next.Stream, H2Peer.NoError);
+            over.Wait(40_000);
+        }, most: 16);
+        filling.Send();
+        filling.GoOn();
+        Assert.Equal("next", filling.Next());
+        Assert.InRange(filling.Gone(), 0, 5_000);
+        over.Set();
+        filling.Origin.AssertNoFailures();
+        Assert.Equal(UpstreamH2Tests.Digest(filling.Content), UpstreamH2Tests.Digest(heard));
+    }
+
+    /// <summary>
+    /// A server that has all of the content, and the client's FIN behind it, and does not close: it may be reading still, so the connection waits for it, five seconds here (UH2_LINGER_LEAST), and then goes. A worker that stops gives it one of them (UH2_PARTED_STOP).
     /// </summary>
     /// <param name="stops">The worker stops meanwhile.</param>
     [Theory]
@@ -506,11 +632,16 @@ public sealed unsafe class UpstreamLingerTests
     }
 
     /// <summary>
-    /// What is on its way behind the content alone keeps no connection: a server that read a content of a few octets, and then none of the acknowledgments of 20,000 PINGs, some 340 KB, has its GOAWAY obeyed at once, and not after the 30 seconds of the
-    /// keep-alive. (The last octets of the content are the empty frame that ends it.)
+    /// What is on its way behind the content alone keeps no connection: a server that read a content, short or long, and then none of the acknowledgments of 20,000 PINGs, some 340 KB, has its GOAWAY obeyed at once, and not after the 30 seconds of the
+    /// keep-alive. Nor does a content that was read before its answer, with nothing behind it at all. (The last octets of the content are the empty frame that ends it.)
     /// </summary>
-    [Fact]
-    public void ClosesAtOnceWhereTheServerHasTheContent()
+    /// <param name="octets">The content's length. One of 64 KiB and more is asked after as its answer ends.</param>
+    /// <param name="pings">How many PINGs go with the answer.</param>
+    [Theory]
+    [InlineData(6, 20_000)]
+    [InlineData(200_000, 20_000)]
+    [InlineData(200_000, 0)]
+    public void ClosesAtOnceWhereTheServerHasTheContent(int octets, int pings)
     {
         Platform.RequireLinuxX64();
         using var over = new ManualResetEventSlim();
@@ -518,9 +649,8 @@ public sealed unsafe class UpstreamLingerTests
         {
             peer.Handshake();
             H2Request request = peer.Next();
-            Assert.Equal("little"u8.ToArray(), request.Body);
-            byte[] pings = [.. Enumerable.Repeat(H2Peer.Frame(H2Peer.Ping, 0, 0, new byte[8]), 20_000).SelectMany(frame => frame)];
-            peer.SendRaw(pings);
+            Assert.Equal(UpstreamH2Tests.Digest(UpstreamH2Tests.Pattern(octets)), UpstreamH2Tests.Digest(request.Body));
+            peer.SendRaw([.. Enumerable.Repeat(H2Peer.Frame(H2Peer.Ping, 0, 0, new byte[8]), pings).SelectMany(frame => frame)]);
             peer.Respond(request.Stream, 200, "ok"u8.ToArray());
             peer.SendGoAway(request.Stream, H2Peer.NoError);
             over.Wait(20_000);
@@ -530,7 +660,7 @@ public sealed unsafe class UpstreamLingerTests
         try
         {
             StreamCall call = streams.PostUpload(upstream, "/", null);
-            Assert.Equal(0, call.Send("little"u8));
+            Assert.Equal(0, call.Send(UpstreamH2Tests.Pattern(octets)));
             call.WaitSent(1);
             Assert.Equal(0, call.Send([], last: true));
             call.WaitHead();

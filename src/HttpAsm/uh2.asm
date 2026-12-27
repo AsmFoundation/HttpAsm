@@ -1157,15 +1157,39 @@ uh2_content_ended:
 ; uh2_content_wanted: (C5) a stream's answer ended, so what its request sent is to arrive, and its connection closes behind that: the place where its
 ;   content ends counts for the connection from here on, unless another's lies further on (uh2.content_end: uh2_lingers, uh2_parts). Every other end of
 ;   a stream - a cancel, a window that passed, a reset, a refusal - leaves what was sent of it to nobody, and does not come by here.
-;   In: r12 = uh2, r13 = usend. Clobbers rax.
+;   Where some of the content is on its way yet, the server answered first and reads on (UH2F_READS_ON). The kernel knows, and is asked where the content is
+;   long enough for it (UH2_AT_ONCE; octets of other streams between it and the last one's end pass for its own, which costs a question at the most). Over
+;   TLS its own octets around what went behind the content may pass for some of it, as in uh2_parts: the connection waits for its server's close then, and
+;   loses nothing. The answer to a stream that began behind the content ends that: a server reads a connection's frames in their order.
+;   In: rbx = conn, r12 = uh2, r13 = usend. Clobbers rax, rcx, rdx, rsi, rdi, r11.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_content_wanted:
+    test    dword [r12 + uh2.flags], UH2F_READS_ON
+    jnz     .reads_on
+.content:
     mov     rax, [r13 + usend.h2_content_end]   ; (0: it had none, or its answer cut it short)
-    cmp     rax, [r12 + uh2.content_end]
-    cmovb   rax, [r12 + uh2.content_end]
+    mov     rcx, rax
+    sub     rcx, [r12 + uh2.content_end]
+    jbe     .out                            ; (what was found out as that one's answer ended goes for all before it)
     mov     [r12 + uh2.content_end], rax
+    cmp     rcx, UH2_AT_ONCE
+    jb      .out
+    call    uh2_on_the_way
+    call    uh2_lingers                     ; rcx (rax is kept): below 0 where its end waits here yet, or in a record
+    cmp     rax, rcx
+    jle     .out                            ; what is on its way came behind it
+    or      dword [r12 + uh2.flags], UH2F_READS_ON
+    mov     eax, [r12 + uh2.next_id]
+    mov     [r12 + uh2.reads_id], eax
+.out:
     ret
+.reads_on:
+    mov     eax, [r13 + usend.h2_id]
+    cmp     eax, [r12 + uh2.reads_id]
+    jb      .content
+    and     dword [r12 + uh2.flags], ~UH2F_READS_ON
+    jmp     .content
 
 ; -----------------------------------------------------------------------------
 ; uh2_parts: (C5) a connection that carries nothing more is to close. Where the end of a request's content may still be on its way, its answer having
@@ -1175,6 +1199,11 @@ uh2_content_wanted:
 ;   WINDOW_UPDATE all the while.
 ;   What is on its way the kernel knows (uh2_on_the_way), and uh2.content_end where the last of them ended. What was written behind it is counted
 ;   without TLS's own octets, so over TLS a few of those may pass for content: such a connection waits for its server's close, and loses nothing.
+;   But what the server's kernel has, its program need not have read: one that answered first and reads on (UH2F_READS_ON) would hear of the reset at its
+;   next word, and give up the content with up to a whole receive buffer of it unread. Nothing but its close says that it has come to the end, so such a
+;   connection closes in stages though nothing is on its way. (Until 2026-12-27 it closed at once then, and 13 of 600 contents whose server was reading as
+;   their connection was to close lost their end.) Not covered is a content that the server's kernel had whole by the time that its answer was read here:
+;   nothing tells it from one that was read.
 ;   HTTP/3's contents were acknowledged before it comes here (uh2_lingers).
 ;   What waits in the output then is of a content that was given up, or says something about the connection. It goes nowhere: TLS's state is gone behind
 ;   its close_notify, and only the FIN would keep those octets from leaving in the clear.
@@ -1189,9 +1218,12 @@ uh2_parts:
     je      .no                             ; (HTTP/3's always)
     call    uh2_on_the_way
     call    uh2_lingers                     ; rcx (rax is kept)
+    jnz     .no                             ; its end has not even left, for which the time is over
+    test    dword [r12 + uh2.flags], UH2F_READS_ON
+    jnz     .parts
     cmp     rcx, rax
-    jae     .no                             ; whatever is on its way came behind the content; or its end has not even left, for which the time is over: rcx is below 0 then,
-                                            ; and as a count larger than any
+    jae     .no                             ; whatever is on its way came behind the content
+.parts:
     sub     rsp, 8                          ; aligned for the calls
     mov     rax, [rbx + conn.wlen]
     mov     [rbx + conn.wsent], rax         ; nothing waits in the output any more (the next flush wipes what it held of credentials)
@@ -5328,7 +5360,8 @@ uh2_beside:
 ;     the turn settled (the resets out, the next window's timer). BUSY meanwhile: a done() that sends to this member
 ;     only joins the queue, as inside any turn.
 ;   (C5) A connection that closes in stages is only looked after: it goes once its window passed without the server's taking anything more
-;   (uh2_parted_window). Everything there, the server still has that time to read it and to close, but not from a worker that stops.
+;   (uh2_parted_window). Everything there, the server still has that time to read it and to close - from a worker that stops UH2_PARTED_STOP of it. (Until
+;   2026-12-27 such a worker went at the first look that found nothing on the way, which may be a millisecond behind the last octet.)
 ;   In: rdi = conn (US_H2). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_uh2_expire:function hidden (ha_uh2_expire.end - ha_uh2_expire)
@@ -5399,15 +5432,22 @@ ha_uh2_expire:
     jmp     .out
 .parted:
     call    uh2_on_the_way
-    test    rax, rax
-    jnz     .some
-    mov     rcx, [rbx + conn.worker]
-    cmp     dword [rcx + worker.stopping], 0
-    jne     .gone
-.some:
     cmp     rax, [r12 + uh2.lingered]
     jne     .took
-    cmp     [r12 + uh2.idle_due], r13
+    mov     rcx, [r12 + uh2.idle_due]       ; its window's end
+    test    rax, rax
+    jnz     .some
+    mov     rdx, [rbx + conn.worker]
+    cmp     dword [rdx + worker.stopping], 0
+    je      .some
+    mov     eax, [r12 + uh2.keep_ms]
+    mov     edx, UH2_LINGER_LEAST
+    cmp     eax, edx
+    cmovb   eax, edx
+    sub     rcx, rax                        ; its window's start
+    add     rcx, UH2_PARTED_STOP
+.some:
+    cmp     rcx, r13
     jbe     .gone
     lea     rsi, [r13 + UH2_PARTED_LOOK]
     mov     rdi, rbx
