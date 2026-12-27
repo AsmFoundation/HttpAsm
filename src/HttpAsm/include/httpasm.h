@@ -8769,8 +8769,9 @@ typedef struct httpasm_server_options {
      * create refuses them (-EINVAL), as it refuses a flag it does not know. */
     const httpasm_quic_config *quic;
     uint32_t quic_connections;  /* (6b) QUIC connections a worker holds at once at most (0: 1024):
-                                   each takes quic->memory and about 9 KiB; a client's first
-                                   datagram past it is dropped (the client tries again) */
+                                   each takes quic->memory and about 9 KiB; a client past it is
+                                   refused (CONNECTION_REFUSED), and what else comes of its hello
+                                   within half a second with it, room or not */
     uint32_t quic_retry_above;  /* (6b) handshakes in progress on a worker past which a new
                                    connection whose first Initial carries no token is asked to
                                    prove its address with a Retry first (RFC 9000 8.1.2: a flood of

@@ -68,7 +68,9 @@ A datagram for no connection:
 
 - **a client's Initial** (1,200 octets at least) starts one - or gets a Retry first when the server asks every
   client for one, or past the handshakes in progress the caller set; past the worker's connection cap, while it
-  stops, or with no memory for one, it gets CONNECTION_REFUSED in an Initial (RFC 9000 5.2.2);
+  stops, or with no memory for one, it gets CONNECTION_REFUSED in an Initial (RFC 9000 5.2.2). So does the rest
+  of that client's hello for half a second, though there be room again by then: a hello with a post-quantum key
+  share takes two datagrams, and the second alone would open a connection for a client that is gone;
 - **a long header of an unaccepted version** gets a Version Negotiation, from a datagram of 1,200 octets or
   more;
 - **a short header whose ID could be ours** gets a stateless reset, smaller than what it answers.

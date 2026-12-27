@@ -10,6 +10,11 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Fixed: a client that a full QUIC server had refused could take a connection's place all the same (2026-12-27)
+
+A worker that holds `quic_connections` refuses the next client with CONNECTION_REFUSED. A client's hello takes two datagrams with a post-quantum key share, and where a connection ended between the two, the second began one: for a client that was gone, until the idle timeout, 30 seconds unless the
+configuration says otherwise. What else comes of a refused hello is refused with it now, for half a second. Not released yet.
+
 ### Fixed: a process at its limit of open files was told that the server refused it (2026-12-27)
 
 A request for which there was no descriptor for a connection (`EMFILE`, `ENFILE`), no buffer (`ENOBUFS`) or no memory (`ENOMEM`) waited for five seconds and failed then with `ECONNREFUSED`: "connection refused", over `HttpAsmHandler`. Nobody had been asked. It fails at once now, as over .NET's handler, and says

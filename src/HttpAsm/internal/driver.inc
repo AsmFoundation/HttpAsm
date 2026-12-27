@@ -1068,6 +1068,10 @@ QD_RECEIVE_BUDGET   equ 8       ; recvmmsg calls a socket's readiness takes befo
 QD_STRAYS           equ 1024    ; datagrams handed to a worker at once at most (more are dropped)
 QD_REPLY_BURST      equ 64      ; stateless replies (VN, (M4 step 12a) refusal, reset) a worker sends at once at most...
 QD_REPLY_RATE       equ 1000    ; ...refilled at this many a second
+QD_REFUSED          equ 64      ; (M5's client, C5) refusals that a worker remembers at once at most, a power of two; past it the
+                                ; oldest is forgotten
+QD_REFUSED_FOR      equ 500000  ; us that it remembers each: far more than lies between a hello's two datagrams, and less than the
+                                ; 999 ms (RFC 9002 6.2.2) behind which a client that missed its refusal says its hello again
 
 ; mmsghdr (64 octets): a msghdr (56) and the octets the call moved.
 MMSG_NAME           equ 0
@@ -1087,6 +1091,16 @@ struc qheap
     .capacity:          resd 1  ; the worker's connection cap: an insert never grows it
 endstruc
 HA_HEAP_NONE        equ 0xFFFFFFFF      ; qconn.heap_index when not in the heap
+
+; (M5's client, C5) A client that a worker refused lately (qd_start_connection).
+struc qrefused
+    .client:            resq 1  ; the first 8 octets of the Destination ID that its hello names: a client draws 8 at the least, at
+                                ; random (RFC 9000 7.2; behind a Retry they are ours, as random), and names the same in every
+                                ; datagram until it is answered
+    .until:             resq 1  ; us until when whatever comes under it is refused too
+endstruc
+QREFUSED_SHIFT      equ 4       ; the stride's shift
+    times -(qrefused_size != 1 << QREFUSED_SHIFT) db 0
 
 ; A worker's QUIC state (one allocation per worker, made at create when the options carry a QUIC
 ; configuration, freed with the server). The receive and send areas are separate allocations
@@ -1119,7 +1133,9 @@ struc quicw
     .index:             resd 1  ; this worker's index (the one its IDs name under steering)
     .xsk_pending:       resd 1  ; (M4 step 11b) frames queued on the AF_XDP socket's send ring since the last flush:
                                 ; the send pass flushes when this or tx_count is not 0 (an AF_XDP send adds no message)
-    .xsk_pad:           resd 1  ; keeps .events 8-aligned
+    .refused_next:      resd 1  ; (M5's client, C5) refusals so far: the next one's slot, modulo QD_REFUSED
+    .refused_until:     resq 1  ; (C5) us until when the last of them is remembered; past, or 0 before the first: nobody to look for
+    .refused:           resb QD_REFUSED * qrefused_size ; (C5) the last of them
     .events:            resb QD_EVENTS * httpasm_quic_event_size
 endstruc
 

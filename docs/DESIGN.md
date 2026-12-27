@@ -14630,4 +14630,15 @@ Lesson: to find thin margins, repeat the tests that have them, not the suite: th
 Eight whole passes with all of these mends, four at once on the lab and each in a network with 6,000 ports to dial from in the place of 28,232, had 106,880 tests and no failure, but for a test that looks for the library's object files beside its own folder,
 which was a copy there.
 
+*Half of a hello* (2026-12-27). Then 36 passes over the commits of these records, on CI's machines (480,960 tests), had two failures. One was a slip of a new test's: its scripted server took "all that was handed over has left" for "all has left". The other was the QUIC server's. `QuicServerTests.RefusesFirstDatagramsPastTheConnectionCap` has a
+server of one connection refuse a client, ends the connection that it holds, and sends clients until one is served; of forty, none was.
+
+A hello with a post-quantum key share takes two datagrams, as a browser's does. The first was refused at the cap, the slot became free in the next moment, and the second opened a connection by itself: for a client that had been told to go, of which nothing more would come, and which held the slot until the idle timeout. It happened in 11 of 63,990
+rounds of that test's work. Made on purpose - the second datagram held back until the slot was free -, the next client was served 29.9 seconds later. A worker of the usual 1,024 connections lost one slot of many so, but it did while it had none to spare.
+
+Each worker remembers its last 64 refusals for half a second now, by the first 8 octets of the Destination ID, which a client draws at random and names in every datagram until it is answered. What else comes under them is refused as well, room or not (`qd_start_connection`). Half a second is far more than lies between a hello's two datagrams, and
+less than the 999 ms behind which a client that missed its refusal says its hello again. One that is refused for being known is not noted anew, so nobody is refused for longer than that once there is room. A server that refused nobody in the last half second compares two times for each new connection, and that is all.
+*Not taken:* to let a hello's first octets alone begin a connection. The order of the datagrams is the network's, and a client whose second came first would wait for its probe timeout.
+Shown by `RefusesTheRestOfAHelloThatItRefused`, which the driver of before fails each time, and by `ServesAClientThatMissedItsRefusal`; 14 mutants, all caught.
+
 *Left, for C6 and on the owner's word:* what the records above name under "Left"; the questions for the owner are written down as pages. Next: C6, parity.

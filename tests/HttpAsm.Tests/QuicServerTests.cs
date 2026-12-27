@@ -875,6 +875,154 @@ public sealed class QuicServerTests
         }
     }
 
+    /// <summary>(M5's client, C5) A hello of two datagrams, as a browser's is with its post-quantum key share: a server at its cap
+    /// refuses the first, and has room again as the second comes. That is refused too, and the next client is served at once.
+    /// Until 2026-12-27 the second opened a connection, for a client that had been told to go, and held the only slot for the idle
+    /// timeout of 30 s (<see cref="RefusesFirstDatagramsPastTheConnectionCap"/> met that once in 36 passes of the suite on CI's
+    /// machines). The seconds here are the last five clients' of 67 refused one after the other: a worker remembers 64, so these
+    /// five have the end of its list and its beginning.</summary>
+    [Fact]
+    [Requirement("RFC9000-5.2.2-5")]
+    public void RefusesTheRestOfAHelloThatItRefused()
+    {
+        Platform.RequireLinuxX64();
+        for (int attempt = 1; !Round(); attempt++)
+        {
+            Assert.True(attempt < 10, "in each of ten rounds the rest came later than the server knows a refused client");
+        }
+
+        static bool Round()
+        {
+            using var quic = new QuicServerConfig();
+            using var server = new TestServer(x => x.Respond(200, "ok"), workers: 1, edit: quic.Options(connections: 1));
+            using var world = HqWorld();
+            using var held = new QuicUdpClient(world, server.Port);
+            Assert.True(held.Connect());
+            using var raw = new RawUdp(server.Port);
+            var clock = new Stopwatch();
+            List<byte[]> rest = [];
+            for (int i = 1; i <= 67; i++)
+            {
+                using var refused = new QuicUdpClient(world, server.Port);
+                List<byte[]> hello = refused.Due();
+                Assert.Equal(2, hello.Count);
+                if (i > 62)
+                {
+                    clock.Start();                                  // (from the first of the five on)
+                    rest.Add(hello[1]);
+                }
+
+                refused.Socket.SendTo(hello[0], raw.Server);
+                refused.Pump(() => refused.Closed is not null, what: "the refusal");
+                Assert.Equal(0x02UL, refused.Closed!.A);
+            }
+
+            held.Close();
+            held.TakeFor(200);                                      // (the slot is free some 100 ms behind the close)
+            rest.ForEach(raw.Send);
+            if (clock.ElapsedMilliseconds >= 450)
+            {
+                return false;                                       // (a busy machine: the first of them is a stranger again behind 500)
+            }
+
+            for (var since = Stopwatch.StartNew(); ; held.TakeFor(50))
+            {
+                using var next = new QuicUdpClient(world, server.Port);
+                if (next.Connect())
+                {
+                    Assert.Equal("ok", Encoding.ASCII.GetString(next.Get("/").Body));
+                    return true;
+                }
+
+                Assert.True(since.ElapsedMilliseconds < 5_000, "the only slot went to the rest of a hello that was refused");
+            }
+        }
+    }
+
+    /// <summary>(M5's client, C5) A client that never heard its refusal says its hello again, a probe timeout later (999 ms at first). It is somebody
+    /// new to the server 500 ms behind the refusal, and served where there is room: though another client was refused since, for each
+    /// has a time of its own, and though it asked in between, while it was known, and was refused for that alone.</summary>
+    /// <param name="asksInBetween">Whether it asks in between; else another client is refused then.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Requirement("RFC9000-5.2.2-5")]
+    public void ServesAClientThatMissedItsRefusal(bool asksInBetween)
+    {
+        Platform.RequireLinuxX64();
+        for (int attempt = 1; !Round(asksInBetween); attempt++)
+        {
+            Assert.True(attempt < 10, "in each of ten rounds the client was refused again");
+        }
+
+        static bool Round(bool asksInBetween)
+        {
+            using var quic = new QuicServerConfig();
+            using var server = new TestServer(x => x.Respond(200, "ok"), workers: 1, edit: quic.Options(connections: 1));
+            using var world = HqWorld();
+            using var held = new QuicUdpClient(world, server.Port);
+            Assert.True(held.Connect());
+            using var raw = new RawUdp(server.Port);
+            using var deaf = new QuicUdpClient(world, server.Port);
+            List<int> lost = [];
+            deaf.DropIncoming = datagram =>
+            {
+                lost.Add(datagram.Length);
+                return true;
+            };
+            List<byte[]> hello = deaf.Due();                        // (its own timers stand still until it is driven)
+            Assert.Equal(2, hello.Count);
+            Ask();
+            deaf.TakeUntil(() => lost.Count == 2, what: "a refusal for each datagram of its hello");
+            var clock = Stopwatch.StartNew();
+            if (asksInBetween)
+            {
+                held.Close();
+                held.TakeFor(200);                                  // (the slot is free some 100 ms behind the close)
+                Ask();
+                deaf.TakeUntil(() => lost.Count >= 4, what: "an answer to each datagram of its hello");
+                if (clock.ElapsedMilliseconds >= 450)
+                {
+                    return false;                                   // (a busy machine: it may have been somebody new already)
+                }
+
+                Pause.AtLeast(600 - (int)clock.ElapsedMilliseconds);
+                deaf.DropIncoming = null;
+                Ask();
+            }
+            else
+            {
+                Pause.AtLeast(600);
+                using (var refused = new QuicUdpClient(world, server.Port))
+                {
+                    Assert.False(refused.Connect());
+                }
+
+                held.Close();
+                held.TakeFor(200);
+                deaf.DropIncoming = null;
+            }
+
+            Assert.All(lost, length => Assert.True(length < 100, $"{length} octets are no refusal"));
+            if (!deaf.Connect())
+            {
+                Assert.Equal(0x02UL, deaf.Closed!.A);
+                return false;                                       // (a busy machine: the slot was not free yet)
+            }
+
+            Assert.Equal("ok", Encoding.ASCII.GetString(deaf.Get("/").Body));
+            return true;
+
+            void Ask()
+            {
+                foreach (byte[] datagram in hello)
+                {
+                    deaf.Socket.SendTo(datagram, raw.Server);
+                }
+            }
+        }
+    }
+
     /// <summary>A long header of a version the server does not accept, in a datagram of 1,200 octets, gets a Version
     /// Negotiation: version 0, the IDs swapped, the server's versions listed; a shorter one gets nothing (RFC 9000 6.1).
     /// (M4 step 12a) RFC 9000 5.2.2-2: answered when the datagram is long enough.

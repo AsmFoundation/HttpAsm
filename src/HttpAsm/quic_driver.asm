@@ -23,7 +23,8 @@
 ; handshakes, without a token, gets a Retry first (RFC 9000 8.1.2); a short header whose ID could be ours gets a
 ; stateless reset (RFC 9000 10.3: the token from the ID under the configuration's static key, the reset smaller than
 ; what it answers). (M4 step 12a) A client's Initial the worker will not take - past its connection cap, while it stops,
-; with no memory for one - gets CONNECTION_REFUSED in an Initial (RFC 9000 5.2.2-5: httpasm_quic_send_refusal). Version
+; with no memory for one - gets CONNECTION_REFUSED in an Initial (RFC 9000 5.2.2-5: httpasm_quic_send_refusal), (M5's
+; client, C5) and so does what else comes of that client within QD_REFUSED_FOR, room or not. Version
 ; Negotiations, refusals and resets come from a bucket of QD_REPLY_BURST, refilled at QD_REPLY_RATE a second: a flood of
 ; spoofed datagrams gets no more answers than that, so the server is no amplifier. A Retry is
 ; smaller than the Initial that asked for it and needs no bucket. Anything else is dropped.
@@ -1354,7 +1355,11 @@ qd_new:
 ; qd_start_connection: a client's first Initial (of a version the configuration accepts). (M4 step 12a) Refused while the
 ; worker stops, holds its cap of connections or has no memory for one - with an Initial carrying CONNECTION_CLOSE,
 ; CONNECTION_REFUSED (RFC 9000 5.2.2-5: httpasm_quic_send_refusal), when the stateless reply bucket allows, so its
-; client ends at once rather than sending its Initial again into silence; answered with a Retry when the server asks
+; client ends at once rather than sending its Initial again into silence; (M5's client, C5) refused as well while its
+; client is one refused lately (quicw.refused): a hello with a post-quantum key share takes two datagrams, as a
+; browser's does, and a slot may be free again between the two. The second alone opened a connection then, for a client
+; that had been told to go, and that held the slot for the idle timeout, 30 s (until 2026-12-27; in 11 of 64,000 rounds
+; in which clients came to a server of one connection until its slot was free); answered with a Retry when the server asks
 ; every client for one (HTTPASM_SERVER_QUIC_RETRY) or holds quic_retry_above handshakes, and the Initial carries no
 ; token (a token is a Retry's or a NEW_TOKEN's: httpasm_quic_accept validates it); else a connection
 ; (httpasm_quic_accept), routed by its handshake ID and the client's original Destination ID.
@@ -1385,6 +1390,10 @@ qd_start_connection:
     mov     ecx, [r12 + quicw.conns]
     cmp     ecx, [rax + server.quic_connections]
     jae     .refuse                         ; at the cap
+    mov     rcx, [r12 + quicw.now]
+    cmp     rcx, [r12 + quicw.refused_until]
+    jb      .refused_lately                 ; (C5) somebody was: is it this one's hello that goes on?
+.stranger:
     ; A Retry first?
     test    dword [rax + server.flags], HTTPASM_SERVER_QUIC_RETRY
     jnz     .retry_asked
@@ -1519,7 +1528,37 @@ qd_start_connection:
     mov     rdi, r13
     call    free wrt ..plt
     jmp     .out
+.refused_lately:
+    mov     rdi, [rsp + SC_VIEW]
+    mov     rdi, [rdi + httpasm_quic_header_view.dcid]
+    mov     rdi, [rdi]                      ; (whatever the ID's length: a datagram that starts a connection has 1,200 octets)
+    lea     rdx, [r12 + quicw.refused]
+    lea     rsi, [rdx + QD_REFUSED * qrefused_size]
+.look:
+    cmp     [rdx + qrefused.client], rdi
+    jne     .other
+    cmp     rcx, [rdx + qrefused.until]
+    jb      .refuse_again                   ; (not noted anew: once there is room, nobody is refused for longer than that)
+.other:
+    add     rdx, qrefused_size
+    cmp     rdx, rsi
+    jb      .look
+    jmp     .stranger
 .refuse:
+    ; (C5) Known from here on, whether the bucket lets it be told or not.
+    mov     edx, [r12 + quicw.refused_next]
+    inc     dword [r12 + quicw.refused_next]
+    and     edx, QD_REFUSED - 1
+    shl     edx, QREFUSED_SHIFT
+    mov     rdi, [rsp + SC_VIEW]
+    mov     rdi, [rdi + httpasm_quic_header_view.dcid]
+    mov     rdi, [rdi]
+    mov     rax, [r12 + quicw.now]
+    add     rax, QD_REFUSED_FOR
+    mov     [r12 + quicw.refused + rdx + qrefused.client], rdi
+    mov     [r12 + quicw.refused + rdx + qrefused.until], rax
+    mov     [r12 + quicw.refused_until], rax
+.refuse_again:
     ; (M4 step 12a) Refused: CONNECTION_REFUSED in an Initial of ours (RFC 9000 5.2.2-5), when the stateless reply
     ; bucket allows - a flood of spoofed Initials earns no more replies than the bucket, each far smaller than what it
     ; answers.
