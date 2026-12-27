@@ -481,6 +481,11 @@ TE_FRESHNESS        equ 10000   ; (M2 step 6c) ms a 0-RTT hello's expected arriv
                                 ; Rejected sent an hour's skew and saw it taken); 8.3's "10 seconds"
 TE_ALERT_RESERVE    equ 64      ; output octets every write but an alert's leaves free, so a
                                 ; failure's alert always fits
+TE_SETTLED_MESSAGE  equ 64      ; the reassembly span of a settled connection (ha_tls_settle): the one message that may still
+                                ; come, a KeyUpdate, has 5 octets. No configuration's max_message is so small (512 at
+                                ; least), so this capacity says that a connection has settled
+TE_SETTLED_OUTPUT   equ 192     ; and the least its output span may have: a KeyUpdate's record (27 octets) with the reserve
+                                ; behind it, which an alert and a close_notify (24 each) fit into
 TE_EPOCH_MAX        equ (1 << 48) - 1   ; (M2 step 6) KeyUpdates a connection sends at most (RFC
                                 ; 9846 4.7.3: a sender MUST NOT let the epoch pass 2^48 - 1;
                                 ; a receiver MUST NOT hold its peer to it): .write_epoch

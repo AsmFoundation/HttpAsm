@@ -15,7 +15,8 @@
 ;     until the last of them was taken - the message answered, HTTP/2's frames handled. A request whose handler deferred it
 ;     is still there, and a head of which a part came: both keep it;
 ;   - the output (conn.wbuf): from the first octet written until the last one was sent (ha_conn_flush);
-;   - over TLS the records from the socket and those for it (tlsc.tin, tlsc.tout), by the same two rules (tls.asm).
+;   - over TLS the records from the socket and those for it (tlsc.tin, tlsc.tout), by the same two rules (tls.asm), and the memory
+;     of its handshake (tlsc.memory): from the accept until the client's Finished was read and our tickets left.
 ;
 ; The sizes are four times apart, from 16 KiB to 4 MiB, each with worker.buffer_extra octets more: a content of a round size and its
 ; head, or the frames around it, fit together, and one that outgrows its buffer is copied a few times at the most.
@@ -28,7 +29,9 @@
 ;
 ; Footguns:
 ;   - A buffer comes as its last holder left it: another connection's octets are in it. Read nothing that was not written first, as with
-;     malloc's. (Keys and credentials never come here: the engine's secrets lie in its own block, which is wiped.)
+;     malloc's. (No key comes here: the TLS engine's lie in its connection's own block, and the memory of its handshake is wiped before
+;     it goes back. What was read or written in the clear - a request, its credentials, an answer - stays until something is written over
+;     it, as it does in memory that was freed.)
 ;   - A checking allocator sees a buffer only when it is made and freed, so what is written past its end is found late, and what
 ;     is read after it was given back not at all: the tests hold the connections to the rules above instead.
 ;   - One thread: the worker's own while it runs, and the one that destroys the server when no worker does.

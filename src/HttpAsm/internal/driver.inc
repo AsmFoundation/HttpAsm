@@ -691,8 +691,13 @@ struc tlsc
     .pad:               resd 1
     .under:             resq 1  ; (M5's client, C5) the layer below: its records go into that one's as data and come out of it (upstream.asm's
                                 ; utls_*: an origin's TLS inside a proxy's); 0: the socket
+    .memory:            resq 1  ; a server's: the engine's memory, one of the worker's buffers, while the handshake lasts
+                                ; (ha_tls_rest gives it back); 0: settled, or a client's, whose memory follows this record
+    .memory_octets:     resq 1  ; its octets, as ha_buffer_take told them
 endstruc
-TLSC_SIZE           equ (tlsc_size + TLS_ALIGN - 1) / TLS_ALIGN * TLS_ALIGN   ; the engine's memory after it
+TLSC_SIZE           equ (tlsc_size + TLS_ALIGN - 1) / TLS_ALIGN * TLS_ALIGN   ; a client's engine's memory after it, or
+TLS_ROOM            equ 256     ; a server's room for what its engine still needs once the handshake is over (ha_tls_settle, which refuses a
+                                ; smaller one: nothing would ever be given back)
 
 ; tlsc.flags
 TC_OPEN             equ 0x01    ; the protocol is chosen (ALPN): plaintext may flow to the HTTP layers
@@ -1505,6 +1510,7 @@ extern ha_read_borrow       ; (rdi = conn) -> eax 0 or -ENOMEM: what its socket'
 extern ha_input_give        ; (rdi = conn, with an input): the input back, its fields' records with it
 extern ha_output_give       ; (rdi = conn): the output back, all of it sent (none: nothing)
 extern ha_conn_rest         ; (rdi = conn): what it borrowed to read back, as far as nothing is in it
+extern ha_tls_settle        ; (the core's: rdi = engine, rsi = room, rdx = its octets) -> eax 0: its memory is not needed any more; -1: it is
 extern ha_h2_detect         ; (rdi = conn) -> eax 1 HTTP/2's preface, 0 HTTP/1.1, -1 too few octets to tell,
                             ;   2 an HTTP/2 preface broken after its first line (close silently)
 extern ha_h2_start          ; (rdi = conn) -> eax 0 or -ENOMEM: the connection speaks HTTP/2 from now on

@@ -41,9 +41,9 @@ section .text
 ; -----------------------------------------------------------------------------
 ; ha_tls_open: an accepted connection's TLS layer, under the server's configuration - or, with
 ;   the options' tls_select (phase G), the one it chose by the client's address (conn.peer_*,
-;   which accept_all filled first; its NULL keeps the server's): one allocation (TLSC_SIZE and the
-;   configuration's memory; TLS_ALIGN-aligned), sized by the chosen
-;   configuration, the engine started on it (httpasm_tls13_server_init), conn.tls set. No buffer for
+;   which accept_all filled first; its NULL keeps the server's): one allocation (TLSC_SIZE and
+;   TLS_ROOM; TLS_ALIGN-aligned), and for the handshake the memory that the chosen configuration asks for, a buffer of the
+;   worker's (tlsc.memory: ha_tls_rest gives it back); the engine started on it (httpasm_tls13_server_init), conn.tls set. No buffer for
 ;   records yet (tin, tout and tout_capacity 0), and nothing goes out: the server waits for the ClientHello.
 ;   In: rdi = conn (its worker's server has .tls). Out: eax = 0; -ENOMEM; or -EINVAL when the
 ;   engine refused the configuration (edited since httpasm_server_create checked it, or one
@@ -56,7 +56,9 @@ ha_tls_open:
     push    rbx
     push    r12
     push    r13
-    sub     rsp, 16                         ; three pushes + 16: aligned; [rsp] the allocation
+    push    r14
+    push    r15
+    sub     rsp, 16                         ; five pushes + 16: aligned; [rsp] the allocation
     mov     rbx, rdi
     mov     rax, [rbx + conn.worker]
     mov     rax, [rax + worker.server]
@@ -76,13 +78,19 @@ ha_tls_open:
     test    rax, rax
     cmovnz  r12, rax                        ; NULL: the server's own
 .chosen:
-    mov     rdx, [r12 + httpasm_tls13_server_config.memory]
-    add     rdx, TLSC_SIZE
+    mov     rdi, [rbx + conn.worker]
+    mov     rsi, [r12 + httpasm_tls13_server_config.memory]
+    call    ha_buffer_take
+    test    rax, rax
+    jz      .no_memory
+    mov     r14, rax                        ; the engine's memory,
+    mov     r15, rdx                        ; and what the worker has to be told of it
+    mov     edx, TLSC_SIZE + TLS_ROOM
     mov     rdi, rsp
     mov     esi, TLS_ALIGN
     call    posix_memalign wrt ..plt        ; (rdi = &block, rsi = alignment, rdx = octets)
     test    eax, eax
-    jnz     .no_memory
+    jnz     .no_block
     mov     r13, [rsp]                      ; the block
     ; the header past the engine's connection zeroed (server_init zeroes the connection itself)
     lea     rdi, [r13 + httpasm_tls13_connection_size]
@@ -91,23 +99,36 @@ ha_tls_open:
     rep     stosq
     mov     rdi, r13                        ; the engine's connection: the block's start
     mov     rsi, r12
-    lea     rdx, [r13 + TLSC_SIZE]          ; its memory
-    mov     rcx, [r12 + httpasm_tls13_server_config.memory]
+    mov     rdx, r14                        ; its memory: so much of the buffer as it asks for, for what it has is wiped when it
+    mov     rcx, [r12 + httpasm_tls13_server_config.memory] ; settles
     call    httpasm_tls13_server_init
     test    eax, eax
     jnz     .refused
+    mov     [r13 + tlsc.memory], r14
+    mov     [r13 + tlsc.memory_octets], r15
     mov     [rbx + conn.tls], r13
     xor     eax, eax
     jmp     .out
 .refused:
     mov     rdi, r13
     call    free wrt ..plt
-    mov     eax, -EINVAL
+    mov     r13d, -EINVAL
+    jmp     .give
+.no_block:
+    mov     r13d, -ENOMEM
+.give:
+    mov     rdi, [rbx + conn.worker]        ; (nothing was written into it)
+    mov     rsi, r14
+    mov     rdx, r15
+    call    ha_buffer_give
+    mov     eax, r13d
     jmp     .out
 .no_memory:
     mov     eax, -ENOMEM
 .out:
     add     rsp, 16
+    pop     r15
+    pop     r14
     pop     r13
     pop     r12
     pop     rbx
@@ -116,8 +137,9 @@ ha_tls_open:
 
 ; -----------------------------------------------------------------------------
 ; ha_tls_free: the connection's TLS layer gone: the engine's secrets wiped
-;   (httpasm_tls13_wipe: its keys and secrets), the records' buffers given back that a server's connection
-;   holds (closed with records half read, or half sent), an upstream's large content's freed, the block freed, conn.tls 0.
+;   (httpasm_tls13_wipe: its keys and secrets), the buffers given back that a server's connection
+;   holds (closed with records half read, or half sent; its engine's memory, when the handshake was not over or
+;   the connection never settled), an upstream's large content's freed, the block freed, conn.tls 0.
 ;   Nothing when the connection has none. Called as the connection's memory goes (ha_conn_free:
 ;   no event or io_uring operation names it any more, so no SEND still reads tout).
 ;   In: rdi = conn. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
@@ -125,14 +147,17 @@ ha_tls_open:
 global ha_tls_free:function hidden (ha_tls_free.end - ha_tls_free)
 align 16
 ha_tls_free:
-    push    rbx                             ; one push: aligned for the calls
+    push    rbx
+    push    r12
+    sub     rsp, 8                          ; two pushes + 8: aligned for the calls
     mov     rbx, [rdi + conn.tls]
     test    rbx, rbx
     jz      .out
     mov     qword [rdi + conn.tls], 0
+    mov     r12, [rdi + conn.worker]
     test    dword [rdi + conn.flags], C_UPSTREAM
     jnz     .wipe                           ; (an upstream's tin lies in its block, and it has no tout)
-    mov     rdi, [rdi + conn.worker]
+    mov     rdi, r12
     mov     rsi, [rbx + tlsc.tin]
     test    rsi, rsi
     jz      .no_tin
@@ -147,12 +172,21 @@ ha_tls_free:
     call    ha_buffer_give
 .wipe:
     mov     rdi, rbx
-    call    httpasm_tls13_wipe
+    call    httpasm_tls13_wipe              ; (its memory with it, wherever that is)
+    mov     rsi, [rbx + tlsc.memory]
+    test    rsi, rsi
+    jz      .settled
+    mov     rdi, r12
+    mov     rdx, [rbx + tlsc.memory_octets]
+    call    ha_buffer_give
+.settled:
     mov     rdi, [rbx + tlsc.tout_bulk]     ; (an upstream closed in the middle of a large
     call    free wrt ..plt                  ; content: free(NULL) does nothing otherwise)
     mov     rdi, rbx
     call    free wrt ..plt
 .out:
+    add     rsp, 8
+    pop     r12
     pop     rbx
     ret
 .end:
@@ -187,13 +221,18 @@ ha_tls_borrow:
 
 ; -----------------------------------------------------------------------------
 ; ha_tls_rest: the records' buffer back to the worker unless a record is in it: a part of one, or one whose plaintext the input had
-;   no room for yet (tlsc.pt points into it then, and tin_len counts it). ha_conn_rest's part for HTTPS.
+;   no room for yet (tlsc.pt points into it then, and tin_len counts it). ha_conn_rest's part for HTTPS. Once the handshake is over the
+;   engine's memory goes back as well: the engine moves what it still needs into the room behind the record (ha_tls_settle),
+;   as soon as its last flight was taken for the socket. (One that cannot settle is asked at each of its drives: a few compares.)
 ;   In: rdi = conn (a server's, with its TLS layer). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_tls_rest:function hidden (ha_tls_rest.end - ha_tls_rest)
 align 16
 ha_tls_rest:
     mov     rax, [rdi + conn.tls]
+    cmp     qword [rax + tlsc.memory], 0
+    jne     .handshake
+.records:
     cmp     qword [rax + tlsc.tin_len], 0
     jne     .out
     mov     rsi, [rax + tlsc.tin]
@@ -206,6 +245,26 @@ ha_tls_rest:
     jmp     ha_buffer_give                  ; (a tail call)
 .out:
     ret
+.handshake:
+    push    rdi                             ; (aligned for the calls)
+    mov     rdi, rax                        ; the engine's connection: the block's start
+    lea     rsi, [rax + TLSC_SIZE]
+    mov     edx, TLS_ROOM
+    call    ha_tls_settle
+    mov     rdi, [rsp]
+    test    eax, eax
+    mov     rax, [rdi + conn.tls]
+    jnz     .unsettled
+    mov     rsi, [rax + tlsc.memory]
+    mov     rdx, [rax + tlsc.memory_octets]
+    mov     qword [rax + tlsc.memory], 0
+    mov     rdi, [rdi + conn.worker]
+    call    ha_buffer_give                  ; (wiped)
+    mov     rdi, [rsp]
+    mov     rax, [rdi + conn.tls]
+.unsettled:
+    add     rsp, 8
+    jmp     .records
 .end:
 
 ; -----------------------------------------------------------------------------
