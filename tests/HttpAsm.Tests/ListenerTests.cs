@@ -301,17 +301,7 @@ public sealed class ListenerTests
     /// <returns>The addresses, one per listening socket.</returns>
     private static List<string> ListeningOn(string table, int port)
     {
-        string suffix = ":" + port.ToString("X4", System.Globalization.CultureInfo.InvariantCulture);
-        List<string> found = [];
-        foreach (string line in File.ReadLines(table).Skip(1))
-        {
-            string[] f = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            if (f.Length > 3 && f[3] == "0A" && f[1].EndsWith(suffix, StringComparison.Ordinal))
-            {
-                found.Add(f[1][..^suffix.Length]);
-            }
-        }
-
+        List<string> found = [.. SocketTable.At(table, port).Where(socket => socket[3] == "0A").Select(socket => socket[1][..socket[1].LastIndexOf(':')])];   // (0A: TCP_LISTEN)
         found.Sort(StringComparer.Ordinal);
         return found;
     }
