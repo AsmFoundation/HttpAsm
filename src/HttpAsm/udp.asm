@@ -26,8 +26,9 @@
 ; messages with one sendmmsg per run of one family. What a full socket buffer refuses (EAGAIN, ENOBUFS) is dropped, as a
 ; network drops what its queue cannot hold: the connection's recovery sends it again, and the pacer keeps bursts to what
 ; the path carries, so this is the rare case (the flagship step measures it); a UDP_SEGMENT the route cannot take (EIO:
-; no checksum offload) is sent again one datagram at a time and turns GSO off for the start; a datagram larger than the
-; interface (EMSGSIZE: a DPLPMTUD probe past the link) is dropped - lost, as the probe it is.
+; no checksum offload) is sent again one datagram at a time and turns GSO off for the start, and so does one refused by a
+; kernel that has no GSO (EINVAL: gVisor's; ha_udp_segments); a datagram larger than the interface (EMSGSIZE: a DPLPMTUD
+; probe past the link) is dropped - lost, as the probe it is.
 ; =============================================================================
 default rel
 %include "httpasm.inc"
@@ -292,6 +293,40 @@ ha_udp_room:
     mov     eax, SYS_setsockopt             ; (edi, esi, edx and r10 as they were: a system call keeps them)
     syscall
     add     rsp, RO_FRAME
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_udp_segments: (M5's client, C5) whether the kernel knows UDP_SEGMENT, asked where it refused a train with EINVAL,
+; which means one of two things. A kernel without the option refuses every train: gVisor's, in which containers are run
+; apart from their host. Whoever goes on asking it gets nothing out that takes more than one datagram, as a server's
+; first flight does. (Until 2026-12-27 the server did, and inside gVisor its handshakes had no end.) Linux means
+; that train alone: its datagrams are larger than the link now (EINVAL up to 6.13, EMSGSIZE since), or its source address
+; has gone (up to 5.3, ENETUNREACH since). Whoever stopped asking for that would pay a system call for each datagram for
+; the rest of its life, because one route changed. The option's own value tells the two apart: Linux gives it since 4.18,
+; the version that brought trains; the other kernel knows no such option (ENOPROTOOPT). Setting it would not tell: gVisor
+; takes any value there and does nothing.
+;   In: edi = a UDP socket. Out: eax = 1 (known: the refusal was about that train), 0 (unknown: none will pass).
+;   Clobbers rcx, rdx, rsi, r8, r10, r11 and the flags.
+; -----------------------------------------------------------------------------
+UG_VALUE    equ 0       ; the option's value: not looked at
+UG_LENGTH   equ 4       ; its length, which getsockopt writes back
+UG_FRAME    equ 24      ; entered at 8 past 16: 24 more is 16-aligned (a system call alone: kept for any later call)
+
+global ha_udp_segments:function hidden (ha_udp_segments.end - ha_udp_segments)
+align 16
+ha_udp_segments:
+    sub     rsp, UG_FRAME
+    mov     dword [rsp + UG_LENGTH], 4
+    mov     esi, SOL_UDP
+    mov     edx, UDP_SEGMENT
+    lea     r10, [rsp + UG_VALUE]
+    lea     r8, [rsp + UG_LENGTH]
+    mov     eax, SYS_getsockopt
+    syscall
+    not     eax                             ; 0 becomes -1, -errno a number from 0 on: the sign bit is the answer
+    shr     eax, 31
+    add     rsp, UG_FRAME
     ret
 .end:
 
@@ -804,8 +839,9 @@ ha_udp_commit:
 ; empties the area. A run the kernel takes in part is sent again from where it stopped; what a full socket buffer
 ; (EAGAIN, ENOBUFS) refuses is dropped, as a network drops what its queue cannot hold (QUIC's recovery sends it again:
 ; the pacer keeps bursts to what the path carries, so this is the rare case); EIO on a UDP_SEGMENT message (the route
-; cannot segment) turns GSO off for the start and sends that message's datagrams one by one; EMSGSIZE (a datagram past
-; the interface's MTU: a DPLPMTUD probe) drops the message alone.
+; cannot segment) turns GSO off for the start and sends that message's datagrams one by one; (C5) EINVAL on one sends
+; them one by one as well, and turns GSO off where the kernel does not know it (ha_udp_segments); EMSGSIZE (a datagram
+; past the interface's MTU: a DPLPMTUD probe) drops the message alone.
 ;   In: rbx = worker (with QUIC). Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global ha_udp_flush:function hidden (ha_udp_flush.end - ha_udp_flush)
@@ -861,22 +897,33 @@ ha_udp_flush:
     jmp     .run
 .failed:
     ; The first message of what remains was refused. EIO with a segment size: the route cannot take GSO - its
-    ; datagrams one by one, and none of the start's later bursts segmented (ha_udp_commit). EMSGSIZE and other
-    ; refusals of one message: it alone is dropped. EAGAIN, ENOBUFS (the socket's buffer full): the rest of the
-    ; run is dropped, the turn going on.
+    ; datagrams one by one, and none of the start's later bursts segmented (qd_send). EINVAL with one: the same where
+    ; the kernel does not know GSO; where it does, this train's datagrams one by one, each to be judged by itself, and
+    ; the later bursts as before. EMSGSIZE and other refusals of one message: it alone is dropped. EAGAIN, ENOBUFS (the
+    ; socket's buffer full): the rest of the run is dropped, the turn going on.
     cmp     eax, -EAGAIN
     je      .drop_run
     cmp     eax, -ENOBUFS
     je      .drop_run
     cmp     eax, -EIO
+    je      .train
+    cmp     eax, -EINVAL
     jne     .drop_one
+.train:
     imul    rcx, r14, MMSG_SIZE
     lea     rcx, [r13 + TX_MSGS + rcx]
-    mov     rax, [rcx + MMSG_IOV]
-    mov     eax, [rax + 8]                  ; its octets
-    cmp     eax, [rcx + MMSG_LEN]
+    mov     rdx, [rcx + MMSG_IOV]
+    mov     edx, [rdx + 8]                  ; its octets
+    cmp     edx, [rcx + MMSG_LEN]
     jbe     .drop_one                       ; one datagram: GSO was not the cause
+    cmp     eax, -EIO
+    je      .no_segments
+    call    ha_udp_segments                 ; (edi: the socket that refused it, which the system call left there)
+    test    eax, eax
+    jnz     .split
+.no_segments:
     or      dword [r12 + quicw.flags], QW_GSO_OFF
+.split:
     mov     edi, ebp
     mov     esi, r14d
     call    split_send

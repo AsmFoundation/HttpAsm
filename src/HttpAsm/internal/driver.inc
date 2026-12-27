@@ -1141,8 +1141,8 @@ struc quicw
     .events:            resb QD_EVENTS * httpasm_quic_event_size
 endstruc
 
-QW_GSO_OFF          equ 0x01    ; a UDP_SEGMENT send failed (EIO: no checksum offload on the route): one
-                                ; datagram a message from then on, for this start
+QW_GSO_OFF          equ 0x01    ; no UDP_SEGMENT send will pass (EIO: no checksum offload on the route; EINVAL: a kernel
+                                ; without it, ha_udp_segments): one datagram a message from then on, for this start
                                 ; (0x02: M4's QW_NO_PWAIT2, worker.no_pwait2 since M5's C4a)
 
 ; An ID table slot (40 octets): linear probing, a removal shifting the cluster back (no tombstones).
@@ -2035,6 +2035,9 @@ UH2_AT_ONCE         equ 65536       ; (C5) octets of a content that a server's k
                                     ; long a content has to be before anybody asks whether it is on its way as its answer ends, for the question is a system call
 UH2_PARTED_LOOK     equ 250         ; (C5) ms from one look after a connection that closes in stages to the next (ha_uh2_expire): nothing else says that
                                     ; the server's kernel has all of it
+UH2_UNTOLD          equ 0x7FFFFFFF  ; (C5) uh2_on_the_way's answer where the kernel has none: more octets than a socket holds
+UH2_FIRST_FLIGHT    equ 12000       ; (C5) octets that a connection sends before it has heard anything of them: ten segments (RFC 6928) of a link that carries 1,280 at a
+                                    ; time. Whatever sent no more altogether has sent all of it, though the kernel does not say so (uh2_parts)
 UH2_PING_AHEAD      equ 65536       ; (C5) octets: so few that wait before our PING need no time beside its answer's (uh2_ping_send)
 UH2_REQUEST_FIELDS  equ HTTPASM_CLIENT_FIELDS - 4   ; a request head's fields parsed back: room for 4 pseudo-fields
 ; uh2.flags
@@ -2197,8 +2200,8 @@ struc uqw
     .now:               resq 1  ; CLOCK_MONOTONIC in microseconds, as last read (uh3_clock)
     .decoder_size:      resq 1  ; what a connection's QPACK decoder and encoder take, without a dynamic table: room behind its block
     .encoder_size:      resq 1  ; (each connection has its own: a codec that refused its server's octets takes and gives no more)
-    .gso_off:           resd 1  ; 1 once a UDP_SEGMENT send failed (EIO: no checksum offload on the route; EINVAL: a kernel
-                                ; without it): one datagram a send from then on
+    .gso_off:           resd 1  ; 1 once no UDP_SEGMENT send will pass (EIO: no checksum offload on the route; EINVAL: a kernel
+                                ; without it, ha_udp_segments): one datagram a send from then on
     .conns:             resd 1  ; HTTP/3 connections open on the worker: the heap has room for each
     .h3event:           resb httpasm_h3_event_size
     .events:            resb UQ_EVENTS * httpasm_quic_event_size
@@ -2600,6 +2603,7 @@ extern ha_up_look           ; upstream.asm: (rdi = worker, under SCHED_BATCH, rs
 extern ha_up_awake          ; (rdi = worker, worker.sched_from set): the timed wait is over, and says how it is scheduled from here on
 extern ha_up_clock          ; () -> rax CLOCK_MONOTONIC's microseconds; clobbers the caller-saved registers
 extern ha_udp_room          ; udp.asm: (edi = a UDP socket) its receive buffer made what QUIC needs; clobbers rax, rcx, rdx, rsi, rdi, r8, r10, r11
+extern ha_udp_segments      ; udp.asm: (edi = a UDP socket) -> eax = 1 when the kernel knows UDP_SEGMENT, else 0; clobbers rcx, rdx, rsi, r8, r10, r11
 ; (M5's client, C4a) uh3.asm's entries - from upstream.asm, connection.asm and server.asm -, and what uh2.asm hands it
 extern ha_uh3_expire        ; (rdi = worker, with worker.uquic): the QUIC timers that are due run
 extern ha_uh3_timeout       ; (rdi = worker, with worker.uquic) -> rax us to the earliest QUIC timer, 0 due, -1 none

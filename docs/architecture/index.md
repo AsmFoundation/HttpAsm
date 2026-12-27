@@ -91,7 +91,8 @@ CI runs it on GitHub's Ubuntu runners, on a newer one. The io_uring backend need
 back to epoll, worker by worker, wherever the kernel refuses a ring. QUIC's datapath is the kernel's UDP,
 batched (receives a batch of GRO messages at a time, sends each connection's burst as one GSO train), and
 datagrams find their worker through a classic BPF program on the port's SO_REUSEPORT group, which needs no
-privilege (see [The datapath](quic/datapath.md)).
+privilege (see [The datapath](quic/datapath.md)). In a gVisor sandbox the same library runs over a kernel that does
+less and says less ([The system](../guide/configuration.md#the-system)).
 
 ## The surfaces
 

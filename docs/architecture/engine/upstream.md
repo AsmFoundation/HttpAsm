@@ -187,6 +187,7 @@ bursts keeps as many as its largest burst had requests.
   with a reset and drop what it still had to send. So the FIN goes behind the content, what comes is discarded, and the connection is gone once the server has closed.
   The same goes for a server that was reading yet as its answer ended, until it answers a later request: what its kernel has acknowledged, its program need not have read.
   Whether it was, the client's kernel tells as the answer's end is read: some of a content of 64 KiB or more was on its way. What the server's kernel had whole by then passes for read.
+  A kernel that does not say (gVisor's) leaves it open. There a connection closes so whenever it sent more than 12,000 octets up to its last content's end: no more than that leaves at once.
   A worker that stops gives such a server a second for the last of it.
 - **A reader that waits holds back its own stream:** a streamed body's window is granted back as its reader takes octets,
   while the connection's other streams go on.

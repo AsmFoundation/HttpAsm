@@ -1164,9 +1164,10 @@ uh2_went:
 ;   content ends counts for the connection from here on, unless another's lies further on (uh2.content_end: uh2_lingers, uh2_parts). Every other end of
 ;   a stream - a cancel, a window that passed, a reset, a refusal - leaves what was sent of it to nobody, and does not come by here.
 ;   Where some of the content is on its way yet, the server answered first and reads on (UH2F_READS_ON). The kernel knows, and is asked where the content is
-;   long enough for it (UH2_AT_ONCE; octets of other streams between it and the last one's end pass for its own, which costs a question at the most). Over
-;   TLS its own octets around what went behind the content may pass for some of it, as in uh2_parts: the connection waits for its server's close then, and
-;   loses nothing. The answer to a stream that began behind the content ends that: a server reads a connection's frames in their order.
+;   long enough for it (UH2_AT_ONCE; octets of other streams between it and the last one's end pass for its own, which costs a question at the most). One
+;   that does not say (UH2_UNTOLD) leaves it possible, and that is enough. Over TLS its own octets around what went behind the content may pass for some of
+;   it, as in uh2_parts: the connection waits for its server's close then, and loses nothing. The answer to a stream that began behind the content ends
+;   that: a server reads a connection's frames in their order.
 ;   In: rbx = conn, r12 = uh2, r13 = usend. Clobbers rax, rcx, rdx, rsi, rdi, r11.
 ; -----------------------------------------------------------------------------
 align 16
@@ -1210,6 +1211,10 @@ uh2_content_wanted:
 ;   connection closes in stages though nothing is on its way. (Until 2026-12-27 it closed at once then, and 13 of 600 contents whose server was reading as
 ;   their connection was to close lost their end.) Not covered is a content that the server's kernel had whole by the time that its answer was read here:
 ;   nothing tells it from one that was read.
+;   Where the kernel does not say what is on its way (UH2_UNTOLD), all that the connection sent up to the content's end counts in its place. A first flight
+;   (UH2_FIRST_FLIGHT) left at once, and our FIN goes behind it: what the server says of it finds nothing here to cut, but for what the network lost. Of
+;   anything longer some may lie here still, so such a connection waits for its server's close, which answers our FIN as a rule, and for its whole window
+;   where none comes.
 ;   HTTP/3's contents were acknowledged before it comes here (uh2_lingers).
 ;   What waits in the output then is of a content that was given up, or says something about the connection. It goes nowhere: TLS's state is gone behind
 ;   its close_notify, and only the FIN would keep those octets from leaving in the clear.
@@ -1227,8 +1232,13 @@ uh2_parts:
     jnz     .no                             ; its end has not even left, for which the time is over
     test    dword [r12 + uh2.flags], UH2F_READS_ON
     jnz     .parts
+    cmp     eax, UH2_UNTOLD
+    jne     .told
+    mov     ecx, UH2_FIRST_FLIGHT
+    mov     rax, [r12 + uh2.content_end]
+.told:
     cmp     rcx, rax
-    jae     .no                             ; whatever is on its way came behind the content
+    jae     .no                             ; whatever is on its way came behind the content (or: all of it left at once)
 .parts:
     sub     rsp, 8                          ; aligned for the calls
     mov     rax, [rbx + conn.wlen]
@@ -1261,8 +1271,10 @@ uh2_parts:
     ret
 
 ; -----------------------------------------------------------------------------
-; uh2_on_the_way: (C5) the octets that the socket has and the server's kernel has not acknowledged, TLS's own and our FIN among them; 0 too where the kernel
-;   does not say. In: rbx = conn (over TCP). Out: rax. Clobbers rcx, rdx, rsi, rdi, r11.
+; uh2_on_the_way: (C5) the octets that the socket has and the server's kernel has not acknowledged, TLS's own and our FIN among them. Where the kernel does
+;   not say, UH2_UNTOLD: any of them may be on their way then, and whoever closes the connection must not take that silence for their arrival. (gVisor's
+;   knows this question of no TCP socket. Until 2026-12-27 it counted as 0, and there a content whose answer came first was cut as its connection closed.)
+;   In: rbx = conn (over TCP). Out: rax. Clobbers rcx, rdx, rsi, rdi, r11.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_on_the_way:
@@ -1272,7 +1284,10 @@ uh2_on_the_way:
     mov     rdx, rsp
     mov     eax, SYS_ioctl
     syscall
-    pop     rax
+    test    eax, eax
+    pop     rax                             ; (this and the mov leave the flags)
+    mov     ecx, UH2_UNTOLD
+    cmovnz  eax, ecx
     ret
 
 ; -----------------------------------------------------------------------------
@@ -4521,11 +4536,15 @@ uh2_ping_send:
 ; -----------------------------------------------------------------------------
 ; uh2_taken: (C5) how many octets of the output the server's kernel has, as far as our socket knows: those that left it, less the ones on their way. Over
 ;   TLS it is a little off, by the records that wait for the socket (some 64 KiB at the most) and by TLS's own octets: good enough to see whether anything
-;   moves, and no exact count (uh2_lingers has one). In: rbx = conn (over TCP), r12 = uh2. Out: rax, signed. Clobbers rcx, rdx, rsi, rdi, r11.
+;   moves, and no exact count (uh2_lingers has one). Where the kernel does not say what is on its way, all that left the output counts: what our socket
+;   takes shows that a server moves as well, in lumps. In: rbx = conn (over TCP), r12 = uh2. Out: rax, signed. Clobbers rcx, rdx, rsi, rdi, r11.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_taken:
     call    uh2_on_the_way
+    xor     ecx, ecx
+    cmp     eax, UH2_UNTOLD
+    cmove   eax, ecx
     neg     rax
     add     rax, [r12 + uh2.left]
     ret

@@ -31,6 +31,15 @@ while other threads run, since every tier computes the same results. See [CPU ti
   processes, and a worker past it silently runs on epoll. Raise it (`ulimit -l`, systemd's `LimitMEMLOCK=`) for large
   or many servers, and check `httpasm_server_io`.
 - **Containers:** Docker's default seccomp profile refuses io_uring; a server asking for it runs on epoll there.
+- **gVisor,** the sandbox in which some platforms run containers (tried with release-20261226.0): servers and clients
+  of all three versions work there, on epoll. Its kernel does less than Linux and says less:
+  - A server on `0.0.0.0` answers QUIC from the address that the sandbox picks for the route, not from the one that its
+    client used. Where a container has several addresses, name the one that clients come to.
+  - Datagrams go one a call and carry no ECN mark.
+  - Nobody says what the other side's kernel has. A peer is seen to move only when our own socket has room again, so
+    `idle_timeout_ms` and `response_timeout_ms` need time for all that a socket holds at the slowest pace you expect. And
+    an HTTP/2 connection that carried requests' contents waits for its server's close when the client ends it, unless it
+    sent no more than 12,000 octets.
 - **Thread stacks:** a few calls need deep stacks - RSA signing about 48 KiB, loading a private key about 90 KiB, a
   PKCS #12 file about 125 KiB. Threads of the program's own that call them need room for that; every large frame
   touches its pages in order, so too small a stack faults on its guard page instead of writing past it. See

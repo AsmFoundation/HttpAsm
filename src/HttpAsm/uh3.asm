@@ -959,9 +959,12 @@ uh3_mark:
 
 ; -----------------------------------------------------------------------------
 ; uh3_send: a train of datagrams on the connected socket: several in one sendmsg that the kernel cuts (UDP_SEGMENT), one
-;   alone with sendto. A route that cannot segment (EIO), or a kernel that does not know the option (EINVAL), sends them one
-;   by one from then on (uqw.gso_off). A datagram the kernel refuses for itself - larger than the link (EMSGSIZE: a DPLPMTUD
-;   probe past it), no route now, a firewall's EPERM, a device queue full (ENOBUFS) - is lost, as the network would lose it.
+;   alone with sendto. A route that cannot segment (EIO), or a kernel that does not know the option (EINVAL, and it says so
+;   when asked: ha_udp_segments), sends them one by one from then on (uqw.gso_off). (C5) A kernel that knows it and says EINVAL
+;   means this train - the link got smaller, or the socket's address has gone -, which alone is cut, each of its datagrams then
+;   judged by itself: a program whose machine changed its network keeps its trains. A datagram the kernel refuses for itself -
+;   larger than the link (EMSGSIZE: a DPLPMTUD probe past it), no route now, a firewall's EPERM, a device queue full (ENOBUFS) -
+;   is lost, as the network would lose it.
 ;   An ICMP refusal the socket reports is noted (UH2F_REFUSED) and the same datagram sent again: the report took the call.
 ;   In: rbx = conn, r12 = its block, r13 = the uqw, rdi = the octets, esi = their count, edx = the datagrams' size (the last
 ;   possibly shorter); called with rsp 16-aligned. Out: eax = the octets dealt with: all, or fewer once the socket was full.
@@ -972,6 +975,7 @@ SN_MSG      equ 16      ; struct msghdr (56)
 SN_CMSG     equ 72      ; UDP_SEGMENT's control message: 16 + a uint16_t, 24 with its padding
 SN_SIZE     equ 96      ; the datagrams' size
 SN_ONE      equ 100     ; the one datagram's octets being sent
+SN_CUT      equ 104     ; not 0: this train goes one datagram at a time
 SN_FRAME    equ 112     ; three pushes + 112: aligned
 align 16
 uh3_send:
@@ -982,6 +986,8 @@ uh3_send:
     mov     r14, rdi
     mov     r15d, esi
     mov     [rsp + SN_SIZE], edx
+    mov     eax, [r13 + uqw.gso_off]
+    mov     [rsp + SN_CUT], eax
     xor     ebp, ebp                        ; the offset reached
 .next:
     mov     eax, r15d
@@ -990,7 +996,7 @@ uh3_send:
     mov     ecx, [rsp + SN_SIZE]
     cmp     eax, ecx
     jbe     .one                            ; the last, or the only one
-    cmp     dword [r13 + uqw.gso_off], 0
+    cmp     dword [rsp + SN_CUT], 0
     jne     .cut
     lea     rcx, [r14 + rbp]
     mov     [rsp + SN_IOV], rcx
@@ -1033,11 +1039,18 @@ uh3_send:
     cmp     rax, -EIO
     je      .no_segments
     cmp     rax, -EINVAL
-    je      .no_segments
+    je      .which
     mov     ebp, r15d                       ; lost, every one of it: each alone would meet the same
     jmp     .out
+.which:
+    mov     edi, [rbx + conn.fd]
+    call    ha_udp_segments
+    test    eax, eax
+    jnz     .this_one
 .no_segments:
     mov     dword [r13 + uqw.gso_off], 1
+.this_one:
+    mov     dword [rsp + SN_CUT], 1
     jmp     .next
 .refused:
     call    uh3_refused

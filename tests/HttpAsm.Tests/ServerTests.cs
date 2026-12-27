@@ -1047,11 +1047,20 @@ public sealed class ServerTests
 
     /// <summary>
     /// A client that reads as fast as any, and then stops with megabytes on their way, is cut at the
-    /// end of the first window in which it took nothing, so two windows behind its last read at the
-    /// most: what it had taken before is counted once, in the window it took it in. It cannot see
-    /// the close itself, behind all that it has not read; the kernel's table of connections says
-    /// that the server let go of it.
+    /// end of the first window in which its kernel took nothing, so two windows behind the last octet
+    /// that it did take, at the most: what it had taken before is counted once, in the window it took
+    /// it in. It cannot see the close itself, behind all that it has not read; the kernel's table of
+    /// connections says that the server let go of it, and until then how much of the answer waits.
     /// </summary>
+    /// <remarks>
+    /// The last octet is not the last one read. The server's kernel asks a full one for room, 200 ms
+    /// behind it, then 600, and that one finds a little more: each time a window may begin anew.
+    /// (Counted from the last read, eight rounds of eight took 1.2 s and more on a machine at five
+    /// times its load.) So each round stops at another place of the server's window: where the kernel's
+    /// 200 ms end at its edge they do so every time, and the connection is kept for all of the next.
+    /// A client that such a machine keeps from reading for a whole window is rightly cut while it
+    /// reads; that round shows nothing.
+    /// </remarks>
     [Fact]
     [Requirement("RFC9112-9.5-3")]
     public void CutsAReaderThatStops()
@@ -1061,38 +1070,57 @@ public sealed class ServerTests
         byte[] big = RandomBytes(32 << 20);
         using var server = new TestServer(x => x.Respond(200, big), idleMs: Timeout);
         long kept = long.MaxValue;
-        for (int left = 8; left > 0 && kept >= 2 * Timeout; left--)
+        for (int left = 12; left > 0 && kept >= 2 * Timeout; left--)
         {
             using var c = new RawConnection(server.Port, receiveBuffer: 65536);
             c.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
-            for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < Timeout * 3 / 2;)
+            var pace = new ReadingPace();
+            long read = 0;
+            bool reads = true;
+            int until = (Timeout * 12 / 5) - ((12 - left) * Timeout / 12);      // (another place of a window each time)
+            while (reads && pace.ElapsedMs < until)
             {
-                Assert.Equal(1 << 18, c.ReadSlowly(1 << 18, 65536, 5).Length);
+                int come = c.ReadSlowly(1 << 18, 65536, 5, octets => pace.Came(read + octets)).Length;
+                read += come;
+                reads = come == 1 << 18;
             }
 
-            var silent = Stopwatch.StartNew();
-            Assert.True(Holds(server.Port, c.LocalPort), "the connection was cut while its client read");
-            while (Holds(server.Port, c.LocalPort) && silent.ElapsedMilliseconds < 4 * Timeout)
+            var still = Stopwatch.StartNew();
+            string? waits = Waits(server.Port, c.LocalPort);
+            if (!reads || waits is null)
             {
-                Pause.AtLeast(10);
+                long slowest = Math.Max(pace.Slowest(200_000), pace.SinceLast);
+                Assert.True(slowest >= Timeout * 9 / 10, $"the connection was cut while its client read, {slowest} ms for 200 KB at the most");
+                continue;
             }
 
-            kept = Math.Min(kept, silent.ElapsedMilliseconds);
+            for (var clock = Stopwatch.StartNew(); waits is not null && clock.ElapsedMilliseconds < 12 * Timeout; Pause.AtLeast(10))
+            {
+                string? now = Waits(server.Port, c.LocalPort);
+                if (now is not null && now != waits)
+                {
+                    still.Restart();
+                }
+
+                waits = now;
+            }
+
+            kept = Math.Min(kept, still.ElapsedMilliseconds);
         }
 
-        Assert.True(kept < 2 * Timeout, $"kept for {kept} ms at the least behind the last read");
+        Assert.True(kept < 2 * Timeout, $"kept for {kept} ms at the least behind the last octet that moved");
     }
 
-    /// <summary>Whether a server's side of a connection over 127.0.0.1 is open still, by /proc/net/tcp: ESTABLISHED (01), which a socket is no longer once
-    /// it is closed, whatever its kernel has left to send.</summary>
+    /// <summary>What a server's side of a connection over 127.0.0.1 has to send still, or has sent and not heard of, by /proc/net/tcp: it changes with every
+    /// octet that the client's kernel takes. A socket is ESTABLISHED (01) no longer once it is closed, whatever its kernel has left to send.</summary>
     /// <param name="server">The server's port.</param>
     /// <param name="client">The client's port.</param>
-    /// <returns>True while it is.</returns>
-    private static bool Holds(int server, int client)
+    /// <returns>The octets, as the kernel writes them; null once the server's side is closed.</returns>
+    private static string? Waits(int server, int client)
     {
-        // "  sl  local_address rem_address   st ...": addresses and ports in hexadecimal
+        // "  sl  local_address rem_address   st tx_queue rx_queue ...": all in hexadecimal
         string sides = string.Create(CultureInfo.InvariantCulture, $" 0100007F:{server:X4} 0100007F:{client:X4} 01 ");
-        return File.ReadLines("/proc/net/tcp").Any(line => line.Contains(sides, StringComparison.Ordinal));
+        return File.ReadLines("/proc/net/tcp").FirstOrDefault(line => line.Contains(sides, StringComparison.Ordinal))?.Split(' ', StringSplitOptions.RemoveEmptyEntries)[4];
     }
 
     /// <summary>

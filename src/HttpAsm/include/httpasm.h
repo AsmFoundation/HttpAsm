@@ -8259,7 +8259,9 @@ typedef struct httpasm_quic_event {
 } httpasm_quic_event;
 
 /* What httpasm_quic_send wrote (48 octets): count datagrams of size octets each, the last one
- * possibly shorter, length in all - one sendmsg with UDP_SEGMENT = size. */
+ * possibly shorter, length in all - one sendmsg with UDP_SEGMENT = size. A route that cannot cut
+ * it refuses that with EIO, and a kernel without the option with EINVAL, gVisor's for one, each time:
+ * send the datagrams one by one then, or no handshake ends whose flight takes more than one. */
 typedef struct httpasm_quic_burst {
     uint64_t size;
     uint64_t count;
@@ -8904,7 +8906,8 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * busy or off its CPU waits there, and what finds no room is lost, which its sender takes for
  * congestion. The kernel lets a socket have net.core.rmem_max at most - 208 KiB on many systems as
  * installed: raise it where HTTP/3 carries uploads), and each connection's bursts are sent as one
- * datagram train each (UDP_SEGMENT), several connections'
+ * datagram train each (UDP_SEGMENT; one datagram at a time where the route or the kernel cannot
+ * cut a train: a device without checksum offload, a gVisor sandbox), several connections'
  * in one sendmmsg; the IP layer's own path-MTU discovery is off (IP_PMTUDISC_PROBE): the
  * transport's DPLPMTUD sizes datagrams. A client's first datagram starts a connection (a Version
  * Negotiation answers a version the configuration does not accept; a Retry comes first under

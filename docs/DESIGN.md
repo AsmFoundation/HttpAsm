@@ -7647,7 +7647,8 @@ picks and the approved architecture review of that day, section 1):
           the source address - and one sendmmsg goes per run of one family. A full buffer (EAGAIN, ENOBUFS) drops the run's
           rest, as a network drops what its queue cannot hold (QUIC's recovery sends it again); a short count sends the rest
           again; a route that cannot segment (EIO) gets that message's datagrams one by one and the worker asks for no
-          segmentation for the rest of the start (a burst is then one datagram's room); EMSGSIZE drops the one message (a
+          segmentation for the rest of the start (a burst is then one datagram's room; since 2026-12-27 so does a kernel
+          without the option, which says EINVAL: C5's record); EMSGSIZE drops the one message (a
           DPLPMTUD probe past the link). A receive that fails past EAGAIN (ENOMEM) rests both sockets for 100 ms, as the
           listeners rest: watched again at once, they would wake the worker again and again.
         - *The driver* (`quic_driver.asm`): the ID table holds every ID of every connection the worker holds - its

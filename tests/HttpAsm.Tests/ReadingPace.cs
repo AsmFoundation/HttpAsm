@@ -17,6 +17,9 @@ internal sealed class ReadingPace
     /// <summary>How long it has been reading, ms.</summary>
     public long ElapsedMs => _clock.ElapsedMilliseconds;
 
+    /// <summary>How long ago the last octets came, ms: a connection that is reset takes what lies unread with it, so a reader that was held up behind them sees none that would show it (<see cref="Slowest"/>).</summary>
+    public long SinceLast => _clock.ElapsedMilliseconds - _marks[^1].At;
+
     /// <summary>So many octets have come by now. Call it behind each read, on the reader's own thread.</summary>
     /// <param name="octets">How many in all.</param>
     public void Came(long octets) => _marks.Add((_clock.ElapsedMilliseconds, octets));

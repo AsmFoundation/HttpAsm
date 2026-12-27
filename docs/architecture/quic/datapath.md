@@ -24,9 +24,12 @@ TCP listener, on the same port, in the port's SO_REUSEPORT group.
   worker's send area and becomes one message with a UDP_SEGMENT control message (GSO: the kernel cuts the
   train), its ECN mark and its source address. Up to 16 connections' bursts leave in one `sendmmsg`.
 - **What a full socket buffer refuses is dropped,** as a network drops what its queue cannot hold: the
-  connection's recovery sends it again, and the pacer keeps bursts to what the path carries. A route that
-  cannot take UDP_SEGMENT (no checksum offload) gets the train again one datagram at a time, and GSO is off
-  for the rest of the start.
+  connection's recovery sends it again, and the pacer keeps bursts to what the path carries.
+- **What a kernel will not cut goes one datagram at a time.** A route that cannot take UDP_SEGMENT (no checksum
+  offload) refuses every train, and so does a kernel without that option, such as gVisor's: the refused train
+  goes out datagram by datagram, and GSO is off for the rest of the start. Linux may also refuse a single train,
+  because the link got smaller or an address has gone. Then that one alone is cut. The error is the same for the
+  last two, so the kernel is asked whether it knows the option. The client's workers keep the same rules.
 
 ## Steering datagrams to their worker
 
@@ -55,7 +58,8 @@ connection's IDs stay unlinkable (RFC 9000 9.5).
 
 **Strays:** a datagram that still reaches another worker - coalesced by GRO with another connection's, or a
 group a restart reordered - is handed to its owner through a lock-free stack per worker (1,024 at once at most),
-and the owner is woken as answers wake it.
+and the owner is woken as answers wake it. gVisor's kernel takes the program and does not run it: its hash
+decides there, and whatever comes to the wrong worker is such a stray.
 
 ## Routing within a worker
 

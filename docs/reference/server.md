@@ -298,7 +298,8 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * busy or off its CPU waits there, and what finds no room is lost, which its sender takes for
  * congestion. The kernel lets a socket have net.core.rmem_max at most - 208 KiB on many systems as
  * installed: raise it where HTTP/3 carries uploads), and each connection's bursts are sent as one
- * datagram train each (UDP_SEGMENT), several connections'
+ * datagram train each (UDP_SEGMENT; one datagram at a time where the route or the kernel cannot
+ * cut a train: a device without checksum offload, a gVisor sandbox), several connections'
  * in one sendmmsg; the IP layer's own path-MTU discovery is off (IP_PMTUDISC_PROBE): the
  * transport's DPLPMTUD sizes datagrams. A client's first datagram starts a connection (a Version
  * Negotiation answers a version the configuration does not accept; a Retry comes first under

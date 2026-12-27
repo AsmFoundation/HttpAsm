@@ -529,8 +529,9 @@ public sealed class HttpClientForgettingTests
     }
 
     /// <summary>
-    /// A place that was forgotten costs nothing, in the C library's memory and in .NET's: what each of many left behind is less than a tenth of what one of them takes as long as it is known. Judged by the floor under the rounds: the least that was in use behind one of the last three, against
-    /// the least behind one of the first three. What the runtime takes for a while and gives back - a hundred thousand octets on a busy machine, as much as two thousand places may leave - lies above that floor; what leaks raises it with every place, and the longer it goes on the plainer it shows.
+    /// A place that was forgotten costs nothing, in the C library's memory and in .NET's: what each of many left behind is a small part of the 500 octets and more that one of them takes as long as it is known. Judged by the middle one of all the differences between a round and the one before,
+    /// for what leaks is in each of them. What else moves the two heaps is in a few: .NET's shared pool takes an array of 64 KiB and keeps it, and the C library's falls by a hundred thousand octets or by millions at once. Eighteen cases of 44 rounds on a busy machine had 40 octets a place at
+    /// most in the C library's middle and 2 in .NET's. (Until 2026-12-27 the least of the last three rounds was held against the least of the first three: eight such arrays failed a run of CI's, and in four of ten looks one fall would have hidden 500 octets a place.)
     /// </summary>
     /// <param name="way">The way.</param>
     /// <param name="engine">The engine.</param>
@@ -544,7 +545,7 @@ public sealed class HttpClientForgettingTests
         using var walk = new Walk(way, engine);
         var native = new List<long>();
         var managed = new List<long>();
-        for (int round = 0; round < 60; round++)
+        for (int round = 0; round < 40; round++)
         {
             for (int place = round * many; place < (round + 1) * many; place++)
             {
@@ -566,13 +567,13 @@ public sealed class HttpClientForgettingTests
 
             native.Add((long)Native.HeapInUse());
             managed.Add(GC.GetTotalMemory(true));
-            if (native.Count >= 6 && LeftOfEach(native) < 50 && LeftOfEach(managed) < 50)
+            if (native.Count >= 8 && LeftOfEach(native) < 100 && LeftOfEach(managed) < 50)
             {
                 return;
             }
         }
 
-        double LeftOfEach(List<long> rounds) => (rounds[^3..].Min() - rounds[..3].Min()) / (double)((rounds.Count - 3) * many);
+        double LeftOfEach(List<long> rounds) => rounds.Skip(1).Zip(rounds, (now, before) => now - before).Order().ElementAt((rounds.Count - 1) / 2) / (double)many;
         Assert.Fail(string.Create(CultureInfo.InvariantCulture, $"left of each place: {LeftOfEach(native):0} octets of the C library's and {LeftOfEach(managed):0} of .NET's. In use behind each round of {many}: {string.Join(' ', native.Zip(managed, (c, net) => $"{c}+{net}"))}"));
     }
 

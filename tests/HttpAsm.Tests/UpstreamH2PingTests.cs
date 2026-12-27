@@ -225,6 +225,7 @@ public sealed unsafe class UpstreamH2PingTests
         nint upstream = Upstream(origin.Port, o => o with { PingDelayMs = 100, PingTimeoutMs = way == Way.Blocked ? 2_000u : 1_000u });
         try
         {
+            long sent = clock.ElapsedMilliseconds;
             H2Call call = engine.Send(upstream, "POST", "/slow", body: content);
             call.Wait();
             long ended = clock.ElapsedMilliseconds;                 // (by the client: the server hears of a close behind the megabytes that are on their way still)
@@ -243,7 +244,9 @@ public sealed unsafe class UpstreamH2PingTests
                     break;
                 default:
                     Assert.Equal(Etimedout, call.Error);
-                    Assert.InRange(ended - Volatile.Read(ref begun), 2_000, 3_900);     // (its second end would come at 4.1 s)
+                    // (Its ping goes 100 ms behind the connection's beginning at the soonest, and may go before the server's first word: that one is a thread's, which a busy machine lets wait. A second end would come at 4.1 s.)
+                    Assert.InRange(ended - sent, 2_090, long.MaxValue);
+                    Assert.InRange(ended - Volatile.Read(ref begun), 0, 3_900);
                     break;
             }
 

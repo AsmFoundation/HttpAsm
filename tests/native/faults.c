@@ -159,7 +159,11 @@
  *      on a device without checksum offload: the worker must send them datagram by datagram and
  *      ask for no segmentation after the flush that met the refusal); a full send buffer on such
  *      a route (one run of messages refused with EAGAIN: its rest dropped, not sent from its next
- *      message; the next run taken in part: its rest sent again from its next message); and
+ *      message; the next run taken in part: its rest sent again from its next message);
+ *      (M5's client, C5) a kernel that does not know the option UDP_SEGMENT, as gVisor's, which refuses every train,
+ *      the server's and the upstream client's, with EINVAL, and the question for the option's value too (every train
+ *      must go datagram by datagram, and no worker ask for another), and a kernel that knows it and refuses each worker
+ *      one train (that one alone must be cut, and the same worker's next ones asked for as before); and
  *      every deferred answer's first call refused for memory (the exchange
  *      answerable again: a second call must succeed, over HTTP/1.1, HTTP/2 and QUIC); (M5's client, C5) and
  *      clients that never get the 64 KiB into which they seal a large content (seal.asm), whose records are smaller
@@ -175,7 +179,8 @@
  * check of a change to the listeners' resting (mutation testing's). (M4 step 6b) "faults sweep
  * NAME" runs one entry of part 4 whole and "faults lasting NAME" one call of part 2, by the names
  * the reports print: a mutation run's judges of one datapath's failures; "faults gso", "faults
- * eagain", "faults defer-nomem" and (M5's client, C5) "faults seal" run part 5's checks one by one.
+ * eagain", "faults defer-nomem" and (M5's client, C5) "faults no-option", "faults one-train" and
+ * "faults seal" run part 5's checks one by one.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -5174,6 +5179,7 @@ static void set_syscall(long packed)
  * creation (clone3) and write included, without calling them in the middle of its own work. */
 
 static int notify_nr = -1;                  /* the system call handed to the supervisor */
+static int notify_also[2] = { -1, -1 };     /* (M5's client, C5) two more of them, -1 for none (no call has that number) */
 static int notify_err;                      /* the errno of the call that fails */
 
 /* TWICE, STARVED: (C4b) or-ed to a sweep entry's errno (sweep_entry.err): what fails besides, for paths that only two
@@ -5258,14 +5264,20 @@ static void call_site_seen(uintptr_t from, long k)
 }
 
 /* (M4 step 6b) Part 5's send-path checks: the supervisor answers sendmmsg by a rule instead of by
- * count. notify_gso: a call whose first message carries UDP_SEGMENT fails with EIO, as a route
- * that cannot segment refuses it (the kernel's udp_send_skb: a device without checksum offload,
- * or IPsec), and a call holding such a message further on sends the messages before it - the
+ * count. notify_gso: which rule, 0 when none is in force. ROUTE_CANNOT: a call whose first message carries
+ * UDP_SEGMENT fails with EIO, as a route that cannot segment refuses it (the kernel's udp_send_skb: a device without
+ * checksum offload, or IPsec), and a call holding such a message further on sends the messages before it - the
  * supervisor makes that call itself, for its caller, as the kernel sends what precedes a refused
- * message and returns their count. notify_eagain (with notify_gso): the first call of two
+ * message and returns their count; (M5's client, C5) the upstream client's trains, a sendmsg each, meet the same
+ * (client_answer). (C5) KERNEL_CANNOT: the same with EINVAL, and whoever asks for the option's value hears
+ * ENOPROTOOPT (option_answer): so
+ * does gVisor answer, which knows neither. ONE_TRAIN: EINVAL for the first train of the server and of each of the
+ * clients' workers, everything else let through, the question for the option too: so does Linux refuse a train whose
+ * datagrams no longer fit their link (up to 6.13). notify_eagain (with ROUTE_CANNOT): the first call of two
  * messages or more that the GSO rule lets through fails with EAGAIN instead, as a full socket
  * buffer refuses a run; and the next such call (none asking for GSO) is taken in part - its first
  * message alone, as by a buffer that fills after it. */
+enum { ROUTE_CANNOT = 1, KERNEL_CANNOT, ONE_TRAIN };
 static int notify_gso;
 static int notify_eagain;
 
@@ -5275,10 +5287,15 @@ static int notify_eagain;
  * the calls made inside a run refused with EAGAIN (its rest sent, not dropped); the runs the
  * kernel took in part (notify_eagain's second run of two messages or more: its first message
  * alone); the calls after such a partial send that did not go on from the next message (the
- * run's rest not sent again); and, over every message of every call whatever its answer, those
- * whose ECN cmsg asks for ECT(0), and those asking for anything but ECT(0) or Not-ECT (ecn_of). */
+ * run's rest not sent again); over every message of every call whatever its answer, those
+ * whose ECN cmsg asks for ECT(0), and those asking for anything but ECT(0) or Not-ECT (ecn_of); (M5's client, C5) the
+ * server's calls with a train that ONE_TRAIN let through after the one it refused, made by the worker that met it; the
+ * client's trains refused, those of them from a worker that had met a refusal before (it kept asking), and those let
+ * through to a worker that had; the questions for the option's value; and the octets of the server's trains refused,
+ * with those that its socket sent one datagram at a time (a train that is lost instead comes again too, but only once
+ * QUIC has waited for its acknowledgment: a second in a handshake, which no count of requests served shows). */
 enum { GSO_REFUSED, GSO_LATE, GSO_EAGAIN, GSO_INSIDE, GSO_PARTIAL, GSO_RESUMED_ELSEWHERE, GSO_ECT0, GSO_ECN_WRONG,
-       GSO_COUNTS };
+       GSO_AFTER, GSO_CLIENT_REFUSED, GSO_CLIENT_LATE, GSO_CLIENT_AFTER, GSO_ASKED, GSO_OWED, GSO_PAID, GSO_COUNTS };
 static _Atomic long *gso_counts;
 
 /* The GSO rule's memory of the calls before, the supervisor's alone (one thread answers them all,
@@ -5295,6 +5312,13 @@ static int eagain_open;
  * judged: partial_open) */
 static uintptr_t partial_next;
 static int partial_open;
+/* (M5's client, C5) The threads that met a refusal, by their IDs: the server's worker (gso_answer), and
+ * the clients' workers whose train was refused (client_answer) - each keeps for itself whether it may ask again -, and
+ * the server's socket that was refused one, plus 1 (0: none yet), on which its datagrams have to go. */
+static uint32_t server_refused;
+static uint64_t server_socket;
+static uint32_t client_refused[256];
+static unsigned client_refused_count;
 
 /* carries_segment: whether a message's control holds a UDP_SEGMENT cmsg (a GSO send). Reads the
  * caller's memory directly: the supervisor is a thread of the process whose call it answers, and
@@ -5326,9 +5350,61 @@ static int ecn_of(struct msghdr *m)
     return -1;
 }
 
+/* client_answer: (M5's client, C5) the supervisor's answer to one sendmsg call under notify_gso, written into *response
+ * (its id already set): the rule's error, EIO or EINVAL, for a message asking for segmentation, which the upstream
+ * client's HTTP/3 connections alone send this way (uh3_send) - under ONE_TRAIN for a worker's first alone -, else the
+ * call let through: among them the server's datagrams one by one, which go this way as well (split_send). Counts into
+ * gso_counts. A process with more workers than client_refused has room for ends with 100: a worker that kept asking
+ * could not be told from a new one then.
+ *   request  the notification (args: the socket, the message, the flags; pid: the calling thread's ID). */
+static void client_answer(const struct seccomp_notif *request, struct seccomp_notif_resp *response)
+{
+    struct msghdr *m = (struct msghdr *)(uintptr_t)request->data.args[1];
+    response->flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+    if (m == NULL)
+        return;
+    if (!carries_segment(m)) {
+        if (server_socket != 0 && request->data.args[0] == server_socket - 1 && m->msg_iovlen == 1)
+            atomic_fetch_add(&gso_counts[GSO_PAID], (long)m->msg_iov[0].iov_len);
+        return;
+    }
+    int before = 0;
+    for (unsigned i = 0; i < client_refused_count; i++)
+        before |= client_refused[i] == request->pid;
+    if (notify_gso == ONE_TRAIN && before) {
+        atomic_fetch_add(&gso_counts[GSO_CLIENT_AFTER], 1);
+        return;
+    }
+    atomic_fetch_add(&gso_counts[GSO_CLIENT_REFUSED], 1);
+    if (before)
+        atomic_fetch_add(&gso_counts[GSO_CLIENT_LATE], 1);
+    else if (client_refused_count < sizeof client_refused / sizeof client_refused[0])
+        client_refused[client_refused_count++] = request->pid;
+    else
+        exit(100);
+    response->flags = 0;                        /* (an error and CONTINUE exclude each other) */
+    response->error = notify_gso == ROUTE_CANNOT ? -EIO : -EINVAL;
+}
+
+/* option_answer: (M5's client, C5) the supervisor's answer to one getsockopt call under KERNEL_CANNOT and ONE_TRAIN,
+ * written into *response (its id already set): the question for UDP_SEGMENT's value is counted, and under KERNEL_CANNOT
+ * refused with ENOPROTOOPT, as a kernel refuses an option it does not have; every other call is the kernel's.
+ *   request  the notification (args: the socket, the level, the option, its room, the room's length). */
+static void option_answer(const struct seccomp_notif *request, struct seccomp_notif_resp *response)
+{
+    response->flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+    if ((int)request->data.args[1] != IPPROTO_UDP || (int)request->data.args[2] != UDP_SEGMENT)
+        return;
+    atomic_fetch_add(&gso_counts[GSO_ASKED], 1);
+    if (notify_gso == KERNEL_CANNOT) {
+        response->flags = 0;
+        response->error = -ENOPROTOOPT;
+    }
+}
+
 /* gso_answer: the supervisor's answer to one sendmmsg call under notify_gso (and notify_eagain),
- * written into *response (its id already set): EIO for a first message asking for GSO, EAGAIN for
- * the one run notify_eagain refuses, the count the supervisor's own call sent for the messages
+ * written into *response (its id already set): the rule's error - EIO, or (M5's client, C5) EINVAL - for a first message
+ * asking for GSO, EAGAIN for the one run notify_eagain refuses, the count the supervisor's own call sent for the messages
  * before one asking for GSO, else the call let through (SECCOMP_USER_NOTIF_FLAG_CONTINUE). Counts
  * into gso_counts, and judges each call against the ones before (the flush rule, the run's rest).
  *   request  the notification (args: the socket, the vector, its length, the flags). */
@@ -5371,11 +5447,21 @@ static void gso_answer(const struct seccomp_notif *request, struct seccomp_notif
             break;
         }
     }
+    if (notify_gso == ONE_TRAIN && atomic_load(&gso_counts[GSO_REFUSED]) > 0) {
+        /* (C5) the one train was refused: the kernel takes this call as it is */
+        if (first < vlen && request->pid == server_refused)
+            atomic_fetch_add(&gso_counts[GSO_AFTER], 1);
+        response->flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+        return;
+    }
     if (first == 0) {
         atomic_fetch_add(&gso_counts[GSO_REFUSED], 1);
         if (gso_settled)
             atomic_fetch_add(&gso_counts[GSO_LATE], 1);
-        response->error = -EIO;
+        server_refused = request->pid;
+        server_socket = request->data.args[0] + 1;
+        atomic_fetch_add(&gso_counts[GSO_OWED], (long)vec[0].msg_hdr.msg_iov[0].iov_len);
+        response->error = notify_gso == ROUTE_CANNOT ? -EIO : -EINVAL;
         return;
     }
     if (notify_eagain && vlen >= 2 && atomic_load(&gso_counts[GSO_EAGAIN]) == 0) {
@@ -5456,7 +5542,11 @@ static void *supervise(void *unused)
         }
         memset(response, 0, sizes.seccomp_notif_resp);
         response->id = request->id;
-        if (notify_gso)
+        if (notify_gso && request->data.nr == SYS_sendmsg)
+            client_answer(request, response);       /* (M5's client, C5) part 5: the client's trains */
+        else if (notify_gso && request->data.nr == SYS_getsockopt)
+            option_answer(request, response);
+        else if (notify_gso)
             gso_answer(request, response);          /* (M4 step 6b) part 5: by the send-path rule */
         else if (k == notify_fail_at || (notify_site != 0 && from == notify_site && notify_site_passes-- == 0)) {
             response->error = -notify_err;
@@ -5478,7 +5568,7 @@ static void *supervise(void *unused)
 }
 
 /* start_supervised: a child's setup for the sweep: the supervisor thread, then the filter on
- * this thread, handing notify_nr's calls to it. Exits with 100 (counted apart) when the kernel
+ * this thread, handing notify_nr's calls (and notify_also's) to it. Exits with 100 (counted apart) when the kernel
  * refuses either. */
 static void start_supervised(long unused)
 {
@@ -5493,7 +5583,9 @@ static void start_supervised(long unused)
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)notify_nr, 0, 1),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)notify_nr, 2, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)notify_also[0], 1, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)notify_also[1], 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
     };
@@ -5858,7 +5950,9 @@ static void print_sites(int runs)
  *   "faults lasting NAME"              (M4 step 6b) part 2's call NAME;
  *   "faults update-poll"               (M5, 2026-12-22) part 4's key update alone, its first poll failing;
  *   "faults connects"                  (M5's client, C5) part 4's two connects refused by their place alone;
- *   "faults gso", "faults eagain"      (M4 step 6b) part 5's send-path checks;
+ *   "faults gso", "faults eagain"      (M4 step 6b) part 5's send-path checks: a route that cannot segment;
+ *   "faults no-option", "faults one-train"   (M5's client, C5) its two others: a kernel that does not know UDP_SEGMENT,
+ *                                      and one that refuses each worker one train;
  *   "faults defer-nomem"               (M4 step 6b) part 5's deferred-answer check;
  *   "faults seal"                      (M5's client, C5) part 5's check of the clients' buffers for whole records, had and not had;
  *   "faults exhaustion"                (M4 step 6a) part 3 whole. */
@@ -5943,12 +6037,13 @@ static const struct sweep_entry sweep_entries[] = {
     { SYS_sendmsg, EPIPE, 1, 0, "sendmsg EPIPE", 0, 0, 0, 0, 0 },
     /* (C4b) What the upstream client's connected UDP socket answers besides (uh3.asm's uh3_send): an ICMP refusal of an
      * earlier datagram, reported by the send that meets it - noted, and the same datagrams sent again -, a route that
-     * cannot segment (EIO, as sendmmsg's below) and a kernel that does not know UDP_SEGMENT (EINVAL): both send the train
-     * datagram by datagram from then on. */
+     * cannot segment (EIO, as sendmmsg's below: every train goes datagram by datagram from then on) and (C5) a train that
+     * the kernel refuses for itself (EINVAL, from one that knows UDP_SEGMENT: that train alone does; part 5 has the kernel
+     * that does not). */
     { SYS_sendto, ECONNREFUSED, 1, 0, "sendto ECONNREFUSED", 0, 0, 0, 0, 0 },
     { SYS_sendmsg, ECONNREFUSED, 1, 0, "sendmsg ECONNREFUSED", 0, 0, 0, 0, 0 },
     { SYS_sendmsg, EIO, 1, 0, "sendmsg EIO (a route without GSO)", 0, 0, 0, 0, 0 },
-    { SYS_sendmsg, EINVAL, 1, 0, "sendmsg EINVAL (a kernel without UDP_SEGMENT)", 0, 0, 0, 0, 0 },
+    { SYS_sendmsg, EINVAL, 1, 0, "sendmsg EINVAL (a train refused)", 0, 0, 0, 0, 0 },
     /* and a train a full socket holds back meeting it full again, or no memory to hold it (dropped, as a queue on the way
      * would drop it): the client's HTTP/3 trains are among the scenario's first 48 sendmsg calls ("faults places") */
     { SYS_sendmsg, EAGAIN | TWICE, 1, 0, "sendmsg EAGAIN twice", 0, 0, 0, 0, 0 },
@@ -6092,7 +6187,7 @@ static int exhaustion_all(void)
 }
 
 /* datapath_check: (M4 step 6b) part 5's send-path check: the scenario whole in one supervised
- * child whose sendmmsg calls meet a route that cannot segment (notify_gso: every message asking
+ * child whose sends meet a route that cannot segment (ROUTE_CANNOT: every message asking
  * for GSO refused with EIO, as the kernel refuses it) - and with eagain, one run of two messages
  * or more refused with EAGAIN as a full socket buffer refuses it, and the next taken in part
  * (notify_eagain). Every step must be served all the same (udp.asm sends a refused message's
@@ -6100,20 +6195,30 @@ static int exhaustion_all(void)
  * for segmentation once it met the refusal (QW_GSO_OFF: only messages already queued in that
  * flush may meet it after), a refused run's rest must be dropped, not sent from its next message
  * (.drop_run: the rest would meet the same full buffer), and a partly taken run's rest sent again
- * from its next message. Needs notify_seen mapped (the supervisor counts into it).
- *   eagain  non-zero: the full buffer's run too. Returns 0 when it held, else -1 (printed). */
-static int datapath_check(int eagain)
+ * from its next message. (M5's client, C5) The upstream client's workers must stop asking just so. Or the sends of both
+ * meet another kernel: one that does not know UDP_SEGMENT (KERNEL_CANNOT) - everything served, each worker asking for
+ * no train once it met the refusal -, or one that refuses each worker one train (ONE_TRAIN) - everything served, and the
+ * same workers' later trains asked for as before: an address that has gone, or a link that got smaller, must not cost a
+ * program its trains for the rest of its life. Those two kernels must have been asked whether they know the option.
+ * Needs notify_seen mapped (the supervisor counts into it).
+ *   rule    ROUTE_CANNOT, KERNEL_CANNOT or ONE_TRAIN.
+ *   eagain  non-zero: the full buffer's run too (ROUTE_CANNOT's alone). Returns 0 when it held, else -1 (printed). */
+static int datapath_check(int rule, int eagain)
 {
     char how[128];
-    const char *name = eagain ? "a full send buffer on a route that cannot segment" : "a route that cannot segment";
+    const char *name = rule == KERNEL_CANNOT ? "a kernel that does not know UDP_SEGMENT"
+                     : rule == ONE_TRAIN ? "a kernel that refuses each worker one train"
+                     : eagain ? "a full send buffer on a route that cannot segment" : "a route that cannot segment";
     gso_counts = shared_longs(GSO_COUNTS);
     if (gso_counts == NULL)
         return -1;
     notify_nr = SYS_sendmmsg;
+    notify_also[0] = SYS_sendmsg;
+    notify_also[1] = rule == ROUTE_CANNOT ? -1 : SYS_getsockopt;
     notify_err = 0;
     notify_fail_at = 0;
     atomic_store(notify_seen, 0);
-    notify_gso = 1;
+    notify_gso = rule;
     notify_eagain = eagain;
     quic_must_serve = 1;
     long whole = outcomes[0];
@@ -6121,8 +6226,12 @@ static int datapath_check(int eagain)
     notify_gso = 0;
     notify_eagain = 0;
     quic_must_serve = 0;
-    notify_nr = -1;
+    notify_nr = notify_also[0] = notify_also[1] = -1;
     long refused = atomic_load(&gso_counts[GSO_REFUSED]), late = atomic_load(&gso_counts[GSO_LATE]);
+    long after = atomic_load(&gso_counts[GSO_AFTER]), client = atomic_load(&gso_counts[GSO_CLIENT_REFUSED]);
+    long client_late = atomic_load(&gso_counts[GSO_CLIENT_LATE]), client_after = atomic_load(&gso_counts[GSO_CLIENT_AFTER]);
+    long asked = atomic_load(&gso_counts[GSO_ASKED]);
+    long owed = atomic_load(&gso_counts[GSO_OWED]), paid = atomic_load(&gso_counts[GSO_PAID]);
     long runs = atomic_load(&gso_counts[GSO_EAGAIN]), inside = atomic_load(&gso_counts[GSO_INSIDE]);
     long partial = atomic_load(&gso_counts[GSO_PARTIAL]), elsewhere = atomic_load(&gso_counts[GSO_RESUMED_ELSEWHERE]);
     long ect0 = atomic_load(&gso_counts[GSO_ECT0]), wrong_ecn = atomic_load(&gso_counts[GSO_ECN_WRONG]);
@@ -6143,6 +6252,30 @@ static int datapath_check(int eagain)
     if (late != 0) {
         fprintf(stderr, "faults: %s: %ld of the %ld sends refused for GSO came in a later flush than the first refusal's "
                 "(the worker kept asking for segmentation)\n", name, late, refused);
+        return -1;
+    }
+    if (paid != owed) {
+        fprintf(stderr, "faults: %s: of %ld octets in the server's trains refused, %ld went one datagram at a time on the same "
+                "socket (the rest was lost)\n", name, owed, paid);
+        return -1;
+    }
+    if (client == 0) {
+        fprintf(stderr, "faults: %s: no send of the client's asked for GSO - nothing of it was tried\n", name);
+        return -1;
+    }
+    if (client_late != 0) {
+        fprintf(stderr, "faults: %s: %ld of the client's %ld trains refused came from a worker that had met a refusal "
+                "before (it kept asking for segmentation)\n", name, client_late, client);
+        return -1;
+    }
+    if (rule == ONE_TRAIN && (after == 0 || client_after == 0)) {
+        fprintf(stderr, "faults: %s: after the one refused, the server's worker sent %ld trains and the client's %ld (whoever "
+                "sent none gave segmentation up for one train)\n", name, after, client_after);
+        return -1;
+    }
+    if (rule != ROUTE_CANNOT && asked < 2) {
+        fprintf(stderr, "faults: %s: the kernel was asked %ld times whether it knows the option, not by the server and the "
+                "client both\n", name, asked);
         return -1;
     }
     if (eagain && runs == 0) {
@@ -6176,6 +6309,9 @@ static int datapath_check(int eagain)
     printf("faults: %s: the scenario served whole; %ld sends refused for GSO, all in the flush that met the first%s; "
            "%ld messages marked ECT(0), none CE, ECT(1) or DSCP\n", name, refused,
            eagain ? "; one run refused with EAGAIN, its rest dropped; one taken in part, its rest sent again" : "", ect0);
+    printf("faults: %s: the client's trains refused: %ld, one to a worker; the kernel asked %ld times whether it knows "
+           "the option; let through after a refusal: %ld of the server's, %ld of the client's\n", name, client, asked, after,
+           client_after);
     return 0;
 }
 
@@ -6454,12 +6590,14 @@ int main(int argc, char **argv)
                r == 0 ? "the child ended by itself" : how, outcome);
         return r == 0 ? 0 : 1;
     }
-    if (argc == 2 && (strcmp(argv[1], "gso") == 0 || strcmp(argv[1], "eagain") == 0)) {
-        /* faults gso, faults eagain: (M4 step 6b) part 5's send-path checks alone */
+    if (argc == 2 && (strcmp(argv[1], "gso") == 0 || strcmp(argv[1], "eagain") == 0 || strcmp(argv[1], "no-option") == 0
+                      || strcmp(argv[1], "one-train") == 0)) {
+        /* faults gso, faults eagain: (M4 step 6b) part 5's send-path checks alone; no-option, one-train: (C5) too */
         notify_seen = shared_longs(1);
         if (notify_seen == NULL)
             return 1;
-        return datapath_check(strcmp(argv[1], "eagain") == 0) == 0 ? 0 : 1;
+        int rule = strcmp(argv[1], "no-option") == 0 ? KERNEL_CANNOT : strcmp(argv[1], "one-train") == 0 ? ONE_TRAIN : ROUTE_CANNOT;
+        return datapath_check(rule, strcmp(argv[1], "eagain") == 0) == 0 ? 0 : 1;
     }
     if (argc == 2 && strcmp(argv[1], "defer-nomem") == 0)
         return defer_check() == 0 ? 0 : 1;     /* (M4 step 6b) part 5's deferred-answer check alone */
@@ -6541,7 +6679,9 @@ int main(int argc, char **argv)
     }
     /* 5. (M4 step 6b) The datapath's own rules under the conditions they answer: a route that cannot segment,
      * a full send buffer, a deferred answer refused for memory; (M5's client, C5) clients without memory for whole records. */
-    int datapath_failures = (datapath_check(0) != 0) + (datapath_check(1) != 0) + (defer_check() != 0) + (seal_check() != 0);
+    int datapath_failures = (datapath_check(ROUTE_CANNOT, 0) != 0) + (datapath_check(ROUTE_CANNOT, 1) != 0)
+                          + (datapath_check(KERNEL_CANNOT, 0) != 0) + (datapath_check(ONE_TRAIN, 0) != 0)
+                          + (defer_check() != 0) + (seal_check() != 0);
 
     printf("faults: the children's scenarios: %ld whole, %ld refused at create, %ld at start, %ld at the client's connect, "
            "%ld at its send; HTTPS: %ld at create, %ld at start, %ld at the client's TLS connect, %ld at its send; trust "

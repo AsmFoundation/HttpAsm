@@ -10,6 +10,21 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Fixed: inside a gVisor sandbox an HTTP/3 server answered nobody (2026-12-27)
+
+The server sends several datagrams in one call where the kernel can cut them (`UDP_SEGMENT`). gVisor, the sandbox in which some platforms run containers, refuses such a call with `EINVAL`. The server knew `EIO` alone for a refusal of that kind and dropped those datagrams each time, so its
+handshakes had no end. They go one at a time there now, as the clients' did already. One thing has to be known there: a server on `0.0.0.0` answers QUIC from the address that gVisor picks for the route, not from the one its client used, so name the address where a container has several. Not
+released yet.
+
+The C client's workers, `HttpAsmHandler`'s with them, took every `EINVAL` for such a kernel. Linux may say it of one train alone, whose datagrams no longer fit the link or whose address has gone: from such a change of network on a worker sent its datagrams one a call for as long as the program
+ran. The kernel is asked now whether it knows the option. Not released yet.
+
+### Fixed: inside a gVisor sandbox a content could lose its end over HTTP/2 when its answer came first (2026-12-27)
+
+A server may answer a request before it has read the content, and read on. When such a connection ends, because its time is over, its server retires it or the client is disposed, the C client and `HttpAsmHandler` ask the kernel how much is still on its way, and wait for the server's close where
+anything is. gVisor does not answer that question. Its silence counted as nothing and the connection closed at once: of a content of 1,000,000 octets 160,000 to 320,000 arrived in the test that stands in for such a kernel. The connection waits for its server's close there now, unless it sent no
+more than 12,000 octets altogether, for so much leaves at once. Not released yet.
+
 ### Fixed: a slow but steady peer was cut, because our own kernel's count was taken for its pace (2026-12-27)
 
 A server judged a client, and a client its server, by the octets that its own kernel had taken. A kernel takes up to 4 MiB at once and has room again only when a third of its buffer is free: at a few hundred thousand octets a second whole windows pass in which nothing moves by that count, though the other side reads all the time.

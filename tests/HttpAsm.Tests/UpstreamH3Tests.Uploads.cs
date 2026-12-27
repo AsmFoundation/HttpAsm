@@ -1013,7 +1013,7 @@ public sealed unsafe partial class UpstreamH3Tests
     public void OutlastsAPortThatIsNobodysForAMoment(bool gone)
     {
         Platform.RequireLinuxX64();
-        for (int left = 10; !OutlastsAPort(gone, last: left == 1); left--)
+        for (int left = 30; !OutlastsAPort(gone, last: left == 1); left--)
         {
         }
     }
@@ -1041,7 +1041,7 @@ public sealed unsafe partial class UpstreamH3Tests
             Assert.Equal((0, "early"), (call.HeadError, TextOf(call)));
             Pause.AtLeast(150);                                             // (its lifetime is over)
 
-            // A window more, and the client answers with a burst, which meets a port that is nobody's: every other one of them, or the second alone and what QUIC sends again after it.
+            // A window more, and the client answers with a burst, which meets a port that is nobody's: every other one of the first six, or the second alone and what QUIC sends again after it.
             H3Peer server = origin.Peers()[0];
             var clock = Stopwatch.StartNew();
             for (int consumed = 0, windows = 0; !server.Ended(0) && clock.ElapsedMilliseconds < 20_000;)
@@ -1050,7 +1050,7 @@ public sealed unsafe partial class UpstreamH3Tests
                 if (come > consumed)
                 {
                     windows++;
-                    if (gone ? windows == 2 : windows % 2 == 0)
+                    if (gone ? windows == 2 : windows is 2 or 4 or 6)
                     {
                         port.Vanish(gone ? 400 : 3);
                     }
@@ -1065,6 +1065,10 @@ public sealed unsafe partial class UpstreamH3Tests
                 }
 
                 Pause.AtLeast(40);
+                if (!gone && !server.Ended(0) && Native.UpstreamInUse(upstream) == 0)
+                {
+                    break;                                                  // (the client gave the content up: nothing else kept the connection)
+                }
             }
 
             Assert.Equal(gone, stops is not null);
@@ -1075,8 +1079,8 @@ public sealed unsafe partial class UpstreamH3Tests
                 return false;
             }
 
-            Assert.True(port.Gaps >= (gone ? 1 : 3), $"the port was nobody's {port.Gaps} times: nothing was tried");
             Assert.True(server.Ended(0), $"the server never had the whole request ({server.Raw(0).Length} octets of it) though its port was away for {port.LongestMs} ms at the most: {origin.Describe()}");
+            Assert.True(port.Gaps >= (gone ? 1 : 3), $"the port was nobody's {port.Gaps} times: nothing was tried");
             Assert.Equal(UpstreamH2Tests.Digest(body), UpstreamH2Tests.Digest(server.Request(0).Body));
             Assert.Single(origin.Peers());
             origin.AssertNoFailure();

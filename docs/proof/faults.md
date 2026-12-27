@@ -102,7 +102,10 @@ One run of the scenario is a whole life, through the public API as any caller dr
    (its CPU over a second near zero, where a spinning worker uses all of it), then take the waiting
    connections once descriptors free and answer the request that waited, with both families' listeners.
 5. **The datapath's own rules,** under the conditions they answer: a route that cannot segment (every
-   send asking for GSO refused with `EIO`, as the kernel does), and the like. Among them a client that never gets the buffer into which
+   send asking for GSO refused with `EIO`, as the kernel does), a kernel without that option (`EINVAL`, and `ENOPROTOOPT` to
+   whoever asks for its value, as gVisor's answers), one that has it and refuses each worker a single train, and the like. A refused
+   train must go out at once, one datagram at a time, and only a worker whose next train may pass must ask for one again.
+   Among these checks is a client that never gets the buffer into which
    it seals a large content: each of its requests must be answered all the same.
 
 The sweep table holds 83 system-call failures over 33 system calls, among them `socket`, `bind`,

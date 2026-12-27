@@ -461,7 +461,9 @@ typedef struct httpasm_quic_event {
 
 ```c
 /* What httpasm_quic_send wrote (48 octets): count datagrams of size octets each, the last one
- * possibly shorter, length in all - one sendmsg with UDP_SEGMENT = size. */
+ * possibly shorter, length in all - one sendmsg with UDP_SEGMENT = size. A route that cannot cut
+ * it refuses that with EIO, and a kernel without the option with EINVAL, gVisor's for one, each time:
+ * send the datagrams one by one then, or no handshake ends whose flight takes more than one. */
 typedef struct httpasm_quic_burst {
     uint64_t size;
     uint64_t count;

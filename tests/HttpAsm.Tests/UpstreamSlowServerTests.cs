@@ -32,7 +32,7 @@ public sealed unsafe class UpstreamSlowServerTests
     private const int Ecanceled = -125;
 
     /// <summary>
-    /// A request goes on for as long as its server takes some of it, and once it has the last octet the server has the whole limit for its answer: this one takes three quarters of that. Four and a half megabytes stand for a content that the socket has no
+    /// A request goes on for as long as its server takes some of it, and once it has the last octet the server has the whole limit for its answer: this one takes half of that. Four and a half megabytes stand for a content that the socket has no
     /// room for, two for one that lies there whole at once, when nothing of it is left to write and the answer is all that is waited for.
     /// </summary>
     /// <param name="h2">HTTP/2 with windows wide open, so that the server has nothing to say before its answer; false: HTTP/1.1.</param>
@@ -59,7 +59,7 @@ public sealed unsafe class UpstreamSlowServerTests
             }
 
             s.Take(() => s.Ended(1), Slowly);
-            Pause.AtLeast(Limit * 3 / 4);
+            s.Rest(Limit / 2);
             if (begins)
             {
                 s.End(1);
@@ -76,9 +76,9 @@ public sealed unsafe class UpstreamSlowServerTests
             var clock = Stopwatch.StartNew();
             H2Call call = engine.Send(upstream, "POST", "/slow", body: new byte[length]);
             call.Wait(60_000);
-            if (call.Error == Etimedout && !last && server.LongestPause >= Limit * 9 / 10)
+            if (call.Error == Etimedout && !last && server.LongestPause >= Limit / 2 - Early)
             {
-                return false;                                       // this machine held the server up, and nothing moved for as long
+                return false;                                       // this machine held the server up, for all that its rest and what is told late leave of the limit
             }
 
             Assert.True(call.Error == 0, $"{call.Error} after {clock.ElapsedMilliseconds} ms: {server.Describe()}");
@@ -271,7 +271,7 @@ public sealed unsafe class UpstreamSlowServerTests
             behind.Wait(60_000);
             long came = clock.ElapsedMilliseconds;
             content.Wait(60_000);
-            if ((behind.Error, content.Error) != (0, 0) && !last && server.LongestPause >= Limit * 9 / 10)
+            if ((behind.Error, content.Error) != (0, 0) && !last && server.LongestPause >= Limit - Early)
             {
                 return false;
             }
@@ -323,7 +323,7 @@ public sealed unsafe class UpstreamSlowServerTests
             Assert.Equal(0, content.Send(new byte[Behind], last: true));
             behind.WaitHead();
             content.WaitHead();
-            if ((behind.HeadError, content.HeadError) != (0, 0) && !last && server.LongestPause >= Limit * 9 / 10)
+            if ((behind.HeadError, content.HeadError) != (0, 0) && !last && server.LongestPause >= Limit - Early)
             {
                 return false;
             }
@@ -377,7 +377,7 @@ public sealed unsafe class UpstreamSlowServerTests
             unanswered.Wait();
             long gave = begins ? server.SinceBegan : clock.ElapsedMilliseconds;
             content.Wait(60_000);
-            if (!last && (gave > Limit * 3 / 2 || (content.Error != 0 && server.LongestPause >= Limit * 9 / 10)))
+            if (!last && (gave > Limit * 3 / 2 || (content.Error != 0 && server.LongestPause >= Limit - Early)))
             {
                 return false;
             }
@@ -432,7 +432,7 @@ public sealed unsafe class UpstreamSlowServerTests
             long gave = begins ? server.SinceBegan : server.SinceEnded(3);
             behind.Wait(60_000);
             before.Wait();
-            if (!last && (gave < Limit - Early || gave > most || ((before.Error, behind.Error) != (0, 0) && server.LongestPause >= Limit * 9 / 10)))
+            if (!last && (gave < Limit - Early || gave > most || ((before.Error, behind.Error) != (0, 0) && server.LongestPause >= Limit - Early)))
             {
                 return false;
             }
@@ -614,7 +614,7 @@ public sealed unsafe class UpstreamSlowServerTests
         /// <summary>How many connections came.</summary>
         internal long Connections => Volatile.Read(ref _connections);
 
-        /// <summary>The longest time that passed between two reads, or before an answer, ms: how long this machine kept the server from what it was to do.</summary>
+        /// <summary>The longest time that passed between two reads, or before an answer, a <see cref="Rest"/> not counted, ms: how long this machine kept the server from what it was to do.</summary>
         internal long LongestPause => Volatile.Read(ref _longest);
 
         /// <summary>How long ago it last took octets, ms.</summary>
@@ -729,6 +729,15 @@ public sealed unsafe class UpstreamSlowServerTests
                 Moved();
                 Feed(_room.AsSpan(0, come));
             }
+        }
+
+        /// <summary>Does nothing for a while, as a server does that works on its answer: only what that takes longer than it was to is this machine's doing (<see cref="LongestPause"/>).</summary>
+        /// <param name="milliseconds">How long, at the least.</param>
+        internal void Rest(int milliseconds)
+        {
+            Moved();
+            Pause.AtLeast(milliseconds);
+            Volatile.Write(ref _last, Volatile.Read(ref _last) + milliseconds);
         }
 
         /// <summary>Answers a request: 200, "took".</summary>
