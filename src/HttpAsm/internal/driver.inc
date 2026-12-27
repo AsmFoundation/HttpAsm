@@ -501,7 +501,8 @@ struc worker
     .thread:            resq 1  ; pthread_t
     .queue:             resq 1  ; completions posted by other threads (a lock-free stack)
     .sleeping:          resq 1  ; 1 (low dword) while the worker waits or is about to: a thread that
-                                ; posts a completion rings the eventfd only then (ha_notify_worker);
+                                ; posts a completion rings the eventfd only then, and sets it to 0 for all who
+                                ; post after it (ha_notify_worker);
                                 ; a busy worker takes its queue at the end of every turn instead
     .batch:             resq 1  ; HA_DELIVER_RING: the turn's deferred exchanges (HA_BATCH_MAX
                                 ; pointers), published into the ring at the turn's end

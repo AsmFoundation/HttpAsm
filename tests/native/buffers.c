@@ -14,6 +14,7 @@
  *              through the same workers, and then goes on as if nobody had been there;
  *   gathered   what another thread answered while the worker was busy with something else leaves in one segment a connection, however many answers it is and whether or not others are still owed, and those
  *              of a client that has gone meanwhile hurt nobody (src/HttpAsm/server.asm, handle_completions);
+ *   rung       a worker that sleeps is woken once for all the answers that come until it runs again (ha_notify_worker), not once for each;
  *   crossed    clients over HTTP/2 whose requests are relayed to a third server: an answer of that one's may come between the moment in which a client's next octets reached the buffer and the one in which
  *              they are counted (io_uring), when the connection looks as if nothing were in it;
  *   steady     large answers and large contents, one after another over a connection: the worker makes its buffers once, not once a request;
@@ -38,11 +39,13 @@
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -1473,6 +1476,84 @@ static void gathered(int secure)
     answers_up_to(UINT32_MAX);
 }
 
+/* rings: how often this process' workers were rung and have not looked yet: what their eventfds hold. */
+static long rings(void)
+{
+    long sum = 0;
+    DIR *all = opendir("/proc/self/fdinfo");
+    if (all == NULL)
+        unready("no fdinfo");
+    for (struct dirent *entry; (entry = readdir(all)) != NULL;) {
+        char path[300], line[200];
+        unsigned long count;
+        snprintf(path, sizeof path, "/proc/self/fdinfo/%s", entry->d_name);
+        FILE *file = fopen(path, "r");
+        if (file == NULL)
+            continue;                           /* (".", "..", and what was closed meanwhile) */
+        while (fgets(line, sizeof line, file) != NULL)
+            if (sscanf(line, "eventfd-count: %lx", &count) == 1)
+                sum += (long)count;
+        fclose(file);
+    }
+    closedir(all);
+    return sum;
+}
+
+/* rung: whatever is posted to a worker that sleeps wakes it once until it runs again: who posts first rings, and all who post after find that it was rung. It does not run meanwhile here: it has one processor
+ * with this thread, which gives the answers, and as a batch thread it takes that from nobody when it wakes. */
+static void rung(void)
+{
+    enum { MANY = 40, ATTEMPTS = 20 };
+    running = "a sleeping worker for which many answers come";
+    cpu_set_t any, one;
+    const struct sched_param none = { 0 };
+    if (sched_getaffinity(0, sizeof any, &any) != 0)
+        unready("no processors");
+    long fewest = MANY + 1;
+    /* (A busy machine may let the worker run in between all the same, and then it is rung once more, or has looked before the count is taken: another attempt says it.) */
+    for (int attempt = 0; attempt < ATTEMPTS && fewest != 1; attempt++) {
+        answers_up_to(numbers);
+        struct lane *l = opened(0, 1);
+        ask(l, 'g', 1, "");
+        driven(l);
+        int worker = tids[0];
+        for (int k = 0; k < MANY; k++)
+            ask(l, 'h', 50 + (size_t)k, "");
+        sent(l, 0);
+        for (long until = now() + PATIENCE * 1000; held_up_to(UINT32_MAX) != MANY; pause_ms(1))
+            if (now() > until)
+                broken("%d requests wait for their answers, and not %d", held_up_to(UINT32_MAX), MANY);
+        CPU_ZERO(&one);
+        CPU_SET(sched_getcpu(), &one);
+        if (sched_setaffinity(0, sizeof one, &one) != 0 || sched_setaffinity(worker, sizeof one, &one) != 0 || sched_setscheduler(worker, SCHED_BATCH, &none) != 0)
+            unready("no processor for two threads alone");
+        pause_ms(5);                            /* (it has nothing to do, and sleeps) */
+        httpasm_exchange *mine[MANY];
+        pthread_mutex_lock(&held_lock);
+        for (int i = 0; i < MANY; i++)
+            mine[i] = held[i].exchange;
+        held_count = 0;
+        pthread_mutex_unlock(&held_lock);
+        long before = rings();
+        for (int i = 0; i < MANY; i++) {
+            size_t length;
+            const uint8_t *content = httpasm_exchange_body(mine[i], &length);
+            if (httpasm_exchange_respond(mine[i], 200, NULL, 0, content, length) != 0)
+                broken("a held request's answer was refused");
+        }
+        long times = rings() - before;
+        if (times > 0 && times < fewest)
+            fewest = times;
+        if (sched_setscheduler(worker, SCHED_OTHER, &none) != 0 || sched_setaffinity(worker, sizeof any, &any) != 0 || sched_setaffinity(0, sizeof any, &any) != 0)
+            unready("the processors are not given back");
+        driven(l);
+        closed(l, 1);
+    }
+    if (fewest != 1)
+        broken("%d answers rang a worker that slept %ld times at the least, where the first one wakes it", MANY, fewest);
+    answers_up_to(UINT32_MAX);
+}
+
 /* crossed: clients over HTTP/2 that never wait for an answer before their next request, and every answer another server's: the worker hears of both all the time, in any order. */
 static void crossed(void)
 {
@@ -2208,6 +2289,7 @@ static void on(int uring, int rounds)
     holding();
     gathered(0);
     gathered(1);
+    rung();
     crossed();
     kept();
     steady();
