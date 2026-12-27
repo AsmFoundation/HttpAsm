@@ -7048,6 +7048,12 @@ ha_up_deadline:
 ; are looked at (C5: ha_pools_turn): what waits in one is tried again when its tick came, what no
 ; owner holds any more closes, and what is empty goes. (C3a) An HTTP/2 connection's timer is its
 ; own (ha_uh2_expire).
+;   (C5) A request's window that ended runs on where octets left for the server since it began: our
+; kernel takes a request up to 4 MiB before the server's does, all of it or a lump at a time
+; (upload_write's and up_write's .full), so the window began too soon for a server that takes it
+; slowly. The kernel is asked how long ago that was (ha_conn_way), and the window runs from then.
+; (Until 2026-12-27 an upload to a server that read 500,000 octets a second failed at a
+; response_timeout_ms of a second.) An answer's content is read as it comes, without lumps.
 ;   In: rdi = worker. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_up_expire:function hidden (ha_up_expire.end - ha_up_expire)
@@ -7100,7 +7106,7 @@ ha_up_expire:
     cmp     eax, US_CONNECTING
     je      .dial_over
     cmp     eax, US_HANDSHAKE
-    jb      .timed_out                      ; (US_HANDSHAKE and US_HS_SEND, the highest: the dial's)
+    jb      .window_over                    ; (US_HANDSHAKE and US_HS_SEND, the highest: the dial's)
 .dial_over:
     mov     rax, [r12 + UPX + upx.h2]
     test    rax, rax
@@ -7126,6 +7132,21 @@ ha_up_expire:
     je      .timed_out
     mov     rdi, r12
     call    ha_tunnel_over                  ; (C5) the proxy's, or in the open tunnel the origin's
+    jmp     .timers
+.window_over:
+    cmp     eax, US_HEAD
+    ja      .timed_out                      ; an answer's content that stood still (edx: UF_NONE)
+    mov     rdi, r12
+    call    ha_conn_way                     ; ecx = how long ago the server let octets of the request through
+    mov     rax, [r12 + UPX + upx.pool]
+    mov     rax, [rax + upool.upstream]
+    mov     esi, [rax + upstream.response_ms]
+    mov     edx, UF_NONE
+    sub     rsi, rcx                        ; what is left of the window that began then
+    jle     .timed_out
+    add     rsi, [rbx + worker.now_ms]
+    mov     rdi, r12
+    call    heap_set
     jmp     .timers
 .timed_out:
     mov     rdi, r12

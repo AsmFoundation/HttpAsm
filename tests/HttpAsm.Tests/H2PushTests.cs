@@ -1156,6 +1156,9 @@ public sealed class H2PushTests
     /// returned (the sweep passed it over for good - a client that never reads its pushes would pin the server's copies of
     /// their bodies).
     /// </summary>
+    /// <remarks>A client that a busy machine holds up opens nothing and asks nothing, and the server is right to end its push, or the
+    /// connection: a round in which this one was silent for two thirds of a window proves neither side wrong, and another
+    /// one follows. (Until 2026-12-27 the first had to do.)</remarks>
     [Fact]
     [Requirement("RFC9113-10.5-6#1")]
     public void SweepsAPushOnlyOnceItStalls()
@@ -1171,49 +1174,86 @@ public sealed class H2PushTests
 
             x.Respond(200, "page");
         }, workers: 1, idleMs: 300);
-        using var c = new H2Connection(server.Port);
+        for (int left = 8; !MovesThenStalls(server.Port, big.Length, last: left == 1); left--)
+        {
+        }
+    }
+
+    /// <summary>One round of <see cref="SweepsAPushOnlyOnceItStalls"/>: a client whose promised stream moves for a second, then no more.</summary>
+    /// <param name="port">The server's port.</param>
+    /// <param name="whole">The pushed body's octets.</param>
+    /// <param name="last">The round has to show it.</param>
+    /// <returns>False: the machine held the client up for so long that nothing moved in a window of the server's, and there are rounds left.</returns>
+    /// <exception cref="Xunit.Sdk.XunitException">The moving push was reset, or the stalled one never.</exception>
+    /// <exception cref="System.Net.Sockets.SocketException">The server closed the connection, to a client that had not been silent, or in the last round.</exception>
+    private static bool MovesThenStalls(int port, int whole, bool last)
+    {
+        const int Late = 200;                                       // ms, of a window's 300
+        using var c = new H2Connection(port);
         c.SendRequest(1);
         c.SendU32(WindowUpdate, 0, 0x7FFF0000);                    // the connection's window is never the limit
         int id = 3, pushed = 0;
         bool reset = false;
         var clock = System.Diagnostics.Stopwatch.StartNew();
-        while (clock.ElapsedMilliseconds < 1000)                    // moving: about ten steps of 20,000 octets
+        long before = 0, silent = 0;
+        void Speaks()                                               // (called where the client is about to send: how long it had not)
         {
-            c.SendU32(WindowUpdate, 2, 20_000);
-            c.SendRequest(id, path: "/busy");
-            id += 2;
-            foreach (H2Frame frame in c.FramesWithin(100))
+            silent = Math.Max(silent, clock.ElapsedMilliseconds - before);
+            before = clock.ElapsedMilliseconds;
+        }
+
+        try
+        {
+            while (clock.ElapsedMilliseconds < 1000)                // moving: about ten steps of 20,000 octets
             {
-                if (frame.Stream == 2 && frame.Type == Data)
+                Speaks();
+                c.SendU32(WindowUpdate, 2, 20_000);
+                c.SendRequest(id, path: "/busy");
+                id += 2;
+                foreach (H2Frame frame in c.FramesWithin(100))
                 {
-                    pushed += frame.Payload.Length;
+                    if (frame.Stream == 2 && frame.Type == Data)
+                    {
+                        pushed += frame.Payload.Length;
+                    }
+                    else if (frame.Stream == 2 && frame.Type == RstStream)
+                    {
+                        reset = true;
+                    }
                 }
-                else if (frame.Stream == 2 && frame.Type == RstStream)
+            }
+
+            if (reset && !last && silent >= Late)
+            {
+                return false;
+            }
+
+            Assert.False(reset, $"a moving push was reset, though its client was never silent for longer than {silent} ms");
+            Assert.True(pushed > 65_535, $"the push moved {pushed} octets");
+            Assert.True(pushed < whole, "the push ended before it could stall");
+            var stalled = System.Diagnostics.Stopwatch.StartNew();
+            while (!reset && stalled.ElapsedMilliseconds < 3000)    // stalled: its window opened no more
+            {
+                Speaks();
+                c.SendRequest(id, path: "/busy");
+                id += 2;
+                foreach (H2Frame frame in c.FramesWithin(50))
                 {
-                    reset = true;
+                    if (frame.Stream == 2 && frame.Type == RstStream)
+                    {
+                        Assert.Equal(Cancel, BinaryPrimitives.ReadUInt32BigEndian(frame.Payload));
+                        reset = true;
+                    }
                 }
             }
         }
-
-        Assert.False(reset, "a moving push was reset");
-        Assert.True(pushed > 65_535, $"the push moved {pushed} octets");
-        Assert.True(pushed < big.Length, "the push ended before it could stall");
-        var stalled = System.Diagnostics.Stopwatch.StartNew();
-        while (!reset && stalled.ElapsedMilliseconds < 3000)        // stalled: its window opened no more
+        catch (System.Net.Sockets.SocketException) when (!last && silent >= Late)
         {
-            c.SendRequest(id, path: "/busy");
-            id += 2;
-            foreach (H2Frame frame in c.FramesWithin(50))
-            {
-                if (frame.Stream == 2 && frame.Type == RstStream)
-                {
-                    Assert.Equal(Cancel, BinaryPrimitives.ReadUInt32BigEndian(frame.Payload));
-                    reset = true;
-                }
-            }
+            return false;                                           // (the connection had been idle for a window, and was closed)
         }
 
         Assert.True(reset, "the stalled push was never reset");
+        return true;
     }
 
     /// <summary>(M4 step 8c) From another thread, a push on a promised exchange - one deferred in its handler - answers

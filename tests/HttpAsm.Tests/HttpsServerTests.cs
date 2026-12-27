@@ -502,6 +502,63 @@ public sealed class HttpsServerTests
         return before;
     }
 
+    /// <summary>
+    /// The idle timeout's windows over TLS: a 3 MiB answer that a client reads in 64 KiB pieces every 80 ms takes seven
+    /// times the 500 ms timeout, and arrives whole. The records between the answer and the socket count neither for the
+    /// client nor against it: what its kernel acknowledged does (ServerTests' test of the same name says why).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9112-9.5-4")]
+    public void SendsAnswersLongerThanTheIdleTimeout()
+    {
+        Platform.RequireLinuxX64();
+        const int Timeout = 500;
+        byte[] big = Pattern(3 << 20);
+        using HttpsConfig config = Config();
+        using var server = new TestServer(x => x.Respond(200, big), idleMs: Timeout, tls: config);
+        for (int attempt = 1; ; attempt++)
+        {
+            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true, ReceiveBufferSize = 65_536, ReceiveTimeout = 10_000 };
+            socket.Connect(IPAddress.Loopback, server.Port);
+            using var ssl = new SslStream(new NetworkStream(socket), false, (_, _, _, _) => true);
+            ssl.AuthenticateAsClient(new SslClientAuthenticationOptions { TargetHost = "localhost", ApplicationProtocols = [SslApplicationProtocol.Http11] });
+            ssl.Write("GET / HTTP/1.1\r\nHost: t\r\n\r\n"u8);
+            var pace = new ReadingPace();
+            var got = new MemoryStream();
+            byte[] piece = new byte[65_536];
+            string cut = "nothing";
+            try
+            {
+                for (int n, paused = 0; (n = ssl.Read(piece)) != 0;)    // to the close, which is the timeout's
+                {
+                    got.Write(piece, 0, n);
+                    pace.Came(got.Length);
+                    if (got.Length / piece.Length > paused)
+                    {
+                        paused++;
+                        Pause.AtLeast(80);
+                    }
+                }
+            }
+            catch (IOException e)
+            {
+                cut = e.Message;
+            }
+
+            byte[] all = got.ToArray();
+            int head = all.AsSpan().IndexOf("\r\n\r\n"u8) + 4;
+            long slowest = pace.Slowest(200_000);
+            if (all.Length - head < big.Length && slowest >= Timeout && attempt < 8)
+            {
+                continue;                   // (this machine held the reader up, not the server the answer)
+            }
+
+            Assert.True(big.AsSpan().SequenceEqual(all.AsSpan(head)), $"{all.Length - head} of {big.Length} octets came, cut by {cut}, to a reader that needed {slowest} ms at the most for 200 KB");
+            Assert.True(pace.ElapsedMs > 7 * Timeout, $"{pace.ElapsedMs} ms: the read was not slow");
+            return;
+        }
+    }
+
     /// <summary>A TLS 1.3 connection to the server through SslStream, offering one protocol.</summary>
     /// <param name="port">The server's port.</param>
     /// <param name="protocol">The protocol offered over ALPN.</param>

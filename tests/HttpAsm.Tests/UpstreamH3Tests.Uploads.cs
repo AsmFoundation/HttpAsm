@@ -1082,6 +1082,107 @@ public sealed unsafe partial class UpstreamH3Tests
     }
 
     /// <summary>
+    /// (M5's client, C5) A socket keeps the refusal of a datagram until it is asked next, and a worker that the machine holds up asks late. So it is not the time between two refusals that tells a second probe from the rest of a burst, but
+    /// when the datagram left. Here the rest of a content whose answer came early goes into the void in two bursts of one turn, between which the worker stands still for 40 ms, twice UH3_REFUSED_FOR: that turn reads the first one's refusal, by
+    /// a clock that it read before it stood still, and the next turn, 40 ms later by the same clock, the second one's. Then the server's port is back, before any probe left, and the server has the whole request in the end. (Until 2026-12-27
+    /// the client gave such a content up.)
+    /// </summary>
+    /// <remarks>
+    /// Nothing here goes by the clock but those 40 ms. The worker is held in the callbacks of four requests that are cancelled, each until the next cancel is posted, so that they come in the order of a worker's turn: what its sockets have, what
+    /// other threads posted to it, its timers. In the first one the server opens its window, and its port vanishes behind that datagram; the second ends that turn; the third stands between the first burst (the window is read) and the second
+    /// (the pacer lets it go); the fourth, behind the reading of the second refusal, brings the port back. Where something else had woken the worker just before the first of them, they come one turn later, and the port may be back too late
+    /// for a probe, which then counts, as it should: hence three rounds.
+    /// </remarks>
+    [Fact]
+    public void TakesTheRefusalsOfOneBurstForOne()
+    {
+        Platform.RequireLinuxX64();
+        for (int left = 3; !OutlastsALateLook(last: left == 1); left--)
+        {
+        }
+    }
+
+    /// <summary>One round of <see cref="TakesTheRefusalsOfOneBurstForOne"/>.</summary>
+    /// <param name="last">The round has to show it.</param>
+    /// <returns>False: the client gave the content up, and there are rounds left.</returns>
+    /// <exception cref="Xunit.Sdk.XunitException">The client gave the content up in the last round, or something else failed.</exception>
+    private static bool OutlastsALateLook(bool last)
+    {
+        const int Window = 200_000;
+        byte[] body = UpstreamH2Tests.Pattern(Window + 20_000);                 // (a burst is ten datagrams: two of them end the content, and nothing but a probe would leave behind them)
+        using RawH3Origin origin = Tight((_, _) => { }, Window);
+        using var port = new VanishingPort(origin.Port);
+        using var silent = new RawUpstream((socket, _) => RawUpstream.WaitForClose(socket));
+        using var client = new H3UpstreamConfig();
+        nint upstream = client.Upstream(port.Port, o => o with { KeepaliveMs = 30_000, LifetimeMs = 100 }), quiet = TestProxy.Upstream(silent.Port);
+        ManualResetEventSlim[] held = [new(), new(), new(), new()], posted = [new(), new(), new(), new()];
+        bool back = false;
+        try
+        {
+            using var engine = new H2Engine(1);
+            H2Call[] cancelled = [.. held.Select((stand, i) => engine.Send(quiet, "GET", "/silent", then: _ =>
+            {
+                stand.Set();                                                    // (on the worker, which stands still until this returns)
+                posted[i].Wait(5_000);
+                if (i == 2)
+                {
+                    Pause.AtLeast(40);
+                }
+                else if (i == 3)
+                {
+                    back = port.Return();
+                }
+            }))];
+            H2Call call = engine.Send(upstream, "POST", "/up", body: body);
+            Until(() => origin.Peers().Count == 1 && origin.Peers()[0].Raw(0).Length >= Window - 100, "the first window");
+            H3Peer server = origin.Peers()[0];
+            origin.Do(peer => peer.Answer(0, "early"u8.ToArray()));
+            call.Wait();
+            Assert.Equal((0, "early"), (call.Error, call.BodyText));
+            Pause.AtLeast(150);                                                 // (its lifetime is over: nothing but the content keeps the connection. And the worker sleeps)
+
+            for (int i = 0; i < 4; i++)
+            {
+                Assert.Equal(0, engine.Cancel(cancelled[i]));
+                if (i > 0)
+                {
+                    posted[i - 1].Set();                                        // (the worker finds this cancel as soon as it goes on)
+                }
+
+                Assert.True(held[i].Wait(5_000), $"the worker never came to cancel {i}");
+                if (i == 0)
+                {
+                    port.Vanish(20_000);
+                    origin.Do(peer => _ = peer.Connection.Consumed(0, Window));
+                    Until(() => port.Away, "the port's vanishing");
+                }
+            }
+
+            posted[3].Set();
+            bool whole = SpinWait.SpinUntil(() => server.Ended(0), last ? 20_000 : 3_000);      // (a client that gave up says so into the void: nobody hears it)
+            port.AssertNoFailure();
+            Assert.True(back, "the port did not come back");
+            Assert.Equal(1, port.Gaps);
+            if (!last && !whole)
+            {
+                return false;
+            }
+
+            Assert.True(whole, $"the server never had the whole request ({server.Raw(0).Length} octets of it) though its port was back before any probe left: {origin.Describe()}");
+            Assert.Equal(UpstreamH2Tests.Digest(body), UpstreamH2Tests.Digest(server.Request(0).Body));
+            Assert.Single(origin.Peers());
+            origin.AssertNoFailure();
+            return true;
+        }
+        finally
+        {
+            Array.ForEach(posted, each => each.Set());                          // (a worker still in a callback goes on)
+            Native.UpstreamDestroy(upstream);
+            Native.UpstreamDestroy(quiet);
+        }
+    }
+
+    /// <summary>
     /// A request the server says it did not process (H3_REQUEST_REJECTED, RFC 9114 4.1.1) goes again, an upload only while
     /// none of its pieces went back: then on a new stream, whole, from its first piece. The rejection stops both directions,
     /// in either order: a STOP_SENDING with that code read first gives no piece back. Once a piece went back the body cannot

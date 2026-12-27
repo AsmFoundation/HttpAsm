@@ -369,6 +369,8 @@ struc conn
                                 ; With it the socket's octets are records: reads land in tlsc.tin
                                 ; and sends leave from tlsc.tout, while rbuf and wbuf keep the
                                 ; plaintext the HTTP layers parse and write, as on cleartext
+    .acked:             resq 1  ; the octets that the client's kernel had acknowledged since the connection opened when
+                                ; ha_conn_expire last asked ours (ha_conn_way); 0: it never did
     ; Phase G: the client's address as accept4 gave it (httpasm_exchange_peer; the server's
     ; tls_select, before the handshake), all zero on an upstream connection (it has a member).
     ; (2026-12-18, one address type everywhere: an httpasm_address, either family whole - the 8
@@ -1435,6 +1437,7 @@ extern ha_conn_release      ; (rdi = conn): a zombie whose answer came: onto the
 extern ha_conn_respond      ; (rdi = conn, esi = status, rdx = fields, ecx = count, r8 = body, r9 = len, [rsp+8] = flags)
 extern ha_lru_touch         ; (rdi = conn): the deadline moves to now + idle, to the list's tail
 extern ha_conn_expire       ; (rdi = conn) -> eax 1 kept (a new window), 0 to close: its deadline passed
+extern ha_conn_way          ; (rdi = conn) -> rax octets its peer's kernel has, edx 1 more on their way, ecx ms since it let some through
 extern ha_set_interest      ; (rdi = conn): the events waited for follow the connection's flags
 extern ha_collect           ; (rdi = worker, rsi = exchange, deferred): ring delivery - it joins the
                             ;   turn's list (server.asm), published at once when the list is full
@@ -1830,6 +1833,8 @@ struc usend
     .h2_chain:          resq 1  ; (C5) open: the next stream of its bucket (uh2.table), or 0
     .h2_content_end:    resq 1  ; (C5) where its content ends in the connection's output, counted as uh2.left counts, once all of it was framed; 0: it has none, or
                                 ; not yet. The end of its answer makes that the connection's affair (uh2_content_wanted): what was given up is nobody's
+    .h2_went:           resq 1  ; (C5) where the last frame of its request ends in the output so far, HEADERS or DATA, counted likewise: until the server has that,
+                                ; its response window is not over (uh2_goes_on)
     .h2_conn:           resq 1  ; the connection it is on, or 0 (detached too)
     .h2_head:           resq 1  ; the final head's kept section (its records, then their strings: uh2_keep), or 0
     .h2_trailers:       resq 1  ; the trailers' kept section, or 0; (C5) a streamed body's too, until its end was told
@@ -1900,6 +1905,8 @@ UH2S_READY_BIT      equ 10
 UH2S_READY          equ 1 << UH2S_READY_BIT ; (C4h) open, and the plain read taken holds octets of this turn: answered as it ends (uh2_ready; counted in
                                 ; uh2.ready)
 UH2S_EARLY          equ 512     ; (C4e) it went in early data (0-RTT): a 425 (Too Early) is not its answer, it goes again
+UH2S_WAY_BIT        equ 11
+UH2S_WAY            equ 1 << UH2S_WAY_BIT   ; (C5) at its window's last end its request was on its way to the server still (uh2_goes_on)
 ; (C5) The buckets of a connection's table of open streams (uh2.table): a power of two. A client's ids go up by 2 over HTTP/2, and usend.h2_id by 4 over HTTP/3: no two of 256 open ones, or of 128, that
 ; came one after the other share a bucket, which is as many as servers allow for the most part.
 UH2_BUCKETS         equ 256
@@ -1999,8 +2006,9 @@ struc uh2
     .reads_id:          resd 1  ; (C5) with UH2F_READS_ON: the first stream whose HEADERS went behind the content that the server reads on. Its answer, or a later
                                 ; one's, says that the content was read
     .left_due:          resq 1  ; (C5) while it dials: when it is given up, the request that began it having left (uh2_left); 0: that one waits yet
-    .lingered:          resq 1  ; (C5) with no stream open: .left and one more as its window began, where a content was on its way behind its answer
-                                ; then (uh2_lingers); 0: none was. Once it closes in stages (UH2F_PARTED): what was on its way at the last look that found it changed
+    .lingered:          resq 1  ; (C5) with no stream open: how much the server had of the output as its window began, and one more, where a content was on its way
+                                ; behind its answer then (uh2_lingers; over HTTP/3 .left and one more); 0: none was. Once it closes in stages (UH2F_PARTED): what was
+                                ; on its way at the last look that found it changed
     .content_end:       resq 1  ; (C5) where the furthest content ends whose request was answered, in octets of output since the connection opened
                                 ; (uh2_lingers, uh2_parts); 0: there was none. Not HTTP/3's
     .ping_end:          resq 1  ; (C5) where our PING ends in the output, counted as .left is; and how much of that the server's kernel had at the
@@ -2124,6 +2132,7 @@ struc uh3
                                 ; may send early data, else as the handshake ends; nothing reads it between
     .giver:             resq 1  ; (C4e) its number among those that gave its member something to keep (ukept.givers); 0: it gave nothing
     .refused_ms:        resq 1  ; (C5) worker time: the first refusal of a datagram since the last one that was heard; 0: none (uh3_refused)
+    .sent_ms:           resq 1  ; (C5) worker time: when the socket last took a datagram: whose refusal the next one told is (uh3_refused)
 endstruc
 ; An HTTP/3 stream's state (usend.h3_stream), a block of the connection's: its response's reader, and the octets of its
 ; request QUIC reads until they are acknowledged - which may outlive the request (uh3.lingering).

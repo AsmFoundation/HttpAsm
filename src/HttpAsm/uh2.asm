@@ -1142,15 +1142,21 @@ uh2_lingers:
     ret
 
 ; -----------------------------------------------------------------------------
-; uh2_content_ended: (C5) a request's content ends where the output does now (usend.h2_content_end). In: rbx = conn, r12 = uh2, r13 = usend. Clobbers
-;   rax.
+; uh2_content_ended: (C5) a request's content ends where the output does now (usend.h2_content_end), its last frame with it. In: rbx = conn, r12 = uh2,
+;   r13 = usend. Clobbers rax.
+; uh2_went: (C5) a frame of a request's went into the output, and ends where that does now (usend.h2_went). The same registers.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_content_ended:
+    call    uh2_went
+    mov     [r13 + usend.h2_content_end], rax
+    ret
+align 16
+uh2_went:
     mov     rax, [rbx + conn.wlen]
     sub     rax, [rbx + conn.wsent]
     add     rax, [r12 + uh2.left]
-    mov     [r13 + usend.h2_content_end], rax
+    mov     [r13 + usend.h2_went], rax
     ret
 
 ; -----------------------------------------------------------------------------
@@ -1391,8 +1397,10 @@ uh2_spread:
 ;   that ended), and goes before the keep-alive's end, which stays as it was set (uh2.idle_due): pings never keep
 ;   an unused connection open. Without pings every path below is as before, one compare more.
 ;   (C5) A connection whose last request was answered while its content went still (uh2_lingers) is not idle. Its window is the keep-alive,
-;   UH2_LINGER_LEAST at the least, and no lifetime ends it sooner; it begins anew whenever some of the content went (uh2.left: to the socket, or
-;   over HTTP/3 acknowledged), and as the last of it did the keep-alive proper begins. A server that takes nothing more is left at its end.
+;   UH2_LINGER_LEAST at the least, and no lifetime ends it sooner; it begins anew whenever some of the content went (uh2_taken: the server's kernel
+;   has it; over HTTP/3 uh2.left: acknowledged), and as the last of it did the keep-alive proper begins. A server that takes nothing more is left at
+;   its end, where ha_uh2_expire looks once more: a server's kernel takes octets without a word that would wake the connection. (Until 2026-12-27 what
+;   our socket took was counted, a lump of up to 1.3 MiB at a time: a server that needed longer than the window for one was left in its middle.)
 ;   In: rbx = conn, r12 = uh2. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 align 16
@@ -1447,6 +1455,15 @@ uh2_timer:
     call    uh2_lingers
     jz      .come
     mov     r10, [r12 + uh2.left]
+    test    eax, UH2F_H3
+    jnz     .counted
+    push    rax
+    push    rdx
+    call    uh2_taken                       ; (it keeps r8 and r9)
+    mov     r10, rax
+    pop     rdx
+    pop     rax
+.counted:
     inc     r10
 .come:
     cmp     r10, [r12 + uh2.lingered]
@@ -2192,6 +2209,7 @@ uh2_start:
     mov     [r13 + usend.h2_chain], rcx
     mov     [r12 + uh2.table + rax * 8], r13
     inc     dword [r12 + uh2.active]
+    call    uh2_went
     test    dword [r13 + usend.h2_flags], UH2S_ENDED_LOCAL
     jnz     .all_sent
     or      dword [r12 + uh2.flags], UH2F_CONTENT
@@ -2652,7 +2670,9 @@ uh2_send_data:
 .moves:
     ; (C5) It moves, so its response window runs from now. The server need not say that it takes a content: one that opened its windows wide
     ; at once sends nothing before its answer, and without this the content had one window for all of its way, after which the whole
-    ; connection passed for silent. (A server that stops reading fills the socket, then the output: .held, and the window ends.)
+    ; connection passed for silent. (A server that stops reading fills the socket, then the output: .held, and the window ends. One that
+    ; reads on, but slower than the socket makes room again, is found at that end: uh2_goes_on.)
+    call    uh2_went
     mov     rdi, r13
     call    uh2_touch
     jmp     .frame
@@ -5359,11 +5379,18 @@ uh2_beside:
 ;     says: uh2_end), and each queued request whose window ended fails -ETIMEDOUT; the connection and the rest go on,
 ;     the turn settled (the resets out, the next window's timer). BUSY meanwhile: a done() that sends to this member
 ;     only joins the queue, as inside any turn.
+;   (C5) - But a stream whose request the server does not have whole yet, or did not at its window's last end, has its window from the moment that the
+;     server last took octets of the connection's (uh2_look, uh2_goes_on). A request lies in the output and in the socket, some megabytes before the
+;     server's kernel, and which of them moves no frame of the server's tells: one that opened its windows wide is silent until its answer. Nor is a
+;     connection silent whose octets it takes. (Until 2026-12-27 a content that took longer than a window from here to there failed, and the connection
+;     with it, for a server that read 500,000 octets a second at a response_timeout_ms of a second.)
 ;   (C5) A connection that closes in stages is only looked after: it goes once its window passed without the server's taking anything more
 ;   (uh2_parted_window). Everything there, the server still has that time to read it and to close - from a worker that stops UH2_PARTED_STOP of it. (Until
 ;   2026-12-27 such a worker went at the first look that found nothing on the way, which may be a millisecond behind the last octet.)
 ;   In: rdi = conn (US_H2). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
+EX_HAS      equ 0       ; uh2_look's answers: how much of the output the server's kernel has,
+EX_UNTIL    equ 8       ; and when the window of whoever waits for that ends
 global ha_uh2_expire:function hidden (ha_uh2_expire.end - ha_uh2_expire)
 align 16
 ha_uh2_expire:
@@ -5371,7 +5398,8 @@ ha_uh2_expire:
     push    r12
     push    r13
     push    r14
-    push    r15                             ; five pushes: aligned for the calls
+    push    r15
+    sub     rsp, 16                         ; five pushes and those two: aligned for the calls
     mov     rbx, rdi
     mov     r12, [rbx + UPX + upx.h2]
     mov     rax, [rbx + conn.worker]
@@ -5421,6 +5449,15 @@ ha_uh2_expire:
     jz      .window
     cmp     [r12 + uh2.idle_due], r13
     ja      .settle                         ; (C3c) a ping's timer before the keep-alive's end: it runs on
+    call    uh2_lingers
+    jz      .ends
+    test    dword [r12 + uh2.flags], UH2F_H3
+    jnz     .ends                           ; (its acknowledgments came by uh2_timer, each of them)
+    call    uh2_taken
+    inc     rax
+    cmp     rax, [r12 + uh2.lingered]
+    jne     .settle                         ; (C5) the server took some of the content: uh2_timer sees the same, and the window begins anew
+.ends:
     call    uh2_parts
     test    eax, eax
     jnz     .out                            ; (C5) it closes in stages
@@ -5483,9 +5520,24 @@ ha_uh2_expire:
     mov     rcx, [r12 + uh2.timed]
     test    rcx, rcx
     jz      .alone                          ; no stream waits on the server: a queued request's window ended
-    mov     rax, [rcx + usend.h2_due]
-    cmp     rax, r13
+    cmp     [rcx + usend.h2_due], r13
     ja      .alone                          ; the first stream's window still runs: a queued request's ended
+    call    uh2_look                        ; (C5) once for all whose windows ended
+    mov     [rsp + EX_HAS], rax
+    mov     [rsp + EX_UNTIL], rdx
+.first:
+    mov     rdi, [r12 + uh2.timed]          ; (whoever goes on is back on the list: it is never empty here)
+    cmp     [rdi + usend.h2_due], r13
+    ja      .alone                          ; (C5) all of them go on
+    mov     rsi, [rsp + EX_HAS]
+    mov     rdx, [rsp + EX_UNTIL]
+    call    uh2_goes_on
+    test    eax, eax
+    jnz     .first
+    cmp     [rsp + EX_UNTIL], r13
+    ja      .alone                          ; (C5) the server took octets since, another stream's
+    mov     rax, [r12 + uh2.timed]
+    mov     rax, [rax + usend.h2_due]
     sub     rax, r14                        ; its window's start
     cmp     [r12 + uh2.heard_ms], rax
     ja      .alone                          ; something came since: the connection lives, the stream alone failed
@@ -5502,6 +5554,12 @@ ha_uh2_expire:
     jz      .queue
     cmp     [r15 + usend.h2_due], r13
     ja      .queue
+    mov     rdi, r15
+    mov     rsi, [rsp + EX_HAS]             ; (set: no window that ends now was running a moment ago)
+    mov     rdx, [rsp + EX_UNTIL]
+    call    uh2_goes_on
+    test    eax, eax
+    jnz     .stream
     mov     edi, H2_RST_STREAM
     mov     esi, [r15 + usend.h2_id]
     mov     edx, H2_CANCEL
@@ -5533,6 +5591,7 @@ ha_uh2_expire:
 .settle:
     call    uh2_settle                      ; the resets out, the next window's timer, the events
 .out:
+    add     rsp, 16
     pop     r15
     pop     r14
     pop     r13
@@ -5540,6 +5599,67 @@ ha_uh2_expire:
     pop     rbx
     ret
 .end:
+
+; -----------------------------------------------------------------------------
+; uh2_look: (C5) how far the connection's requests have come, for the streams whose windows ended.
+;   In: rbx = conn, r12 = uh2, r13 = now, r14 = response_ms. Out: rax, signed = how much of the output the server's kernel has, counted as uh2.left is (over
+;   TLS a little less, for TLS's own octets on their way count as the output's); rdx = the end of a window that began as the server last let octets
+;   through, or 0 where it is over. Over HTTP/3, whose windows begin with acknowledgments: all, and 0. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+uh2_look:
+    test    dword [r12 + uh2.flags], UH2F_H3
+    jnz     .all
+    push    r15
+    call    uh2_taken
+    mov     r15, rax
+    test    dword [r12 + uh2.flags], UH2F_TLS_OUT
+    jz      .kernel
+    mov     rdi, [rbx + UPX + upx.tls]
+    call    ha_sealed_waits                 ; what left the output for records that our socket has no room for
+    sub     r15, rcx
+.kernel:
+    mov     rdi, rbx
+    call    ha_conn_way                     ; ecx = how long ago the server let octets through
+    xor     edx, edx
+    mov     rax, r14
+    sub     rax, rcx
+    lea     rcx, [r13 + rax]
+    cmovg   rdx, rcx
+    mov     rax, r15
+    pop     r15
+    ret
+.all:
+    mov     rax, 0x7FFFFFFFFFFFFFFF
+    xor     edx, edx
+    ret
+
+; -----------------------------------------------------------------------------
+; uh2_goes_on: (C5) a stream whose window ended has more time where its request was on its way: it is so still, or came there since its window last ended
+;   (UH2S_WAY), for then the server had less than a window for its answer. It has it from the moment that the server last let octets of the connection's
+;   through, which is that of the request's own last octet or a later one, and only where that is less than a window ago: a server that takes nothing
+;   has none. So a request is given up a window after it came there, or two at the most where others are behind it.
+;   In: r12 = uh2, r13 = now, rdi = usend (on the timer list), rsi, rdx = uh2_look's answers. Out: eax = 1: it has, and its place on the list; 0: its
+;   window is over. Clobbers rcx, rdx, rsi, r8; keeps rdi.
+; -----------------------------------------------------------------------------
+align 16
+uh2_goes_on:
+    cmp     rsi, [rdi + usend.h2_went]
+    jl      .on_its_way
+    btr     dword [rdi + usend.h2_flags], UH2S_WAY_BIT
+    jc      .time
+.over:
+    xor     eax, eax
+    ret
+.on_its_way:
+    or      dword [rdi + usend.h2_flags], UH2S_WAY
+.time:
+    cmp     rdx, r13
+    jbe     .over                           ; nothing moves
+    mov     rsi, rdx
+    call    uh2_time_at
+    mov     eax, 1
+    ret
 
 ; -----------------------------------------------------------------------------
 ; ha_uh2_closing: up_close's part for an HTTP/2 connection: it leaves its member's slot (a request for the member then
@@ -6387,7 +6507,7 @@ uh2_credit:
 ;   acknowledgment of our SETTINGS was timed instead (uh2.path), or is out still: as long as that, at least, it is.
 ;   In: rbx = conn, r12 = uh2 (uh2.window 0). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
-TCP_INFO            equ 11          ; IPPROTO_TCP's option: struct tcp_info
+TCP_INFO            equ 11          ; IPPROTO_TCP's option: struct tcp_info (connection.asm's ha_conn_way asks it more)
 TCPI_MIN_RTT        equ 148         ; its tcpi_min_rtt, us (0xFFFFFFFF: nothing measured, every segment sent twice - far then)
 FAR_LENGTH          equ TCPI_MIN_RTT + 4    ; the octets asked for: up to there
 FAR_ROOM            equ 168         ; those and the length, 8-aligned and past the return address 16-aligned
@@ -6487,6 +6607,44 @@ uh2_time:
     mov     [r12 + uh2.timed], rdi
 .tail:
     mov     [r12 + uh2.timed_tail], rdi
+    mov     eax, [rdi + usend.h2_flags]
+    and     eax, ~UH2S_WAY                  ; (C5) a window of its own, whatever the last one's end found
+    or      eax, UH2S_TIMED
+    mov     [rdi + usend.h2_flags], eax
+    ret
+
+; -----------------------------------------------------------------------------
+; uh2_time_at: (C5) a stream whose window ends at a given time, sooner perhaps than those that began since: its place on the timer list is looked for from
+;   the front, where the soonest are, and behind those that end with it.
+;   In: r12 = uh2, rdi = usend (open), rsi = the window's end. Clobbers rax, rcx, rdx, r8 and the flags; keeps rdi.
+; -----------------------------------------------------------------------------
+align 16
+uh2_time_at:
+    call    uh2_untime
+    mov     [rdi + usend.h2_due], rsi
+    xor     edx, edx                        ; the one before it
+    mov     rax, [r12 + uh2.timed]          ; the one behind it
+.look:
+    test    rax, rax
+    jz      .here
+    cmp     [rax + usend.h2_due], rsi
+    ja      .here
+    mov     rdx, rax
+    mov     rax, [rax + usend.h2_tnext]
+    jmp     .look
+.here:
+    mov     [rdi + usend.h2_tnext], rax
+    mov     [rdi + usend.h2_tprev], rdx
+    lea     rcx, [r12 + uh2.timed]          ; what names it: the one before it, or the list
+    lea     r8, [rdx + usend.h2_tnext]
+    test    rdx, rdx
+    cmovnz  rcx, r8
+    mov     [rcx], rdi
+    lea     rcx, [r12 + uh2.timed_tail]     ; and backwards
+    lea     r8, [rax + usend.h2_tprev]
+    test    rax, rax
+    cmovnz  rcx, r8
+    mov     [rcx], rdi
     or      dword [rdi + usend.h2_flags], UH2S_TIMED
     ret
 

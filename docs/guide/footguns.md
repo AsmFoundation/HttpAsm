@@ -14,8 +14,10 @@
 - **One server per port.** Another process's SO_REUSEPORT socket on the port, under the same user, joins the group and
   takes a share of the connections or datagrams. A second HttpAsm server fails to start there with QUIC, and shares the
   port over TCP alone ([Ports](server.md#ports)).
-- **`min_data_rate` counts what the kernel took.** A client with a large receive buffer takes the first megabytes at
-  once and is judged on how it reads the rest. Over HTTP/3 no client is judged yet ([HTTP/3](http3.md#footguns)).
+- **A short `idle_timeout_ms` cuts clients that read slowly, however steadily.** They are seen to read only when their
+  kernel says that there is room again, which takes a good part of their receive buffer
+  ([what moved](../architecture/engine/timers.md#what-moved)). The default of 60 seconds leaves them time; a second or two
+  may not. Over HTTP/3 no client is judged yet ([HTTP/3](http3.md#footguns)).
 - **On Linux 6.14 to 7.2, io_uring's rings are charged to `RLIMIT_MEMLOCK`,** and a worker past it silently runs on
   epoll: check `httpasm_server_io`.
 - **The thread that started a server on io_uring can meet an `EINTR` without a signal** some tens of milliseconds after the

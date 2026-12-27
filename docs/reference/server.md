@@ -228,7 +228,9 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  *   window when it moved at least min_data_rate octets a second over the one that ended; below
  *   that the connection closes (slow-POST/RUDY, slow reads: a client that holds an answer's
  *   memory by reading it a few octets at a time). So a large transfer takes as long as it
- *   needs, at any pace a real client keeps.
+ *   needs, at any pace a real client keeps. An answer is in progress until the client's kernel
+ *   has all of it, though this side may have nothing more to do for it, and what that one took in
+ *   the window counts as what ours took does: ours takes megabytes at once, and then none for a while.
  * - An HTTP/2 stream is judged on its own too, so busy connections cannot hide stuck streams: one
  *   whose request stopped arriving is answered 408 and reset; one whose answer stopped leaving
  *   (its window never opened) is reset with CANCEL.
@@ -237,8 +239,10 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * max_idle_timeout, and a PING is something: a client that sends one now and then, or an octet of a
  * head or a body, holds its connection, its streams and what they keep for as long as it likes. How
  * much that is, max_body, quic_connections and params.initial_max_streams_bidi say.
- * Footgun: min_data_rate counts octets the kernel took; a client with a large receive buffer
- * takes the first megabytes of an answer at once, and is then judged on how it reads the rest. */
+ * Footgun: a program that reads slowly is seen to read only when its kernel says that there is
+ * room again, which takes a good part of its receive buffer (on Linux a sixteenth, and a whole
+ * segment, 64 KiB over loopback). One that needs longer than a window for so much is cut, however
+ * steady it is. The default window of a minute leaves it time; one of a second or two may not. */
 ```
 
 ```c

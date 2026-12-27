@@ -88,7 +88,7 @@ UH3_SEND_ROOM       equ 65535           ; a burst's room: UDP's largest payload,
 UH3_CLOCK_BURST     equ 8192            ; the clock is read again after a burst past this: sealing and sending it took long
                                         ; enough to lengthen the next one's round-trip samples
 UH3_READS           equ 64              ; reads of the socket in a row before the turn's end sends what is owed for them
-UH3_REFUSED_FOR     equ 20              ; (C5) ms: a datagram refused this long after the first is another probe's: QUIC's timeouts are further apart, for
+UH3_REFUSED_FOR     equ 20              ; (C5) ms: a refused datagram that left this long after the first refusal is another probe: QUIC's timeouts are further apart, for
                                         ; each allows for the peer's delay of 25 ms (RFC 9002 6.2.1), and the datagrams of one burst are not
 UH3_KEEP            equ 1048576         ; content an ended answer leaves unacknowledged, kept for its acknowledgment at most:
                                         ; more is cancelled (uh2.asm's UH2_OUTPUT_HIGH, what HTTP/2's output may hold)
@@ -1018,6 +1018,10 @@ uh3_send:
     test    rax, rax
     js      .train_refused
     add     ebp, eax                        ; (a datagram socket takes a message whole)
+.went:
+    mov     rax, [rbx + conn.worker]
+    mov     rax, [rax + worker.now_ms]
+    mov     [r12 + uh3.sent_ms], rax        ; (C5: uh3_refused)
     jmp     .next
 .train_refused:
     cmp     rax, -EINTR
@@ -1057,6 +1061,8 @@ uh3_send:
     cmp     rax, -ECONNREFUSED
     je      .refused
     add     ebp, [rsp + SN_ONE]             ; sent, or lost
+    test    rax, rax
+    jns     .went
     jmp     .next
 .out:
     mov     eax, ebp
@@ -1068,25 +1074,29 @@ uh3_send:
 
 ; -----------------------------------------------------------------------------
 ; uh3_refused: the kernel told an ICMP refusal of a datagram: nobody has the server's port. The handshake is judged by that (UH2F_REFUSED). (C5) Behind
-;   it one refusal proves nothing, for a path may refuse a datagram and carry the next, and a burst brings many at once. Another one UH3_REFUSED_FOR
-;   ms later, with nothing heard between (uh3_read forgets the first then), is QUIC's next probe that met the same: the server is gone (UH2F_GONE).
+;   it one refusal proves nothing, for a path may refuse a datagram and carry the next, and a burst brings many at once. One of a datagram that left
+;   UH3_REFUSED_FOR ms behind the first refusal, with nothing heard between (uh3_read forgets the first then), is QUIC's next probe that met the same:
+;   the server is gone (UH2F_GONE). The socket keeps a refusal until its next call, so what counts is when the last datagram left (uh3.sent_ms), not
+;   when its refusal is read. (Until 2026-12-27 that counted: a worker that the machine held up for 20 ms between two calls took the refusals of one
+;   burst for two probes', and a content was given up whose server's port had been away for three milliseconds.)
 ;   In: rbx = conn, r12 = its block. A leaf: clobbers rax, rcx.
 ; -----------------------------------------------------------------------------
 align 16
 uh3_refused:
     or      dword [r12 + uh2.flags], UH2F_REFUSED
-    mov     rax, [rbx + conn.worker]
-    mov     rax, [rax + worker.now_ms]
     mov     rcx, [r12 + uh3.refused_ms]
     test    rcx, rcx
     jz      .first
+    mov     rax, [r12 + uh3.sent_ms]
     sub     rax, rcx
     cmp     rax, UH3_REFUSED_FOR
-    jb      .out
+    jl      .out                            ; (signed: it left before the first refusal was read, as a rule)
     or      dword [r12 + uh2.flags], UH2F_GONE
 .out:
     ret
 .first:
+    mov     rax, [rbx + conn.worker]
+    mov     rax, [rax + worker.now_ms]
     mov     [r12 + uh3.refused_ms], rax
     ret
 

@@ -8840,7 +8840,9 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  *   window when it moved at least min_data_rate octets a second over the one that ended; below
  *   that the connection closes (slow-POST/RUDY, slow reads: a client that holds an answer's
  *   memory by reading it a few octets at a time). So a large transfer takes as long as it
- *   needs, at any pace a real client keeps.
+ *   needs, at any pace a real client keeps. An answer is in progress until the client's kernel
+ *   has all of it, though this side may have nothing more to do for it, and what that one took in
+ *   the window counts as what ours took does: ours takes megabytes at once, and then none for a while.
  * - An HTTP/2 stream is judged on its own too, so busy connections cannot hide stuck streams: one
  *   whose request stopped arriving is answered 408 and reset; one whose answer stopped leaving
  *   (its window never opened) is reset with CANCEL.
@@ -8849,8 +8851,10 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * max_idle_timeout, and a PING is something: a client that sends one now and then, or an octet of a
  * head or a body, holds its connection, its streams and what they keep for as long as it likes. How
  * much that is, max_body, quic_connections and params.initial_max_streams_bidi say.
- * Footgun: min_data_rate counts octets the kernel took; a client with a large receive buffer
- * takes the first megabytes of an answer at once, and is then judged on how it reads the rest. */
+ * Footgun: a program that reads slowly is seen to read only when its kernel says that there is
+ * room again, which takes a good part of its receive buffer (on Linux a sixteenth, and a whole
+ * segment, 64 KiB over loopback). One that needs longer than a window for so much is cut, however
+ * steady it is. The default window of a minute leaves it time; one of a second or two may not. */
 
 /* The workers wait and do their I/O through epoll, unless HTTPASM_SERVER_URING asks each worker
  * for its own io_uring (Linux 5.13 or later) instead; a worker whose ring the kernel refuses
@@ -10560,7 +10564,10 @@ typedef struct httpasm_upstream_options {
                                            wait for it begin another, their own */
     uint32_t response_timeout_ms;       /* the response head must come within this of the request
                                            leaving, and a body must keep moving within it, the
-                                           request's as well as the answer's; default 30000 */
+                                           request's as well as the answer's; default 30000. (C5) A
+                                           request has left once the server's kernel has it, not
+                                           before: one of many megabytes to a server that takes them
+                                           slowly has this long from its last octets on */
     uint32_t keepalive_ms;              /* an idle connection closes after this; default 5000. (C5) Sooner
                                            where its server says how long it keeps one (an answer's
                                            Keep-Alive: timeout=N): a second before that, so that no

@@ -264,8 +264,11 @@ Open, not decided yet:
       gets 408 (Request Timeout), and one whose answer stopped is reset with CANCEL.
     - **A deferred answer** holds its connection: the handler decides.
 
-    Counting octets costs one add per send or read. New windows start at a request head
-    (HTTP/1.1's body; HTTP/2's request) and at an answer queued.
+    Counting octets costs one add per send or read. Since 2026-12-27 what the client's kernel
+    acknowledged counts as well, asked of ours at a window's end (`ha_conn_way`), and an answer
+    is in progress until the client's kernel has it whole: ours takes megabytes at once, and then
+    none for a while. New windows start at a request head (HTTP/1.1's body; HTTP/2's request) and
+    at an answer queued.
   - **Async answers:** a handler may park a request and complete it from any thread, which wakes
     the owning worker with an event. In .NET, an `await` resumes on the same worker.
 - **Kernel baseline:**
@@ -14661,6 +14664,35 @@ machines and on the lab, and once with the same patches and nothing held, which 
 The other 15 judge the best of several rounds, or ask how many rounds took place: a thread that stops costs them a round, and one that stops every time costs them all. None of the 32 pointed at the library.
 
 Lesson: a race that shows once in some hundred passes of a suite need not be waited for. Threads that are held up where they can lose one asked every test within an hour what more than two hundred whole passes had asked by chance.
+
+*What our kernel took, the other side does not have yet* (2026-12-27). Then the library's own threads were held up: each worker slept for 20 ms behind one wait of four, and the whole suite went over that, 13,351 tests on each backend. Seven tests failed, one of them on both. Four had raced themselves and are mended, one was among the
+fifteen above. The sixth had found a fault of HTTP/3's. The seventh, `Http2FrameTests.SendsAnswersLongerThanTheIdleTimeout`, had only been starved; but how a reader that never stops can be cut at all was worth a look, and that look found the larger fault.
+
+- **A pace was counted in octets that our own kernel took.** Over loopback it takes 2.6 MB at once, and when its buffer is full it has room again only once a third of that is free (`sk_stream_min_wspace`), 0.9 to 1.4 MB later. Who needs longer than a window for so much has moved nothing in it. The server cut a client that read 500,000
+  octets a second, 2,083 times the pace it has to keep, at an `idle_timeout_ms` of one second, over HTTP/1.1; HTTPS had the same fault. (HTTP/2 had not: what there is room for goes at each window's end there, with what the sweep queued.) The C client, and the proxy module with it, failed a request with `-ETIMEDOUT` whose content the
+  server read at 50,000 to 500,000 octets a second, at a `response_timeout_ms` of one second; over HTTP/2 the whole connection passed for silent, and its other requests went with it. `HttpAsmHandler` sets no such limit.
+- **An answer that our kernel had whole was over.** Nothing was in progress then, and the connection closed as idle with megabytes on their way. The kernel goes on sending behind a close, but whatever the client says next meets a socket that nobody has: it answers with a reset, and what had not left yet is gone.
+- **A content behind its answer was given up** when the keep-alive's time, five seconds at the least, went by without such a lump.
+- **HTTP/3 took a late look for a second probe.** The rest of a content whose answer is there is not waited for any longer once the server's port refused two probes in a row, and 20 ms between two readings told two probes from one burst. A socket keeps a refusal until it is asked next, so a worker that had been held up for 20 ms read
+  the refusals of one burst that far apart. What counts is when the refused datagram left now (`uh3.sent_ms`).
+
+The kernel is asked as a window ends (`ha_conn_way`, one `getsockopt` of `TCP_INFO`): how much the other side acknowledged in all, whether more is on its way, and how long ago octets last left for it. What moved there counts as what moved here does; an answer is in progress until the client's kernel has it whole; a request's window
+runs from the last octet that left. Over HTTP/2 each stream notes where its last frame ends in the output (`usend.h2_went`), so one that lies behind another's content has its own time from when the server came to it, and one that the server has and does not answer is given up alone, whatever else moves. That note is all that a request
+pays: eight octets, and a few instructions a frame. Where a kernel tells nothing (gVisor's leaves the structure all but empty) our own count decides alone, as before.
+
+What stays: a client is seen to read only when its kernel says that there is room again, and Linux says so once a sixteenth of the receive buffer is free and a whole segment, 64 KiB over loopback. At a window of one second, readers of 100,000 octets a second and less are still cut there, those of 200,000 and more no longer. The
+default is a minute; the footguns say it.
+
+Shown by 23 tests on each backend, `UpstreamSlowServerTests` first, of which 20 fail over the library of before; the other three hold there too, as they should. `OutlastsAPortThatIsNobodysForAMoment`, alone over held workers, failed in 40 of 120 rounds before, and in none of 120 since.
+
+The four that had raced themselves: a key update that has to be refused, because nothing was sent since the last one, was allowed by a probe of the client's to a late server (the test reads the numbers now); a bucket fills as its worker reads the clock, once a turn, and a worker held up through the pause in between has the flood and
+what follows in one turn; "within 50 ms" had to be so the first time; and a client that is to open a window every 100 ms was silent for 300 itself.
+
+*Weighed and left:* HTTP/2's streams go by the openings of their windows still (`ha_h2_sweep`): the kernel knows the connection's octets, not a stream's, and a stuck answer must not hide behind others. The blocking client's `timeout_ms` bounds each wait of its socket, as its page says. HTTP/3 counts acknowledgments already. And an
+HTTP/2 connection that ends as idle closes right behind its GOAWAY, though the client's program may not have read yet what its kernel has: a WINDOW_UPDATE that comes then is answered with a reset, which on some systems costs what was not read (RFC 9112 9.6 warns of it, for HTTP/1.1).
+
+Lesson: a test that has to be widened a second time is telling something. `ServerTests.SendsAnswersLongerThanTheIdleTimeout` met the first of these faults whenever a busy machine slowed its reader down. It was given 300 ms, then 700, then two seconds and 16 MiB, then a reader that measures its own pace before it blames the server
+(7156535b1, f5db1ea90, beeb6389e, fdb9e8533), each time for a machine that was too busy. What a client at that pace would see was not asked.
 
 *Left, on the owner's word: a QUIC handshake has no limit of its own.* TLS's over TCP counts against `idle_timeout_ms`, as a request's head does. Over QUIC the configuration's `max_idle_timeout` is all there is: each datagram of the client's begins it anew, and 0 is none. Measured with `idle_timeout_ms` at one second: the next client
 was still refused 20 s behind one datagram of a hello, and 20 s behind a client that had been served and fell silent, while with a `max_idle_timeout` of two seconds it was served after 3.1 and 2.0. The pages had promised `idle_timeout_ms` for every connection, and two of them that a client past the cap is dropped; they say what is so

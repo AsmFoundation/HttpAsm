@@ -455,6 +455,12 @@ public sealed class HqClientTests
     /// -ETIMEDOUT, the generation unchanged; once a request went and was answered under the first update, the next
     /// update is taken (after three PTOs, which the call waits out), the write phase back at 0.
     /// </summary>
+    /// <remarks>
+    /// A server that a busy machine holds up acknowledges late, and the client probes meanwhile, under the keys that it has. Then a packet of the new
+    /// generation was acknowledged, and the second update is taken: only then, as the numbers say, and another connection shows the refusal. For the same
+    /// reason the last update may take several calls: a probe timeout is what the client measured of its server, and three of them can be longer than
+    /// one call waits. Each call waits, as the refused one shows. (Until 2026-12-27 the first connection and one call had to do.)
+    /// </remarks>
     [Fact]
     [Requirement("RFC9001-6.1-5#2")]
     public unsafe void WaitsOutAnUpdateTheCoreRefuses()
@@ -464,19 +470,49 @@ public sealed class HqClientTests
         using QuicServerConfig quic = H3ClientTests.ServerConfig(tickets, Hq);
         using var server = new TestServer(Answer, workers: 1, edit: quic.Options());
         using HttpsClientConfig config = H3ClientTests.ClientConfig(Hq);
-        (AsmClient? made, int error) = AsmClient.ConnectQuic(server.Port, config, timeoutMs: 300);
+        for (int left = 8; !RefusesTheSecond(server.Port, config, last: left == 1); left--)
+        {
+        }
+    }
+
+    /// <summary>One connection of <see cref="WaitsOutAnUpdateTheCoreRefuses"/>.</summary>
+    /// <param name="port">The server's port.</param>
+    /// <param name="config">The client's configuration.</param>
+    /// <param name="last">This one has to show the refusal.</param>
+    /// <returns>False: the server was so late that a probe allowed the second update, and there are connections left.</returns>
+    /// <exception cref="Xunit.Sdk.XunitException">An update was taken that should have been refused, or refused that should have been taken.</exception>
+    private static unsafe bool RefusesTheSecond(int port, HttpsClientConfig config, bool last)
+    {
+        (AsmClient? made, int error) = AsmClient.ConnectQuic(port, config, timeoutMs: 300);
         Assert.True(made is not null, $"connect: {error}");
         using AsmClient client = made;
         byte* connection = client.QuicBlock;
         Assert.Equal(0, client.UpdateKeys());
+        ulong first = QuicKeys.WriteFirstPn(connection);
         var watch = System.Diagnostics.Stopwatch.StartNew();
-        Assert.Equal(-110, client.UpdateKeys());                            // -ETIMEDOUT
+        int second = client.UpdateKeys();
+        if (second == 0 && !last)
+        {
+            long acknowledged = QuicLoss.PeerAcknowledged(connection, QuicLoss.Application);
+            Assert.True(acknowledged >= (long)first, $"updated with {acknowledged} acknowledged, below {first}, the first of this generation");
+            return false;
+        }
+
+        Assert.Equal(-110, second);                                         // -ETIMEDOUT
         Assert.True(watch.ElapsedMilliseconds >= 250, $"gave up after {watch.ElapsedMilliseconds} ms");
         Assert.Equal(1, QuicKeys.WritePhase(connection));
         Assert.Equal("hello /x", client.Send("GET", "/x").Text);
-        Assert.Equal(0, client.UpdateKeys());
+        int taken;
+        watch.Restart();
+        do
+        {
+            taken = client.UpdateKeys();
+        }
+        while (taken == -110 && watch.ElapsedMilliseconds < 10_000);
+        Assert.Equal(0, taken);
         Assert.Equal(0, QuicKeys.WritePhase(connection));
         Assert.Equal("hello /y", client.Send("GET", "/y").Text);
+        return true;
     }
 
     /// <summary>

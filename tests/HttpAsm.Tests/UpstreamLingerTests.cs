@@ -911,6 +911,40 @@ public sealed unsafe class UpstreamLingerTests
     }
 
     /// <summary>
+    /// A server that goes on taking the content behind its answer has the time it needs, however slowly it does. This one takes 70 KB a second for seven seconds, in which the client's socket makes room for nothing more: that comes a third of
+    /// its buffer at a time, some 0.9 MB. (Until 2026-12-27 the client went by what its socket took. It left the server after five seconds, UH2_LINGER_LEAST, with up to a megabyte of the content unsent, for which it had been answered.)
+    /// </summary>
+    [Fact]
+    public void GoesOnBehindItsAnswerToAServerThatTakesItSlowly()
+    {
+        Platform.RequireLinuxX64();
+        byte[] heard = [];
+        long slowly = 0;
+        using var over = new ManualResetEventSlim();
+        using var filling = new Filling(false, o => o with { KeepaliveMs = 200 }, false, (take, _, _) =>
+        {
+            var clock = Stopwatch.StartNew();
+            while (clock.ElapsedMilliseconds < 7_000)
+            {
+                take(35_000);
+                Pause.AtLeast(500);
+            }
+
+            slowly = clock.ElapsedMilliseconds;
+        }, peer =>
+        {
+            heard = peer.Next().Body;                               // (it throws where the connection ends in the middle of the content)
+            over.Set();
+        });
+        filling.Send();
+        Assert.True(SpinWait.SpinUntil(() => over.IsSet || filling.Origin.Failed, 30_000), "the content never came to its end");
+        filling.Origin.AssertNoFailures();
+        Assert.Equal(UpstreamH2Tests.Digest(filling.Content), UpstreamH2Tests.Digest(heard));
+        Assert.True(slowly >= 7_000, $"{slowly} ms: the server was not slow");
+        Assert.Equal(1, filling.Origin.Connections);
+    }
+
+    /// <summary>
     /// A server that answers and takes no more of the content keeps no connection: it closes five seconds behind the last octet that went (UH2_LINGER_LEAST), however short the keep-alive is and whatever the server says meanwhile - what the client's output
     /// has, and as well what the socket has. This one takes a quarter of a megabyte after a second, and from there on says PING and reads nothing.
     /// </summary>

@@ -91,6 +91,12 @@ internal static unsafe class QuicKeys
     /// <returns>The number.</returns>
     public static ulong WriteFirstPn(QuicEndpoint e) => *(ulong*)(e.Connection + TxFirstPnAt);
 
+    /// <summary>(C5) <see cref="WriteFirstPn(QuicEndpoint)"/> of a connection known by its memory alone (as <see cref="WritePhase(byte*)"/>): an update may
+    /// follow another one once the peer acknowledged this number or a later one (<see cref="QuicLoss.PeerAcknowledged(byte*, int)"/>).</summary>
+    /// <param name="connection">The connection's first octet.</param>
+    /// <returns>The number.</returns>
+    public static ulong WriteFirstPn(byte* connection) => *(ulong*)(connection + TxFirstPnAt);
+
     /// <summary>One past the largest 1-RTT number an ACK of the connection named (0: none).</summary>
     /// <param name="e">The connection.</param>
     /// <returns>The number.</returns>

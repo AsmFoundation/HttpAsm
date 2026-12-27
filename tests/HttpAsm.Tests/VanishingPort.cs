@@ -26,6 +26,12 @@ internal sealed class VanishingPort : IDisposable
     /// <summary>The longest of them, in ticks of <see cref="Stopwatch"/>.</summary>
     private long longest;
 
+    /// <summary>Set to end the gap that there is before its time (<see cref="Return"/>).</summary>
+    private readonly ManualResetEventSlim returned = new();
+
+    /// <summary>The port is nobody's now.</summary>
+    private volatile bool away;
+
     /// <summary>What ended the thread, where anything did.</summary>
     private volatile Exception? failure;
 
@@ -53,9 +59,25 @@ internal sealed class VanishingPort : IDisposable
     /// <summary>How long the longest of them was: a busy machine may make one longer than was asked for.</summary>
     public double LongestMs => Volatile.Read(ref longest) * 1000.0 / Stopwatch.Frequency;
 
+    /// <summary>Whether the port is nobody's at this moment: false before the server's next datagram went by, and again once the port is back.</summary>
+    public bool Away => away;
+
     /// <summary>The port vanishes right behind the server's next datagram.</summary>
-    /// <param name="milliseconds">For how long. Three are more than a client takes to answer a datagram, and less than any probe timeout of QUIC's, which allows for a peer's delay of 25 ms.</param>
+    /// <param name="milliseconds">For how long, unless <see cref="Return"/> ends it sooner. Three are more than a client takes to answer a datagram, and less than any probe timeout of QUIC's, which allows for a peer's delay of 25 ms.</param>
     public void Vanish(int milliseconds) => Volatile.Write(ref asked, milliseconds);
+
+    /// <summary>The port comes back now, whatever was left of its gap: for a test that puts what happens meanwhile in order instead of timing it. Ask only while it is <see cref="Away"/>: called too soon it does nothing, and the gap that
+    /// comes lasts its time.</summary>
+    /// <returns>Whether it is back: false when somebody else had it for five seconds. (No exception: a worker's callback asks, which must not throw.)</returns>
+    public bool Return()
+    {
+        if (away)
+        {
+            returned.Set();
+        }
+
+        return SpinWait.SpinUntil(() => !away, 5_000);
+    }
 
     /// <summary>Tells what ended the thread, if anything did.</summary>
     /// <exception cref="InvalidOperationException">A socket failed; the cause is inside.</exception>
@@ -67,13 +89,15 @@ internal sealed class VanishingPort : IDisposable
         }
     }
 
-    /// <summary>Ends it: both sockets close.</summary>
+    /// <summary>Ends it: both sockets close. A gap that still lasts ends first.</summary>
     public void Dispose()
     {
         over = true;
+        returned.Set();
         thread.Join();
         near.Dispose();
         far.Dispose();
+        returned.Dispose();
     }
 
     /// <summary>A socket at a port of the loopback address.</summary>
@@ -136,16 +160,19 @@ internal sealed class VanishingPort : IDisposable
         }
     }
 
-    /// <summary>The port is nobody's for as long, or as much longer as the machine makes it.</summary>
+    /// <summary>The port is nobody's for as long, or until somebody asks for it back, or as much longer as the machine makes it.</summary>
     /// <param name="milliseconds">How long.</param>
     /// <exception cref="SocketException">Somebody else took it meanwhile.</exception>
     private void Leave(int milliseconds)
     {
         long begun = Stopwatch.GetTimestamp();
         near.Dispose();
-        Thread.Sleep(milliseconds);
+        away = true;
+        returned.Wait(milliseconds);
         near = Bound(Port);
         Volatile.Write(ref longest, Math.Max(longest, Stopwatch.GetTimestamp() - begun));
         Interlocked.Increment(ref gaps);
+        returned.Reset();
+        away = false;                       // (last: who waited for the port finds the gap counted)
     }
 }

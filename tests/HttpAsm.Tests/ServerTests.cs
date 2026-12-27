@@ -894,87 +894,94 @@ public sealed class ServerTests
     }
 
     /// <summary>
-    /// The idle timeout is for idleness, not for the length of a transfer. A 16 MiB answer read
-    /// in 64 KiB pieces every 25 ms (at least 256 reads, so at least 6.4 s) takes over three
-    /// times the 2 s timeout, and arrives whole: each window in which it moves at least
-    /// min_data_rate (240 octets a second by default) earns another (RFC9112-9.5-4: the
-    /// transport's flow control resolves a slow reader, not a close). The deadline used to be
-    /// set when the answer was queued, and the connection was closed with the answer still on
-    /// its way. The answer is far larger than the kernel's buffering on loopback (its 64 KiB
-    /// segments let the send buffer grow to megabytes: 1.6 MB measured here, tcp_wmem's 4 MiB at
-    /// most on CI's runners), which would otherwise deliver what a close left behind.
+    /// The idle timeout is for idleness, not for the length of a transfer. A 4 MiB answer read in
+    /// 64 KiB pieces every 80 ms (at least 64 reads, so at least 5.1 s) takes ten times the 500 ms
+    /// timeout, and arrives whole: each window in which it moves at least min_data_rate (240 octets
+    /// a second by default) earns another (RFC9112-9.5-4: the transport's flow control resolves a
+    /// slow reader, not a close). What moves is what the client's kernel acknowledges. The server's
+    /// own makes room on a full socket only once a third of its send buffer is free again
+    /// (sk_stream_min_wspace), 0.9 to 1.4 MB over loopback, and this reader needs two windows and
+    /// more for so much: there are windows in which the server can send nothing, and the client reads.
     /// </summary>
     /// <remarks>
-    /// <para>
-    /// The window must outlast the longest stretch in which the server sends nothing while the
-    /// reader still reads. The server sends in bursts: the kernel reports room on a full socket
-    /// only once a third of its send buffer is free again (sk_stream_min_wspace), so between
-    /// two bursts the reader drains up to a third of a send buffer that can reach 4 MiB, about
-    /// 1.4 MB. At the reader's nominal 2.6 MB/s that takes about half a second; a reader slowed
-    /// to a quarter of its pace (sleeps that overrun on a loaded machine, reads that return less
-    /// than a piece, this process's pauses) still finishes it inside 2 s. A window in which
-    /// nothing was sent moves nothing, and the server rightly closes then.
-    /// </para>
-    /// <para>
-    /// History: 300 ms first; 700 ms after this process's own pauses (a blocking collection of
-    /// a heap the parallel classes fill with 8 to 64 MiB arrays, a starved thread) stopped the
-    /// reader that long once in about ten local runs of three classes together (2026-11-26:
-    /// 6,222,039 of 8,388,608 octets came); 2 s and 16 MiB after CI's coverage run on main
-    /// (50355655063, 2026-12-18: 7,895,416 of 8,388,608 came, in its first of six passes), where
-    /// the instrumented library and the parallel suite on four CPUs slowed the reader past what
-    /// 700 ms allows for the burst gap above. 32 tests at a time on a loaded machine did the same to
-    /// 2 s (2026-12-27: 5,229,338 came). So the reader measures its own pace now: where it needed
-    /// more than those 2 s for 1.4 MB, the server was right to close, and it is read again. Where it
-    /// was fast enough and the answer is cut all the same, the server is at fault.
-    /// </para>
+    /// The deadline was once set as the answer was queued, and the connection closed with the answer
+    /// still on its way. Until 2026-12-27 a window was judged by what the server's kernel took, and
+    /// this test met that whenever a busy machine slowed its reader: it was given 300 ms, then 700,
+    /// then 2 s and 16 MiB, then a reader that measured its own pace, before the server was. The
+    /// reader still does: one whose own thread stood still for a window is rightly cut, and begins
+    /// again.
     /// </remarks>
     [Fact]
     [Requirement("RFC9112-9.5-4")]
     public void SendsAnswersLongerThanTheIdleTimeout()
     {
         Platform.RequireLinuxX64();
-        byte[] big = RandomBytes(16 << 20);
-        using var server = new TestServer(x => x.Respond(200, big), idleMs: 2000);
+        const int Timeout = 500;
+        byte[] big = RandomBytes(4 << 20);
+        using var server = new TestServer(x => x.Respond(200, big), idleMs: Timeout);
         for (int attempt = 1; ; attempt++)
         {
             using var c = new RawConnection(server.Port, receiveBuffer: 65536);
             c.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
-            var clock = Stopwatch.StartNew();
-            var pace = new List<(long At, long Octets)> { (0, 0) };
+            var pace = new ReadingPace();
 
-            byte[] got = c.ReadSlowly(int.MaxValue, 65536, 25, octets => pace.Add((clock.ElapsedMilliseconds, octets)));    // to the close, or the timeout
+            byte[] got = c.ReadSlowly(int.MaxValue, 65536, 80, pace.Came);    // to the close, or the timeout
 
             int head = got.AsSpan().IndexOf("\r\n\r\n"u8) + 4;
             Assert.True(head > 4, "no answer");
-            long slowest = Slowest(pace, 1_400_000);
-            if (got.Length - head < big.Length && slowest >= 2000 && attempt < 8)
+            long slowest = pace.Slowest(200_000);
+            if (got.Length - head < big.Length && slowest >= Timeout && attempt < 8)
             {
                 continue;                   // (this machine held the reader up, not the server the answer)
             }
 
-            Assert.True(big.AsSpan().SequenceEqual(got.AsSpan(head)), $"{got.Length - head} of {big.Length} octets came, to a reader that needed {slowest} ms at the most for 1.4 MB");
-            // At least 256 reads of at most 64 KiB, each followed by 25 ms: three windows and more.
-            Assert.True(clock.ElapsedMilliseconds > 6000, $"{clock.ElapsedMilliseconds} ms: the read was not slow");
+            Assert.True(big.AsSpan().SequenceEqual(got.AsSpan(head)), $"{got.Length - head} of {big.Length} octets came, to a reader that needed {slowest} ms at the most for 200 KB");
+            Assert.True(pace.ElapsedMs > 5000, $"{pace.ElapsedMs} ms: the read was not slow");
             return;
         }
     }
 
-    /// <summary>The longest time that a reader needed for so many octets, wherever in its reading.</summary>
-    /// <param name="pace">When how many octets had come to it, in order, the beginning first.</param>
-    /// <param name="octets">How many.</param>
-    /// <returns>The time in the clock's unit; 0 when it never had so many.</returns>
-    private static long Slowest(List<(long At, long Octets)> pace, long octets)
+    /// <summary>
+    /// A connection is not idle while its last answer is on its way, though the server has nothing
+    /// more to do for it: 2 MiB that the server's kernel took at once, read in 64 KiB pieces every
+    /// 40 ms, take more than twice the 500 ms timeout, and a request that comes behind the first
+    /// 1.5 MiB of them is answered as any other. Then nothing is in progress, and the timeout closes
+    /// the connection. (Until 2026-12-27 it did so at the first window's end: the kernel would have
+    /// sent the rest by itself, but the client's next octets met a closed socket, whose reset took
+    /// it.)
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9112-9.5-4")]
+    public void KeepsAConnectionWhoseAnswerIsOnItsWay()
     {
-        long slowest = 0;
-        for (int from = 0, to = 0; to < pace.Count; to++)
+        Platform.RequireLinuxX64();
+        const int Timeout = 500, Before = 3 << 19;
+        byte[] big = RandomBytes(2 << 20);
+        using var server = new TestServer(x => x.Respond(200, x.Target == "/big" ? big : "next"u8.ToArray()), idleMs: Timeout);
+        for (int attempt = 1; ; attempt++)
         {
-            for (; pace[to].Octets - pace[from].Octets >= octets; from++)
-            {
-                slowest = Math.Max(slowest, pace[to].At - pace[from].At);
-            }
-        }
+            using var c = new RawConnection(server.Port, receiveBuffer: 65536);
+            c.Send("GET /big HTTP/1.1\r\nHost: t\r\n\r\n");
+            var pace = new ReadingPace();
+            byte[] first = c.ReadSlowly(Before, 65536, 40, pace.Came);
+            int head = first.AsSpan().IndexOf("\r\n\r\n"u8) + 4;
+            Assert.True(head > 4, "no answer");
 
-        return slowest;
+            bool taken = TrySend(c, "GET /next HTTP/1.1\r\nHost: t\r\n\r\n");
+            byte[] rest = c.ReadSlowly(head + big.Length - Before, 65536, 40, octets => pace.Came(Before + octets));
+            byte[] next = c.ReadSlowly(int.MaxValue, 65536, 0);             // to the close: the timeout's
+            long slowest = pace.Slowest(200_000);
+            if ((!taken || next.Length == 0) && slowest >= Timeout && attempt < 8)
+            {
+                continue;                   // (as above)
+            }
+
+            byte[] body = [.. first.AsSpan(head), .. rest];
+            Assert.True(big.AsSpan().SequenceEqual(body), $"{body.Length} of {big.Length} octets came, to a reader that needed {slowest} ms at the most for 200 KB");
+            Assert.EndsWith("\r\n\r\nnext", Encoding.Latin1.GetString(next), StringComparison.Ordinal);
+            Assert.True(pace.ElapsedMs > 2 * Timeout, $"{pace.ElapsedMs} ms: the answer was not long on its way");
+            return;
+        }
     }
 
     /// <summary>

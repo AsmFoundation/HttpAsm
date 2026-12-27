@@ -419,7 +419,10 @@ typedef struct httpasm_upstream_options {
                                            wait for it begin another, their own */
     uint32_t response_timeout_ms;       /* the response head must come within this of the request
                                            leaving, and a body must keep moving within it, the
-                                           request's as well as the answer's; default 30000 */
+                                           request's as well as the answer's; default 30000. (C5) A
+                                           request has left once the server's kernel has it, not
+                                           before: one of many megabytes to a server that takes them
+                                           slowly has this long from its last octets on */
     uint32_t keepalive_ms;              /* an idle connection closes after this; default 5000. (C5) Sooner
                                            where its server says how long it keeps one (an answer's
                                            Keep-Alive: timeout=N): a second before that, so that no

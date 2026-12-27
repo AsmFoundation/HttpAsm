@@ -194,7 +194,13 @@ internal static unsafe class QuicLoss
     /// <param name="e">The connection.</param>
     /// <param name="space">The space.</param>
     /// <returns>The number (-1: none acknowledged).</returns>
-    public static long PeerAcknowledged(QuicEndpoint e, int space) => *(long*)(e.Connection + SpacesAt + (space * SpaceSize) + 8);
+    public static long PeerAcknowledged(QuicEndpoint e, int space) => PeerAcknowledged(e.Connection, space);
+
+    /// <summary>(C5) The same of a connection known by its memory alone, the C client's: only between its calls, when nothing runs in it.</summary>
+    /// <param name="connection">The connection's first octet.</param>
+    /// <param name="space">The space.</param>
+    /// <returns>The number (-1: none acknowledged).</returns>
+    public static long PeerAcknowledged(byte* connection, int space) => *(long*)(connection + SpacesAt + (space * SpaceSize) + 8);
 
     /// <summary>
     /// Takes the connection's next 1-RTT packet number for a packet a test forges in its name (white-box): the connection

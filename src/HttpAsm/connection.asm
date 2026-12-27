@@ -221,6 +221,15 @@ lru_unlink:
 ;     active) gets a new window when it moved at least min_rate octets a second over the window
 ;     that ended: conn.progress x 1000 >= idle_ms x min_rate. Below that it closes (RUDY, slow
 ;     reads). At or above it, a transfer outlives any number of windows (RFC9112-9.5-4);
+;   - octets on their way to the client are a transfer too, whatever this side has left to do, and
+;     conn.progress does not tell how they come along: it counts what our kernel took, which it does
+;     in lumps, a third of the send buffer at once, up to 1.3 MiB. A client that reads steadily, but
+;     takes longer than a window for such a lump, had moved nothing. (Until 2026-12-27 it was cut: at
+;     500,000 octets a second and a window of a second, 2,000 times the pace it must keep; and one
+;     whose answer our kernel had whole passed for idle.) So the kernel is asked what the client's has
+;     acknowledged since it was last asked (ha_conn_way), once a window, and that much counts as well.
+;     The last question lies a window back at the least, so whoever kept the pace passes; one that
+;     moved before its last window alone passes once, and is cut at the next one's end;
 ;   - an HTTP/2 connection that is kept has every stream judged on its own (ha_h2_sweep
 ;     answers 408 or resets the stuck ones), so other streams' traffic cannot hide one.
 ;   The verdict is reached before the streams are judged: the sweep may queue a 408, and an
@@ -236,12 +245,19 @@ lru_unlink:
 global ha_conn_expire:function hidden (ha_conn_expire.end - ha_conn_expire)
 align 16
 ha_conn_expire:
-    push    rbx                             ; also aligns rsp for the calls below
+    push    rbx
+    push    r12                             ; what the window needed, in thousandths of octets
+    push    r13                             ; 1: what moved here was enough. (Three pushes: aligned for the calls)
     mov     rbx, rdi
     test    dword [rbx + conn.flags], C_DRAINING
     jnz     .close
     cmp     dword [rbx + conn.deferred], 0
     jne     .keep
+    mov     rsi, [rbx + conn.worker]
+    mov     rsi, [rsi + worker.server]
+    mov     r12d, [rsi + server.min_rate]
+    imul    r12, [rsi + server.idle_ms]
+    xor     r13d, r13d
     mov     rax, [rbx + conn.wlen]
     cmp     rax, [rbx + conn.wsent]
     jne     .transfer                       ; output waiting: its pace decides
@@ -250,19 +266,29 @@ ha_conn_expire:
     jz      .http1
     cmp     dword [rax + h2.stream_count], 0
     jne     .transfer
-    jmp     .close                          ; HTTP/2 with no active stream: idle
+    jmp     .ask                            ; HTTP/2 with no active stream: idle, but for what is on its way
 .http1:
     mov     ecx, [rbx + conn.state]
     sub     ecx, CS_BODY_LENGTH
     cmp     ecx, CS_TRAILERS - CS_BODY_LENGTH
-    ja      .close                          ; between requests, or within a head
+    ja      .ask                            ; between requests, or within a head: likewise
 .transfer:
-    mov     rsi, [rbx + conn.worker]
-    mov     rsi, [rsi + worker.server]
-    mov     eax, [rsi + server.min_rate]
-    imul    rax, [rsi + server.idle_ms]     ; what the window needed, in thousandths of octets
-    imul    rcx, [rbx + conn.progress], 1000
-    cmp     rcx, rax
+    imul    rax, [rbx + conn.progress], 1000
+    cmp     rax, r12
+    setae   r13b
+.ask:
+    ; Asked where the count above is enough as well: the next window's end needs to know where this one ended.
+    mov     rdi, rbx
+    call    ha_conn_way                     ; rax = what the client's kernel has, edx = 1 where that is not all
+    mov     rcx, rax
+    sub     rcx, [rbx + conn.acked]
+    mov     [rbx + conn.acked], rax
+    test    r13d, r13d
+    jnz     .keep
+    test    edx, edx
+    jz      .close                          ; nothing is on its way: idle, or a body that came too slowly
+    imul    rcx, rcx, 1000
+    cmp     rcx, r12
     jb      .close
 .keep:
 %ifndef HTTPASM_H1_ONLY
@@ -286,19 +312,75 @@ ha_conn_expire:
     ; the answer is 1 either way.
     mov     rdi, rbx
     call    ha_conn_flush
-    mov     eax, 1
-    pop     rbx
-    ret
+    jmp     .kept
 .new_window:
 %endif
     mov     rdi, rbx
     call    ha_lru_touch
+.kept:
     mov     eax, 1
-    pop     rbx
-    ret
+    jmp     .out
 .close:
     xor     eax, eax
+.out:
+    pop     r13
+    pop     r12
     pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_conn_way: what our kernel knows of a connection's octets on their way to its peer (TCP_INFO). A
+;   socket takes them long before the peer does, up to 4 MiB, and makes room again in lumps: only this
+;   tells whether a peer that takes them slowly takes them at all. One system call, for the end of a
+;   window: no request pays for it.
+;   In: rdi = conn (over TCP, its descriptor open). Out: rax = the octets that the peer's kernel has
+;   acknowledged since the connection opened; edx = 1 while others have left without that, or wait in
+;   the socket for the peer to make room, else 0; ecx = the ms since the peer last let some through: since
+;   octets last left for it (a peer whose program reads nothing answers the kernel's probes, but takes
+;   none), or, where they are repeated because nothing comes back, since it last acknowledged anything.
+;   A kernel that does not say (gVisor leaves the structure all but empty): 0, 0 and 2^32 - 1, longer ago
+;   than any window. Clobbers rsi, rdi, r8, r10, r11. Keeps the rest.
+; -----------------------------------------------------------------------------
+TCP_INFO            equ 11          ; IPPROTO_TCP's option: struct tcp_info, of which these are read:
+TCPI_RETRANSMITS    equ 2           ; u8: how often in a row the oldest octets went again without an answer
+TCPI_SND_MSS        equ 16          ; u32: never 0 on a connection
+TCPI_UNACKED        equ 24          ; u32: segments that left and were not acknowledged
+TCPI_LAST_DATA_SENT equ 44          ; u32, ms
+TCPI_LAST_ACK_RECV  equ 56          ; u32, ms
+TCPI_BYTES_ACKED    equ 120         ; u64 (Linux 4.2)
+TCPI_NOTSENT_BYTES  equ 144         ; u32 (Linux 4.6): octets that did not leave yet
+WAY_LENGTH          equ TCPI_NOTSENT_BYTES + 4      ; the octets asked for: up to there
+WAY_ROOM            equ 152 + 16    ; those in whole quadwords, then the length
+global ha_conn_way:function hidden (ha_conn_way.end - ha_conn_way)
+align 16
+ha_conn_way:
+    sub     rsp, WAY_ROOM
+    mov     r8d, [rdi + conn.fd]
+    xor     eax, eax                        ; what a refusal, an older kernel or gVisor leaves untold is 0
+    mov     ecx, 152 / 8
+    mov     rdi, rsp
+    rep     stosq
+    mov     edi, r8d
+    mov     esi, IPPROTO_TCP
+    mov     edx, TCP_INFO
+    mov     r10, rsp
+    lea     r8, [rsp + 152]
+    mov     dword [r8], WAY_LENGTH
+    mov     eax, SYS_getsockopt
+    syscall
+    mov     ecx, [rsp + TCPI_LAST_DATA_SENT]
+    cmp     byte [rsp + TCPI_RETRANSMITS], 0
+    cmovne  ecx, [rsp + TCPI_LAST_ACK_RECV]
+    mov     esi, -1
+    cmp     dword [rsp + TCPI_SND_MSS], 0
+    cmove   ecx, esi
+    mov     eax, [rsp + TCPI_UNACKED]
+    or      eax, [rsp + TCPI_NOTSENT_BYTES]
+    setnz   dl
+    movzx   edx, dl
+    mov     rax, [rsp + TCPI_BYTES_ACKED]
+    add     rsp, WAY_ROOM
     ret
 .end:
 

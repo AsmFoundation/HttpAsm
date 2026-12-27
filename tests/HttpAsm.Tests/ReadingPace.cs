@@ -1,0 +1,40 @@
+using System.Diagnostics;
+
+namespace HttpAsm.Tests;
+
+/// <summary>
+/// How fast a test's own thread read, for one that asks something of a server on the condition that its client reads: a busy machine may hold that thread up, and then the server is right to cut it. Ask <see cref="Slowest"/> before blaming the
+/// server, with as many octets as the client's kernel may keep to itself before it tells the server's that there is room again (twice its receive buffer).
+/// </summary>
+internal sealed class ReadingPace
+{
+    /// <summary>When how many octets had come, in order, the beginning first.</summary>
+    private readonly List<(long At, long Octets)> _marks = [(0, 0)];
+
+    /// <summary>The reader's time, from this object's making on.</summary>
+    private readonly Stopwatch _clock = Stopwatch.StartNew();
+
+    /// <summary>How long it has been reading, ms.</summary>
+    public long ElapsedMs => _clock.ElapsedMilliseconds;
+
+    /// <summary>So many octets have come by now. Call it behind each read, on the reader's own thread.</summary>
+    /// <param name="octets">How many in all.</param>
+    public void Came(long octets) => _marks.Add((_clock.ElapsedMilliseconds, octets));
+
+    /// <summary>The longest time that the reader needed for so many octets, wherever in its reading.</summary>
+    /// <param name="octets">How many.</param>
+    /// <returns>The time, ms; 0 when it never had so many.</returns>
+    public long Slowest(long octets)
+    {
+        long slowest = 0;
+        for (int from = 0, to = 0; to < _marks.Count; to++)
+        {
+            for (; _marks[to].Octets - _marks[from].Octets >= octets; from++)
+            {
+                slowest = Math.Max(slowest, _marks[to].At - _marks[from].At);
+            }
+        }
+
+        return slowest;
+    }
+}

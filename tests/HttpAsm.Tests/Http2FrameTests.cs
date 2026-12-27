@@ -730,50 +730,140 @@ public sealed class Http2FrameTests
     }
 
     /// <summary>
-    /// An answer that takes several idle timeouts to deliver arrives whole, though the client
-    /// sends nothing while it reads. The client grants the windows at once, then reads /big's
-    /// 8 MiB slowly through a small receive buffer (a 30 ms pause every 64 KiB: about 3.8 s,
-    /// three idle timeouts and more). The timeout is for idleness: each window in which the
-    /// answer moves at least min_data_rate earns another. The deadline used to move only when
-    /// frames arrived, and the connection was closed with the answer still on its way (8 MiB:
+    /// An answer that takes many idle timeouts to deliver arrives whole, though the client sends
+    /// nothing while it reads. The client grants the windows at once, then reads the first 3 MiB of
+    /// /big's 8 slowly through a small receive buffer (an 80 ms pause every 64 KiB: 3.8 s and more,
+    /// seven idle timeouts), and the rest as it comes. The timeout is for idleness: each window in
+    /// which the answer moves at least min_data_rate earns another. The deadline used to move only
+    /// when frames arrived, and the connection was closed with the answer still on its way (8 MiB:
     /// far more than loopback's kernel buffers could still deliver after a close).
     /// </summary>
     /// <remarks>
-    /// The window is 1 s, not the 300 ms of the other idle tests: a client that reads nothing
-    /// for a whole window is rightly cut (the slow-read rule), and a test thread starved that
-    /// long by a loaded machine was (2026-11-28, the coverage run at v2 on io_uring, with the TLS
-    /// tests' handshakes and processes beside it). A second of starvation is far rarer, and the
-    /// answer still spans several windows.
+    /// What the kernel has room for goes at each window's end too, with what the sweep queued, so
+    /// every window has octets of its own here, however seldom the kernel reports room (ServerTests'
+    /// test of the same name). A client that reads nothing for a whole window is rightly cut (the
+    /// slow-read rule), and a test thread starved that long by a loaded machine was (2026-11-28, the
+    /// coverage run at v2 on io_uring): this one knows how long it stood still, and begins again then.
     /// </remarks>
     [Fact]
     [Requirement("RFC9112-9.5-4")]
     public void SendsAnswersLongerThanTheIdleTimeout()
     {
         Platform.RequireLinuxX64();
-        using var server = NewServer(idleMs: 1000);
-        using var c = new H2Connection(server.Port, 65536, (4, 0x7FFFFFFF));
-        c.SendU32(WindowUpdate, 0, 0x7FFFFFFF - 65535);             // the connection's window too
-        var clock = Stopwatch.StartNew();
-
-        c.SendRequest(1, path: "/big");
-        var body = new MemoryStream();
-        while (true)
+        const int Timeout = 500;
+        using var server = NewServer(idleMs: Timeout);
+        for (int attempt = 1; ; attempt++)
         {
-            H2Frame frame = c.Expect(Data, 1);
-            body.Write(frame.Payload);
-            if (body.Length % 65536 < frame.Payload.Length)
+            using var c = new H2Connection(server.Port, 65536, (4, 0x7FFFFFFF));
+            c.SendU32(WindowUpdate, 0, 0x7FFFFFFF - 65535);         // the connection's window too
+            c.SendRequest(1, path: "/big");
+            var pace = new ReadingPace();
+            var body = new MemoryStream();
+            string? cut = null;
+            for (bool ended = false; !ended && cut is null;)
             {
-                Pause.AtLeast(30);                                   // about 2 MB/s
+                try
+                {
+                    H2Frame frame = c.Expect(Data, 1);
+                    body.Write(frame.Payload);
+                    pace.Came(body.Length);
+                    ended = (frame.Flags & EndStream) != 0;
+                    if (body.Length % 65536 < frame.Payload.Length && body.Length <= 3 << 20)
+                    {
+                        Pause.AtLeast(80);                           // about 0.8 MB/s
+                    }
+                }
+                catch (Exception e) when (e is IOException or SocketException)
+                {
+                    cut = e.Message;
+                }
             }
 
-            if ((frame.Flags & EndStream) != 0)
+            long slowest = pace.Slowest(200_000);
+            if (cut is not null && slowest >= Timeout && attempt < 8)
             {
-                break;
+                continue;                   // (this machine held the reader up, not the server the answer)
             }
+
+            Assert.True(Big.AsSpan().SequenceEqual(body.ToArray()), $"{body.Length} of {Big.Length} octets came ({cut}), to a reader that needed {slowest} ms at the most for 200 KB");
+            Assert.True(pace.ElapsedMs > 7 * Timeout, $"{pace.ElapsedMs} ms: the read did not span seven idle timeouts");
+            return;
         }
+    }
 
-        Assert.True(Big.AsSpan().SequenceEqual(body.ToArray()));
-        Assert.True(clock.ElapsedMilliseconds > 3000, $"{clock.ElapsedMilliseconds} ms: the read did not span three idle timeouts");
+    /// <summary>
+    /// A connection is not idle while its last answer is on its way, though its stream is over and
+    /// the server has nothing more to do for it: 2 MiB that the server's kernel took at once, read
+    /// in 64 KiB pieces every 40 ms, take more than twice the 500 ms timeout. What the client says
+    /// behind the first 1.5 MiB of them, a PING and a request, is answered as ever; then the
+    /// timeout closes the connection, with GOAWAY. (Until 2026-12-27 it did so at the first window's
+    /// end, and the client's next word, a WINDOW_UPDATE say, met a closed socket, whose reset took
+    /// the rest of the answer.)
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9112-9.5-4")]
+    public void KeepsAConnectionWhoseAnswerIsOnItsWay()
+    {
+        Platform.RequireLinuxX64();
+        const int Timeout = 500, Length = 2 << 20;
+        byte[] answer = Big[..Length];
+        using var server = new TestServer(x => x.Respond(200, x.Target == "/answer" ? answer : "next"u8.ToArray()), idleMs: Timeout);
+        for (int attempt = 1; ; attempt++)
+        {
+            using var c = new H2Connection(server.Port, 65536, (4, 0x7FFFFFFF));
+            c.SendU32(WindowUpdate, 0, 0x7FFFFFFF - 65535);
+            c.SendRequest(1, path: "/answer");
+            var pace = new ReadingPace();
+            var body = new MemoryStream();
+            string next = "", cut = "nothing";
+            bool spoke = false, pinged = false;
+            try
+            {
+                while (c.ReadFrame() is H2Frame frame && frame.Type != GoAway)
+                {
+                    pinged |= frame.Type == Ping && (frame.Flags & Ack) != 0;
+                    if (frame.Type != Data)
+                    {
+                        continue;
+                    }
+
+                    if (frame.Stream == 3)
+                    {
+                        next += Encoding.ASCII.GetString(frame.Payload);
+                        continue;
+                    }
+
+                    body.Write(frame.Payload);
+                    pace.Came(body.Length);
+                    if (body.Length % 65536 < frame.Payload.Length)
+                    {
+                        Pause.AtLeast(40);
+                    }
+
+                    if (!spoke && body.Length >= Length / 4 * 3)
+                    {
+                        spoke = true;
+                        c.SendFrame(Ping, 0, 0, new byte[8]);
+                        c.SendRequest(3, path: "/next");
+                    }
+                }
+            }
+            catch (Exception e) when (e is IOException or SocketException)
+            {
+                cut = e.Message;
+            }
+
+            long slowest = pace.Slowest(200_000);
+            if (next.Length == 0 && slowest >= Timeout && attempt < 8)
+            {
+                continue;                   // (as above)
+            }
+
+            Assert.True(answer.AsSpan().SequenceEqual(body.ToArray()), $"{body.Length} of {Length} octets came, cut by {cut}, to a reader that needed {slowest} ms at the most for 200 KB");
+            Assert.Equal(("next", true, 1), (next, pinged, c.GoAwayCount));
+            Assert.True(pace.ElapsedMs > 2 * Timeout, $"{pace.ElapsedMs} ms: the answer was not long on its way");
+            return;
+        }
     }
 
     /// <summary>

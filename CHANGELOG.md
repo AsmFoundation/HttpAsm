@@ -10,6 +10,19 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Fixed: a slow but steady peer was cut, because our own kernel's count was taken for its pace (2026-12-27)
+
+A server judged a client, and a client its server, by the octets that its own kernel had taken. A kernel takes up to 4 MiB at once and has room again only when a third of its buffer is free: at a few hundred thousand octets a second whole windows pass in which nothing moves by that count, though the other side reads all the time.
+
+- **The server, over HTTP/1.1:** a client that read 500,000 octets a second was cut with `idle_timeout_ms` at one second, 2,083 times the pace that `min_data_rate` asks of it. HTTPS had the same fault. And a connection whose last answer the server's kernel had whole passed for idle, over HTTP/2 too: it was closed with the answer on its way, and whatever the client said next cost it the rest.
+- **The C client and the proxy module:** a request whose content the server read at 50,000 to 500,000 octets a second failed with `-ETIMEDOUT` where `response_timeout_ms` was one second, over HTTP/2 with every other request of its connection. A content behind an early answer was given up once the keep-alive's time, five seconds at the least, went by without such a gulp. (`HttpAsmHandler` sets no `response_timeout_ms`.)
+
+Both ask their kernel, as a window ends, what the other side's has acknowledged (`TCP_INFO`); no request pays for it. Not released yet.
+
+### Fixed: over HTTP/3 a busy machine could cost a server the content behind an early answer (2026-12-27)
+
+The client stops waiting for such a content once the server's port has refused two probes (ICMP), and told two probes from one burst by the 20 ms between the readings of their refusals. A worker that the machine holds up for so long reads those of one burst that far apart. What counts is when the refused datagram left now. Not released yet.
+
 ### Fixed: a client that a full QUIC server had refused could take a connection's place all the same (2026-12-27)
 
 A worker that holds `quic_connections` refuses the next client with CONNECTION_REFUSED. A client's hello takes two datagrams with a post-quantum key share, and where a connection ended between the two, the second began one: for a client that was gone, until the configuration's idle timeout
