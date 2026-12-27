@@ -1,7 +1,7 @@
 /*
  * edges.c - answers where the output's memory ends: an answer goes whole or not at all (src/HttpAsm/connection.asm, h2.asm).
  *
- * What a server answers in one turn it gathers in its connection's output, 16 KiB to begin with, and the output grows when an answer has no room in it. When that finds no memory, the answer cannot
+ * What a server answers in one turn it gathers in its connection's output, 20 KiB to begin with, and the output grows when an answer has no room in it. When that finds no memory, the answer cannot
  * go: httpasm_exchange_respond says -ENOMEM, and the handler answers again, with less, or gives up. What the client reads must be one of those answers, whole. Anything left behind of the one that
  * failed is read as a part of the next: a head without its content takes the next answer for it, a field block that moved HPACK's table but was not sent gives the connection's later answers the
  * fields of others - and an answer that is missing altogether, on a connection that goes on, gives a request the next one's.
@@ -16,6 +16,9 @@
  * server's 500. Over HTTP/2 every field block is decoded, with one table for the connection; on every other connection that table is so small that each block changes it. Nothing else may come, and
  * nothing may be missing, but for this: a server without memory to say anything may close the connection (HTTP/1.1), or reset the stream (HTTP/2, INTERNAL_ERROR), and end a connection whose control
  * frame found none. And that only where an allocation failed. Every large block has a guard behind it and moves whenever it grows, and none may be left when the server is gone.
+ *
+ * An output is one of its worker's buffers, and so is the larger one that it grows into (src/HttpAsm/buffers.asm): one that the worker has kept asks for no memory, and nothing could fail. A worker
+ * gives up all it keeps as it ends, so every connection comes to a server that was stopped and started again (opened).
  *
  * At the end each kind of answer must have met the output's end, or nothing was shown.
  *
@@ -52,8 +55,8 @@ enum {
     BIG = 300000,               /* the large answers' content. HTTP/2's first window lets 65,535 octets of it go; the rest is more than the output holds by then, twice what those needed */
     MAX_BODY = 1000,            /* the server's max_body: a request that declares more gets 413 */
     REQUESTS = 32,              /* a request's number stays below this (over HTTP/2 it is its stream's) */
-    PAD_FIRST = 13800,          /* the second answer's content, from one connection to the next: with so many octets the output's end lies behind all the small answers of a segment, */
-    PAD_LAST = 16300,           /* and with so many the second answer itself has no room */
+    PAD_FIRST = 17896,          /* the second answer's content, from one connection to the next: with so many octets the output's end lies behind all the small answers of a segment, */
+    PAD_LAST = 20396,           /* and with so many the second answer itself has no room */
     ALL = 999,                  /* so many failures: more than a connection has large allocations */
     ALARM = 900,                /* s: a run that takes longer hangs */
     WAIT = 10,                  /* s: a server that says nothing for so long hangs */
@@ -272,6 +275,7 @@ static void *later(void *nothing)
 
 /* ---- The client's side: one connection at a time. */
 
+static httpasm_server *server;
 static uint16_t port;
 static int fd;
 static uint8_t in[1 << 20];                     /* what came, */
@@ -283,15 +287,38 @@ enum { MET_SMALL, MET_LARGE, MET_500, MET_400, MET_413, MET_100, MET_LATER, MET_
 static const char *const met_names[MET_KINDS] = { "a small answer", "a large one", "a 500", "a 400", "a 413", "a 100", "a later answer", "a large one's rest", "a control frame" };
 static long met[MET_KINDS];
 
-static void opened(void)
+/* renewed: the server stopped and started again: its worker, another thread now, has none of the buffers that the connection before left it. (That one was reset, so the stop does not wait for it.) */
+static void renewed(void)
+{
+    failing = 0;                                /* (a start asks for memory too) */
+    httpasm_server_stop(server);
+    if (httpasm_server_start(server) != 0)
+        unready("the server again");
+    port = httpasm_server_port(server);
+}
+
+/* interrupted: 1 when a call of this thread ended for nothing (EINTR) and has to be made again. On io_uring that follows a renewed() about once in twenty times, with any library:
+   the kernel ends a ring some moments after its server stopped, by interrupting the thread that made it, which is this one, whatever it waits for by then. */
+static int interrupted(ssize_t result)
+{
+    return result < 0 && errno == EINTR;
+}
+
+/* connected: the next connection, to the server as it is. */
+static void connected(void)
 {
     struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
     struct timeval patience = { WAIT, 0 };
     struct linger none = { 1, 0 };              /* a close is a reset: tens of thousands of connections leave no port behind that waits a minute to be used again */
-    int one = 1;
+    int one = 1, refused;
     fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof patience) != 0 || setsockopt(fd, SOL_SOCKET, SO_LINGER, &none, sizeof none) != 0
-        || setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one) != 0 || connect(fd, (struct sockaddr *)&to, sizeof to) != 0)
+        || setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one) != 0)
+        unready("no socket for a connection");
+    do
+        refused = connect(fd, (struct sockaddr *)&to, sizeof to);       /* (made again, it waits for the connection that is under way) */
+    while (interrupted(refused));
+    if (refused != 0)
         unready("no connection to the server");
     have = at = 0;
     ended = 0;
@@ -302,11 +329,20 @@ static void opened(void)
     }
 }
 
+/* opened: the next connection, to a worker that keeps nothing. */
+static void opened(void)
+{
+    renewed();
+    connected();
+}
+
 /* sent: octets on their way. A server that closed already takes none; what it said before is read all the same. */
 static void sent(const void *octets, size_t n)
 {
     for (size_t gone = 0; gone < n;) {
         ssize_t k = send(fd, (const uint8_t *)octets + gone, n - gone, MSG_NOSIGNAL);
+        if (interrupted(k))
+            continue;
         if (k <= 0)
             return;
         gone += (size_t)k;
@@ -320,7 +356,10 @@ static int more(const char *for_what)
         return 0;
     if (have == sizeof in)
         broken("more than %zu octets came", have);
-    ssize_t k = recv(fd, in + have, sizeof in - have, 0);
+    ssize_t k;
+    do
+        k = recv(fd, in + have, sizeof in - have, 0);
+    while (interrupted(k));
     if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
         broken("nothing came for %d s, waiting for %s", WAIT, for_what);
     if (k <= 0) {
@@ -710,6 +749,11 @@ static void over_2_unstarted(void)
 {
     snprintf(running, sizeof running, "HTTP/2, the first connection, without memory for its worker's room to decode in");
     opened();
+    sent("GET /f/1/0 HTTP/1.1\r\nHost: a\r\n\r\n", 34);         /* (a handler's call, by which the worker's thread is known: only its allocations fail) */
+    if (answer_1(1, length_of('f', 1, 0), NULL) != 200)
+        broken("the request before it");
+    close(fd);
+    connected();
     failing = 1;
     out_length = 0;
     memcpy(out, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24), out_length = 24;
@@ -851,10 +895,9 @@ static void backend(int uring, int step)
     httpasm_server_options options = { .handler = handler, .workers = 1, .address4 = htonl(INADDR_LOOPBACK), .max_body = MAX_BODY, .flags = uring ? HTTPASM_SERVER_URING : 0 };
     int error = 0;
     long before = guarded;
-    httpasm_server *server = httpasm_server_create(&options, &error);
+    server = httpasm_server_create(&options, &error);
     if (server == NULL || httpasm_server_start(server) != 0)
         unready("the server");
-    port = httpasm_server_port(server);
 
     long connections = 0;
     for (int way = 0; way < WAYS; way++)
