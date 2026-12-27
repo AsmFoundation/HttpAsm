@@ -8664,8 +8664,9 @@ typedef struct httpasm_exchange httpasm_exchange;   /* one request and its respo
 /* Called on a worker thread for each complete request (head, body, trailers). The handler
  * answers with httpasm_exchange_respond before returning, or calls httpasm_exchange_defer and
  * answers later from any thread. It must not block the worker for long: every connection of
- * that worker waits meanwhile. A handler that returns without either answers 500 and closes the
- * connection. */
+ * that worker waits meanwhile. A handler that returns without either answers 500, which ends an
+ * HTTP/1.1 connection, and over HTTP/2 and HTTP/3 its stream alone (over hq-interop, which has no
+ * statuses, the stream is reset with 500). */
 typedef void (*httpasm_handler)(void *context, httpasm_exchange *exchange);
 
 /* (Phase G) Chooses the TLS configuration a new connection's handshake starts under, by its

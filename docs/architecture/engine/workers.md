@@ -29,7 +29,7 @@ waits without a timeout at all. Nothing ticks. A turn:
    to its connection; requests pipelined behind them are parsed and go in this turn too.
 6. **QUIC's output:** every connection with something to send, the turn's answers included, then one
    `sendmmsg` per family.
-7. **Deadlines:** each connection whose window ended is judged (see [Timers and timeouts](timers.md)).
+7. **Deadlines:** each TCP connection whose window ended is judged (see [Timers and timeouts](timers.md)).
 
 ## Handlers and rings
 
@@ -37,8 +37,8 @@ A server is created with exactly one of the two:
 
 - **A handler,** called on the worker for each complete request (head, body, trailers). It answers before
   it returns, or defers the exchange and answers later from any thread. It must not block: every
-  connection of that worker waits meanwhile. A handler that returns without doing either answers 500 and
-  closes the connection.
+  connection of that worker waits meanwhile. A handler that returns without doing either answers 500, and
+  closes an HTTP/1.1 connection; over HTTP/2 and HTTP/3 its stream alone ends.
 - **Rings** (`ring_slots`, a power of two from 16 to 65,536): the worker defers every request itself and
   publishes the turn's requests into its own ring at the turn's end, or as soon as 64 have gathered. One
   thread per worker takes them in batches (`httpasm_ring_take`), sleeping on a futex while the ring is

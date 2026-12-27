@@ -58,8 +58,8 @@ It then does one of three things:
 | `httpasm_exchange_defer(exchange)` | the answer will come later, from any thread (see [Answering later](../examples/defer.md)) |
 | `httpasm_exchange_refuse(exchange, status, retry_after)` | overload: refused unprocessed - HTTP/1.1 503 or 429, HTTP/2 REFUSED_STREAM, HTTP/3 H3_REQUEST_REJECTED |
 
-A handler that returns without answering or deferring answers 500 and closes the connection. **A handler must not
-block:** every connection of its worker waits meanwhile.
+A handler that returns without answering or deferring answers 500, and an HTTP/1.1 connection closes behind it; over
+HTTP/2 and HTTP/3 its stream alone ends. **A handler must not block:** every connection of its worker waits meanwhile.
 
 **Answers:** the library writes Date, Content-Length or chunked framing and Connection; the caller gives the status,
 its own fields and the body, all copied before `respond` returns. A status or field the rules refuse fails the call
