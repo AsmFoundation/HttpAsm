@@ -339,7 +339,7 @@ public sealed class UpstreamRefusalTests
 
     /// <summary>
     /// A server says a while after its third refusal that it takes nothing more on this connection: the request, which waits to ask it once more, goes over another at once and is answered there. It does so whether the old connection carries another
-    /// request yet or closes. With one connection allowed it goes once the old one has closed.
+    /// request yet or closes, and with one connection allowed as with many.
     /// </summary>
     /// <param name="quic">Over HTTP/3.</param>
     /// <param name="busy">The old connection carries another request, whose answer comes long after that.</param>
@@ -348,9 +348,11 @@ public sealed class UpstreamRefusalTests
     [InlineData(false, false, false)]
     [InlineData(false, true, false)]
     [InlineData(false, false, true)]
+    [InlineData(false, true, true)]
     [InlineData(true, false, false)]
     [InlineData(true, true, false)]
     [InlineData(true, false, true)]
+    [InlineData(true, true, true)]
     public void GoesElsewhereOnceTheServerLeaves(bool quic, bool busy, bool limited)
     {
         Platform.RequireLinuxX64();

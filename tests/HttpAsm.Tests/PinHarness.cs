@@ -335,6 +335,15 @@ internal static unsafe class OwnSocket
     /// <summary>POLLERR: a socket has an error to tell.</summary>
     private const int PollErr = 8;
 
+    /// <summary>getsockopt's IPPROTO_TCP.</summary>
+    private const int SolTcp = 6;
+
+    /// <summary>TCP_INFO of linux/tcp.h, whose first octet is the connection's state.</summary>
+    private const int TcpInfo = 11;
+
+    /// <summary>TCP_ESTABLISHED: neither end has closed.</summary>
+    private const int Established = 1;
+
     /// <summary>
     /// Has the kernel tell a connected UDP socket of the library's that nobody took a datagram of it (ICMP), though the library sent none: an octet goes from it to a port of the loopback address that is nobody's. Returns once the library has
     /// read that. So a refusal comes when a test wants it, and not when a datagram leaves.
@@ -426,6 +435,22 @@ internal static unsafe class OwnSocket
     public static int OnTheWay(int socket) =>
         Native.SocketQueue(socket, OutputNotAcknowledged, out int octets) == 0 ? octets : throw new InvalidOperationException("the kernel does not say what is on its way");
 
+    /// <summary>
+    /// What of a connection's output its peer's kernel has not acknowledged, for as long as this process's end of it stands: it changes with every octet that the peer's kernel takes. Three calls ask the one socket. /proc/net/tcp says the same,
+    /// but of every socket of the machine and anew for each look: one took 38 ms of a processor with 10,000 of them there, nearly all closed ones, while four copies of the suite ran side by side, and what a test timed by such looks was late by hundreds.
+    /// </summary>
+    /// <param name="socket">The descriptor (<see cref="Find"/>), the library's to close.</param>
+    /// <param name="peer">The port of its peer. The number of a closed descriptor goes to whatever is opened next, which has another.</param>
+    /// <returns>The octets; null once the library has closed its end, whatever the kernel has left to send, or ended its sending side.</returns>
+    public static int? Waits(int socket, int peer)
+    {
+        byte* address = stackalloc byte[128];                               // sockaddr_storage
+        int length = 128, four = sizeof(int);
+        return Native.PeerName(socket, address, ref length) == 0 && *(ushort*)address == 2 && ((address[2] << 8) | address[3]) == peer      // (2: AF_INET)
+            && Native.GetSocketOption(socket, SolTcp, TcpInfo, out int info, ref four) == 0 && (byte)info == Established
+            && Native.SocketQueue(socket, OutputNotAcknowledged, out int octets) == 0 ? octets : null;
+    }
+
     /// <summary>Whether a socket has octets that its peer's window has no room for: only what its own buffer has left goes in still. It takes 50 ms where there are any, for a look that falls into a write sees such octets too
     /// (<see cref="NotSent"/>): what waits for room is still there at the second look, as much as before.</summary>
     /// <param name="socket">The descriptor.</param>
@@ -458,7 +483,14 @@ internal static unsafe class OwnSocket
     /// <param name="port">The port it is bound to; 0: any, for an origin that has one connection.</param>
     /// <returns>Its descriptor, the library's: not to be closed.</returns>
     /// <exception cref="InvalidOperationException">No socket of this process is that.</exception>
-    public static int To(int origin, int port = 0)
+    public static int To(int origin, int port = 0) =>
+        Find(origin, port) is >= 0 and var socket ? socket : throw new InvalidOperationException($"no socket of this process goes from port {port} to {origin}");
+
+    /// <summary><see cref="To"/>, of a connection that may be closed already.</summary>
+    /// <param name="origin">The port it is connected to.</param>
+    /// <param name="port">The port it is bound to; 0: any.</param>
+    /// <returns>Its descriptor, the library's, or -1: no socket of this process is that.</returns>
+    public static int Find(int origin, int port = 0)
     {
         byte* address = stackalloc byte[128];                               // sockaddr_storage
         foreach (string entry in Directory.EnumerateFileSystemEntries("/proc/self/fd"))
@@ -477,7 +509,7 @@ internal static unsafe class OwnSocket
             }
         }
 
-        throw new InvalidOperationException($"no socket of this process goes from port {port} to {origin}");
+        return -1;
     }
 }
 

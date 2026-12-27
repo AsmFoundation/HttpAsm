@@ -33,7 +33,8 @@ public sealed class HttpAsmClientOptions
     /// <remarks>Footgun: an HTTP/1.1 connection carries one request at a time, so a low limit queues requests behind
     /// slow answers - the wait counts against the caller's timeout, not against <see cref="ConnectTimeout"/>. Behind an
     /// HTTP proxy all http origins share the connections to it, and this is the limit of them together, as in .NET's handler; tunnels
-    /// (https origins, SOCKS) count for each origin. Requests that allow other versions of HTTP (<see cref="HttpRequestMessage.Version"/> and its policy) go over other connections, for
+    /// (https origins, SOCKS) count for each origin. (C5) An HTTP/2 or HTTP/3 connection that takes no more requests, past its <see cref="ConnectionLifetime"/> or sent away by its server, stays open for the answers it
+    /// still carries, and another opens in its place meanwhile, for no request waits for the end of an answer there. So the server may see one more than the limit for as long as such an answer lasts. Requests that allow other versions of HTTP (<see cref="HttpRequestMessage.Version"/> and its policy) go over other connections, for
     /// a connection offers its server what its requests allow: a program that mixes them has the limit for each kind, where .NET's handler counts all that speak HTTP/1.1 together.
     /// <para>
     /// (C5) Requests over HTTP/1.1 wait for a connection of any of the <see cref="Workers"/>, go in the order they came, and do not ask their contents for an octet before they have one, as with .NET's handler. A request that leaves the protocol to its server (2.0 or 3.0 under

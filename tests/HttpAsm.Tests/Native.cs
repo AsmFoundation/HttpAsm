@@ -3920,6 +3920,14 @@ internal static unsafe partial class Native
     [LibraryImport(Libc, EntryPoint = "poll", SetLastError = true)]
     internal static partial int PollOne(ref long record, nuint count, int milliseconds);
 
+    /// <summary>int clock_gettime(clockid_t clock, struct timespec *time) - (M5's client, C5) of CLOCK_THREAD_CPUTIME_ID, 3: the processor time that the calling thread has had, which a machine that gives its processors to others too
+    /// does not stretch, as it does the clock on the wall.</summary>
+    /// <param name="clock">CLOCK_*.</param>
+    /// <param name="time">Receives the seconds, then the nanoseconds.</param>
+    /// <returns>0, or -1 with errno set.</returns>
+    [LibraryImport(Libc, EntryPoint = "clock_gettime", SetLastError = true)]
+    internal static partial int ClockTime(int clock, long* time);
+
     /// <summary>pid_t gettid(void) (glibc 2.30) - (M4 step 6b) the calling thread's kernel ID, its /proc/self/task entry:
     /// a test that names its thread for a moment (its comm, which threads it creates inherit) finds the server's workers
     /// by that name, and itself by this.</summary>

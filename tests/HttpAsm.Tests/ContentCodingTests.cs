@@ -719,13 +719,21 @@ public sealed unsafe class ContentCodingTests
             double least = double.MaxValue;
             for (int i = 0; i < 5; i++)
             {
-                long from = System.Diagnostics.Stopwatch.GetTimestamp();
+                double from = Mine();
                 CodingEnd end = CodingDecoder.Decode(coding, body);
-                least = Math.Min(least, System.Diagnostics.Stopwatch.GetElapsedTime(from).TotalMilliseconds);
+                least = Math.Min(least, Mine() - from);
                 Assert.True(end is { Answer: Coding.Done, Content.Length: 0 } && end.Used == body.Length, $"{name}: {end.Answer} after {end.Used} of {body.Length}");
             }
 
             return least;
+        }
+
+        // Milliseconds of a processor that this thread has had. By the clock on the wall the longer run alone, several of the scheduler's turns long, took four times as long where three others stood in line with it.
+        static double Mine()
+        {
+            long* time = stackalloc long[2];
+            Assert.Equal(0, Native.ClockTime(3, time));                     // CLOCK_THREAD_CPUTIME_ID
+            return (time[0] * 1e3) + (time[1] / 1e6);
         }
 
         static byte[] Octets(string digits) => Convert.FromHexString(digits.Replace(" ", "", StringComparison.Ordinal));
