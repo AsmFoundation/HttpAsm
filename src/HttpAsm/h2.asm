@@ -383,7 +383,8 @@ h2_goaway_frame:
 ; every close). Then one non-blocking send of whatever the output still holds, the GOAWAY last.
 ; Best effort, on purpose: the descriptor closes right after this returns, whatever the send
 ; did; a full socket or a peer already gone loses the GOAWAY, which costs the client nothing a
-; bare close would not have.
+; bare close would not have. Over TLS the output is plaintext: nothing of it goes from here (ha_tls_goodbye, which ha_conn_close
+; calls next, seals it and sends that).
 ;   Footgun: call it while the descriptor is still open and before ha_h2_free (it reads the
 ;   state's last stream); after a shutdown(SHUT_WR) the send just fails, harmlessly.
 ;   In: rdi = conn (conn.h2 may be 0: nothing happens). Clobbers every caller-saved register.
@@ -406,6 +407,8 @@ ha_h2_goodbye:
     call    h2_goaway_frame
     test    eax, eax
     jnz     .out                            ; no memory for it: the close goes ahead without
+    cmp     qword [rbx + conn.tls], 0
+    jne     .out                            ; HTTPS: only as records
     ; io_uring: a SEND submitted in this batch, whose completion is not handled yet, has sent
     ; octets this side still counts as unsent; sending from wsent would repeat them, so the
     ; GOAWAY is given up instead (a SEND only queued is fine: closing drops it unsubmitted).

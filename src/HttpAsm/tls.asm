@@ -768,6 +768,72 @@ ha_tls_flush:
 .end:
 
 ; -----------------------------------------------------------------------------
+; ha_tls_goodbye: a connection over TLS is about to close (ha_conn_close), its descriptor still open: what waits in its output leaves as records, as
+;   far as one buffer and one send take it, HTTP/2's GOAWAY the last of it (ha_h2_goodbye wrote it there), and close_notify behind it, which tells
+;   the client that nothing was cut off (RFC 9846 6.1: before a side stops writing). Where the output does not all go, neither does close_notify: an
+;   answer is cut there, and its client must be able to tell. Best effort, as HTTP/2's goodbye in the clear: the descriptor
+;   closes next, whatever the send did.
+;   Nothing happens on a connection without TLS; once the engine said its last word (close_notify, or an alert); before the handshake let
+;   plaintext through; and on io_uring while a SEND is under way, for what it sent is counted as unsent and would go twice.
+;   (Until 2026-12-27 ha_h2_goodbye sent the plaintext itself, on any connection: a client that was reading an answer over HTTPS when a stop's
+;   grace ended got up to a megabyte of it unencrypted, and an idle one a GOAWAY that broke its TLS. HTTP/1.1's were closed without a word.)
+;   In: rdi = conn. Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_tls_goodbye:function hidden (ha_tls_goodbye.end - ha_tls_goodbye)
+align 16
+ha_tls_goodbye:
+    push    rbx
+    push    r12
+    sub     rsp, 8                          ; two pushes + 8: aligned for the calls
+    mov     rbx, rdi
+    mov     r12, [rbx + conn.tls]
+    test    r12, r12
+    jz      .out
+    mov     eax, [r12 + tlsc.flags]
+    and     eax, TC_OPEN | TC_FAILED | TC_CLOSING
+    cmp     eax, TC_OPEN
+    jne     .out
+    test    dword [rbx + conn.uflags], U_SEND
+    jnz     .out
+    cmp     qword [r12 + tlsc.tout_len], 0
+    jne     .fill                           ; records wait in it: more go behind them
+    call    tls_out
+    test    eax, eax
+    jnz     .out                            ; no memory: nothing is said
+.fill:
+    call    tls_fill
+    mov     rax, [rbx + conn.wlen]
+    cmp     rax, [rbx + conn.wsent]
+    jne     .send                           ; an answer is cut
+    mov     rdi, r12
+    call    httpasm_tls13_close
+    or      dword [r12 + tlsc.flags], TC_CLOSING
+    cmp     qword [r12 + tlsc.tout_len], 0
+    jne     .last
+    call    tls_out                         ; nothing had waited (HTTP/1.1): a buffer for the alert alone
+    test    eax, eax
+    jnz     .out
+.last:
+    call    tls_fill
+.send:
+    mov     rsi, [r12 + tlsc.tout_sent]
+    mov     rdx, [r12 + tlsc.tout_len]
+    sub     rdx, rsi
+    add     rsi, [r12 + tlsc.tout]
+    mov     edi, [rbx + conn.fd]
+    mov     r10d, MSG_NOSIGNAL              ; a gone peer is an error code, not a SIGPIPE
+    xor     r8d, r8d
+    xor     r9d, r9d
+    mov     eax, SYS_sendto                 ; the socket is non-blocking: a full one returns at once
+    syscall                                 ; whatever it returns: the descriptor closes next
+.out:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_tls_consumed: octets left the input's front (a message answered, HTTP/2 frames consumed):
 ;   the 0-RTT mark moves down with them (0 once all of it left). Nothing without a TLS layer.
 ;   In: rdi = conn, rsi = the octets. Clobbers rax, rcx.

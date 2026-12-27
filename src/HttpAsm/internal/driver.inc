@@ -1539,6 +1539,7 @@ extern ha_tls_free          ; (rdi = conn): the TLS layer's secrets wiped and it
 extern ha_tls_borrow        ; (rdi = conn) -> eax 0 or -ENOMEM: a buffer for its socket's records, if it has none
 extern ha_tls_rest          ; (rdi = conn): that buffer back, unless a record is in it
 extern ha_tls_read          ; (rdi = conn) -> eax 1 when something moved: records' plaintext into the input
+extern ha_tls_goodbye       ; (rdi = conn, about to close): what waits, as records, and close_notify
 extern ha_tls_flush         ; (rdi = conn) -> eax 0 or 1 (closed): ha_conn_flush for a TLS connection
 extern ha_tls_consumed      ; (rdi = conn, rsi = octets): they left the input's front (the 0-RTT mark moves)
 extern ha_tls_early         ; (rdi = conn, rsi = offset) -> eax 1 when that input octet came in 0-RTT data

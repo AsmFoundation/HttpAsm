@@ -87,6 +87,84 @@ public sealed class HttpsWireTests
     }
 
     /// <summary>
+    /// The server ends the connection by itself: one that idled for too long, and one that a stop finds idle. It says so in records and in
+    /// nothing else (RFC 9846 6.1), over HTTP/2 with the GOAWAY before it that says which streams it knew (RFC 9113 6.8), and a client that
+    /// reads to the end meets no fault. Until 2026-12-27 HTTP/1.1's connections ended with a bare FIN, and HTTP/2's GOAWAY left in the clear, which
+    /// broke the client's TLS; with it went what was left of an answer that a stop had cut (tests/native/buffers.c, its case stopped).
+    /// </summary>
+    /// <param name="http2">HTTP/2, else HTTP/1.1.</param>
+    /// <param name="stops">The server stops; else the connection's idle timeout passes.</param>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [Requirement("RFC9846-6.1-4", "RFC9113-6.8-5")]
+    public async Task SendsCloseNotifyWhereItEndsTheConnection(bool http2, bool stops)
+    {
+        Platform.RequireLinuxX64();
+        using HttpsConfig config = HttpsServerTests.Config();
+        using var server = new TestServer(Early, idleMs: stops ? 0u : 400u, tls: config);
+        using var wire = new HttpsWire(server.Port, http2 ? Http2 : Http11);
+        Assert.True(wire.Handshake());
+        if (http2)
+        {
+            // the preface, and one GET: a block of the static table's entries and :path /?n=5 (index 4's name)
+            byte[] get = [0x82, 0x86, 0x41, 1, (byte)'a', 0x04, 5, .. "/?n=5"u8];
+            Assert.True(wire.Write([.. "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"u8, .. H2Peer.Frame(4, 0, 0, []), .. H2Peer.Frame(1, 5, 1, get)]) > 0);
+            Assert.True(wire.Pump(w => Frames(w).Any(f => f.Type == 0 && (f.Flags & 1) != 0)), "no answer");
+        }
+        else
+        {
+            Assert.True(wire.Write(Get(5)) > 0);
+            Assert.True(wire.Pump(w => HttpsPlain.Responses(w.Plain).Count == 1), "no answer");
+        }
+
+        Task stop = stops ? server.StopInBackground(TestContext.Current.CancellationToken) : Task.CompletedTask;
+        if (http2 && stops)
+        {
+            // told of the stop first (its PING behind a GOAWAY that names no stream yet), it ends once this side has confirmed that
+            Assert.True(wire.Pump(w => Frames(w).Any(f => f.Type == 6 && f.Flags == 0)), "no PING");
+            Assert.True(wire.Write(H2Peer.Frame(6, 1, 0, Frames(wire).Last(f => f.Type == 6 && f.Flags == 0).Payload)) > 0);
+        }
+
+        Assert.True(wire.PumpToEnd(), "the server did not end the connection");
+        Assert.Null(wire.Alert);
+        Assert.False(wire.Reset, "a reset, not a FIN");
+        Assert.True(wire.PeerClosed, "no close_notify before the FIN");
+        if (http2)
+        {
+            (int Type, int Flags, byte[] Payload) last = Frames(wire).Last();
+            Assert.Equal(7, last.Type);
+            Assert.Equal([0, 0, 0, 1, 0, 0, 0, 0], last.Payload);       // stream 1 the last one, NO_ERROR
+        }
+
+        await stop;
+    }
+
+    /// <summary>The HTTP/2 frames that a connection's plaintext holds whole, in order.</summary>
+    /// <param name="wire">The connection.</param>
+    /// <returns>Each one's type, flags and payload.</returns>
+    private static List<(int Type, int Flags, byte[] Payload)> Frames(HttpsWire wire)
+    {
+        byte[] all = [.. wire.Plain];
+        List<(int, int, byte[])> frames = [];
+        for (int at = 0; at + 9 <= all.Length;)
+        {
+            int length = all[at] << 16 | all[at + 1] << 8 | all[at + 2];
+            if (at + 9 + length > all.Length)
+            {
+                break;
+            }
+
+            frames.Add((all[at + 3], all[at + 4], all[(at + 9)..(at + 9 + length)]));
+            at += 9 + length;
+        }
+
+        return frames;
+    }
+
+    /// <summary>
     /// Records arrive however TCP cuts them, and hold whatever the client put in them: the
     /// handshake in 7-octet segments a millisecond apart (the server reads every record in
     /// pieces: tlsc.tin keeps the partial one); a request sealed one octet a record; 300

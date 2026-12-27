@@ -439,6 +439,8 @@ ha_conn_close:
     ; wrote and flushed its GOAWAY already, and then this sends nothing.
     mov     rdi, rbx
     call    ha_h2_goodbye                   ; nothing for HTTP/1.1 (conn.h2 = 0)
+    mov     rdi, rbx
+    call    ha_tls_goodbye                  ; HTTPS: sealed, with a close_notify; nothing without TLS
     ; epoll: the registration first, by hand (the header says why); every connection that
     ; reaches here was registered (accept_all frees one whose registration failed without
     ; this), so the call cannot fail and its answer is not looked at
