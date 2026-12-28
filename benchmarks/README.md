@@ -364,7 +364,7 @@ server cost more a unit than on one core - HttpAsm's 128-octet request 2.16 µs 
 
 C# beside assembly: `RIVALS=kestrel` is what .NET brings for HTTP/3, Kestrel's C# over msquic
 (`aspnetcore-bench kestrel-h3`, in `aspnetcore/App`), and no application on either side. .NET compiles a method again
-once it was called often, so its server has `WARMUP` seconds (3) of the same load before each run, which nobody measures.
+once it was called often, so its server has `WARMUP` seconds (8) of the same load before each run, which nobody measures.
 msquic's threads leave the processors that taskset gives them: the script puts Kestrel into a systemd scope with a CPU
 set of its own, which takes root and cgroup v2, asks the scope how many processors it has, and refuses the pair where
 that is not what `SERVER_CPU` says (WSL's scopes hold nothing: Kestrel had 21 processors there for the four it was

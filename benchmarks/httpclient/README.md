@@ -66,7 +66,8 @@ kernel's share, and per request the minor page faults and the context switches.
 that others use too: there a request's CPU time swings from round to round, and its instructions hardly do. They say who does less, not who is faster by how much,
 and may be wrong about who is faster at all: a switch between threads costs far more than its instructions, and one `rep movsb` counts as one, whatever it moves and however long it takes. On 2026-12-25 .NET's handler took twice our instructions for a long
 answer in chunks, and half our time.
-`WARMUP=10` with it: under load .NET's compiler needs longer than the usual two seconds to settle. `PERF="sudo -n perf"` where the machine lets root alone count.
+`WARMUP=10` with it: under load .NET's compiler needs longer to settle than the usual eight seconds. (Two were usual until 2026-12-29. On one core of a Xeon E5-2690 v2 they were not enough even on a quiet one: .NET's handler over TLS made
+8,099 requests a second behind them, and 12,408 behind five.) `PERF="sudo -n perf"` where the machine lets root alone count.
 
 ## Running it
 

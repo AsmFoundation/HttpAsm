@@ -10,8 +10,10 @@
 #   dotnet build benchmarks/httpclient/Client -c Release -p:DisableTransitiveProjectReferences=true
 #   benchmarks/httpclient/httpclient.sh [seconds per run, default 8]
 # Environment: ROUNDS (default 5), CLIENT_CPU (default 2: one CPU, "1 core everywhere"), SERVER_CPUS
-# (default 8-11), SERVER_WORKERS (default 4), WARMUP (seconds before each run's timed window, default 2: enough on a quiet
-# machine), KINDS (default "sockets alone raw blocking workers"; a kind written
+# (default 8-11), SERVER_WORKERS (default 4), WARMUP (seconds before each run's timed window, default 8: every run is a fresh
+# process, and .NET compiles a method again once it was called often, on the core that the requests use too. Until 2026-12-29 it
+# was 2, which left .NET's handler over TLS on one core of a Xeon E5-2690 v2 at 8,099 requests a second; behind 5, 10 and 20 it
+# made 12,408, 12,260 and 12,503. On four such cores 2 were enough), KINDS (default "sockets alone raw blocking workers"; a kind written
 # LABEL:KIND@DIR runs KIND from the bench output in DIR, with that build's handler and library, reported as LABEL - rival
 # builds in the same rounds; sockets must stay among the kinds, as every ratio's baseline), SERVE (a
 # prebuilt httpasm-serve, for a host without a C compiler; default: built here from tests/interop/serve.c),
@@ -132,7 +134,7 @@ set -euo pipefail
 
 seconds="${1:-8}"
 rounds="${ROUNDS:-5}"
-warmup="${WARMUP:-2}"
+warmup="${WARMUP:-8}"
 client_cpu="${CLIENT_CPU:-2}"
 server_cpus="${SERVER_CPUS:-8-11}"
 server_workers="${SERVER_WORKERS:-4}"

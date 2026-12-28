@@ -73,7 +73,7 @@
 # 500 connections/s), CONNECT_SERIAL (500), MTU (1500).
 # HTTPASM_LIB is the folder of another libhttpasm.so than the tree's (a published package's), MEASURED what the report calls
 # the version. For Kestrel: DOTNET, the dotnet command (default $HOME/.dotnet/dotnet); BENCH, aspnetcore-bench.dll (default
-# the tree's Release build); MSQUIC, the folder of libmsquic.so.2 where the system has none; WARMUP (default 3), the seconds
+# the tree's Release build); MSQUIC, the folder of libmsquic.so.2 where the system has none; WARMUP (default 8), the seconds
 # of load that nobody measures before each of its runs; SLICE, the systemd slice for its scopes.
 # Nothing else may load the machine meanwhile: the runs share its cores and caches. On one that others use too, QUIET,
 # PATIENCE, QUIET_ASK and QUIET_HOST have every run wait for a quiet moment, and made again where others walked into it
@@ -366,10 +366,10 @@ load() {
     END { printf "%.0f %.0f %.0f\n", r, d, (r == "" ? 1 : f) }'
 }
 
-# warm NAME PORT SCENARIO: a load of the scenario that nobody measures, WARMUP seconds long (default 3; new connections
+# warm NAME PORT SCENARIO: a load of the scenario that nobody measures, WARMUP seconds long (default 8; new connections
 # for connect as for the others: their code is what gets warm)
 warm() {
-  local seconds="${WARMUP:-3}"
+  local seconds="${WARMUP:-8}"
   if [ "$3" = connect ]; then
     connect_count=$((connect_rate * 10 * seconds)) load "$1" "$2" connect > /dev/null
   else
@@ -439,7 +439,7 @@ echo "- the path: loopback, MTU $(cat /sys/class/net/lo/mtu)$([ -n "${H3_INSIDE:
 if [[ " $rivals " == *" kestrel "* ]]; then
   echo "- kestrel: ASP.NET Core $("$dotnet" --list-runtimes | awk '/AspNetCore.App/ {v = $2} END {print v}') over" \
     "$(basename "$(readlink -f "${MSQUIC:-/usr/lib/x86_64-linux-gnu}/libmsquic.so.2")"), held to its processors by a" \
-    "scope's CPU set, ${WARMUP:-3} s of the same load before each of its runs"
+    "scope's CPU set, ${WARMUP:-8} s of the same load before each of its runs"
 fi
 echo "- small: $connections x $streams streams; large: $large_connections x $large_streams; connect: $connect_count connections, $connect_rate a tenth of a second; serial: $connect_serial connections"
 echo
