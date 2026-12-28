@@ -71,6 +71,53 @@ public sealed class RestingWorkerTests
         c.ShutdownSend();
         Pause.AtLeast(100);                      // the FIN arrives; a worker that spins starts now
 
+        AssertRests(earlier, serverThreads);
+
+        RawResponse first = c.ReadResponse();
+        Assert.True(big.AsSpan().SequenceEqual(first.Body), "the large answer");
+        for (int i = 0; i < smalls; i++)
+        {
+            Assert.Equal("small", c.ReadResponse().Text);
+        }
+
+        Assert.True(c.ServerClosed(), "the server closes once everything was answered");
+    }
+
+    /// <summary>
+    /// A client sends on while the program has its request: nothing of that is read before the answer, for the request lies in the memory that it would be read
+    /// into, and what is not read stays reported at every wait of a level-triggered epoll (of io_uring's polls, armed anew each time, too). So
+    /// the worker stops asking once something came (C_HELD), and asks again behind the answer.
+    /// </summary>
+    [Fact]
+    public void RestsWhileAClientSendsMoreThanMayBeRead()
+    {
+        Platform.RequireLinuxX64();
+        HashSet<int> earlier = [.. ThreadTimes().Keys];
+        using var server = DeliveryServer.Ringed(16);
+        HashSet<int> serverThreads = [.. ThreadTimes().Keys.Where(t => !earlier.Contains(t))];
+        Assert.True(serverThreads.Count > 0 || !Directory.Exists("/proc/self/task"), "the server started no thread");
+        using var c = new RawConnection(server.Port, timeoutMs: 20000);
+        nint[] taken = new nint[2];
+        c.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+        Assert.Equal(1, server.Take(0, taken, 10_000));
+        c.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+        Pause.AtLeast(100);                      // it arrives; a worker that spins starts now
+        AssertRests(earlier, serverThreads);
+
+        Assert.Equal(0, new Exchange(taken[0]).Respond(200, "the first"));
+        Assert.Equal("the first", c.ReadResponse().Text);
+        Assert.Equal(1, server.Take(0, taken, 10_000));                  // asked for again: what came meanwhile is read now
+        Assert.Equal(0, new Exchange(taken[0]).Respond(200, "the second"));
+        Assert.Equal("the second", c.ReadResponse().Text);
+    }
+
+    /// <summary>
+    /// Holds the server's threads to <see cref="QuietCpu"/> over the second that follows: nothing may happen in it that a worker could act on.
+    /// </summary>
+    /// <param name="earlier">The threads that were there before the server was made: not its.</param>
+    /// <param name="serverThreads">Those that its create and its start made.</param>
+    private static void AssertRests(HashSet<int> earlier, HashSet<int> serverThreads)
+    {
         // The server's threads' CPU (this class's header says why not the process's). The whole
         // process's time, every thread's and the collector's counts are taken around it too, so
         // that a failure names who used the CPU - a worker that spins, or the runtime's work.
@@ -94,15 +141,6 @@ public sealed class RestingWorkerTests
                 + $"; collections {GC.CollectionCount(0) - collectionsBefore[0]}/{GC.CollectionCount(1) - collectionsBefore[1]}/{GC.CollectionCount(2) - collectionsBefore[2]} (gen 0/1/2), "
                 + $"{(GC.GetTotalPauseDuration() - pausedBefore).TotalMilliseconds:F0} ms paused");
         }
-
-        RawResponse first = c.ReadResponse();
-        Assert.True(big.AsSpan().SequenceEqual(first.Body), "the large answer");
-        for (int i = 0; i < smalls; i++)
-        {
-            Assert.Equal("small", c.ReadResponse().Text);
-        }
-
-        Assert.True(c.ServerClosed(), "the server closes once everything was answered");
     }
 
     /// <summary>One thread's name and the CPU time it had used, in clock ticks.</summary>

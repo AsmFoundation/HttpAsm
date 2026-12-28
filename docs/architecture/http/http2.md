@@ -61,11 +61,13 @@ times a baseline's CPU per octet (see [Floods and smuggling](../../proof/floods.
 
 ## Memory
 
-A connection's state, with both HPACK tables, is one block of 21 KiB; each stream is one block plus its request's
-fields, trailers, body and pending output. Field blocks decode into the worker's scratch first and are
+A connection's state, with both HPACK tables, is one block of 21 KiB. Each stream that a client opens is one of 2 KiB: what the engine
+knows of it, its request's fields, and in what they leave the answer, where another thread gives a short one. Fields that do not fit, trailers,
+the body and pending output have memory of their own. Field blocks decode into the worker's scratch first and are
 copied to the stream before any handler runs, because the decoder's output must outlive the input buffer.
 
-The block is the worker's, and a connection has it while it is in use. Once it had no stream and was quiet for a second, its windows,
+Both blocks are the worker's. A stream gives its own back once it has closed and nobody owes it an answer, and the next stream gets it. A connection
+has its state's while that is in use. Once it had no stream and was quiet for a second, its windows,
 its counts and the entries of both tables are packed into a copy of some hundred octets, and the next connection gets the block; the next
 frame unpacks it. A graceful stop's GOAWAY and PING need no block: they read and write the copy
 (see [Memory and threads](../memory-and-threads.md#a-servers-buffers)).

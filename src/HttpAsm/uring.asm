@@ -506,8 +506,8 @@ ha_uring_pending:
 ; state at this moment (see this file's header for why only now):
 ;   - closed (or a zombie): its armed poll is removed, nothing else;
 ;   - its waiting output (C_SEND_QUEUED): one SEND for all of it, MSG_DONTWAIT;
-;   - readable (U_WANT_RECV): one RECV into the input's free room (a draining connection's
-;     discards into the buffer's start), MSG_DONTWAIT; its completion then decides the poll;
+;   - readable (U_WANT_RECV): one RECV into the input's free room (a draining connection's into none:
+;     the kernel throws the octets away, MSG_TRUNC), MSG_DONTWAIT; its completion then decides the poll;
 ;   - otherwise its poll, to the events ha_interest_mask gives: armed when none is; removed
 ;     when they changed or nothing is wanted (its completion then arms it anew from the state).
 ; A SEND goes before a RECV, so their completions come in that order.
@@ -531,6 +531,8 @@ uring_conn_work:
     ; without memory it closes, and a SEND written already would name a descriptor that another thread's socket may have by then.
     test    dword [rbx + conn.uflags], U_WANT_RECV
     jz      .borrowed
+    test    dword [rbx + conn.flags], C_DRAINING
+    jnz     .borrowed                       ; (.discard: it needs none)
     mov     rdi, rbx
     call    ha_read_borrow
     test    eax, eax
@@ -590,6 +592,7 @@ uring_conn_work:
     mov     byte [rax + SQE_OPCODE], IORING_OP_RECV
     mov     ecx, [rbx + conn.fd]
     mov     [rax + SQE_FD], ecx
+    mov     dword [rax + SQE_OPFLAGS], MSG_DONTWAIT
     mov     rcx, [rbx + conn.rbuf]
     test    dword [rbx + conn.flags], C_DRAINING
     jnz     .discard
@@ -612,11 +615,12 @@ uring_conn_work:
     sub     rcx, [rdx + tlsc.tin_len]
     jmp     .recv_length
 .discard:
-    mov     [rax + SQE_ADDR], rcx           ; draining: whatever comes is thrown away
-    mov     rcx, [rbx + conn.rcap]
+    ; Draining: whatever comes is thrown away, by the kernel (read_ready's .drain has the reason).
+    mov     dword [rax + SQE_OPFLAGS], MSG_DONTWAIT | MSG_TRUNC
+    mov     qword [rax + SQE_ADDR], 0
+    mov     ecx, HA_LINGER_READ
 .recv_length:
     mov     [rax + SQE_LEN], ecx
-    mov     dword [rax + SQE_OPFLAGS], MSG_DONTWAIT
     lea     rcx, [rbx + UT_RECV]
     mov     [rax + SQE_USER_DATA], rcx
     or      dword [rbx + conn.uflags], U_RECV
@@ -670,7 +674,7 @@ uring_conn_work:
     ; (5.15 refuses some, racing a completion) would leave a connection waiting for readability
     ; while its client only reads, and a removal's outcome is made certain (.remove: a cancel
     ; that could not disarm its poll is sent again). The changes are on the slow paths only (a
-    ; full socket, a deferral): a poll that fires is armed anew anyway.
+    ; full socket, a client that sends more before its deferred answer): a poll that fires is armed anew anyway.
     cmp     esi, [rbx + conn.pad]
     je      .out                            ; armed as wanted
 .remove:
@@ -980,10 +984,10 @@ ha_uring_conn:
 .readable:
     test    r13d, EPOLLIN | EPOLLRDHUP
     jz      .rearm
-    test    dword [rbx + conn.flags], C_DEFERRED
-    jnz     .deferred
     test    dword [rbx + conn.flags], C_DRAINING
     jnz     .want_recv
+    test    dword [rbx + conn.flags], C_DEFERRED
+    jnz     .deferred
     mov     rcx, [rbx + conn.tls]
     test    rcx, rcx
     jnz     .tls_room
@@ -1006,10 +1010,12 @@ ha_uring_conn:
     call    ha_uring_pending
     jmp     .out
 .deferred:
-    ; Deferred: only the peer's end was asked for. It finished sending, but may still read the
+    ; Deferred: nothing is read before the answer, and what came is not asked for again until then (C_HELD).
+    ; With POLLRDHUP the peer finished sending, but may still read the
     ; answer: noted, and not asked again (ha_interest_mask leaves it out from now on). Seen,
     ; not read (C_FIN_SEEN): requests sent after this one wait in the socket ahead of the end,
     ; and are read once the answer went, as under epoll.
+    or      dword [rbx + conn.flags], C_HELD
     test    r13d, EPOLLRDHUP
     jz      .rearm
     or      dword [rbx + conn.flags], C_FIN_SEEN

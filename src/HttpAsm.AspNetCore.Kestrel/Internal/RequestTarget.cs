@@ -17,17 +17,18 @@ namespace HttpAsm.AspNetCore.Kestrel.Internal;
 internal static class RequestTarget
 {
     /// <summary>HTTPASM_TARGET_*: the request-target's forms (RFC 9112 3.2).</summary>
-    private const byte Origin = 1, Absolute = 2, Authority = 3, Asterisk = 4;
+    internal const byte Origin = 1, Absolute = 2, Authority = 3, Asterisk = 4;
 
     /// <summary>
     /// Splits a target into ASP.NET Core's Path and QueryString.
     /// </summary>
     /// <param name="target">The target's octets, as the client sent them.</param>
     /// <param name="form">Its form (HTTPASM_TARGET_*).</param>
+    /// <param name="raw">The same octets as a string (Latin-1), which is the path as well where there is nothing to decode.</param>
     /// <param name="path">The decoded path ("/" at least for the origin and absolute forms; empty for
     /// the authority and asterisk forms, which have none).</param>
     /// <param name="query">The query with its '?', raw; empty when there is none.</param>
-    public static void Split(ReadOnlySpan<byte> target, byte form, out string path, out string query)
+    public static void Split(ReadOnlySpan<byte> target, byte form, string raw, out string path, out string query)
     {
         if (form is Authority or Asterisk)
         {
@@ -51,8 +52,13 @@ internal static class RequestTarget
         int mark = target.IndexOf((byte)'?');
         ReadOnlySpan<byte> rawPath = mark < 0 ? target : target[..mark];
         query = mark < 0 ? string.Empty : Encoding.Latin1.GetString(target[mark..]);
-        path = DecodePath(rawPath);
+        path = rawPath.Length == raw.Length && IsPlain(rawPath) ? raw : DecodePath(rawPath);
     }
+
+    /// <summary>Whether a path is what its octets say: no escape in it, and no segment that begins with a dot.</summary>
+    /// <param name="path">The path's octets.</param>
+    /// <returns>True when there is nothing to decode.</returns>
+    private static bool IsPlain(ReadOnlySpan<byte> path) => path.IndexOf((byte)'%') < 0 && path.IndexOf("/."u8) < 0;
 
     /// <summary>
     /// Decodes a path: escapes resolved (but "%2F"), UTF-8 read, dot segments removed.
@@ -64,7 +70,7 @@ internal static class RequestTarget
         if (raw.Length == 1 && raw[0] == (byte)'/')
             return "/";
         // The common case, nothing to decode and no dot segment: the octets as they are.
-        if (raw.IndexOf((byte)'%') < 0 && raw.IndexOf("/."u8) < 0)
+        if (IsPlain(raw))
             return Encoding.Latin1.GetString(raw);
 
         Span<byte> buffer = raw.Length <= 512 ? stackalloc byte[raw.Length] : new byte[raw.Length];

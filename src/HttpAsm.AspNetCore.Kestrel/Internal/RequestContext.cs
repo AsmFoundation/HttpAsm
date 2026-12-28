@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.IO.Pipelines;
+using System.Runtime.CompilerServices;
 using System.Text;
 using HttpAsm.AspNetCore.Kestrel.Interop;
 using Microsoft.AspNetCore.Hosting.Server.Abstractions;
@@ -19,10 +20,12 @@ namespace HttpAsm.AspNetCore.Kestrel.Internal;
 /// <typeparam name="TContext">Hosting's per-request context type, kept across requests (hosting
 /// reuses its context through <see cref="IHostContextContainer{TContext}"/>, as with Kestrel).</typeparam>
 /// <remarks>
-/// <para>Ownership: the request's octets (method, target, fields, body) live in the worker's
-/// connection memory and stay valid until the exchange is answered; this object answers only after
-/// the app's task completed, so the app never sees them freed. An app that keeps HttpContext past
-/// its request reads the next request's state, as on Kestrel (where that is equally an error).</para>
+/// <para>Ownership: the request's octets live in the worker's connection memory and stay valid until the exchange is
+/// answered. The request line and the headers are copied before the app runs, for they are asked for behind the answer too
+/// (an OnCompleted callback, hosting's log of the finished request). The body is not: its stream reads the worker's memory,
+/// and is closed as the answer leaves. Footgun: an app that keeps HttpContext past its request reads the next request's
+/// state. That is an error on Kestrel too, but there the next request is the same connection's, for its contexts are the
+/// connection's; here it may be anyone's.</para>
 /// <para>The answer is whole for now (P1): the body is buffered here and copied once into the
 /// worker's output by <c>httpasm_exchange_respond</c>. Streaming answers come with P2.</para>
 /// </remarks>
@@ -31,27 +34,25 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     IEndpointFeature, IRouteValuesFeature, IHostContextContainer<TContext>, IThreadPoolWorkItem
     where TContext : notnull
 {
-    /// <summary>The fields the library writes itself (httpasm_exchange_respond adds Date, Content-Length or
-    /// chunked, Connection); an app's copy of one is dropped, never passed on (the library would refuse it).</summary>
-    private static readonly HashSet<string> s_libraryFields = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "Content-Length", "Transfer-Encoding", "Connection", "Keep-Alive", "TE", "Date",
-    };
+    /// <summary>The longest target that is remembered for the next request.</summary>
+    private const int KeptTarget = 256;
 
-    /// <summary>The value of the Server field the server adds (Kestrel's AddServerHeader sends "Kestrel").</summary>
-    private const string ServerName = "HttpAsm";
+    /// <summary>The most octets of an answer's body whose buffer stays with a thread's own context for its next request: most
+    /// answers fit, and renting one for each took longer than to write it.</summary>
+    private const int KeptBody = 4096;
 
     /// <summary>The dispatcher this context belongs to: the app, the options, the pool.</summary>
     private readonly Dispatcher<TContext> _dispatcher;
     /// <summary>The exchange being served; 0 between requests.</summary>
     private nint _exchange;
-    /// <summary>The exchange's request, in the worker's memory.</summary>
-    private HttpAsmRequest* _request;
+    /// <summary>The lane that the request began on, which counts it.</summary>
+    private Lane _lane = null!;
     /// <summary>Hosting's context for the current request, created over these features.</summary>
     private TContext? _application;
     /// <summary>Whether hosting's context exists for the current request (TContext may be a struct).</summary>
     private bool _hasApplication;
-    /// <summary>The answer's body, buffered: rented from the shared pool, returned at reset.</summary>
+    /// <summary>The answer's body, buffered: rented from the shared pool, returned at reset unless it stays for the next
+    /// request (<see cref="KeptBody"/>).</summary>
     private byte[] _body = Array.Empty<byte>();
     /// <summary>Octets of <see cref="_body"/> written.</summary>
     private int _bodyLength;
@@ -59,15 +60,27 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     private readonly BodyWriter _writer;
     /// <summary>The body stream, made once.</summary>
     private readonly BodyStream _stream;
-    /// <summary>The request's headers, read from the worker's fields on first use (null: not read yet), or
-    /// the dictionary the app put in their place.</summary>
-    private IHeaderDictionary? _requestHeaders;
+    /// <summary>The request's headers.</summary>
+    private readonly RequestHeaders _requestHeaders = new();
+    /// <summary>The dictionary that the app put in their place (null: none).</summary>
+    private IHeaderDictionary? _replacedHeaders;
     /// <summary>The answer's headers, cleared for each request.</summary>
-    private readonly HeaderDictionary _responseHeaders = new();
-    /// <summary>The request's body, as a stream over the worker's memory (null: not made yet).</summary>
+    private readonly ResponseHeaders _responseHeaders = new();
+    /// <summary>The same as the library takes them, the last answer's until the next one's differ.</summary>
+    private readonly AnswerFields _fields;
+    /// <summary>The request's body as the app reads it: <see cref="_received"/>, or what the app put in its place (null: not
+    /// asked for yet).</summary>
     private Stream? _requestBody;
+    /// <summary>The stream over the worker's memory, which is ended before that memory is another request's, whatever the app
+    /// wrapped around it. Made with the request where there is content, and not as the app first asks: so there is no
+    /// moment at which one could be made over memory that is just being given back. Null: no content, and nobody asked.</summary>
+    private RequestBody? _received;
     /// <summary>Features set by the app or middleware that this object does not implement (null: none).</summary>
     private Dictionary<Type, object>? _extra;
+    /// <summary>The answer's status.</summary>
+    private int _statusCode = 200;
+    /// <summary>The answer's reason phrase (null: the status' own).</summary>
+    private string? _reasonPhrase;
     /// <summary>OnStarting callbacks, run last first when the answer starts.</summary>
     private readonly List<(Func<object, Task> Callback, object State)> _onStarting = new();
     /// <summary>OnCompleted callbacks, run last first after the answer.</summary>
@@ -76,6 +89,15 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     private int _revision;
     /// <summary>The route values, made once and cleared per request.</summary>
     private RouteValueDictionary? _routeValues;
+    /// <summary>The target that <see cref="_lastPath"/> and <see cref="_lastQuery"/> were made of, as it came. A server is asked
+    /// for few targets again and again, so the three strings mostly serve the next request as well.</summary>
+    private string _lastTarget = "/";
+    /// <summary>The path of <see cref="_lastTarget"/>, decoded.</summary>
+    private string _lastPath = "/";
+    /// <summary>The query of <see cref="_lastTarget"/>, raw.</summary>
+    private string _lastQuery = string.Empty;
+    /// <summary>The form of <see cref="_lastTarget"/> (HTTPASM_TARGET_*).</summary>
+    private byte _lastForm = RequestTarget.Origin;
     /// <summary>Resumes a request whose app task went asynchronous; cached so registering it allocates nothing.</summary>
     private readonly Action _finishLater;
     /// <summary>Goes on behind an OnCompleted callback that was not over when it returned; cached likewise.</summary>
@@ -92,6 +114,7 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     public RequestContext(Dispatcher<TContext> dispatcher)
     {
         _dispatcher = dispatcher;
+        _fields = new AnswerFields(dispatcher.Options.AddServerHeader);
         _writer = new BodyWriter(this);
         _stream = new BodyStream(this);
         _finishLater = FinishPending;
@@ -103,15 +126,26 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     // ---- the request's life ------------------------------------------------------------------
 
     /// <summary>
-    /// Points this context at a new exchange: its request is read lazily from the worker's memory.
-    /// Called on the worker, in the handler, before anything else.
+    /// Points this context at a new exchange, and takes from the worker's memory what may be asked for behind the answer:
+    /// the request line and the headers. Called on the lane's thread, before anything else.
     /// </summary>
-    /// <param name="exchange">The exchange the handler was given.</param>
-    public void Bind(nint exchange)
+    /// <param name="exchange">The exchange the handler was given, or that the ring held.</param>
+    /// <param name="lane">The calling thread's lane, which has counted the request in.</param>
+    public void Bind(nint exchange, Lane lane)
     {
         _exchange = exchange;
-        _request = Native.ExchangeRequest(exchange);
-        ReadRequestLine();
+        _lane = lane;
+        HttpAsmRequest* request = Native.ExchangeRequest(exchange);
+        ReadRequestLine(request);
+        _requestHeaders.Load(request);
+        nuint length;
+        byte* octets = Native.ExchangeBody(exchange, &length);
+        if (length != 0)
+            _received = new RequestBody(octets, length, this);
+        // Content-Length above zero, chunked framing, or octets that the worker read: an HTTP/2 request may send DATA
+        // without Content-Length.
+        CanHaveBody = (request->Flags & Native.RequestChunked) != 0
+            || ((request->Flags & Native.RequestContentLength) != 0 ? request->ContentLength > 0 : length > 0);
     }
 
     /// <summary>
@@ -119,30 +153,29 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     /// awaiting is answered here; one that awaits is deferred (we are still in the handler, the only
     /// place the library allows it) and finished from the thread its await resumes on.
     /// SinglethreadDecoupled runs requests the same way on its worker's taker thread, where the
-    /// library deferred the exchange already (so nothing is deferred here: <see cref="InlineState.OnWorker"/>
+    /// library deferred the exchange already (so nothing is deferred here: <see cref="Lane.OnWorker"/>
     /// is false there).
     /// </summary>
     /// <remarks>
-    /// The app runs inside <see cref="ExecutionContext.Run"/> with the worker's own clean context, so
-    /// AsyncLocal values the app sets (Activity.Current, logging scopes, IHttpContextAccessor) do not
-    /// stay on the worker thread for the next request; the thread pool does the same for its items.
+    /// The app runs inside <see cref="ExecutionContext.Run"/> with the thread's own clean context
+    /// (<see cref="Lane.Clean"/>), so nothing that it sets there stays for the next request.
     /// </remarks>
     public void RunInlined()
     {
-        ExecutionContext? clean = InlineState.CleanContext;
+        ExecutionContext? clean = _lane.Clean;
         if (clean is null)
         {
             Start();
             return;
         }
-        ExecutionContext.Run(clean, static state => ((RequestContext<TContext>)state!).Start(), this);
+        ExecutionContext.Run(clean, _dispatcher.Starts, this);
     }
 
     /// <summary>
     /// Runs the app from the calling thread and finishes the request: inline when the app completed
     /// synchronously, else once its task completes.
     /// </summary>
-    private void Start()
+    internal void Start()
     {
         Task processing = StartApplication();
         if (processing.IsCompleted)
@@ -151,7 +184,7 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
             return;
         }
         // Inlined only: the answer leaves later, from another thread, so the library must know now.
-        if (_dispatcher.Options.ExecutionModel == HttpAsmExecutionModel.Inlined && InlineState.OnWorker)
+        if (_lane.OnWorker)
             Native.ExchangeDefer(_exchange);
         _pending = processing;
         processing.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(_finishLater);
@@ -283,27 +316,37 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         {
             _dispatcher.Logger.LogError(e, "Disposing hosting's context threw.");
         }
-        _dispatcher.Release(this);
+        _dispatcher.Release(this, _lane);
     }
 
     /// <summary>Prepares the context for the next request: everything of the last one dropped.</summary>
-    /// <returns>True: the context can always be reused.</returns>
-    internal bool Reset()
+    /// <param name="stays">Whether it stays with its thread, which has its next request at once: a small buffer of the body's
+    /// stays with it then. False for one that goes to the pool, where thousands may rest for long.</param>
+    internal void Reset(bool stays)
     {
         _exchange = 0;
-        _request = null;
+        _lane = null!;
         _application = default;
         _hasApplication = false;
-        if (_body.Length > 0)
+        if (_body.Length > (stays ? KeptBody : 0))
         {
             ArrayPool<byte>.Shared.Return(_body);
             _body = Array.Empty<byte>();
         }
         _bodyLength = 0;
-        _requestHeaders = null;
-        _responseHeaders.IsReadOnly = false;
-        _responseHeaders.Clear();
+        _requestHeaders.Reset();
+        _replacedHeaders = null;
+        // A query is mostly one request's own, and may have a token in it: it does not rest here, nor does what is long.
+        if (_lastQuery.Length != 0 || _lastTarget.Length > KeptTarget)
+        {
+            _lastTarget = _lastPath = "/";
+            _lastQuery = string.Empty;
+            _lastForm = RequestTarget.Origin;
+        }
+        _responseHeaders.Reset();
+        _fields.Reset();
         _requestBody = null;
+        _received = null;
         if (_extra is { Count: > 0 })
         {
             _extra.Clear();
@@ -313,24 +356,24 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         _onCompleted.Clear();
         _routeValues?.Clear();
         Endpoint = null;
-        StatusCode = 200;
-        ReasonPhrase = null;
+        _statusCode = 200;
+        _reasonPhrase = null;
         HasStarted = false;
         AllowSynchronousIO = _dispatcher.Options.AllowSynchronousIO;
         RequestAborted = default;
         _pending = null;
-        return true;
     }
 
     // ---- the answer ------------------------------------------------------------------------------
 
-    /// <summary>An error before the answer started: 500, no headers, no body.</summary>
+    /// <summary>An error before the answer started: 500, no headers, no body, and no OnStarting callbacks, for what those would
+    /// add belongs to the answer that the app did not give (as on Kestrel).</summary>
     private void ClearForError()
     {
-        StatusCode = 500;
-        ReasonPhrase = null;
-        _responseHeaders.IsReadOnly = false;
-        _responseHeaders.Clear();
+        _onStarting.Clear();
+        _statusCode = 500;
+        _reasonPhrase = null;
+        _responseHeaders.Reset();
         _bodyLength = 0;
     }
 
@@ -352,75 +395,32 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     }
 
     /// <summary>
-    /// Hands the whole answer to the worker: the status, the app's fields (those the library writes
-    /// itself dropped, Server added), the buffered body. The field records and their octets are built
-    /// on the stack when they fit, else in a pinned array; the library copies everything before it
-    /// returns. A status or field the library refuses becomes a 500 with nothing else.
+    /// Hands the whole answer to the worker: the status, the app's fields (<see cref="AnswerFields"/>), the buffered body.
+    /// The library copies everything before it returns. A status or field the library refuses becomes a 500 with nothing
+    /// else.
     /// </summary>
+    /// <remarks>The request's body is the worker's again as soon as the library has the answer, so its stream is ended
+    /// first: an app that still reads it then, from a task that nobody awaited, gets an ObjectDisposedException, as on
+    /// Kestrel, and not another request's octets.</remarks>
     private void Respond()
     {
-        int count = 0, octets = 0;
-        bool hasServer = false;
-        foreach (KeyValuePair<string, StringValues> field in _responseHeaders)
-        {
-            if (s_libraryFields.Contains(field.Key))
-                continue;
-            hasServer |= string.Equals(field.Key, "Server", StringComparison.OrdinalIgnoreCase);
-            foreach (string? value in field.Value)
-            {
-                count++;
-                octets += field.Key.Length + (value?.Length ?? 0);
-            }
-        }
-        bool addServer = _dispatcher.Options.AddServerHeader && !hasServer;
-        if (addServer)
-        {
-            count++;
-            octets += "Server".Length + ServerName.Length;
-        }
-
-        int size = count * sizeof(HttpAsmField) + octets;
-        Span<byte> scratch = size <= 2048 ? stackalloc byte[2048] : new byte[size];
-        fixed (byte* memory = scratch)
+        if (_received is null)
+            _received = RequestBody.Over;       // (for who asks for the first time behind the answer)
+        else
+            _received.End();
+        _responseHeaders.All(out ReadOnlySpan<string> names, out ReadOnlySpan<StringValues> values);
+        if (!_fields.Are(names, values))
+            _fields.Write(names, values);
+        int status = StatusCode is >= 100 and <= 599 ? StatusCode : 500;
         fixed (byte* body = _body)
         {
-            var fields = (HttpAsmField*)memory;
-            byte* text = memory + count * sizeof(HttpAsmField);
-            int n = 0;
-            foreach (KeyValuePair<string, StringValues> field in _responseHeaders)
-            {
-                if (s_libraryFields.Contains(field.Key))
-                    continue;
-                foreach (string? value in field.Value)
-                    text = Put(fields + n++, field.Key, value ?? string.Empty, text);
-            }
-            if (addServer)
-                text = Put(fields + n++, "Server", ServerName, text);
-
-            int status = StatusCode is >= 100 and <= 599 ? StatusCode : 500;
-            int rc = Native.ExchangeRespond(_exchange, (ushort)status, fields, (uint)n, body, (nuint)_bodyLength);
+            int rc = Native.ExchangeRespond(_exchange, (ushort)status, _fields.Records, _fields.Count, body, (nuint)_bodyLength);
             if (rc < 0 && rc != -22)
             {
                 // A field or status the library refused (nothing was sent): the client gets a 500 instead.
                 _dispatcher.Logger.LogError("The answer was refused by the library ({Code}); answering 500.", rc);
                 Native.ExchangeRespond(_exchange, 500, null, 0, null, 0);
             }
-        }
-
-        // One field record and its octets: the name and value as Latin-1 (a header string holds one
-        // octet per char), the record pointing at them. Returns the next free octet.
-        static byte* Put(HttpAsmField* record, string name, string value, byte* text)
-        {
-            record->Name = text;
-            record->NameLength = (uint)Encoding.Latin1.GetBytes(name, new Span<byte>(text, name.Length));
-            text += name.Length;
-            record->Value = text;
-            record->ValueLength = (uint)Encoding.Latin1.GetBytes(value, new Span<byte>(text, value.Length));
-            text += value.Length;
-            record->Id = 0;
-            record->Flags = 0;
-            record->Reserved = 0;
-            return text;
         }
     }
 
@@ -454,9 +454,9 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     /// Reads the method, target, version and scheme from the worker's request into the feature's
     /// strings (routing and hosting read them for every request).
     /// </summary>
-    private void ReadRequestLine()
+    /// <param name="r">The request, in the worker's memory.</param>
+    private void ReadRequestLine(HttpAsmRequest* r)
     {
-        HttpAsmRequest* r = _request;
         Method = r->MethodId switch
         {
             1 => HttpMethods.Get,
@@ -473,10 +473,16 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         Protocol = r->Version switch { 20 => "HTTP/2", 10 => "HTTP/1.0", _ => "HTTP/1.1" };
         Scheme = Native.ExchangeTls(_exchange) != 0 ? "https" : "http";
         var target = new ReadOnlySpan<byte>(r->Target, (int)r->TargetLength);
-        RawTarget = target.Length == 1 && target[0] == (byte)'/' ? "/" : Encoding.Latin1.GetString(target);
-        RequestTarget.Split(target, r->TargetForm, out string path, out string query);
-        Path = path;
-        QueryString = query;
+        // (By the form as well: "a:1" is an authority behind CONNECT. A target with anything but ASCII is made anew each time.)
+        if (r->TargetForm != _lastForm || !Ascii.Equals(target, _lastTarget))
+        {
+            _lastForm = r->TargetForm;
+            _lastTarget = Encoding.Latin1.GetString(target);
+            RequestTarget.Split(target, _lastForm, _lastTarget, out _lastPath, out _lastQuery);
+        }
+        RawTarget = _lastTarget;
+        Path = _lastPath;
+        QueryString = _lastQuery;
         PathBase = string.Empty;
     }
 
@@ -498,7 +504,7 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     {
         get
         {
-            if (_extra is not null && _extra.TryGetValue(key, out object? added))
+            if (_extra is { Count: > 0 } && _extra.TryGetValue(key, out object? added))
                 return added;
             return IsOwn(key) ? this : null;
         }
@@ -512,21 +518,44 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         }
     }
 
-    /// <summary>The features this object implements itself.</summary>
-    private static readonly Type[] s_own =
-    {
+    /// <summary>The features this object implements itself, for who goes through all of them.</summary>
+    /// <returns>Their types.</returns>
+    private static Type[] Own() =>
+    [
         typeof(IHttpRequestFeature), typeof(IHttpResponseFeature), typeof(IHttpResponseBodyFeature),
         typeof(IHttpRequestBodyDetectionFeature), typeof(IHttpBodyControlFeature), typeof(IHttpRequestLifetimeFeature),
         typeof(IEndpointFeature), typeof(IRouteValuesFeature), typeof(IHostContextContainer<TContext>),
-    };
+    ];
 
-    /// <summary>Whether this object implements the feature <paramref name="key"/>.</summary>
+    /// <summary>Whether this object implements the feature <paramref name="key"/>. Asked some ten times a request, so it is
+    /// nine comparisons of a pointer and not a search through a list. Footgun: a feature that joins the class joins this, <see
+    /// cref="Own"/> and <see cref="Get{TFeature}"/>, or the app never finds it.</summary>
     /// <param name="key">A feature's interface type.</param>
     /// <returns>True for the nine features of this class.</returns>
-    private static bool IsOwn(Type key) => Array.IndexOf(s_own, key) >= 0;
+    private static bool IsOwn(Type key) =>
+        key == typeof(IHttpRequestFeature) || key == typeof(IHttpResponseFeature) || key == typeof(IHttpResponseBodyFeature)
+        || key == typeof(IHttpRequestBodyDetectionFeature) || key == typeof(IHttpBodyControlFeature) || key == typeof(IHttpRequestLifetimeFeature)
+        || key == typeof(IEndpointFeature) || key == typeof(IRouteValuesFeature) || key == typeof(IHostContextContainer<TContext>);
 
-    /// <inheritdoc/>
-    public TFeature? Get<TFeature>() => (TFeature?)this[typeof(TFeature)];
+    /// <summary>The feature <typeparamref name="TFeature"/>, as the indexer finds it.</summary>
+    /// <typeparam name="TFeature">The feature's interface.</typeparam>
+    /// <returns>The feature, or null.</returns>
+    public TFeature? Get<TFeature>()
+    {
+        if (_extra is { Count: > 0 })
+            return (TFeature?)this[typeof(TFeature)];
+        // Nothing was replaced or added, as for most requests: the same comparisons, of type handles, which the JIT makes
+        // without a Type object. And no cast: in code that all reference types share it is a call that looks the interface
+        // up, and the comparison has said what this object is.
+        if (typeof(TFeature) == typeof(IHttpRequestFeature) || typeof(TFeature) == typeof(IHttpResponseFeature) || typeof(TFeature) == typeof(IHttpResponseBodyFeature)
+            || typeof(TFeature) == typeof(IHttpRequestBodyDetectionFeature) || typeof(TFeature) == typeof(IHttpBodyControlFeature) || typeof(TFeature) == typeof(IHttpRequestLifetimeFeature)
+            || typeof(TFeature) == typeof(IEndpointFeature) || typeof(TFeature) == typeof(IRouteValuesFeature) || typeof(TFeature) == typeof(IHostContextContainer<TContext>))
+        {
+            RequestContext<TContext> self = this;
+            return Unsafe.As<RequestContext<TContext>, TFeature>(ref self);
+        }
+        return default;
+    }
 
     /// <inheritdoc/>
     public void Set<TFeature>(TFeature? instance) => this[typeof(TFeature)] = instance;
@@ -538,7 +567,7 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         if (_extra is not null)
             foreach (KeyValuePair<Type, object> pair in _extra)
                 yield return pair;
-        foreach (Type own in s_own)
+        foreach (Type own in Own())
             if (_extra is null || !_extra.ContainsKey(own))
                 yield return new KeyValuePair<Type, object>(own, this);
     }
@@ -564,50 +593,22 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     public string RawTarget { get; set; } = "/";
 
     /// <summary>
-    /// The request's headers, read from the worker's field records on first use: names as ASCII,
-    /// values as Latin-1 (one char per octet, nothing lost).
+    /// The request's headers (<see cref="RequestHeaders"/>): names as ASCII, values as Latin-1 (one char per octet, nothing
+    /// lost); or the dictionary that the app put in their place.
     /// </summary>
     IHeaderDictionary IHttpRequestFeature.Headers
     {
-        get => _requestHeaders ??= ReadHeaders();
-        set => _requestHeaders = value;
-    }
-
-    /// <summary>Copies the worker's field records into a header dictionary.</summary>
-    /// <returns>The request's headers.</returns>
-    private HeaderDictionary ReadHeaders()
-    {
-        HttpAsmRequest* r = _request;
-        var headers = new HeaderDictionary((int)r->FieldCount);
-        for (uint i = 0; i < r->FieldCount; i++)
-        {
-            HttpAsmField* f = r->Fields + i;
-            string name = Encoding.ASCII.GetString(f->Name, (int)f->NameLength);
-            string value = Encoding.Latin1.GetString(f->Value, (int)f->ValueLength);
-            headers.Append(name, value);
-        }
-        // HTTP/2 carries the host in :authority, which is no field: ASP.NET Core reads it as Host (as Kestrel maps it).
-        if (r->Authority is not null && !headers.ContainsKey("Host"))
-            headers["Host"] = Encoding.Latin1.GetString(r->Authority, (int)r->AuthorityLength);
-        return headers;
+        get => _replacedHeaders ?? _requestHeaders;
+        set => _replacedHeaders = value;
     }
 
     /// <summary>
-    /// The request's body: a read-only stream over the octets the worker read (valid until the
-    /// answer, which comes only after the app finished), or an empty stream.
+    /// The request's body: a stream over the octets the worker read (<see cref="RequestBody"/>), readable until the answer
+    /// leaves, which is once the app has finished. Asked for behind the answer for the first time, it is one that has ended.
     /// </summary>
     Stream IHttpRequestFeature.Body
     {
-        get
-        {
-            if (_requestBody is null)
-            {
-                nuint length;
-                byte* body = Native.ExchangeBody(_exchange, &length);
-                _requestBody = length == 0 ? Stream.Null : new UnmanagedMemoryStream(body, (long)length);
-            }
-            return _requestBody;
-        }
+        get => _requestBody ??= _received ??= new RequestBody(null, 0, this);
         set => _requestBody = value;
     }
 
@@ -615,22 +616,9 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
 
     /// <summary>
     /// Whether the request carries a body: Content-Length above zero, chunked framing, or octets the
-    /// worker read (an HTTP/2 request may send DATA without Content-Length).
+    /// worker read (<see cref="Bind"/>).
     /// </summary>
-    public bool CanHaveBody
-    {
-        get
-        {
-            HttpAsmRequest* r = _request;
-            if ((r->Flags & Native.RequestChunked) != 0)
-                return true;
-            if ((r->Flags & Native.RequestContentLength) != 0)
-                return r->ContentLength > 0;
-            nuint length;
-            Native.ExchangeBody(_exchange, &length);
-            return length > 0;
-        }
-    }
+    public bool CanHaveBody { get; private set; }
 
     // ---- IHttpBodyControlFeature, IHttpRequestLifetimeFeature --------------------------------------------
 
@@ -645,10 +633,30 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
 
     // ---- IHttpResponseFeature -----------------------------------------------------------------------------
 
-    /// <inheritdoc/>
-    public int StatusCode { get; set; } = 200;
-    /// <inheritdoc/>
-    public string? ReasonPhrase { get; set; }
+    /// <summary>The answer's status. Once the answer has started it stands: a change would be told to nobody, or, while answers
+    /// are still buffered (until P2), change one whose OnStarting callbacks have seen the other.</summary>
+    /// <exception cref="InvalidOperationException">Set once the answer has started.</exception>
+    public int StatusCode
+    {
+        get => _statusCode;
+        set
+        {
+            ThrowIfStarted(nameof(StatusCode));
+            _statusCode = value;
+        }
+    }
+    /// <summary>The answer's reason phrase; it stands with the status. (The library sends its own for the status, until P1 hands
+    /// this one over.)</summary>
+    /// <exception cref="InvalidOperationException">Set once the answer has started.</exception>
+    public string? ReasonPhrase
+    {
+        get => _reasonPhrase;
+        set
+        {
+            ThrowIfStarted(nameof(ReasonPhrase));
+            _reasonPhrase = value;
+        }
+    }
     /// <inheritdoc/>
     IHeaderDictionary IHttpResponseFeature.Headers { get => _responseHeaders; set => throw new NotSupportedException("the answer's headers cannot be replaced"); }
     /// <inheritdoc/>
@@ -662,9 +670,17 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     /// <exception cref="InvalidOperationException">The answer has already started.</exception>
     public void OnStarting(Func<object, Task> callback, object state)
     {
-        if (HasStarted)
-            throw new InvalidOperationException("OnStarting cannot be set because the response has already started.");
+        ThrowIfStarted(nameof(OnStarting));
         _onStarting.Add((callback, state));
+    }
+
+    /// <summary>Refuses what comes too late, in Kestrel's words.</summary>
+    /// <param name="what">What the app wanted to set.</param>
+    /// <exception cref="InvalidOperationException">The answer has started.</exception>
+    private void ThrowIfStarted(string what)
+    {
+        if (HasStarted)
+            throw new InvalidOperationException($"{what} cannot be set because the response has already started.");
     }
 
     /// <summary>Registers a callback run after the answer (last registered, first run).</summary>
@@ -888,40 +904,4 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         /// <exception cref="NotSupportedException">Always.</exception>
         public override void SetLength(long value) => throw new NotSupportedException();
     }
-}
-
-/// <summary>
-/// Per-thread facts the inline models need: whether the calling thread is an assembly worker, and
-/// the clean execution context each inline request runs in.
-/// </summary>
-internal static class InlineState
-{
-    /// <summary>True on an assembly worker's thread, set when the worker first enters .NET.</summary>
-    [ThreadStatic]
-    internal static bool OnWorker;
-
-    /// <summary>
-    /// The worker's execution context as it was before any app code ran on it (the default one):
-    /// inline requests run inside it, so the AsyncLocal values they set do not reach the next request.
-    /// </summary>
-    [ThreadStatic]
-    internal static ExecutionContext? CleanContext;
-
-    /// <summary>
-    /// Marks the calling thread as a worker the first time it enters .NET, capturing its clean context.
-    /// </summary>
-    internal static void EnterWorker()
-    {
-        if (OnWorker)
-            return;
-        OnWorker = true;
-        CleanContext = ExecutionContext.Capture();
-    }
-
-    /// <summary>
-    /// Readies a ring's taker thread (SinglethreadDecoupled) for its requests: they run inside its clean
-    /// context, as on a worker, but it stays no worker (<see cref="OnWorker"/> false) - its exchanges
-    /// were deferred by the library already, and nothing on it may call httpasm_exchange_defer.
-    /// </summary>
-    internal static void EnterTaker() => CleanContext = ExecutionContext.Capture();
 }

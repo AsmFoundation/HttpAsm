@@ -111,6 +111,9 @@ int main(int argc, char **argv)
 - **`httpasm_ring_take`** takes up to `max` exchanges, waiting in the kernel on a futex while the ring is empty
   (`-1`: until one comes; `0`: not at all). One thread per ring may take. A .NET caller makes it a normal
   P/Invoke, never `SuppressGCTransition`, so a garbage collection does not wait for it.
+- **A client that pipelines is served side by side.** Requests that it sent over HTTP/1.1 without waiting for the answers are taken together, up to 32 of them, as
+  long as all have a method that only reads (GET, HEAD, OPTIONS, TRACE) and none has a content. Answer them in any order, from any thread: the answers leave in the order
+  of the requests, and one that is early is kept until its turn. So a batch may hold several requests of one connection, as it may over HTTP/2.
 - **A full ring refuses at once** - HTTP/1.1 with 503 (or the status set, and Retry-After), HTTP/2 with
   REFUSED_STREAM, HTTP/3 with H3_REQUEST_REJECTED - so overload costs the server nothing more.
 - **Stopping:** the takers keep answering while `httpasm_server_stop` waits; afterwards each empty ring answers

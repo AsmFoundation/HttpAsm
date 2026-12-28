@@ -51,8 +51,8 @@ the cheaper; below 1, Kestrel is:
 | HTTP/2 | 1.40× | 1.56× | 1.44× |
 | HTTP/1.1, pipelined | 0.25× | 0.25× | 0.93× |
 
-So the default model wins, on HTTP/1.1 and on HTTP/2, but for pipelined HTTP/1.1. There each request waits for the answer to the one before it, and each answer
-is a trip between two threads: take `Inlined` for clients that pipeline. How much it wins depends on the machine: on an i9-13900K HTTP/1.1 costs
+So the default model wins, on HTTP/1.1 and on HTTP/2. The last row is from before 2026-12-28: each request of a pipeline waited for the answer to the one before it
+then, and those that may run side by side reach the app together since. How much it wins depends on the machine: on an i9-13900K HTTP/1.1 costs
 3.07 times less than on Kestrel (2026-12-05). See [The ASP.NET Core server](../benchmarks/aspnetcore.md).
 
 ## The options

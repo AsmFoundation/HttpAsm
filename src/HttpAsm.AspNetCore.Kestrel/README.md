@@ -35,9 +35,8 @@ What it cannot serve it refuses at start, with a message that says what is missi
 ## What it costs
 
 The processor time of a request on one core of a Xeon E5-2690 v2, against Kestrel (2026-12-27): 1.52 times less over HTTP/1.1, 1.40 times
-less over HTTP/2, and four times more over HTTP/1.1 where the client pipelines, for which there is another
-[execution model](https://asmfoundation.github.io/HttpAsm/guide/aspnetcore.html#where-the-apps-code-runs).
-[How it is measured](https://asmfoundation.github.io/HttpAsm/benchmarks/aspnetcore.html).
+less over HTTP/2. This version costs less again than the one that was measured there.
+[The figures, and how they are measured](https://asmfoundation.github.io/HttpAsm/benchmarks/aspnetcore.html).
 
 ## Where it runs
 

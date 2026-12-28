@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Text;
 using HttpAsm.AspNetCore.Kestrel;
@@ -89,6 +90,52 @@ public sealed class AspNetCoreServerTests
         Assert.Equal("later", await host.Client.GetStringAsync("/later", Ct));
     }
 
+    /// <summary>
+    /// Requests that a client pipelines run side by side where the app does not run on the worker: here each of ten waits until the last one runs, which
+    /// a server that takes them one at a time never lets happen. The client reads the answers in its requests' order, though the last request's was the first to be
+    /// ready; and a POST behind them, which must not run beside anything, sees all ten done.
+    /// </summary>
+    /// <param name="model">The model: "ring" (the taker runs it) or "ringpool" (the thread pool does).</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("ring")]
+    [InlineData("ringpool")]
+    public async Task RunsAPipelineSideBySide(string model)
+    {
+        Platform.RequireLinuxX64();
+        const int Together = 10;
+        var last = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int done = 0;
+        await using var host = await AppHost.StartAsync(model, app =>
+        {
+            app.MapGet("/{n:int}", async (int n) =>
+            {
+                if (n == Together - 1)
+                {
+                    last.SetResult();
+                }
+                else
+                {
+                    await last.Task.WaitAsync(TimeSpan.FromSeconds(20), Ct);
+                    await Task.Delay(Together - n, Ct);              // (the later ones first)
+                }
+
+                Interlocked.Increment(ref done);
+                return $"answer {n}";
+            });
+            app.MapPost("/after", () => $"{Volatile.Read(ref done)} were done");
+        });
+        using var c = new RawConnection(host.Port, timeoutMs: 30_000);
+        c.Send(string.Concat(Enumerable.Range(0, Together).Select(n => $"GET /{n} HTTP/1.1\r\nHost: t\r\n\r\n"))
+            + "POST /after HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n");
+        for (int n = 0; n < Together; n++)
+        {
+            Assert.Equal($"answer {n}", c.ReadResponse().Text);
+        }
+
+        Assert.Equal($"{Together} were done", c.ReadResponse().Text);
+    }
+
     /// <summary>A request body reaches the app whole (100 KiB, read before the app runs) and is echoed back.</summary>
     /// <param name="model">The model: "inlined", "ring" (the taker runs it) or "ringpool" (the thread pool does).</param>
     /// <returns>The test.</returns>
@@ -109,6 +156,132 @@ public sealed class AspNetCoreServerTests
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal(body, await response.Content.ReadAsByteArrayAsync(Ct));
     }
+
+    /// <summary>
+    /// A task that nobody awaited goes on reading its request's content while the answer leaves and other requests take over
+    /// the memory that it lay in. An app is wrong to do so on any server; here it must meet an exception, and never another
+    /// client's octets. Each content is one octet over and over, its own, so a reader knows what is not its.
+    /// </summary>
+    /// <param name="model">The model: "inlined", "ring" (the taker runs it) or "ringpool" (the thread pool does).</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Models))]
+    public async Task AReaderBehindTheAnswerSeesNoOthersContent(string model)
+    {
+        Platform.RequireLinuxX64();
+        const int Rounds = 40, AtOnce = 8, Length = 3000;
+        long own = 0, others = 0, ended = 0;
+        var readers = new ConcurrentBag<Task>();
+        await using var host = await AppHost.StartAsync(model, app => app.Run(async context =>
+        {
+            byte mine = byte.Parse(context.Request.Headers["x-mine"]!);
+            Stream body = context.Request.Body;
+            var begun = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            readers.Add(Task.Run(async () =>
+            {
+                byte[] piece = new byte[16];
+                try
+                {
+                    int n;
+                    for (int i = 1; (n = await body.ReadAsync(piece)) > 0; i++)
+                    {
+                        if (piece.AsSpan(0, n).IndexOfAnyExcept(mine) < 0)
+                            Interlocked.Add(ref own, n);
+                        else
+                            Interlocked.Add(ref others, n);
+                        begun.TrySetResult();
+                        if (i % 20 == 0)
+                            await Task.Delay(1);        // (long enough for the next requests to come)
+                    }
+                }
+                catch (ObjectDisposedException)
+                {
+                    Interlocked.Increment(ref ended);
+                }
+                finally
+                {
+                    begun.TrySetResult();
+                }
+            }));
+            // The answer leaves from the thread that began the request, and from another.
+            if (mine % 2 == 0)
+                await begun.Task;
+            else
+                SpinWait.SpinUntil(() => begun.Task.IsCompleted);
+        }));
+        using (var c = new H2Connection(host.Port))
+            for (int first = 0; first < Rounds * AtOnce; first += AtOnce)
+            {
+                for (int number = first; number < first + AtOnce; number++)
+                {
+                    byte[] content = new byte[Length];
+                    Array.Fill(content, (byte)(1 + number % 250));
+                    c.SendRequest(1 + 2 * number, false, "POST", "/", ("x-mine", content[0].ToString()));
+                    c.SendFrame(H2Connection.Data, H2Connection.EndStream, 1 + 2 * number, content);
+                }
+                for (int number = first; number < first + AtOnce; number++)
+                    Assert.Equal(200, c.ReadResponse(1 + 2 * number).Status);
+            }
+        await Task.WhenAll(readers);
+        Assert.Equal(0, others);
+        Assert.True(own > 0 && ended > 0, $"{own} octets were read, and {ended} readers met the answer: nothing was tried");
+    }
+
+    /// <summary>
+    /// The answer leaves while such a task is in the middle of one long read: the worker gets the content's memory back once that
+    /// copy is over, not under it. (It frees so large a buffer then, so a copy that was not waited for ends the process.)
+    /// </summary>
+    /// <param name="model">The model: "inlined", "ring" (the taker runs it) or "ringpool" (the thread pool does).</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Models))]
+    public async Task TheAnswerWaitsForACopyOfTheContent(string model)
+    {
+        Platform.RequireLinuxX64();
+        const int Length = 16 << 20, Wanted = 5;
+        byte[] read = [];
+        Task<int>? reader = null;
+        bool underWay = false;
+        await using var host = await AppHost.StartAsync(model, app => app.Run(context =>
+        {
+            var begun = new TaskCompletionSource();
+            reader = ReadElsewhere(context.Request.Body, read = new byte[Length], begun);
+            SpinWait.SpinUntil(() => begun.Task.IsCompleted);
+            underWay = !reader.IsCompleted;
+            return Task.CompletedTask;
+        }), options => options.MaxRequestBodySize = Length);
+        int met = 0;
+        for (int i = 1; i <= 200 && met < Wanted; i++)
+        {
+            byte[] content = new byte[Length];
+            Array.Fill(content, (byte)i);
+            using HttpResponseMessage response = await host.Client.PostAsync("/", new ByteArrayContent(content), Ct);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            try
+            {
+                Assert.Equal(Length, await reader!);
+                Assert.Equal(-1, read.AsSpan().IndexOfAnyExcept((byte)i));
+                met += underWay ? 1 : 0;                // (it was not over when the app was, and it got everything)
+            }
+            catch (ObjectDisposedException)
+            {
+                // The answer was the first of the two: this once there was no copy to wait for.
+            }
+        }
+        Assert.Equal(Wanted, met);
+    }
+
+    /// <summary>One read on another thread, for as much as the buffer takes.</summary>
+    /// <param name="body">The stream.</param>
+    /// <param name="buffer">Takes the octets.</param>
+    /// <param name="begun">Completed right before the read.</param>
+    /// <returns>How many octets it was.</returns>
+    /// <exception cref="ObjectDisposedException">The stream had ended.</exception>
+    private static Task<int> ReadElsewhere(Stream body, byte[] buffer, TaskCompletionSource begun) => Task.Run(async () =>
+    {
+        begun.SetResult();
+        return await body.ReadAsync(buffer);
+    });
 
     /// <summary>A body past MaxRequestBodySize is answered 413 by the library; the app never runs.</summary>
     /// <returns>The test.</returns>
@@ -173,7 +346,8 @@ public sealed class AspNetCoreServerTests
         Assert.Equal(new[] { "one", "two" }, response.Fields.Where(f => f.Name == "X-Two").Select(f => f.Value));
     }
 
-    /// <summary>An app that throws before its answer starts gets a 500 with nothing else, in every model.</summary>
+    /// <summary>An app that throws before its answer starts gets a 500 with nothing else, in every model, whatever it had set and
+    /// written until then.</summary>
     /// <param name="model">The model: "inlined", "ring" (the taker runs it) or "ringpool" (the thread pool does).</param>
     /// <returns>The test.</returns>
     [Theory]
@@ -182,16 +356,30 @@ public sealed class AspNetCoreServerTests
     {
         Platform.RequireLinuxX64();
         await using var host = await AppHost.StartAsync(model, app => app.Run(FailingApp));
-        using HttpResponseMessage response = await host.Client.GetAsync("/", Ct);
-        Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
-        Assert.Empty(await response.Content.ReadAsByteArrayAsync(Ct));
+        foreach (string path in new[] { "/", "/written", "/" })
+        {
+            using HttpResponseMessage response = await host.Client.GetAsync(path, Ct);
+            Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
+            Assert.False(response.Headers.Contains("X-Gone"));
+            Assert.Empty(await response.Content.ReadAsByteArrayAsync(Ct));
+        }
     }
 
-    /// <summary>An app that fails synchronously, before writing anything.</summary>
-    /// <param name="context">Unused.</param>
+    /// <summary>An app that fails synchronously, before writing anything or, at /written, behind a header and content that it did not
+    /// flush.</summary>
+    /// <param name="context">The request.</param>
     /// <returns>Never returns.</returns>
     /// <exception cref="InvalidOperationException">Always: the failure the server must turn into a 500.</exception>
-    private static Task FailingApp(HttpContext context) => throw new InvalidOperationException("the app's own failure");
+    private static Task FailingApp(HttpContext context)
+    {
+        if (context.Request.Path == "/written")
+        {
+            context.Response.Headers["X-Gone"] = "gone";
+            "gone"u8.CopyTo(context.Response.BodyWriter.GetSpan(4));
+            context.Response.BodyWriter.Advance(4);
+        }
+        throw new InvalidOperationException("the app's own failure");
+    }
 
     /// <summary>OnStarting runs before the answer leaves (its field is in it); OnCompleted runs after.</summary>
     /// <returns>The test.</returns>

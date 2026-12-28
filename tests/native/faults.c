@@ -80,6 +80,9 @@
  * the requests, in the clear and over TLS. And more upstreams at once than a worker has room for by itself (pool_steps), whose
  * table grows then. And a cookie store (cookie_steps), which asks for memory at its creation and as
  * it grows: after each refusal it must be as it was, and take the same cookie once memory is there again.
+ * And last (2026-12-28) a server that delivers into a ring, whose clients send several requests without waiting for the
+ * answers (pipeline_steps): the buffer in which the worker hands them over together, the answers that wait for their turn in it, one for which
+ * there is no room and which ends the connection while the others are out, and a client that leaves then.
  *
  *   1. Allocation failures. This program defines malloc, calloc and realloc (they interpose on
  *      the C library's for the whole process, libhttpasm.so included) and counts the calls; the
@@ -294,7 +297,8 @@ enum { ROLE_OTHERS, ROLE_SCENARIO, ROLES };
  * HTTP/3 steps - the H3 member's four, the scripted QUIC origin's two -, which make it 54, room for ten more; (C4c)
  * the race's two make it 56, and 55 since /vast and the request after it are one step (2026-12-23); (C4d) 57 with one
  * connection more beside a full one, over HTTP/2 and over HTTP/3; (C4e) 58 with sessions resumed; (C5) 64 with the five
- * through proxies and the one with a pinned connection, and 80 since; 65 with the cookie store. */
+ * through proxies and the one with a pinned connection, and 80 since; 65 with the cookie store; (2026-12-28) 68 with
+ * the server that has a ring. */
 #define STEPS 80
 
 /* step: the scenario's step, moved on by its own thread alone (step_enter) and only once the
@@ -1058,7 +1062,7 @@ static char length_upload[41 << 10];        /* Content-Length: 40000: the input 
 static size_t length_upload_length;
 static char too_large[101 << 10];           /* a body past max_body: 413, then the rest is drained */
 static size_t too_large_length;
-static unsigned char h2_more[21 << 10];
+static unsigned char h2_more[24 << 10];
 static size_t h2_more_length;
 static unsigned char h2_window[256];
 static size_t h2_window_length;
@@ -1113,7 +1117,8 @@ static void put_frame(int type, int flags, int stream, const void *payload, size
 /* build_messages: big_body's octets; the chunked upload (40,000 octets in one chunk, then the
  * trailer X-T); and the HTTP/2 connection's frames: the preface, SETTINGS, stream 1 GET /defer
  * (its :authority added to the dynamic table), stream 3 POST /echo whose head is split between
- * HEADERS and a CONTINUATION (:authority from the dynamic table), 16,384 + 3,616 octets of
+ * HEADERS and a CONTINUATION (:authority from the dynamic table) and has a field of 2,000 octets, so
+ * that it needs a block of its own (h2stream.head), 16,384 + 3,616 octets of
  * DATA, and the trailers "x-t: 1" with END_STREAM. Field blocks are written by hand, from
  * RFC 7541's static table (2 GET, 3 POST, 4 :path, 6 http; 1 :authority as a name). */
 static void build_messages(void)
@@ -1151,7 +1156,11 @@ static void build_messages(void)
     put_frame(1, 0x05, 1, defer, sizeof defer);                                     /* HEADERS, END_STREAM */
     static const unsigned char echo[] = { 0x83, 0x86, 0x04, 5, '/', 'e', 'c', 'h', 'o', 0xbe };
     put_frame(1, 0x00, 3, echo, 5);                                                 /* HEADERS, the head goes on */
-    put_frame(9, 0x04, 3, echo + 5, sizeof echo - 5);                               /* CONTINUATION, END_HEADERS */
+    static unsigned char rest[sizeof echo - 5 + 8 + 2000];
+    memcpy(rest, echo + 5, sizeof echo - 5);
+    memcpy(rest + sizeof echo - 5, "\0\3x-l\x7f\xd1\x0e", 8);                          /* (a literal, its name of 3 octets, its value of 2,000: 127, and 1,873 in sevens) */
+    memset(rest + sizeof rest - 2000, 'v', 2000);
+    put_frame(9, 0x04, 3, rest, sizeof rest);                                       /* CONTINUATION, END_HEADERS */
     put_frame(0, 0, 3, NULL, 16384);                                                /* DATA */
     put_frame(0, 0, 3, NULL, 3616);                                                 /* DATA */
     static const unsigned char trailers[] = { 0x00, 3, 'x', '-', 't', 1, '1' };
@@ -4582,11 +4591,136 @@ static int cookie_steps(void)
     return wrong ? SCENARIO_PARTIAL : refused ? 18 : 0;
 }
 
+/* PIPELINE_BODY: the octets of each answer of pipeline_steps' server: one fits the buffer that an output begins with (16 KiB and 4 KiB more), and the
+ * second makes it grow. */
+#define PIPELINE_BODY 20000
+
+/* pipeline_ask: a connection to the port, and count GETs on it in one send, none of which waits for an answer. Returns its descriptor, or -1. */
+static int pipeline_ask(uint16_t port, int count)
+{
+    static const char get[] = "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+    char octets[4 * sizeof get];
+    size_t length = 0;
+    for (int i = 0; i < count; i++, length += sizeof get - 1)
+        memcpy(octets + length, get, sizeof get - 1);
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return -1;
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    if (connect(fd, (struct sockaddr *)&to, sizeof to) != 0 || send(fd, octets, length, MSG_NOSIGNAL) != (ssize_t)length) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* pipeline_take: the exchanges that one turn of the worker published, into taken (4 of them at the most), waiting for them for 300 ms at the most.
+ * Returns how many: fewer than the client sent where the worker had no memory to hand them over together, 0 where a failure kept the client out. */
+static int pipeline_take(httpasm_server *server, httpasm_exchange **taken)
+{
+    for (int ms = 0; ms < 300; ms++) {
+        int n = httpasm_ring_take(server, 0, taken, 4, 0);
+        if (n != 0)
+            return n < 0 ? 0 : n;
+        usleep(1000);
+    }
+    return 0;
+}
+
+/* pipeline_read: reads from a connection until so many octets came, or its end, or nothing for a second. */
+static void pipeline_read(int fd, size_t octets)
+{
+    char buf[4096];
+    while (octets > 0) {
+        struct pollfd p = { .fd = fd, .events = POLLIN };
+        ssize_t n = poll(&p, 1, 1000) > 0 ? recv(fd, buf, octets < sizeof buf ? octets : sizeof buf, 0) : 0;
+        if (n <= 0)
+            return;
+        octets -= (size_t)n;
+    }
+}
+
+/* pipeline_answers: takes and answers the next count requests of the client fd, and reads what comes: of each turn's the first by itself, so that its answer
+ * is in the output, or found no room there, while the others are out; then the last ones first, so that they wait for the second. It ends early where
+ * none comes any more. */
+static void pipeline_answers(httpasm_server *server, int fd, int count)
+{
+    httpasm_exchange *taken[4];
+    while (count > 0) {
+        int n = pipeline_take(server, taken);
+        if (n == 0)
+            return;
+        count -= n;
+        respond_later(taken[0], NULL, 0, big_body, PIPELINE_BODY);
+        pipeline_read(fd, PIPELINE_BODY);
+        while (n > 1)
+            respond_later(taken[--n], NULL, 0, big_body, PIPELINE_BODY);
+    }
+}
+
+/* pipeline_steps: (2026-12-28) a server with a ring, whose taker is this thread, and two clients that send all their requests at once
+ * (connection.asm's struc ahead): one whose four are answered, the first by itself and the last two before the second, which they follow into an output
+ * that grows (pipeline_answers); and one that resets the connection when the last two of its four were answered. Whatever fails, every exchange
+ * that came out of the ring is answered, and nothing may be left behind (blocks_left). answered: whether the servers before this one answered; else its
+ * steps are entered, and nobody asks: a failure that keeps a server from answering keeps this one too, and each client would wait its whole time in a child
+ * that needs 19 of its 20 seconds already (accept4's EMFILE, lasting). Returns 0, or 19 when the server could not be created or started. */
+static int pipeline_steps(int answered)
+{
+    httpasm_exchange *taken[4];
+    httpasm_server_options o;
+    memset(&o, 0, sizeof o);
+    o.ring_slots = 16;
+    o.workers = 1;                                  /* (one ring, whatever the pass asks of the scenario's other servers) */
+    o.flags = scenario_flags;
+    o.address4 = htonl(INADDR_LOOPBACK);
+    step_enter("a server with a ring: its create and start");
+    int error = 0;
+    httpasm_server *s = httpasm_server_create(&o, &error);
+    if (s == NULL)
+        return 19;
+    if (httpasm_server_start(s) != 0) {
+        httpasm_server_destroy(s);
+        return 19;
+    }
+    uint16_t port = httpasm_server_port(s);
+
+    step_enter("four pipelined GETs, answered out of their order");
+    int fd = answered ? pipeline_ask(port, 4) : -1;
+    if (fd >= 0) {
+        shutdown(fd, SHUT_WR);                      /* (so that the server ends the connection behind the answers) */
+        pipeline_answers(s, fd, 4);
+        pipeline_read(fd, SIZE_MAX);
+        close(fd);
+    }
+
+    step_enter("four pipelined GETs, whose client leaves behind two answers");
+    fd = answered ? pipeline_ask(port, 4) : -1;
+    if (fd >= 0) {
+        int n = pipeline_take(s, taken), kept = n < 2 ? n : 2;
+        for (int i = n - 1; i >= kept; i--)
+            respond_later(taken[i], NULL, 0, big_body, PIPELINE_BODY);
+        struct linger at_once = { .l_onoff = 1, .l_linger = 0 };
+        setsockopt(fd, SOL_SOCKET, SO_LINGER, &at_once, sizeof at_once);
+        close(fd);                                  /* a reset */
+        usleep(2000);                               /* (the worker hears of it first, mostly) */
+        for (int i = kept - 1; i >= 0; i--)
+            respond_later(taken[i], NULL, 0, big_body, PIPELINE_BODY);
+        while (n < 4 && pipeline_take(s, taken) > 0) {
+            respond_later(taken[0], NULL, 0, big_body, PIPELINE_BODY);  /* one at a time: the next one came before the worker met the reset */
+            n++;
+        }
+    }
+
+    httpasm_server_stop(s);
+    httpasm_server_destroy(s);
+    return 0;
+}
+
 /* scenario: both halves, cleartext then HTTPS (HTTPS first when scenario_https_first is set),
- * then the trust stores' step (first when scenario_trust_first is set) and (C5) the cookie store's, from step 0. Returns 0
+ * then the trust stores' step (first when scenario_trust_first is set), (C5) the cookie store's and (2026-12-28) the ring's, from step 0. Returns 0
  * when all went whole, else the first failure code (1-4, 12 and 13 the cleartext steps' - 12 the
  * fetches', 13 the online verification's -, 5-8 and 17 the HTTPS steps', 9-11 the trust and CRL
- * stores', 18 the cookie store's), as cleartext_steps, https_steps, trust_steps and cookie_steps report them - but
+ * stores', 18 the cookie store's, 19 the server's with a ring), as cleartext_steps, https_steps, trust_steps, cookie_steps and pipeline_steps report them - but
  * SCENARIO_PARTIAL from the last goes before what came before it, and (M5's client, C4e) SCENARIO_LEAK before all of them
  * when a block the library asked for is left (blocks_left prints which), and (C5) SCENARIO_KEPT behind that one. */
 static int scenario(void)
@@ -4600,13 +4734,14 @@ static int scenario(void)
     if (!scenario_trust_first)
         trusted = trust_steps();
     int cookies = cookie_steps();
+    int pipelines = pipeline_steps(first == 0 && second == 0);
     if (blocks_left() != 0)
         return SCENARIO_LEAK;
     if (atomic_load(&seal_kept) != 0)
         return SCENARIO_KEPT;
     if (cookies == SCENARIO_PARTIAL)
         return SCENARIO_PARTIAL;
-    return first != 0 ? first : second != 0 ? second : trusted != 0 ? trusted : cookies;
+    return first != 0 ? first : second != 0 ? second : trusted != 0 ? trusted : cookies != 0 ? cookies : pipelines;
 }
 
 /* ---- 2. System calls: a seccomp filter failing one, with an errno. */
@@ -4634,7 +4769,7 @@ static int fail_syscall(int nr, int err)
  * 1-4: the cleartext step whose API reported the failure, 5-8: the HTTPS step's, 9-10: the trust
  * stores' load and load_system, 11: the CRL store's load, 12: a fetch, 13: an online
  * verification, 14: (M4 step 6b) a QUIC request, 15: (M4 step 9d) the HTTP/3 client's step, 16: (M5's merge of phase G)
- * the upstream client's step, 17: (M5's C1) the upstream client's TLS member's step, 18: (C5) the cookie store, 100: the filter could not be
+ * the upstream client's step, 17: (M5's C1) the upstream client's TLS member's step, 18: (C5) the cookie store, 19: the server with a ring, 100: the filter could not be
  * installed) - the evidence that the injected failures reach
  * the library
  * rather than passing unnoticed. SCENARIO_PARTIAL (99) is never counted: judge fails it. */
@@ -6687,10 +6822,10 @@ int main(int argc, char **argv)
            "%ld at its send; HTTPS: %ld at create, %ld at start, %ld at the client's TLS connect, %ld at its send; trust "
            "stores: %ld at load, %ld at load_system; CRL stores: %ld at load; fetches: %ld; online verifications: %ld; QUIC "
            "requests: %ld; (M4 step 9d) the HTTP/3 client: %ld; (M5's merge of phase G) the upstream client: %ld; the cookie "
-           "store: %ld; %ld without a filter; the most CPU a child used: %.2f s (the limit is %.1f s)\n",
+           "store: %ld; the server with a ring: %ld; %ld without a filter; the most CPU a child used: %.2f s (the limit is %.1f s)\n",
            outcomes[0], outcomes[1], outcomes[2], outcomes[3], outcomes[4], outcomes[5], outcomes[6], outcomes[7], outcomes[8],
            outcomes[9], outcomes[10], outcomes[11], outcomes[12], outcomes[13], outcomes[14], outcomes[15], outcomes[16],
-           outcomes[18], outcomes[100], child_cpu_most, CHILD_CPU_LIMIT);
+           outcomes[18], outcomes[19], outcomes[100], child_cpu_most, CHILD_CPU_LIMIT);
 
     int exhausted = exhaustion_all();
     return failures + syscall_failures + sweep_failures + datapath_failures + exhausted == 0 ? 0 : 1;

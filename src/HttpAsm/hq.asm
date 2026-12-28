@@ -598,6 +598,7 @@ ha_hq_post:
     mov     rax, [rdi + exchange.stream]
     mov     [rbx + completion.stream], rax
     mov     dword [rbx + completion.kind], EK_QUIC
+    mov     dword [rbx + completion.lent], 0
     mov     eax, [rsp + HP_STATUS]
     mov     [rbx + completion.status], eax
     lea     rdi, [rbx + completion_size]

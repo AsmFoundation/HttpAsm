@@ -125,8 +125,8 @@ public sealed unsafe class DeliveryTests
 
     /// <summary>
     /// A ring's taker, waiting without a deadline, is woken by the worker's publish and answers
-    /// what it takes, over HTTP/1.1 (pipelined: one at a time, each answer resuming the
-    /// connection) and HTTP/2; the stop makes its empty ring answer -ECANCELED; a start opens the
+    /// what it takes, over HTTP/1.1 (pipelined: handed over together) and HTTP/2; the stop makes its
+    /// empty ring answer -ECANCELED; a start opens the
     /// ring again, and a new taker serves as the first did.
     /// </summary>
     /// <param name="http2">Whether the client speaks HTTP/2.</param>
@@ -158,7 +158,8 @@ public sealed unsafe class DeliveryTests
     /// streams read in one turn, the ring takes the first sixteen and the last four are reset with
     /// REFUSED_STREAM (RFC 9113 8.7: unprocessed, the client may retry them); with the ring full,
     /// two pipelined HTTP/1.1 requests get the options' refusal - 429 and Retry-After 120 here -
-    /// one after the other in the same turn of the worker: the first's refusal, posted, is taken at
+    /// one after the other in the same turn of the worker: the second's method is not safe, so it waits for the
+    /// first's answer (<see cref="PipelineTests"/> has those that do not); the first's refusal, posted, is taken at
     /// the turn's end and resumes the connection, whose second request is then read, collected and
     /// refused before the turn ends (worker_main's .events_done going round again). A take of four
     /// from sixteen takes four (no more than asked), and every request taken is answered as usual.
@@ -203,7 +204,7 @@ public sealed unsafe class DeliveryTests
             (Ping, 0, 0, new byte[8])]);
         c.Expect(Ping);
         using var h1 = new RawConnection(server.Port);
-        h1.Send("GET /late HTTP/1.1\r\nHost: t\r\n\r\nGET /later HTTP/1.1\r\nHost: t\r\n\r\n");
+        h1.Send("GET /late HTTP/1.1\r\nHost: t\r\n\r\nDELETE /later HTTP/1.1\r\nHost: t\r\n\r\n");
         for (int round = 0; round < 2; round++)
         {
             RawResponse refused = h1.ReadResponse();
@@ -402,20 +403,21 @@ internal sealed unsafe class DeliveryServer : IDisposable
     }
 
     /// <summary>
-    /// Starts a taker for worker 0: a thread that waits without a deadline, answers every
+    /// Starts a worker's taker: a thread that waits without a deadline, answers every
     /// exchange it takes with <paramref name="answer"/>, and ends when the take says -ECANCELED
     /// (the server stopped and the ring is empty).
     /// </summary>
     /// <param name="answer">Answers one exchange.</param>
+    /// <param name="worker">The worker whose ring it takes from: one taker a ring.</param>
     /// <returns>The thread, started.</returns>
-    public Thread StartTaker(Action<Exchange> answer)
+    public Thread StartTaker(Action<Exchange> answer, uint worker = 0)
     {
         var thread = new Thread(() =>
         {
             nint[] taken = new nint[64];
             while (true)
             {
-                int n = Take(0, taken, -1);
+                int n = Take(worker, taken, -1);
                 Volatile.Write(ref lastTake, n);
                 if (n < 0)
                 {

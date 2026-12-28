@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using HttpAsm.AspNetCore.Kestrel.Interop;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.Extensions.Logging;
@@ -32,8 +33,9 @@ internal abstract unsafe class Dispatcher
     /// <param name="exchange">The exchange the handler was given.</param>
     public abstract void OnRequest(nint exchange);
 
-    /// <summary>Requests received whose end is not over (counted always: the server waits on it before freeing).</summary>
-    public abstract int InFlight { get; }
+    /// <summary>Requests received whose end is not over (counted always: the server waits on it before freeing). Exact once
+    /// the server has stopped and its takers are joined, never too few before.</summary>
+    public abstract long InFlight { get; }
 
     /// <summary>How the library must hand requests to this dispatcher, from the execution model.</summary>
     public abstract NativeDelivery Delivery { get; }
@@ -75,13 +77,18 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     internal readonly HttpAsmServerOptions Options;
     /// <summary>Where errors go (an app's unhandled exception, a refused answer).</summary>
     internal readonly ILogger Logger;
-    /// <summary>The request contexts, rented per request and returned once answered.</summary>
+    /// <summary>The request contexts beyond the one that each lane keeps: for requests that await, and all that .NET's thread
+    /// pool runs. Rented per request and returned once answered.</summary>
     private readonly DefaultObjectPool<RequestContext<TContext>> _pool;
+    /// <summary>What <see cref="ExecutionContext.Run"/> calls for a request: its context's start. One object for all of them, in
+    /// a field here, for a static one of a generic class is looked up at each use.</summary>
+    internal readonly ContextCallback Starts = static state => Unsafe.As<RequestContext<TContext>>(state!).Start();
     /// <summary>The admission limit, or int.MaxValue for none.</summary>
     private readonly int _limit;
-    /// <summary>Requests received whose end is not over: each may still give the library its answer, which is why the server waits
-    /// for them before it frees what the library has (<see cref="HttpAsmServer.Dispose"/>).</summary>
-    private int _inFlight;
+    /// <summary>The lanes of the threads that run this server's requests, which count those whose end is not over: each may
+    /// still give the library its answer, which is why the server waits for them before it frees what the library has
+    /// (<see cref="HttpAsmServer.Dispose"/>). Under its own lock: written once a thread.</summary>
+    private readonly List<Lane> _lanes = new();
     /// <summary>Requests received and not yet answered: what the limit is about. Counted only where there is one, for
     /// every request of every worker would write here.</summary>
     private int _unanswered;
@@ -122,7 +129,28 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     }
 
     /// <inheritdoc/>
-    public override int InFlight => Volatile.Read(ref _inFlight);
+    public override long InFlight
+    {
+        get
+        {
+            long all = 0;
+            lock (_lanes)
+                foreach (Lane lane in _lanes)
+                    all += lane.InFlight;
+            return all;
+        }
+    }
+
+    /// <summary>Opens the calling thread's lane, before its first request.</summary>
+    /// <param name="onWorker">Whether it is an assembly worker.</param>
+    /// <returns>The lane.</returns>
+    private Lane Open(bool onWorker)
+    {
+        Lane lane = Lane.Open(onWorker);
+        lock (_lanes)
+            _lanes.Add(lane);
+        return lane;
+    }
 
     /// <inheritdoc/>
     public override NativeDelivery Delivery => _delivery;
@@ -177,7 +205,7 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     private void Take(nint server, uint worker)
     {
         // Requests run here (unless offloaded) inside the thread's clean context, as on a worker.
-        InlineState.EnterTaker();
+        Lane lane = Open(onWorker: false);
         nint* taken = stackalloc nint[TakeMax];
         while (true)
         {
@@ -188,7 +216,7 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
             {
                 try
                 {
-                    Admit(taken[i], _takerRuns);
+                    Admit(taken[i], lane, _takerRuns);
                 }
                 catch (Exception e)
                 {
@@ -205,17 +233,18 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     /// admission limit; else bound to a pooled context and run here or queued to the pool.
     /// </summary>
     /// <param name="exchange">The exchange, deferred: its answer is posted from whichever thread gives it.</param>
+    /// <param name="lane">The calling thread's lane.</param>
     /// <param name="runHere">Whether to run the app on this thread (the ring's taker) until its first
     /// await; false queues it to the thread pool (<see cref="HttpAsmServerOptions.OffloadToThreadPool"/>).</param>
-    private void Admit(nint exchange, bool runHere)
+    private void Admit(nint exchange, Lane lane, bool runHere)
     {
-        if (!TryCountIn())
+        if (!TryCountIn(lane))
         {
             RespondRefusal(exchange);
             return;
         }
-        RequestContext<TContext> context = _pool.Get();
-        context.Bind(exchange);
+        RequestContext<TContext> context = Rent(lane);
+        context.Bind(exchange, lane);
         if (runHere)
             context.RunInlined();
         else
@@ -225,16 +254,27 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     /// <inheritdoc/>
     public override void OnRequest(nint exchange)
     {
-        InlineState.EnterWorker();
-        if (!TryCountIn())
+        Lane lane = Lane.Here ?? Open(onWorker: true);
+        if (!TryCountIn(lane))
         {
             // Over the limit: answered here, inline, before .NET does anything for the request.
             RespondRefusal(exchange);
             return;
         }
-        RequestContext<TContext> context = _pool.Get();
-        context.Bind(exchange);
+        RequestContext<TContext> context = Rent(lane);
+        context.Bind(exchange, lane);
         context.RunInlined();
+    }
+
+    /// <summary>A context for a request: the one that the thread's last request left, or one of the pool's.</summary>
+    /// <param name="lane">The calling thread's lane.</param>
+    /// <returns>The context, reset.</returns>
+    private RequestContext<TContext> Rent(Lane lane)
+    {
+        if (lane.Spare is not { } spare)
+            return _pool.Get();
+        lane.Spare = null;
+        return Unsafe.As<RequestContext<TContext>>(spare);
     }
 
     /// <summary>
@@ -251,15 +291,16 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
         Native.ExchangeRefuse(exchange, (ushort)RefusalStatus, RefusalRetryAfterSeconds);
 
     /// <summary>Counts a request in, against the limit where there is one.</summary>
+    /// <param name="lane">The calling thread's lane.</param>
     /// <returns>False: it is one more than the limit has room for, and was not counted.</returns>
-    private bool TryCountIn()
+    private bool TryCountIn(Lane lane)
     {
         if (_limit != int.MaxValue && Interlocked.Increment(ref _unanswered) > _limit)
         {
             Interlocked.Decrement(ref _unanswered);
             return false;
         }
-        Interlocked.Increment(ref _inFlight);
+        lane.Begin();
         return true;
     }
 
@@ -275,11 +316,24 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
             Interlocked.Decrement(ref _unanswered);
     }
 
-    /// <summary>A request's end is over: its context goes back to the pool.</summary>
+    /// <summary>A request's end is over: its context stays with the thread for the next request, or goes back to the pool where
+    /// the request ended on another thread than it began on, or the thread has one already.</summary>
     /// <param name="context">The context, done with.</param>
-    internal void Release(RequestContext<TContext> context)
+    /// <param name="lane">The lane that the request began on.</param>
+    internal void Release(RequestContext<TContext> context, Lane lane)
     {
-        Interlocked.Decrement(ref _inFlight);
+        if (!ReferenceEquals(Lane.Here, lane))
+            lane.EndElsewhere();
+        else
+        {
+            lane.EndHere();
+            if (lane.Spare is null)
+            {
+                context.Reset(stays: true);
+                lane.Spare = context;
+                return;
+            }
+        }
         _pool.Return(context);
     }
 
@@ -294,6 +348,10 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
         /// <summary>Clears a returned context for its next request.</summary>
         /// <param name="obj">The context.</param>
         /// <returns>True: kept.</returns>
-        public bool Return(RequestContext<TContext> obj) => obj.Reset();
+        public bool Return(RequestContext<TContext> obj)
+        {
+            obj.Reset(stays: false);
+            return true;
+        }
     }
 }

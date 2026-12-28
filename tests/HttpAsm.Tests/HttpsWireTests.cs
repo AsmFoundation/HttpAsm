@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -485,6 +486,84 @@ public sealed class HttpsWireTests
             Assert.Equal("1", r.Field("X-Early"));
             Assert.Equal(body, r.Body);
         }
+    }
+
+    /// <summary>
+    /// A request stays what it is until it is answered, whatever its client sends behind it. Here a broken record ends the connection while the program has a
+    /// request of it: the client gets the alert and the end, and what it goes on sending is thrown away - nowhere near the request, which lies in the
+    /// connection's input still. (Were those octets read into it, a client could put another target there behind the program's look at the first.)
+    /// And the answer, which goes nowhere, gives the connection no more time than the two seconds that it lingers.
+    /// </summary>
+    /// <param name="ends">Whether the client ends its own direction behind those octets. Then the server closes the connection at once, there is nothing
+    /// to linger for, and the request stays all the same.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Requirement("RFC9846-6.2-1")]
+    public void KeepsARequestWhatItIsBehindABrokenRecord(bool ends)
+    {
+        Platform.RequireLinuxX64();
+        using HttpsConfig config = HttpsServerTests.Config();
+        using var deferred = new BlockingCollection<nint>();
+        using var server = new TestServer(x =>
+        {
+            if (x.Target.StartsWith("/now", StringComparison.Ordinal))
+            {
+                x.Respond(200, "now");
+                return;
+            }
+
+            x.Defer();
+            deferred.Add(x.Pointer);
+        }, workers: 1, tls: config);
+        using var wire = new HttpsWire(server.Port, Http11);
+        Assert.True(wire.Handshake());
+
+        // One send, read in one turn. The first two records have 66 octets more than the input's 16 KiB, which wait outside it. The first request is
+        // answered at once and makes room, the second one is deferred; then those 66 come in, and the third record is met: it does not open.
+        string target = "/later/" + new string('l', 3_000);
+        string requests = $"GET /now/{new string('n', 5_000)} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            + $"GET {target} HTTP/1.1\r\nHost: localhost\r\nX-Own: mine\r\n\r\n"
+            + "GET /never/";
+        byte[] plain = Encoding.ASCII.GetBytes(requests.PadRight(16_450, 'x'));
+        var records = new List<byte>();
+        foreach (byte[] piece in new[] { plain[..9_000], plain[9_000..], "broken"u8.ToArray() })
+        {
+            Assert.Equal(piece.Length, wire.Tls.Send(piece));
+            records.AddRange(wire.Tls.TakeOutput());
+        }
+
+        records[^1] ^= 1;                                       // the last one's tag
+        wire.SendRaw(records.ToArray());
+        Assert.True(deferred.TryTake(out nint pointer, 10_000, TestContext.Current.CancellationToken), "the second request never came");
+        Assert.True(wire.PumpToEnd(), "no end behind the broken record");
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        Assert.True(wire.Alert is not null && wire.AlertFromPeer, "no alert");
+        Assert.Equal("now", Encoding.ASCII.GetString(Assert.Single(HttpsPlain.Responses(wire.Plain)).Body));
+
+        wire.SendRaw(Encoding.ASCII.GetBytes(new string('X', 16_000)));
+        if (ends)
+        {
+            wire.ShutdownSend();
+        }
+
+        Pause.AtLeast(300);
+        var again = new Exchange(pointer);
+        Assert.True(again.Target == target, $"the target became {again.Target[..20]}...");
+        Assert.Equal("mine", again.Field("X-Own"));
+        Assert.Equal(0, again.Respond(200, "to nobody"));
+        if (ends)
+        {
+            return;
+        }
+
+        while (clock.ElapsedMilliseconds < 10_000 && !wire.Reset)
+        {
+            Pause.AtLeast(50);
+            wire.SendRaw([1]);                                   // (taken while it lingers; refused once the socket is gone)
+        }
+
+        Assert.InRange(clock.ElapsedMilliseconds, 1_800, 9_000);
     }
 
     /// <summary>

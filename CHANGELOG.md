@@ -45,6 +45,25 @@ at least now, and more where the default is more.
 
 It was 0.3.0, whose packages the AsmSdk projects of today refuse (`ASM0109`). No octet of the library's code or data changed with it. A program that references the project finds the library beside itself now, without `LD_LIBRARY_PATH`.
 
+### Security: what an ASP.NET Core application read behind its answer could be another request's (2026-12-28)
+
+In `HttpAsm.AspNetCore.Kestrel` a request's content and its headers lie in memory of the worker's, which is another request's once the answer has left. An application that read on behind its answer read what lay there then: after `EnableBuffering`, which took a stream that could seek for one that needs no copy; from a
+task that nobody awaited; and in headers that nothing had asked for before. It was so since the server exists (2026-12-05). The content is read once and forwards now, as Kestrel's is, so that `EnableBuffering` keeps its copy; behind the answer a read throws an `ObjectDisposedException`, and an answer waits for a copy that is
+under way. The headers are a copy of the application's own.
+
+### Fixed: three more ways in which the ASP.NET Core server differed from Kestrel (2026-12-28)
+
+- A header line that a client had sent empty was not there.
+- The `OnStarting` callbacks of an application that failed ran for its bare 500, and put their headers into it; and the status could still be set once the answer had started.
+- A target that is a whole URI names the host, whatever the `Host` line says (RFC 9112 3.2.2). The application was shown the line, where the library goes by the target: two servers in a row that disagree on the host are how a request gets past the rules of the first.
+
+### Changed: requests that another thread answers cost less, and pipelined ones reach it together (2026-12-28)
+
+- **Requests that a client pipelines** go to the other thread together where they may be worked on side by side: those with a safe method and no content (RFC 9112 9.3.2). Their answers leave in the requests' order, whatever order they are given in. Each had waited for the answer to the one before it, so pipelined HTTP/1.1 was the one
+  scenario in which `HttpAsm.AspNetCore.Kestrel`'s default model cost more than Kestrel; it is none now. For a program with a ring of its own: a batch may hold several requests of one HTTP/1.1 connection.
+- **A client that waits for its answer** costs a worker two system calls and not four, and a short answer lies in the memory that its request has left, which takes neither an allocation nor a lock.
+- **Between the library and an ASP.NET Core application** what a request needs is made once it is asked for, and kept for the next one that needs the same: its headers' strings, its target's, the records of its answer's fields.
+
 ### Security: a server could send the rest of an HTTPS answer unencrypted as it closed the connection (2026-12-27)
 
 A server that ends an HTTP/2 connection says GOAWAY first, and sends with it what waits in the connection's output. Over TLS that output is plaintext which waits to be encrypted, and it left as it was. A client that was still reading an answer when a stop's grace of five seconds ended, or its
@@ -94,8 +113,7 @@ taken twice the CPU that Kestrel takes. On one core of a Xeon E5-2690 v2, the CP
 | with `OffloadToThreadPool` | 12.0 µs | 4.1 µs | 6.4 µs |
 | `Inlined` | 4.4 µs | 4.4 µs | 6.4 µs |
 
-One core answers 215,000 such requests a second instead of 89,000 (Kestrel: 159,000). A C program that answers from another thread gets 5.6 times as many. HTTP/1.1, which has one answer at a time under way on a connection, is as it was: 1.5 times less CPU than on Kestrel, and four times
-more where requests are pipelined.
+One core answers 215,000 such requests a second instead of 89,000 (Kestrel: 159,000). A C program that answers from another thread gets 5.6 times as many. HTTP/1.1, which has one answer at a time under way on a connection, is as it was: 1.5 times less CPU than on Kestrel.
 
 ### Fixed: under a low limit on connections every request waited behind one long answer, once the server had retired its connection (2026-12-27)
 

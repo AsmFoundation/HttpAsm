@@ -21,6 +21,17 @@ OPTIONS="--connections 1000 --turn 2" benchmarks/server/server.sh cycles before=
 With many connections a turn has their handshakes and their ends in it, which h2load does anew each time: let a turn last (`--turn 2`), and put the same library on
 both sides as well (`a=here b=here`) before a difference of some hundredths is believed.
 
+**In a virtual machine the quiet is the guest's alone.** Its processors are threads of the host's, and what other guests or the host itself run beside them takes half of a core
+without a word in any counter of the guest. On 2026-12-28 every server cost twice what it had cost that morning while the guest counted 0.0 busy processors: somebody's builds
+ran on the host. So `cycles` and `answers` take the command `QUIET_ASK` from the environment, which says how many of the host's processors others keep busy. A turn waits until they are fewer than
+`QUIET_HOST` (3), and one that they walked into is made again. [`../host-load.sh`](../host-load.sh) is such a command for a Proxmox host.
+
+What it costs not to ask, from 170 measurements of `aspnetcore.sh` over the host's log (ten cores with two threads each; a measurement's own cheapest round of five is 1):
+
+| Processors that others kept busy on the host | 0 to 1 | 1 to 2 | 2 to 3 | 3 to 4 | 4 to 5 | 5 to 6 | 6 to 7 | 7 to 11 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| A request's processor time, at the median | 1.00 | 1.02 | 1.04 | 1.10 | 1.16 | 1.23 | 1.35 | 1.52 |
+
 ## What is here
 
 - **`server.sh`** builds the libraries and the programs, says what the figures belong to, and calls the two below.

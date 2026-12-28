@@ -74,5 +74,7 @@ CLOCK_MONOTONIC).
 Every answer carries a Date field (RFC 9110 6.6.1), an IMF-fixdate of 29 octets. A worker formats it once
 per second of real time and reuses it in between. It is computed by HttpAsm rather than by `strftime`,
 whose day and month names follow the process's locale, which a host program may have set: the names must
-be English. `tests/native/dates` checks the value on every day the realtime clock can hold, against
-glibc's `gmtime_r`.
+be English. An answer that another thread gives takes the worker's Date too, where that stands for this second, and else formats
+one for itself. The worker may be writing the next second's at that moment, and says so in a word beside it, which the other
+thread reads before and behind the octets. `tests/native/dates` checks the value on every day the realtime clock can hold, against
+glibc's `gmtime_r`, and has each of the two threads stand still before every one of its instructions while the other goes on.

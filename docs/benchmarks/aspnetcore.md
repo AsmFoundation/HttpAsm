@@ -34,8 +34,8 @@ On four processors, with a worker on each, the same holds (four rounds):
 | rings, the thread pool | 13.30 | 5.55 | **2.35x** | 291,247 → 696,076 | 1.24x |
 
 Over HTTP/1.1 one request at a time is under way on a connection, so there is nothing to put together: 0.96x to 1.06x in all its
-scenarios, on one processor and on four. That is also why pipelining stays the rings' weak side. Each request of a pipeline waits for the answer to the one before it, and
-each answer is a trip between two threads. Clients rarely pipeline; an app whose clients do takes `Inlined`.
+scenarios, on one processor and on four. That is also why pipelining was the rings' weak side in this run: each request of a pipeline waited for the answer to the one before it, and
+each answer is a trip between two threads. Since 2026-12-28 those that may run side by side are handed over together, which no recorded run has yet.
 
 ## An i9-13900K, 2026-12-05
 

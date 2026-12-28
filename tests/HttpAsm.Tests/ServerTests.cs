@@ -2071,6 +2071,14 @@ public sealed class ServerTests
         Assert.Equal("bye", c.ReadResponse().Text);
         Assert.True(c.ServerClosed(1000), "the server's half-close");
         Assert.True(TrySend(c, new string('x', 100_000)), "a write during the linger is taken");
+        // (The kernel takes the first write whatever the server does with it. Were it left unread, or its reading an end, the
+        // reset would be here long before a second one.)
+        while (clock.ElapsedMilliseconds < 1000)
+        {
+            Pause.AtLeast(10);
+        }
+
+        Assert.True(TrySend(c, "z") || clock.ElapsedMilliseconds > 1900, "a reset during the linger");
         // Past the linger by the stopwatch itself, which reads CLOCK_MONOTONIC as the server's
         // deadlines do. One sleep of the remaining time once ended early under WSL2, whose clock
         // Hyper-V's time sync steps: the assertion below then read 1630 ms (2026-11-26).

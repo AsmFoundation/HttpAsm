@@ -609,13 +609,19 @@ h2_idle:
     ret                                     ; next_push: idle (CF)
 
 ; -----------------------------------------------------------------------------
-; h2_free_stream: frees a stream and everything it owns. In: rdi = stream.
+; h2_free_stream: frees a stream and everything it owns: a client's goes back to the worker (its connection's, which outlives its streams as a zombie too), one that this
+; side promised, which any thread may have made (h2_push_stream), to the allocator. In: rdi = stream.
 ;   Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 align 16
 h2_free_stream:
     push    rbx
     mov     rbx, rdi
+    mov     rax, [rbx + h2stream.body]
+    or      rax, [rbx + h2stream.out]
+    or      rax, [rbx + h2stream.head]
+    or      rax, [rbx + h2stream.tail]
+    jz      .block                          ; nothing beside its block, as with nearly every request
     mov     rdi, [rbx + h2stream.body]
     call    free wrt ..plt
     mov     rdi, [rbx + h2stream.out]
@@ -624,10 +630,18 @@ h2_free_stream:
     call    free wrt ..plt
     mov     rdi, [rbx + h2stream.tail]
     call    free wrt ..plt
-    mov     rdi, rbx
-    call    free wrt ..plt
+.block:
+    test    dword [rbx + h2stream.flags], HSF_PUSHED
+    jnz     .promised
+    mov     rdi, [rbx + h2stream.conn]
+    mov     rdi, [rdi + conn.worker]
+    mov     rsi, rbx
     pop     rbx
-    ret
+    jmp     ha_h2_stream_give               ; (a tail call)
+.promised:
+    mov     rdi, rbx
+    pop     rbx
+    jmp     free wrt ..plt                  ; (a tail call)
 
 ; -----------------------------------------------------------------------------
 ; h2_close: a stream leaves the active set, and is remembered with how it closed. A stream
@@ -2001,7 +2015,7 @@ h2_block_append:
     ret
 
 ; -----------------------------------------------------------------------------
-; h2_new_stream: a new active stream, its windows set from both sides' settings.
+; h2_new_stream: a new active stream, its windows set from both sides' settings, with room behind it for its request's head and its answer (exchange.room).
 ;   In: rbx = conn, r12 = h2, edi = id. Out: rax = the stream, or 0 (no memory).
 ;   Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
@@ -2009,11 +2023,21 @@ align 16
 h2_new_stream:
     push    r13
     mov     r13d, edi
-    mov     edi, 1
-    mov     esi, h2stream_size
-    call    calloc wrt ..plt
+    mov     rdi, [rbx + conn.worker]
+    call    ha_h2_stream_take
     test    rax, rax
     jz      .out
+    pxor    xmm0, xmm0                      ; the stream is all 0 but for what follows; its room is as it came
+    xor     ecx, ecx
+.clear:
+    movdqu  [rax + rcx], xmm0
+    movdqu  [rax + rcx + 16], xmm0
+    add     ecx, 32
+    cmp     ecx, h2stream_size
+    jb      .clear
+    lea     rcx, [rax + h2stream_size]
+    mov     [rax + h2stream.exchange + exchange.room], rcx
+    mov     dword [rax + h2stream.exchange + exchange.room_octets], HA_H2_STREAM_OCTETS - h2stream_size
     mov     [rax + h2stream.id], r13d
     mov     [rax + h2stream.conn], rbx
     mov     rcx, [rbx + conn.worker]
@@ -2237,13 +2261,13 @@ h2_block_done:
     ret
 
 ; -----------------------------------------------------------------------------
-; h2_keep_head: a decoded request head into its stream's own block (h2stream.head): the records, then the strings
+; h2_keep_head: a decoded request head into its stream's block, or one of its own (h2stream.head) where that has too little room: the records, then the strings
 ; that are not the static table's, every pointer moved with them, several cookie fields joined into one
 ; (RFC9113-8.2.3-4). h2_keep_tail: decoded trailers into h2stream.tail (no cookies), their count in
 ; h2stream.trailer_count. One text with HTTP/3's (internal/keep.inc, M4 step 7c), whose macros say each function's
 ; contract: In rdi = the httpasm_hpack_output (scratch), rsi = the stream; Out eax = 0 or -ENOMEM.
 ; -----------------------------------------------------------------------------
-HA_KEEP_HEAD h2_keep_head, h2stream.request, h2stream.head
+HA_KEEP_HEAD h2_keep_head, h2stream.request, h2stream.head, h2stream.exchange
 HA_KEEP_TAIL h2_keep_tail, h2stream.trailer_count, h2stream.tail
 
 ; -----------------------------------------------------------------------------
@@ -3503,7 +3527,7 @@ h2_settle:
 ; announces content, and a promised request has none, RFC 9113 8.4; another expectation the rules
 ; refuse already, as a client's). One calloc'd h2stream; its exchange is set up as h2_dispatch's
 ; (no body, no trailers: valid empty pointers); flags HSF_PUSHED | HSF_END_RECEIVED |
-; HSF_DISPATCHED. It has no id, no send window and no slot until h2_promise.
+; HSF_DISPATCHED. It has no id, no send window and no slot until h2_promise, and no room for its answer (exchange.room 0): pushes are few.
 ;   In: rdi = the exchange pushed on (its connection; its request's authority and scheme, when the
 ;   promised request names none), rsi = the promised httpasm_request. Out: rax = the stream, or 0
 ;   (refused, or no memory: nothing kept). Clobbers every caller-saved register; keeps rbx, rbp,
@@ -3814,6 +3838,7 @@ ha_h2_push:
     mov     [rbx + completion.close], ecx
     mov     [rbx + completion.status], ecx
     mov     [rbx + completion.field_count], ecx
+    mov     [rbx + completion.lent], ecx
     mov     rdi, [rdx + conn.worker]
 .post:
     mov     rax, [rdi + worker.queue]
