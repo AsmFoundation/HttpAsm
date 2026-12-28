@@ -727,6 +727,45 @@ public sealed unsafe class ZstdTests
         }
     }
 
+    /// <summary>Frames whose output passes the capacity: is that all that is wrong with them? A window of 1 KiB holds each block to 1,024
+    /// octets (RFC 8878 3.1.1.2.4's Block_Maximum_Size).</summary>
+    /// <returns>(the case, the frame, the capacity, the answer).</returns>
+    public static TheoryData<string, byte[], int, long> RoomCases()
+    {
+        byte[] five = "abcde"u8.ToArray();
+        byte[] Of(int literals, int match) => [.. Windowed(10), .. Compressed([.. RawLiterals(five), .. Sequences([new Sequence(literals, match, 1 + 3)])])];
+        return new()
+        {
+            { "an RLE block, the room alone", [.. Windowed(10), .. Rle(7, 1000)], 999, -2 },
+            { "an RLE block, its maximum as well", [.. Windowed(10), .. Rle(7, 5000)], 4096, -1 },
+            { "a match, the room alone", Of(5, 1000), 1004, -2 },
+            { "a match up to the maximum, the room alone", Of(5, 1019), 1023, -2 },
+            { "a match, its maximum as well, by an octet", Of(5, 1020), 1024, -1 },
+            { "a match, its maximum as well", Of(5, 5000), 4096, -1 },
+            { "a match before literals that are left, the room alone", Of(2, 1000), 1004, -2 },
+            { "a match before literals that are left, up to the maximum", Of(2, 1019), 1023, -2 },
+            { "a match before literals that are left, which pass the maximum", Of(2, 1020), 1024, -1 },
+            { "more literals than there are, and no room", Of(6, 1000), 900, -1 },
+            { "a second block, the room alone", [.. Windowed(10), .. Rle(7, 1000, last: false), .. Compressed([.. RawLiterals(five), .. Sequences([new Sequence(5, 500, 1 + 3)])])], 1200, -2 },
+        };
+    }
+
+    /// <summary>-2 says that more room might help, and nothing else: a block that gives more than any block may is malformed (-1) at every
+    /// capacity, and so is one whose sequence takes more literals than there are. Until 2026-12-28 the room was looked at first, and a
+    /// caller that came back with more came for nothing.</summary>
+    /// <param name="name">The case.</param>
+    /// <param name="frame">Its frame.</param>
+    /// <param name="capacity">The capacity.</param>
+    /// <param name="answer">What the library answers.</param>
+    [Theory]
+    [MemberData(nameof(RoomCases))]
+    public void AsksForRoomOnlyWhereItHelps(string name, byte[] frame, int capacity, long answer)
+    {
+        Assert.True(answer == Decompress(frame, capacity, out _), name);
+        long roomy = Decompress(frame, 1 << 20, out _);
+        Assert.True(answer == -2 ? roomy > capacity : roomy == -1, $"{name}: {roomy} with a mebibyte of room");
+    }
+
     /// <summary>The encoder's frame of every input decompresses in zstd and in the library to the
     /// input; compressing again gives the same frame; it fits the documented bound (14 + length +
     /// 3 per 6,144 octets); a certificate chain comes within 3% of zstd -19, zeros take one RLE block,
