@@ -19,7 +19,7 @@ Console.WriteLine(await client.GetStringAsync("https://example.com/"));
   - **[HttpAsm](https://www.nuget.org/packages/HttpAsm/0.1.0-prerelease1)** - the library under all three: `libhttpasm.so`, the C header and the NASM include, with servers and clients for all three versions.
 - **Less processor time for the same requests**, on one core ([every run](https://asmfoundation.github.io/HttpAsm/benchmarks/)):
   - `HttpClient` - for small requests, 32 at a time, .NET 10's handler takes **2.8x to 3.2x** as much over HTTP/3, **1.4x to 1.8x** over HTTP/1.1 and the same over HTTP/2. One request at a time costs up to 1.4x more with ours, except over HTTP/3.
-  - ASP.NET Core - for a small answer Kestrel takes **1.5x** as much over HTTP/1.1 and **1.4x** over HTTP/2.
+  - ASP.NET Core - for a small answer Kestrel takes **1.85x** as much over HTTP/1.1 and **2.64x** over HTTP/2.
   - HTTP/3 servers - nginx takes **3.9x** as much for a small answer, h2o **2.9x**, ngtcp2 **1.9x**. For answers of 1 MiB nginx is level.
 - **Held to other people's tests** - all 146 of h2spec, about 1,080 of BoringSSL's TLS tests, the QUIC interop runner in both roles, 3,606 of the 4,313 tests that .NET's own handler passes, 441 of grpc-dotnet's 449. Each of the others has [its reason in writing](https://asmfoundation.github.io/HttpAsm/proof/dotnet-tests.html).
 - **Every MUST, SHOULD and MAY of 103 documents is a row of [a registry](https://asmfoundation.github.io/HttpAsm/proof/registry.html)** - 5,678 rows: 3,288 proven by a test that names them, 2,282 deferred with a reason, 108 open (HTTP caching).
@@ -69,11 +69,11 @@ The four share one version, and each takes the ones it needs at exactly that ver
 | Uploads of 1 MiB, 4 at a time | 0.98, 1.04 | 1.30, 1.31 | 2.50, 1.84 | 2.28, 2.28 |
 | One small request at a time | 0.72, 0.79 | 0.86, 0.92 | 1.13, 0.99 | 1.65, 1.59 |
 
-**ASP.NET Core against Kestrel** (a Xeon E5-2690 v2, 2026-12-27)
+**ASP.NET Core against Kestrel** (a Xeon E5-2690 v2, 2026-12-28)
 
 | | HTTP/1.1 | HTTP/1.1, JSON | HTTP/2 | HTTP/1.1, pipelined |
 |---|---:|---:|---:|---:|
-| A small answer | 1.52 | 1.57 | 1.40 | 0.25, reworked since and not measured again |
+| A small answer | 1.85 | 1.98 | 2.64 | 1.92 |
 
 **The library's server over HTTP/3** (a Core i9-13900K, 2026-12-11)
 
@@ -83,7 +83,7 @@ The four share one version, and each takes the ones it needs at exactly that ver
 | Answers of 1 MiB | 1.02 | 1.91 | 1.29 | 1.86 |
 | New connections | 2.30 | 1.25 | 2.54 | 1.74 |
 
-An idle connection holds 0.4 KiB of the server's memory over HTTP/1.1, 5.9 over HTTP/2 with TLS and 48.9 over HTTP/3 (2026-12-27 and 28). [Every run, how it is measured, and where HttpAsm loses](https://asmfoundation.github.io/HttpAsm/benchmarks/).
+An idle connection holds 0.5 KiB of the server's memory over HTTP/1.1, 5.8 over HTTP/2 with TLS and 48.9 over HTTP/3 (2026-12-28). [Every run, how it is measured, and where HttpAsm loses](https://asmfoundation.github.io/HttpAsm/benchmarks/).
 
 ### 🧪 How It Is Proven
 
