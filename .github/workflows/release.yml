@@ -12,6 +12,10 @@
 # tests/packages/release.py makes the page and the release, and says what is wrong with either. What nuget.org has once taken stays there for good (a version
 # can be hidden, not replaced), so 1 to 3 come before anything leaves.
 #
+# To release a version: one commit raises <Version> and brings what belongs to it (Directory.Build.props says what); a rehearsal of that commit on a branch is
+# green, and its page is as it should be; main moves to the commit; and the tag, pushed by itself, does the rest:
+#   git tag -a v0.2.0 -m "HttpAsm 0.2.0" COMMIT && git push origin v0.2.0
+#
 # A rehearsal, on any branch: gh workflow run release.yml --ref BRANCH, or "Run workflow" on the Actions page. It is 1 to 3 for the version that the branch's
 # Directory.Build.props names, and nothing of it leaves the run. 4 to 6 are for a tag that was pushed: each says so itself, release.py says so again, and
 # the environment that nuget.org trusts admits no branch.
