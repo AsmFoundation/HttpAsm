@@ -1,0 +1,565 @@
+using System.Runtime.InteropServices;
+using System.Text;
+using HttpAsm.AspNetCore.Kestrel;
+using HttpAsm.AspNetCore.Kestrel.Internal;
+using HttpAsm.AspNetCore.Kestrel.Interop;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Primitives;
+using KestrelNative = HttpAsm.AspNetCore.Kestrel.Interop.Native;
+
+namespace HttpAsm.Tests;
+
+/// <summary>
+/// What the ASP.NET Core server gives an app in place of the framework's own classes - the headers of a request and of an
+/// answer, the features - held to those classes: each of thousands of operations is made on both, and both have to say the
+/// same, exceptions with their words among it. And what stays from one request for the next: that it is the next one's.
+/// </summary>
+/// <remarks>Plain .NET, no server and no library: these run everywhere. A whole server beside Kestrel is
+/// <see cref="AspNetCoreSideBySideTests"/>.</remarks>
+public sealed class AspNetCoreHeadersTests
+{
+    /// <summary>Names as clients send them and apps ask for them: some twice in other letters, some that are nearly another.</summary>
+    private static readonly string[] s_names =
+    [
+        "Host", "host", "HOST", "Accept", "accept", "User-Agent", "Content-Length", "content-length", "Content-Type", "Cookie",
+        "X-A", "x-a", "X-B", "X-Ab", "Authorization", "Date", "Server", "server", "TE", "Connection", "Keep-Alive", "Transfer-Encoding",
+    ];
+
+    /// <summary>Values: none at all, numbers good and bad, a list, one with an octet above ASCII, a long one.</summary>
+    private static readonly string[] s_values =
+        ["", "a", "42", " 17 ", "-1", "9223372036854775807", "9223372036854775808", "text/html, */*", "caf\u00e9", new('v', 300), "localhost:5000", "example.org"];
+
+    /// <summary>
+    /// A request's headers answer everything as the framework's dictionary of the same lines does, whatever was asked before,
+    /// from a copy: the memory that they came from is another request's by then, and here it is overwritten.
+    /// </summary>
+    /// <param name="seed">The cases' seed.</param>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public void ARequestsHeadersAnswerAsTheFrameworks(int seed)
+    {
+        var random = new Random(seed);
+        var headers = new RequestHeaders();         // (one for all of them, as a context has)
+        int alone = 0;
+        for (int request = 0; request < 1500; request++)
+        {
+            var lines = new List<(string Name, string Value)>();
+            for (int i = random.Next(12); i > 0; i--)
+                lines.Add((Pick(random, s_names), Pick(random, s_values)));
+            if (random.Next(40) == 0)               // (more lines than it has room for at first, and more octets)
+                for (int i = 0; i < 60; i++)
+                    lines.Add(($"X-Many-{i}", new string('m', random.Next(1, 200))));
+            string? authority = random.Next(3) == 0 ? null : Pick(random, ["localhost:5000", "example.org", "caf\u00e9.example", new string('h', 270)]);
+            var framework = new HeaderDictionary();
+            foreach ((string name, string value) in lines)
+                framework[name] = StringValues.Concat(framework[name], value);      // (Append would leave the empty ones out)
+            if (authority is not null && !framework.ContainsKey("Host"))
+                framework["Host"] = authority;
+
+            Load(headers, lines, authority);
+            bool asked = false;
+            for (int i = random.Next(1, 12); i > 0; i--)
+            {
+                // (Mostly what the class answers by itself; the first of the others hands all of it to a dictionary.)
+                int what = random.Next(8) == 0 ? random.Next(4, 18) : random.Next(4);
+                asked |= what >= 4;
+                Assert.Equal(Told(framework, what, random.Next(), readOnly: false), Told(headers, what, s_last, readOnly: false));
+            }
+            alone += asked ? 0 : 1;
+            headers.Reset();
+        }
+        Assert.InRange(alone, 200, 1300);           // (both ways were gone, each often)
+    }
+
+    /// <summary>
+    /// An answer's headers do what the framework's dictionary does, up to the refusal of every change once the answer has
+    /// started; and whoever writes the answer gets just what is in them, also with more names than their list takes.
+    /// </summary>
+    /// <param name="seed">The cases' seed.</param>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public void AnAnswersHeadersDoAsTheFrameworks(int seed)
+    {
+        var random = new Random(seed);
+        var headers = new ResponseHeaders();
+        int refused = 0, many = 0;
+        for (int answer = 0; answer < 1500; answer++)
+        {
+            var framework = new HeaderDictionary();
+            int steps = random.Next(1, 25);
+            if (random.Next(20) == 0)
+                for (int i = random.Next(14, 40); i > 0; i--)
+                    framework[$"X-Many-{i}"] = headers[$"X-Many-{i}"] = "m";
+            for (int i = 0; i < steps; i++)
+            {
+                if (random.Next(30) == 0)
+                    framework.IsReadOnly = headers.IsReadOnly = true;
+                int what = random.Next(6) == 0 ? random.Next(8, 18) : random.Next(9);
+                string told = Told(framework, what, random.Next(), framework.IsReadOnly);
+                refused += told.Contains("already started", StringComparison.Ordinal) ? 1 : 0;
+                Assert.Equal(told, Told(headers, what, s_last, framework.IsReadOnly));
+                Assert.Equal(framework.IsReadOnly, headers.IsReadOnly);
+            }
+            Assert.Equal(framework.Count, headers.Count);
+            headers.All(out ReadOnlySpan<string> names, out ReadOnlySpan<StringValues> values);
+            var written = new List<string>();
+            for (int i = 0; i < names.Length; i++)
+                written.Add($"{names[i]}={Said(values[i])}");
+            // (The order is the framework's own business once a name was removed: it fills the place that this one left.)
+            Assert.Equal(framework.Select(pair => $"{pair.Key}={Said(pair.Value)}").Order(StringComparer.Ordinal), written.Order(StringComparer.Ordinal));
+            many += names.Length > ResponseHeaders.Most ? 1 : 0;
+            headers.Reset();
+            Assert.Empty(headers);
+            headers.Reset();
+        }
+        Assert.True(refused > 100, $"{refused} changes were refused");
+        Assert.True(many > 20, $"{many} answers had more names than the list takes");
+    }
+
+    /// <summary>
+    /// An empty value is a value: a field that a client sent empty is there, and one that the app sets empty is sent, before
+    /// and after the framework's dictionary has taken over. That this is Kestrel's rule is what <see
+    /// cref="AspNetCoreSideBySideTests"/> shows.
+    /// </summary>
+    /// <param name="takenOver">Whether something was asked before that needs the dictionary.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnEmptyValueIsAValue(bool takenOver)
+    {
+        var request = new RequestHeaders();
+        Load(request, [("X-A", ""), ("X-B", ""), ("X-B", "b"), ("X-B", "")], null);
+        var answer = new ResponseHeaders { ["X-A"] = "", ["X-B"] = new StringValues(["", "b", ""]) };
+        foreach (IHeaderDictionary headers in new IHeaderDictionary[] { request, answer })
+        {
+            if (takenOver)
+                Assert.Equal(2, headers.Keys.Count);    // (not Count, which an answer's headers know by themselves)
+            Assert.Equal("[1: ]", Said(headers["X-A"]));
+            Assert.True(headers.ContainsKey("x-a"));
+            Assert.True(headers.TryGetValue("X-A", out StringValues value));
+            Assert.Equal(1, value.Count);
+            Assert.Equal("[3: |b|]", Said(headers["X-B"]));
+            headers["X-B"] = "";
+            headers["X-C"] = "";
+            Assert.Equal("[1: ]", Said(headers["X-B"]));
+            Assert.Equal("[1: ]", Said(headers["X-C"]));
+            headers["X-B"] = default;
+            Assert.False(headers.ContainsKey("X-B"));
+            Assert.Equal(["X-A=[1: ]", "X-C=[1: ]"], headers.Select(pair => $"{pair.Key}={Said(pair.Value)}").Order());
+        }
+    }
+
+    /// <summary>Names stay in the order in which they were set, one that is set again in its first place, and those behind a
+    /// removed one move up: the answer's fields leave in this order.</summary>
+    [Fact]
+    public void AnAnswersHeadersKeepTheirOrder()
+    {
+        var headers = new ResponseHeaders { ["B"] = "1", ["A"] = "2", ["C"] = "3", ["D"] = "4" };
+        headers["a"] = "5";
+        headers["B"] = default;
+        headers["E"] = "6";
+        headers.All(out ReadOnlySpan<string> names, out ReadOnlySpan<StringValues> values);
+        Assert.Equal(["A", "C", "D", "E"], names.ToArray());
+        Assert.Equal(["5", "3", "4", "6"], values.ToArray().Select(value => (string?)value));
+    }
+
+    /// <summary>
+    /// The records for the library say what the headers say: a line for each value in its order, none of the six that the
+    /// library writes itself, a Server where the app named none and the option is on. They are kept for the next answer
+    /// where that has the same strings, and made anew for any other; and they do not move when the collector moves things.
+    /// </summary>
+    /// <param name="addsServer">The option AddServerHeader.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public unsafe void TheRecordsSayWhatTheHeadersSay(bool addsServer)
+    {
+        var random = new Random(7);
+        var fields = new AnswerFields(addsServer);
+        string[] librarys = ["Content-Length", "Transfer-Encoding", "Connection", "Keep-Alive", "TE", "Date"];
+        int kept = 0;
+        string[] names = [];
+        StringValues[] values = [];
+        for (int answer = 0; answer < 4000; answer++)
+        {
+            if (random.Next(3) != 0 || answer == 0)
+            {
+                names = [.. Enumerable.Range(0, random.Next(5)).Select(i => Cased(random, i == 0 && random.Next(2) == 0 ? Pick(random, librarys) : Pick(random, s_names)))];
+                values = [.. names.Select(_ => random.Next(6) switch
+                {
+                    0 => new StringValues([Pick(random, s_values), Pick(random, s_values)]),
+                    1 => new StringValues([Pick(random, s_values), null, "third"]),
+                    _ => new StringValues(Pick(random, s_values)),
+                })];
+                if (random.Next(50) == 0)
+                    names = [.. names, .. Enumerable.Range(0, 30).Select(i => $"X-Many-{i}")];
+                values = [.. values, .. Enumerable.Repeat(new StringValues(new string('w', 100)), names.Length - values.Length)];
+            }
+            bool same = fields.Are(names, values);
+            if (same)
+                kept++;
+            else
+                fields.Write(names, values);
+            Assert.Equal(names.Length <= ResponseHeaders.Most && values.All(value => value.Count == 1), fields.Are(names, values));
+            if (random.Next(300) == 0)
+                GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+
+            var expected = new List<string>();
+            for (int i = 0; i < names.Length; i++)
+                if (!librarys.Contains(names[i], StringComparer.OrdinalIgnoreCase))
+                    expected.AddRange(values[i].Select(value => $"{names[i]}: {value}"));
+            if (addsServer && !names.Contains("Server", StringComparer.OrdinalIgnoreCase))
+                expected.Add("Server: HttpAsm");
+            var said = new List<string>();
+            for (uint i = 0; i < fields.Count; i++)
+            {
+                HttpAsmField record = fields.Records[i];
+                Assert.Equal((0, 0, 0u), (record.Id, record.Flags, record.Reserved));
+                said.Add($"{Encoding.Latin1.GetString(record.Name, (int)record.NameLength)}: {Encoding.Latin1.GetString(record.Value, (int)record.ValueLength)}");
+            }
+            Assert.Equal(expected, said);
+            if (random.Next(4) == 0)
+                fields.Reset();
+        }
+        Assert.InRange(kept, 300, 2000);
+    }
+
+    /// <summary>Records are kept for the same strings alone: not for equal ones of their own (whose octets nobody compared), not for
+    /// fewer or other names, and not for a value beside them.</summary>
+    [Fact]
+    public void TheRecordsAreKeptForTheSameStringsAlone()
+    {
+        var fields = new AnswerFields(addsServer: true);
+        string name = "Content-Type", value = "text/plain", copy = new(value);
+        fields.Write([name], [value]);
+        Assert.True(fields.Are([name], [value]));
+        Assert.False(fields.Are([name], [copy]));
+        Assert.False(fields.Are([new string(name)], [value]));
+        Assert.False(fields.Are([name], [new StringValues([value, value])]));
+        Assert.False(fields.Are([], []));
+        Assert.False(fields.Are([name, "X-A"], [value, "a"]));
+        fields.Write([], []);
+        Assert.True(fields.Are([], []));
+        Assert.Equal(1u, fields.Count);             // Server
+    }
+
+    /// <summary>
+    /// Host is one string for all requests that name the same one, and another's as soon as one does; it comes of :authority
+    /// where no line has it, and of the first line that does otherwise.
+    /// </summary>
+    [Fact]
+    public void HostIsOneStringForAllThatNameIt()
+    {
+        var headers = new RequestHeaders();
+        string First(string host, bool authority = false)
+        {
+            headers.Reset();
+            Load(headers, authority ? [("X-A", "a")] : [("X-A", "a"), ("Host", host)], authority ? host : "other.example");
+            string? told = headers["Host"];
+            Assert.Equal(host, told);
+            Assert.Same(told, (string?)headers["host"]);
+            return told!;
+        }
+        string one = First("example.org");
+        Assert.Same(one, First("example.org"));
+        Assert.Same(one, First("example.org", authority: true));
+        Assert.NotSame(one, First("example.com"));
+        Assert.NotSame(one, First("Example.org"));
+        string far = new('h', 300);
+        Assert.NotSame(First(far), First(far));     // (too long to rest in a pooled context)
+    }
+
+    /// <summary>
+    /// The context finds every feature that it has, by its type and by its type argument, says the same of one that the app
+    /// replaced or took away as a collection of the framework's with those nine for defaults, and enumerates what it finds.
+    /// </summary>
+    [Fact]
+    public void TheContextFindsItsFeatures()
+    {
+        var context = new RequestContext<object>(new Dispatcher<object>(new Nothing(), new HttpAsmServerOptions { ExecutionModel = HttpAsmExecutionModel.Inlined }, NullLogger.Instance));
+        var own = new FeatureCollection();
+        foreach ((Type type, object feature) in context.ToList())
+        {
+            Assert.Same(context, feature);
+            Assert.True(type.IsInstanceOfType(context), $"the context is no {type}");
+            own[type] = feature;
+        }
+        // Every interface of the features that the class implements is one that it says it has.
+        Assert.Equal(typeof(RequestContext<object>).GetInterfaces().Where(type => type.Name.EndsWith("Feature", StringComparison.Ordinal) || type.Name.StartsWith("IHostContextContainer", StringComparison.Ordinal))
+            .Select(type => type.ToString()).Order(), own.Select(pair => pair.Key.ToString()).Order());
+
+        Type[] types = [.. own.Select(pair => pair.Key), typeof(IHttpUpgradeFeature), typeof(IItemsFeature), typeof(IFeatureCollection)];
+        var framework = new FeatureCollection(own);
+        var get = typeof(IFeatureCollection).GetMethod(nameof(IFeatureCollection.Get))!;
+        IFeatureCollection collection = context;
+        var random = new Random(11);
+        for (int i = 0; i < 3000; i++)
+        {
+            Type type = Pick(random, types);
+            if (random.Next(5) == 0)
+            {
+                object? feature = random.Next(2) == 0 ? null : Pick<object>(random, [context, framework, new ItemsFeature()]);
+                if (feature is not null && !type.IsInstanceOfType(feature))
+                    continue;
+                int revision = collection.Revision;
+                framework[type] = collection[type] = feature;
+                Assert.NotEqual(revision, collection.Revision);
+            }
+            Assert.Same(framework[type], collection[type]);
+            Assert.Same(framework[type], get.MakeGenericMethod(type).Invoke(collection, null));
+            if (i % 100 == 0)
+            {
+                Assert.Equal(framework.Select(pair => pair.Key.ToString()).Distinct().Order(), collection.Select(pair => pair.Key.ToString()).Order());
+                Assert.All(collection, pair => Assert.Same(framework[pair.Key], pair.Value));
+            }
+            if (random.Next(100) == 0)
+            {
+                context.Reset(stays: random.Next(2) == 0);
+                framework = new FeatureCollection(own);
+            }
+        }
+    }
+
+    /// <summary>A lane counts every request that began on it until it ended, on its own thread or on others.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task ALaneCountsWhatIsNotOver()
+    {
+        const int Requests = 40_000;
+        Lane lane = null!;
+        long least = long.MaxValue;
+        var elsewhere = new SemaphoreSlim(0);
+        Task[] others = [];
+        var thread = new Thread(() =>
+        {
+            lane = Lane.Open(onWorker: false);
+            Assert.Same(lane, Lane.Here);
+            others = [.. Enumerable.Range(0, 4).Select(_ => Task.Run(async () =>
+            {
+                Assert.Null(Lane.Here);
+                for (int i = 0; i < Requests / 8; i++)
+                {
+                    await elsewhere.WaitAsync();
+                    lane.EndElsewhere();
+                }
+            }))];
+            for (int i = 0; i < Requests; i++)
+            {
+                lane.Begin();
+                least = Math.Min(least, lane.InFlight);
+                if ((i & 1) == 0)
+                    lane.EndHere();
+                else
+                    elsewhere.Release();
+            }
+        });
+        thread.Start();
+        thread.Join();
+        await Task.WhenAll(others);
+        Assert.InRange(least, 1, 1);                // (the one that had just begun was always counted)
+        Assert.Equal(0, lane.InFlight);
+    }
+
+    /// <summary>
+    /// A context whose request ends where it began stays with that thread for its next request, unless one is there already. One
+    /// that ends on another thread, behind an await, goes to the pool: what is a lane's is its own thread's alone. Each is
+    /// counted out.
+    /// </summary>
+    [Fact]
+    public void AContextStaysWithItsOwnThreadAlone()
+    {
+        var dispatcher = new Dispatcher<object>(new Nothing(), new HttpAsmServerOptions { ExecutionModel = HttpAsmExecutionModel.Inlined }, NullLogger.Instance);
+        OnAThreadOfItsOwn(() =>
+        {
+            Lane lane = Lane.Open(onWorker: false);
+            for (int i = 0; i < 3; i++)
+                lane.Begin();
+            OnAThreadOfItsOwn(() => dispatcher.Release(new RequestContext<object>(dispatcher), lane));
+            Assert.Null(lane.Spare);
+            Assert.Equal(2, lane.InFlight);
+            var stays = new RequestContext<object>(dispatcher);
+            dispatcher.Release(stays, lane);
+            Assert.Same(stays, lane.Spare);
+            dispatcher.Release(new RequestContext<object>(dispatcher), lane);
+            Assert.Same(stays, lane.Spare);
+            Assert.Equal(0, lane.InFlight);
+        });
+    }
+
+    /// <summary>Runs something on a new thread, which has no lane, and waits for it.</summary>
+    /// <param name="what">What to run.</param>
+    /// <exception cref="Exception">Whatever it throws.</exception>
+    private static void OnAThreadOfItsOwn(Action what)
+    {
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo? failed = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                what();
+            }
+            catch (Exception e)                     // (thrown there it would end the process)
+            {
+                failed = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(e);
+            }
+        });
+        thread.Start();
+        thread.Join();
+        failed?.Throw();
+    }
+
+    // ---- helpers -----------------------------------------------------------------------------------------
+
+    /// <summary>What the last call of <see cref="Told"/> was given to choose by, so that the second collection is asked the
+    /// same.</summary>
+    [ThreadStatic]
+    private static int s_last;
+
+    /// <summary>One operation on a collection of headers, and what it said: its result, or the exception's type and words, and
+    /// for a change what the name has behind it.</summary>
+    /// <param name="headers">The collection.</param>
+    /// <param name="what">Which operation: 0 to 3 ask for a name; from 4 on they need all of a request's.</param>
+    /// <param name="choice">What name and value it takes.</param>
+    /// <param name="readOnly">Whether changes are refused: then a removal that would change nothing is still one.</param>
+    /// <returns>What it said.</returns>
+    private static string Told(IHeaderDictionary headers, int what, int choice, bool readOnly)
+    {
+        s_last = choice;
+        var random = new Random(choice);
+        string key = Pick(random, s_names), value = Pick(random, s_values);
+        StringValues several = random.Next(5) switch { 0 => default, 1 => new StringValues([value, "second"]), _ => value };
+        var pair = new KeyValuePair<string, StringValues>(key, several);
+        try
+        {
+            switch (what)
+            {
+                case 0: return Said(headers[key]);
+                case 1: return headers.TryGetValue(key, out StringValues found) + Said(found);
+                case 2: return headers.ContainsKey(key).ToString();
+                case 3: return $"{headers.ContentLength} {Said(headers.Host)} {Said(headers.Accept)} {Said(headers.ContentType)}";
+                case 4: headers[key] = several; return Said(headers[key]);
+                case 5: headers.Append(key, several); return Said(headers[key]);
+                case 6: headers.ContentLength = random.Next(4) switch { 0 => null, 1 => 0, 2 => -5, _ => 77 }; return Said(headers.ContentLength);
+                case 7: headers.ContentType = value; return Said(headers.ContentType);
+                case 8: return headers.Count.ToString();
+                case 9: return headers.Remove(key) + Said(headers[key]);
+#pragma warning disable ASP0019 // (Add is what is asked: it throws for a name that is there, and both must.)
+                case 10: headers.Add(key, several); return Said(headers[key]);
+#pragma warning restore ASP0019
+                case 11: headers.Add(pair); return Said(headers[key]);
+                case 12: return headers.Remove(pair) + Said(headers[key]);
+                case 13: return headers.Contains(pair).ToString();
+                case 14: return Said(((IDictionary<string, StringValues>)headers)[key]);
+                case 15: return string.Join(";", headers.Select(each => $"{each.Key}={Said(each.Value)}").Order(StringComparer.Ordinal));
+                case 16:
+                    var pairs = new KeyValuePair<string, StringValues>[headers.Count + 1];
+                    headers.CopyTo(pairs, 1);
+                    return string.Join(";", pairs.Select(each => $"{each.Key}={Said(each.Value)}").Order(StringComparer.Ordinal)) + headers.Keys.Count + headers.Values.Count;
+                default: headers.Clear(); return headers.Count.ToString() + readOnly;
+            }
+        }
+        catch (KeyNotFoundException e)
+        {
+            return e.GetType().Name;                // (the framework has two sentences for it, by whether anything was ever set)
+        }
+        catch (Exception e)
+        {
+            return $"{e.GetType().Name}: {e.Message}";
+        }
+    }
+
+    /// <summary>Values as text: how many, and each.</summary>
+    /// <param name="values">The values.</param>
+    /// <returns>The text.</returns>
+    private static string Said(StringValues values) => $"[{values.Count}: {string.Join("|", values.ToArray().Select(value => value ?? "(null)"))}]";
+
+    /// <summary>A length as text.</summary>
+    /// <param name="length">The length.</param>
+    /// <returns>The text.</returns>
+    private static string Said(long? length) => length?.ToString() ?? "none";
+
+    /// <summary>One of some things.</summary>
+    /// <typeparam name="T">What they are.</typeparam>
+    /// <param name="random">Chooses.</param>
+    /// <param name="from">The things.</param>
+    /// <returns>The one.</returns>
+    private static T Pick<T>(Random random, T[] from) => from[random.Next(from.Length)];
+
+    /// <summary>A name in other letters now and then.</summary>
+    /// <param name="random">Chooses.</param>
+    /// <param name="name">The name.</param>
+    /// <returns>The name.</returns>
+    private static string Cased(Random random, string name) => random.Next(3) switch { 0 => name.ToLowerInvariant(), 1 => name.ToUpperInvariant(), _ => name };
+
+    /// <summary>
+    /// Has the headers take over a request as the worker hands one over - records and octets in memory that is not .NET's, a
+    /// value of no octets without an address, Host with its id - and overwrites and frees that memory at once.
+    /// </summary>
+    /// <param name="headers">The headers.</param>
+    /// <param name="lines">The field lines.</param>
+    /// <param name="authority">What the request names as its authority, or null.</param>
+    private static unsafe void Load(RequestHeaders headers, List<(string Name, string Value)> lines, string? authority)
+    {
+        int octets = lines.Sum(line => line.Name.Length + line.Value.Length) + (authority?.Length ?? 0);
+        int size = lines.Count * sizeof(HttpAsmField) + octets + 1;
+        byte* memory = (byte*)NativeMemory.Alloc((nuint)size);
+        var fields = (HttpAsmField*)memory;
+        byte* text = memory + lines.Count * sizeof(HttpAsmField);
+        byte* Put(string value)
+        {
+            if (value.Length == 0)
+                return null;
+            byte* at = text;
+            text += Encoding.Latin1.GetBytes(value, new Span<byte>(text, value.Length));
+            return at;
+        }
+        for (int i = 0; i < lines.Count; i++)
+        {
+            (string name, string value) = lines[i];
+            fields[i] = new HttpAsmField
+            {
+                Name = Put(name),
+                NameLength = (uint)name.Length,
+                Value = Put(value),
+                ValueLength = (uint)value.Length,
+                Id = name.Equals("Host", StringComparison.OrdinalIgnoreCase) ? KestrelNative.FieldHost : (ushort)0,
+            };
+        }
+        var request = new HttpAsmRequest { Fields = fields, FieldCount = (uint)lines.Count, AuthorityLength = (uint)(authority?.Length ?? 0) };
+        request.Authority = authority is null ? null : Put(authority);
+        headers.Load(&request);
+        new Span<byte>(memory, size).Fill(0xEE);
+        NativeMemory.Free(memory);
+    }
+
+    /// <summary>An app that nobody runs, for a dispatcher of nothing.</summary>
+    private sealed class Nothing : IHttpApplication<object>
+    {
+        /// <summary>Never called.</summary>
+        /// <param name="contextFeatures">Unused.</param>
+        /// <returns>Nothing.</returns>
+        /// <exception cref="NotSupportedException">Always.</exception>
+        public object CreateContext(IFeatureCollection contextFeatures) => throw new NotSupportedException();
+
+        /// <summary>Never called.</summary>
+        /// <param name="context">Unused.</param>
+        /// <param name="exception">Unused.</param>
+        /// <exception cref="NotSupportedException">Always.</exception>
+        public void DisposeContext(object context, Exception? exception) => throw new NotSupportedException();
+
+        /// <summary>Never called.</summary>
+        /// <param name="context">Unused.</param>
+        /// <returns>Nothing.</returns>
+        /// <exception cref="NotSupportedException">Always.</exception>
+        public Task ProcessRequestAsync(object context) => throw new NotSupportedException();
+    }
+}

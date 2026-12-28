@@ -246,11 +246,15 @@ public class HttpAsmServer : IServer
     {
         try
         {
-            ((Dispatcher)GCHandle.FromIntPtr((nint)context).Target!).OnRequest(exchange);
+            Unsafe.As<Dispatcher>(GCHandle.FromIntPtr((nint)context).Target!).OnRequest(exchange);
         }
         catch
         {
-            Native.ExchangeRespond(exchange, 500, null, 0, null, 0);
+            Failed(exchange);
         }
+
+        // (By itself: a method that calls the library pays for the call's frame as it begins, this one with each request.)
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void Failed(nint exchange) => Native.ExchangeRespond(exchange, 500, null, 0, null, 0);
     }
 }

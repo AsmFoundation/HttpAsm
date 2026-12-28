@@ -14,7 +14,9 @@
 # subset of the server names below, default all of them), HTTPASM_BASE_LIB (a folder holding
 # another libhttpasm.so: httpasm-base runs samples/Hello on it, the paired A/B of a library change
 # on the plain native path, and aspnet-<model>-base-minimal the app, the same change behind ASP.NET
-# Core; without it they are left out), HTTPASM_BASE_NAME (what the report calls that library, its
+# Core; without it they are left out), HTTPASM_BASE_APP (in its place, the output folder of this app as
+# another commit built it: aspnet-<model>-base-minimal is that commit's server, its .NET side and its
+# library), HTTPASM_BASE_NAME (what the report calls the base, its
 # commit for instance; default the folder's name), QUIET (for a machine that others use too: every
 # measurement waits until they keep fewer than so many processors busy, and the report says how
 # quiet it was; not set: nothing waits), PATIENCE (with QUIET: the seconds that all these waits
@@ -32,7 +34,7 @@
 #                     were measured and deleted (README.md, "The models").
 #   aspnet-<model>-base-minimal  the same server and app on $HTTPASM_BASE_LIB's library: the app's
 #                     folder copied, its libhttpasm.so exchanged. The .NET side is this tree's, so
-#                     a base library must have the exports that it calls.
+#                     a base library must have the exports that it calls. Or $HTTPASM_BASE_APP as it is.
 #   alone-<app>       the app driven in-process with no server and no network (AloneServer): its
 #                     own CPU per request, the floor every server pays.
 # Kestrel's share of a request = kestrel-X - alone-X. The best HttpAsm's server can do = httpasm +
@@ -52,7 +54,7 @@ server_cpus="${SERVER_CPUS:-0}"
 client_cpus="${CLIENT_CPUS:-8-15}"
 dotnet="${DOTNET:-$HOME/.dotnet/dotnet}"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-base_name="${HTTPASM_BASE_NAME:-$(basename "${HTTPASM_BASE_LIB:-none}")}"
+base_name="${HTTPASM_BASE_NAME:-$(basename "${HTTPASM_BASE_LIB:-${HTTPASM_BASE_APP:-none}}")}"
 # The version measured (see run.sh: core.autocrlf=input keeps a Windows checkout from reading dirty).
 measured="$(git -C "$repo" -c core.autocrlf=input describe --always --dirty)"
 work="$(mktemp -d)"
@@ -69,7 +71,14 @@ done
 # the default leaves .NET running unoptimized code for seconds (this repository's CRC-32C lesson).
 export DOTNET_TC_CallCountingDelayMs=0 DOTNET_NOLOGO=1 DOTNET_CLI_TELEMETRY_OPTOUT=1
 
-# The base library behind the same app: a copy of the app's folder with that library in place of ours.
+# The base behind the same app: a copy of the app's folder with that library in place of ours, or the
+# folder that another commit built.
+base_app=""
+if [ -n "${HTTPASM_BASE_APP:-}" ]; then
+  [ -z "${HTTPASM_BASE_LIB:-}" ] || { echo "aspnetcore.sh: HTTPASM_BASE_LIB and HTTPASM_BASE_APP name one base each: give one of them" >&2; exit 2; }
+  base_app="$HTTPASM_BASE_APP"
+  [ -e "$base_app/$(basename "$app")" ] || { echo "aspnetcore.sh: $base_app/$(basename "$app") is missing" >&2; exit 2; }
+fi
 if [ -n "${HTTPASM_BASE_LIB:-}" ]; then
   [ -e "$HTTPASM_BASE_LIB/libhttpasm.so" ] || { echo "aspnetcore.sh: $HTTPASM_BASE_LIB/libhttpasm.so is missing" >&2; exit 2; }
   cp -r "$(dirname "$app")" "$work/app-base"
@@ -77,10 +86,11 @@ if [ -n "${HTTPASM_BASE_LIB:-}" ]; then
   # (none found would measure this tree's library twice and call one of them the base)
   [ "${#copies[@]}" -gt 0 ] || { echo "aspnetcore.sh: the app's folder holds no libhttpasm.so to exchange" >&2; exit 2; }
   for f in "${copies[@]}"; do cp "$HTTPASM_BASE_LIB/libhttpasm.so" "$f"; done
+  base_app="$work/app-base"
 fi
 
 # The servers: name, HTTP/1.1 port, h2c port, and how to start it (the app's arguments, "native" for
-# samples/Hello, or "base" and the app's arguments: the copy with the base library). HttpAsm's
+# samples/Hello, or "base" and the app's arguments: the base's folder). HttpAsm's
 # servers speak h2c on their HTTP/1.1 port.
 all_servers=(
   "httpasm:18181:18181:native"
@@ -99,8 +109,9 @@ all_servers=(
 servers=()
 for entry in "${all_servers[@]}"; do
   name="${entry%%:*}"
-  # The A/B's base runs only when a base library was given.
-  if [[ "$name-" == *-base-* ]] && [ -z "${HTTPASM_BASE_LIB:-}" ]; then continue; fi
+  # The A/B's base runs only when one was given, and on the plain native path only when it is a library.
+  if [[ "$name-" == *-base-* ]] && [ -z "$base_app" ]; then continue; fi
+  if [ "$name" = httpasm-base ] && [ -z "${HTTPASM_BASE_LIB:-}" ]; then continue; fi
   if [ -z "${SERVERS:-}" ] || [[ " $SERVERS " == *" $name "* ]]; then servers+=("$entry"); fi
 done
 
@@ -123,7 +134,7 @@ for entry in "${servers[@]}"; do
     LD_LIBRARY_PATH="$HTTPASM_BASE_LIB" HELLO_PORT="$h1" HELLO_WORKERS=1 taskset -c "$server_cpus" "$hello" >"$work/$name.log" 2>&1 &
   elif [[ "$how" == "base "* ]]; then
     # shellcheck disable=SC2086 # the app's arguments are words on purpose
-    taskset -c "$server_cpus" "$dotnet" "$work/app-base/$(basename "$app")" ${how#base } >"$work/$name.log" 2>&1 &
+    taskset -c "$server_cpus" "$dotnet" "$base_app/$(basename "$app")" ${how#base } >"$work/$name.log" 2>&1 &
   else
     # shellcheck disable=SC2086 # the app's arguments are words on purpose
     taskset -c "$server_cpus" "$dotnet" "$app" $how >"$work/$name.log" 2>&1 &
@@ -261,6 +272,7 @@ ratio_median() {
   echo "- Servers and the in-process runs on CPU $server_cpus (one core); load generators on CPUs $client_cpus"
   echo "- Versions: HttpAsm $measured; ASP.NET Core $("$dotnet" --list-runtimes | awk '/AspNetCore.App/ {v = $2} END {print v}'); $(wrk -v 2>&1 | head -1 | awk '{print "wrk " $2}'), h2load $(h2load --version | awk '{print $2}')"
   if [ -n "${HTTPASM_BASE_LIB:-}" ]; then echo "- The base library: $base_name"; fi
+  if [ -n "${HTTPASM_BASE_APP:-}" ]; then echo "- The base, HttpAsm's ASP.NET Core server with its library: $base_name"; fi
   if [ -n "${QUIET:-}" ]; then
     echo "- The machine is shared: each measurement waited until others kept fewer than $QUIET processors busy (${PATIENCE:-900} s altogether at the most). As they began, others kept busy: $(
       sort -g "$work/busy" | awk '{ v[NR] = $1 } END { printf "median %.1f, at the most %.1f", v[int((NR + 1) / 2)], v[NR] }') of $(nproc --all)"
@@ -329,9 +341,13 @@ ratio_median() {
         'BEGIN { printf "| %s | %s | %.3f | %sx | %+.3f |\n", s, n, c, r, c - (net + a) }'
     done
   done
-  if [ -n "${HTTPASM_BASE_LIB:-}" ]; then
+  if [ -n "$base_app" ]; then
     echo
-    echo "The library's change behind ASP.NET Core: the same server and app on the base library and on the tree's"
+    if [ -n "${HTTPASM_BASE_LIB:-}" ]; then
+      echo "The library's change behind ASP.NET Core: the same server and app on the base library and on the tree's"
+    else
+      echo "The server's change: the same app on the base's ASP.NET Core server, with its library, and on the tree's"
+    fi
     echo "(paired: the median of the round-by-round ratios of CPU per request; above 1.00x the tree is cheaper):"
     echo
     echo "| scenario | server | base CPU µs/request | tree CPU µs/request | base / tree (paired) | base requests/s | tree requests/s |"
