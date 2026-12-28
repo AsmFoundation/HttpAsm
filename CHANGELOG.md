@@ -21,7 +21,7 @@ released yet.
 
 ### Security: noise could take every client's place at an HTTP/3 server (2026-12-28)
 
-A datagram of 1,200 octets that began like a client's first packet and held noise behind that started a connection. It took one of its worker's `quic_connections` places (1,024 unless said) and 290 KiB until the configuration's `max_idle_timeout`. So 1.2 MB for each worker, from addresses that need not exist,
+A datagram of 1,200 octets that began like a client's first packet and held noise behind that started a connection. It took one of its worker's `quic_connections` places (1,024 unless said) and 290 KiB until the configuration's `max_idle_timeout`, for good where it names none. So 1.2 MB for each worker, from addresses that need not exist,
 kept every other client away for half a minute: each was told CONNECTION_REFUSED. It was so since the server has QUIC (2026-12-08). The packet has to open now, as RFC 9000 5.2.2 asks, or nothing is kept of it: `httpasm_quic_accept` answers -1.
 
 It keeps noise away, and not whoever means harm: a first packet that opens needs no secret, for its keys come from its own header. Against those there is `quic_retry_above`, past which a new client proves its address first. And `httpasm_quic_set_token` refuses a connection that has ended; behind

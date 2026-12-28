@@ -540,6 +540,17 @@ internal sealed unsafe class QuicUdpClient : IDisposable
         }
     }
 
+    /// <summary>(2026-12-28) Sends the server a 1-RTT packet of frames that the library's own client would never write, sealed under the
+    /// connection's real key, the next of its own numbers. The connection goes on as if it had sent them itself.</summary>
+    /// <param name="frames">The frames (padded to 32 octets).</param>
+    /// <exception cref="InvalidOperationException">The connection has no 1-RTT key yet.</exception>
+    public void Forge(byte[] frames)
+    {
+        (byte[] secret, int suite) = Connection.Secret(3, write: true) ?? throw new InvalidOperationException("no 1-RTT secret yet");
+        socket.SendTo(QuicWire.Short(QuicApi.V1, QuicLoss.PeerId(Connection.Connection), QuicLoss.TakeNumber(Connection.Connection),
+            [.. frames, .. new byte[Math.Max(0, 32 - frames.Length)]], suite, secret), server);
+    }
+
     /// <summary>Pumps until the handshake completes (CONNECTED) or the connection ends.</summary>
     /// <param name="timeoutMs">How long it may take.</param>
     /// <returns>Whether it is connected.</returns>
