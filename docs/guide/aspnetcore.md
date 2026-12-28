@@ -41,19 +41,18 @@ replaces the Kestrel that `WebApplication`'s builder registers. The package brin
 **`OffloadToThreadPool`** makes `SinglethreadDecoupled` run every request on the thread pool, as Kestrel does - for an
 app that blocks before its first `await`: a blocked request then holds a pool thread, and the pool grows.
 
-Measured on one core of a Xeon E5-2690 v2 (2026-12-27), Kestrel's CPU per request against each model's - above 1, HttpAsm's server is
+Measured on one core of a Xeon E5-2690 v2 (2026-12-28), Kestrel's CPU per request against each model's - above 1, HttpAsm's server is
 the cheaper; below 1, Kestrel is:
 
 | Scenario | `SinglethreadDecoupled` | with `OffloadToThreadPool` | `Inlined` |
 |---|---:|---:|---:|
-| HTTP/1.1 | 1.52× | 1.34× | 1.03× |
-| HTTP/1.1, a JSON answer | 1.57× | 1.45× | 1.01× |
-| HTTP/2 | 1.40× | 1.56× | 1.44× |
-| HTTP/1.1, pipelined | 0.25× | 0.25× | 0.93× |
+| HTTP/1.1 | 1.85× | 1.61× | 1.24× |
+| HTTP/1.1, a JSON answer | 1.98× | 1.69× | 1.11× |
+| HTTP/2 | 2.64× | 1.89× | 2.28× |
+| HTTP/1.1, pipelined | 1.92× | 1.26× | 1.54× |
 
-So the default model wins, on HTTP/1.1 and on HTTP/2. The last row is from before 2026-12-28: each request of a pipeline waited for the answer to the one before it
-then, and those that may run side by side reach the app together since. How much it wins depends on the machine: on an i9-13900K HTTP/1.1 costs
-3.07 times less than on Kestrel (2026-12-05). See [The ASP.NET Core server](../benchmarks/aspnetcore.md).
+So each model costs less than Kestrel in all of them. How much less depends on the machine: on an i9-13900K HTTP/1.1 cost
+3.07 times less than on Kestrel in the default model (2026-12-05). See [The ASP.NET Core server](../benchmarks/aspnetcore.md).
 
 ## What an app finds
 

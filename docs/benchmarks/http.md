@@ -32,41 +32,42 @@ HTTP/2 scenarios, where user space is a larger part of each request, show the pa
 
 ## What a connection holds
 
-**2026-12-27** (2e11609d; `benchmarks/server/server.sh memory`): the server's resident memory for one connection, one worker, in KiB. The kernel's
+**2026-12-28** (9ab490e6; `benchmarks/server/server.sh memory`): the server's resident memory for one connection, one worker, in KiB. The kernel's
 socket buffers are not the process's and not in it. In brackets the most that it was while the connections came:
 
 | | idle, of 5,000: before | now | idle after an answer of 1 MiB, of 500: before | now |
 |---|---:|---:|---:|---:|
-| HTTP/1.1 | 12.7 | **0.4** (0.4) | 1,037 | **0** |
-| HTTP/2 | 25.8 | **1.6** (3.1) | 1,069 | **1.7** (19.1) |
-| HTTP/1.1 over TLS 1.3 | 35.2 | **4.8** (4.8) | 1,097 | **2.6** (3.3) |
-| HTTP/2 over TLS 1.3 | 48.5 | **5.9** (7.4) | 1,128 | **4.6** (15.9) |
-| HTTP/3 (of 1,000; 2026-12-28) | 197.0 | **48.9** (48.9) | - | - |
+| HTTP/1.1 | 12.7 | **0.5** (0.5) | 1,037 | **0** |
+| HTTP/2 | 25.8 | **1.6** (3.3) | 1,069 | **1.9** (20.4) |
+| HTTP/1.1 over TLS 1.3 | 35.2 | **4.8** (4.8) | 1,097 | **2.6** (4.2) |
+| HTTP/2 over TLS 1.3 | 48.5 | **5.8** (6.9) | 1,128 | **3.6** (11.4) |
+| HTTP/3 (of 1,000) | 197.0 | **48.9** (48.9) | - | - |
 
 Before is 05e6653b, in which each connection had its buffers from its accept to its close; how a worker lends them now is said in
 [Memory and threads](../architecture/memory-and-threads.md#a-servers-buffers). An answer that its client does not read is held whole, as before: 16 MiB of it take 16 MiB. A connection over HTTP/3 holds more
 because it does itself what the kernel does for the others; what a visit costs there is in [QUIC and HTTP/3](quic.md#a-connection-and-a-visit).
 
-**What it costs in speed: nothing that could be measured.** CPU cycles of the worker for one small answer, after over before, in paired turns on one core of a
-Xeon E5-2690 v2 (`server.sh cycles`):
+**What it costs in speed: nothing that could be measured.** CPU cycles of the worker for one small answer that its handler gives at once, after over before, in turns that alternate on one core of a
+Xeon E5-2690 v2 (`server.sh cycles`, 2026-12-28; the same library on both sides differs from itself by up to 0.02 there):
 
 | HTTP/1.1 | pipelined | HTTP/2, 32 streams | HTTP/2, one at a time | HTTP/1.1 over TLS | HTTP/2 over TLS |
 |---:|---:|---:|---:|---:|---:|
-| 0.98 | 0.97 | 0.99 | 1.01 | 0.96 | 0.99 |
+| 1.00 | 0.97 | 0.97 | 0.99 | 0.99 | 0.95 |
 
 ## Answers from another thread
 
-**2026-12-27** (`server.sh answers`): every answer given by another thread than the connection's worker, as a program does that defers its exchanges or takes them from
-the rings. CPU cycles of both threads for one small answer, and how many more a second:
+**2026-12-28** (`server.sh answers`): every answer given by another thread than the connection's worker, as a program does that defers its exchanges or takes them from
+the rings, as here. CPU cycles of both threads for one small answer, before (05e6653b of 2026-12-27) and now, in turns that alternate, and how many times as many a second:
 
 | | before | now | | requests/s, now over before |
 |---|---:|---:|---:|---:|
-| HTTP/2, 32 streams a connection | 30,262 | **6,034** | 0.20 | 5.58 |
-| HTTP/2, one request at a time | 56,572 | 55,372 | 0.98 | 0.97 |
-| HTTP/1.1, one request at a time | 50,465 | 50,449 | 1.00 | 0.98 |
+| HTTP/1.1, 16 requests pipelined | 45,960 | **4,908** | 0.11 | 10.30 |
+| HTTP/2, 32 streams a connection | 31,033 | **5,784** | 0.19 | 6.07 |
+| HTTP/1.1, one request at a time | 54,339 | 41,688 | 0.77 | 1.19 |
+| HTTP/2, one request at a time | 57,146 | 53,343 | 0.93 | 1.04 |
 
-With many streams in flight a connection's answers leave in one send now, and one write wakes the worker for all of them (see
-[Answering later](../architecture/engine/workers.md#answering-later)).
+A connection's answers leave in one send now, where many are under way at once: HTTP/2's streams, and the requests of a pipeline, which go to the program together. One write wakes the worker for all of them. A short answer needs no memory of its own, and
+a client that waits for its answer costs two system calls and no longer four (see [Answering later](../architecture/engine/workers.md#answering-later)).
 
 ## The backends
 
