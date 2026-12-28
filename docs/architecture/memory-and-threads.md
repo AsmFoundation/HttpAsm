@@ -13,7 +13,8 @@
   into memory the library allocates (`httpasm_trust_store_load`, freed by `httpasm_trust_store_free`). The
   online verifier (`httpasm_online_create`) allocates its caches. A cookie store (`httpasm_cookies_create`)
   allocates blocks for its cookies and keeps every one, to use again, until it is destroyed.
-- **The sizes are the options'.** A QUIC connection holds `quic->memory` and about 9 KiB; a server holds
+- **The sizes are the options'.** A QUIC connection that you drive holds `config.memory` and about 9 KiB. The library's server
+  gives its own less: a part of `quic->memory` that is theirs, and the rest while the handshake lasts (below). It holds
   `quic_connections` QUIC connections per worker at most (1,024 by default), and refuses the next client
   (CONNECTION_REFUSED). What a TCP connection holds goes by what it is doing (below).
 
@@ -38,6 +39,7 @@ no buffer. Its worker does, and lends it one for as long as something is in it:
 | Over TLS, a buffer for the records from the socket and one for those to it | a record that comes, or one that goes | none is in it |
 | Over TLS, the memory of the handshake (`httpasm_tls13_server_config.memory`) | the accept | the client's Finished was read and the tickets have left. A connection whose client gave a certificate keeps it, for a handler may ask for the chain, and so does TLS 1.2 |
 | Over HTTP/2, 21 KiB for the streams and HPACK's two tables | the client's preface, and its next frames after a pause | the connection was quiet for a second |
+| Over HTTP/3, the memory of the handshake: its keys, TLS's, and what the Initial and Handshake packets need | a client's first datagram | the client's last handshake packet was read, and no 0-RTT packet of its can come any more. A connection whose client gave a certificate keeps it |
 
 **What an idle connection costs** is its record and, over HTTP/2, some hundred octets more. Resident memory of the server, one worker, 5,000 connections that
 had one answer each (2026-12-27; the kernel's socket buffers are not the process's and not in it):
@@ -48,6 +50,12 @@ had one answer each (2026-12-27; the kernel's socket buffers are not the process
 | HTTP/2 | 25.8 KiB | **1.6 KiB** | 3.1 KiB |
 | HTTP/1.1 and TLS 1.3 | 35.2 KiB | **4.8 KiB** | 4.8 KiB |
 | HTTP/2 and TLS 1.3 | 48.5 KiB | **5.9 KiB** | 7.4 KiB |
+| HTTP/3 (of 1,000; 2026-12-28) | 197.0 KiB | **48.9 KiB** | 48.9 KiB |
+
+**A QUIC connection has memory of its own besides,** in one block: what the kernel does for TCP it does for itself, so it has records of the packets in flight, its streams, and room for
+octets that come out of order. How much that is at the most follows from the configuration, 180 KiB with the usual limits. But it is written only as it is used, and a page that was never written is no memory yet: a
+stream slot that no stream ever had costs nothing, and neither does room that no octet ever waited in. The handshake needs another 100 KiB for a round trip or two, and leaves nothing of itself in them: the secrets are
+wiped before the next connection has that memory.
 
 **A worker keeps what it needs again soon.** Its buffers lie in stacks by size, 16 KiB to 4 MiB, the one used last on top: the next connection reads into
 lines that the caches still have. A small answer costs the CPU cycles that it cost when each connection had buffers of its own ([Benchmarks](../benchmarks/http.md#what-a-connection-holds)).

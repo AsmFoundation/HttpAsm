@@ -19,6 +19,14 @@ on both backends; HTTP/1.1 and HTTP/3 never sent plaintext. Whoever runs a build
 What is left goes out as records now, as far as one send takes it, with a `close_notify` behind it. Where an answer is cut there is none, so that its client can tell. HTTP/1.1's connections get it as well when the server ends them, an idle one or at a stop: they had ended with a bare FIN, against RFC 9846 6.1. Not
 released yet.
 
+### Security: noise could take every client's place at an HTTP/3 server (2026-12-28)
+
+A datagram of 1,200 octets that began like a client's first packet and held noise behind that started a connection. It took one of its worker's `quic_connections` places (1,024 unless said) and 290 KiB until the configuration's `max_idle_timeout`. So 1.2 MB for each worker, from addresses that need not exist,
+kept every other client away for half a minute: each was told CONNECTION_REFUSED. It was so since the server has QUIC (2026-12-08). The packet has to open now, as RFC 9000 5.2.2 asks, or nothing is kept of it: `httpasm_quic_accept` answers -1.
+
+It keeps noise away, and not whoever means harm: a first packet that opens needs no secret, for its keys come from its own header. Against those there is `quic_retry_above`, past which a new client proves its address first. And `httpasm_quic_set_token` refuses a connection that has ended; behind
+`httpasm_quic_wipe` it had written to address 0. Not released yet.
+
 ### Changed: an idle connection costs a server next to nothing (2026-12-27)
 
 A connection had buffers of its own from its accept to its close, HTTP/2's streams and HPACK tables, and over TLS its handshake's memory; what had grown for one large message stayed. A worker owns all of that now and lends it for as long as something is in it. With 5,000 idle connections on one worker, in the
@@ -30,11 +38,15 @@ server's resident memory for each:
 | HTTP/2 | 25.8 KiB | 1.6 KiB |
 | HTTP/1.1 and TLS 1.3 | 35.2 KiB | 4.8 KiB |
 | HTTP/2 and TLS 1.3 | 48.5 KiB | 5.9 KiB |
+| HTTP/3 (of 1,000) | 197.0 KiB | 48.9 KiB |
 
 - **A connection that once carried a large message** is as small as any other afterwards: one of 1 MiB had left it with 1 MiB until it closed. What no connection needed for a second goes back to the allocator and its pages to the kernel, so a server is as large as what it does, not as its busiest moment was.
 - **It costs no speed.** A small answer takes the CPU cycles that it took, 0.96 to 1.01 times over HTTP/1.1 and HTTP/2, in the clear and over TLS.
 - **What a client can notice:** a HEADERS frame on a stream that had ended before its connection was quiet for a second or more is answered with a connection error `PROTOCOL_ERROR` and no longer `STREAM_CLOSED`.
-- **What does not change:** a TLS connection whose client gave a certificate, or which speaks TLS 1.2, keeps its configuration's memory. QUIC's connections and the clients' keep theirs.
+- **Over HTTP/3** a connection does what the kernel does for the others, and has memory of its own for that: 190 KiB at the most with `httpasm-serve`'s limits, 290 before, of which an idle one has written a quarter. The handshake's third of it is lent for a round trip or two. A visit - a client that
+  connects, asks once and leaves - costs 8.5% fewer cycles by it.
+- **`httpasm_quic_wipe` zeroes what may hold a secret or somebody's octets,** and no longer the whole of `config.memory`. Numbers and pointers stay behind.
+- **What does not change:** a TLS connection whose client gave a certificate, or which speaks TLS 1.2, keeps its configuration's memory. The clients' connections keep theirs.
 
 Not released yet.
 

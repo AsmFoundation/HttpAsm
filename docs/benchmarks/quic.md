@@ -89,6 +89,21 @@ interface for third-party QUIC stacks, each through memory:
 | X25519MLKEM768, ECDSA P-256 | 217 µs | 411 µs | 676 µs | 3.11x |
 | resumption, X25519 | 105 µs | 157 µs | 318 µs | 3.03x |
 
+## A connection and a visit
+
+**2026-12-28** (3242127f against 05e6653b; `benchmarks/server/server.sh`; one core of a Xeon E5-2690 v2): what a server pays for a client over HTTP/3, before its
+connection's memory came in two parts and since (see [Memory and threads](../architecture/memory-and-threads.md#a-servers-buffers)).
+
+| | before | now | |
+|---|---:|---:|---|
+| An idle connection, resident memory, of 1,000 | 197.0 KiB | **48.9 KiB** | 4.0x less |
+| A visit: a client connects, asks for 128 octets and leaves | 1.47 million cycles | **1.35 million** | 0.91 |
+| A small answer on a connection that stays | 2.23 µs | 2.21 µs | level |
+| An answer of 1 MiB there | 2,093 µs | 2,058 µs | level |
+
+The visit executes as many instructions as before. What it saves are pages that the kernel cleared for each connection, and lines that no cache had. The same library on both sides differs from itself by 0.7% there.
+The last two rows are `quic.sh`'s over HTTP/3, one worker, against 5eb6f246, the commit before.
+
 ## The backends
 
 **2026-12-08** (`quic.sh`, 4 workers, 5 rounds of 10 s): the server's CPU a request, medians.

@@ -10060,6 +10060,27 @@ wins"; built on the branch `wins`, beside M5's client):
   - **the completions' memory:** the taker allocates each and the worker frees it, which on four processors meets in the allocator's lock (0.15 futex calls a request, 10% of the cycles in the C library);
   - the idle connections of the clients, over TLS above all, keep what a server's no longer do.
 
+**The pass, its second half: what a connection over HTTP/3 holds** (2026-12-28; built on the branch `wins-quic`: 62b3eff71, 68a80176f, 3242127fa):
+- *What it was made of.* An idle one had 197 KiB of resident memory with `httpasm-serve`'s limits and 177 with `quicbench`'s, nearly all of it in the one block that `config.memory` measures. Most of that had nothing to do with a connection that lives: TLS's memory, the keys of four levels, the CRYPTO
+  streams and packet records of the Initial and the Handshake space, both sides' parameters, the slots for packets that wait for a key. And 119 stream slots of 512 octets, all written as the connection began, for one that needs seven.
+- *Any stream slot serves any stream* (`quic_stream.asm`). Each of the three kinds had its own, in a list made at the start. Now a slot is written as it gets its first stream (`.slots_used`, a high-water mark), and the one given back last is the next one
+  taken. With `quicbench`'s limits 177 KiB became 121.
+- *The memory in two parts* (`ha_quic_layout`). First the connection's own, and first in it what every connection writes, side by side. Then the handshake's, 100 KiB. Whoever drives a connection himself still gives one block. The library's server takes the second part from
+  its worker's buffers and gives it back at the end of the call in which it became free (`ha_quic_handshake_over`): the connection is connected, which for a server means that both levels are discarded and no packet waits for a key; no 0-RTT key is there, whose packets may
+  come behind the handshake (RFC 9001 4.9.3); and TLS has moved the 608 octets that it still needs behind the keys. A client's certificate keeps it, for a handler may read the chain. 121 KiB became 49.
+- *A wipe zeroes what was written.* `httpasm_quic_wipe` went over the whole memory and so made pages only to zero them. It goes by marks now, and each had to be true in every case. Two were not: a token over a longer one, and a first flight that a Version Negotiation
+  begins anew, had left the end of the older one behind.
+- *Figures.* `httpasm-serve`, 1,000 connections that asked once: 197.0 KiB before, 48.9 now. A visit, which is a handshake, one request and a close: 0.913 of the cycles in the cheapest quarter of 20 rounds and 0.916 in pairs, with the same instructions (2,364,000 and 2,360,000); the same library on
+  both sides: 0.994 and 0.992. Requests on connections that stay cost what they did, 2.21 µs for a small one against 2.23. The runs: `benchmarks/results/2026-12-28-0120-server.md`.
+- *Found on the way, on `main` since M4's server:* noise took clients' places. `httpasm_quic_accept` made a connection of every datagram whose header was a client's first, whether or not its packet opened, and 1.2 MB of those filled a worker for as long as `max_idle_timeout`. It showed because
+  `buffers.c` sent first datagrams with one octet changed, to see both parts of the memory come back, and one did not. RFC 9000 5.2.2 has a server drop such packets, and the registry's row for that had a test, of datagrams that no connection could begin with.
+- *Proof.* `tests/native/buffers.c` over HTTP/3, in a process of its own on both backends; `QuicWipeTests.cs`, whose judge knows what must be gone and finds each of it before the wipe; every slot at once behind a refused 0-RTT; `H3ServerTests.KeepsTheClientsCertificateBeyondItsHandshake`. 47 mutants: 44 caught, 3 that change nothing. The first round found four gaps. One
+  judge could not fail: it looked at buffers as they were freed, when their pages were the kernel's already and read as zeros, whatever had been in them. And nothing had asked for a failure while a packet still waited for its key: without the look at the connection's state the server would have read
+  address 0, at a client's bidding. The coverage gate found a guard that nothing could take, which is gone, and that no client had ever given a certificate over HTTP/3, though the pages said what becomes of it. The first test for that could not fail either: the clients between the two readings
+  had no certificate, so nothing was written over the first one's.
+- *What is left:* 48.9 KiB. Ten of the 48 pages of its own block are written: six for the connection, its keys and the tables that every packet reads, and one each for the first streams, their segments, the packets' frames and the session tickets that it sent, which grow each from a place of its
+  own. Tables that grew towards each other would share pages, and 8 KiB would go. Nine KiB more lie beside that block, for HTTP/3's own state: its QPACK decoder is given room for 14 KiB at once, whether or not the client's encoder ever has a dynamic table.
+
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built
   once for HTTP/2 and HTTP/3 with the stream logic they share (section 4): complete, above.

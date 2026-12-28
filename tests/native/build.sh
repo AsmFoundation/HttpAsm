@@ -46,7 +46,8 @@
 #   edges     tests/native/edges.c (M5's client, C5): answers that find no memory where the output must grow, at each of their
 #             octets, over HTTP/1.1 and HTTP/2: each goes whole or not at all, and the connection's next answers are their own
 #   buffers   tests/native/buffers.c: a server's connection holds a buffer of its worker's only while something is in it, and none ever has another's octets: connections that idle, that stand in the
-#             middle of something while hundreds of others are served, that are cut anywhere and mixed, without memory, and answers of another thread that come at once
+#             middle of something while hundreds of others are served, that are cut anywhere and mixed, without memory, and answers of another thread that come at once; and over HTTP/3 the
+#             memory of a handshake, which a worker lends for a round trip or two and of which nothing may be left for the next connection
 #   relay     tests/native/relay.c (M5's client, C5): a reverse proxy whose worker finds no memory for what it has to tell its client,
 #             once, twice or for good, over HTTP/1.1 and HTTP/2: the client has an answer or the connection's end, and never waits
 #   claims    tests/native/claims.c (M5's client, C5): posts that go for idle connections, and the workers that tell of them, one of them made to stand before each of its instructions

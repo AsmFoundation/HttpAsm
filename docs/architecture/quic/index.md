@@ -18,7 +18,9 @@ Times are microseconds on one monotonic clock, the caller's. A connection's memo
 configuration (`httpasm_quic_config_init` writes `config.memory`): the connection's own structure is 9,024
 octets, and the rest - packets in flight, stream slots, reassembly, datagrams - follows the configuration's
 numbers. It never grows but for one thing: stream data that waits past a gap may take more, for as long as
-it waits, from the source `config.room` names (see [Streams](streams.md)).
+it waits, from the source `config.room` names (see [Streams](streams.md)). A third of it is the handshake's alone.
+The library's server lends that part to one connection after another (see
+[Memory and threads](../memory-and-threads.md#a-servers-buffers)).
 
 Events carry what the application needs: the handshake's end (CONNECTED, with resumption and 0-RTT's
 outcome), stream data in order, resets, acknowledgments of what was written, the peer's stream credit,

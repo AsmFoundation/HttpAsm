@@ -41,9 +41,11 @@ socket buffers are not the process's and not in it. In brackets the most that it
 | HTTP/2 | 25.8 | **1.6** (3.1) | 1,069 | **1.7** (19.1) |
 | HTTP/1.1 over TLS 1.3 | 35.2 | **4.8** (4.8) | 1,097 | **2.6** (3.3) |
 | HTTP/2 over TLS 1.3 | 48.5 | **5.9** (7.4) | 1,128 | **4.6** (15.9) |
+| HTTP/3 (of 1,000; 2026-12-28) | 197.0 | **48.9** (48.9) | - | - |
 
 Before is 05e6653b, in which each connection had its buffers from its accept to its close; how a worker lends them now is said in
-[Memory and threads](../architecture/memory-and-threads.md#a-servers-buffers). An answer that its client does not read is held whole, as before: 16 MiB of it take 16 MiB.
+[Memory and threads](../architecture/memory-and-threads.md#a-servers-buffers). An answer that its client does not read is held whole, as before: 16 MiB of it take 16 MiB. A connection over HTTP/3 holds more
+because it does itself what the kernel does for the others; what a visit costs there is in [QUIC and HTTP/3](quic.md#a-connection-and-a-visit).
 
 **What it costs in speed: nothing that could be measured.** CPU cycles of the worker for one small answer, after over before, in paired turns on one core of a
 Xeon E5-2690 v2 (`server.sh cycles`):

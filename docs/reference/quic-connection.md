@@ -596,7 +596,8 @@ int httpasm_quic_connect(httpasm_quic_connection *c, const httpasm_quic_config *
  * NEW_TOKEN's validates the address - and (5d) with HTTPASM_QUIC_CF_RESUME, one that carries an
  * observation within resume_lifetime, made for this server address, whose claim is free, starts
  * Careful Resume. Returns 0 (the handshake under way: httpasm_quic_send next),
- * -1 (no connection: not such a first datagram - drop it, or answer it with
+ * -1 (no connection, and nothing kept: not such a first datagram, or one in which no Initial
+ * opened - drop it, or answer it with
  * httpasm_quic_version_negotiation / httpasm_quic_send_retry), or -2 (started and already
  * closing: send what httpasm_quic_send gives, then wipe it). */
 int httpasm_quic_accept(httpasm_quic_connection *c, const httpasm_quic_config *config,
@@ -807,8 +808,9 @@ int64_t httpasm_quic_send_refusal(const httpasm_quic_config *config,
 ```c
 /* A client's: the token its Initial packets carry - a NEW_TOKEN event's from an earlier
  * connection to the same server (RFC 9000 8.1.3), which lets that server skip a Retry - copied in;
- * before the connection's first httpasm_quic_send. Returns 0, or -1 for a server's connection, a
- * token longer than HTTPASM_QUIC_TOKEN_MAX (1,024) octets, or a connection that sent already. */
+ * before the connection's first httpasm_quic_send; one given before is replaced. Returns 0, or -1
+ * for a server's connection, a token longer than HTTPASM_QUIC_TOKEN_MAX (1,024) octets, or a
+ * connection that sent already or has ended. */
 int httpasm_quic_set_token(httpasm_quic_connection *c, const uint8_t *token, size_t length);
 ```
 
@@ -1047,6 +1049,8 @@ int httpasm_quic_ping(httpasm_quic_connection *c);
 ### `httpasm_quic_wipe`
 
 ```c
-/* Wipes the connection's secrets (its keys, TLS's, the memory's) and leaves it closed. */
+/* Wipes the connection's secrets - its keys, TLS's - and what its memory kept of anybody's data (stream data that came out of order,
+ * datagrams, the handshake's octets, a token, the close's reason), and leaves it closed. Of its memory only what was written: numbers and
+ * pointers stay - when packets went, how far a stream was -, so whoever gives the memory to somebody who must not learn those zeroes it. */
 void httpasm_quic_wipe(httpasm_quic_connection *c);
 ```
