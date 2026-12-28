@@ -129,6 +129,12 @@ internal sealed unsafe class RawH3Origin : IDisposable
     /// <summary>The origin's UDP port.</summary>
     public int Port { get; }
 
+    /// <summary>(M5's client, C5) Keeps the port this origin's own beyond its end: disposed of, it is refused there (ICMP), as a server whose process is gone. Ask for it before the first client comes.</summary>
+    /// <remarks>Without it the number is free as soon as the origin closes its socket, and a client of another test may be given it: it takes in what this test's client sends, and says nothing.</remarks>
+    /// <returns>What holds the port, for the test to dispose of.</returns>
+    /// <exception cref="SocketException">The kernel refused it.</exception>
+    public HeldPort KeepPort() => new(socket);
+
     /// <summary>What the origin's thread threw (it ended then), or null.</summary>
     public Exception? Failure { get; private set; }
 

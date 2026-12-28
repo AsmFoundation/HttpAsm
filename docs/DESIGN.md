@@ -14871,6 +14871,24 @@ and the same `ClosesTheLosingSideOfARetiredRace` where HTTP/3 comes first. A loo
 
 Lesson: what a thread of the test's own has read is not yet what has arrived. And hold one side of a race at a time, for held alike its two sides keep their order.
 
+*A stranger on every number* (2026-12-28). CI's run of that mend (52228454357) had one red test, and it was a stranger's. `ListenerTests` had a server on IPv6 alone and asked its port's number on IPv4, where nobody should have answered; a server of another test's did ("page"), for the kernel gives a number that is taken on one family
+to whoever asks for one on the other. Tests had met strangers by a number five times before, each mended by itself (CI's runs 48805866484, 50415829343 and 51887351117; the connection and the group of UDP sockets, above). So all tests were asked at once. The whole suite ran in a network namespace of its own, beside a program that takes
+each of its numbers that the kernel could give to somebody else: on the other IP family, over the other protocol, or as soon as a socket has let go of it. (It binds without SO_REUSEADDR: what a bind by number is refused then is what the kernel passes over when it chooses.) Whoever takes a port or lets go of one waits for 8 ms behind
+it, or a test has asked its question before the stranger is there.
+
+On epoll 45 tests failed beside the first, none beside the second and 58 beside the third, and none of them for a fault of the library's. (One more fails in any such namespace, for want of a network card.) Most were named because this stranger never misses, which chance does: 49 start `openssl s_server` at a port that was free a
+moment ago and take another one where it is not, five times at the most; 41 go to `localhost` through .NET's handler, which asks ::1 before 127.0.0.1 and so meets any IPv6 server at that very number. How often that comes by itself the suite's own sockets tell, which were counted too. A listener that asks for any port gets one of 7,058
+numbers (the odd ones in the lower half of the range), and 3.3 listeners stood on IPv4 at a time, 0.008 on IPv6. In the sixteen passes of a run of CI's, then, `ListenerTests` met a stranger once in some seventy runs, and `localhost` does less than once in a hundred and fifty.
+
+Three are mended. `ListenerTests` goes by a word that only its own server says. `UpstreamH3Tests.LeavesAServerThatIsGone` needs the number of a server that is gone to be refused for up to three seconds, while the tests beside it open five UDP sockets a second, each of which draws one of 28,232; and a test of the tunnels needs a
+proxy's for some milliseconds. The scripted servers can keep their port beyond their end now (`HeldPort`): over TCP by a socket bound beside the listener that never listens, over UDP by one that is connected to itself, so that the kernel has nobody there for anybody else, answers whoever sends with ICMP, and gives the number to no
+one.
+
+Two more were named, on io_uring, by the 8 ms and not by a stranger. `OutlastsAPortThatIsNobodysForAMoment` wants a port to be away for 3 ms at a time, and with 8 more behind each taking and letting go every gap was too long. In `AnswersOverHttp3WhateverTcpDoes` QUIC has a little more than 100 ms once TCP has failed, and a round in
+which it takes longer is made again; but the test's clock began when its own thread heard of TCP's failure. Told 160 ms late, it failed five times of five, and never since its clock begins before the requests.
+
+Lesson: what has been met one by one several times is asked of all tests at once, by making the chance certain. Then what is named is sorted by how often it comes by itself.
+
 The fourth had found a fault of the library's. A request that was to wait for room had been answered, because the second connection of two was past its lifetime by then as well: nothing on the member's list was left to take it, and the library dialled past `max_connections`. That was right. The case beside it was not: where a server
 had sent the connection away (GOAWAY), the list was as empty, `member_pick` counted what was open still, and the request waited for the last answer there. At a limit of one, with an event stream on that connection, every request waited for ever, though the connection had carried both until then. What counts against the limit now are
 the connections that take requests (`upool.taking`). One leaves that count where it leaves its member's list, and is back in it where it goes on as an HTTP/1.1 connection, whose answer the next request waits for, and where TCP's side wins a race. The choice of a member asks nothing else, nor does the one of a further connection beside

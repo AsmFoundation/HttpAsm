@@ -962,6 +962,7 @@ public sealed unsafe partial class UpstreamH3Tests
             peer.Answer(request.Stream, "early"u8.ToArray());
             Volatile.Write(ref deaf, true);
         }, early: true);
+        using HeldPort nobody = origin.KeepPort();                              // (its port stays refused once it is gone: a socket of another test's would take the probes in)
         using var client = new H3UpstreamConfig();
         nint upstream = client.Upstream(origin.Port, o => o with { KeepaliveMs = 200 });
         try

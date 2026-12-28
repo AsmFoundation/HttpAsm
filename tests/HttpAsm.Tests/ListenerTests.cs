@@ -33,8 +33,8 @@ public sealed class ListenerTests
     /// The rule's every case: an IPv4 address alone listens on IPv4 alone (a server told 127.0.0.1 never listens on every
     /// IPv6 interface), an IPv6 address alone on IPv6 alone, both addresses on both, neither on both (0.0.0.0 and ::); a
     /// flag decides over the addresses - IPv6's alone on :: though address4 names IPv4's loopback, IPv4's alone on
-    /// 0.0.0.0, both on both. Each family the server reports answers a connection on its loopback address, and the other
-    /// refuses it: the IPv6 listener takes no IPv4 (IPV6_V6ONLY - a dual-stack socket on :: would).
+    /// 0.0.0.0, both on both. On each family that the server reports it answers a connection to the loopback address, with a word that no
+    /// other server has, and on the other it does not: the IPv6 listener takes no IPv4 (IPV6_V6ONLY - a dual-stack socket on :: would).
     /// </summary>
     /// <param name="name">The case.</param>
     /// <param name="address4">The options' address4 (network order).</param>
@@ -53,7 +53,8 @@ public sealed class ListenerTests
     public unsafe void ListensOnTheFamiliesTheRuleNames(string name, uint address4, bool loopback6, ushort flags, bool ipv4, bool ipv6)
     {
         Platform.RequireLinuxX64();
-        using var server = new TestServer(Answer, flags: flags, edit: (ref ServerOptions o) =>
+        string own = Guid.NewGuid().ToString("N");
+        using var server = new TestServer(x => x.Respond(200, own), flags: flags, edit: (ref ServerOptions o) =>
         {
             o.Address4 = address4;
             if (loopback6)
@@ -63,8 +64,8 @@ public sealed class ListenerTests
         });
         uint expected = (ipv4 ? ServerIo.Ipv4 : 0u) | (ipv6 ? ServerIo.Ipv6 : 0u);
         Assert.True(expected == server.Listening, $"{name}: listening {server.Listening}, expected {expected}");
-        Assert.True(ipv4 == Answers(IPAddress.Loopback, server.Port), $"{name}: IPv4 {(ipv4 ? "refused" : "answered")}");
-        Assert.True(ipv6 == Answers(IPAddress.IPv6Loopback, server.Port), $"{name}: IPv6 {(ipv6 ? "refused" : "answered")}");
+        Assert.True(ipv4 == Answers(IPAddress.Loopback, server.Port, own), $"{name}: IPv4 {(ipv4 ? "did not answer" : "answered")}");
+        Assert.True(ipv6 == Answers(IPAddress.IPv6Loopback, server.Port, own), $"{name}: IPv6 {(ipv6 ? "did not answer" : "answered")}");
     }
 
     /// <summary>
@@ -138,31 +139,32 @@ public sealed class ListenerTests
     /// <summary>
     /// Both families share one port: with port 0 the first worker's IPv4 listener takes the kernel's choice and every
     /// other listener - IPv6's, the other workers' - binds it; requests over either family are answered by four workers
-    /// (each family's SO_REUSEPORT group spreads its connections); a stop leaves nothing listening (reported 0, both
-    /// families refusing), and a restart listens on both again on the same port.
+    /// (each family's SO_REUSEPORT group spreads its connections); a stop leaves nothing listening (reported 0, and no
+    /// answer on either family), and a restart listens on both again on the same port.
     /// </summary>
     [Fact]
     public unsafe void SharesOnePortAcrossFamiliesAndRestarts()
     {
         Platform.RequireLinuxX64();
-        using var server = new TestServer(Answer, workers: 4, edit: (ref ServerOptions o) => o.Address6[15] = 1);
+        string own = Guid.NewGuid().ToString("N");
+        using var server = new TestServer(x => x.Respond(200, own), workers: 4, edit: (ref ServerOptions o) => o.Address6[15] = 1);
         int port = server.Port;
         Assert.NotEqual(0, port);
         Assert.Equal((uint)(ServerIo.Ipv4 | ServerIo.Ipv6), server.Listening);
         for (int i = 0; i < 16; i++)
         {
-            Assert.True(Answers((i & 1) == 0 ? IPAddress.Loopback : IPAddress.IPv6Loopback, port), $"request {i}");
+            Assert.True(Answers((i & 1) == 0 ? IPAddress.Loopback : IPAddress.IPv6Loopback, port, own), $"request {i}");
         }
 
         server.Stop();
         Assert.Equal(0u, server.Listening);
-        Assert.False(Answers(IPAddress.Loopback, port));
-        Assert.False(Answers(IPAddress.IPv6Loopback, port));
+        Assert.False(Answers(IPAddress.Loopback, port, own));
+        Assert.False(Answers(IPAddress.IPv6Loopback, port, own));
         Assert.Equal(0, server.Start());
         Assert.Equal(port, (int)Native.ServerPort(server.Pointer));
         Assert.Equal((uint)(ServerIo.Ipv4 | ServerIo.Ipv6), server.Listening);
-        Assert.True(Answers(IPAddress.Loopback, port));
-        Assert.True(Answers(IPAddress.IPv6Loopback, port));
+        Assert.True(Answers(IPAddress.Loopback, port, own));
+        Assert.True(Answers(IPAddress.IPv6Loopback, port, own));
     }
 
     /// <summary>
@@ -426,35 +428,34 @@ public sealed class ListenerTests
         o.Address6[15] = 1;
     }
 
-    /// <summary>One HTTP/1.1 request over a new connection to a loopback address: answered 200 "ok", or refused.</summary>
+    /// <summary>Whether a test's own server answers at a loopback address: one HTTP/1.1 request over a new connection, and the answer is the word that no other server has.</summary>
+    /// <remarks>
+    /// A port's number names a server on the families that it listens on, and for as long as it listens. On the other family the kernel gives the same number to whoever asks for one, and the suite's other tests start servers all the time:
+    /// CI's run 52228454357 met one there that answered "page". So a refusal, another's answer and another's silence all say the same: this server, had it listened there, would have said its word.
+    /// </remarks>
     /// <param name="address">127.0.0.1 or ::1.</param>
     /// <param name="port">The server's port.</param>
-    /// <returns>True when answered; false when the connection was refused (nothing listens there for that family).</returns>
-    /// <exception cref="Xunit.Sdk.XunitException">The connection was neither refused nor answered as expected.</exception>
-    private static bool Answers(IPAddress address, int port)
+    /// <param name="own">The word.</param>
+    /// <returns>True when it answered.</returns>
+    /// <exception cref="Xunit.Sdk.XunitException">It said its word with another status than 200.</exception>
+    private static bool Answers(IPAddress address, int port, string own)
     {
-        using var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { ReceiveTimeout = 10_000 };
+        string? answer;
         try
         {
-            socket.Connect(address, port);
+            answer = Reach(address, port);
         }
-        catch (SocketException e) when (e.SocketErrorCode == SocketError.ConnectionRefused)
+        catch (SocketException)
+        {
+            return false;                                               // let in, and then reset or left without an answer: by somebody else
+        }
+
+        if (answer is null || !answer.EndsWith(own, StringComparison.Ordinal))
         {
             return false;
         }
 
-        socket.Send("GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"u8);
-        var answer = new MemoryStream();
-        byte[] buffer = new byte[4096];
-        int n;
-        while ((n = socket.Receive(buffer)) > 0)
-        {
-            answer.Write(buffer, 0, n);
-        }
-
-        string text = Encoding.Latin1.GetString(answer.ToArray());
-        Assert.StartsWith("HTTP/1.1 200 ", text, StringComparison.Ordinal);
-        Assert.EndsWith("ok", text, StringComparison.Ordinal);
+        Assert.StartsWith("HTTP/1.1 200 ", answer, StringComparison.Ordinal);
         return true;
     }
 }
