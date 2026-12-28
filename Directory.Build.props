@@ -3,7 +3,11 @@
     Shared settings for every project in HttpAsm: the assembly projects (.asmproj, built with
     AsmFoundation.Sdk, pinned in global.json), the .NET test projects, and the specs/ tool.
     The version below is that of every package, and a release's tag is "v" and this number
-    (.github/workflows/release.yml refuses another): it changes in the commit that is released.
+    (.github/workflows/release.yml refuses another). It changes in the commit that is released, and
+    not weeks before: the documentation site is made of main, and its commands install this version.
+    What belongs to a version changes with it: its notes (docs/releases/RELEASE_<version>.md), its
+    section in CHANGELOG.md, and the pages that name it in a command. Where one of them is missing,
+    the CI's job "packages" fails on that very push and says which (tests/packages/run.sh check).
   -->
   <PropertyGroup>
     <Version>0.1.0-prerelease1</Version>

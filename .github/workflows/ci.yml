@@ -130,7 +130,9 @@
 #      the run and is printed in base64, so the log alone reproduces it.
 #   7. tests/packages/run.sh: the four NuGet packages, made, looked into, and used by programs that have nothing
 #      else of HttpAsm: the examples in C and in NASM, each package's page, a client and a server published
-#      in each of .NET's ways, both on Alpine. The files are kept, and a release pushes them. Behind it
+#      in each of .NET's ways, both on Alpine. The files are kept, and a release pushes them. The page that this
+#      version's release has at GitHub is composed too (tests/packages/release.py, whose own tests run first), so
+#      that a fault in docs/releases shows on the push and not on the day of the release. Behind it
 #      tests/packages/elsewhere.sh on Windows, on macOS and on Linux on ARM, where an application is often
 #      written that a Linux x64 server runs: it builds there with the packages, is published for that
 #      server, and says where it runs. (The Mac is asked in a run that somebody starts, as before main
@@ -656,7 +658,10 @@ jobs:
       - *checkout
       - *dotnet
 
-      - name: Make the four packages, and hold each to what it should have in it and say of itself
+      - name: What makes a release's page and the release refuses each fault that it should, and goes on with a release that broke off
+        run: python3 -I tests/packages/release_test.py
+
+      - name: Make the four packages, and hold each to what it should have in it and say of itself, and their release's page to what GitHub shows
         run: |
           bash tests/packages/run.sh pack
           bash tests/packages/run.sh check
@@ -700,12 +705,12 @@ jobs:
         shell: bash
         run: bash tests/packages/elsewhere.sh artifacts/packages
 
-  # Not in a push's run, nor in a release's (whose event is the push of its tag): on 2026-12-28 a job for a Mac was given up after 21 minutes, for GitHub had
-  # none to lend, and with it the whole run.
+  # Not in a push's run, nor in a release's or its rehearsal's (there the workflow is the caller's, Release): on 2026-12-28 a job for a Mac was given up after 21
+  # minutes, for GitHub had none to lend, and with it the whole run.
   mac:
     name: "The packages on macOS: an application builds, and says where it runs"
     needs: packages
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && github.workflow == 'CI'
     runs-on: macos-15
     timeout-minutes: 20
     steps: *elsewhere

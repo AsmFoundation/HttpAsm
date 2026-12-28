@@ -16,6 +16,11 @@ is recorded in docs/DESIGN.md, its decision log first.
 - **One bad escape no longer spoils a path.** Escapes that are no UTF-8 stay as the client wrote them (`/caf%E9`), and the rest of the path reads as it should. Before, all of a path with such a one was read as Latin-1.
 - **`%00` in a path gets 400.** The application got a zero there, and what stands behind a zero a file system does not see.
 
+### Changed: a release has notes of its own, and the packages lead to them (2026-12-28)
+
+A version's page at GitHub is written for it: `docs/releases/RELEASE_<version>.md`, with the commands that install its packages behind it. 0.1.0-prerelease1's was cut out of this file at first, and has notes of its own since that evening. The release notes that nuget.org shows of a package lead to that page, and no longer to this file: nuget.org keeps a package as it is, and the
+page can still be mended.
+
 ## [0.1.0-prerelease1] - 2026-12-28
 
 HttpAsm's first packages, on nuget.org:

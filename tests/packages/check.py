@@ -188,7 +188,7 @@ def package(folder: Path, name: str, version: str, commit: str, built: Path | No
 
         for tag, wanted in {"id": name, "version": version, "license": licence, "readme": "README.md", "icon": "icon.png", "authors": "Eli Belash",
                             "projectUrl": "https://github.com/AsmFoundation/HttpAsm",
-                            "releaseNotes": f"https://github.com/AsmFoundation/HttpAsm/blob/v{version}/CHANGELOG.md"}.items():
+                            "releaseNotes": f"https://github.com/AsmFoundation/HttpAsm/releases/tag/v{version}"}.items():
             if said(tag) != wanted:
                 fault(f"{path.name}: its {tag} is '{said(tag)}', not '{wanted}'")
         if len(said("description")) < 80 or not said("tags"):
