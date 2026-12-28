@@ -149,7 +149,8 @@ uint64_t httpasm_xxh64(const uint8_t *p, size_t n, uint64_t seed);
  * mode lets raw and RLE blocks pass Block_Maximum_Size, its FSE description reader can wrap at
  * its buffer's end, and it reads an empty input as 0 octets. Returns the octets written; -1 for
  * input that does not read, ends early or has octets after its last frame; -2 when its output
- * would pass capacity (nothing is written past out + capacity: RFC 8879 5's bound).
+ * would pass capacity (nothing is written past out + capacity: RFC 8879 5's bound) and more
+ * room might help: a block that passes its Block_Maximum_Size as well is -1.
  * out[returned..capacity) may hold scratch (a block's literals are decoded into the buffer's
  * tail). in and out must not overlap. About 21 KiB of stack. out may be NULL with a capacity of
  * 0 (then any frame with content is -2), in must not be NULL with a length past 0. */

@@ -371,16 +371,16 @@ ha_zstd_decompress:
     mov     r12, rdi
     jmp     .block_done
 .rle_block:
-    ; RLE_Block: one octet, Block_Size times - its octet, then the room, then Block_Maximum_Size
-    ; (zstd's order: a count past both is out of room)
+    ; RLE_Block: one octet, Block_Size times - its octet, then Block_Maximum_Size, then the room
+    ; (a count past both is malformed: no room would help)
     cmp     r14, r15
     jae     .malformed
+    cmp     rax, [rbp + ZD_BLOCK_MAX]
+    ja      .malformed                      ; its count past Block_Maximum_Size
     mov     rdx, r13
     sub     rdx, r12
     cmp     rax, rdx
     ja      .full
-    cmp     rax, [rbp + ZD_BLOCK_MAX]
-    ja      .malformed                      ; its count past Block_Maximum_Size
     mov     rcx, rax
     movzx   eax, byte [r14]
     inc     r14
@@ -1404,7 +1404,8 @@ ha_zstd_decompress:
 ; -----------------------------------------------------------------------------
 ; .sequences: the compressed block's Sequences_Section (3.1.1.3.2) at r14 (the block ending at
 ;   ZD_BLOCK_END, its literals in [ZD_LIT, r13)) -> the block's output written at r12 (r12 past
-;   it), CF clear; CF set with eax = -2 when the output passes capacity, -1 when the section
+;   it), CF clear; CF set with eax = -2 when the output passes capacity (and not, as far as it is
+;   known by then, Block_Maximum_Size), -1 when the section
 ;   does not read. Clobbers rax, rbx, rcx, rdx, rsi, rdi, r8-r11, r14 (the body restores it).
 ;   r15 (the input's end) is kept: the literals' cursor borrows it.
 ; -----------------------------------------------------------------------------
@@ -1622,20 +1623,20 @@ ha_zstd_decompress:
 .sq_updated:
     call    .br_reload
     jc      .sq_bad
-    ; ---- run it, in the reference's order: the whole sequence within the output, its literals
-    ; within those decoded, then (copied) its match within the room before the literals not yet
-    ; read, and its offset within the frame's output
+    ; ---- run it: its literals within those decoded, the whole sequence within the output, then
+    ; (copied) its match within the room before the literals not yet read, and its offset within
+    ; the frame's output. The literals first: .sq_full counts on them.
     mov     rax, [rbp + ZD_SEQ_LL]
     mov     rdx, [rbp + ZD_SEQ_ML]
+    mov     rsi, r13
+    sub     rsi, r15
+    cmp     rax, rsi
+    ja      .sq_bad                         ; past the literals
     lea     rcx, [rax + rdx]
     mov     rsi, r13
     sub     rsi, r12
     cmp     rcx, rsi
     ja      .sq_full
-    mov     rsi, r13
-    sub     rsi, r15
-    cmp     rax, rsi
-    ja      .sq_bad                         ; past the literals
     mov     rsi, r15
     mov     rdi, r12
     mov     rcx, rax
@@ -1710,6 +1711,17 @@ ha_zstd_decompress:
     clc
     ret
 .sq_full:
+    ; No room for the rest of the block. What it gives at the least is known: what it wrote, this
+    ; sequence's match, and each of its literals not written yet (every one is). Where that alone
+    ; passes Block_Maximum_Size, the block is malformed, and a caller that came back with more room
+    ; would come for nothing.
+    mov     rax, r12
+    sub     rax, [rbp + ZD_BLOCK_START]
+    add     rax, [rbp + ZD_SEQ_ML]
+    add     rax, r13
+    sub     rax, r15
+    cmp     rax, [rbp + ZD_BLOCK_MAX]
+    ja      .sq_bad
     pop     r15
     mov     eax, -2
     stc
@@ -1728,7 +1740,7 @@ ha_zstd_decompress:
 ;   Decompresses Zstandard frames (RFC 8878) in[0..length) into out[0..capacity): the octets
 ;   written, -1 when the input is not Zstandard frames this decoder takes (see the file's
 ;   header: dictionaries and windowLogs past 31 are refused), -2 when the output would pass
-;   capacity. Nothing is written past out + capacity; out[returned..capacity) may hold scratch
+;   capacity and more of it might help. Nothing is written past out + capacity; out[returned..capacity) may hold scratch
 ;   (a block's literals are decoded into the buffer's tail). The buffers must not overlap. Uses
 ;   about 20 KiB of stack. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------

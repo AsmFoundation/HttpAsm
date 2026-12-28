@@ -13,10 +13,17 @@
  *   - the octets read as Zstandard frames, whole: what HttpAsm takes, zstd's one-shot
  *     ZSTD_decompress takes with the same octets; and against zstd's bufferless streaming
  *     decoder (ZSTD_decompressBegin/Continue, frame after frame: it checks every block against
- *     Block_Maximum_Size, as the RFC and HttpAsm do; one-shot mode does not) with FUZZ_OUT_MAX of
- *     room: when it takes them, HttpAsm gives its octets, or -2 past the capacity; when it runs
- *     out of room (dstSize_tooSmall), -2; when it refuses them, -1 at FUZZ_OUT_MAX, -1 or -2
- *     below (the fault's place is not reported). Where zstd and the RFC part, the RFC holds and
+ *     Block_Maximum_Size, as the RFC and HttpAsm do; one-shot mode does not) with room for a block
+ *     more than FUZZ_OUT_MAX: when it takes them, HttpAsm gives its octets, or -2 past the
+ *     capacity; when what it takes passes FUZZ_OUT_MAX, -2; when it refuses them, -1 at
+ *     FUZZ_OUT_MAX, -1 or -2 below (the fault's place is not reported) - and at FUZZ_OUT_MAX too
+ *     where a block that began behind FUZZ_OUT_MAX - Block_Maximum_Size is refused, for what it
+ *     gives before its fault may have no room there. In every other block a fault is -1: "-2" says
+ *     that more room might help. (zstd's "no room", dstSize_tooSmall, is no verdict on the octets,
+ *     so it has room for any block. Until 2026-12-28 it was taken for one: where a block's
+ *     bitstream is over before its sequences are, HttpAsm refuses at once, and zstd goes on with
+ *     zeros until the last of them, or the room's end: seeds/zstd/bitstream-over-early.)
+ *     Where zstd and the RFC part, the RFC holds and
  *     those inputs are left out of the comparison: an empty input (zstd: 0 octets; RFC 8878 3:
  *     one frame at least); a frame whose 8-octet Frame_Content_Size is all ones (zstd reads it as
  *     "unknown"); a single segment of content size 0 (Block_Maximum_Size 0: zstd's bufferless
@@ -35,17 +42,20 @@
 #define ZSTD_STATIC_LINKING_ONLY
 #define ZSTD_DISABLE_DEPRECATE_WARNINGS
 #include "zstd.h"
-#include "zstd_errors.h"
 
 /* zstd's XXH64, as its build names it (XXH_NAMESPACE ZSTD_). */
 unsigned long long ZSTD_XXH64(const void *input, size_t length, unsigned long long seed);
 
-/* The reference's verdict. */
-enum { REFUSED, TAKEN, OUT_OF_ROOM };
+/* The reference's verdict: refused; taken; taken as far as a block that passes FUZZ_OUT_MAX; refused in a block that might have
+ * passed FUZZ_OUT_MAX before its fault shows, so that a decoder with that much room may as well say that it ran out of it. */
+enum { REFUSED, TAKEN, OUT_OF_ROOM, REFUSED_OR_OUT_OF_ROOM };
+
+/* The reference's room: whatever a block may give (ZSTD_BLOCKSIZE_MAX, 128 KiB) fits behind FUZZ_OUT_MAX octets. */
+enum { STRICT_ROOM = FUZZ_OUT_MAX + ZSTD_BLOCKSIZE_MAX };
 
 /* strict: zstd's bufferless streaming decoder over stream[0..n), frames back to back as
- * ZSTD_decompress walks them (fewer than 5 octets left: refused), with FUZZ_OUT_MAX of room into
- * out; *written its octets. */
+ * ZSTD_decompress walks them (fewer than 5 octets left: refused), into out, which has STRICT_ROOM
+ * octets; *written its octets, FUZZ_OUT_MAX at most. Returns one of the verdicts above. */
 static int strict(uint8_t *out, const uint8_t *stream, size_t n, size_t *written)
 {
     static ZSTD_DCtx *dctx;
@@ -59,6 +69,9 @@ static int strict(uint8_t *out, const uint8_t *stream, size_t n, size_t *written
     while (at < n) {
         if (n - at < 5)
             return REFUSED;
+        /* (0 while the header itself does not read, and for a skippable frame: nothing is written there, so the room has no part in it) */
+        ZSTD_frameHeader header;
+        size_t block_max = ZSTD_getFrameHeader(&header, stream + at, n - at) == 0 ? header.blockSizeMax : 0;
         if (ZSTD_isError(ZSTD_decompressBegin(dctx)))
             return REFUSED;
         for (;;) {
@@ -67,10 +80,12 @@ static int strict(uint8_t *out, const uint8_t *stream, size_t n, size_t *written
                 break;
             if (need > n - at)
                 return REFUSED;
-            size_t got = ZSTD_decompressContinue(dctx, out + total, FUZZ_OUT_MAX - total, stream + at, need);
-            if (ZSTD_isError(got))
-                return ZSTD_getErrorCode(got) == ZSTD_error_dstSize_tooSmall ? OUT_OF_ROOM : REFUSED;
+            size_t got = ZSTD_decompressContinue(dctx, out + total, STRICT_ROOM - total, stream + at, need);
+            if (ZSTD_isError(got))      /* ("no room" here is a block that gives more than any may) */
+                return FUZZ_OUT_MAX - total < block_max ? REFUSED_OR_OUT_OF_ROOM : REFUSED;
             total += got;
+            if (total > FUZZ_OUT_MAX)
+                return OUT_OF_ROOM;
             *written = total;
             at += need;
         }
@@ -133,7 +148,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     size_t capacity = (config >> 6) < 3 ? FUZZ_OUT_MAX : (size_t)(hash % 4096);
 
     /* the octets as frames */
-    static uint8_t expected[FUZZ_OUT_MAX], back[FUZZ_OUT_MAX];
+    static uint8_t expected[STRICT_ROOM], back[STRICT_ROOM];
     size_t w;
     int r = strict(expected, octets, n, &w);
     uint8_t *in = fuzz_place(octets, n);
@@ -157,10 +172,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                            (long long)a);
             }
         } else if (r == OUT_OF_ROOM) {
-            FUZZ_CHECK(a == -2, "zstd ran out of room, HttpAsm answered %lld", (long long)a);
+            FUZZ_CHECK(a == -2, "what zstd took passes the room, HttpAsm answered %lld", (long long)a);
         } else {
             FUZZ_CHECK(a < 0, "zstd refused what HttpAsm took (%lld octets)", (long long)a);
-            if (capacity == FUZZ_OUT_MAX)
+            if (r == REFUSED && capacity == FUZZ_OUT_MAX)
                 FUZZ_CHECK(a == -1, "zstd refused it within its room, HttpAsm answered %lld", (long long)a);
         }
     }

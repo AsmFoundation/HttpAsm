@@ -16,6 +16,10 @@ is recorded in docs/DESIGN.md, its decision log first.
 - **One bad escape no longer spoils a path.** Escapes that are no UTF-8 stay as the client wrote them (`/caf%E9`), and the rest of the path reads as it should. Before, all of a path with such a one was read as Latin-1.
 - **`%00` in a path gets 400.** The application got a zero there, and what stands behind a zero a file system does not see.
 
+### Fixed: `httpasm_zstd_decompress` asked for more room in vain (2026-12-28)
+
+A block that gives more than any block may (`Block_Maximum_Size`) was answered with -2, "no room", where the room ended first. No room helps there: it is -1 now, as with room enough. -2 says that more room might help.
+
 ## [0.1.0-prerelease1] - 2026-12-28
 
 HttpAsm's first packages, on nuget.org:
