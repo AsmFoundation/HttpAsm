@@ -423,6 +423,17 @@ internal static unsafe class OwnSocket
         }
     }
 
+    /// <summary>Takes <see cref="Narrow"/> back: the library's end keeps some hundred KiB for its peer from now on. The kernel says at once that there is room, so what waited for it leaves, though the peer has read nothing.</summary>
+    /// <param name="socket">The descriptor (<see cref="To"/>).</param>
+    /// <exception cref="InvalidOperationException">The kernel refused.</exception>
+    public static void Widen(int socket)
+    {
+        if (Native.SetSocketOption(socket, 1, 7, 1 << 20, sizeof(int)) != 0)    // SOL_SOCKET, SO_SNDBUF: more than net.core.wmem_max allows, which it is cut to (twice 208 KiB where nobody changed it)
+        {
+            throw new InvalidOperationException("the socket's buffer could not be set");
+        }
+    }
+
     /// <summary>What a socket has and has not sent. Footgun: that is more than 0 for a moment in every write, with room for all of it, and for as long as the writer has no processor just then: whoever wants to know whether there is
     /// room asks <see cref="IsFull"/>.</summary>
     /// <param name="socket">The descriptor.</param>

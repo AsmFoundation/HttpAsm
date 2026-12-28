@@ -466,25 +466,29 @@ public sealed class HttpsSendTests
 
     /// <summary>
     /// The same under two layers, where the proxy asks for a new key and the origin does (RFC 9846 4.7.3) while the client's records wait for a proxy that reads nothing. The origin's layer has its answer to say, and the proxy's takes nothing
-    /// into its buffer, for its own answer lies behind it in the engine's output: so all of it waits, and goes in the order in which it was sealed. Otherwise one of the two would open records with the wrong key.
+    /// into its buffer, for its own answer lies behind it in the engine's output: so all of it waits, and goes in the order in which it was sealed. Otherwise one of the two would open records with the wrong key. The worker has time for others
+    /// meanwhile: it does not try again and again.
     /// </summary>
+    /// <remarks>So a lower layer comes to have no room while the socket has none either (utls_layer_flush's .room). A request's octets do not bring that about, for they stay unsealed as long as records wait; it takes something that an engine
+    /// queues by itself. Both sockets keep a few KiB, and the proxy stops in the midst of the content: so the last flush, of up to 64 KiB, left a rest in the lower layer. Then the client's is made wide, that rest leaves at once, and there is room
+    /// for the answer above. Until 2026-12-28 both were as wide as the kernel makes them, for 8 MiB of content. It calls such a socket writable once a third is free: a client that had emptied its layers into one waited there, with nothing in them
+    /// and with room for both answers, and in five runs of six the edge was not met. The coverage gate had it by luck.</remarks>
     [Fact]
     public unsafe void AnswersTwoKeyUpdatesUnderTwoLayers()
     {
         Platform.RequireLinuxX64();
-        byte[] content = UpstreamH2Tests.Pattern(8 << 20);                  // (more than both sockets hold)
+        byte[] content = UpstreamH2Tests.Pattern(1 << 20);
         string? came = null;
         int updates = 0, outer = 0;
-        using var begun = new ManualResetEventSlim();
         using var asks = new ManualResetEventSlim();
+        using var waits = new ManualResetEventSlim();                       // both answers wait in the client
+        using var served = new ManualResetEventSlim();                      // and its worker has served another origin
         using var server = new EngineTlsServer(() => UpstreamH2TlsTests.Engine("h2"), peer =>
         {
             Assert.True(peer.Handshake());
             byte[] window = [1, 0, 0, 0];
             peer.Write([.. H2Peer.Frame(H2Peer.Settings, 0, 0, [0, InitialWindow, .. window]), .. H2Peer.Frame(H2Peer.WindowUpdate, 0, 0, window)]);
-            Assert.True(peer.Pump(p => p.Plain.Count > 500_000), "the content did not begin");
-            begun.Set();
-            Assert.True(peer.Pump(_ => asks.IsSet, 20_000), "the proxy never went on");     // (it reads on: the proxy may be at a send to it, and sees `begun` behind that)
+            Assert.True(peer.Pump(_ => asks.IsSet, 40_000), "the proxy never asked");       // (it reads on: the proxy may be at a send to it)
             int before = Quiet(peer);
             Assert.Equal(0, peer.Tls.KeyUpdate(request: true));
             peer.Flush();
@@ -501,6 +505,7 @@ public sealed class HttpsSendTests
             using var origin = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
             origin.Connect(IPAddress.Loopback, server.Port);
             byte[] back = new byte[1 << 16];
+            int passed = 0;
             void Relay(Func<bool> until)
             {
                 while (!until())
@@ -508,6 +513,7 @@ public sealed class HttpsSendTests
                     _ = peer.Pump(p => p.Plain.Count > 0, 2);
                     if (peer.Plain.Count > 0)
                     {
+                        passed += peer.Plain.Count;
                         origin.Send(CollectionsMarshal.AsSpan(peer.Plain));
                         peer.Plain.Clear();
                     }
@@ -519,26 +525,47 @@ public sealed class HttpsSendTests
                 }
             }
 
-            Relay(() => begun.IsSet);
-            Pause.AtLeast(200);                                             // the client sends until its socket is full, and reads what comes
+            int client = OwnSocket.To(((IPEndPoint)peer.Socket.LocalEndPoint!).Port, ((IPEndPoint)peer.Socket.RemoteEndPoint!).Port);
+            OwnSocket.Narrow(client);
+            Relay(() => passed > 500_000);                                  // (its own count: the origin's thread may be late to say that it has as much)
+            Assert.True(SpinWait.SpinUntil(() => OwnSocket.IsFull(client), 20_000), "the client's socket was never full");
             int before = Quiet(peer);
             Assert.Equal(0, peer.Tls.KeyUpdate(request: true));
             peer.Flush();
-            Pause.AtLeast(100);                                             // (its answer lies behind the records that wait)
+            OwnSocket.AwaitRead(peer.Socket);                               // (its answer lies behind the records that wait)
             asks.Set();
             peer.Write(back.AsSpan(0, origin.Receive(back)));
-            Pause.AtLeast(100);
+            OwnSocket.AwaitRead(peer.Socket);
+            Pause.AtLeast(50);                                              // (it has read both, and its answers wait)
+            waits.Set();
+            Assert.True(served.Wait(20_000), "the client's worker served nobody else");
+            OwnSocket.Widen(client);
             Relay(() => peer.Ended);
             outer = Quiet(peer) - before;
-        });
+        }, receiveBuffer: 8_192);
         using var inside = new HttpsClientConfig(["h2"]);
         using var around = new HttpsClientConfig(["http/1.1"]);
         using (var upstream = new TunnelUpstream { Proxies = [proxy.Port], Member = UpstreamAbi.MemberTls | UpstreamAbi.MemberH2c, OriginTls = inside, ProxyTls = around }.Open())
+        using (var beside = new ScriptedUpstream(_ => UpstreamReply.Ok("beside")))
         using (var engine = new H2Engine())
         {
-            H2Call call = engine.Send(upstream.Pointer, "POST", "/", content, borrowed: true);
-            call.Wait(60_000);
-            Assert.Equal((0, 200), (call.Error, call.Status));
+            nint other = Upstream(beside.Port, 0, null);
+            try
+            {
+                H2Call call = engine.Send(upstream.Pointer, "POST", "/", content, borrowed: true);
+                Assert.True(waits.Wait(40_000, TestContext.Current.CancellationToken), "the answers never waited");
+                H2Call meanwhile = engine.Send(other, "GET", "/");
+                meanwhile.Wait(10_000);
+                Assert.Equal((0, 200), (meanwhile.Error, meanwhile.Status));
+                served.Set();
+                call.Wait(60_000);
+                Assert.Equal((0, 200), (call.Error, call.Status));
+            }
+            finally
+            {
+                served.Set();                                               // (a worker that turns in circles for want of room gets some, and can be stopped)
+                Native.UpstreamDestroy(other);
+            }
         }
 
         proxy.Dispose();
@@ -553,11 +580,11 @@ public sealed class HttpsSendTests
     }
 
     /// <summary>
-    /// An origin's PINGs under two layers, while the proxy reads nothing. Their answers are sealed in the origin's layer, but the proxy's has a buffer full of the content's records, and its socket takes none of them. So they wait, and come
-    /// behind those records, every one of them and in the order in which they were asked for.
+    /// An origin's PINGs under two layers, while the proxy reads nothing. The proxy's layer has a buffer full of the content's records, and its socket takes none of them. So the answers wait behind what is left of the content, not sealed yet, and
+    /// come behind those records, every one of them and in the order in which they were asked for.
     /// </summary>
-    /// <remarks>Forty in one write: what answers them is longer than what four whole records leave of the lower layer's buffer (seal.asm's SEAL_ROOM), so that this layer says that it has no room just as its socket has none. No test had made
-    /// that sure, and in one round of CI none did it (52003721999, 2026-12-26).</remarks>
+    /// <remarks>It was made on 2026-12-26 for a lower layer that has no room while its socket has none either, and was believed to come there until its own marks were looked at. As long as records wait no frame is sealed, so that is
+    /// <see cref="AnswersTwoKeyUpdatesUnderTwoLayers"/>'s part.</remarks>
     [Fact]
     public unsafe void AnswersPingsBehindTheRecordsOfTwoLayers()
     {

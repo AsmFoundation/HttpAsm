@@ -361,13 +361,15 @@ public sealed class TunnelAskTests
         }
     }
 
-    /// <summary>Many dials ask at once on several workers, and are answered in the opposite order from one thread: each number brings its answer to
+    /// <summary>Many dials ask at once on several workers, and are answered from eight threads at once, each answer behind hundreds that are for no dial: each number brings its answer to
     /// its own dial, for each CONNECT names the request's own value.</summary>
+    /// <remarks>The threads go from worker to worker together, so their posts meet at one worker's stack time and again, and the later one tries once more (the loop in httpasm_upstream_tunnel_authorize). Until 2026-12-28 one thread gave all
+    /// the answers, the suite took that second try once in a while, and the coverage gate had it by luck, mostly from the sweeps of failing calls.</remarks>
     [Fact]
     public void BringsEveryAnswerToItsOwnDial()
     {
         Platform.RequireLinuxX64();
-        const int dials = 48;
+        const int dials = 48, posters = 8, nobodys = 400;
         using var origin = new EchoOrigin(Spoken.Http1);
         using var proxy = ScriptedProxy.Tunnels(origin.Port);
         using var engine = new H2Engine(workers: 4);
@@ -386,10 +388,41 @@ public sealed class TunnelAskTests
         ulong[] numbers = [.. upstream.Asks.Select(a => a.Tunnel)];
         Assert.Equal(dials, numbers.Distinct().Count());
         Assert.InRange(numbers.Select(n => n & 0xFF_FFFF).Distinct().Count(), 2, 4);
-        foreach (ulong number in numbers.Reverse())
+        ulong[] byWorker = [.. numbers.OrderBy(n => n & 0xFF_FFFF).ThenByDescending(n => n)];     // (the number's low part names the worker; the last that asked is answered first)
+        var refused = new ConcurrentQueue<int>();
+        void Say(ulong number, string value)
         {
-            Assert.Equal(0, TunnelUpstream.Authorize(engine.Server, number, number.ToString(CultureInfo.InvariantCulture)));
+            if (TunnelUpstream.Authorize(engine.Server, number, value) is not 0 and var error)
+            {
+                refused.Enqueue(error);
+            }
         }
+
+        using var together = new Barrier(posters);
+        Thread[] threads = [.. Enumerable.Range(0, posters).Select(p => new Thread(() =>
+        {
+            for (int i = p; i < dials; i += posters)
+            {
+                together.SignalAndWait();                                       // (eight neighbours in the order by worker: most of them at the same one)
+                for (int n = 1; n <= nobodys; n++)
+                {
+                    Say(byWorker[i] + ((ulong)n << 40), "Nobody's");            // (no dial has had that number yet)
+                }
+
+                Say(byWorker[i], byWorker[i].ToString(CultureInfo.InvariantCulture));
+            }
+        }))];
+        foreach (Thread thread in threads)
+        {
+            thread.Start();
+        }
+
+        foreach (Thread thread in threads)
+        {
+            Assert.True(thread.Join(TunnelAbi.Patience), "an answer was never taken");
+        }
+
+        Assert.Empty(refused);
 
         for (int i = 0; i < dials; i++)
         {
