@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.IO.Pipelines;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Text;
 using HttpAsm.AspNetCore.Kestrel;
 using Microsoft.AspNetCore.Builder;
@@ -14,6 +15,7 @@ using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Logging;
 using BadHttpRequestException = Microsoft.AspNetCore.Http.BadHttpRequestException;
 
 namespace HttpAsm.Tests;
@@ -390,6 +392,131 @@ public sealed class AspNetCoreAnswersTests
             Assert.Equal(new string('a', 200), connection.ReadResponse().Text);
         }
         Assert.True(again > 0, "no request had the context that was kept, so this proved nothing");
+    }
+
+    /// <summary>
+    /// A write that is under way as the app ends, in a task that nobody awaited, is in the answer that it was begun for: that one waits for it. The next
+    /// request has the same context, answers with nothing, and nothing is what its client gets. Until 2026-12-28 the answer left without the write, and the
+    /// context was made ready for the next request while the other thread still copied. It counted its octets then: the next answer had their number
+    /// for its length and no buffer, and the process ended.
+    /// </summary>
+    /// <param name="model">The model: "inlined", "ring" (the taker runs it) or "ringpool" (the thread pool does).</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Models))]
+    public async Task AWriteThatIsUnderWayIsInItsOwnAnswer(string model)
+    {
+        Platform.RequireLinuxX64();
+        CancellationToken ct = Ct;              // (the app runs where the test's context is not known)
+        byte[] large = new byte[4 << 20];
+        large.AsSpan().Fill((byte)'s');
+        Task late = Task.CompletedTask;
+        await using var host = await StartAsync(model, app => app.Run(context =>
+        {
+            if (context.Request.Path != "/late")
+                return Task.CompletedTask;
+            Stream body = context.Response.Body;
+            var begun = new ManualResetEventSlim();
+            late = Task.Run(() =>
+            {
+                begun.Set();
+                return body.WriteAsync(large, 0, large.Length);
+            });
+            // (Copying four mebibytes takes some hundred microseconds at the least. The app ends within them.)
+            begun.Wait(ct);
+            Thread.SpinWait(500);
+            return Task.CompletedTask;
+        }));
+        using var connection = new RawConnection(host.Port);
+        int waited = 0;
+        for (int round = 0; round < 30; round++)
+        {
+            connection.Send("GET /late HTTP/1.1\r\nHost: t\r\n\r\n");
+            RawResponse answer = connection.ReadResponse();
+            string outcome = Outcome(() => late);
+            // Whole where it was begun in time, and refused where the app had ended before; never taken and left out.
+            Assert.Equal((200, outcome == "taken" ? large.Length : 0), (answer.Status, answer.Body.Length));
+            waited += outcome == "taken" ? 1 : 0;
+            connection.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+            RawResponse next = connection.ReadResponse();
+            Assert.Equal((200, 0), (next.Status, next.Body.Length));
+        }
+        Assert.True(waited > 0, "no write was begun before its app had ended, so this proved nothing");
+    }
+
+    /// <summary>
+    /// Memory that somebody was given and has not counted yet is nobody else's either as the buffer has to grow: it does not go back to the pool, whose next
+    /// user would share it. And where it is counted afterwards, in the larger buffer, the client gets zeros, never what that one's last user had in it.
+    /// Until 2026-12-28 it was both: the pool gave the same memory to the next who asked, and the answer had the other user's octets.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task MemoryThatIsLentIsNobodyElsesAsTheBufferGrows()
+    {
+        Platform.RequireLinuxX64();
+        bool given = false, again = true;
+        await using var host = await StartAsync("inlined", app => app.Run(context =>
+        {
+            // (The pool gives a thread what it gave back last, so this is the very memory that the buffer will grow into.)
+            byte[] others = ArrayPool<byte>.Shared.Rent(40_000);
+            others.AsSpan().Fill((byte)'P');
+            ArrayPool<byte>.Shared.Return(others);
+            PipeWriter writer = context.Response.BodyWriter;
+            given = MemoryMarshal.TryGetArray(writer.GetMemory(64), out ArraySegment<byte> lent);
+            writer.GetMemory(40_000);
+            byte[] next = ArrayPool<byte>.Shared.Rent(lent.Array!.Length);
+            again = ReferenceEquals(next, lent.Array);
+            ArrayPool<byte>.Shared.Return(next);
+            writer.Advance(64);
+            return Task.CompletedTask;
+        }));
+        using var connection = new RawConnection(host.Port);
+        connection.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+        RawResponse answer = connection.ReadResponse();
+        Assert.True(given, "the memory is no array, so this proved nothing");
+        Assert.False(again, "the pool gave out memory that the app was still given");
+        Assert.Equal(new byte[64], answer.Body);
+    }
+
+    /// <summary>
+    /// A log that cannot be written, on a full disk say, costs nobody an answer: neither the client of the app that failed, who gets the 500, nor the next one. The
+    /// framework's logger throws what a provider throws, and it did so where a request ends: until 2026-12-28 the process ended with it, unless the app had
+    /// failed at once in the inlined model.
+    /// </summary>
+    /// <param name="model">The model: "inlined", "ring" (the taker runs it) or "ringpool" (the thread pool does).</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Models))]
+    public async Task ALogThatFailsCostsNobodyAnAnswer(string model)
+    {
+        Platform.RequireLinuxX64();
+        using var log = new FullDisk();
+        WebApplicationBuilder builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions());
+        builder.Logging.AddProvider(log);
+        Use(builder, model, workers: 1);
+        WebApplication app = builder.Build();
+        app.Run(async context =>
+        {
+            if (context.Request.Path == "/")
+            {
+                await context.Response.WriteAsync("fine");
+                return;
+            }
+            if (context.Request.Path == "/later")
+                await Task.Delay(5);
+            throw new InvalidOperationException("the app's own");
+        });
+        await app.StartAsync(Ct);
+        await using var host = new Host(app, new Uri(app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single()).Port);
+        using var connection = new RawConnection(host.Port);
+        foreach (string path in (string[])["/now", "/later", "/now", "/later"])
+        {
+            int before = log.Refused;
+            connection.Send($"GET {path} HTTP/1.1\r\nHost: t\r\n\r\nGET / HTTP/1.1\r\nHost: t\r\n\r\n");
+            Assert.Equal((path, 500), (path, connection.ReadResponse().Status));
+            Assert.Equal((path, "fine"), (path, connection.ReadResponse().Text));
+            Assert.True(log.Refused > before, "nothing was logged, so this proved nothing");
+        }
     }
 
     /// <summary>An answer has 2 GiB at the most, for it is one buffer: an app that asks for memory beyond that is told, where it had been given
@@ -788,6 +915,53 @@ public sealed class AspNetCoreAnswersTests
         catch (Exception e)
         {
             return e.GetType().Name;
+        }
+    }
+
+    /// <summary>A log that cannot be written once there is an error to write.</summary>
+    private sealed class FullDisk : ILoggerProvider, ILogger
+    {
+        /// <summary>How many errors were not written.</summary>
+        private int _refused;
+
+        /// <summary>How many errors were not written.</summary>
+        public int Refused => Volatile.Read(ref _refused);
+
+        /// <summary>The same log for everybody.</summary>
+        /// <param name="categoryName">Unused.</param>
+        /// <returns>This.</returns>
+        public ILogger CreateLogger(string categoryName) => this;
+
+        /// <summary>Every level is written.</summary>
+        /// <param name="logLevel">Unused.</param>
+        /// <returns>True.</returns>
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        /// <summary>Scopes are not looked at.</summary>
+        /// <typeparam name="TState">What the scope is made of.</typeparam>
+        /// <param name="state">Unused.</param>
+        /// <returns>Null.</returns>
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        /// <summary>Fails to write an error, and lets everything else go.</summary>
+        /// <typeparam name="TState">What the entry is made of.</typeparam>
+        /// <param name="logLevel">Its level.</param>
+        /// <param name="eventId">Unused.</param>
+        /// <param name="state">Unused.</param>
+        /// <param name="exception">Unused.</param>
+        /// <param name="formatter">Unused.</param>
+        /// <exception cref="IOException">It is an error.</exception>
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel < LogLevel.Error)
+                return;
+            Interlocked.Increment(ref _refused);
+            throw new IOException("No space left on device");
+        }
+
+        /// <summary>Nothing to let go of.</summary>
+        public void Dispose()
+        {
         }
     }
 

@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using HttpAsm.AspNetCore.Kestrel;
@@ -244,6 +246,70 @@ public sealed class AspNetCoreHeadersTests
         }
         Assert.InRange(kept, 300, 2000);
         Assert.True(upgrades > 100, $"{upgrades} answers had an Upgrade");
+    }
+
+    /// <summary>
+    /// Headers that another thread changes while the records are made of them, which a task of an app's may do that goes on behind its answer: there are no
+    /// records then, or right ones, within the memory that is theirs, and remembered by the string that they were made of. Until 2026-12-28 the room was
+    /// reckoned by one look at a value, and filled by the next: what had grown between the two was written beyond it, over whatever lies there, and
+    /// where a value had gone a record stood as the memory was, whose pointers the library follows.
+    /// </summary>
+    [Fact]
+    public unsafe void HeadersThatChangeMeanwhileMakeRightRecordsOrNone()
+    {
+        const string Short = "short";
+        string grown = new('g', 5000);
+        string?[] value = [Short];
+        string[] names = ["X-A"];
+        StringValues[] values = [new StringValues(value)];
+        FieldInfo memory = typeof(AnswerFields).GetField("_memory", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var fields = new AnswerFields(addsServer: false);
+        bool over = false;
+        var other = new Thread(() =>
+        {
+            while (!Volatile.Read(ref over))
+            {
+                Volatile.Write(ref value[0], grown);
+                Volatile.Write(ref value[0], null);
+                Volatile.Write(ref value[0], Short);
+            }
+        });
+        other.Start();
+        int refused = 0, made = 0;
+        try
+        {
+            var clock = Stopwatch.StartNew();
+            while ((refused < 200 || made < 200) && clock.ElapsedMilliseconds < 10_000)
+            {
+                fields.Reset();                 // (which leaves one kibibyte: too little for the value that has grown)
+                try
+                {
+                    fields.Write(names, values, multiplexed: false);
+                }
+                catch (InvalidOperationException)
+                {
+                    refused++;
+                    continue;
+                }
+                made++;
+                string? said = null;
+                if (fields.Count != 0)
+                {
+                    HttpAsmField record = fields.Records[0];
+                    byte* end = (byte*)fields.Records + ((byte[])memory.GetValue(fields)!).Length;
+                    Assert.True(record.Value >= fields.Records && record.Value + record.ValueLength <= end, $"{record.ValueLength} octets lie beyond the records' memory");
+                    said = Encoding.Latin1.GetString(record.Value, (int)record.ValueLength);
+                }
+                Assert.True(said is null or Short || said == grown, "a record of neither value");
+                Assert.Equal((said == Short, said == grown), (fields.Are(names, [Short]), fields.Are(names, [grown])));
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref over, true);
+            other.Join();
+        }
+        Assert.True(refused > 0 && made > 0, $"{refused} refused and {made} made, so this proved nothing");
     }
 
     /// <summary>Records are kept for the same strings alone: not for equal ones of their own (whose octets nobody compared), not for

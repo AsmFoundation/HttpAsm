@@ -67,6 +67,9 @@ internal sealed unsafe class AnswerFields
     /// <param name="names">The names.</param>
     /// <param name="values">The values under each. A null is none, as on Kestrel, and has no line.</param>
     /// <param name="multiplexed">Whether the request came over HTTP/2 (or a later version), where Upgrade must not be sent.</param>
+    /// <exception cref="InvalidOperationException">They are not what they were a moment ago, when the room for them was reckoned: another thread changes them, a task
+    /// of the app's that nobody awaited. There are no records then. (Until 2026-12-28 a value that had grown was written beyond that room, over whatever lies
+    /// there; and where a name had gone, a record was left as it was, whose pointers the library follows.)</exception>
     internal void Write(ReadOnlySpan<string> names, ReadOnlySpan<StringValues> values, bool multiplexed)
     {
         int count = 0;
@@ -99,28 +102,31 @@ internal sealed unsafe class AnswerFields
         int size = checked((int)(count * (long)sizeof(HttpAsmField) + octets));
         if (size > _memory.Length)
             _memory = GC.AllocateUninitializedArray<byte>(size, pinned: true);
-        HttpAsmField* record = Records;
-        byte* text = (byte*)(record + count);
+        HttpAsmField* record = Records, last = record + count;
+        byte* text = (byte*)last, end = (byte*)record + size;
         for (int i = 0; i < names.Length; i++)
         {
-            if (IsDropped(names[i], multiplexed))
-                continue;
+            string name = names[i];
+            bool dropped = IsDropped(name, multiplexed);
+            if (single)
+                (_names[i], _values[i]) = (name, null);
             int several = values[i].Count;
             for (int k = 0; k < several; k++)
-                if (values[i][k] is { } value)
-                    text = Put(record++, names[i], Trimmed(value), text);
+            {
+                string? value = values[i][k];
+                if (single)
+                    _values[i] = value;         // (read once: what a record says and what it is remembered by are one string)
+                if (value is not null && !dropped)
+                    text = Put(record++, last, name, Trimmed(value), text, end);
+            }
         }
         if (addsServer)
-            Put(record, "Server", ServerName, text);
+            Put(record++, last, "Server", ServerName, text, end);
+        if (record != last)
+            throw Changed();
         Count = (uint)count;
-        if (!single)
-            return;
-        for (int i = 0; i < names.Length; i++)
-        {
-            _names[i] = names[i];
-            _values[i] = values[i][0];
-        }
-        _made = names.Length;
+        if (single)
+            _made = names.Length;
     }
 
     /// <summary>Lets go of memory that a large head took, and of its strings: a context may rest for long.</summary>
@@ -144,12 +150,17 @@ internal sealed unsafe class AnswerFields
     /// <summary>One record and its octets: the name and the value as Latin-1, for a header's string has one octet in each
     /// char.</summary>
     /// <param name="record">The record.</param>
+    /// <param name="last">Where the records end.</param>
     /// <param name="name">The name.</param>
     /// <param name="value">The value.</param>
     /// <param name="text">Where the octets go.</param>
+    /// <param name="end">Where the room for them ends.</param>
     /// <returns>Where the next ones go.</returns>
-    private static byte* Put(HttpAsmField* record, string name, ReadOnlySpan<char> value, byte* text)
+    /// <exception cref="InvalidOperationException">There is no room for it (<see cref="Changed"/>).</exception>
+    private static byte* Put(HttpAsmField* record, HttpAsmField* last, string name, ReadOnlySpan<char> value, byte* text, byte* end)
     {
+        if (record >= last || name.Length + (long)value.Length > end - text)
+            throw Changed();
         record->Name = text;
         record->NameLength = (uint)Encoding.Latin1.GetBytes(name, new Span<byte>(text, name.Length));
         text += name.Length;
@@ -161,6 +172,10 @@ internal sealed unsafe class AnswerFields
         record->Reserved = 0;
         return text;
     }
+
+    /// <summary>What is wrong where the headers do not fit the room that was reckoned for them.</summary>
+    /// <returns>The error, for <see cref="Write"/> to throw.</returns>
+    private static InvalidOperationException Changed() => new("The response's headers were changed while they were sent.");
 
     /// <summary>Whether an app's own field is left out: the library would refuse the answer for it. The body's length and the connection are its
     /// own to speak of (httpasm_exchange_respond adds Content-Length or chunked, and Connection), and Upgrade is HTTP/1.1's

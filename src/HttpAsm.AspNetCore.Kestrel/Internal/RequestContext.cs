@@ -72,6 +72,10 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     /// <summary>Whether something may be written: from <see cref="Bind"/> until the answer leaves. What an app writes behind that,
     /// from a task that nobody awaited, would stand at the front of the next request's answer.</summary>
     private bool _writable;
+    /// <summary>Held over every change of the answer's buffer and of what is counted of it, and as writing ends (<see cref="Close"/>): a write that another
+    /// thread is in the middle of is over before the answer is read, and none begins behind that. Footgun: never call the app's own code
+    /// under it, an OnStarting callback's say, for that may wait for a thread that writes.</summary>
+    private readonly Lock _writing = new();
     /// <summary>Whether the app said that its answer is whole (<see cref="CompleteAsync"/>): nothing may follow, and what fails
     /// behind it spoils it no more.</summary>
     private bool _completed;
@@ -166,7 +170,7 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         _lane = lane;
         HasStarted = false;                     // (at rest it is one that has: Rest)
         _responseHeaders.IsReadOnly = false;
-        _writable = true;
+        Volatile.Write(ref _writable, true);    // (so that another thread that sees this sees an empty buffer too)
         HttpAsmRequest* request = Native.ExchangeRequest(exchange);
         ReadRequestLine(request);
         _requestHeaders.Load(request);
@@ -277,18 +281,60 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     /// <param name="processing">The app's completed task.</param>
     private void Finish(Task processing)
     {
-        Exception? error = processing.IsCompletedSuccessfully ? null : FailureOf(processing);
-        if (error is null && _failure is null && !HasStarted)
-            TryStart();
-        error ??= _failure ?? TooShort();
-        if (error is not null && !IsWhole())
-            ClearForError(error);
-        MarkStarted();
-        _writable = false;
-        _dispatcher.Answering();
-        Respond();
+        Exception? error = null;
+        bool counted = true;                    // (against the limit on requests: until the answer leaves)
+        try
+        {
+            error = processing.IsCompletedSuccessfully ? null : FailureOf(processing);
+            if (error is null && _failure is null && !HasStarted)
+                TryStart();
+            Close();
+            error ??= _failure ?? TooShort();
+            if (error is not null && !IsWhole())
+                ClearForError(error);
+            MarkStarted();
+            counted = false;
+            _dispatcher.Answering();
+            Respond();
+        }
+        catch (Exception e)
+        {
+            // No answer could be made of what the app left: its headers changed as they were read, which only a task can do that nobody
+            // awaited. Whoever runs this is a worker, a taker or .NET's thread pool, whose unhandled exceptions end the process, and
+            // everybody else's requests with it. Nothing has been sent, for the library's taking the answer is the last thing above.
+            error ??= e;
+            _dispatcher.Logger.LogError(e, "The answer could not be made; its client gets a 500.");
+            Close();
+            if (counted)
+                _dispatcher.Answering();
+            Native.ExchangeRespond(_exchange, 500, null, 0, null, 0);
+        }
         _error = error;
         Complete();
+    }
+
+    /// <summary>
+    /// Ends the app's part in the request: nothing that it still runs, from a task that nobody awaited, writes to the answer or reads the request's
+    /// content from here on. Returns once a write or a read is over that such a task is in the middle of. May be called again.
+    /// </summary>
+    /// <remarks>
+    /// <para>The answer is read behind this, by one thread, and the buffer made ready for the next request. (Until 2026-12-28 nothing waited for a write
+    /// that was under way: it counted its octets once it had copied them, in the next request's answer by then. That one had a length and no
+    /// buffer, and the process ended: within seconds under an app that left such a task behind now and then, a large write in it.)</para>
+    /// <para>The request's content is the worker's memory, and the worker's again as soon as the library has the answer: an app that still reads it then
+    /// gets an ObjectDisposedException, as on Kestrel, and not another request's octets.</para>
+    /// </remarks>
+    private void Close()
+    {
+        lock (_writing)
+        {
+            _writable = false;
+            _given = 0;                         // (memory that was given is counted no more, either)
+        }
+        if (_received is null)
+            _received = RequestBody.Over;       // (for who asks for the first time behind the answer)
+        else
+            _received.End();
     }
 
     /// <summary>What the app failed with, logged: its exception, or the cancellation that it let go.</summary>
@@ -542,15 +588,11 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     /// The library copies everything before it returns. A status or field the library refuses becomes a 500 with nothing
     /// else.
     /// </summary>
-    /// <remarks>The request's body is the worker's again as soon as the library has the answer, so its stream is ended
-    /// first: an app that still reads it then, from a task that nobody awaited, gets an ObjectDisposedException, as on
-    /// Kestrel, and not another request's octets.</remarks>
+    /// <remarks>Behind <see cref="Close"/>, and never before it: the buffer's length is believed here.</remarks>
+    /// <exception cref="InvalidOperationException">The headers changed as they were read (<see cref="AnswerFields.Write"/>); other exceptions are possible
+    /// then too. Nothing was sent.</exception>
     private void Respond()
     {
-        if (_received is null)
-            _received = RequestBody.Over;       // (for who asks for the first time behind the answer)
-        else
-            _received.End();
         _responseHeaders.All(out ReadOnlySpan<string> names, out ReadOnlySpan<StringValues> values);
         if (!_fields.Are(names, values))
             _fields.Write(names, values, _multiplexed);
@@ -576,10 +618,7 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         }
     }
 
-    /// <summary>
-    /// Makes room in the body buffer for <paramref name="sizeHint"/> more octets (doubling, from the
-    /// shared pool).
-    /// </summary>
+    /// <summary>Gives the app memory of the body buffer to write into: room for <paramref name="sizeHint"/> more octets at the least.</summary>
     /// <param name="sizeHint">The least the writer needs; 0 means any.</param>
     /// <returns>The free part of the buffer.</returns>
     /// <exception cref="ObjectDisposedException">The answer has left.</exception>
@@ -587,13 +626,33 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     /// <exception cref="OverflowException">The answer would have more than 2 GiB.</exception>
     internal Memory<byte> BodyMemory(int sizeHint)
     {
-        ThrowUnlessWritable();
+        lock (_writing)
+        {
+            ThrowUnlessWritable();
+            return Room(sizeHint);
+        }
+    }
+
+    /// <summary>
+    /// Makes room in the body buffer for <paramref name="sizeHint"/> more octets (doubling, from the
+    /// shared pool). For who holds <see cref="_writing"/>.
+    /// </summary>
+    /// <param name="sizeHint">The least that is needed; 0 means any.</param>
+    /// <returns>The free part of the buffer, lent (<see cref="_lent"/>).</returns>
+    /// <exception cref="OverflowException">The answer would have more than 2 GiB.</exception>
+    private Memory<byte> Room(int sizeHint)
+    {
         int need = checked(_bodyLength + Math.Max(sizeHint, 1));
         if (need > _body.Length)
         {
             byte[] larger = ArrayPool<byte>.Shared.Rent(Math.Max(need, Math.Max(_body.Length * 2, 4096)));
             _body.AsSpan(0, _bodyLength).CopyTo(larger);
-            if (_body.Length > 0)
+            if (_lent)
+                // Somebody was given the rest of the smaller one and has not counted it yet. They may still write there, so the pool does not
+                // get it, or the next who rents it would find their octets among its own. And they may count it yet, in the larger one, where
+                // only the pool's last user has written so far, for another client maybe: so that is wiped.
+                larger.AsSpan(_bodyLength).Clear();
+            else if (_body.Length > 0)
                 ArrayPool<byte>.Shared.Return(_body);
             _body = larger;
         }
@@ -610,14 +669,17 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     /// started with a status that has no content.</exception>
     internal void BodyAdvance(int count)
     {
-        if ((uint)count > (uint)_given)         // (a negative one is a large one here)
-            throw new ArgumentOutOfRangeException(nameof(count), count, "More than the memory that was given.");
-        ThrowIfTooMany(count);
-        if (HasStarted)
-            ThrowIfWithoutContent();
-        _bodyLength += count;
-        _given -= count;
-        _lent = false;
+        lock (_writing)
+        {
+            if ((uint)count > (uint)_given)     // (a negative one is a large one here; behind the answer nothing is given)
+                throw new ArgumentOutOfRangeException(nameof(count), count, "More than the memory that was given.");
+            ThrowIfTooMany(count);
+            if (HasStarted)
+                ThrowIfWithoutContent();
+            _bodyLength += count;
+            _given -= count;
+            _lent = false;
+        }
     }
 
     /// <summary>
@@ -633,15 +695,19 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         ThrowUnlessWritable();
         if (!HasStarted)
             RunOnStarting();
-        ThrowIfTooMany(octets.Length);
-        MarkStarted();
-        ThrowIfWithoutContent();
-        if (octets.IsEmpty)
-            return;
-        octets.CopyTo(BodyMemory(octets.Length).Span);
-        _bodyLength += octets.Length;
-        _given = 0;
-        _lent = false;
+        lock (_writing)
+        {
+            ThrowUnlessWritable();              // (again: a callback may have completed the answer, or the app have ended meanwhile)
+            ThrowIfTooMany(octets.Length);
+            MarkStarted();
+            ThrowIfWithoutContent();
+            if (octets.IsEmpty)
+                return;
+            octets.CopyTo(Room(octets.Length).Span);
+            _bodyLength += octets.Length;
+            _given = 0;
+            _lent = false;
+        }
     }
 
     /// <summary>Refuses a write that comes too late.</summary>

@@ -99,7 +99,7 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     internal readonly IHttpApplication<TContext> Application;
     /// <summary>The server's settings.</summary>
     internal readonly HttpAsmServerOptions Options;
-    /// <summary>Where errors go (an app's unhandled exception, a refused answer).</summary>
+    /// <summary>Where errors go (an app's unhandled exception, a refused answer). It never throws (<see cref="QuietLogger"/>).</summary>
     internal readonly ILogger Logger;
     /// <summary>The request contexts beyond the one that each lane keeps: for requests that await, and all that .NET's thread
     /// pool runs. Rented per request and returned once answered.</summary>
@@ -136,7 +136,7 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     {
         Application = application;
         Options = options;
-        Logger = logger;
+        Logger = new QuietLogger(logger);
         if (options.ExecutionModel == HttpAsmExecutionModel.Singlethread)
             throw new NotSupportedException("HttpAsmExecutionModel.Singlethread needs the workers to run posted continuations, which libhttpasm.so cannot do yet: choose Inlined or SinglethreadDecoupled.");
         // Enough contexts retained for every request a busy server holds at once; past it the extra

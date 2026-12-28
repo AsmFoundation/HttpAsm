@@ -59,10 +59,10 @@ An application is told both ends of the connection now, addresses and ports, and
 
 ### Security: what an ASP.NET Core application wrote could show the process's memory, or end it (2026-12-28)
 
-An application on `HttpAsm.AspNetCore.Kestrel` that counted more octets than its `BodyWriter` had given it (`Advance`) sent what lay behind that memory, a mebibyte of the process's own in the test. An `OnStarting` callback that wrote to the answer ran itself again until the stack ended, and the process with it. And what a
-task that nobody awaited wrote behind its answer stood at the front of the next request's, which may be any client's. It was so since the server exists (2026-12-05).
+An application on `HttpAsm.AspNetCore.Kestrel` that counted more octets than its `BodyWriter` had given it (`Advance`) sent what lay behind that memory, a mebibyte of the process's own in the test. An `OnStarting` callback that wrote to the answer ran itself again until the stack ended, and the process with it. What a
+task that nobody awaited wrote behind its answer stood at the front of the next request's, which may be any client's. And where such a task was in the middle of a large write as its answer left, the process ended: the next answer had that write's length, and no content to send. It was so since the server exists (2026-12-05).
 
-`Advance` refuses what was not given, as on Kestrel. A callback runs once, and what it writes comes before what the application writes. Behind its answer an application's stream and writer refuse everything until the server uses them for a later request, and memory that it asked for and never counted is not used for another answer. A task that goes on with the `HttpContext` of a request that is over can still write into that later one, which here may be any client's; on Kestrel it is one of the same connection.
+`Advance` refuses what was not given, as on Kestrel. A callback runs once, and what it writes comes before what the application writes. An answer waits for a write that is under way, and has it. Behind its answer an application's stream and writer refuse everything until the server uses them for a later request, and memory that it asked for and never counted is not used for another answer. A task that goes on with the `HttpContext` of a request that is over can still write into that later one, which here may be any client's; on Kestrel it is one of the same connection.
 
 ### Fixed: an ASP.NET Core application's answer is a whole one or an error (2026-12-28)
 
@@ -78,6 +78,7 @@ And these are as on Kestrel now:
 - **The application's own `Date`** is sent.
 - **A callback that another one registers** runs too, `OnStarting`'s and `OnCompleted`'s.
 - **A status below 200** is a 500, as one beyond 599 was: behind it a client had waited for the answer itself.
+- **A log that fails,** on a full disk say, costs nobody an answer. It had ended the process at the first application that failed behind an `await`.
 
 [ASP.NET Core](docs/guide/aspnetcore.md) lists what an application still finds different.
 
