@@ -8,7 +8,7 @@
 # HttpClient handler, a machine for each way through ours (3e); coverage, in the tests' six parts, and the gate that judges their marks
 # together (4); the fuzzers in three thirds (6); the packages (7). No job may take much longer than the others, or the whole run waits for it: until 2026-12-26 those
 # of the suite had two tiers each, and took 44 to 47 minutes where most were done in 25. (GitHub gives 20 machines at once. There are 23 jobs
-# before the gate, and the shortest are over in four minutes; two more, on Windows and on macOS, wait for the packages.)
+# before the gate, and the shortest are over in four minutes; three more, on Windows, on macOS and on ARM, wait for the packages.)
 #
 # What runs:
 #   1. The registry: specs/specs.cs extract --check. The pinned RFC files must match their
@@ -131,8 +131,9 @@
 #   7. tests/packages/run.sh: the four NuGet packages, made, looked into, and used by programs that have nothing
 #      else of HttpAsm: the examples in C and in NASM, each package's page, a client and a server published
 #      in each of .NET's ways, both on Alpine. The files are kept, and a release pushes them. Behind it
-#      tests/packages/elsewhere.sh on Windows and on macOS, where an application is often written that a Linux
-#      server runs: it builds there with the packages, is published for Linux, and says where it runs.
+#      tests/packages/elsewhere.sh on Windows, on macOS and on Linux on ARM, where an application is often
+#      written that a Linux x64 server runs: it builds there with the packages, is published for that
+#      server, and says where it runs.
 # Benchmarks do not run here: they are local only (benchmarks/bench.sh, the owner's choice of
 # 2026-11-26), where a change is measured against the commit before it.
 #
@@ -684,6 +685,7 @@ jobs:
         include:
           - { system: Windows, machine: windows-2025 }
           - { system: macOS, machine: macos-15 }
+          - { system: Linux on ARM, machine: ubuntu-24.04-arm }
     steps:
       - *checkout
       - *dotnet

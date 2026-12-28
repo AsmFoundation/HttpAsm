@@ -602,7 +602,7 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
     /// <exception cref="HttpRequestException">The name did not resolve, or resolved to no IPv4 or IPv6 address.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     /// <remarks>
-    /// (C1) A name is looked up once a minute, not for every request: until 2026-12-16 each one did (Dns.GetHostAddressesAsync), 83 us a request on worker1, 3.4 times SocketsHttpHandler's whole request.
+    /// (C1) A name is looked up once a minute, not for every request: until 2026-12-16 each one did (Dns.GetHostAddressesAsync), 83 us a request on a Xeon E5-2690 v2, 3.4 times SocketsHttpHandler's whole request.
     /// (C5) And no request waits for that whose connections are open: it goes over them, by the address that the name had, and the name is looked up beside it (<see cref="HostResolver.GoOn"/>).
     /// </remarks>
     private async ValueTask<Origin> ResolveAsync(HttpRequestMessage request, Uri uri, ProtocolKind kind, CancellationToken cancellationToken)

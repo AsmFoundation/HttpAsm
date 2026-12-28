@@ -14,7 +14,7 @@ namespace HttpAsm.Net.Http.Internal;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Measured before it (2026-12-16, worker1, small's load of 32 requests in flight): the workers engine resolving
+/// Measured before it (2026-12-16, a Xeon E5-2690 v2, small's load of 32 requests in flight): the workers engine resolving
 /// <c>localhost</c> for every request cost 110 us a request against 27 us for <c>127.0.0.1</c> - the lookup alone 83 us,
 /// 3.4 times SocketsHttpHandler's whole request (32 us, by name or by address). IPv4 is kept first
 /// for a name that has both, as before IPv6 was served (no Happy Eyeballs: one address a name, each family's connections

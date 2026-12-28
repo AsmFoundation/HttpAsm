@@ -30,6 +30,9 @@ curl http://127.0.0.1:8080/
 curl --http2-prior-knowledge http://127.0.0.1:8080/
 ```
 
+Where glibc is older than 2.34 (Ubuntu 20.04, Debian 11, RHEL 8) put `-lpthread` behind `-lhttpasm`: threads are a library of their own
+there. A .NET application needs nothing, for .NET brings it along.
+
 `hello.c` is [a first server](../examples/hello.md), a whole program; [the examples](../examples/index.md) have more. For NASM there is
 `httpasm/include/httpasm.inc`, and an [AsmSdk](https://asmfoundation.github.io/AsmSdk/) project takes the package as a C# project does,
 with a `PackageReference`.

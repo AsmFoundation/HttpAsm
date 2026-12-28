@@ -307,7 +307,7 @@ internal sealed class BodyHold(StreamedBody body)
 /// nothing is read between reads, so a reader that waits leaves the server's sending waiting in TCP and holds no
 /// queue. A read smaller than <see cref="WorkersEngine.AheadSize"/> lends the engine's pinned buffer of that size
 /// instead and is answered from it, as are the reads after it until it is drained - one round trip through the worker
-/// per 256 KiB (worker1: 1.2x less CPU than SocketsHttpHandler on a streamed answer); a larger read lends its own. (C5) Of a body whose
+/// per 256 KiB (a Xeon E5-2690 v2: 1.2x less CPU than SocketsHttpHandler on a streamed answer); a larger read lends its own. (C5) Of a body whose
 /// length nobody knows less is asked for until more comes (<see cref="Next"/>): it may stand open for hours with a read that waits.
 /// HttpClient's own buffering (GetByteArrayAsync and GetStringAsync call the stream's CopyToAsync, a buffered GetAsync
 /// the content's SerializeToStreamAsync) takes the rest in fill reads (HTTPASM_UPSTREAM_READ_FILL): one buffer of the

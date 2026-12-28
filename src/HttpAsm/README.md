@@ -49,6 +49,8 @@ cc hello.c -I $httpasm/include -L $httpasm/runtimes/linux-x64/native -lhttpasm \
     -Wl,-rpath,$httpasm/runtimes/linux-x64/native -o hello
 ```
 
+Where glibc is older than 2.34 (Ubuntu 20.04, Debian 11, RHEL 8), put `-lpthread` behind `-lhttpasm`.
+
 ## From assembly
 
 An [AsmSdk](https://asmfoundation.github.io/AsmSdk/) project references the package as a C# project does. `%include "httpasm.inc"`

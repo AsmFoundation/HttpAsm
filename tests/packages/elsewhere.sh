@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # =============================================================================
-# elsewhere.sh FOLDER - the packages where the library does not run: on Windows and on macOS.
+# elsewhere.sh FOLDER - the packages where the library does not run: on Windows, on macOS and on Linux on ARM.
 #
-# Many who write an application for a Linux server do it on one of these. So an application with the packages has to build here without a warning, has to be published
+# Many who write an application for a Linux x64 server do it on one of these. So an application with the packages has to build here without a warning, has to be published
 # for linux-x64 from here with the package's own library, and, started here, has to say where it runs, by the PlatformNotSupportedException that the pages promise.
 # That needs a look on the machine itself. .NET binds some native calls while it compiles the method that makes them, so a check of the platform that stood in
 # HttpAsmServer.StartAsync beside such a call came too late: until 2026-12-28 an application on Windows heard of a missing DLL.
 #
 # Usage: tests/packages/elsewhere.sh FOLDER     (where tests/packages/run.sh pack put them; only the four .nupkg are read)
-# Needs the .NET 10 SDK, bash (Git's on Windows; macOS' own, which is 3.2) and unzip.
+# Needs the .NET 10 SDK and bash (Git's on Windows; macOS' own, which is 3.2).
 # Exit status: 0; 1 with a FAIL line for each check that failed; 2 for a wrong call, or on Linux x64, where tests/packages/run.sh uses them.
 # =============================================================================
 set -uo pipefail
@@ -50,10 +50,10 @@ application() {
   grep -q "Include=\"$3\" Version=\"$version\"" "$1.csproj" || { grep PackageReference "$1.csproj" >&2; return 1; }
   cp "$4" Program.cs && quietly "$work/$1.build" dotnet build -c Release -v q -warnaserror -p:NuGetAudit=false
 }
-# for_linux NAME: the project published for Linux from here has the package's library beside it.
+# for_linux NAME: the project published for Linux from here has the package's library beside it: the one that NuGet unpacked into the cache.
 for_linux() {
   if quietly "$work/$1.publish" dotnet publish "$work/$1" -c Release -v q -warnaserror -p:NuGetAudit=false -r linux-x64 --no-self-contained -o "$work/$1-linux" \
-      && unzip -p "$folder/HttpAsm.$version.nupkg" runtimes/linux-x64/native/libhttpasm.so | cmp - "$work/$1-linux/libhttpasm.so"; then
+      && cmp "$NUGET_PACKAGES/httpasm/$version/runtimes/linux-x64/native/libhttpasm.so" "$work/$1-linux/libhttpasm.so"; then
     pass "$1: published for linux-x64, with the package's library"
   else
     fail "$1: publish for linux-x64"

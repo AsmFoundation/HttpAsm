@@ -1,5 +1,12 @@
 # Troubleshooting
 
+## Building and starting a program
+
+| Symptom | Cause | What to do |
+|---|---|---|
+| "undefined reference to `pthread_create'" in `libhttpasm.so` as a C program is linked; "undefined symbol: pthread_rwlock_init" as one starts | a glibc older than 2.34 (Ubuntu 20.04, Debian 11, RHEL 8), where threads are a library of their own | `-lpthread` behind `-lhttpasm`. A .NET application has it from .NET |
+| "error while loading shared libraries: libhttpasm.so" | the linker was told where the library lies, and the program was not | `-Wl,-rpath,` with its folder, or `LD_LIBRARY_PATH` |
+
 ## The server
 
 | Symptom | Cause | What to do |

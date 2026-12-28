@@ -19,12 +19,12 @@ namespace HttpAsm.Net.Http.Internal;
 /// <para>
 /// A large write - <see cref="DirectSize"/> or more, nothing partial ahead of it - is not copied: its own memory is lent
 /// as one piece, pinned, and the write completes only when that piece came back, as a socket's write completes once the
-/// kernel took its octets (worker1, 2026-12-18, runs c2e and c2f: for a 1 MiB StreamContent over a MemoryStream, written
+/// kernel took its octets (a Xeon E5-2690 v2, 2026-12-18, runs c2e and c2f: for a 1 MiB StreamContent over a MemoryStream, written
 /// in one write, SocketsHttpHandler's CPU over ours was 0.68-0.79 while it was copied, 0.95 lent). A write that completes
 /// the declared length goes as the last piece itself.
 /// </para>
 /// <para>
-/// The post is lazy (worker1, 2026-12-18: a 1 KiB body streamed cost about a quarter more than the same body lent
+/// The post is lazy (a Xeon E5-2690 v2, 2026-12-18: a 1 KiB body streamed cost about a quarter more than the same body lent
 /// whole - the post and the piece two hand-offs to the worker, where the whole body's is one): the request is posted
 /// as an upload (httpasm_upstream_post_upload) only when the body must stream - its first piece full, or a flush,
 /// (C5) with octets or before the first one - and a content that ends inside its first piece goes as one post with that piece lent whole
@@ -75,7 +75,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     : Stream
 {
     /// <summary>
-    /// A piece's size: the most octets one hand-off to the worker carries - 1 MiB, measured (worker1, 2026-12-18;
+    /// A piece's size: the most octets one hand-off to the worker carries - 1 MiB, measured (a Xeon E5-2690 v2, 2026-12-18;
     /// SocketsHttpHandler's CPU over ours, above 1 ours the cheaper): a 1 MiB chunked body written in 80 KiB writes was
     /// 1.03 in 256 KiB pieces and 1.20 in 1 MiB ones (run c2e: 4.5 and 1.2 thread switches a request), 0.62 in 64 KiB
     /// ones (run c2d).
@@ -85,7 +85,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// <summary>
     /// An upload's pieces start this small, and grow into <see cref="PieceSize"/> ones only when a write would fill or
     /// pass one (<see cref="Grow"/>; from then on the upload takes large pieces at once): a small body holds 64 KiB,
-    /// not 1 MiB, while it is on its way - worker1's run c2g (2026-12-18) had 32 small uploads at once each hold a
+    /// not 1 MiB, while it is on its way - run c2g (2026-12-18) had 32 small uploads at once each hold a
     /// 1 MiB piece, and the pool churned. A body that ends inside its piece is still posted whole, grown or not.
     /// (C5) They are small again behind one that left with no more in it than this (<see cref="Lend"/>).
     /// </summary>

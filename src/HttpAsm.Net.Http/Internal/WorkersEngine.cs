@@ -164,7 +164,7 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// <summary>
     /// (C2's uploads) How many large pieces the engine keeps: four uploads' windows, 16 MiB - the bound C1 gave a
     /// connection's kept input. Only bodies past a small piece take large ones (an upload's pieces start small:
-    /// <see cref="UploadBody.FirstPieceSize"/>), so small uploads never churn them - worker1's run c2g (2026-12-18)
+    /// <see cref="UploadBody.FirstPieceSize"/>), so small uploads never churn them - run c2g (2026-12-18)
     /// kept 16 large pieces with every upload starting in one, and 32 small uploads at once allocated 364 KiB a
     /// request (SocketsHttpHandler's CPU over ours 1.06, against 1.29 with 64 kept). More than four large uploads at
     /// once allocate their pieces (pinned, never zeroed) and let the collector take them after.
@@ -518,7 +518,7 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// as it writes itself: the content's own serialization writes into an <see cref="UploadBody"/>, which posts the
     /// request when it must stream - its first piece full, or a flush (httpasm_upstream_post_upload: framed by the
     /// content's length, or chunked) - or, when the content ends inside its first piece, as one post with that piece
-    /// lent whole (worker1, 2026-12-18: a small body streamed cost a quarter more than the same body lent whole); the
+    /// lent whole (a Xeon E5-2690 v2, 2026-12-18: a small body streamed cost a quarter more than the same body lent whole); the
     /// answer is awaited meanwhile. A content that fails, or breaks its declared length, ends the request - in its
     /// worker once posted, here before - and is the request's failure.
     /// </summary>
