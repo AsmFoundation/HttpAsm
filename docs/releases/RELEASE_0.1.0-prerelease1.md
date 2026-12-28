@@ -13,13 +13,13 @@ Console.WriteLine(await client.GetStringAsync("https://example.com/"));
 
 ### 🧭 Overview
 - **4 new NuGet packages:**
-  - **[HttpAsm.Net.Http](https://www.nuget.org/packages/HttpAsm.Net.Http/0.1.0-prerelease1)** - an `HttpClient` handler for HTTP/1.1, HTTP/2 and HTTP/3. It follows redirects, keeps cookies, answers who asks for credentials, goes through proxies and decodes compressed answers, and gRPC's client runs over it.
+  - **[HttpAsm.Net.Http](https://www.nuget.org/packages/HttpAsm.Net.Http/0.1.0-prerelease1)** - an `HttpClient` handler for HTTP/1.1, HTTP/2 and HTTP/3. It follows redirects, keeps cookies, authenticates (Basic, Digest, NTLM, Negotiate), goes through HTTP and SOCKS proxies and decompresses answers, and gRPC's .NET client runs over it.
   - **[HttpAsm.Extensions.Http](https://www.nuget.org/packages/HttpAsm.Extensions.Http/0.1.0-prerelease1)** - the same under `IHttpClientFactory`: `UseHttpAsm()` on a named or typed client.
   - **[HttpAsm.AspNetCore.Kestrel](https://www.nuget.org/packages/HttpAsm.AspNetCore.Kestrel/0.1.0-prerelease1)** - an ASP.NET Core server in Kestrel's place. A first phase to try out: HTTP/1.1 and HTTP/2 in the clear on one IPv4 endpoint, no HTTPS yet.
-  - **[HttpAsm](https://www.nuget.org/packages/HttpAsm/0.1.0-prerelease1)** - the library that the three stand on: `libhttpasm.so`, the C header and the NASM include, with servers and clients for all three versions.
+  - **[HttpAsm](https://www.nuget.org/packages/HttpAsm/0.1.0-prerelease1)** - the library under all three: `libhttpasm.so`, the C header and the NASM include, with servers and clients for all three versions.
 - **Less processor time for the same requests**, on one core ([every run](https://asmfoundation.github.io/HttpAsm/benchmarks/)):
-  - `HttpClient` - .NET 10's handler takes **2.8x to 3.2x** as much over HTTP/3 and **1.4x to 1.8x** over HTTP/1.1. HTTP/2 is level. One request at a time costs up to 1.4x more with ours, except over HTTP/3.
-  - ASP.NET Core - Kestrel takes **1.5x** as much over HTTP/1.1 and **1.4x** over HTTP/2.
+  - `HttpClient` - for small requests, 32 at a time, .NET 10's handler takes **2.8x to 3.2x** as much over HTTP/3, **1.4x to 1.8x** over HTTP/1.1 and the same over HTTP/2. One request at a time costs up to 1.4x more with ours, except over HTTP/3.
+  - ASP.NET Core - for a small answer Kestrel takes **1.5x** as much over HTTP/1.1 and **1.4x** over HTTP/2.
   - HTTP/3 servers - nginx takes **3.9x** as much for a small answer, h2o **2.9x**, ngtcp2 **1.9x**. For answers of 1 MiB nginx is level.
 - **Held to other people's tests** - all 146 of h2spec, about 1,080 of BoringSSL's TLS tests, the QUIC interop runner in both roles, 3,606 of the 4,313 tests that .NET's own handler passes, 441 of grpc-dotnet's 449. Each of the others has [its reason in writing](https://asmfoundation.github.io/HttpAsm/proof/dotnet-tests.html).
 - **Every MUST, SHOULD and MAY of 103 documents is a row of [a registry](https://asmfoundation.github.io/HttpAsm/proof/registry.html)** - 5,678 rows: 3,288 proven by a test that names them, 2,282 deferred with a reason, 108 open (HTTP caching).
@@ -31,21 +31,21 @@ Console.WriteLine(await client.GetStringAsync("https://example.com/"));
 
 ### 📦 New NuGet Packages
 
-Four packages of one version: each asks for the others at exactly its own. An application that has them builds on any system and runs on Linux x64, with glibc or with musl (Alpine), published in any of .NET's ways: with .NET on the machine, self-contained, in a single file, trimmed, or compiled ahead of time.
+The four share one version, and each takes the ones it needs at exactly that version. An application that uses them builds on any system and runs on Linux x64, with glibc or musl (Alpine). Publish it in any of .NET's ways: framework-dependent, self-contained, single-file, trimmed or native AOT.
 
-- **HttpAsm.Net.Http** - `HttpAsmHandler`, whose connections, HTTP, QUIC and TLS are assembly.
-  - Versions - a request's `Version` and `VersionPolicy` choose, as with .NET's handler. Where HTTP/3 is allowed, the first request already tries QUIC beside TCP, and waits for no `Alt-Svc`.
-  - For the application - redirects, cookies, Basic, Digest, NTLM and Negotiate, answers in gzip, deflate, Brotli and Zstandard, trailers; grpc-dotnet's client over HTTP/2 and HTTP/3.
-  - On the way - HTTP, HTTPS and SOCKS proxies; the machine's proxy settings hold.
+- **HttpAsm.Net.Http** - `HttpAsmHandler`, whose connections, HTTP, QUIC and TLS are all assembly.
+  - Versions - a request's `Version` and `VersionPolicy` choose, as with .NET's handler. Where HTTP/3 is allowed, the first request already tries QUIC beside TCP, without waiting for an `Alt-Svc`.
+  - Above the wire - redirects, cookies, Basic, Digest, NTLM and Negotiate, answers in gzip, deflate, Brotli and Zstandard, trailers; grpc-dotnet's client over HTTP/2 and HTTP/3.
+  - Proxies - HTTP, HTTPS and SOCKS; the machine's own proxy settings apply.
   - Settings - `HttpAsmClientOptions` has the handler's own. `SocketsHttpHandlerOptions` has .NET's names and defaults, so an application's settings copy line for line.
   - Elsewhere - `HttpAsmHandler.IsSupported` is false on Windows, on macOS and on ARM64, so an application can keep .NET's handler there.
-- **HttpAsm.Extensions.Http** - `UseHttpAsm()`, `UseHttpAsm(options => ...)` and `UseHttpAsm((options, services) => ...)` on a client's builder. One handler serves the client for its life: the factory's rotation is off.
-- **HttpAsm.AspNetCore.Kestrel** - `builder.WebHost.UseHttpAsm()`, and the application runs on HttpAsm's workers.
-  - Where the application's code runs - by default the workers never call .NET (`SinglethreadDecoupled`); `OffloadToThreadPool` runs each request on the thread pool, as Kestrel does; `Inlined` runs it on the worker until its first `await`.
+- **HttpAsm.Extensions.Http** - `UseHttpAsm()`, `UseHttpAsm(options => ...)` and `UseHttpAsm((options, services) => ...)` on a client's builder. One handler serves the client for its whole life: the factory's handler rotation is turned off.
+- **HttpAsm.AspNetCore.Kestrel** - `builder.WebHost.UseHttpAsm()`, and HttpAsm's workers own the connections, the parsing and the framing.
+  - Where the application's code runs - by default the workers never call .NET, and one .NET thread for each worker takes its requests (`SinglethreadDecoupled`); `OffloadToThreadPool` runs each request on the thread pool, as Kestrel does; `Inlined` runs it on the worker until its first `await`.
   - Under load - past `Admission.MaxRequestsInFlight` a request is refused before .NET sees it: 503 with `Retry-After`, or `REFUSED_STREAM` over HTTP/2.
 - **HttpAsm** - one C ABI for servers and clients.
   - `libhttpasm.so` (3.3 MB) - runs on any x86-64 processor, and picks the fastest form of each routine as it loads (SSE4.2, AVX2, AVX-512, AES-NI, VAES, the SHA extensions).
-  - `httpasm.h` and `httpasm.inc` - [every function](https://asmfoundation.github.io/HttpAsm/reference/) for C, C++ and NASM. An [AsmSdk](https://asmfoundation.github.io/AsmSdk/) project takes the package as a C# project does.
+  - `httpasm.h` and `httpasm.inc` - [every function](https://asmfoundation.github.io/HttpAsm/reference/) for C, C++ and NASM. An [AsmSdk](https://asmfoundation.github.io/AsmSdk/) project references the package just as a C# project does.
 
 ### 🌐 What It Speaks
 
@@ -110,9 +110,9 @@ An idle connection holds 0.4 KiB of the server's memory over HTTP/1.1, 5.9 over 
 
 ### 🚧 Not There Yet
 
-- **Systems** - Linux x64 alone. Elsewhere an application builds, and gets a `PlatformNotSupportedException` once it runs.
-- **The client** - client certificates, a certificate callback, a choice of TLS versions; `ConnectCallback` and so Unix sockets; WebSockets; metrics and traces; a server's second address when its first is dead. [The whole list](https://asmfoundation.github.io/HttpAsm/guide/httpclient-moving.html#what-is-not-there-yet), beside what the two handlers do differently.
-- **The ASP.NET Core server** - HTTPS and HTTP/3, a second endpoint, IPv6; bodies that stream (a request's is read whole, 1 MiB at most by default, and an answer leaves once the application is done); trailers and so gRPC services; WebSockets; `RequestAborted`. [What an application finds](https://asmfoundation.github.io/HttpAsm/guide/aspnetcore.html#what-an-app-finds).
+- **Systems** - only Linux x64 so far. Elsewhere an application builds, and gets a `PlatformNotSupportedException` when it runs.
+- **The client** - client certificates, a certificate callback, a choice of TLS versions; `ConnectCallback`, and with it Unix sockets; WebSockets; metrics and traces; trying a server's next address when its first one is dead. [The whole list](https://asmfoundation.github.io/HttpAsm/guide/httpclient-moving.html#what-is-not-there-yet), beside what the two handlers do differently.
+- **The ASP.NET Core server** - HTTPS and HTTP/3, a second endpoint, IPv6; bodies that stream (a request's is read whole, 1 MiB at most by default, and an answer leaves once the application is done); trailers, and with them gRPC services; WebSockets; `RequestAborted`. [What an application finds](https://asmfoundation.github.io/HttpAsm/guide/aspnetcore.html#what-an-app-finds).
 - **Footgun of the server** - a task that goes on behind its answer must leave its `HttpContext` alone: the server uses it again for a later request, which here may be another client's.
 - **HTTP caching**, and an ABI to rely on: `httpasm_abi_version()` is 0 until the first stable release.
 
