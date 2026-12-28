@@ -200,7 +200,7 @@ export HTTPCLIENT_BENCH_CONNECTIONS="$connections"
 keep=(taskset -c "$client_cpu")
 kept="taskset"
 if [ "$h3" = on ]; then
-  if [ "$(id -u)" = 0 ] && systemd-run --scope -q ${SLICE:+--slice="$SLICE"} -p AllowedCPUs="$client_cpu" -- true 2> /dev/null; then
+  if [ "$(id -u)" = 0 ] && [ "$(systemd-run --scope -q ${SLICE:+--slice="$SLICE"} -p AllowedCPUs="$client_cpu" -- nproc 2> /dev/null)" = "$(taskset -c "$client_cpu" nproc)" ]; then
     keep=(systemd-run --scope -q ${SLICE:+--slice="$SLICE"} -p AllowedCPUs="$client_cpu" --)
     kept="a cgroup's CPU set, which holds msquic's threads too"
   else

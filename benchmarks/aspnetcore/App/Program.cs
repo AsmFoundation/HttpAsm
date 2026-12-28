@@ -19,6 +19,10 @@
 //          its worker's taker running each request (ring, the default) or the thread pool
 //          (ringpool: OffloadToThreadPool). P0 measured more hand-offs and deleted them (README.md).
 //          Runs until SIGTERM.
+//        aspnetcore-bench kestrel-h3 <port> <certificate.pem> <key.pem>
+//          Kestrel over HTTP/3 alone on 127.0.0.1:<port>, for benchmarks/h3.sh's pair with the
+//          library's own server (Http3Server.cs): GET /bytes/N, no app of the two below. Needs
+//          libmsquic.so.2. Runs until SIGTERM.
 //
 // The apps:
 //   minimal  minimal APIs with routing: GET / -> "Hello, World!", GET /json -> {"message":...},
@@ -33,11 +37,14 @@ using Microsoft.AspNetCore.Server.Kestrel.Core;
 using HttpAsm.AspNetCore.Kestrel;
 using HttpAsm.Benchmarks.AspNetCore;
 
+if (args.Length == 4 && args[0] == "kestrel-h3" && int.TryParse(args[1], out int h3Port))
+    return await Http3Server.RunAsync(h3Port, args[2], args[3]);
 if (args.Length < 2 || args[0] is not ("kestrel" or "alone" or "httpasm") || args[1] is not ("minimal" or "raw"))
 {
     Console.Error.WriteLine("usage: aspnetcore-bench kestrel <minimal|raw> <h1 port> <h2c port> [tuned|inlined]");
     Console.Error.WriteLine("       aspnetcore-bench alone <minimal|raw> <path> <seconds>");
     Console.Error.WriteLine("       aspnetcore-bench httpasm <minimal|raw> <port> <inlined|decoupled> [ring|ringpool]");
+    Console.Error.WriteLine("       aspnetcore-bench kestrel-h3 <port> <certificate.pem> <key.pem>");
     return 2;
 }
 string server = args[0], appKind = args[1];
