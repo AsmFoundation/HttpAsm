@@ -4,6 +4,42 @@ HttpAsm's ASP.NET Core server against Kestrel, on one core, the same minimal app
 the CPU per request; the comparison is paired - the median of the round-by-round ratios, Kestrel's CPU over HttpAsm's.
 Above 1, HttpAsm's server is the cheaper. Two machines have run it: compare within one table, never across them.
 
+## A Xeon E5-2690 v2, 2026-12-28
+
+Linux 6.12 in a virtual machine, ASP.NET Core 10.0.16, HttpAsm 9ab490e6, five interleaved rounds of 3 s:
+
+| Scenario | Kestrel | rings, the taker (`SinglethreadDecoupled`, the default) | rings, the thread pool (`OffloadToThreadPool`) | `Inlined` |
+|---|---:|---:|---:|---:|
+| HTTP/1.1 | 30.6 µs | 14.6 µs, **1.85x** | 16.4 µs, 1.61x | 24.3 µs, 1.24x |
+| HTTP/1.1, a JSON answer | 29.5 µs | 14.6 µs, **1.98x** | 17.7 µs, 1.69x | 26.8 µs, 1.11x |
+| HTTP/2 | 6.41 µs | 2.44 µs, **2.64x** | 3.48 µs, 1.89x | 2.92 µs, 2.28x |
+| HTTP/1.1, pipelined | 4.56 µs | 2.29 µs, **1.92x** | 3.36 µs, 1.26x | 2.90 µs, 1.54x |
+
+The same app on the server as it was before that day's work (55acc847f) and on this one, measured side by side: CPU µs a request, before → after, and the median of the paired ratios:
+
+| Scenario | rings, the taker | rings, the thread pool | `Inlined` | requests/s with the taker, before → after |
+|---|---:|---:|---:|---:|
+| HTTP/1.1 | 19.6 → 14.6, **1.25x** | 19.9 → 16.4, 1.13x | 27.6 → 24.3, 1.20x | 50,885 → 68,759 |
+| HTTP/1.1, a JSON answer | 18.5 → 14.6, **1.27x** | 19.6 → 17.7, 1.16x | 27.8 → 26.8, 1.04x | 53,401 → 67,609 |
+| HTTP/2 | 5.23 → 2.44, **1.89x** | 4.29 → 3.48, 1.26x | 4.37 → 2.92, 1.60x | 193,752 → 415,976 |
+| HTTP/1.1, pipelined | 15.9 → 2.29, **7.03x** | 18.2 → 3.36, 5.43x | 4.47 → 2.90, 1.58x | 64,053 → 445,802 |
+
+Three things made that:
+
+- **What the server makes for a request, it makes when the app asks for it,** and keeps it where the next one needs the same: a header's string, the target's path, the field records of an answer like the last one. That had been the larger part of a request
+  over HTTP/2: 2.8 µs, where the library took 1.1 and the app by itself half a µs.
+- **Requests that a client pipelines go to the app together,** as far as HTTP lets a server work on them side by side ([Pipelining](../architecture/http/http1.md#the-connection)). One at a time each had been a trip between two threads, and pipelining the rings' weak side.
+- **A short answer lies in the memory that its request has left** ([Answering later](../architecture/engine/workers.md#answering-later)). A block that one thread allocates and another frees had cost a ninth of a request.
+
+On four processors, with a worker on each (four rounds):
+
+| Scenario | Kestrel | rings, the taker | rings, the thread pool | `Inlined` | requests/s, Kestrel | with the taker |
+|---|---:|---:|---:|---:|---:|---:|
+| HTTP/1.1 | 27.4 µs | 15.1 µs, **1.86x** | 19.9 µs, 1.39x | 20.1 µs, 1.37x | 140,521 | 261,349 |
+| HTTP/1.1, a JSON answer | 31.3 µs | 16.1 µs, **1.89x** | 19.6 µs, 1.59x | 23.3 µs, 1.34x | 119,876 | 243,590 |
+| HTTP/2 | 7.33 µs | 2.81 µs, **2.63x** | 4.67 µs, 1.60x | 2.85 µs, 2.58x | 551,578 | 1,432,320 |
+| HTTP/1.1, pipelined | 4.25 µs | 2.42 µs, **1.77x** | 4.36 µs, 0.97x | 2.84 µs, 1.50x | 951,944 | 1,686,428 |
+
 ## A Xeon E5-2690 v2, 2026-12-27
 
 Linux 6.12 in a virtual machine, ASP.NET Core 10.0.16, HttpAsm 2e11609d, five interleaved rounds of 4 s:
@@ -33,9 +69,9 @@ On four processors, with a worker on each, the same holds (four rounds):
 | rings, the taker | 12.04 | 4.82 | **2.49x** | 333,175 → 791,298 | 1.42x |
 | rings, the thread pool | 13.30 | 5.55 | **2.35x** | 291,247 → 696,076 | 1.24x |
 
-Over HTTP/1.1 one request at a time is under way on a connection, so there is nothing to put together: 0.96x to 1.06x in all its
-scenarios, on one processor and on four. That is also why pipelining was the rings' weak side in this run: each request of a pipeline waited for the answer to the one before it, and
-each answer is a trip between two threads. Since 2026-12-28 those that may run side by side are handed over together, which no recorded run has yet.
+Over HTTP/1.1 one request at a time was under way on a connection, so there was nothing to put together: 0.96x to 1.06x in all its
+scenarios, on one processor and on four. That was also why pipelining was the rings' weak side: each request of a pipeline waited for the answer to the one before it, and
+each answer was a trip between two threads. Since the next day it no longer is (above).
 
 ## An i9-13900K, 2026-12-05
 
@@ -71,4 +107,4 @@ Two .NET hand-offs measured beside them - each request queued to the thread pool
 is small: over HTTP/2 and pipelined, the hand-off to the taker (3.6 and 6.0 µs above the best possible) was more than
 Kestrel's whole cost per request. The rings were kept as the default for what they guarantee - the workers never call .NET, so a garbage
 collection or a blocked thread holds up nothing of the network side - with `Inlined` beside them (see
-[ASP.NET Core](../guide/aspnetcore.md)). Over HTTP/2 they win since 2026-12-27 (above).
+[ASP.NET Core](../guide/aspnetcore.md)). Over HTTP/2 they win since 2026-12-27, and pipelined since 2026-12-28 (above).

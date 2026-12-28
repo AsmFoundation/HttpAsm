@@ -10060,8 +10060,8 @@ wins"; built on the branch `wins`, beside M5's client):
 - *What is left,* by what it would give:
   - **an answer that is lent, not copied:** a client that reads slowly keeps its answer in the worker's memory, all 16 MiB of 16. With a call that takes the body until a `done()` says that it is over, that is nothing, and large answers cost a fifth less. It
     is a new function of the C ABI, so the owner's to decide;
-  - **pipelined HTTP/1.1 through the rings** (0.25 times Kestrel here): one request of a connection is under way at a time, so each answer is a round trip between two threads and a send. It takes several exchanges a connection, answered in order;
-  - **the completions' memory:** the taker allocates each and the worker frees it, which on four processors meets in the allocator's lock (0.15 futex calls a request, 10% of the cycles in the C library);
+  - *(done in the fourth part)* pipelined HTTP/1.1 through the rings (0.25 times Kestrel here): one request of a connection is under way at a time, so each answer is a round trip between two threads and a send;
+  - *(done in the fourth part)* the completions' memory: the taker allocates each and the worker frees it, which on four processors meets in the allocator's lock (0.15 futex calls a request, 10% of the cycles in the C library);
   - the idle connections of the clients, over TLS above all, keep what a server's no longer do.
 
 **The pass, its second half: what a connection over HTTP/3 holds** (2026-12-28; built on the branch `wins-quic`: 62b3eff71, 68a80176f, 3242127fa):
@@ -10101,6 +10101,74 @@ wins"; built on the branch `wins`, beside M5's client):
 - *What is left:* 48.9 KiB. Ten of the 48 pages of its own block are written: six for the connection, its keys and the tables that every packet reads, and one each for the first streams, their segments, the packets' frames and the session tickets that it sent, which grow each from a place of its
   own. Tables that grew towards each other would share pages, and 8 KiB would go. Nine KiB more lie beside that block, for HTTP/3's own state: its QPACK decoder is given room for 14 KiB at once, whether or not the client's encoder ever has a dynamic table.
 
+**The pass, its third part: what lies between the library and an ASP.NET Core app** (2026-12-28; built on the branch `wins-layer`: a32272baf):
+- *What was asked.* Over HTTP/2, on one processor, the library took 1.13 µs for a request and the app by itself 0.48. Together, with `Inlined`, they took 4.2. What lay between them was `HttpAsm.AspNetCore.Kestrel`'s own: 42% of all cycles, more than the assembly (27%) or the
+  kernel (20%). P0 had written it to find the cheapest way of handing requests over, and nobody had looked at it by itself since.
+- *What a request needs is made once it is asked for, and kept where the next one needs the same.* Every header line had become two strings in a dictionary as soon as anybody asked for one name, and ASP.NET Core's own middleware asks for Host each time. Now the lines' octets are copied, and a value becomes a string when
+  its name is asked for (`RequestHeaders`). Whatever needs more than names looked up gets the framework's own dictionary of all lines, so its rules hold. The answer's headers are a short list, searched by reference first (`ResponseHeaders`); their records are the last answer's where names and values are the very same
+  strings, as an app's constants are (`AnswerFields`). Host, path and query are the last request's strings where they are the same octets. And a thread keeps the context that its last request left, with counts of its own (`Lane`), where one count for all of them had been a cache line that every processor wrote.
+- *Figures* (`benchmarks/results/2026-12-28-0907-aspnetcore.md`, and `-0921-` for four processors): µs of CPU for a request on one processor, before and after:
+
+  | | `Inlined` | the rings (the default) | the rings and the thread pool | Kestrel |
+  |---|---:|---:|---:|---:|
+  | HTTP/2 | 4.21 and 2.63 | 4.41 and 2.66 | 4.46 and 3.24 | 5.86 |
+  | HTTP/1.1 | 25.0 and 19.0 | 17.0 and 15.9 | 18.8 and 18.7 | 25.6 |
+  | HTTP/1.1, a JSON answer | 28.2 and 23.6 | 18.9 and 17.0 | 20.4 and 18.7 | 27.9 |
+  | HTTP/1.1, pipelined | 4.55 and 2.60 | 16.6 and 14.5 | 17.3 and 15.8 | 3.96 |
+
+- *Six differences from Kestrel, all on `main` since P0* (2026-12-05), each shown by itself on the old layer and gone on this one:
+  - The request's content was a stream over the worker's memory that could seek. So `EnableBuffering`, whose job is to keep a copy, saw no need for one, and an app that read its content again behind the answer, an audit log's say, read what lay there by then. Four requests all found the fourth one's; since the pass's first part, which lends
+    that memory to whoever needs it next, it may be another client's. `RequestBody` reads once and forwards, as Kestrel's does, and ends as the answer leaves.
+  - A task that nobody awaited went on reading that memory: 800,000 octets of others' content in the test, and the end of the process where a large content's memory had been freed. It gets an `ObjectDisposedException` now, and the answer waits for a copy that is under way.
+  - Headers that nobody had asked for before the answer were read from there behind it, with the same result. An app with ASP.NET Core's usual middleware was safe by accident: that asks for Host.
+  - A line that a client sent empty was not there: the framework's `Append` takes an empty value for none.
+  - The `OnStarting` callbacks of an app that failed ran for its bare 500 and put their headers into it; and the status could still be set once the answer had started.
+  - A target that is a whole URI names the host, whatever the Host line says (RFC 9112 3.2.2). The library does so, and the app was shown the line. Two servers in a row that disagree on the host are how a request gets past the first one's rules.
+- *Proof.* `AspNetCoreSideBySideTests` runs one app on Kestrel and on this server's three models, sends the same octets to both (700 requests over HTTP/1.1, 480 over HTTP/2, eight at a time), and compares all that the app saw, answered and found behind its answer. The app bends most of what a server hands out, so what one request leaves over shows
+  in the next one. `AspNetCoreHeadersTests` holds the collections to the framework's own with random operations. 83 mutants, all caught. The first round let seven pass, and each was the test's fault: an app's `AsyncLocal` values were put back by its own async method; no request of 700 had a target that contradicted its Host though some 14 should have, for
+  the first numbers of `Random` hang together for seeds that follow each other; no request had headers that nobody had asked for, since the host's middleware asked; and four cases that nobody had sent.
+
+**The pass, its fourth part: an answer that another thread gives** (2026-12-28; built on the branch `wins-layer`: 347670d7c):
+- *What was asked.* With the rings, the default model of ASP.NET Core, a request over HTTP/1.1 still took four system calls, and each one of a pipeline a trip to the taker's thread and back with a send of its own: the pass's one loss, at a quarter of Kestrel's speed. And the allocator had 11% of an HTTP/2 request's cycles there, with 3% more in the
+  kernel for a heap that grew and shrank; over a pipeline 6 and 14. One thread takes each answer's block and another gives it back, which is the slow way at both ends.
+- *What may be worked on side by side is handed over together* (`struc ahead`, `ha_ahead_answered`). A server may process requests that a client pipelines in parallel if all have safe methods, and has to answer in their order (RFC 9112 9.3.2). So behind the request that is handed over, those that came whole, with a safe method, without a content and on a
+  connection that goes on are parsed into a buffer that the worker lends, 32 at the most, each with an exchange of its own, and published with it. Their answers may come in any order. One that is early waits in its request's place, and the connection's leave in one send. What ends the group - a POST, half a head, one to refuse - is
+  the connection's next message once these are answered, and is looked at then by the code that always did. Where an answer finds no memory the connection ends in its place, and what the program says to the requests behind it goes nowhere. A handler's connections are as they were, for the library cannot know beforehand that it will defer.
+- *Reading is held back once something comes* (`C_HELD`). While a request was with the program its connection's read interest was taken back, and set again behind the answer: two of the four calls. Nearly every client sends nothing meanwhile. The interest stays now, and goes when something does come, which stays in the socket as before.
+- *An answer has room beside its request* (`exchange.room`). A request's memory is the exchange's own until it is answered, so what the request leaves of it can hold the answer, and nobody has to be asked for it: over HTTP/1.1 what the records leave of their 4 KiB, for one of a pipeline its share of the buffer, over HTTP/2 what the stream and the head
+  leave of a block of 2 KiB. What does not fit has a block of its own, as before (`completion.lent` tells them apart). The first build only made each HTTP/2 stream's block larger, and gained nothing: the C library's cache for a thread keeps seven blocks of a size, and 32 streams come and go at a time. The worker keeps the streams' blocks now, as it
+  keeps its buffers, and the request's head lies in them too, where it fits.
+- *The Date is the worker's* where that stands for this second (`ha_date_now`): another thread reads it between two looks at the second, and the worker says there that it is writing. Some 400 cycles an answer.
+- *Figures* (`benchmarks/results/2026-12-28-1327-server.md`, `2026-12-28-1814-aspnetcore.md` and `2026-12-28-1410-` for four processors). In C, where another thread gives every answer (`ringserve`), cycles of both threads for a small answer, before the whole pass and now:
+
+  | | before | now | | requests a second, now over before |
+  |---|---:|---:|---:|---:|
+  | HTTP/1.1, one at a time | 54,339 | 41,688 | 0.77 | 1.19 |
+  | HTTP/1.1, 16 pipelined | 45,960 | 4,908 | 0.11 | 10.30 |
+  | HTTP/2, 32 streams | 31,033 | 5,784 | 0.19 | 6.07 |
+  | HTTP/2, one at a time | 57,146 | 53,343 | 0.93 | 1.04 |
+
+  Behind ASP.NET Core, µs of CPU for a request on one processor, before the third part and now:
+
+  | | `Inlined` | the rings (the default) | the rings and the thread pool | Kestrel | Kestrel over the default |
+  |---|---:|---:|---:|---:|---:|
+  | HTTP/2 | 4.37 and 2.92 | 5.23 and 2.44 | 4.29 and 3.48 | 6.41 | 2.64 |
+  | HTTP/1.1 | 27.6 and 24.3 | 19.6 and 14.6 | 19.9 and 16.4 | 30.6 | 1.85 |
+  | HTTP/1.1, a JSON answer | 27.8 and 26.8 | 18.5 and 14.6 | 19.6 and 17.7 | 29.5 | 1.98 |
+  | HTTP/1.1, pipelined | 4.47 and 2.90 | 15.9 and 2.29 | 18.2 and 3.36 | 4.56 | 1.92 |
+
+  Where the handler answers at once, nothing of this is used, and small answers cost 0.95 to 1.00 of what they did before the pass.
+- *Nearly found on the way:* what a client sends behind a failed TLS record, or behind an answer without memory, is thrown away for two seconds. The old server read it into the connection's input, from its start, where the request of a deferred exchange may lie still, and by the code that looked like a fault two weeks old: a target that
+  changes under a program which has looked at it. The first test for it passed on the old library, and the second one too. While a request was out the old server asked for the client's end alone, and behind its own shutdown that comes as `EPOLLHUP`, which closes a connection unread. So it was none. With the reads
+  that go on now it would be one, so the kernel throws those octets away itself (`MSG_TRUNC`).
+- *Proof.* `PipelineTests`: what goes together and what does not, each limit, the answers in every order, a stop and a reset in the middle, 0-RTT. `AnswerRoomTests`: answers and heads of every length around the end of their room, and what lies beside it looked at afterwards. `tests/native/dates.c` makes an answer stand before each of its instructions while
+  the worker writes the next second's Date, and the worker before each of its own while an answer takes it. `buffers.c` counts what short answers ask of the allocator: nothing. `faults.c` refuses each allocation of a pipeline's life in turn. 87 mutants: 76 caught at once, 9 by tests written or sharpened for them, 2 that change nothing anybody could see. The nine had shown three gaps. Nobody saw whether a connection that ended while its requests were out still read what its client sent on; left in
+  the socket, that makes a reset of the close, which takes along what the client has not read yet. An echo handed the library copies of its request's records, so that an answer written over the records themselves was no harm. And no HTTP/2 request with a content or trailers was under the tracker of the library's blocks.
+  The coverage gate's list is six lines shorter: three branches that nothing could reach are gone or taken now, and three failures of memory while a server with rings is made are tested. Beside 24 busy loops 1,896 runs of the changed tests did not fail. Inside gVisor 229 of the 234 tests around this code pass, and the five others fail
+  there on the code before it too.
+- *Measured and not built:* a room of 1 KiB in a block of malloc's for each stream (above).
+- *What is left:* requests behind one that a handler defers still wait for it. They need the handler's word beforehand that it may be called again for the same connection, which would be a new option. Over HTTP/3 an answer has its block of malloc's still, one of many things that a request costs there.
+
 **The pass, its fifth part: what a client gets of an ASP.NET Core app's answer** (2026-12-28; built on the branch `wins-layer`, with the tests named below):
 - *What was asked.* The guide was to list what an app finds different from Kestrel, and each sentence of it was tried on both servers before it was written. A HEAD for a static file said that it had 0 octets. So an app was made that has a path for every way to end an answer, asked with GET and with HEAD over both versions on both
   servers, and later one for every kind of header and status. Whatever stood in one server's column and not in the other's had to have a reason.
@@ -10119,11 +10187,29 @@ wins"; built on the branch `wins`, beside M5's client):
   before the app runs, and become an `IPAddress` when the app asks. The server's end is the listener's address, and null for 0.0.0.0, for the connection's own would take a getsockname for each one accepted. The id is the client's address and port, since the library numbers no connections (`AspNetCoreConnectionTests`, each test on Kestrel as well).
 - *What the library had to learn.* An answer to a HEAD whose length nobody knows: `HTTPASM_LENGTH_UNKNOWN`, for HEAD alone, since any other answer's client needs the length to find its end. The reverse proxy needed it too, which had passed on a 0 of its own making. And the tests for it ended the process over HTTP/3: a body that is not sent
   is never read, says `httpasm.h`, and so may be NULL, but `ha_h3_post` copied it for an answer of another thread's. The other versions had the rule in one macro; HTTP/3 was written later and beside it.
+- *What it costs.* Some 740 instructions more of the 9,700 that a request takes over HTTP/2 in the default model, and as many over HTTP/1.1, against the server before it (4498d855c); the lock of "The first packages" is in them. In cycles the rings show nothing that can be told from chance: 0.97 to 1.01 over HTTP/2 and HTTP/1.1, pipelined, and for a JSON answer, 24 pairs of turns each, where one build beside itself gave 0.94 to 0.99.
+  `Inlined`, which has the least of its own, pays 1.14 to 1.16 over HTTP/2: by a profile 230 of 8,300 cycles for the lock, 100 for the look at the header that the app sets, and the rest in many places.
 - *Proof.* `AspNetCoreAnswersTests` has a table: 48 ways, by GET and HEAD, with what Kestrel gives over either version and what this server does, and holds both servers to it, so what it says of Kestrel stays true or fails. On the old layer every one of its tests fails, two by ending the process. `BodilessAnswerTests`: the library's half, over three
-  versions, inside the handler and from another thread.
+  versions, inside the handler and from another thread. 172 mutants, 158 of the server's C# and 14 of the assembly: 170 caught, after a first round of 56 had let 3 pass, whose tests were sharpened; 2 change nothing that anybody could see.
 - *Why nothing had shown it.* `AspNetCoreSideBySideTests` compares all that an app sees and answers, thousands of times on both servers, and leaves four fields out, for both write them for themselves. Content-Length is one of them. And its app failed only before it had begun, set headers that are in order, and awaited everything. What a comparison leaves out is the list
   of what nobody looks at.
 - *What is left:* an app's `Connection: close`, which needs a word in the C ABI that an answer is its connection's last. Trailers, upgrades and the reason phrase are P1's and P2's.
+
+**Requests beside Kestrel: what an app is told that is not plain ASCII** (2026-12-28; built on the branch `wins-requests`):
+- *What was asked.* `RequestTarget` had said since P0 that a test beside Kestrel would hold its rules to Kestrel's before anybody relied on them, and there was none. So both servers got 467 requests that no client sends every day (116 targets and 45 hosts over HTTP/1.1 and HTTP/2, 65 field lines, 42 whole requests and the like), and one app said what it saw.
+- *What was wrong,* all of it since P0, 33 of the 467:
+  - A header's value was read as Latin-1, one letter for each octet, with the reason that nothing is lost so. An app that is told `ZoÃ«` for `Zoë` has lost the name. It is UTF-8 now, and a request with a value that is none gets 400, both as on Kestrel (`RequestHeaders.Load`: all lines in one pass, which stops at "all of it is ASCII" for nearly every request).
+  - One escape that is no UTF-8 had the whole path read as Latin-1, right ones beside it too. Such escapes stay as they were written now, each by itself (`RequestTarget.DecodePath`).
+  - `%00` gave the app a path with a zero in it. It gets 400.
+  The library lets these through, and it should: to HTTP they are octets. So the layer refuses them, where it binds the request and before any app runs (`Dispatcher.RespondMalformed`), and the connection goes on, where Kestrel ends it.
+- *What stays different,* 150 of the 467. 63 both servers refuse, with other words, or the stream in place of the connection. 59 HttpAsm alone refuses, each by a rule that `h1/request.asm` and `semantics/request.asm` give a reason for: characters in a target that RFC 3986 has no place for, broken escapes, control characters in a value, lines that end in LF alone, spaces around a value
+  over HTTP/2, `Transfer-Encoding` beside `Content-Length`, an `Expect` that nobody can meet. 24 Kestrel alone refuses, and the RFCs allow them: a host with sub-delims, escapes or an empty port, the same `Content-Length` twice, HTTP/1.2. Four are told in other words: Kestrel writes `Connection` anew, and drops a port 80 that the target names.
+- *What it costs.* Some 30 to 120 instructions more of the 10,300 that a request takes over HTTP/2 in the default model, for the look at its octets. In cycles 1.02 to 1.03 over HTTP/2 and 0.99 over HTTP/1.1, where one build beside itself gave 0.96 to 0.97 and 1.00: 24 pairs of turns, and 24 more with the two servers' processors changed over.
+- *Proof.* `AspNetCoreRequestsTests`, on Kestrel and on the three models: values with letters of every length by their names, out of a dictionary and several under one name, over both versions; twelve kinds of octets that are no text, a letter whose halves stand in two values, seven paths with a zero, of all of which no app hears and behind which the connection goes on; the place of a refused request where one may be
+  under way at a time; and 6,000 random paths of 38 pieces, whose path, query and raw target are Kestrel's. `AspNetCoreSideBySideTests` sends such a header and such a path among its others. On the layer before, each of these tests fails on every model. 32 mutants: 30 caught, one of them by a case that was missing (a target that names the server alone, with a query), and 2 that change nothing that anybody could see.
+- *For the owner: the characters that browsers send.* The URL standard's own algorithm, which browsers follow, leaves `|`, `{`, `}`, `^`, `` ` ``, `\` and a bare `%` in a query as a script wrote them, and `|` and a bare `%` in a path. `fetch("/search?tags=a|b")` gets 400 here, as RFC 9112 3.2 would have it (SHOULD). Kestrel answers all of them, nginx 1.26.3 all but the bare `%` in a path. Tomcat went our way, and has let them through on
+  request since 2017 (`relaxedPathChars`, `relaxedQueryChars`), for "many user agents including all the major browsers" send them, as its documentation puts it. To take them is one more class of octets in the scan, for HTTP/1.1, HTTP/2 and HTTP/3; what is refused then is what two servers could read in two ways: control characters, spaces, `#`, octets beyond ASCII. The
+  guide and the troubleshooting page say what is refused today.
 
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built
@@ -10233,7 +10319,8 @@ Kestrel's MaxRequestBodySize is 30,000,000), and answers with one whole response
   400 there. Escapes that are no UTF-8, `%FF`, `%C0%AF`, a surrogate's, are Latin-1 characters here and
   stay escapes there. `%zz`, `%4` and a `%` at the end are the library's 400 here, by RFC 3986 2.1, and
   pass there. A header's value is Latin-1 here, and UTF-8 there, where anything else is a 400. The guide
-  says so.)
+  says so. Mended the same day, all but `%zz`, `%4` and the `%` at the end, which are the library's: see
+  "Requests beside Kestrel", behind the pass over the server.)
 - **P2, streaming:** request bodies as they arrive and answers in parts, with back-pressure
   (MaxRequestBufferSize, MaxResponseBufferSize) and 100-continue on the first read; answer trailers
   (gRPC); SendFileAsync; RequestAborted and close events; HTTP/2 resets both ways; per-request body

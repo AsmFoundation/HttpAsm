@@ -361,7 +361,7 @@ public sealed class AspNetCoreSideBySideTests
     /// <param name="told">Takes what it says.</param>
     private static void Ask(AppRequest request, StringBuilder told) =>
         told.Append($"{request.Host.Value} {request.ContentType} {request.ContentLength} {request.Headers.Accept.Count} {Said(request.Headers["x-a"])} {Said(request.Headers.UserAgent)} ")
-            .Append($"{Said(request.Headers["X-Empty"])} {request.Headers.ContainsKey("X-Test")} {request.Headers.TryGetValue("Cookie", out StringValues cookies)} {Said(cookies)}\n");
+            .Append($"{Said(request.Headers["X-Empty"])} {Said(request.Headers["X-Name"])} {request.Headers.ContainsKey("X-Test")} {request.Headers.TryGetValue("Cookie", out StringValues cookies)} {Said(cookies)}\n");
 
     /// <summary>Goes through all of a request's headers.</summary>
     /// <param name="request">The request.</param>
@@ -412,7 +412,7 @@ public sealed class AspNetCoreSideBySideTests
 
     /// <summary>Targets, some of them often: what one request leaves over of its own is used by the next that has the same.</summary>
     private static readonly string[] s_targets =
-        ["/", "/", "/", "/plain", "/plain", "/plain/path", "/a%20b", "/a%2Fb", "/x/./y/../z", "/caf%C3%A9", "/plain?x=1", "/?q=%20&r", "/?token=secret", "/" + new string('l', 400)];
+        ["/", "/", "/", "/plain", "/plain", "/plain/path", "/a%20b", "/a%2Fb", "/x/./y/../z", "/caf%C3%A9", "/caf%E9/%C3%A9", "/plain?x=1", "/?q=%20&r", "/?token=secret", "/" + new string('l', 400)];
 
     /// <summary>The names of the fields that the app sets.</summary>
     private static readonly string[] s_answers = ["X-One", "x-one", "X-Two", "Cache-Control", "ETag", "Vary", "X-Three"];
@@ -426,6 +426,7 @@ public sealed class AspNetCoreSideBySideTests
         [
             ("Accept", "text/html"), ("accept", "*/*"), ("X-A", "a"), ("X-A", "b"), ("x-a", ""), ("X-Empty", ""), ("Cookie", "a=b"), ("User-Agent", "test/1"),
             ("X-Test", new string('t', 300)), ("Authorization", "Basic dGVzdA=="), ("X-B", "a, b"),
+            ("X-Name", "Zo\u00c3\u00ab \u00e6\u009d\u00b1"),          // (two letters beyond ASCII, in UTF-8: a Latin-1 letter for each octet, as the clients send them)
         ];
         return [.. lines.Where(_ => random.Next(3) == 0)];
     }

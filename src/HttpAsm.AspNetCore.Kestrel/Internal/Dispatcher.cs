@@ -3,6 +3,7 @@ using System.Net;
 using System.Runtime.CompilerServices;
 using HttpAsm.AspNetCore.Kestrel.Interop;
 using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.ObjectPool;
 
@@ -268,8 +269,9 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
             return;
         }
         RequestContext<TContext> context = Rent(lane);
-        context.Bind(exchange, lane);
-        if (runHere)
+        if (!context.Bind(exchange, lane))
+            RespondMalformed(exchange, context, lane);
+        else if (runHere)
             context.RunInlined();
         else
             ThreadPool.UnsafeQueueUserWorkItem(context, preferLocal: false);
@@ -286,8 +288,10 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
             return;
         }
         RequestContext<TContext> context = Rent(lane);
-        context.Bind(exchange, lane);
-        context.RunInlined();
+        if (context.Bind(exchange, lane))
+            context.RunInlined();
+        else
+            RespondMalformed(exchange, context, lane);
     }
 
     /// <summary>A context for a request: the one that the thread's last request left, or one of the pool's.</summary>
@@ -313,6 +317,21 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     /// connection waits until its idle deadline).</remarks>
     internal void RespondRefusal(nint exchange) =>
         Native.ExchangeRefuse(exchange, (ushort)RefusalStatus, RefusalRetryAfterSeconds);
+
+    /// <summary>
+    /// Answers 400 to a request that the library let through and that no app may get (<see cref="RequestContext{TContext}.Bind"/>), and ends it. Its connection
+    /// goes on, where Kestrel closes it: the request's end is as clear as any other's.
+    /// </summary>
+    /// <param name="exchange">The exchange, unanswered: inside the handler or deferred.</param>
+    /// <param name="context">The context that was to have it; the next request's behind this.</param>
+    /// <param name="lane">The calling thread's lane, which has counted the request in.</param>
+    private void RespondMalformed(nint exchange, RequestContext<TContext> context, Lane lane)
+    {
+        Logger.LogDebug("A request was refused with 400, for its path has a zero in it or a header is no UTF-8.");
+        Answering();
+        Native.ExchangeRespond(exchange, StatusCodes.Status400BadRequest, null, 0, null, 0);
+        Release(context, lane);
+    }
 
     /// <summary>Counts a request in, against the limit where there is one.</summary>
     /// <param name="lane">The calling thread's lane.</param>

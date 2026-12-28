@@ -41,19 +41,18 @@ replaces the Kestrel that `WebApplication`'s builder registers. The package brin
 **`OffloadToThreadPool`** makes `SinglethreadDecoupled` run every request on the thread pool, as Kestrel does - for an
 app that blocks before its first `await`: a blocked request then holds a pool thread, and the pool grows.
 
-Measured on one core of a Xeon E5-2690 v2 (2026-12-27), Kestrel's CPU per request against each model's - above 1, HttpAsm's server is
+Measured on one core of a Xeon E5-2690 v2 (2026-12-28), Kestrel's CPU per request against each model's - above 1, HttpAsm's server is
 the cheaper; below 1, Kestrel is:
 
 | Scenario | `SinglethreadDecoupled` | with `OffloadToThreadPool` | `Inlined` |
 |---|---:|---:|---:|
-| HTTP/1.1 | 1.52× | 1.34× | 1.03× |
-| HTTP/1.1, a JSON answer | 1.57× | 1.45× | 1.01× |
-| HTTP/2 | 1.40× | 1.56× | 1.44× |
-| HTTP/1.1, pipelined | 0.25× | 0.25× | 0.93× |
+| HTTP/1.1 | 1.85× | 1.61× | 1.24× |
+| HTTP/1.1, a JSON answer | 1.98× | 1.69× | 1.11× |
+| HTTP/2 | 2.64× | 1.89× | 2.28× |
+| HTTP/1.1, pipelined | 1.92× | 1.26× | 1.54× |
 
-So the default model wins, on HTTP/1.1 and on HTTP/2. The last row is from before 2026-12-28: each request of a pipeline waited for the answer to the one before it
-then, and those that may run side by side reach the app together since. How much it wins depends on the machine: on an i9-13900K HTTP/1.1 costs
-3.07 times less than on Kestrel (2026-12-05). See [The ASP.NET Core server](../benchmarks/aspnetcore.md).
+So each model costs less than Kestrel in all of them. How much less depends on the machine: on an i9-13900K HTTP/1.1 cost
+3.07 times less than on Kestrel in the default model (2026-12-05). See [The ASP.NET Core server](../benchmarks/aspnetcore.md).
 
 ## What an app finds
 
@@ -67,11 +66,13 @@ and what the app found behind its answer, over HTTP/1.1 and HTTP/2. These things
 - **`RequestAborted` never fires** yet, and `HttpContext.Abort` does nothing.
 - **Requests that an HTTP/1.1 client pipelines overlap** in the decoupled model, up to 32 of them, as long as all have a method that only reads (GET, HEAD, OPTIONS, TRACE) and none has a
   content; Kestrel runs them one after the other. Their answers leave in the requests' order either way.
+- **A target with a character that no URI may hold gets 400,** and the app never hears of it: `|`, `{`, `}`, `^`, `` ` ``, `\`, `"`, `<` or `>` as they are, and a `%` without two hexadecimal digits behind it. Kestrel lets them through, and browsers send some of them as a script wrote
+  them: `fetch("/search?tags=a|b")` is answered there and refused here. Encode what you put into a URL (`encodeURIComponent`, `Uri.EscapeDataString`), as the standard has it.
 - **Header names have the letters that the client sent** (`user-agent`), where Kestrel writes the names that it knows its own way (`User-Agent`). Asking for one goes without case on both.
-- **A request header's value has a character for each octet** (Latin-1). Kestrel reads it as UTF-8, and answers 400 where it is none. For a client that sends letters beyond ASCII in UTF-8,
-  `Encoding.UTF8.GetString(Encoding.Latin1.GetBytes(value))` has the text.
-- **Escapes in a path:** those that are UTF-8 are decoded, and `%2F` stays, as on Kestrel. Where a path's octets are no UTF-8 (`%FF`), each is a character of its own here; Kestrel leaves those escapes as the client wrote them. `%00` is a character of
-  the path here, and 400 on Kestrel. An escape that is none (`%zz`, a `%` at the end) is a 400 here (RFC 3986 2.1), and stays as it is on Kestrel.
+- **A request header's value has a character for each octet** (Latin-1) in 0.1.0-prerelease1. Kestrel reads it as UTF-8, and answers 400 where it is none. The next version does as Kestrel (not released yet). Until then, for a client that sends letters beyond ASCII in
+  UTF-8, `Encoding.UTF8.GetString(Encoding.Latin1.GetBytes(value))` has the text; take that line out with the next version, for it spoils a text that is right.
+- **Escapes in a path:** those that are UTF-8 are decoded, and `%2F` stays, as on Kestrel. Where a path's octets are no UTF-8 (`%FF`), each is a character of its own in 0.1.0-prerelease1; Kestrel leaves those escapes as the client wrote them. `%00` is a character of
+  the path there, and 400 on Kestrel. The next version does as Kestrel in both (not released yet).
 - **Where a target is a whole URI, the host is that URI's,** whatever the Host line says (RFC 9112 3.2.2). Kestrel answers 400 where the two differ, unless its `AllowHostHeaderOverride` is set.
 - **The connection is the server's.** What an app says of it is left out: `Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`, `TE`. So `Connection: close` closes nothing yet.
 - **A status below 200 or beyond 599** is sent as 500: there is no such answer (RFC 9110 15).

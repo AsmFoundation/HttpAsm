@@ -44,15 +44,15 @@ no buffer. Its worker does, and lends it one for as long as something is in it:
 | Over HTTP/3, the memory of the handshake: its keys, TLS's, and what the Initial and Handshake packets need | a client's first datagram | the client's last handshake packet was read, and no 0-RTT packet of its can come any more. A connection whose client gave a certificate keeps it |
 
 **What an idle connection costs** is its record and, over HTTP/2, some hundred octets more. Resident memory of the server, one worker, 5,000 connections that
-had one answer each (2026-12-27; the kernel's socket buffers are not the process's and not in it):
+had one answer each (2026-12-28; the kernel's socket buffers are not the process's and not in it):
 
 | A connection over | before | now | at the most, while they came |
 |---|---:|---:|---:|
-| HTTP/1.1 | 12.7 KiB | **0.4 KiB** | 0.4 KiB |
-| HTTP/2 | 25.8 KiB | **1.6 KiB** | 3.1 KiB |
+| HTTP/1.1 | 12.7 KiB | **0.5 KiB** | 0.5 KiB |
+| HTTP/2 | 25.8 KiB | **1.6 KiB** | 3.3 KiB |
 | HTTP/1.1 and TLS 1.3 | 35.2 KiB | **4.8 KiB** | 4.8 KiB |
-| HTTP/2 and TLS 1.3 | 48.5 KiB | **5.9 KiB** | 7.4 KiB |
-| HTTP/3 (of 1,000; 2026-12-28) | 197.0 KiB | **48.9 KiB** | 48.9 KiB |
+| HTTP/2 and TLS 1.3 | 48.5 KiB | **5.8 KiB** | 6.9 KiB |
+| HTTP/3 (of 1,000) | 197.0 KiB | **48.9 KiB** | 48.9 KiB |
 
 **A QUIC connection has memory of its own besides,** in one block: what the kernel does for TCP it does for itself, so it has records of the packets in flight, its streams, and room for
 octets that come out of order. How much that is at the most follows from the configuration, 180 KiB with the usual limits. But it is written only as it is used, and a page that was never written is no memory yet: a

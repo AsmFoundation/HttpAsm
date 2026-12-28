@@ -10,6 +10,12 @@ is recorded in docs/DESIGN.md, its decision log first.
 
 ## [Unreleased]
 
+### Fixed: an ASP.NET Core application reads headers and paths as it does on Kestrel (2026-12-28)
+
+- **A header's value is UTF-8.** Each of its octets was a letter of its own before, so that a name with an accent, as a proxy sends it that has logged somebody in, arrived as `ZoÃ«` for `Zoë`. A request with a value that is no UTF-8 gets 400, as on Kestrel, and never reaches the application.
+- **One bad escape no longer spoils a path.** Escapes that are no UTF-8 stay as the client wrote them (`/caf%E9`), and the rest of the path reads as it should. Before, all of a path with such a one was read as Latin-1.
+- **`%00` in a path gets 400.** The application got a zero there, and what stands behind a zero a file system does not see.
+
 ### Changed: a release has notes of its own, and the packages lead to them (2026-12-28)
 
 A version's page at GitHub is written for it: `docs/releases/RELEASE_<version>.md`, with the commands that install its packages behind it. 0.1.0-prerelease1's was cut out of this file at first, and has notes of its own since that evening. The release notes that nuget.org shows of a package lead to that page, and no longer to this file: nuget.org keeps a package as it is, and the
@@ -112,6 +118,17 @@ under way. The headers are a copy of the application's own.
 - **A client that waits for its answer** costs a worker two system calls and not four, and a short answer lies in the memory that its request has left, which takes neither an allocation nor a lock.
 - **Between the library and an ASP.NET Core application** what a request needs is made once it is asked for, and kept for the next one that needs the same: its headers' strings, its target's, the records of its answer's fields.
 
+  So on one core ASP.NET Core costs less than on Kestrel in every model, pipelined requests included. (On four it does too, but for pipelined requests with `OffloadToThreadPool`: 0.97.) On a Xeon E5-2690 v2, the CPU time for a request of a minimal API, and how many times as much it was a day before:
+
+  | | `SinglethreadDecoupled` | with `OffloadToThreadPool` | `Inlined` | Kestrel |
+  |---|---:|---:|---:|---:|
+  | HTTP/1.1 | 14.6 µs (1.25) | 16.4 µs (1.13) | 24.3 µs (1.20) | 30.6 µs |
+  | HTTP/1.1, a JSON answer | 14.6 µs (1.27) | 17.7 µs (1.16) | 26.8 µs (1.04) | 29.5 µs |
+  | HTTP/2, 32 requests in flight a connection | 2.44 µs (1.89) | 3.48 µs (1.26) | 2.92 µs (1.60) | 6.41 µs |
+  | HTTP/1.1, 16 pipelined | 2.29 µs (7.03) | 3.36 µs (5.43) | 2.90 µs (1.58) | 4.56 µs |
+
+  One core answers 415,976 requests a second over HTTP/2 in the default model (Kestrel: 159,159), four 1,432,320 (551,578). A C program that answers from another thread serves 10.30 times as many pipelined requests as it did.
+
 ### Security: a server could send the rest of an HTTPS answer unencrypted as it closed the connection (2026-12-27)
 
 A server that ends an HTTP/2 connection says GOAWAY first, and sends with it what waits in the connection's output. Over TLS that output is plaintext which waits to be encrypted, and it left as it was. A client that was still reading an answer when a stop's grace of five seconds ended, or its
@@ -135,10 +152,10 @@ server's resident memory for each:
 
 | | before | now |
 |---|---:|---:|
-| HTTP/1.1 | 12.7 KiB | 0.4 KiB |
+| HTTP/1.1 | 12.7 KiB | 0.5 KiB |
 | HTTP/2 | 25.8 KiB | 1.6 KiB |
 | HTTP/1.1 and TLS 1.3 | 35.2 KiB | 4.8 KiB |
-| HTTP/2 and TLS 1.3 | 48.5 KiB | 5.9 KiB |
+| HTTP/2 and TLS 1.3 | 48.5 KiB | 5.8 KiB |
 | HTTP/3 (of 1,000) | 197.0 KiB | 48.9 KiB |
 
 - **A connection that once carried a large message** is as small as any other afterwards: one of 1 MiB had left it with 1 MiB until it closed. What no connection needed for a second goes back to the allocator and its pages to the kernel, so a server is as large as what it does, not as its busiest moment was.

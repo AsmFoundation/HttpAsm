@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Unicode;
 using HttpAsm.AspNetCore.Kestrel.Interop;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Primitives;
@@ -21,6 +22,8 @@ namespace HttpAsm.AspNetCore.Kestrel.Internal;
 /// <para>The octets are a copy, taken before the app runs (<see cref="Load"/>), because the worker's memory is another
 /// request's once the answer has left, and headers are read behind that: by an OnCompleted callback, and by hosting when it
 /// logs the finished request.</para>
+/// <para>A value is UTF-8, as on Kestrel, and a request with one that is not never reaches the app. (Until 2026-12-28 each octet was a letter
+/// of its own, Latin-1's: a name with an accent, as a proxy sends it that has logged somebody in, read "Zo\u00c3\u00ab" for "Zo\u00eb".)</para>
 /// <para>There is one for each <see cref="RequestContext{TContext}"/>, used again for its next request. Footgun, as on
 /// Kestrel: an app that keeps the collection beyond its request reads a later request's headers.</para>
 /// </remarks>
@@ -57,6 +60,8 @@ internal sealed unsafe class RequestHeaders : IHeaderDictionary
     private int _count;
     /// <summary>The line of Host, or -1.</summary>
     private int _hostLine = -1;
+    /// <summary>Whether the request's lines are ASCII, as nearly every request's are: then a value becomes a string by the shorter way.</summary>
+    private bool _isAscii;
     /// <summary>What Host was the last time that this object made a string of it. Nearly every request of a server names the
     /// same host, and hosting's own middleware reads it for each.</summary>
     private string? _host;
@@ -71,7 +76,9 @@ internal sealed unsafe class RequestHeaders : IHeaderDictionary
     /// another host than the one that the proxy let the request through for.
     /// </summary>
     /// <param name="request">The request, in the worker's memory; not read after this returns.</param>
-    internal void Load(HttpAsmRequest* request)
+    /// <returns>False when a value is no text, neither ASCII nor UTF-8: the request is to be answered with 400, as Kestrel answers it, for no app can be
+    /// told what the client sent there.</returns>
+    internal bool Load(HttpAsmRequest* request)
     {
         int count = (int)request->FieldCount;
         HttpAsmField* fields = request->Fields;
@@ -115,6 +122,11 @@ internal sealed unsafe class RequestHeaders : IHeaderDictionary
             }
         }
         _count = count;
+        // All of them in one pass, 16 octets at a time. (A value's end and the next one's beginning cannot make a letter together that neither has:
+        // a name stands between them, and names are ASCII, for the library lets no other through.)
+        ReadOnlySpan<byte> all = _octets.AsSpan(0, at);
+        _isAscii = Ascii.IsValid(all);
+        return _isAscii || Utf8.IsValid(all);
 
         // One line's name and value, copied to where the last one's ended. (As spans: a value of no octets may have no
         // address either.)
@@ -154,7 +166,7 @@ internal sealed unsafe class RequestHeaders : IHeaderDictionary
     /// dictionary that goes by OrdinalIgnoreCase.)</returns>
     private bool Has(in Line line, string key) => line.NameLength == key.Length && Ascii.EqualsIgnoreCase(Name(line), key);
 
-    /// <summary>A line's value as a string: one char an octet (Latin-1), so nothing of it is lost.</summary>
+    /// <summary>A line's value as a string.</summary>
     /// <param name="index">The line's number.</param>
     /// <returns>The same string each time for one request, and for Host over all requests that name the same one.</returns>
     private string Text(int index)
@@ -164,16 +176,21 @@ internal sealed unsafe class RequestHeaders : IHeaderDictionary
         ReadOnlySpan<byte> octets = _octets.AsSpan(_lines[index].Value, _lines[index].ValueLength);
         string text;
         if (index != _hostLine)
-            text = Encoding.Latin1.GetString(octets);
+            text = Read(octets);
         else if (_host is { } last && Ascii.Equals(octets, last))
             text = last;
         else
         {
-            text = Encoding.Latin1.GetString(octets);
+            text = Read(octets);
             _host = text.Length <= KeptHost ? text : null;
         }
         return _texts[index] = text;
     }
+
+    /// <summary>A value's octets as text: UTF-8, by the shorter way where the whole request is ASCII. (Whether they are any <see cref="Load"/> has seen.)</summary>
+    /// <param name="octets">The octets.</param>
+    /// <returns>The text.</returns>
+    private string Read(ReadOnlySpan<byte> octets) => _isAscii ? Encoding.Latin1.GetString(octets) : Encoding.UTF8.GetString(octets);
 
     /// <summary>The values under a name, of every line that has it, in their order.</summary>
     /// <param name="key">The name.</param>

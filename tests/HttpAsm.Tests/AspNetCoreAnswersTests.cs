@@ -353,11 +353,13 @@ public sealed class AspNetCoreAnswersTests
             Assert.True(body.WriteAsync("LATE"u8.ToArray(), Ct).IsFaulted && writer.WriteAsync("LATE"u8.ToArray(), Ct).IsFaulted);
             Assert.Equal(["ObjectDisposedException", "ObjectDisposedException", "ObjectDisposedException", "ArgumentOutOfRangeException", "InvalidOperationException",
                 "InvalidOperationException", "InvalidOperationException", "taken", "taken", "taken"], outcomes);
-            connection.Send("GET /plain HTTP/1.1\r\nHost: t\r\n\r\n");
-            RawResponse next = connection.ReadResponse();
-            Assert.Equal((200, "200 0 plain", null), (next.Status, next.Text, next.Field("X-Late")));
+            AsksUntil(() => again > round, () =>
+            {
+                connection.Send("GET /plain HTTP/1.1\r\nHost: t\r\n\r\n");
+                RawResponse next = connection.ReadResponse();
+                Assert.Equal((200, "200 0 plain", null), (next.Status, next.Text, next.Field("X-Late")));
+            });
         }
-        Assert.True(again > 0, "no request had the context that was kept, so this proved nothing");
     }
 
     /// <summary>
@@ -395,10 +397,12 @@ public sealed class AspNetCoreAnswersTests
             // (Its context is there for the next request once this one is over, a moment behind its answer. Under coverage's build that moment was longer than the next request took to come, twenty times
             // of twenty, and the test had proved nothing.)
             Assert.True(SpinWait.SpinUntil(() => Outcome(() => Task.FromResult(kept!.Response.StatusCode)) != "taken", 5000));
-            connection.Send("GET /plain HTTP/1.1\r\nHost: t\r\n\r\n");
-            Assert.Equal(new string('a', 200), connection.ReadResponse().Text);
+            AsksUntil(() => again > round, () =>
+            {
+                connection.Send("GET /plain HTTP/1.1\r\nHost: t\r\n\r\n");
+                Assert.Equal(new string('a', 200), connection.ReadResponse().Text);
+            });
         }
-        Assert.True(again > 0, "no request had the context that was kept, so this proved nothing");
     }
 
     /// <summary>
@@ -665,6 +669,22 @@ public sealed class AspNetCoreAnswersTests
         {
             folder.Delete(recursive: true);
         }
+    }
+
+    /// <summary>
+    /// Asks until a request has had the context that the test is about. Which one the next request gets hangs on whether the last one was given back in
+    /// time: where .NET's thread pool runs the app two of them may take turns for as long as anybody asks (on 2026-12-28 for twenty rounds on GitHub's
+    /// machine, and the test had proved nothing).
+    /// </summary>
+    /// <param name="had">Whether one has had it.</param>
+    /// <param name="ask">Asks once, and judges the answer.</param>
+    private static void AsksUntil(Func<bool> had, Action ask)
+    {
+        var clock = Stopwatch.StartNew();
+        do
+            ask();
+        while (!had() && clock.Elapsed < TimeSpan.FromSeconds(20));
+        Assert.True(had(), "no request had the context that was kept, so this proved nothing");
     }
 
     // ---- the app -------------------------------------------------------------------------------------------
