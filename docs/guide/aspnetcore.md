@@ -68,6 +68,10 @@ and what the app found behind its answer, over HTTP/1.1 and HTTP/2. These things
 - **Requests that an HTTP/1.1 client pipelines overlap** in the decoupled model, up to 32 of them, as long as all have a method that only reads (GET, HEAD, OPTIONS, TRACE) and none has a
   content; Kestrel runs them one after the other. Their answers leave in the requests' order either way.
 - **Header names have the letters that the client sent** (`user-agent`), where Kestrel writes the names that it knows its own way (`User-Agent`). Asking for one goes without case on both.
+- **A request header's value has a character for each octet** (Latin-1). Kestrel reads it as UTF-8, and answers 400 where it is none. For a client that sends letters beyond ASCII in UTF-8,
+  `Encoding.UTF8.GetString(Encoding.Latin1.GetBytes(value))` has the text.
+- **Escapes in a path:** those that are UTF-8 are decoded, and `%2F` stays, as on Kestrel. Where a path's octets are no UTF-8 (`%FF`), each is a character of its own here; Kestrel leaves those escapes as the client wrote them. `%00` is a character of
+  the path here, and 400 on Kestrel. An escape that is none (`%zz`, a `%` at the end) is a 400 here (RFC 3986 2.1), and stays as it is on Kestrel.
 - **Where a target is a whole URI, the host is that URI's,** whatever the Host line says (RFC 9112 3.2.2). Kestrel answers 400 where the two differ, unless its `AllowHostHeaderOverride` is set.
 - **The connection is the server's.** What an app says of it is left out: `Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`, `TE`. So `Connection: close` closes nothing yet.
 - **A status below 200 or beyond 599** is sent as 500: there is no such answer (RFC 9110 15).
