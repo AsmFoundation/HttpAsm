@@ -10242,7 +10242,14 @@ Kestrel's MaxRequestBodySize is 30,000,000), and answers with one whole response
   listeners per server with IPv6 (a server has one port and one address per family today: M4 step 6a
   gave the library IPv6, the server here still takes IPv4 endpoints alone), a protocol set
   per listener, the local address and a connection id, the Server field, HTTPS from certificates and
-  files, the configuration reader, and every feature that needs no streaming.
+  files, the configuration reader, and every feature that needs no streaming. And what an app sees of a
+  path's escapes and of a header's letters, as Kestrel gives it. (2026-12-28: 34 targets and two headers
+  asked of both, with the packages of 0.1.0-prerelease1; 13 differed. `%00` is a NUL in the path here and
+  400 there. Escapes that are no UTF-8, `%FF`, `%C0%AF`, a surrogate's, are Latin-1 characters here and
+  stay escapes there. `%zz`, `%4` and a `%` at the end are the library's 400 here, by RFC 3986 2.1, and
+  pass there. A header's value is Latin-1 here, and UTF-8 there, where anything else is a 400. The guide
+  says so. Mended the same day, all but `%zz`, `%4` and the `%` at the end, which are the library's: see
+  "Requests beside Kestrel", behind the pass over the server.)
 - **P2, streaming:** request bodies as they arrive and answers in parts, with back-pressure
   (MaxRequestBufferSize, MaxResponseBufferSize) and 100-continue on the first read; answer trailers
   (gRPC); SendFileAsync; RequestAborted and close events; HTTP/2 resets both ways; per-request body
@@ -15022,5 +15029,7 @@ ready for the next request, and counted its octets there: that request's answer 
 Writing and its end are under one lock now (`RequestContext.Close`); memory that is lent goes to nobody else; a record is held to its room, and remembered by the string that it was made of; and the server's logger does not throw (`QuietLogger`). Each has a test that fails on the code before (`AWriteThatIsUnderWayIsInItsOwnAnswer`,
 `MemoryThatIsLentIsNobodyElsesAsTheBufferGrows`, `HeadersThatChangeMeanwhileMakeRightRecordsOrNone`, `ALogThatFailsCostsNobodyAnAnswer`). What it costs, over HTTP/2 on one CPU of the lab's Xeon, in paired turns: 160 to 360 instructions more of the 10,000 that a request takes, and in cycles nothing that can be told from chance: 0.99 of the code before in the inlined model, and 1.09, 0.93, 0.99 and 0.99 in the default one over four pairs of processes,
 where the same build beside itself gave 1.00, 1.00 and 1.02. One lock and its release take 21 ns there when nobody else wants it; an atomic exchange with a plain store behind it, made by hand, would take 9.
+
+*The second tag,* on 4230f1f91: its first run was red at one test, which had asked for the next request before the one before it was over (`MemoryThatWasNotCountedIsNobodysAfterwards`, mended in 0e8f8ac2a). GitHub runs a failed job again once the whole run has ended, and what waits behind it with it: nothing had left by then, and nothing is packed twice.
 
 Lessons: a suite that builds against the source tree says nothing of a package, nor of the applications that people make with it. What they get is used as they will use it, in every form that they can give it, before it is out for good. And before a version goes out, one looks at what lies on the other branches: a mend that is written and not yet on `main` is a fault that one knows of. And code that others' code runs beside is read once for the second thread: every place where one looks at a thing twice.
