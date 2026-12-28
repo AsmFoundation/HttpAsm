@@ -554,6 +554,7 @@ public sealed unsafe class UpstreamPinTests
         Platform.RequireLinuxX64();
         using var answered = new ManualResetEventSlim();
         using var acted = new ManualResetEventSlim();
+        int client = -1;                                                            // the library's end of the connection that the server ends
         using var origin = new StreamOrigin((socket, request) =>
         {
             if (request.Target == "/after")
@@ -564,6 +565,7 @@ public sealed unsafe class UpstreamPinTests
 
             socket.Send(Encoding.ASCII.GetBytes(Challenge));
             answered.Wait(20_000);
+            client = OwnSocket.To(((System.Net.IPEndPoint)socket.LocalEndPoint!).Port, ((System.Net.IPEndPoint)socket.RemoteEndPoint!).Port);
             switch (how)
             {
                 case "closes":
@@ -593,6 +595,7 @@ public sealed unsafe class UpstreamPinTests
                     if (unseen)
                     {
                         acted.Wait(20_000);
+                        OwnSocket.AwaitNews(client);                                // (else the look at the connection may come before the server's word has)
                         named = engine.Message(up, new PinMessage(Connection: call.Connection));
                     }
                 },
