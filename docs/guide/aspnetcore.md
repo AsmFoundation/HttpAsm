@@ -85,7 +85,8 @@ And these are as on Kestrel, and easily got wrong on either:
 
 - **A request's content is read once, forwards, and ends with the answer.** `EnableBuffering` keeps a copy that can be read again until the request is over, also by an `OnCompleted` callback that is
   registered behind it. A task that nobody awaited and that goes on reading gets an `ObjectDisposedException`, and so does one that goes on writing.
-- **`HttpContext` ends with its request:** the server uses it again for a later one, which here may be any client's. Take along the values that you need, never the context.
+- **`HttpContext` ends with its request:** the server uses it again for a later one, which here may be any client's, and on Kestrel is one of the same connection. What a task that nobody awaited writes
+  then goes into that one's answer. Take along the values that you need, never the context.
 - **An answer to HEAD** says how long GET's would be, where the app says so in `ContentLength` or writes the content all the same. What it writes is not sent.
 - **Behind a proxy `Connection.RemoteIpAddress` is the proxy's,** until `UseForwardedHeaders` puts the client's in its place. Say in `KnownProxies` or `KnownIPNetworks` who your proxies are: it takes the word of those, by itself of this machine alone, and from
   anybody else an `X-Forwarded-For` is what somebody claims.

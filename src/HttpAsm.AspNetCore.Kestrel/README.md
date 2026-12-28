@@ -34,6 +34,10 @@ It is for trying out, behind a proxy or inside a network, and not for an applica
 An endpoint that it cannot serve it refuses at start, with a message that says what is missing. The guide lists
 [what else an application finds different](https://asmfoundation.github.io/HttpAsm/guide/aspnetcore.html#what-an-app-finds).
 
+**Footgun:** `HttpContext` ends with its request, and the server uses it again for a later one, which here may be any client's. A task that
+goes on behind its answer and writes to it writes to that client then; on Kestrel it reaches the same connection's next requests at most.
+Give such a task the values that it needs, never the context.
+
 ## What it costs
 
 The processor time of a request on one core of a Xeon E5-2690 v2, against Kestrel (2026-12-27): 1.52 times less over HTTP/1.1, 1.40 times

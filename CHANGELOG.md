@@ -62,7 +62,7 @@ An application is told both ends of the connection now, addresses and ports, and
 An application on `HttpAsm.AspNetCore.Kestrel` that counted more octets than its `BodyWriter` had given it (`Advance`) sent what lay behind that memory, a mebibyte of the process's own in the test. An `OnStarting` callback that wrote to the answer ran itself again until the stack ended, and the process with it. And what a
 task that nobody awaited wrote behind its answer stood at the front of the next request's, which may be any client's. It was so since the server exists (2026-12-05).
 
-`Advance` refuses what was not given, as on Kestrel. A callback runs once, and what it writes comes before what the application writes. Behind its answer an application's stream and writer refuse everything, and memory that it asked for and never counted is not used for another answer.
+`Advance` refuses what was not given, as on Kestrel. A callback runs once, and what it writes comes before what the application writes. Behind its answer an application's stream and writer refuse everything until the server uses them for a later request, and memory that it asked for and never counted is not used for another answer. A task that goes on with the `HttpContext` of a request that is over can still write into that later one, which here may be any client's; on Kestrel it is one of the same connection.
 
 ### Fixed: an ASP.NET Core application's answer is a whole one or an error (2026-12-28)
 
