@@ -296,7 +296,7 @@ run_native() {
   # tests/native/claims (M5's client, C5): where a posted request goes, on both backends: a post, and a worker, each made to stand
   # before every instruction of its own while others post, close and count.
   # tests/native/edges (M5's client, C5): answers that find no memory where a connection's output must grow, on both backends.
-  # tests/native/buffers: a worker's buffers, lent to connections that have something in them: never too early back, never too late, on both backends.
+  # tests/native/buffers: a worker's buffers, lent to connections that have something in them, over HTTP/3 to their handshakes: never too early back, never too late, on both backends.
   # tests/native/relay (M5's client, C5): a reverse proxy that finds no memory for its answer, nor for the 503 instead, on both backends.
   # tests/native/untold (M5's client, C5): windows that end over a kernel that does not say what moved, on both backends at once.
   echo "run-linux.sh: tests/native/fallback, signals, floods, dates and forks (epoll, io_uring), random, stack, keylog, resolve, deadline, cancel, registers, residue, leftovers, cookies, claims, edges, buffers, relay, untold, cpu and tiers, natively" >&2

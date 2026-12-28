@@ -447,6 +447,7 @@ QS_SIZE             equ (QS_PEER + HTTPASM_TLS_QUIC_PARAMS_MAX + 15) & -16
     times -(QS_VERSION % 4 != 0 || QS_VERSION < QS_INPUT + 1) db 0  ; (its own aligned dword)
     times -(QS_WRITE != QS_READ + 1) db 0   ; (ha_tls_quic_install indexes QS_READ by direction)
 QF_PEER             equ 1       ; the peer's transport parameters came (copied at QS_PEER)
+QF_SETTLED          equ 2       ; the span is its head alone, QS_PEER octets in a settled connection's room (ha_tls_settle)
 
 ; (M4 step 3) A QUIC connection's output: each "record" a chunk of handshake octets at one level,
 ; unprotected (QUIC protects the packets that carry them): the record header's place holds the
@@ -486,6 +487,8 @@ TE_SETTLED_MESSAGE  equ 64      ; the reassembly span of a settled connection (h
                                 ; least), so this capacity says that a connection has settled
 TE_SETTLED_OUTPUT   equ 192     ; and the least its output span may have: a KeyUpdate's record (27 octets) with the reserve
                                 ; behind it, which an alert and a close_notify (24 each) fit into
+    times -(QS_PEER + TE_SETTLED_MESSAGE + TE_SETTLED_OUTPUT != HA_TLS_SETTLED_QUIC) db 0   ; (a QUIC connection's room: the head
+                                ; of its span too, up to the peer's parameters)
 TE_EPOCH_MAX        equ (1 << 48) - 1   ; (M2 step 6) KeyUpdates a connection sends at most (RFC
                                 ; 9846 4.7.3: a sender MUST NOT let the epoch pass 2^48 - 1;
                                 ; a receiver MUST NOT hold its peer to it): .write_epoch

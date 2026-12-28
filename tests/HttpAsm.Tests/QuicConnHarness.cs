@@ -182,7 +182,7 @@ internal unsafe delegate void QuicConfigSetter(QuicConfig* config);
 /// </summary>
 internal sealed unsafe class QuicSide : IDisposable
 {
-    /// <summary>The server's loaded key (null for a client).</summary>
+    /// <summary>The loaded key of the credential: a server's, or that of a client which has a certificate (null for one that has none).</summary>
     private readonly PrivateKey* key;
 
     /// <summary>The TLS configuration's Certificate message buffer.</summary>
@@ -263,13 +263,14 @@ internal sealed unsafe class QuicSide : IDisposable
     /// <param name="tlsFlags">More TLS configuration flags (<see cref="TlsEngine.Quic"/> is always set).</param>
     /// <param name="maxEarlyData">A server's tickets allow 0-RTT when non-zero.</param>
     /// <param name="configure">Changes the QUIC configuration before its init (null: none).</param>
-    /// <param name="credential">A server's key and certificate (null: P-256).</param>
-    /// <param name="chain">Certificates a server sends after its leaf (null: none): a long chain makes a first flight
+    /// <param name="credential">A server's key and certificate (null: P-256); a client's, which it gives to a server that asks for
+    /// one (null: it has none, and says so).</param>
+    /// <param name="chain">Certificates sent after the credential's leaf (null: none): a server's long chain makes a first flight
     /// larger than the amplification limit lets out at once (the client checks no chain in these tests).</param>
     /// <param name="serverTls">Changes a server's TLS configuration after the world's settings, before its init (its
     /// suites, tickets, ticket keys or store, largest message); null: none.</param>
     /// <param name="clientTls">Changes a client's TLS configuration likewise; null: none.</param>
-    /// <exception cref="InvalidOperationException">The server's key does not load.</exception>
+    /// <exception cref="InvalidOperationException">The credential's key does not load.</exception>
     public QuicSide(QuicWorld world, bool server, uint flags = 0, uint cidLength = 0, uint[]? versions = null, uint version = 0,
         bool tokenKey = true, QuicParams? parameters = null, RandomScript? random = null, uint tlsFlags = 0, uint maxEarlyData = 0,
         QuicConfigSetter? configure = null, TlsInteropTests.Credential? credential = null, IReadOnlyList<byte[]>? chain = null,
@@ -282,16 +283,7 @@ internal sealed unsafe class QuicSide : IDisposable
         if (server)
         {
             credential ??= QuicWorld.P256;
-            key = (PrivateKey*)NativeMemory.AllocZeroed((nuint)sizeof(PrivateKey));
-            fixed (byte* k = credential.Key)
-            {
-                if (Native.PrivateKeyLoad(key, k, (nuint)credential.Key.Length) <= 0)
-                {
-                    Dispose();
-                    throw new InvalidOperationException("the key does not load");
-                }
-            }
-
+            key = Load(credential);
             TlsServer = (TlsServerConfig*)NativeMemory.AllocZeroed((nuint)sizeof(TlsServerConfig));
             TlsServer->Key = key;
             TlsServer->Random = &TlsServerHarness.Draw;
@@ -333,9 +325,19 @@ internal sealed unsafe class QuicSide : IDisposable
             world.Tickets.ClientSettings()(TlsClient);
             TlsClient->Alpn = world.Alpn.Pointer;
             TlsClient->AlpnLength = (uint)world.Alpn.Length;
+            // A certificate for a server that asks: without one its Certificate message is empty, and the 8 octets are never written.
+            List<byte[]> certificates = [];
+            if (credential is not null)
+            {
+                key = Load(credential);
+                TlsClient->Key = key;
+                certificates = [credential.Certificate, .. chain ?? []];
+            }
+
             clientTls?.Invoke(TlsClient);
-            certificate = (byte*)NativeMemory.AllocZeroed(8);
-            TlsAnswer = TlsClientHarness.InitConfig(TlsClient, [], certificate, 8);
+            int total = 8 + certificates.Sum(c => c.Length + 5);
+            certificate = (byte*)NativeMemory.AllocZeroed((nuint)total);
+            TlsAnswer = TlsClientHarness.InitConfig(TlsClient, certificates, certificate, (nuint)total);
         }
 
         if (TlsAnswer != 0)
@@ -364,6 +366,27 @@ internal sealed unsafe class QuicSide : IDisposable
         Config->Ids = 1;
         configure?.Invoke(Config);
         Answer = Native.QuicConfigInit(Config);
+    }
+
+    /// <summary>Loads a credential's private key into native memory, for a configuration that keeps a pointer to it.</summary>
+    /// <param name="credential">The credential: its key as PKCS#8.</param>
+    /// <returns>The key, <see cref="Dispose"/>'s to wipe and free once it is <see cref="key"/>.</returns>
+    /// <exception cref="InvalidOperationException">The key does not load; what the constructor had made by then is freed.</exception>
+    private PrivateKey* Load(TlsInteropTests.Credential credential)
+    {
+        var loaded = (PrivateKey*)NativeMemory.AllocZeroed((nuint)sizeof(PrivateKey));
+        fixed (byte* k = credential.Key)
+        {
+            if (Native.PrivateKeyLoad(loaded, k, (nuint)credential.Key.Length) <= 0)
+            {
+                // (nobody gets this object to dispose of it: its constructor ends here)
+                NativeMemory.Free(loaded);
+                Dispose();
+                throw new InvalidOperationException("the key does not load");
+            }
+        }
+
+        return loaded;
     }
 
     /// <summary>Frees the configurations. Footgun: every connection made from them must be disposed first.</summary>
@@ -498,6 +521,10 @@ internal sealed unsafe class QuicEndpoint : IDisposable
 
     /// <summary>The memory's octets given to the start call.</summary>
     public nuint MemorySize { get; }
+
+    /// <summary>The memory given to the start call, for a test that looks for what is left in it. Footgun: it is the endpoint's own and not a
+    /// copy, so it changes with every call, and is gone once the endpoint is disposed.</summary>
+    public ReadOnlySpan<byte> Memory => new(memory, (int)MemorySize);
 
     /// <summary>Starts a client connection (httpasm_quic_connect).</summary>
     /// <param name="side">A client's configuration.</param>

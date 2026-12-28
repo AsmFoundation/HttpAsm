@@ -49,6 +49,7 @@ extern httpasm_tls13_wipe
 extern ha_quic_initial_keys
 extern ha_quic_pump
 extern ha_quic_discard
+extern ha_tls_settle
 extern ha_quic_loss_expire
 extern ha_quic_cc_start
 extern ha_quic_datagram
@@ -84,6 +85,7 @@ QC_RESUME_LIFE      equ 300000000   ; (5d) config.resume_lifetime's default, us:
                                     ; 4.3.1-3 quotes RFC 7661's bound on an unvalidated window's life)
 QC_DAY              equ 86400000000 ; microseconds
 QC_RETRY_LIFE       equ 10000000
+QA_LENT             equ httpasm_quic_header_view_size + 8   ; in accept's frame: the handshake's part of the memory, or 0
 QA_FRAME            equ httpasm_quic_header_view_size + 16  ; accept's frame: with six pushes, 16-aligned
 
 section .bss
@@ -115,17 +117,23 @@ ha_quic_pow2:
     ret
 
 ; -----------------------------------------------------------------------------
-; ha_quic_layout - the walk that measures a connection's memory and carves it.
-;   In: rdi the configuration (checked), rsi the memory (0: measure only), rbx the connection when
-;   carving. Out: rax the octets the memory must hold (each region 16-aligned). When carving it
-;   sets the connection's pointers: .tls_memory's place (returned in rdx), the key slots, the
-;   parameters' area, the version list, the remembered parameters, the token, the close's reason
+; ha_quic_layout - the walk that measures a connection's memory and carves it, in two parts: what the connection needs for as
+; long as it lives, and what its handshake alone does. (2026-12-27: a connection lives for minutes and its handshake for a round
+; trip, and the second part is 100 KiB of its 270. Our own server lends it to a connection from its worker's buffers: ha_quic_accept_lent.
+; Whoever calls httpasm_quic_connect or _accept gives one block that holds both, config->memory octets.)
+;   In: rdi the configuration (checked), rsi the memory (0: measure only), rdx the handshake's part (0: it lies behind the
+;   other, in the same block), rbx the connection when carving. Out: rax the octets of both parts, rdx of them the first's (each region
+;   16-aligned). When carving it
+;   sets the connection's pointers: the key slots, the token, the close's reason
 ;   (QC_REASON_MAX octets), the CRYPTO streams' areas, rings and rooms, the received ranges, the
-;   sent rings with their capacities, the held packets' slots, and (4b) the stream slots (.streams,
-;   .slot_count; their segment rings after them), the ID index (.stream_hash, .hash_mask), the
-;   pool (.pool_own; its chunks and their free map right behind it: ha_quic_pool_home), the frame
-;   records, the DATAGRAM queue (.dgram, .dgram_room).
-;   Clobbers rcx, rdx, r8-r11.
+;   sent rings with their capacities, and (4b) the ID index (.stream_hash, .hash_mask; the pool's free map right behind it:
+;   ha_quic_pool_home), the stream slots (.streams, .slot_count; their segment rings after them), the
+;   pool (.pool_own; its chunks right behind it), the frame
+;   records, the DATAGRAM queue (.dgram, .dgram_room); and in the handshake's part (.handshake: its keys, then TLS's memory at
+;   HA_QUIC_TLS_AT) the parameters' area, the version list, the remembered parameters, the held packets' slots.
+;   The first part begins with what every connection writes, side by side: its keys and TLS's room, the 1-RTT ring's map, the ranges,
+;   the index and the free map share five pages with the connection itself. The rest is touched as it is used.
+;   Clobbers rcx, r8-r11.
 ; -----------------------------------------------------------------------------
 global ha_quic_layout:function hidden (ha_quic_layout.end - ha_quic_layout)
 align 16
@@ -133,11 +141,167 @@ ha_quic_layout:
     push    r12
     push    r13
     push    r14
+    push    r15
+    push    rbp
     mov     r12, rdi                        ; the configuration
     mov     r13, rsi                        ; the memory (0: measure)
-    xor     r14d, r14d                      ; the walk's offset
-    ; TLS's memory first (the caller's region for httpasm_tls13_quic_*_init), from the role's own
+    mov     r15, rdx                        ; the handshake's part, or 0
+    ; Its own keys, first in the memory, and behind them the room that TLS moves into.
+    test    r13, r13
+    jz      .keys
+    mov     [rbx + ha_quic_conn.key_slots], r13
+.keys:
+    mov     r14d, HA_QUIC_KEYS_OWN * httpasm_quic_key_size + HA_QUIC_TLS_ROOM   ; the walk's offset
+    ; The 1-RTT CRYPTO stream: its ring's map here, a bit an octet, and the ring behind the records below.
+    mov     r9d, [r12 + httpasm_quic_config.crypto_room]
+    mov     ebp, r9d                        ; (kept for the ring)
+    shr     r9d, 3
+    test    r13, r13
+    jz      .map
+    lea     rax, [r13 + r14]
+    mov     [rbx + ha_quic_conn.crypto + QS_APPLICATION * ha_quic_crypto_size + ha_quic_crypto.map], rax
+    mov     [rbx + ha_quic_conn.crypto + QS_APPLICATION * ha_quic_crypto_size + ha_quic_crypto.room], rbp
+.map:
+    lea     r14, [r14 + r9 + 15]
+    and     r14, -16
+    ; The 1-RTT packets' received ranges.
+    test    r13, r13
+    jz      .ranges
+    lea     rax, [r13 + r14]
+    mov     [rbx + ha_quic_conn.spaces + QS_APPLICATION * ha_quic_space_size + ha_quic_space.ranges], rax
+    mov     dword [rbx + ha_quic_conn.spaces + QS_APPLICATION * ha_quic_space_size + ha_quic_space.range_capacity], HA_QUIC_RANGES
+.ranges:
+    add     r14, HA_QUIC_RANGES * 16
+    ; (4b) The stream slots - the peer's bidi and uni ones (our initial_max_streams_*), then ours -: how many, for the
+    ; ID index, which comes first: dwords, a power of two at least twice the slots (probes stay short, an empty
+    ; entry always ends one).
+    mov     r8, [r12 + httpasm_quic_config.params + httpasm_quic_params.initial_max_streams_bidi]
+    add     r8, [r12 + httpasm_quic_config.params + httpasm_quic_params.initial_max_streams_uni]
+    mov     eax, [r12 + httpasm_quic_config.streams]
+    add     r8, rax                         ; the slots (config_init bounded them)
+    lea     rax, [r8 + r8]
+    call    ha_quic_pow2
+    test    r13, r13
+    jz      .index
+    lea     rcx, [r13 + r14]
+    mov     [rbx + ha_quic_conn.stream_hash], rcx
+    lea     ecx, [rax - 1]
+    mov     [rbx + ha_quic_conn.hash_mask], ecx
+    ; The home's bits (quic_stream.asm's ha_quic_stream_find): the ID times the golden ratio's
+    ; product, bits 32 and up for an index of up to 2^HA_QUIC_HASH_LOW_BITS entries - sequential IDs
+    ; of a kind land in distinct entries there - and its top bits above, where bits 32 and up
+    ; cluster (measured for windows of sequential IDs at half load: 1.00-1.32 probes a lookup both
+    ; ways up to 8,192 entries, then 1.14 / 1.68 / 2.78 / 5.01 against the top bits' 1.00-1.35 at
+    ; 16,384 to 131,072 - scratch hash_window.py of M4 step 4b).
+    bsf     ecx, eax                        ; log2 of the entries (a power of two)
+    mov     edx, 32
+    cmp     ecx, HA_QUIC_HASH_LOW_BITS
+    jbe     .shift_chosen
+    mov     edx, 64
+    sub     edx, ecx
+.shift_chosen:
+    mov     [rbx + ha_quic_conn.hash_shift], edx
+.index:
+    shl     rax, 2
+    add     rax, 15
+    and     rax, -16
+    add     r14, rax
+    ; The reassembly pool's free map: a bit a chunk, in whole qwords.
+    mov     eax, [r12 + httpasm_quic_config.reassembly]
+    shr     eax, 8                          ; (a chunk per HTTPASM_QUIC_POOL_BLOCK)
+    add     eax, 63
+    shr     eax, 6
+    lea     r14, [r14 + rax * 8 + 15]
+    and     r14, -16
+    ; The 1-RTT packets' sent records, as many as the flight that the caller sized (5e).
+    mov     eax, [r12 + httpasm_quic_config.flight]
+    test    r13, r13
+    jz      .records
+    lea     rcx, [r13 + r14]
+    mov     [rbx + ha_quic_conn.spaces + QS_APPLICATION * ha_quic_space_size + ha_quic_space.sent], rcx
+    mov     [rbx + ha_quic_conn.spaces + QS_APPLICATION * ha_quic_space_size + ha_quic_space.sent_capacity], eax
+.records:
+    shl     rax, HA_QUIC_RECORD_SHIFT
+    add     r14, rax
+    ; The stream slots, and their segment rings right after them (ha_quic_stream_new finds slot i's there).
+    test    r13, r13
+    jz      .slots
+    lea     rax, [r13 + r14]
+    mov     [rbx + ha_quic_conn.streams], rax
+    mov     [rbx + ha_quic_conn.slot_count], r8d
+.slots:
+    mov     rax, r8
+    shl     rax, HA_QUIC_STREAM_SHIFT       ; (512 octets a slot since 5a: conn.inc)
+    add     r14, rax
+    mov     eax, [r12 + httpasm_quic_config.segments]
+    shl     rax, 4                          ; (16 octets a segment)
+    imul    rax, r8
+    add     rax, 15
+    and     rax, -16
+    add     r14, rax
+    ; The frame records - (5e) the next power of two at or above twice config.flight: each packet in
+    ; flight takes a record per frame of ours it carries, and the ring's indexes are masked.
+    mov     ecx, [r12 + httpasm_quic_config.flight]
+    lea     ecx, [rcx * 2 - 1]
+    bsr     ecx, ecx
+    mov     eax, 2
+    shl     eax, cl                         ; 2^(bsr(2 flight - 1) + 1): 512 for 256
+    test    r13, r13
+    jz      .sframes
+    lea     rcx, [r13 + r14]
+    mov     [rbx + ha_quic_conn.sframes], rcx
+    lea     ecx, [rax - 1]
+    mov     [rbx + ha_quic_conn.sframe_mask], ecx
+.sframes:
+    imul    rax, rax, ha_quic_sframe_size
+    add     r14, rax
+    ; What few connections touch: the 1-RTT CRYPTO stream's octets to send (the tickets' room), a client's token, the
+    ; close's reason, the 1-RTT CRYPTO ring, the reassembly pool's blocks with a chunk record for each, the DATAGRAM queue.
+    test    r13, r13
+    jz      .rare
+    lea     rcx, [r13 + r14]
+    mov     [rbx + ha_quic_conn.crypto + QS_APPLICATION * ha_quic_crypto_size + ha_quic_crypto.send], rcx
+    mov     qword [rbx + ha_quic_conn.crypto + QS_APPLICATION * ha_quic_crypto_size + ha_quic_crypto.send_capacity], HA_QUIC_TICKET_ROOM
+    add     rcx, (HA_QUIC_TICKET_ROOM + 15) & -16
+    mov     [rbx + ha_quic_conn.token], rcx
+    add     rcx, HTTPASM_QUIC_TOKEN_MAX
+    mov     [rbx + ha_quic_conn.reason], rcx
+    add     rcx, QC_REASON_MAX
+    mov     [rbx + ha_quic_conn.crypto + QS_APPLICATION * ha_quic_crypto_size + ha_quic_crypto.ring], rcx
+.rare:
+    lea     r14, [r14 + rbp + ((HA_QUIC_TICKET_ROOM + 15) & -16) + HTTPASM_QUIC_TOKEN_MAX + QC_REASON_MAX + 15]
+    and     r14, -16
+    mov     eax, [r12 + httpasm_quic_config.reassembly]
+    test    r13, r13
+    jz      .pool
+    lea     rcx, [r13 + r14]
+    mov     [rbx + ha_quic_conn.pool_own], rcx
+.pool:
+    add     r14, rax
+    shr     eax, 8
+    shl     eax, 5                          ; (32 octets a chunk record)
+    add     r14, rax
+    mov     eax, [r12 + httpasm_quic_config.datagram_room]
+    test    r13, r13
+    jz      .datagrams
+    lea     rcx, [r13 + r14]
+    mov     [rbx + ha_quic_conn.dgram], rcx
+    mov     [rbx + ha_quic_conn.dgram_room], eax
+.datagrams:
+    add     rax, 15
+    and     rax, -16
+    add     r14, rax
+    push    r14                             ; the first part's octets
+    ; The handshake's part, where it was lent or behind the other: its keys, then TLS's memory (the caller's region for
+    ; httpasm_tls13_quic_*_init), sized by the role's own
     ; configuration: the other role's pointer is null (config_init refuses both set).
+    test    r13, r13
+    jz      .part
+    add     r13, r14
+    test    r15, r15
+    cmovnz  r13, r15
+    mov     [rbx + ha_quic_conn.handshake], r13
+.part:
     test    dword [r12 + httpasm_quic_config.flags], HTTPASM_QUIC_CF_SERVER
     jnz     .server_tls
     mov     r8, [r12 + httpasm_quic_config.tls_client]
@@ -150,16 +314,8 @@ ha_quic_layout:
     mov     r10, [r8 + httpasm_tls13_server_config.output_min]
 .tls:
     mov     r11, r10                        ; TLS's output span: each CRYPTO send area's size
-    xor     edx, edx                        ; (TLS's memory at offset 0)
-    lea     r14, [r9 + 15]
+    lea     r14, [r9 + HA_QUIC_TLS_AT + 15]
     and     r14, -16
-    ; The keys.
-    test    r13, r13
-    jz      .keys
-    lea     rax, [r13 + r14]
-    mov     [rbx + ha_quic_conn.key_slots], rax
-.keys:
-    add     r14, HA_QUIC_KEYS * httpasm_quic_key_size
     ; Our encoded parameters (TLS keeps the pointer), the version list, the remembered parameters.
     test    r13, r13
     jz      .params
@@ -169,37 +325,22 @@ ha_quic_layout:
     mov     [rbx + ha_quic_conn.version_list], rax
     lea     rax, [r13 + r14 + HTTPASM_TLS_QUIC_PARAMS_MAX + 16]
     mov     [rbx + ha_quic_conn.remembered], rax
-    lea     rax, [r13 + r14 + 2 * HTTPASM_TLS_QUIC_PARAMS_MAX + 16]
-    mov     [rbx + ha_quic_conn.token], rax
-    lea     rax, [r13 + r14 + 2 * HTTPASM_TLS_QUIC_PARAMS_MAX + 16 + HTTPASM_QUIC_TOKEN_MAX]
-    mov     [rbx + ha_quic_conn.reason], rax
 .params:
-    add     r14, 2 * HTTPASM_TLS_QUIC_PARAMS_MAX + 16 + HTTPASM_QUIC_TOKEN_MAX + QC_REASON_MAX
-    ; The CRYPTO streams: Initial, Handshake (each TLS's output span), 1-RTT (the tickets' room).
+    add     r14, 2 * HTTPASM_TLS_QUIC_PARAMS_MAX + 16
+    ; The Initial and the Handshake CRYPTO streams, each: its octets to send (TLS's output span), its ring - crypto_room
+    ; (a power of two), a server's Initial one large enough for its TLS's largest message too - and the ring's map; then the level's
+    ; received ranges and sent records.
     xor     ecx, ecx
-.send:
-    mov     rax, r11
-    cmp     ecx, QS_APPLICATION
-    jne     .send_size
-    mov     eax, HA_QUIC_TICKET_ROOM
-.send_size:
+.level:
     test    r13, r13
-    jz      .send_next
+    jz      .send
     imul    r8d, ecx, ha_quic_crypto_size
     lea     r9, [r13 + r14]
     mov     [rbx + ha_quic_conn.crypto + r8 + ha_quic_crypto.send], r9
-    mov     [rbx + ha_quic_conn.crypto + r8 + ha_quic_crypto.send_capacity], rax
-.send_next:
-    add     rax, 15
-    and     rax, -16
-    add     r14, rax
-    inc     ecx
-    cmp     ecx, QS_COUNT
-    jb      .send
-    ; The rings: crypto_room each (a power of two), a server's Initial one large enough for its
-    ; TLS's largest message too.
-    xor     ecx, ecx
-.ring:
+    mov     [rbx + ha_quic_conn.crypto + r8 + ha_quic_crypto.send_capacity], r11
+.send:
+    lea     r14, [r14 + r11 + 15]
+    and     r14, -16
     mov     eax, [r12 + httpasm_quic_config.crypto_room]
     test    ecx, ecx
     jnz     .ring_size
@@ -233,40 +374,26 @@ ha_quic_layout:
     add     rax, 15
     and     rax, -16
     add     r14, rax
-    inc     ecx
-    cmp     ecx, QS_COUNT
-    jb      .ring
-    ; The received ranges and the sent records, by space.
-    xor     ecx, ecx
-.space:
+    mov     eax, HA_QUIC_SENT_INITIAL
+    test    ecx, ecx
+    jz      .sent_size
+    mov     eax, HA_QUIC_SENT_HANDSHAKE
+.sent_size:
     test    r13, r13
-    jz      .space_next
+    jz      .level_next
     imul    r8d, ecx, ha_quic_space_size
     lea     r9, [r13 + r14]
     mov     [rbx + ha_quic_conn.spaces + r8 + ha_quic_space.ranges], r9
     mov     dword [rbx + ha_quic_conn.spaces + r8 + ha_quic_space.range_capacity], HA_QUIC_RANGES
-.space_next:
-    add     r14, HA_QUIC_RANGES * 16
-    mov     eax, HA_QUIC_SENT_INITIAL
-    cmp     ecx, QS_HANDSHAKE
-    jne     .sent_initial
-    mov     eax, HA_QUIC_SENT_HANDSHAKE
-.sent_initial:
-    cmp     ecx, QS_APPLICATION
-    jne     .sent_size
-    mov     eax, [r12 + httpasm_quic_config.flight]     ; (5e) the flight the caller sized
-.sent_size:
-    test    r13, r13
-    jz      .sent_next
-    lea     r9, [r13 + r14]
+    add     r9, HA_QUIC_RANGES * 16
     mov     [rbx + ha_quic_conn.spaces + r8 + ha_quic_space.sent], r9
     mov     [rbx + ha_quic_conn.spaces + r8 + ha_quic_space.sent_capacity], eax
-.sent_next:
+.level_next:
     shl     eax, HA_QUIC_RECORD_SHIFT
-    add     r14, rax
+    lea     r14, [r14 + rax + HA_QUIC_RANGES * 16]
     inc     ecx
-    cmp     ecx, QS_COUNT
-    jb      .space
+    cmp     ecx, QS_APPLICATION
+    jb      .level
     ; The held packets' slots (their lengths zeroed by ha_quic_setup: every one free).
     test    r13, r13
     jz      .held
@@ -274,104 +401,10 @@ ha_quic_layout:
     mov     [rbx + ha_quic_conn.held], rax
 .held:
     add     r14, HA_QUIC_HELD * HA_QUIC_HELD_SLOT
-    ; (4b) The stream slots - the peer's bidi and uni ones (our initial_max_streams_*), then ours -
-    ; and their segment rings right after them (ha_quic_streams_setup finds slot i's there).
-    mov     r8, [r12 + httpasm_quic_config.params + httpasm_quic_params.initial_max_streams_bidi]
-    add     r8, [r12 + httpasm_quic_config.params + httpasm_quic_params.initial_max_streams_uni]
-    mov     eax, [r12 + httpasm_quic_config.streams]
-    add     r8, rax                         ; the slots (config_init bounded them)
-    test    r13, r13
-    jz      .slots
-    lea     rax, [r13 + r14]
-    mov     [rbx + ha_quic_conn.streams], rax
-    mov     [rbx + ha_quic_conn.slot_count], r8d
-.slots:
-    mov     rax, r8
-    shl     rax, HA_QUIC_STREAM_SHIFT       ; (512 octets a slot since 5a: conn.inc)
-    add     r14, rax
-    mov     eax, [r12 + httpasm_quic_config.segments]
-    shl     rax, 4                          ; (16 octets a segment)
-    imul    rax, r8
-    add     rax, 15
-    and     rax, -16
-    add     r14, rax
-    ; The ID index: dwords, a power of two at least twice the slots (probes stay short, an empty
-    ; entry always ends one).
-    lea     rax, [r8 + r8]
-    call    ha_quic_pow2
-    test    r13, r13
-    jz      .index
-    lea     rcx, [r13 + r14]
-    mov     [rbx + ha_quic_conn.stream_hash], rcx
-    lea     ecx, [rax - 1]
-    mov     [rbx + ha_quic_conn.hash_mask], ecx
-    ; The home's bits (quic_stream.asm's ha_quic_stream_find): the ID times the golden ratio's
-    ; product, bits 32 and up for an index of up to 2^HA_QUIC_HASH_LOW_BITS entries - sequential IDs
-    ; of a kind land in distinct entries there - and its top bits above, where bits 32 and up
-    ; cluster (measured for windows of sequential IDs at half load: 1.00-1.32 probes a lookup both
-    ; ways up to 8,192 entries, then 1.14 / 1.68 / 2.78 / 5.01 against the top bits' 1.00-1.35 at
-    ; 16,384 to 131,072 - scratch hash_window.py of M4 step 4b).
-    bsf     ecx, eax                        ; log2 of the entries (a power of two)
-    mov     edx, 32
-    cmp     ecx, HA_QUIC_HASH_LOW_BITS
-    jbe     .shift_chosen
-    mov     edx, 64
-    sub     edx, ecx
-.shift_chosen:
-    mov     [rbx + ha_quic_conn.hash_shift], edx
-.index:
-    shl     rax, 2
-    add     rax, 15
-    and     rax, -16
-    add     r14, rax
-    ; The reassembly pool's blocks, then a chunk record for each.
-    mov     eax, [r12 + httpasm_quic_config.reassembly]
-    test    r13, r13
-    jz      .pool
-    lea     rcx, [r13 + r14]
-    mov     [rbx + ha_quic_conn.pool_own], rcx
-.pool:
-    add     r14, rax
-    shr     eax, 8                          ; (a chunk per HTTPASM_QUIC_POOL_BLOCK)
-    mov     ecx, eax
-    shl     eax, 5                          ; (32 octets a chunk record)
-    add     r14, rax
-    ; The chunks' free map: a bit a chunk, in whole qwords.
-    lea     eax, [rcx + 63]
-    shr     eax, 6
-    shl     eax, 3
-    add     rax, 15
-    and     rax, -16
-    add     r14, rax
-    ; The frame records - (5e) the next power of two at or above twice config.flight: each packet in
-    ; flight takes a record per frame of ours it carries, and the ring's indexes are masked -, then
-    ; the DATAGRAM queue.
-    mov     ecx, [r12 + httpasm_quic_config.flight]
-    lea     ecx, [rcx * 2 - 1]
-    bsr     ecx, ecx
-    mov     eax, 2
-    shl     eax, cl                         ; 2^(bsr(2 flight - 1) + 1): 512 for 256
-    test    r13, r13
-    jz      .sframes
-    lea     rcx, [r13 + r14]
-    mov     [rbx + ha_quic_conn.sframes], rcx
-    lea     ecx, [rax - 1]
-    mov     [rbx + ha_quic_conn.sframe_mask], ecx
-.sframes:
-    imul    rax, rax, ha_quic_sframe_size
-    add     r14, rax
-    mov     eax, [r12 + httpasm_quic_config.datagram_room]
-    test    r13, r13
-    jz      .datagrams
-    lea     rcx, [r13 + r14]
-    mov     [rbx + ha_quic_conn.dgram], rcx
-    mov     [rbx + ha_quic_conn.dgram_room], eax
-.datagrams:
-    add     rax, 15
-    and     rax, -16
-    add     r14, rax
-    mov     rax, r14
-    mov     rdx, r13                        ; TLS's memory's place
+    pop     rdx                             ; the first part's octets,
+    lea     rax, [r14 + rdx]                ; and both
+    pop     rbp
+    pop     r15
     pop     r14
     pop     r13
     pop     r12
@@ -740,7 +773,8 @@ httpasm_quic_config_init:
 ; (4c) the path - slot 0 - kept, every space's numbers at "none", the greased QUIC Bit's state and
 ; the flow labels' key drawn, (5b) the congestion controller started.
 ;   In: rbx the connection, rdi the configuration, rsi the memory, rdx its octets, rcx the path,
-;   r8 now. Out: eax 0, or -1 when the memory is too small or the random source fails (the
+;   r8 now, r9 the handshake's part of the memory where it is a block of its own (ha_quic_accept_lent: rdx is not looked at then),
+;   or 0. Out: eax 0, or -1 when the memory is too small or the random source fails (the
 ;   connection's octets zeroed, or carved and unused). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global ha_quic_setup:function hidden (ha_quic_setup.end - ha_quic_setup)
@@ -760,18 +794,20 @@ ha_quic_setup:
     xor     eax, eax
     mov     ecx, ha_quic_conn_size
     rep     stosb
+    test    r9, r9
+    jnz     .room                           ; two blocks: whoever lends one measured both (ha_quic_layout)
     cmp     r14, [r12 + httpasm_quic_config.memory]
     jb      .small
     test    r13, r13
     jz      .small
+.room:
     mov     [rbx + ha_quic_conn.config], r12
     mov     [rbx + ha_quic_conn.memory], r13
-    lea     rax, [r13 + r14]
-    mov     [rbx + ha_quic_conn.memory_end], rax
     mov     rax, [rsp]
     mov     [rbx + ha_quic_conn.now], rax
     mov     rdi, r12
     mov     rsi, r13
+    mov     rdx, r9
     call    ha_quic_layout
     ; The caller's memory comes as the caller left it: what must start at zero is zeroed here -
     ; each CRYPTO ring's map (no octet waits in it) and each held packet slot's length (free).
@@ -999,6 +1035,7 @@ httpasm_quic_connect:
     mov     rdx, rcx                        ; length
     mov     rcx, r8                         ; the path
     mov     r8, rax
+    xor     r9d, r9d                        ; (one block for both parts of it)
     call    ha_quic_setup
     test    eax, eax
     jnz     .refused
@@ -1032,14 +1069,14 @@ httpasm_quic_connect:
     mov     esi, [rbx + ha_quic_conn.version]
     lea     rdx, [rbx + ha_quic_conn.dcid]
     mov     ecx, 8
-    QKEY    r8, KS_INITIAL_RX
-    QKEY    r9, KS_INITIAL_TX
+    QKEY_HS r8, KS_INITIAL_RX
+    QKEY_HS r9, KS_INITIAL_TX
     call    ha_quic_initial_keys
     test    eax, eax
     jnz     .refused
-    QKEY    rax, KS_INITIAL_RX
+    QKEY_HS rax, KS_INITIAL_RX
     mov     [rbx + ha_quic_conn.keys_rx + HTTPASM_QUIC_INITIAL * 8], rax
-    QKEY    rax, KS_INITIAL_TX
+    QKEY_HS rax, KS_INITIAL_TX
     mov     [rbx + ha_quic_conn.keys_tx + HTTPASM_QUIC_INITIAL * 8], rax
     ; TLS's options: the caller's, a QUIC session's trailer split off.
     xor     r14d, r14d                      ; the options TLS gets (0: none)
@@ -1058,7 +1095,8 @@ httpasm_quic_connect:
     ; TLS, in its part of the memory.
     lea     rdi, [rbx + ha_quic_conn.tls]
     mov     rsi, [r12 + httpasm_quic_config.tls_client]
-    mov     rdx, [rbx + ha_quic_conn.memory]
+    mov     rdx, [rbx + ha_quic_conn.handshake]
+    add     rdx, HA_QUIC_TLS_AT
     mov     rcx, [rsi + httpasm_tls13_client_config.memory]
     mov     r8, r14
     mov     r9, [rbx + ha_quic_conn.params]
@@ -1162,18 +1200,22 @@ ha_quic_session_split:
 ;   Then our ID drawn and its reset token made, the Initial keys from the packet's Destination
 ;   Connection ID, our parameters encoded, TLS started (the early-data context: the configuration's
 ;   own parameters and version list, stable across its connections), and the datagram taken as
-;   httpasm_quic_receive takes it. Returns 0, -1, or -2 (closing already).
+;   httpasm_quic_receive takes it. Returns 0, -1 - also when no Initial in it opened, and what was made for it is undone then -, or
+;   -2 (closing already).
 ; -----------------------------------------------------------------------------
 global httpasm_quic_accept:function (httpasm_quic_accept.end - httpasm_quic_accept)
 align 16
 httpasm_quic_accept:
+    xor     r10d, r10d                      ; the memory is one block
+.given:                                     ; (ha_quic_accept_lent comes in here)
     push    rbx
     push    r12
     push    r13
     push    r14
     push    r15
     push    rbp
-    sub     rsp, QA_FRAME                        ; the header view, then the token's answer
+    sub     rsp, QA_FRAME                        ; the header view, then the token's answer, then r10
+    mov     [rsp + QA_LENT], r10
     mov     rbx, rdi
     mov     r12, rsi                        ; the configuration
     mov     r13, rdx                        ; memory
@@ -1215,6 +1257,7 @@ httpasm_quic_accept:
     mov     rdx, r14
     mov     rcx, [rsp + QA_FRAME + 6 * 8 + 8]     ; the path (seventh)
     mov     r8, [rsp + QA_FRAME + 6 * 8 + 24]     ; now (ninth)
+    mov     r9, [rsp + QA_LENT]
     call    ha_quic_setup
     test    eax, eax
     jnz     .refused_early
@@ -1281,14 +1324,14 @@ httpasm_quic_accept:
     mov     esi, [rbx + ha_quic_conn.version]
     mov     rdx, [rsp + httpasm_quic_header_view.dcid]
     movzx   ecx, byte [rsp + httpasm_quic_header_view.dcid_length]
-    QKEY    r8, KS_INITIAL_RX
-    QKEY    r9, KS_INITIAL_TX
+    QKEY_HS r8, KS_INITIAL_RX
+    QKEY_HS r9, KS_INITIAL_TX
     call    ha_quic_initial_keys
     test    eax, eax
     jnz     .refused
-    QKEY    rax, KS_INITIAL_RX
+    QKEY_HS rax, KS_INITIAL_RX
     mov     [rbx + ha_quic_conn.keys_rx + HTTPASM_QUIC_INITIAL * 8], rax
-    QKEY    rax, KS_INITIAL_TX
+    QKEY_HS rax, KS_INITIAL_TX
     mov     [rbx + ha_quic_conn.keys_tx + HTTPASM_QUIC_INITIAL * 8], rax
     call    ha_quic_params_encode
     test    eax, eax
@@ -1318,7 +1361,8 @@ httpasm_quic_accept:
     rep     movsb                           ; (rdi past the versions; 0 octets copy nothing)
     lea     rdi, [rbx + ha_quic_conn.tls]
     mov     rsi, [r12 + httpasm_quic_config.tls_server]
-    mov     rdx, [rbx + ha_quic_conn.memory]
+    mov     rdx, [rbx + ha_quic_conn.handshake]
+    add     rdx, HA_QUIC_TLS_AT
     mov     rcx, [rsi + httpasm_tls13_server_config.memory]
     mov     r8, [rbx + ha_quic_conn.params]
     mov     r9, [rbx + ha_quic_conn.params_length]
@@ -1347,11 +1391,15 @@ httpasm_quic_accept:
     xor     ecx, ecx                        ; (no events)
     xor     r8d, r8d
     call    ha_quic_datagram
-    mov     eax, [rbx + ha_quic_conn.state]
-    cmp     eax, QC_CLOSING
-    mov     eax, 0
-    mov     ecx, -2
-    cmovae  eax, ecx                        ; closing (or worse) already
+    mov     eax, -2
+    cmp     dword [rbx + ha_quic_conn.state], QC_CLOSING
+    jae     .done                           ; closing (or worse) already
+    ; No Initial in it opened: 1,200 octets that only look like a client's first. (2026-12-28) No connection, and all that was made for it
+    ; undone (RFC 9000 5.2-6#2, 5.2.2-7). Until then each had one until the idle timeout: noise from any address, a thousand datagrams of it,
+    ; took every place that a server's worker has for connections.
+    cmp     qword [rbx + ha_quic_conn.spaces + QS_INITIAL * ha_quic_space_size + ha_quic_space.largest_received], 0
+    jl      .refused
+    xor     eax, eax
 .done:
     add     rsp, QA_FRAME
     pop     rbp
@@ -1366,6 +1414,76 @@ httpasm_quic_accept:
 .refused_early:
     mov     eax, -1
     jmp     .done
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_accept_lent - httpasm_quic_accept with the memory in two blocks: the connection's own part, and its handshake's, which
+; comes back when the handshake is over (ha_quic_handshake_over) or the connection is (httpasm_quic_wipe). For our server's driver, whose workers
+; lend one such block to one handshake after another: a connection then has the 100 KiB for a round trip and not for its life.
+;   In: httpasm_quic_accept's arguments, but rdx the first part's memory (ha_quic_layout's rdx octets; rcx is not looked at), and r10
+;   the handshake's (the rest of ha_quic_layout's rax), 16-aligned, whatever is in it. Out: as httpasm_quic_accept. After -1 both
+;   blocks are the caller's again, wiped where anything secret was written.
+; -----------------------------------------------------------------------------
+global ha_quic_accept_lent:function hidden (ha_quic_accept_lent.end - ha_quic_accept_lent)
+align 16
+ha_quic_accept_lent:
+    jmp     httpasm_quic_accept.given
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_handshake_over - a server connection's handshake memory, once nothing in it is needed any more: the connection is connected, which
+; for a server says that both levels of the handshake are discarded (RFC 9001 4.9.1, 4.9.2) and no packet waits for a key; no 0-RTT key is there (a client's
+; 0-RTT packets may come after its handshake, 4.9.3); and TLS has moved what it still needs into its room behind the connection's own keys
+; (ha_tls_settle: not while a certificate of the client's is there to be read, tickets are owed or output waits). What it held is wiped. The pointers
+; into it are 0 from here on: code that would still follow one stops there instead of reading somebody else's handshake.
+;   Footgun: events of the last call may point into it (stream data that came in a packet that waited for its key). Ask when they were acted on.
+;   In: rdi the connection, which has that memory still (nothing here looks: the driver asks while .lent says so, and no more). Out: rax the
+;   memory, its lender's again (ha_quic_accept_lent's r10), or 0: still needed - ask again after the next datagram. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global ha_quic_handshake_over:function hidden (ha_quic_handshake_over.end - ha_quic_handshake_over)
+align 16
+ha_quic_handshake_over:
+    push    rbx
+    mov     rbx, rdi
+    ; (One that ends keeps it until then: where a packet that had waited for its key made it fail, others may wait behind it, and the
+    ; next datagram goes through them.)
+    cmp     dword [rbx + ha_quic_conn.state], QC_CONNECTED
+    jne     .kept
+    cmp     qword [rbx + ha_quic_conn.keys_rx + HTTPASM_QUIC_EARLY * 8], 0
+    jne     .kept
+    lea     rdi, [rbx + ha_quic_conn.tls]
+    mov     rsi, [rbx + ha_quic_conn.key_slots]
+    add     rsi, HA_QUIC_KEYS_OWN * httpasm_quic_key_size
+    mov     edx, HA_QUIC_TLS_ROOM
+    call    ha_tls_settle
+    test    eax, eax
+    jnz     .kept
+    call    ha_quic_handshake_wipe
+    xor     ecx, ecx
+    mov     [rbx + ha_quic_conn.params], rcx
+    mov     [rbx + ha_quic_conn.params_length], rcx
+    mov     [rbx + ha_quic_conn.version_list], rcx
+    mov     [rbx + ha_quic_conn.remembered], rcx
+    mov     [rbx + ha_quic_conn.held], rcx
+    mov     edx, QS_HANDSHAKE               ; the two levels' areas, the later one first
+.level:
+    imul    eax, edx, ha_quic_crypto_size
+    mov     [rbx + ha_quic_conn.crypto + rax + ha_quic_crypto.send], rcx
+    mov     [rbx + ha_quic_conn.crypto + rax + ha_quic_crypto.ring], rcx
+    mov     [rbx + ha_quic_conn.crypto + rax + ha_quic_crypto.map], rcx
+    imul    eax, edx, ha_quic_space_size
+    mov     [rbx + ha_quic_conn.spaces + rax + ha_quic_space.ranges], rcx
+    mov     [rbx + ha_quic_conn.spaces + rax + ha_quic_space.sent], rcx
+    dec     edx
+    jns     .level
+    mov     rax, [rbx + ha_quic_conn.handshake]
+    mov     [rbx + ha_quic_conn.handshake], rcx
+    pop     rbx
+    ret
+.kept:
+    xor     eax, eax
+    pop     rbx
+    ret
 .end:
 
 ; -----------------------------------------------------------------------------
@@ -2308,8 +2426,8 @@ ha_quic_hello_taken:
     je      .keep
     ; Switch: the original Initial read key moves to the old slot; new Initial keys from the
     ; original Destination ID under the new version.
-    QKEY    rsi, KS_INITIAL_RX
-    QKEY    rdi, KS_INITIAL_OLD_RX
+    QKEY_HS rsi, KS_INITIAL_RX
+    QKEY_HS rdi, KS_INITIAL_OLD_RX
     mov     ecx, httpasm_quic_key_size
     rep     movsb
     or      dword [rbx + ha_quic_conn.flags], QF_OLD_INITIAL | QF_SWITCHED
@@ -2322,8 +2440,8 @@ ha_quic_hello_taken:
     lea     rdx, [rbx + ha_quic_conn.rscid]  ; (after a Retry the Initial keys came from its ID)
     movzx   ecx, byte [rbx + ha_quic_conn.rscid_length]
 .switch_keys:
-    QKEY    r8, KS_INITIAL_RX
-    QKEY    r9, KS_INITIAL_TX
+    QKEY_HS r8, KS_INITIAL_RX
+    QKEY_HS r9, KS_INITIAL_TX
     call    ha_quic_initial_keys
     test    eax, eax
     jnz     .out
@@ -2682,7 +2800,7 @@ httpasm_quic_scid:
 ; int httpasm_quic_set_token(httpasm_quic_connection *c, const uint8_t *token, size_t length)
 ;   A client's: the token its Initial packets carry (a NEW_TOKEN's from an earlier connection to
 ;   this server, RFC 9000 8.1.3), copied; before its first httpasm_quic_send. Returns 0, or -1 for
-;   a server, a token past HTTPASM_QUIC_TOKEN_MAX, or a connection that sent already.
+;   a server, a token past HTTPASM_QUIC_TOKEN_MAX, or a connection that sent already or has ended.
 ; -----------------------------------------------------------------------------
 global httpasm_quic_set_token:function (httpasm_quic_set_token.end - httpasm_quic_set_token)
 align 16
@@ -2693,15 +2811,37 @@ httpasm_quic_set_token:
     ja      .refused
     cmp     qword [rdi + ha_quic_conn.spaces + QS_INITIAL * ha_quic_space_size + ha_quic_space.next_pn], 0
     jne     .refused
-    mov     [rdi + ha_quic_conn.token_length], rdx
+    cmp     dword [rdi + ha_quic_conn.state], QC_HANDSHAKE
+    jne     .refused                        ; (after a wipe it has no memory to put one in)
+    push    rbx
+    mov     rbx, rdi
+    call    ha_quic_token_drop
+    mov     [rbx + ha_quic_conn.token_length], rdx
     mov     rcx, rdx
-    mov     rax, rdi
-    mov     rdi, [rax + ha_quic_conn.token]
+    mov     rdi, [rbx + ha_quic_conn.token]
     rep     movsb
+    pop     rbx
     xor     eax, eax
     ret
 .refused:
     mov     eax, -1
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_token_drop - a client's token gone, its octets too: another one takes its place, or a new first flight has no use for it (it
+; is of the version it was given in, RFC9369-5-1). So its room never holds more than .token_length octets of anybody's, and httpasm_quic_wipe
+; may go by that: a shorter token over a longer one would leave the longer one's end for whoever has the memory next.
+;   In: rbx the connection. Clobbers rax, rcx, rdi.
+; -----------------------------------------------------------------------------
+global ha_quic_token_drop:function hidden (ha_quic_token_drop.end - ha_quic_token_drop)
+align 16
+ha_quic_token_drop:
+    xor     eax, eax
+    mov     rdi, [rbx + ha_quic_conn.token]
+    mov     rcx, [rbx + ha_quic_conn.token_length]
+    mov     [rbx + ha_quic_conn.token_length], rax
+    rep     stosb
     ret
 .end:
 
@@ -3082,10 +3222,61 @@ ha_quic_scrub:
     ret
 
 ; -----------------------------------------------------------------------------
+; ha_quic_crypto_wipe - what a CRYPTO stream kept: the octets it had to send, and those of its ring that ever waited there. For the wipes
+; below, and for a first flight that begins again (ha_quic_restart): it goes by the stream's lengths, so whoever sets one of them back asks first.
+;   In: rdx = the stream (ha_quic_crypto). Out: rax = 0. Clobbers rcx, rdi.
+; -----------------------------------------------------------------------------
+global ha_quic_crypto_wipe:function hidden (ha_quic_crypto_wipe.end - ha_quic_crypto_wipe)
+align 16
+ha_quic_crypto_wipe:
+    xor     eax, eax
+    mov     rdi, [rdx + ha_quic_crypto.send]
+    mov     rcx, [rdx + ha_quic_crypto.send_length]
+    rep     stosb
+    mov     rdi, [rdx + ha_quic_crypto.ring]
+    mov     rcx, [rdx + ha_quic_crypto.held_end]    ; (an offset lies in the ring at itself, until they go round)
+    cmp     rcx, [rdx + ha_quic_crypto.room]
+    cmova   rcx, [rdx + ha_quic_crypto.room]
+    rep     stosb
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_handshake_wipe - what the handshake's part of the memory held, but for TLS's memory, which is TLS's to wipe: the keys, both
+; levels' CRYPTO octets, our parameters and those remembered, the packets that waited for a key.
+;   In: rbx = the connection (.handshake not 0). Clobbers rax, rcx, rdx, rdi.
+; -----------------------------------------------------------------------------
+align 16
+ha_quic_handshake_wipe:
+    xor     eax, eax
+    mov     rdi, [rbx + ha_quic_conn.handshake]
+    mov     ecx, (HA_QUIC_KEYS - HA_QUIC_KEYS_OWN) * httpasm_quic_key_size
+    rep     stosb
+    mov     rdi, [rbx + ha_quic_conn.params]
+    mov     rcx, [rbx + ha_quic_conn.params_length]
+    rep     stosb
+    mov     rdi, [rbx + ha_quic_conn.remembered]
+    mov     rcx, [rbx + ha_quic_conn.remembered_length]
+    rep     stosb
+    test    dword [rbx + ha_quic_conn.flags], QF_HELD
+    jz      .crypto
+    mov     rdi, [rbx + ha_quic_conn.held]
+    mov     ecx, HA_QUIC_HELD * HA_QUIC_HELD_SLOT
+    rep     stosb
+.crypto:
+    lea     rdx, [rbx + ha_quic_conn.crypto + QS_INITIAL * ha_quic_crypto_size]
+    call    ha_quic_crypto_wipe
+    lea     rdx, [rbx + ha_quic_conn.crypto + QS_HANDSHAKE * ha_quic_crypto_size]
+    jmp     ha_quic_crypto_wipe             ; (a tail call)
+
+; -----------------------------------------------------------------------------
 ; void httpasm_quic_wipe(httpasm_quic_connection *c)
-;   Wipes the connection's secrets: TLS's (httpasm_tls13_wipe), the memory it was given (the keys,
-;   the streams), its own octets; CLOSED. (C4g) What config.room gave goes back to it, unwiped: it held
-;   the application's data, not the connection's secrets.
+;   Wipes the connection's secrets: TLS's (httpasm_tls13_wipe), its keys, and what the memory it was given kept of anybody's data - CRYPTO
+;   octets, packets that waited for a key, stream data that came out of order, datagrams to send, a token, the close's reason -, its own
+;   octets; CLOSED. (C4g) What config.room gave goes back to it, unwiped: it held the application's data, not the connection's secrets.
+;   (2026-12-28) What was written, and no more: the whole of the memory until then, 270 KiB for a connection that had written some thirty of
+;   them, and the pages in between were made only to be zeroed. What stays behind are numbers - when packets went, how far a stream was -
+;   and pointers to the caller's data.
 ; -----------------------------------------------------------------------------
 global httpasm_quic_wipe:function (httpasm_quic_wipe.end - httpasm_quic_wipe)
 align 16
@@ -3099,13 +3290,33 @@ httpasm_quic_wipe:
 .roomless:
     lea     rdi, [rbx + ha_quic_conn.tls]
     call    httpasm_tls13_wipe
-    mov     rdi, [rbx + ha_quic_conn.memory]
-    test    rdi, rdi
-    jz      .own
-    mov     rcx, [rbx + ha_quic_conn.memory_end]
-    sub     rcx, rdi
+    cmp     qword [rbx + ha_quic_conn.memory], 0
+    je      .own                            ; never carved, or wiped before
     xor     eax, eax
+    mov     rdi, [rbx + ha_quic_conn.key_slots]
+    mov     ecx, HA_QUIC_KEYS_OWN * httpasm_quic_key_size
     rep     stosb
+    mov     rdi, [rbx + ha_quic_conn.token]
+    mov     rcx, [rbx + ha_quic_conn.token_length]
+    rep     stosb
+    mov     rdi, [rbx + ha_quic_conn.reason]
+    mov     rcx, [rbx + ha_quic_conn.reason_length]
+    rep     stosb
+    mov     rdi, [rbx + ha_quic_conn.pool_own]
+    mov     ecx, [rbx + ha_quic_conn.pool_used]
+    shl     ecx, 8                          ; (a chunk is a block of HTTPASM_QUIC_POOL_BLOCK octets)
+    rep     stosb
+    cmp     qword [rbx + ha_quic_conn.dgram_next], 0
+    je      .datagrams                      ; none was ever queued
+    mov     rdi, [rbx + ha_quic_conn.dgram]
+    mov     ecx, [rbx + ha_quic_conn.dgram_room]
+    rep     stosb
+.datagrams:
+    lea     rdx, [rbx + ha_quic_conn.crypto + QS_APPLICATION * ha_quic_crypto_size]
+    call    ha_quic_crypto_wipe
+    cmp     qword [rbx + ha_quic_conn.handshake], 0
+    je      .own                            ; given back already (ha_quic_handshake_over)
+    call    ha_quic_handshake_wipe
 .own:
     mov     rdi, rbx
     xor     eax, eax

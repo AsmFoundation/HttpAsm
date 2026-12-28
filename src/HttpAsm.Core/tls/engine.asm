@@ -1401,9 +1401,12 @@ ha_tls_handshake:
     ret
 .too_long:
     ; A settled connection (ha_tls_settle) has no room for a message that it would refuse in any case: it is refused for what it
-    ; is, as it would be with the room - every type but KeyUpdate is unexpected there, and no KeyUpdate is so long.
+    ; is, as it would be with the room - every type but KeyUpdate is unexpected there, and no KeyUpdate is so long. (QUIC has none
+    ; at all: RFC 9001 6.)
     cmp     qword [rbx + httpasm_tls13_connection.message_capacity], TE_SETTLED_MESSAGE
     jne     .oversized
+    cmp     qword [rbx + httpasm_tls13_connection.quic], 0
+    jne     .unexpected
     cmp     ecx, HTTPASM_TLS_KEY_UPDATE
     jne     .unexpected
     mov     eax, -HTTPASM_TLS_ALERT_DECODE_ERROR
@@ -2558,11 +2561,15 @@ tls_wipe_spans:
 .ech_wipe:
     rep     stosb
 .quic:
-    ; (M4 step 3) the QUIC span, its size fixed (tls/engine.inc's QS_SIZE)
+    ; (M4 step 3) the QUIC span, its size fixed (tls/engine.inc's QS_SIZE), or a settled connection's: its head
     mov     rdi, [rsi + httpasm_tls13_connection.quic]
     test    rdi, rdi
     jz      .output
     mov     ecx, QS_SIZE
+    test    byte [rdi + QS_FLAGS], QF_SETTLED
+    jz      .quic_wipe
+    mov     ecx, QS_PEER
+.quic_wipe:
     rep     stosb
 .output:
     mov     rdi, [rsi + httpasm_tls13_connection.output]
@@ -2581,12 +2588,16 @@ tls_wipe_spans:
 ;   queues KeyUpdates and alerts alone - application data go through httpasm_tls13_send_to into its caller's own memory (httpasm_tls13_send
 ;   would find room for records of some hundred octets only). A client's certificate to be asked for later has no
 ;   place any more: httpasm_tls13_request_certificate answers -1.
+;   (2026-12-28) A QUIC connection settles as well: the head of its span - the secrets that no level has forgotten, the levels, the version - moves
+;   into the room before the two others, and what QUIC read by then is gone: the peer's transport parameters (httpasm_tls13_quic_params
+;   answers -1 again) and the caller's own, which TLS only ever pointed at.
 ;   Not settled, and nothing changed: a handshake not over; a client's connection (session tickets still come to it); TLS 1.2 (a renegotiation's
-;   hello is read before it is refused), QUIC (its span has the peer's parameters); one whose client gave a certificate
+;   hello is read before it is refused); one whose client gave a certificate
 ;   (httpasm_tls13_peer_certificates reads the chain where it is); an answer to a certificate's request, or a message, half there; output
 ;   waiting, as the tickets do that were made when the client's Finished was read. Ask again when the output has gone.
-;   In: rdi = the connection, rsi = the room, which has to outlive it, rdx = its octets. Out: eax = 0, or -1 (as above, or a room of less
-;   than TE_SETTLED_MESSAGE + TE_SETTLED_OUTPUT octets). A leaf but for tls_wipe_spans: clobbers rcx, rdx, rsi, rdi, r8.
+;   In: rdi = the connection, rsi = the room (8-aligned), which has to outlive it, rdx = its octets. Out: eax = 0, or -1 (as above, or a room of less
+;   than TE_SETTLED_MESSAGE + TE_SETTLED_OUTPUT octets, of HA_TLS_SETTLED_QUIC for QUIC). A leaf but for tls_wipe_spans: clobbers rcx, rdx, rsi,
+;   rdi, r8, r9.
 ; -----------------------------------------------------------------------------
 global ha_tls_settle:function hidden (ha_tls_settle.end - ha_tls_settle)
 align 16
@@ -2604,14 +2615,37 @@ ha_tls_settle:
     jne     .done
     ; (Half a message: a client may cut its KeyUpdate into two records, and send the first one right behind its Finished. The HTTPS server never asks
     ; while output waits, for it takes that as it comes: this look is for a caller that does.)
-    mov     rcx, [rdi + httpasm_tls13_connection.quic]
-    or      rcx, [rdi + httpasm_tls13_connection.message_length]
+    mov     rcx, [rdi + httpasm_tls13_connection.message_length]
     or      rcx, [rdi + httpasm_tls13_connection.output_end]    ; (0 once all of it was taken: httpasm_tls13_output_done)
     or      rcx, [rdi + httpasm_tls13_connection.flight]
     jnz     .done
     mov     r8, rsi
+    mov     r9, [rdi + httpasm_tls13_connection.quic]
+    test    r9, r9
+    jz      .spans
+    ; QUIC: its span's head first, before the span is wiped.
+    cmp     rdx, HA_TLS_SETTLED_QUIC
+    jb      .done
+    push    rdi
+    mov     rdi, rsi
+    mov     rsi, r9
+    mov     ecx, QS_PEER
+    rep     movsb
+    pop     rdi
+    mov     r9, r8                          ; where it is now
+    add     r8, QS_PEER
+    sub     rdx, QS_PEER
+.spans:
     mov     rsi, rdi
     call    tls_wipe_spans                  ; (rsi kept, eax = 0)
+    test    r9, r9
+    jz      .moved
+    mov     [rsi + httpasm_tls13_connection.quic], r9
+    mov     byte [r9 + QS_FLAGS], QF_SETTLED    ; (QF_PEER with it: the parameters are gone)
+    mov     [r9 + QS_PEER_LENGTH], rax
+    mov     [r9 + QS_PARAMS], rax
+    mov     [r9 + QS_PARAMS_LENGTH], rax
+.moved:
     mov     [rsi + httpasm_tls13_connection.peer], rax
     mov     [rsi + httpasm_tls13_connection.peer_capacity], rax
     mov     [rsi + httpasm_tls13_connection.ech], rax

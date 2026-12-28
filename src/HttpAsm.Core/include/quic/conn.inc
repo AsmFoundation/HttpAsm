@@ -74,6 +74,8 @@ QF_BLOCKED_TOLD     equ 0x04000000  ; (M4 step 12a) a DATA_BLOCKED or STREAM_DAT
 QF_CLOSE_UNDATED    equ 0x08000000  ; httpasm_quic_close closed, which has no clock: .close_deadline is counted
                                     ; from the last call's time until the next send or timer's run counts it
                                     ; anew (quic_conn.asm's ha_quic_close_dated)
+QF_HELD             equ 0x10000000  ; a packet was held for its key (.held): the slots have octets of the peer's, opened in place, for
+                                    ; as long as the memory does - an event may still point at them when the slot is free again
 
 ; Packet number spaces (.spaces[]): Initial, Handshake, Application (0-RTT and 1-RTT share it).
 QS_INITIAL          equ 0
@@ -218,8 +220,9 @@ CO_BLOCKED_BIDI     equ 0x10        ; STREAMS_BLOCKED (bidi)
 CO_BLOCKED_UNI      equ 0x20
 CN_STREAMS          equ 0x01        ; STREAMS: the peer raised MAX_STREAMS
 
-; The slot pools (.free_slots[], .peer_* arrays' index): the peer's bidirectional streams, its
-; unidirectional ones, ours.
+; The kinds of streams that are counted apart (the .peer_* arrays' index; which kind ha_quic_stream_new makes): the
+; peer's bidirectional streams, its unidirectional ones, ours. Any slot serves any of them: each kind stays within its own
+; count - the limits we advertise, .local_free - and the slots are as many as the three together.
 SP_BIDI             equ 0
 SP_UNI              equ 1
 SP_LOCAL            equ 2
@@ -242,7 +245,7 @@ struc ha_quic_stream
     .urgency:           resb 1      ; 0-7
     .pad0:              resb 1
     .next_news:         resd 1      ; the lists' links (slot + 1; 0 ends) - the free list uses
-    .next_send:         resd 1      ; .next_news
+    .next_send:         resd 1      ; .next_news (a slot that never had a stream has nothing: .slots_used)
     .next_control:      resd 1
     .held:              resd 1      ; its held chunks (chunk + 1), by ascending offset
     ; receiving
@@ -348,29 +351,44 @@ struc ha_quic_crypto
                                     ; .recv_offset, nothing waits (the common case skips the ring)
 endstruc
 
-; QKEY reg, slot: reg = the connection's key slot `slot` (KS_*); rbx the connection.
+; QKEY reg, slot: reg = the connection's own key slot `slot` (a KS_* below HA_QUIC_KEYS_OWN); rbx the connection.
 %macro QKEY 2
     mov     %1, [rbx + ha_quic_conn.key_slots]
     add     %1, (%2) * httpasm_quic_key_size
+    times -((%2) >= HA_QUIC_KEYS_OWN) db 0  ; (the handshake's: QKEY_HS)
 %endmacro
 
-; The key slots carved per connection (.key_slots, httpasm_quic_key each), by use:
-KS_INITIAL_RX       equ 0
-KS_INITIAL_TX       equ 1
-KS_EARLY            equ 2           ; 0-RTT: a client's to write, a server's to read - (M4 step 12a)
+; QKEY_HS reg, slot: reg = the handshake's key slot `slot` (a KS_* from HA_QUIC_KEYS_OWN on); rbx the connection. It is there until
+; ha_quic_handshake_over alone: whoever asks for one has seen that its level is not discarded.
+%macro QKEY_HS 2
+    mov     %1, [rbx + ha_quic_conn.handshake]
+    add     %1, ((%2) - HA_QUIC_KEYS_OWN) * httpasm_quic_key_size
+    times -((%2) < HA_QUIC_KEYS_OWN) db 0   ; (the connection's own: QKEY)
+%endmacro
+
+; The key slots carved per connection (httpasm_quic_key each), by use: the first ones are the connection's while it lives
+; (.key_slots), the others its handshake's (.handshake).
+KS_APP_RX           equ 0
+KS_APP_TX           equ 1
+KS_NEXT_RX          equ 2           ; the key update's next generation (4d)
+KS_NEXT_TX          equ 3
+KS_PREVIOUS_RX      equ 4           ; the generation before (4d)
+HA_QUIC_KEYS_OWN    equ 5
+KS_INITIAL_RX       equ 5
+KS_INITIAL_TX       equ 6
+KS_EARLY            equ 7           ; 0-RTT: a client's to write, a server's to read - (M4 step 12a)
                                     ; wiped by ha_quic_early_discard: a client's at its 1-RTT write
                                     ; key, a server's at its first 1-RTT packet (RFC 9001 4.9.3)
-KS_HANDSHAKE_RX     equ 3
-KS_HANDSHAKE_TX     equ 4
-KS_APP_RX           equ 5
-KS_APP_TX           equ 6
-KS_NEXT_RX          equ 7           ; the key update's next generation (4d)
-KS_NEXT_TX          equ 8
-KS_PREVIOUS_RX      equ 9           ; the generation before (4d)
+KS_HANDSHAKE_RX     equ 8
+KS_HANDSHAKE_TX     equ 9
 KS_INITIAL_OLD_RX   equ 10          ; a server after compatible negotiation: the original version's
                                     ; Initial read key, kept until a Handshake packet of the new
                                     ; version comes (RFC 9369 4.1-7#2)
 HA_QUIC_KEYS        equ 11
+HA_QUIC_TLS_AT      equ (HA_QUIC_KEYS - HA_QUIC_KEYS_OWN) * httpasm_quic_key_size   ; TLS's memory in the handshake's
+                                    ; part: right behind its keys
+HA_QUIC_TLS_ROOM    equ HA_TLS_SETTLED_QUIC ; and the octets that TLS keeps once the handshake is over, behind the
+                                    ; connection's own keys (ha_tls_settle)
 HA_QUIC_RANGES      equ 32          ; received ranges kept per space
 HA_QUIC_SENT_INITIAL equ 16         ; sent records: Initial
 HA_QUIC_SENT_HANDSHAKE equ 32       ; Handshake
@@ -559,8 +577,10 @@ struc ha_quic_conn
     .tls:               resb httpasm_tls13_connection_size  ; the TLS connection (16-aligned first)
     .tls_pad:           resb 8      ; (to a multiple of 16)
     .config:            resq 1      ; the httpasm_quic_config, kept by pointer
-    .memory:            resq 1      ; the caller's memory
-    .memory_end:        resq 1
+    .memory:            resq 1      ; the caller's memory (0: never carved, nothing in it to wipe)
+    .handshake:         resq 1      ; the part of it that the handshake alone needs (ha_quic_layout): its keys, TLS's memory,
+                                    ; both parameters, the Initial and Handshake levels' CRYPTO and records, the held packets.
+                                    ; 0 once it went back to whoever lent it (ha_quic_handshake_over)
     .state:             resd 1      ; QC_*
     .flags:             resd 1      ; QF_*
     .version:           resd 1      ; the version our long headers carry and our keys use
@@ -584,7 +604,7 @@ struc ha_quic_conn
     .crypto:            resb QS_COUNT * ha_quic_crypto_size ; by space: Initial, Handshake, 1-RTT
     .keys_rx:           resq HTTPASM_QUIC_LEVELS    ; by level; 0: none
     .keys_tx:           resq HTTPASM_QUIC_LEVELS
-    .key_slots:         resq 1      ; the carved keys' first (HA_QUIC_KEYS of them)
+    .key_slots:         resq 1      ; the connection's own keys (HA_QUIC_KEYS_OWN of them)
     .latest_rtt:        resq 1      ; RFC 9002 5 (us)
     .smoothed_rtt:      resq 1
     .rttvar:            resq 1
@@ -633,7 +653,10 @@ struc ha_quic_conn
     .streams:           resq 1      ; the slots (ha_quic_stream each), in the caller's memory
     .stream_hash:       resq 1      ; the ID index: dwords of slot + 1 (0: empty), .hash_mask + 1
     .hash_mask:         resd 1
-    .free_slots:        resd 3      ; the free lists (slot + 1) by pool: SP_BIDI, SP_UNI, SP_LOCAL
+    .free_slot:         resd 1      ; the slots whose streams ended (slot + 1), the last one first, by .next_news
+    .slots_used:        resd 1      ; how many slots ever had a stream: the first so many. Those behind them were never
+                                    ; written, so nobody may read one, and their pages are no memory yet
+    .pool_used:         resd 1      ; the blocks of its own pool that ever held octets: the first so many (what a wipe has to do)
     .news_head:         resd 1      ; streams with news, oldest first (slot + 1)
     .news_tail:         resd 1
     .control_head:      resd 1      ; streams owing control frames
@@ -681,8 +704,8 @@ struc ha_quic_conn
     .chunk_map:         resq 1      ; the pool's free map: a bit a chunk, set while free - taken lowest
                                     ; first, so a frame's blocks tend to lie side by side and are told as one
     .hash_shift:        resd 1      ; the ID index's home: the product's bits from this one up (HQ_HASH_LOW_BITS)
-    .local_free:        resd 1      ; (M5's client, C4a) slots free for streams of ours: .free_slots[SP_LOCAL]'s
-                                    ; length, kept as it is taken from and given to (httpasm_quic_streams_left)
+    .local_free:        resd 1      ; (M5's client, C4a) how many more streams of ours the slots allow: config.streams less
+                                    ; those open (httpasm_quic_stream_open, httpasm_quic_streams_left)
     ; ---- 4c: connection IDs, paths, DPLPMTUD ----
     .our_ids:           resb HA_QUIC_OUR_IDS * HA_QUIC_ID_SIZE      ; ha_quic_ourid each
     .peer_ids:          resb HA_QUIC_PEER_IDS * HA_QUIC_ID_SIZE     ; ha_quic_peerid each

@@ -1188,6 +1188,60 @@ public sealed class QuicServerTests
         sent >= 20_000 || (sent >= 150 && sent > 64 + clock.ElapsedMilliseconds + 100);
 
     /// <summary>
+    /// (2026-12-28) TLS has nothing more to say over QUIC once the handshake is over: a handshake message in a client's 1-RTT CRYPTO stream ends the
+    /// connection with unexpected_message (0x010a), a KeyUpdate too (RFC 9001 6-5#2), and one that would be as long as a certificate as much as a short one.
+    /// By then the server has room for 64 octets of a message and no more (ha_tls_settle), so it judges a long one by what it is: with the length for its
+    /// reason, a KeyUpdate's would have been decode_error (0x0132), as over TCP.
+    /// </summary>
+    /// <param name="type">The message's type: 24 is a KeyUpdate, 11 a Certificate.</param>
+    /// <param name="length">The octets that its header promises; 40 of them are sent at the most.</param>
+    [Theory]
+    [InlineData(24, 1)]
+    [InlineData(24, 1000)]
+    [InlineData(11, 1000)]
+    [Requirement("RFC9001-6-5#2")]
+    public void TakesNoHandshakeMessageOnceTheHandshakeIsOver(byte type, int length)
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, "ok"), workers: 1, edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        Assert.Equal("ok", Encoding.ASCII.GetString(client.Get("/").Body));     // (behind the handshake's end at the server too)
+        byte[] message = [type, 0, (byte)(length >> 8), (byte)length, .. new byte[Math.Min(length, 40)]];
+        client.Forge([0x06, 0x00, (byte)message.Length, .. message]);           // a CRYPTO frame: offset 0, the length, the octets
+        client.Pump(() => client.Closed is not null, what: "the server's close");
+        Assert.Equal((0x010aUL, QuicApi.EfPeer), (client.Closed!.A, client.Closed.Flags));
+    }
+
+    /// <summary>
+    /// (2026-12-28) Noise takes no place of a client's: datagrams that have all of a client's first one - its length, a long header of an Initial, a
+    /// version, the IDs - but nothing in them that opens have no connection made for them (RFC 9000 5.2.2-7, 5.2-6#2). On a server with one place
+    /// a client connects behind forty of them, and is served. (Each of them had that place until the idle timeout before, and the client was told
+    /// CONNECTION_REFUSED.)
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-5.2.2-7", "RFC9000-5.2-6#2")]
+    public void KeepsNoConnectionForNoise()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, "ok"), workers: 1, edit: quic.Options(connections: 1));
+        using var world = HqWorld();
+        using var raw = new RawUdp(server.Port);
+        for (int i = 0; i < 40; i++)
+        {
+            raw.Send(LongHeader(0xC0, QuicApi.V1, [0xF2, (byte)i, 3, 4, 5, 6, 7, 8], 1200));
+        }
+
+        Assert.Empty(raw.Receive(200));                                 // (nor is one answered: nobody asked for anything)
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        Assert.Equal("ok", Encoding.ASCII.GetString(client.Get("/").Body));
+    }
+
+    /// <summary>
     /// (M4 step 12a) Refusals come from the same bucket as every stateless reply (QD_REPLY_BURST, refilled at QD_REPLY_RATE
     /// a second): past the connection cap - one connection held, the cap one - a flood of client first Initials, each of
     /// which would be refused with CONNECTION_REFUSED (RFC 9000 5.2.2-5), gets no more refusals than the bucket and its

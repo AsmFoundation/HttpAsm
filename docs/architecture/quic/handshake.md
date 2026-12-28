@@ -34,7 +34,8 @@ connection: their data goes again in 0-RTT packets after the new Initial (RFC 90
 
 `httpasm_quic_accept` takes a client's first datagram: an Initial of an accepted version, the datagram 1,200
 octets at least (RFC 9000 14.1), its Destination ID 8 octets at least unless a Retry of this server gave a
-shorter one.
+shorter one. And an Initial packet in it has to open: noise in the shape of one starts nothing, and nothing is kept of it (RFC 9000
+5.2.2).
 
 - **Before the address is validated** the server sends at most three times what it received (RFC 9000 8.1),
   and `httpasm_quic_send` answers 0 when that limit holds.

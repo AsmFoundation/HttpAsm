@@ -26,7 +26,7 @@ behind a balancer, say. See [Alt-Svc](../architecture/http/alt-svc.md).
 
 | Option | Default | When to change it |
 |---|---|---|
-| `quic_connections` | 1,024 per worker | more concurrent QUIC clients per worker; each takes the configuration's memory and about 9 KiB |
+| `quic_connections` | 1,024 per worker | more concurrent QUIC clients per worker; each takes some 50 KiB while it is idle, and 190 KiB at the most with the usual limits ([Memory and threads](../architecture/memory-and-threads.md#a-servers-buffers)) |
 | `quic_retry_above` | never | a number of handshakes in progress past which new clients prove their address first: cheap insurance against spoofed floods |
 | `HTTPASM_SERVER_QUIC_RETRY` | off | every new client proves its address: a round trip more for each |
 | `HTTPASM_SERVER_URING` | epoll | servers whose traffic is mostly large answers over QUIC: io_uring measured 7-12% less of the server's work for 1 MiB answers |

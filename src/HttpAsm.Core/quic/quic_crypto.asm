@@ -225,9 +225,14 @@ ha_quic_pump:
     call    httpasm_tls13_quic_secret
     test    eax, eax
     jle     .next_row                       ; not there yet
-    movzx   eax, byte [r12 + r13 * 4 + 2]   ; the slot
-    imul    eax, eax, httpasm_quic_key_size
+    movzx   eax, byte [r12 + r13 * 4 + 2]   ; the slot: one of the connection's own, or of its handshake's (QKEY's place, or QKEY_HS's)
     mov     rdi, [rbx + ha_quic_conn.key_slots]
+    cmp     eax, HA_QUIC_KEYS_OWN
+    jb      .slot
+    sub     eax, HA_QUIC_KEYS_OWN
+    mov     rdi, [rbx + ha_quic_conn.handshake]
+.slot:
+    imul    eax, eax, httpasm_quic_key_size
     add     rdi, rax
     mov     esi, [rbx + ha_quic_conn.version]
     cmp     r14d, HTTPASM_QUIC_EARLY
@@ -594,7 +599,7 @@ ha_quic_discard:
     mov     qword [rbx + ha_quic_conn.keys_tx + r12 * 8], 0
     cmp     r12d, HTTPASM_QUIC_INITIAL
     jne     .tls
-    QKEY    rdi, KS_INITIAL_OLD_RX          ; (and the original version's Initial read key)
+    QKEY_HS rdi, KS_INITIAL_OLD_RX          ; (and the original version's Initial read key)
     call    .wipe
     and     dword [rbx + ha_quic_conn.flags], ~QF_OLD_INITIAL
     jmp     .done                           ; (TLS keeps no Initial secret)
@@ -638,7 +643,7 @@ ha_quic_early_discard:
     mov     rax, [rbx + ha_quic_conn.keys_rx + HTTPASM_QUIC_EARLY * 8]
     or      rax, [rbx + ha_quic_conn.keys_tx + HTTPASM_QUIC_EARLY * 8]
     jz      .done                           ; none installed: nothing to wipe or tell
-    QKEY    rdi, KS_EARLY
+    QKEY_HS rdi, KS_EARLY
     xor     eax, eax
     mov     ecx, httpasm_quic_key_size
     rep     stosb

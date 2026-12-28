@@ -26,13 +26,16 @@
  *   folded     HTTP/2 connections that are quiet, whose states are packed away (src/HttpAsm/fold.asm): their clients, which use HPACK's tables in both directions, find both as they left them, and every
  *              late frame, window and end is answered as before; those that wait for something keep their states;
  *   crowded    more connections over HTTP/2 than a worker keeps states for: it has no more blocks than it may, and each is served, also where several folded ones come back at once;
+ *   handshakes HTTP/3's connections: what the handshake of one needs is a buffer of the worker's, and it has that until the handshake is over and no longer: also where its last datagram comes behind
+ *              the first request's, where it never ends, where there is no memory for it, and where the server ends before; and a connection goes on for as long as it likes without it. No buffer keeps
+ *              anything of the handshakes that had it;
  *   stopped    a server that ends while its connections hold buffers leaves none behind; clients that are reading an answer when its grace is over get it cut there, and over TLS nothing that is no
  *              record: what is left of the answer never leaves in the clear, and no close_notify says that it was whole.
  *
  * Contents are made of their request's number, so one that has another's octets in it, or is a few octets off, is found.
  *
  * Usage: buffers [both|epoll|uring [ROUNDS [SEED]]]
- *   both     the servers on epoll, and at the same time in a process of its own on io_uring: what it does unless said
+ *   both     the servers on epoll and on io_uring at the same time: what it does unless said. On each backend HTTP/3's connections have a process of their own beside the one with all the other cases
  *   ROUNDS   so many times the mixed connections, each time others: 12 unless said
  *   SEED     where they start: a failure prints its own
  * Exit status: 0; 1 when a rule was broken (printed: the case, the connection, what came); 2 on a setup error.
@@ -64,6 +67,7 @@
 #include <unistd.h>
 
 #include "httpasm.h"
+#include "quic_peer.h"
 
 enum {
     FIRST = 16384,              /* a buffer of the smallest size holds so many octets, and each larger size four times as many, */
@@ -73,7 +77,9 @@ enum {
     REST = 1000,                /* ms: a worker looks so often at what it keeps (HA_BUFFER_REST_MS) */
     PAGE = 4096,
     STATE = LARGER + 1,         /* An HTTP/2 connection in use has its streams and HPACK's tables in a block of 21 KiB, lent to it like a buffer: the only blocks of a size between the first two. */
-    SORTS = STATE + 1,
+    QUIC = STATE + 1,           /* And a QUIC connection's own memory, for as long as it lives: a sort of block by itself, the only one of more than A_CONNECTION octets that has an alignment. */
+    A_CONNECTION = 100000,
+    SORTS = QUIC + 1,
     HOT = 1024,                 /* Of the connections that have no stream so many keep theirs, at the most (HA_H2_HOT). */
     BLOCKS = 4096,              /* buffers and states alive at once, at the most */
     BIGGEST = 16 << 20,         /* the largest answer: more than a client that does not read finds room for in the two kernels' sockets */
@@ -121,11 +127,12 @@ static void late(int signal)
 /* ---- Memory. The library's malloc and free are these: libhttpasm.so binds them here, as every program's own come first. */
 
 extern void *__libc_malloc(size_t);
+extern void *__libc_memalign(size_t, size_t);
 extern void *__libc_realloc(void *, size_t);
 extern void __libc_free(void *);
 
 static _Thread_local int ours;                  /* 1 on this program's own threads: only what the servers' workers ask for is counted */
-static struct { uint8_t *at; size_t size; } blocks[BLOCKS];     /* the buffers that are alive */
+static struct { uint8_t *at; size_t size; int class; } blocks[BLOCKS];  /* the buffers that are alive */
 static pthread_mutex_t blocks_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint8_t begins[PAGE / 16];       /* where in a page one of them ever began, by 16 octets: a pointer to elsewhere is none of them, and most need not be looked for */
 static _Atomic int alive_of[SORTS], made_of[SORTS];     /* by size: so many are alive, so many were made */
@@ -135,6 +142,7 @@ static _Atomic int refused;                     /* so many were refused */
 static _Atomic int no_states;                   /* 1: no block for a state is given; */
 static _Atomic int no_copies, copies_refused;   /* 1: none for anything smaller than a buffer, a folded state's copy among it; and how often one was asked for */
 static _Atomic int watched, small_ones;         /* a worker's thread, and so many blocks smaller than a buffer it asked for since it is watched */
+static _Atomic int no_connections;              /* so many QUIC connections are to get no memory of their own */
 static const uint64_t MARK = 0x6d616c6c6f632d31;        /* Each of those has two words before it, this and its size, where an allocator's own notes are: who frees it is told by that. */
 static _Atomic int small_alive;                 /* so many of them are not freed yet */
 
@@ -169,6 +177,54 @@ static size_t whole(size_t n)
     return (n + PAGE - 1) / PAGE * PAGE;
 }
 
+/* tells: where n octets hold something that is no number, or -1: sixteen in a row, none of them 0, of eight values at least. A secret of 32 octets does nearly always, and its keys do; times, packet
+ * numbers, offsets, pointers and bit maps never do. */
+static long tells(const uint8_t *at, size_t n)
+{
+    size_t row = 0;
+    for (size_t i = 0; i < n; i++) {
+        row = at[i] == 0 ? 0 : row + 1;
+        if (row < 16)
+            continue;
+        uint8_t seen[32] = { 0 };
+        int values = 0;
+        for (size_t k = i - 15; k <= i; k++) {
+            values += (seen[at[k] / 8] >> at[k] % 8 & 1) ^ 1;
+            seen[at[k] / 8] |= (uint8_t)(1 << at[k] % 8);
+        }
+        if (values >= 8)
+            return (long)(i - 15);
+    }
+    return -1;
+}
+
+/* block: n octets for a thread of the library's, counted as one of their class. They end where the page begins that nobody may touch: a buffer's size is a whole number of pages; any other may miss
+ * it by less than its alignment. */
+static void *block(size_t n, int class, size_t alignment)
+{
+    size_t pages = whole(n);
+    uint8_t *from = mmap(NULL, pages + PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (from == MAP_FAILED || mprotect(from + pages, PAGE, PROT_NONE) != 0)
+        unready("no pages for a buffer");
+    uint8_t *at = from + (pages - n) / alignment * alignment;
+    atomic_store(&begins[(uintptr_t)at % PAGE / 16], 1);
+    pthread_mutex_lock(&blocks_lock);
+    int i = 0;
+    while (i < BLOCKS && blocks[i].at != NULL)
+        i++;
+    if (i < BLOCKS) {
+        blocks[i].at = at;
+        blocks[i].size = n;
+        blocks[i].class = class;
+    }
+    pthread_mutex_unlock(&blocks_lock);
+    if (i == BLOCKS)
+        broken("more than %d buffers are alive", BLOCKS);
+    atomic_fetch_add(&alive_of[class], 1);
+    atomic_fetch_add(&made_of[class], 1);
+    return at;
+}
+
 void *malloc(size_t n)
 {
     static _Thread_local int self;
@@ -199,36 +255,30 @@ void *malloc(size_t n)
         errno = ENOMEM;
         return NULL;
     }
-    size_t pages = whole(n);
-    uint8_t *from = mmap(NULL, pages + PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (from == MAP_FAILED || mprotect(from + pages, PAGE, PROT_NONE) != 0)
-        unready("no pages for a buffer");
-    uint8_t *at = from + (pages - n) / 16 * 16;         /* its end where the page begins that nobody may touch (a buffer's size is a whole number of pages, one that is larger than all may miss it by 15 octets) */
-    atomic_store(&begins[(uintptr_t)at % PAGE / 16], 1);
-    pthread_mutex_lock(&blocks_lock);
-    int i = 0;
-    while (i < BLOCKS && blocks[i].at != NULL)
-        i++;
-    if (i < BLOCKS) {
-        blocks[i].at = at;
-        blocks[i].size = n;
+    return block(n, class, 16);
+}
+
+int posix_memalign(void **at, size_t alignment, size_t n)
+{
+    if (!ours && n >= A_CONNECTION && atomic_load(&no_connections) > 0) {
+        atomic_fetch_sub(&no_connections, 1);
+        atomic_fetch_add(&refused, 1);
+        return ENOMEM;
     }
-    pthread_mutex_unlock(&blocks_lock);
-    if (i == BLOCKS)
-        broken("more than %d buffers are alive", BLOCKS);
-    atomic_fetch_add(&alive_of[class], 1);
-    atomic_fetch_add(&made_of[class], 1);
-    return at;
+    *at = ours || n < A_CONNECTION ? __libc_memalign(alignment, n) : block(n, QUIC, alignment);
+    return *at == NULL ? ENOMEM : 0;
 }
 
 void free(void *p)
 {
     size_t n = 0;
+    int class = 0;
     if (p != NULL && atomic_load(&begins[(uintptr_t)p % PAGE / 16]) != 0) {
         pthread_mutex_lock(&blocks_lock);
         for (int i = 0; i < BLOCKS; i++)
             if (blocks[i].at == p) {
                 n = blocks[i].size;
+                class = blocks[i].class;
                 blocks[i].at = NULL;
                 break;
             }
@@ -244,8 +294,8 @@ void free(void *p)
         __libc_free(p);
         return;
     }
-    atomic_fetch_sub(&alive_of[class_of(n)], 1);
-    munmap((uint8_t *)p - (whole(n) - n) / 16 * 16, whole(n) + PAGE);
+    atomic_fetch_sub(&alive_of[class], 1);
+    munmap((void *)((uintptr_t)p / PAGE * PAGE), whole(n) + PAGE);      /* (it begins in its first page) */
 }
 
 void *realloc(void *p, size_t n)
@@ -369,6 +419,7 @@ static pthread_cond_t held_some = PTHREAD_COND_INITIALIZER;
 enum { OPEN, ENTERED, LET_GO };
 static _Atomic int gate;                        /* where w's handler is: a worker in it (ENTERED) goes on once the test says so (LET_GO) */
 static _Atomic uint32_t nobodys;                /* a request whose client has gone before its turn came: no handler may see it */
+static _Atomic int early_ones;                  /* so many came before their clients' handshakes were over (0-RTT) */
 
 /* bare: whether requests of a kind have no content (m's, which ask_fields makes, are not among them). */
 static int bare(char kind)
@@ -484,6 +535,8 @@ static void handler(void *context, httpasm_exchange *exchange)
     char kind = request_of(exchange, &whose, &n);
     const uint8_t *content = httpasm_exchange_body(exchange, &length);
     atomic_store(&tids[secure], (int)syscall(SYS_gettid));
+    if (httpasm_exchange_request(exchange)->flags & HTTPASM_REQUEST_EARLY_DATA)
+        atomic_fetch_add(&early_ones, 1);
     if (kind == 'h') {
         if (httpasm_exchange_defer(exchange) != 0)
             broken("httpasm_exchange_defer refused");
@@ -2415,6 +2468,650 @@ static void crowded(void)
     ports[0] = httpasm_server_port(servers[0]);
 }
 
+/* ---- HTTP/3. A client on the library's own QUIC connection, whose datagrams go one by one, or wait, and then go in another order. */
+
+struct quick {
+    httpasm_quic_connection *c;
+    uint8_t *memory;
+    int fd;
+    httpasm_quic_path path;
+    int connected, ended;
+    int bare;                   /* 1: it opens no control stream as its handshake ends, and so has nothing to say in a 1-RTT packet */
+    int deaf;                   /* 1: 1-RTT packets do not come to it, but are lost, so it has none to acknowledge; 2: nor do Handshake packets */
+    int heard;                  /* so many datagrams came to it, or parts of them */
+    uint64_t error;             /* what the server ended it with */
+    int64_t stream;             /* the request's that waits for its answer, or -1 */
+    uint32_t whose;
+    size_t n;                   /* whose content is to come, how much of it */
+    uint8_t *requests[8];       /* what was asked so far: the connection reads it until it is acknowledged */
+    int asks;
+    uint8_t *raw;               /* the answer's stream, HTTP/3's frames and all */
+    size_t raw_n, raw_room;
+    int keeps;                  /* 1: its datagrams do not go, but wait here; 2: those with 0-RTT packets do */
+    uint8_t kept[24][1500];
+    size_t kept_n[24];
+    int waiting;                /* so many */
+    int mute;                   /* 1: it says nothing at all, not even what it heard */
+    uint8_t session[4096];      /* what the server gave it for its next time, and how much */
+    int64_t session_n;
+};
+static uint16_t quick_port;
+static httpasm_quic_config quick_client;        /* every client's configuration: quic_peer.h's, and none of them ends for having been quiet while this program runs */
+
+/* quick_early: whether one of a client's datagrams has a 0-RTT packet in it. */
+static int quick_early(const uint8_t *datagram, size_t n)
+{
+    httpasm_quic_header_view view;
+    for (size_t at = 0; at < n && (datagram[at] & 0x80); at += view.length)
+        if (httpasm_quic_header(datagram + at, n - at, 8, &view) != 0)
+            broken("a client's datagram has a header that is none");
+        else if (view.type == HTTPASM_QUIC_PACKET_0RTT)
+            return 1;
+    return 0;
+}
+
+/* quick_speaks: all that a client has to say now goes, or is kept. */
+static void quick_speaks(struct quick *q)
+{
+    static uint8_t out[1 << 16];
+    httpasm_quic_burst burst;
+    int64_t n;
+    while (!q->mute && (n = httpasm_quic_send(q->c, out, sizeof out, qp_now(), &burst)) > 0)
+        for (size_t at = 0; at < (size_t)n; at += burst.size) {
+            size_t size = (size_t)n - at < burst.size ? (size_t)n - at : (size_t)burst.size;
+            if (!q->keeps || (q->keeps == 2 && !quick_early(out + at, size))) {
+                if (send(q->fd, out + at, size, 0) < 0) { }     /* (lost, then: it goes again) */
+                continue;
+            }
+            if (q->waiting == (int)(sizeof q->kept / sizeof q->kept[0]) || size > sizeof q->kept[0])
+                broken("a client over HTTP/3 has more to say than this program can keep");
+            memcpy(q->kept[q->waiting], out + at, size);
+            q->kept_n[q->waiting++] = size;
+        }
+}
+
+/* quick_lets_go: the kept datagrams from one to before another go at last. */
+static void quick_lets_go(struct quick *q, int from, int to)
+{
+    for (int i = from; i < to; i++)
+        if (send(q->fd, q->kept[i], q->kept_n[i], 0) != (ssize_t)q->kept_n[i])
+            unready("a datagram does not go");
+}
+
+/* quick_answered: an answer came whole: a head that says 200 (QPACK's static table has that as its 25th field), and its own content. */
+static void quick_answered(struct quick *q)
+{
+    uint8_t *content = malloc(q->n + 1);
+    if (content == NULL)
+        unready("no memory for an answer");
+    if (q->raw_n < 5 || q->raw[0] != 1 || q->raw[4] != 0xd9)
+        broken("an answer over HTTP/3 begins with %02x and no head of a 200", q->raw_n == 0 ? 0 : q->raw[0]);
+    long n = qp_h3_frames(q->raw, q->raw_n, content, q->n + 1);
+    long at = n == (long)q->n ? differs(content, q->n, q->whose, 0) : -1;
+    if (n != (long)q->n || at >= 0)
+        broken("an answer over HTTP/3 has %ld octets of content and not %zu, or not its own from octet %ld on", n, q->n, at);
+    free(content);
+    free(q->raw);
+    q->raw = NULL;
+    q->stream = -1;
+}
+
+/* quick_begins: a client's control stream, with which HTTP/3 begins. */
+static void quick_begins(struct quick *q)
+{
+    int64_t control = httpasm_quic_stream_open(q->c, 1);
+    if (control < 0 || httpasm_quic_stream_write(q->c, (uint64_t)control, qp_h3_control, sizeof qp_h3_control, 0) != 0)
+        broken("a client's control stream does not open");
+}
+
+/* quick_learns: what a call told a client. */
+static void quick_learns(struct quick *q, const httpasm_quic_event *events, int64_t count)
+{
+    if (count < 0)
+        broken("a client's QUIC connection refuses its own call: %lld", (long long)count);
+    for (int64_t i = 0; i < count; i++) {
+        const httpasm_quic_event *e = &events[i];
+        if (e->kind == HTTPASM_QUIC_EVENT_CONNECTED && !q->connected) {
+            if (!q->bare)
+                quick_begins(q);
+            q->connected = 1;
+        } else if (e->kind == HTTPASM_QUIC_EVENT_SESSION)
+            q->session_n = httpasm_quic_session_save(q->c, 0, q->session, sizeof q->session);
+        else if (e->kind == HTTPASM_QUIC_EVENT_CLOSED) {
+            q->ended = 1;
+            q->error = e->a;
+        } else if (e->kind == HTTPASM_QUIC_EVENT_STREAM_RESET && (int64_t)e->a == q->stream)
+            broken("a request's stream was reset: %llu", (unsigned long long)e->b);
+        else if (e->kind == HTTPASM_QUIC_EVENT_STREAM) {
+            int its = (int64_t)e->a == q->stream;       /* (else the server's own streams: read, and not looked at) */
+            if (its && e->length > q->raw_room - q->raw_n)
+                broken("%zu octets of an answer came over HTTP/3, and more, where its content has %zu", q->raw_n, q->n);
+            if (its && e->length != 0)
+                memcpy(q->raw + q->raw_n, e->data, e->length);
+            if (its)
+                q->raw_n += e->length;
+            if (e->length != 0)
+                httpasm_quic_stream_consumed(q->c, e->a, e->length);
+            if (its && (e->flags & HTTPASM_QUIC_EF_FIN))
+                quick_answered(q);
+        }
+    }
+}
+
+/* quick_heard: how much of a datagram of n octets comes to a client: to a deaf one what lies before the packets that it does not hear. (Initial packets come first in a datagram, then Handshake packets,
+ * and a 1-RTT packet is the last.) */
+static size_t quick_heard(struct quick *q, const uint8_t *datagram, size_t n)
+{
+    httpasm_quic_header_view view;
+    size_t at = 0;
+    while (q->deaf && at < n && (datagram[at] & 0x80)) {
+        if (httpasm_quic_header(datagram + at, n - at, 8, &view) != 0)
+            broken("the server's datagram has a header that is none");
+        if (q->deaf == 2 && view.type != HTTPASM_QUIC_PACKET_INITIAL)
+            break;
+        at += view.length;
+    }
+    size_t much = q->deaf ? at : n;
+    q->heard += much != 0;
+    return much;
+}
+
+/* quick_turn: a client hears what came, waiting for it so many ms at the most, does what is due, and says what it has to. */
+static void quick_turn(struct quick *q, int wait)
+{
+    static uint8_t in[1 << 16];
+    httpasm_quic_event events[64];
+    ssize_t n;
+    quick_speaks(q);
+    uint64_t due = httpasm_quic_deadline(q->c), t = qp_now();
+    struct pollfd p = { .fd = q->fd, .events = POLLIN };
+    poll(&p, 1, due <= t ? 0 : due - t < (uint64_t)wait * 1000 ? (int)((due - t + 999) / 1000) : wait);
+    while (!q->ended && (n = recv(q->fd, in, sizeof in, MSG_DONTWAIT)) > 0) {
+        size_t heard = quick_heard(q, in, (size_t)n);
+        if (heard != 0)
+            quick_learns(q, events, httpasm_quic_receive(q->c, in, heard, &q->path, 0, qp_now(), events, 64));
+    }
+    if (!q->ended && httpasm_quic_deadline(q->c) <= qp_now())
+        quick_learns(q, events, httpasm_quic_expire(q->c, qp_now(), events, 64));
+    quick_speaks(q);
+}
+
+/* quick_driven: a client goes on until its handshake is over and its request is answered. may_end: its end will do as well. Returns 1, or 0 when it ended. */
+static int quick_driven(struct quick *q, int may_end)
+{
+    long until = now() + PATIENCE * 1000;
+    while (!q->ended && (!q->connected || q->stream >= 0)) {
+        quick_turn(q, 20);
+        if (now() > until)
+            broken("nothing more came over HTTP/3 for %d s: %s", PATIENCE, q->connected ? "an answer is due" : "the handshake is not over");
+    }
+    if (q->ended && !may_end)
+        broken("the server ended a connection over HTTP/3 with error %llu", (unsigned long long)q->error);
+    return !q->ended;
+}
+
+/* quick_silent: a client goes on until neither side has anything to say for a while: what it heard is acknowledged. One that is left alone before that has its server ask for it, again and again. */
+static void quick_silent(struct quick *q)
+{
+    long until = now() + PATIENCE * 1000;
+    for (long heard = now(); !q->ended && now() - heard < 60;) {
+        struct pollfd p = { .fd = q->fd, .events = POLLIN };
+        if (httpasm_quic_deadline(q->c) <= qp_now() + 1000 || poll(&p, 1, 0) > 0)
+            heard = now();
+        quick_turn(q, 5);
+        if (now() > until)
+            broken("a connection over HTTP/3 does not come to rest");
+    }
+}
+
+/* quick_opened: a new client: its first datagram has gone, unless it is one that comes again: before is a client whose session it has, or NULL. That one may ask before anything else is said, so nothing
+ * has gone yet. */
+static struct quick *quick_opened(const struct quick *before)
+{
+    struct quick *q = calloc(1, sizeof *q);
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(quick_port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) }, from;
+    socklen_t size = sizeof from;
+    if (q == NULL || (q->c = aligned_alloc(64, (sizeof *q->c + 63) / 64 * 64)) == NULL || (q->memory = malloc(quick_client.memory)) == NULL
+        || (q->fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)) < 0 || connect(q->fd, (struct sockaddr *)&to, sizeof to) != 0
+        || getsockname(q->fd, (struct sockaddr *)&from, &size) != 0)
+        unready("no client over HTTP/3");
+    memset(q->c, 0, sizeof *q->c);
+    q->path.local.family = q->path.remote.family = AF_INET;
+    q->path.local.port = ntohs(from.sin_port);
+    q->path.remote.port = quick_port;
+    memcpy(q->path.local.address, &from.sin_addr, 4);
+    memcpy(q->path.remote.address, &to.sin_addr, 4);
+    q->stream = -1;
+    httpasm_tls13_client_options again = { .flags = HTTPASM_TLS_RESUME_EARLY_DATA };
+    if (before != NULL) {                       /* (its own copy: the connection reads it until its handshake is over) */
+        memcpy(q->session, before->session, sizeof q->session);
+        again.session = q->session;
+        again.session_length = (size_t)before->session_n;
+    }
+    if (httpasm_quic_connect(q->c, &quick_client, q->memory, quick_client.memory, &q->path, before != NULL ? &again : NULL, qp_now()) != 0)
+        unready("a client's QUIC connection does not begin");
+    if (before == NULL)
+        quick_speaks(q);
+    return q;
+}
+
+/* quick_asks: a request, as ask has it, in a stream of its own (not on its way yet: quick_speaks). One at a time. */
+static void quick_asks(struct quick *q, char kind, size_t n)
+{
+    uint8_t section[200];
+    size_t k = 0, content = bare(kind) ? 0 : n;
+    char target[40], number[16];
+    q->whose = ++numbers;
+    q->n = kind == 'u' ? 0 : n;
+    size_t t = (size_t)snprintf(target, sizeof target, "/%c/%u/%zu", kind, q->whose, n), w = (size_t)snprintf(number, sizeof number, "%u", q->whose);
+    static const uint8_t begins_with[] = { 0, 0, 0, 0xd7, 0x50, 1, 'a', 0x51 };         /* QPACK's static table alone: the method's place, :scheme https, :authority, and :path, whose value comes */
+    memcpy(section, begins_with, sizeof begins_with);
+    section[2] = bare(kind) ? 0xd1 : 0xd4;
+    k = sizeof begins_with;
+    k += qp_prefixed(section + k, t, 7, 0);
+    memcpy(section + k, target, t);
+    k += t;
+    memcpy(section + k, "\x27\0" "x-whose", 9);        /* (a name of seven octets) */
+    k += 9;
+    k += qp_prefixed(section + k, w, 7, 0);
+    memcpy(section + k, number, w);
+    k += w;
+    uint8_t *request = malloc(k + content + 20);
+    q->raw_room = q->n + 400;
+    q->raw_n = 0;
+    q->raw = malloc(q->raw_room);
+    if (request == NULL || q->raw == NULL || q->asks == (int)(sizeof q->requests / sizeof q->requests[0]))
+        unready("no room for a request over HTTP/3");
+    size_t at = 0;
+    request[at++] = 1;                          /* HEADERS */
+    at += qp_varint(request + at, k);
+    memcpy(request + at, section, k);
+    at += k;
+    if (content != 0) {
+        request[at++] = 0;                      /* DATA */
+        at += qp_varint(request + at, content);
+        for (size_t i = 0; i < content; i++)
+            request[at++] = octet(q->whose, i);
+    }
+    q->requests[q->asks++] = request;
+    q->stream = httpasm_quic_stream_open(q->c, 0);
+    if (q->stream < 0 || httpasm_quic_stream_write(q->c, (uint64_t)q->stream, request, at, 1) != 0)
+        broken("a request's stream does not open: %lld", (long long)q->stream);
+}
+
+/* quick_closed: a client's end. politely: the server is told, once. */
+static void quick_closed(struct quick *q, int politely)
+{
+    q->keeps = q->mute = 0;
+    if (politely && httpasm_quic_close(q->c, 0x100, 1, NULL, 0) == 0)   /* H3_NO_ERROR */
+        quick_speaks(q);
+    httpasm_quic_wipe(q->c);
+    close(q->fd);
+    for (int i = 0; i < q->asks; i++)
+        free(q->requests[i]);
+    free(q->raw);
+    free(q->memory);
+    free(q->c);
+    free(q);
+}
+
+/* quick_shakes: a client goes on until its handshake is over as far as it is concerned. */
+static void quick_shakes(struct quick *q)
+{
+    for (long until = now() + PATIENCE * 1000; !q->connected;) {
+        quick_turn(q, 20);
+        if (q->ended || now() > until)
+            broken("a handshake over HTTP/3 did not come so far");
+    }
+}
+
+/* half_done: a client whose handshake is over as far as it is concerned, while its server waits for the last of it: that waits here, kept. */
+static struct quick *half_done(void)
+{
+    struct quick *q = quick_opened(NULL);
+    q->keeps = 1;
+    quick_shakes(q);
+    return q;
+}
+
+/* quick_forged: a 1-RTT packet that a client never wrote, sealed under its own key and sent: one frame, of a type that has no fields. (Its number is one that the client does not come to.) */
+static void quick_forged(struct quick *q, uint32_t number, uint8_t frame)
+{
+    uint8_t packet[100] = { 0x43 }, secret[48];         /* a short header, whose packet number has four octets */
+    uint32_t suite;
+    httpasm_quic_key key;
+    memcpy(packet + 1, q->kept[0] + 6, 8);              /* the server's ID, as the client's long headers have it: behind the first octet, the version and the ID's length */
+    for (int i = 0; i < 4; i++)
+        packet[9 + i] = (uint8_t)(number >> (24 - 8 * i));
+    packet[13] = frame;                                 /* (and PADDING behind it) */
+    /* The TLS connection is the first thing in a QUIC connection, and level 3 is 1-RTT. */
+    if (httpasm_tls13_quic_secret((const httpasm_tls13_connection *)q->c, 3, 1, secret, &suite) <= 0 || httpasm_quic_key_init(&key, HTTPASM_QUIC_V1, (int)suite, secret) != 0
+        || httpasm_quic_seal(&key, packet, 13, 50, number) != 79 || send(q->fd, packet, 79, 0) != 79)
+        unready("no packet of a client's by another hand");
+}
+
+/* telling: how many buffers of the workers' hold something that is no number. (Nobody writes in one now: whose it is waits for a datagram. And nobody comes over TCP to this server, so none is an input
+ * or an output.) */
+static int telling(void)
+{
+    int many = 0;
+    pthread_mutex_lock(&blocks_lock);
+    for (int i = 0; i < BLOCKS; i++)
+        many += blocks[i].at != NULL && blocks[i].class != QUIC && tells(blocks[i].at, blocks[i].size) >= 0;
+    pthread_mutex_unlock(&blocks_lock);
+    return many;
+}
+
+/* passers_by: so many clients over HTTP/3 come, ask and go: their handshakes have what the worker has at hand. */
+static void passers_by(int many)
+{
+    for (int i = 0; i < many; i++) {
+        struct quick *q = quick_opened(NULL);
+        quick_driven(q, 0);
+        quick_asks(q, "geu"[i % 3], 700);
+        quick_driven(q, 0);
+        quick_closed(q, i % 5 != 0);
+    }
+}
+
+/* quick_config: the server's configuration over QUIC: quic_peer.h's, and it knows its clients again, who may ask with their first words. */
+static const httpasm_quic_config *quick_config(void)
+{
+    static httpasm_quic_config config;
+    static httpasm_tls13_server_config tls;
+    static httpasm_tls13_ticket_keys keys;
+    static uint8_t certificate[400];
+    static uint64_t filter[512];
+    const uint8_t *chain[1] = { qp_cert_der };
+    size_t lengths[1] = { sizeof qp_cert_der };
+    uint8_t secrets[48];
+    if (qp_setup() != 0)
+        unready("no QUIC configuration");
+    tls = qp_tls_server;
+    tls.ticket_keys = &keys;
+    tls.replay = (httpasm_tls13_replay *)filter;
+    tls.max_early_data = 0xffffffff;            /* (QUIC's one value: RFC 9001 4.6.1) */
+    config = *qp_server_config();
+    config.tls_server = &tls;
+    quick_client = qp_client_h3;
+    config.params.max_idle_timeout = quick_client.params.max_idle_timeout = ALARM * 1000;
+    if (httpasm_tls_random(NULL, secrets, sizeof secrets) != 0 || httpasm_tls13_ticket_keys_add(&keys, secrets, secrets + 16) != 0
+        || httpasm_tls13_replay_init(tls.replay, sizeof filter, 10000, httpasm_tls_time(NULL) - 60000) != 0     /* (a filter that has just begun lets nobody in) */
+        || httpasm_tls13_server_config_init(&tls, chain, lengths, 1, certificate, sizeof certificate) != 0 || httpasm_quic_config_init(&config) != 0
+        || httpasm_quic_config_init(&quick_client) != 0)
+        unready("no QUIC configuration that knows its clients again");
+    return &config;
+}
+
+/* handshakes: HTTP/3's connections. All that only a handshake needs is a buffer of the worker's, and each has one until its handshake is over, and none a moment longer. */
+static void handshakes(int uring)
+{
+    enum { MANY = 40, HALF = 6, MORE = 60, OWED = 3 };
+    struct quick *many[MANY], *half[HALF], *owed[OWED], *q;
+    int error = 0;
+    running = "HTTP/3 connections";
+    const httpasm_quic_config *config = quick_config();
+    others(4);                                  /* (the other two servers were started anew: their threads are new) */
+    int worker = tids[1];
+    settled(0, 0);
+    int small = small_alive;
+    httpasm_server_options options = { .handler = handler, .context = answers[1], .workers = 1, .address4 = htonl(INADDR_LOOPBACK), .max_body = MAX_BODY, .flags = uring ? HTTPASM_SERVER_URING : 0,
+        .quic = config };
+    httpasm_server *server = httpasm_server_create(&options, &error);
+    if (server == NULL || httpasm_server_start(server) != 0)
+        unready("no server over HTTP/3");
+    quick_port = httpasm_server_port(server);
+
+    /* One after another: the next handshake has the buffer of the last. (A look in between may give it back, and it is asked for again.) */
+    int before = made();
+    long since = now();
+    for (int i = 0; i < MANY; i++) {
+        many[i] = quick_opened(NULL);
+        quick_driven(many[i], 0);
+        quick_asks(many[i], 'e', 300);
+        quick_driven(many[i], 0);
+        quick_silent(many[i]);
+    }
+    int most = 2 * (1 + (int)((now() - since) / REST));
+    if (made() - before > most)
+        broken("%d handshakes, one after another, had %d buffers made for them, and not %d at the most", MANY, made() - before, most);
+    settled(0, 0);
+    if (alive_of[QUIC] != MANY)
+        broken("%d connections are alive over HTTP/3, and not %d", alive_of[QUIC], MANY);
+    asleep();
+
+    /* What is left of each has all that it needs: it changes its keys, twice, and is served by the handler and by another thread. */
+    running = "HTTP/3 connections that go on without their handshakes' memory";
+    for (int i = 0; i < MANY; i += 4) {
+        for (int k = 0; k < 2; k++) {
+            /* (The second change has to wait until the first one was heard of: a few round trips, and three timeouts of a probe.) */
+            for (long until = now() + PATIENCE * 1000; httpasm_quic_update_keys(many[i]->c, qp_now()) != 0; quick_turn(many[i], 5))
+                if (now() > until || many[i]->ended)
+                    broken("client %d may not change its keys a %s time: its connection is in state %d (ended: %d, error %llu)", i, k == 0 ? "first" : "second", httpasm_quic_state(many[i]->c), many[i]->ended,
+                        (unsigned long long)many[i]->error);
+            quick_asks(many[i], (i / 4 + k) % 3 == 0 ? 'h' : 'e', 5000);
+            quick_driven(many[i], 0);
+        }
+    }
+    settled(0, 0);
+
+    /* Handshakes that are not over: each holds its buffer while others come and go, and none any more once its last datagram came. */
+    running = "HTTP/3 handshakes that are not over";
+    for (int i = 0; i < HALF; i++)
+        half[i] = half_done();
+    passers_by(MORE);
+    settled(HALF, 0);
+    if (telling() != HALF)                      /* (else the silence of those that are over would say nothing) */
+        broken("%d buffers hold a handshake's secrets, where %d handshakes are half done", telling(), HALF);
+    for (int i = 0; i < HALF; i++) {
+        half[i]->keeps = 0;
+        quick_lets_go(half[i], 0, half[i]->waiting);
+        quick_asks(half[i], 'e', 3000);
+        quick_driven(half[i], 0);
+    }
+    settled(0, 0);
+
+    /* The first request comes before the handshake's last datagram, as it may on any network. The server keeps it, in the very memory that this datagram ends the need for, and reads it there. The client
+     * says nothing more from then on, so nothing can come a second time. Every other one is answered later, by another thread: that finds all of it, though other handshakes had that memory since. */
+    running = "an HTTP/3 request that comes before its handshake is over";
+    for (int i = 0; i < 6; i++) {
+        q = half_done();
+        int last = q->waiting;
+        answers_up_to(numbers);
+        quick_asks(q, i & 1 ? 'h' : 'e', 500 * (size_t)i + 1);  /* one datagram to three */
+        quick_speaks(q);
+        if (q->waiting < last + 1 + i * 500 / 1500)
+            broken("a request of %d octets went in %d datagrams", 500 * i + 1, q->waiting - last);
+        quick_lets_go(q, last, q->waiting);
+        pause_ms(20);
+        if (q->stream < 0)
+            broken("a request was answered before its handshake was over");
+        quick_lets_go(q, 0, last);
+        q->mute = 1;
+        if (i & 1) {
+            for (long until = now() + PATIENCE * 1000; held_up_to(UINT32_MAX) == 0; pause_ms(1))
+                if (now() > until)
+                    broken("the request did not come to its handler");
+            passers_by(5);
+        }
+        answers_up_to(UINT32_MAX);
+        quick_driven(q, 0);
+        quick_closed(q, 1);
+    }
+    settled(0, 0);
+
+    /* A client that comes again, and asks before its handshake is over: it is answered at once, and its handshake has its buffer until its last datagram, which comes much later. */
+    running = "HTTP/3 clients that come again and ask at once";
+    for (int i = 0; i < 4; i++) {
+        if (many[i]->session_n <= 0)
+            broken("a client got nothing to come again with");
+        q = quick_opened(many[i]);
+        quick_asks(q, "geue"[i], 900);
+        quick_speaks(q);
+        q->keeps = 1;
+        quick_driven(q, 0);
+        if (early_ones != i + 1)
+            broken("%d of %d requests came before their handshakes were over", early_ones, i + 1);
+        if (i == 3)
+            settled(1, 0);
+        q->keeps = 0;
+        quick_lets_go(q, 0, q->waiting);
+        quick_asks(q, 'e', 300);
+        quick_driven(q, 0);
+        quick_silent(q);
+        quick_closed(half[i], 1);               /* (its place is for one that came again) */
+        half[i] = q;
+    }
+    settled(0, 0);
+
+    /* What looks like a client's first words, and does not open: it had its memory by then, and both parts of that go back. */
+    running = "datagrams that only look like an HTTP/3 client's first";
+    int connections = alive_of[QUIC], tried = made_of[QUIC];
+    q = quick_opened(many[0]);
+    q->keeps = 1;
+    quick_speaks(q);
+    for (int i = 0; i < q->waiting; i++)
+        q->kept[i][q->kept_n[i] - 1] ^= 1;      /* (the last octet of its seal) */
+    quick_lets_go(q, 0, q->waiting);
+    for (long until = now() + PATIENCE * 1000; made_of[QUIC] == tried; pause_ms(1))
+        if (now() > until)
+            broken("no memory was made for one: it was refused for something else than this program meant");
+    settled(0, 0);
+    if (alive_of[QUIC] != connections)
+        broken("%d connections are alive over HTTP/3, and not %d", alive_of[QUIC], connections);
+    quick_closed(q, 0);
+
+    /* A client that comes again, and whose request in 0-RTT packets comes behind all of its handshake. A server opens such packets until the first 1-RTT packet comes; this client says nothing in one and hears
+     * none. So the handshake is over, and the key of what is still to come lies in its memory: the server keeps that until then. (The request is asked once the server's first packet came, before the rest of
+     * its flight: packets to the ID that the client had made up find nobody any more behind the handshake. And it comes once: the client says nothing more.) */
+    running = "an HTTP/3 request in 0-RTT packets that comes behind its handshake";
+    q = quick_opened(many[4]);
+    q->keeps = 2;
+    q->bare = 1;
+    q->deaf = 2;
+    quick_speaks(q);
+    for (long until = now() + PATIENCE * 1000; q->heard == 0; quick_turn(q, 20))
+        if (now() > until)
+            broken("the server says nothing to a hello");
+    quick_asks(q, 'u', 3000);                   /* (its answer is a head alone: the server has heard nothing for so long that it says little at a time) */
+    quick_speaks(q);
+    if (q->waiting < 3)
+        broken("%d of a client's datagrams have 0-RTT packets, where its request takes three", q->waiting);
+    q->deaf = 1;
+    quick_shakes(q);                            /* (the server says once more what the client did not hear) */
+    settled(1, 0);
+    if (q->stream < 0)
+        broken("a request was answered before it came");
+    q->mute = 1;
+    q->deaf = 0;
+    quick_lets_go(q, 0, q->waiting);
+    quick_driven(q, 0);
+    q->mute = q->keeps = 0;
+    quick_begins(q);
+    quick_silent(q);
+    settled(0, 0);
+    quick_closed(q, 1);
+
+    /* Packets that wait for the handshake's end, and the first of them is one that no client may send. The connection fails over it with the other one still waiting, and hears more datagrams until its end:
+     * whoever gave the memory back in between would look for that one in nobody's. */
+    running = "an HTTP/3 client whose waiting packet is a fault";
+    q = half_done();
+    quick_forged(q, 1000, 0x1e);                /* HANDSHAKE_DONE, which is a server's (RFC 9000 19.20) */
+    quick_forged(q, 1001, 1);                   /* PING */
+    pause_ms(20);
+    quick_lets_go(q, 0, q->waiting);
+    for (int i = 0; i < 5; i++) {
+        pause_ms(2);
+        quick_forged(q, 1002 + (uint32_t)i, 1);
+    }
+    q->keeps = 0;
+    for (long until = now() + PATIENCE * 1000; !q->ended; quick_turn(q, 20))
+        if (now() > until)
+            broken("the server takes it");
+    if (q->error != 0x0a)
+        broken("the server ended it with %llu and not with PROTOCOL_VIOLATION", (unsigned long long)q->error);
+    quick_closed(q, 0);
+    settled(0, 0);
+
+    /* What a handshake leaves in its buffer, which rests with the worker then, for a second: numbers at the most. (Looked at while it rests, for its pages are the kernel's before it goes. Should this program
+     * be held up for so long that none is there any more: once more.) */
+    running = "what is left of an HTTP/3 handshake";
+    for (int tries = 0, there = 0; there == 0; tries++) {
+        if (tries == 20)
+            broken("no buffer rests with the worker behind a handshake, twenty times");
+        q = quick_opened(NULL);
+        quick_driven(q, 0);
+        quick_silent(q);
+        there = alive();
+        if (telling() != 0)
+            broken("a buffer whose handshake is over holds something of it");
+        quick_closed(q, 1);
+    }
+
+    /* No memory for a handshake: its client is told, and the next one is served. */
+    running = "an HTTP/3 handshake that finds no memory";
+    settled(0, 0);
+    refused = 0;
+    refusing = 1;
+    q = quick_opened(NULL);
+    if (quick_driven(q, 1))
+        broken("it went on without a buffer");
+    if (refused != 1 || q->error != 2)
+        broken("%d buffers were refused, and the client was told %llu and not CONNECTION_REFUSED", refused, (unsigned long long)q->error);
+    quick_closed(q, 0);
+    passers_by(1);
+
+    /* And memory for its handshake, but none for the connection itself: the buffer goes back at once. */
+    running = "an HTTP/3 connection that finds no memory";
+    settled(0, 0);
+    no_connections = 1;
+    q = quick_opened(NULL);
+    if (quick_driven(q, 1))
+        broken("it went on without memory");
+    if (refused != 2 || q->error != 2)
+        broken("%d connections were refused their memory, and the client was told %llu and not CONNECTION_REFUSED", refused - 1, (unsigned long long)q->error);
+    quick_closed(q, 0);
+    settled(0, 0);
+    passers_by(1);
+
+    /* Clients that left while their answers are owed: the server has the connections until those are given, and no buffers. */
+    running = "HTTP/3 clients that leave before their answers";
+    answers_up_to(numbers);
+    for (int i = 0; i < OWED; i++) {
+        owed[i] = quick_opened(NULL);
+        quick_driven(owed[i], 0);
+        quick_asks(owed[i], 'h', 200);
+        quick_speaks(owed[i]);
+    }
+    for (long until = now() + PATIENCE * 1000; held_up_to(UINT32_MAX) != OWED; pause_ms(1))
+        if (now() > until)
+            broken("%d requests wait for their answers, and not %d", held_up_to(UINT32_MAX), OWED);
+    for (int i = 0; i < OWED; i++)
+        quick_closed(owed[i], 1);
+    settled(0, 0);
+    if (alive_of[QUIC] < MANY + OWED)
+        broken("%d connections are alive over HTTP/3, where %d are open and %d more are owed an answer", alive_of[QUIC], MANY, OWED);
+    answers_up_to(UINT32_MAX);
+
+    /* The end, some handshakes not over and the first clients still there: nothing is left. */
+    running = "a server over HTTP/3 that ends";
+    for (int i = 0; i < HALF; i++) {
+        quick_closed(half[i], 1);
+        half[i] = half_done();
+    }
+    for (long until = now() + PATIENCE * 1000; held_up_to(UINT32_MAX) != 0; pause_ms(1))
+        if (now() > until)
+            broken("%d requests are not answered yet", held_up_to(UINT32_MAX));
+    httpasm_server_destroy(server);
+    if (alive() != 0 || alive_of[QUIC] != 0 || small_alive != small)
+        broken("%d buffers, %d connections and %d smaller blocks are alive behind their server", alive(), alive_of[QUIC], small_alive - small);
+    for (int i = 0; i < HALF; i++)
+        quick_closed(half[i], 0);
+    for (int i = 0; i < MANY; i++)
+        quick_closed(many[i], 0);
+    tids[1] = worker;
+}
+
 /* stopped: the end of the servers, while some of their connections hold something: nothing is left of them. */
 static void stopped(void)
 {
@@ -2466,8 +3163,8 @@ static void stopped(void)
         closed(lanes[k], 0);
 }
 
-/* on: every case on one backend. */
-static void on(int uring, int rounds)
+/* on: every case on one backend: those over TCP, or HTTP/3's (over_quic). rounds: how often the mixed connections. */
+static void on(int uring, int over_quic, int rounds)
 {
     backend = uring ? "io_uring" : "epoll";
     uint64_t first = seed;
@@ -2492,6 +3189,12 @@ static void on(int uring, int rounds)
     started();
     if (httpasm_server_io(servers[0]) != (uring ? HTTPASM_SERVER_IO_URING : HTTPASM_SERVER_IO_EPOLL))
         unready("the server has another backend than it was asked for");
+    if (over_quic) {
+        handshakes(uring);
+        printf("buffers: %s, over HTTP/3: a handshake has a buffer until it is over, and leaves nothing in it: %d buffers made for %d connections\n", backend, made(), made_of[QUIC]);
+        fflush(stdout);
+        return;
+    }
     frames();                                   /* (first, for what a worker keeps would hide what it asks for) */
     idle();
     holding();
@@ -2535,12 +3238,19 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: buffers [both|epoll|uring [ROUNDS [SEED]]]\n");
         return 2;
     }
-    pid_t other = 0;                            /* both at once, each in a process of its own: neither's workers and blocks are the other's */
-    if (strcmp(which, "both") == 0) {
-        if ((other = fork()) < 0)
-            unready("no process for the other backend");
-        which = other == 0 ? "uring" : "epoll";
+    /* Each backend, and on each what comes over TCP and over QUIC, all at once in processes of their own: no one's workers and blocks are another's. This one waits for them. */
+    int part = 0, ended = 0, failed = 0;
+    pid_t child = -1;
+    for (part = 0; part < 4 && child != 0; part++)
+        if ((strcmp(which, "both") == 0 || strcmp(which, part & 2 ? "uring" : "epoll") == 0) && (child = fork()) < 0)
+            unready("no process for a part");
+    if (child != 0) {
+        while (wait(&ended) > 0)
+            if (ended != 0 && failed == 0)
+                failed = WIFEXITED(ended) ? WEXITSTATUS(ended) : 1;     /* (it printed what) */
+        return failed;
     }
+    part--;                                     /* (the loop counted once more) */
     ours = 1;
     signal(SIGALRM, late);
     alarm(ALARM);
@@ -2556,9 +3266,6 @@ int main(int argc, char **argv)
     pthread_t thread;
     if (pthread_create(&thread, NULL, later, NULL) != 0)
         unready("no thread");
-    on(strcmp(which, "uring") == 0, rounds);
-    int ended = 0;
-    if (other > 0 && (waitpid(other, &ended, 0) != other || ended != 0))
-        return WIFEXITED(ended) ? WEXITSTATUS(ended) : 1;       /* (it printed what) */
+    on(part >> 1, part & 1, rounds);
     return 0;
 }
