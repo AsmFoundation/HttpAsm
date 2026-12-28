@@ -123,7 +123,14 @@ typedef struct httpasm_server_options {
      * does (a GC, a blocked thread) holds up accepting, handshakes, parsing or refusals. A request
      * that finds its worker's ring full is refused at once (httpasm_exchange_refuse: HTTP/1.1 with
      * refusal_status and refusal_retry_after, HTTP/2 with REFUSED_STREAM), never reaching the
-     * caller. */
+     * caller.
+     * One connection's requests may be with the caller at the same time, over HTTP/1.1 as over HTTP/2: of
+     * those that a client sent without waiting for the answers, up to 32 that follow one another, came whole,
+     * have a safe method (GET, HEAD, OPTIONS, TRACE) and no content are published together, as RFC 9112
+     * 9.3.2 allows. Answer them in any order: the answers leave in the requests' order, and one that comes
+     * early is kept until its turn. Any other request waits for the answers to those before it. Where the
+     * server finds no memory for an answer the connection ends in its place, and what the caller answers to
+     * the requests behind it goes nowhere. */
     uint32_t ring_slots;
     uint16_t refusal_status;    /* a full ring's HTTP/1.1 answer: 0 = 503 (RFC 9110 15.6.4), or
                                    400-599 (429: RFC 6585 4) */

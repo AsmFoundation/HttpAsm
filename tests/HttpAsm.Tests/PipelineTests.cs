@@ -161,7 +161,7 @@ public sealed class PipelineTests
     /// the last answer to a group is given, nothing behind it is handed over.
     /// </summary>
     [Fact]
-    [Requirement("RFC9112-9.3.2-1#2", "RFC9112-9.3.2-1#3", "RFC9112-9.3.2-1#1")]
+    [Requirement("RFC9112-9.3.2-1#2", "RFC9112-9.3.2-1#3")]
     [Trait("Heap", "checked")]
     public void HandsOverTogetherWhatMayRunSideBySide()
     {

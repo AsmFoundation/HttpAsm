@@ -28,7 +28,7 @@ waits without a timeout at all. Nothing ticks. A turn:
 5. **Answers posted from other threads:** the worker takes its lock-free stack whole and appends each answer
    to its connection; requests pipelined behind them are parsed and go in this turn too. A connection's answers leave together, 64 KiB
    of them at a time: over HTTP/2, where many streams are answered at once, one send for all of them costs a sixth of the CPU that one for each did
-   (32 in flight, 2026-12-27).
+   (32 in flight, 2026-12-27), and over HTTP/1.1, where a client pipelines, a ninth (16 in flight, 2026-12-28).
 6. **QUIC's output:** every connection with something to send, the turn's answers included, then one
    `sendmmsg` per family.
 7. **Memory:** once a second, while there is any, buffers that no connection needed since go back to the allocator, and HTTP/2 connections that were quiet since are
@@ -47,7 +47,8 @@ A server is created with exactly one of the two:
   publishes the turn's requests into its own ring at the turn's end, or as soon as 64 have gathered. One
   thread per worker takes them in batches (`httpasm_ring_take`), sleeping on a futex while the ring is
   empty, and answers them from any thread. The worker never calls the program, so a garbage collection or
-  a blocked thread holds up nothing of the network side. A request that finds its worker's ring full is
+  a blocked thread holds up nothing of the network side. Requests that an HTTP/1.1 client sent without waiting for the answers go
+  into the ring together, as far as they may be worked on side by side ([Pipelining](../http/http1.md#the-connection)). A request that finds its worker's ring full is
   refused at once (HTTP/1.1 with `refusal_status`, 503 by default, or 429 with Retry-After; HTTP/2 with
   REFUSED_STREAM; HTTP/3 with H3_REQUEST_REJECTED) and never reaches the program.
 
@@ -55,12 +56,15 @@ A server is created with exactly one of the two:
 
 `httpasm_exchange_defer` in the handler keeps the exchange open: its connection waits, and so do the
 requests pipelined behind it, since answers leave in request order. HTTP/2 and HTTP/3 streams are
-independent: a deferred stream holds up nothing else.
+independent: a deferred stream holds up nothing else. While a connection waits, what its client sends on stays in the socket. Nothing is asked of the kernel for that until something
+comes: nearly every client sends nothing before it has its answer.
 
 Answered from another thread, the answer is serialized on that thread - the writer touches no worker
 state - posted on the worker's lock-free stack (a compare-and-swap), and the worker's eventfd is written if
 the worker sleeps; a busy worker takes its stack at the end of its turn. Of all who post while it sleeps the first two write, and the
-others leave it to them: one thread that stands still before its write holds up nobody. Each worker's eventfd and stack
+others leave it to them: one thread that stands still before its write holds up nobody. An answer of some hundred octets is written into the memory that its request
+has left over, which is the exchange's own until then: over HTTP/1.1 the rest of the records' area, 4 KiB less 32 octets a field, over HTTP/2 the rest of the stream's block of
+2 KiB. So no memory is taken for it and none given back. A longer one has a block of its own, which one thread allocates and another frees: an allocator's dearest case. Each worker's eventfd and stack
 live as long as the server, not only while it runs: an answer may come at any time, after a stop too, and
 then waits for the next start or for `httpasm_server_destroy`, which frees it.
 

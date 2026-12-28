@@ -41,8 +41,11 @@ and a v2 version SSE4.2 (see [CPU tiers](../cpu-tiers.md)).
 - **The input buffer always starts with the current message,** which the parser reads in place. When a body
   is larger than the buffer, the buffer grows, and every pointer into it moves by the same distance.
 - **Pipelining:** every request a read brought is answered before the flush, in request order, so pipelined
-  requests cost one send for the batch (RFC 9112 9.3.2). A request deferred to another thread holds the ones
-  behind it: answers leave in order.
+  requests cost one send for the batch (RFC 9112 9.3.2). A request that a handler defers holds up the ones
+  behind it: answers leave in order. With [rings](../engine/workers.md#handlers-and-rings) those that a server may work on
+  side by side do not wait for each other: up to 32 that came whole, all with a safe method (GET, HEAD, OPTIONS, TRACE) and without
+  a content, are handed over together. Their answers may come in any order and leave in the requests'. A POST, or whatever
+  else comes between, waits until those before it are answered.
 - **Back-pressure:** while more than 1 MiB of output waits to be sent, the connection is not read.
 - **Persistence:** a connection stays open after an answer unless the request asked to close it, or is
   HTTP/1.0 without keep-alive (RFC 9112 9.3), or is a CONNECT: every CONNECT is answered with an error, and a

@@ -7,8 +7,8 @@
   in the caller's buffer, a parsed request in the caller's `httpasm_request` and field array, with pointers
   into the caller's own octets. Those pointers are valid while that buffer is.
 - **The library allocates for what it owns.** A server allocates its workers when created and each
-  connection when it is accepted; an answer given from another thread is serialized into one allocation
-  and posted to the worker. A client allocates its connection's buffers. A trust or CRL store is built in
+  connection when it is accepted; an answer given from another thread is written into what its request's
+  memory has left, or into one allocation where that is too small, and posted to the worker. A client allocates its connection's buffers. A trust or CRL store is built in
   the caller's room (`httpasm_trust_store_init`, sized by `httpasm_trust_store_room`), or loaded from files
   into memory the library allocates (`httpasm_trust_store_load`, freed by `httpasm_trust_store_free`). The
   online verifier (`httpasm_online_create`) allocates its caches. A cookie store (`httpasm_cookies_create`)
@@ -39,6 +39,8 @@ no buffer. Its worker does, and lends it one for as long as something is in it:
 | Over TLS, a buffer for the records from the socket and one for those to it | a record that comes, or one that goes | none is in it |
 | Over TLS, the memory of the handshake (`httpasm_tls13_server_config.memory`) | the accept | the client's Finished was read and the tickets have left. A connection whose client gave a certificate keeps it, for a handler may ask for the chain, and so does TLS 1.2 |
 | Over HTTP/2, 21 KiB for the streams and HPACK's two tables | the client's preface, and its next frames after a pause | the connection was quiet for a second |
+| Over HTTP/2, 2 KiB for each stream that a client opens: what the engine knows of it, its request's head, and a small answer | the request's HEADERS | the stream has closed and nobody owes it an answer. A head that does not fit has a block of the allocator's, and so has a longer answer |
+| Over HTTP/1.1, 20 KiB for the requests that are handed over [together](http/http1.md#the-connection): their records, and up to 1 KiB for the answer to each | the second of them | the last one is answered |
 | Over HTTP/3, the memory of the handshake: its keys, TLS's, and what the Initial and Handshake packets need | a client's first datagram | the client's last handshake packet was read, and no 0-RTT packet of its can come any more. A connection whose client gave a certificate keeps it |
 
 **What an idle connection costs** is its record and, over HTTP/2, some hundred octets more. Resident memory of the server, one worker, 5,000 connections that
