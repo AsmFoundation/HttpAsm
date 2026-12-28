@@ -8,9 +8,9 @@ namespace HttpAsm.AspNetCore.Kestrel.Internal;
 /// </summary>
 /// <remarks>
 /// <para>What it can do is what Kestrel's request stream can, though all of the content is there: it does not seek, so that
-/// <c>EnableBuffering</c> keeps a copy as it does there, which can be read again behind the answer; it refuses synchronous
-/// reads unless they are allowed; and disposing it, as a StreamReader over it does, leaves it readable. Once bodies stream
-/// (P2) it could do no more either.</para>
+/// <c>EnableBuffering</c> keeps a copy as it does there, which can be read again until the request is over, by a callback
+/// behind the answer too; it refuses synchronous reads unless they are allowed; and disposing it, as a StreamReader over it
+/// does, leaves it readable. Once bodies stream (P2) it could do no more either.</para>
 /// <para>There is a new one for each request that has content, and none is used again. An app that goes on reading behind its
 /// answer, from a task that nobody awaited, is wrong on any server; here it must never see another client's content.</para>
 /// </remarks>
