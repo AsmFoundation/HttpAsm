@@ -2964,6 +2964,23 @@ static void handshakes(int uring)
     }
     settled(0, 0);
 
+    /* What looks like a client's first words, and does not open: it had its memory by then, and both parts of that go back. */
+    running = "datagrams that only look like an HTTP/3 client's first";
+    int connections = alive_of[QUIC], tried = made_of[QUIC];
+    q = quick_opened(many[0]);
+    q->keeps = 1;
+    quick_speaks(q);
+    for (int i = 0; i < q->waiting; i++)
+        q->kept[i][q->kept_n[i] - 1] ^= 1;      /* (the last octet of its seal) */
+    quick_lets_go(q, 0, q->waiting);
+    for (long until = now() + PATIENCE * 1000; made_of[QUIC] == tried; pause_ms(1))
+        if (now() > until)
+            broken("no memory was made for one: it was refused for something else than this program meant");
+    settled(0, 0);
+    if (alive_of[QUIC] != connections)
+        broken("%d connections are alive over HTTP/3, and not %d", alive_of[QUIC], connections);
+    quick_closed(q, 0);
+
     /* A client that comes again, and whose request in 0-RTT packets comes behind all of its handshake. A server opens such packets until the first 1-RTT packet comes; this client says nothing in one and hears
      * none. So the handshake is over, and the key of what is still to come lies in its memory: the server keeps that until then. (The request is asked once the server's first packet came, before the rest of
      * its flight: packets to the ID that the client had made up find nobody any more behind the handshake. And it comes once: the client says nothing more.) */

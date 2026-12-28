@@ -1200,7 +1200,8 @@ ha_quic_session_split:
 ;   Then our ID drawn and its reset token made, the Initial keys from the packet's Destination
 ;   Connection ID, our parameters encoded, TLS started (the early-data context: the configuration's
 ;   own parameters and version list, stable across its connections), and the datagram taken as
-;   httpasm_quic_receive takes it. Returns 0, -1, or -2 (closing already).
+;   httpasm_quic_receive takes it. Returns 0, -1 - also when no Initial in it opened, and what was made for it is undone then -, or
+;   -2 (closing already).
 ; -----------------------------------------------------------------------------
 global httpasm_quic_accept:function (httpasm_quic_accept.end - httpasm_quic_accept)
 align 16
@@ -1390,11 +1391,15 @@ httpasm_quic_accept:
     xor     ecx, ecx                        ; (no events)
     xor     r8d, r8d
     call    ha_quic_datagram
-    mov     eax, [rbx + ha_quic_conn.state]
-    cmp     eax, QC_CLOSING
-    mov     eax, 0
-    mov     ecx, -2
-    cmovae  eax, ecx                        ; closing (or worse) already
+    mov     eax, -2
+    cmp     dword [rbx + ha_quic_conn.state], QC_CLOSING
+    jae     .done                           ; closing (or worse) already
+    ; No Initial in it opened: 1,200 octets that only look like a client's first. (2026-12-28) No connection, and all that was made for it
+    ; undone (RFC 9000 5.2-6#2, 5.2.2-7). Until then each had one until the idle timeout: noise from any address, a thousand datagrams of it,
+    ; took every place that a server's worker has for connections.
+    cmp     qword [rbx + ha_quic_conn.spaces + QS_INITIAL * ha_quic_space_size + ha_quic_space.largest_received], 0
+    jl      .refused
+    xor     eax, eax
 .done:
     add     rsp, QA_FRAME
     pop     rbp
@@ -2797,7 +2802,7 @@ httpasm_quic_scid:
 ; int httpasm_quic_set_token(httpasm_quic_connection *c, const uint8_t *token, size_t length)
 ;   A client's: the token its Initial packets carry (a NEW_TOKEN's from an earlier connection to
 ;   this server, RFC 9000 8.1.3), copied; before its first httpasm_quic_send. Returns 0, or -1 for
-;   a server, a token past HTTPASM_QUIC_TOKEN_MAX, or a connection that sent already.
+;   a server, a token past HTTPASM_QUIC_TOKEN_MAX, or a connection that sent already or has ended.
 ; -----------------------------------------------------------------------------
 global httpasm_quic_set_token:function (httpasm_quic_set_token.end - httpasm_quic_set_token)
 align 16
@@ -2808,6 +2813,8 @@ httpasm_quic_set_token:
     ja      .refused
     cmp     qword [rdi + ha_quic_conn.spaces + QS_INITIAL * ha_quic_space_size + ha_quic_space.next_pn], 0
     jne     .refused
+    cmp     dword [rdi + ha_quic_conn.state], QC_HANDSHAKE
+    jne     .refused                        ; (after a wipe it has no memory to put one in)
     push    rbx
     mov     rbx, rdi
     call    ha_quic_token_drop

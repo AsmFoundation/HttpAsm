@@ -1651,6 +1651,28 @@ public sealed unsafe class QuicConnRulesTests
             Assert.Equal(-1, e.StartAnswer);
         }
 
+        // An Initial whose seal does not hold - one octet of it is another, or all behind the header is noise - starts nothing, and what was
+        // made for it is wiped: all of the memory that a connection would have had holds numbers alone.
+        byte[] broken = [.. first[..^1], (byte)(first[^1] ^ 1)];
+        byte[] noise = [.. first[..60], .. System.Security.Cryptography.RandomNumberGenerator.GetBytes(1140)];
+        foreach (byte[] datagram in new[] { broken, noise })
+        {
+            using QuicEndpoint e = QuicEndpoint.Accept(server, datagram, link.Now);
+            Assert.Equal(-1, e.StartAnswer);
+            Assert.Equal(QuicApi.StateClosed, e.State);
+            Assert.Empty(QuicWipeTests.Octets(e.Memory));
+        }
+
+        // The second of two Initials in one datagram opens, though the first does not: a client's word, and a connection.
+        byte[] id = QuicModel.ReadHeader(first, 8)!.Dcid;
+        byte[] ping = QuicWire.Long(0, QuicApi.V1, id, link.Client.Scid, [], 5, [0x01, .. new byte[700]], QuicProtectTests.Aes128,
+            QuicWire.InitialSecrets(QuicApi.V1, id).Client);
+        byte[] shut = [.. ping[..^1], (byte)(ping[^1] ^ 1)];
+        using (QuicEndpoint e = QuicEndpoint.Accept(server, [.. shut, .. ping], link.Now))
+        {
+            Assert.Equal((0, QuicApi.StateHandshake), (e.StartAnswer, e.State));
+        }
+
         using (QuicEndpoint e = QuicEndpoint.Accept(server, first, link.Now))
         {
             Assert.Equal(0, e.StartAnswer);

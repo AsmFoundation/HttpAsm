@@ -24,11 +24,11 @@ public sealed unsafe class QuicWipeTests
     /// <summary>
     /// The places in a memory that hold octets and no numbers: sixteen in a row, none of them zero, of eight values at least. Random
     /// octets are so sixteen times in seventeen, so a secret of 32 is missed about once in thirty (each is there as keys and round keys too);
-    /// packet numbers, times, offsets, pointers and bit maps never are.
+    /// packet numbers, times, offsets, pointers and bit maps never are. (QuicConnRulesTests judges by it what a refused first datagram leaves.)
     /// </summary>
     /// <param name="memory">The memory.</param>
     /// <returns>Where they begin, each run of them once.</returns>
-    private static List<int> Octets(ReadOnlySpan<byte> memory)
+    internal static List<int> Octets(ReadOnlySpan<byte> memory)
     {
         List<int> places = [];
         int row = 0;
@@ -517,5 +517,22 @@ public sealed unsafe class QuicWipeTests
         List<byte[]> again = link.Client.Send(link.Now);
         Assert.Equal(QuicApi.V2, QuicModel.ReadHeader(again[0], 0)!.Version);
         Wipe(link.Client, new Dictionary<string, byte[]>());
+    }
+
+    /// <summary>What is wiped has no memory any more: every call refuses it, httpasm_quic_set_token too, and a second wipe finds nothing to do.</summary>
+    [Fact]
+    public void RefusesATokenBehindTheWipe()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var client = new QuicSide(world, false);
+        using var endpoint = QuicEndpoint.Connect(client, 1_000_000);
+        Assert.Equal(0, endpoint.SetToken(Mark(20)));
+        Assert.Equal(0, endpoint.Close(1, false));
+        Assert.Equal(-1, endpoint.SetToken(Mark(20)));              // closed before it said a word: it says none with a token either
+        Wipe(endpoint, new Dictionary<string, byte[]>());
+        Assert.Equal(-1, endpoint.SetToken(Mark(20)));
+        Native.QuicWipe(endpoint.Connection);
+        Assert.Equal(QuicApi.StateClosed, endpoint.State);
     }
 }
