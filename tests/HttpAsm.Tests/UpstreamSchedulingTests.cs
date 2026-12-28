@@ -113,13 +113,20 @@ public sealed unsafe class UpstreamSchedulingTests
                 while (rests[^1] < 1.6);
             }
 
-            loops.Holds(Batch, TimeSpan.FromMilliseconds(300), "a CPU of its own again");
-            using (loops.Busy())
+            // A second. Or that and the two behind it, where the try between them, some milliseconds long, passed while this thread waited for a CPU; a rest that had stayed as long as it was would be four.
+            // Two seconds are the second rest alone: the worker had left SCHED_BATCH before this thread first looked, and what was timed was the next one (CI, 2026-12-28: 2.01). A rest that was not forgotten
+            // would be no shorter the next time either, so it is asked again, twice at the most.
+            double rest = 0;
+            for (int asked = 0; asked < 3 && rest is not ((> 0.7 and < 1.5) or (> 2.7 and < 3.5)); asked++)
             {
-                // A second. Or that and the two behind it, where the try between them, some milliseconds long, passed while this thread waited for a CPU; a rest that had stayed as long as it was would be four.
-                double rest = loops.Rest();
-                Assert.True(rest is (> 0.7 and < 1.5) or (> 2.7 and < 3.5), $"it rested for {rest.ToString("F2", CultureInfo.InvariantCulture)} s");
+                loops.Holds(Batch, TimeSpan.FromMilliseconds(300), "a CPU of its own again");
+                using (loops.Busy())
+                {
+                    rest = loops.Rest();
+                }
             }
+
+            Assert.True(rest is (> 0.7 and < 1.5) or (> 2.7 and < 3.5), $"it rested for {rest.ToString("F2", CultureInfo.InvariantCulture)} s");
         }
         finally
         {
