@@ -8,7 +8,7 @@
 # HttpClient handler, a machine for each way through ours (3e); coverage, in the tests' six parts, and the gate that judges their marks
 # together (4); the fuzzers in three thirds (6); the packages (7). No job may take much longer than the others, or the whole run waits for it: until 2026-12-26 those
 # of the suite had two tiers each, and took 44 to 47 minutes where most were done in 25. (GitHub gives 20 machines at once. There are 23 jobs
-# before the gate, and the shortest are over in four minutes; three more, on Windows, on macOS and on ARM, wait for the packages.)
+# before the gate, and the shortest are over in four minutes; two more, on Windows and on ARM, wait for the packages, and so does one on macOS where somebody starts the run.)
 #
 # What runs:
 #   1. The registry: specs/specs.cs extract --check. The pinned RFC files must match their
@@ -133,7 +133,8 @@
 #      in each of .NET's ways, both on Alpine. The files are kept, and a release pushes them. Behind it
 #      tests/packages/elsewhere.sh on Windows, on macOS and on Linux on ARM, where an application is often
 #      written that a Linux x64 server runs: it builds there with the packages, is published for that
-#      server, and says where it runs.
+#      server, and says where it runs. (The Mac is asked in a run that somebody starts, as before main
+#      moves: GitHub is short of them at times, and neither a push nor a release may hang on that.)
 # Benchmarks do not run here: they are local only (benchmarks/bench.sh, the owner's choice of
 # 2026-11-26), where a change is measured against the commit before it.
 #
@@ -684,9 +685,8 @@ jobs:
       matrix:
         include:
           - { system: Windows, machine: windows-2025 }
-          - { system: macOS, machine: macos-15 }
           - { system: Linux on ARM, machine: ubuntu-24.04-arm }
-    steps:
+    steps: &elsewhere
       - *checkout
       - *dotnet
 
@@ -699,3 +699,13 @@ jobs:
       - name: Build with them, publish for Linux, and hear what they say here
         shell: bash
         run: bash tests/packages/elsewhere.sh artifacts/packages
+
+  # Not in a push's run, nor in a release's (whose event is the push of its tag): on 2026-12-28 a job for a Mac was given up after 21 minutes, for GitHub had
+  # none to lend, and with it the whole run.
+  mac:
+    name: "The packages on macOS: an application builds, and says where it runs"
+    needs: packages
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps: *elsewhere
