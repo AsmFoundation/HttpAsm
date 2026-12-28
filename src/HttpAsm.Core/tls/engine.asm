@@ -1316,6 +1316,8 @@ ha_tls_handshake:
     jb      .begin                          ; not even the header here: gathered
     mov     eax, [r12]
     bswap   eax
+    mov     ecx, eax
+    shr     ecx, 24                         ; its type (for .too_long)
     and     eax, 0x00FFFFFF                 ; the body's length (uint24)
     lea     r15, [rax + 4]                  ; the message's octets
     cmp     r15, [rbx + httpasm_tls13_connection.message_capacity]
@@ -1360,6 +1362,8 @@ ha_tls_handshake:
 .header:
     mov     eax, [rdi]
     bswap   eax
+    mov     ecx, eax
+    shr     ecx, 24
     and     eax, 0x00FFFFFF
     lea     r15, [rax + 4]
     cmp     r15, [rbx + httpasm_tls13_connection.message_capacity]
@@ -1396,6 +1400,15 @@ ha_tls_handshake:
     pop     rbp
     ret
 .too_long:
+    ; A settled connection (ha_tls_settle) has no room for a message that it would refuse in any case: it is refused for what it
+    ; is, as it would be with the room - every type but KeyUpdate is unexpected there, and no KeyUpdate is so long.
+    cmp     qword [rbx + httpasm_tls13_connection.message_capacity], TE_SETTLED_MESSAGE
+    jne     .oversized
+    cmp     ecx, HTTPASM_TLS_KEY_UPDATE
+    jne     .unexpected
+    mov     eax, -HTTPASM_TLS_ALERT_DECODE_ERROR
+    jmp     .done
+.oversized:
     mov     eax, -HTTPASM_TLS_ALERT_ILLEGAL_PARAMETER   ; (OpenSSL's and BoringSSL's answer to an
     jmp     .done                                       ; excessive message size)
 .boundary:
@@ -2506,6 +2519,17 @@ global httpasm_tls13_wipe:function (httpasm_tls13_wipe.end - httpasm_tls13_wipe)
 align 16
 httpasm_tls13_wipe:
     mov     rsi, rdi
+    call    tls_wipe_spans
+    mov     rdi, rsi
+    mov     ecx, httpasm_tls13_connection_size
+    rep     stosb
+    ret
+.end:
+
+; tls_wipe_spans: a connection's spans zeroed, the record itself as it was. In: rsi = the connection (kept). Out: eax = 0.
+;   A leaf: clobbers rcx, rdi.
+align 16
+tls_wipe_spans:
     xor     eax, eax
     mov     rdi, [rsi + httpasm_tls13_connection.message]
     test    rdi, rdi
@@ -2543,12 +2567,62 @@ httpasm_tls13_wipe:
 .output:
     mov     rdi, [rsi + httpasm_tls13_connection.output]
     test    rdi, rdi
-    jz      .self
+    jz      .wiped
     mov     rcx, [rsi + httpasm_tls13_connection.output_capacity]
     rep     stosb
-.self:
-    mov     rdi, rsi
-    mov     ecx, httpasm_tls13_connection_size
-    rep     stosb
+.wiped:
+    ret
+
+; -----------------------------------------------------------------------------
+; ha_tls_settle: a server's connection whose handshake is over moves into a small room, and all the memory that it was started with is its
+;   caller's again (2026-12-27, for the HTTPS server: a handshake takes a round trip, and the connection that it makes lives for minutes with 21 KiB
+;   that nothing reads any more). Its spans are wiped first: what the peer's hello said, our flight, ECH's keys and inner hello.
+;   What may still come needs no more: a KeyUpdate is the only handshake message that a connected TLS 1.3 server takes, and it
+;   queues KeyUpdates and alerts alone - application data go through httpasm_tls13_send_to into its caller's own memory (httpasm_tls13_send
+;   would find room for records of some hundred octets only). A client's certificate to be asked for later has no
+;   place any more: httpasm_tls13_request_certificate answers -1.
+;   Not settled, and nothing changed: a handshake not over; a client's connection (session tickets still come to it); TLS 1.2 (a renegotiation's
+;   hello is read before it is refused), QUIC (its span has the peer's parameters); one whose client gave a certificate
+;   (httpasm_tls13_peer_certificates reads the chain where it is); an answer to a certificate's request, or a message, half there; output
+;   waiting, as the tickets do that were made when the client's Finished was read. Ask again when the output has gone.
+;   In: rdi = the connection, rsi = the room, which has to outlive it, rdx = its octets. Out: eax = 0, or -1 (as above, or a room of less
+;   than TE_SETTLED_MESSAGE + TE_SETTLED_OUTPUT octets). A leaf but for tls_wipe_spans: clobbers rcx, rdx, rsi, rdi, r8.
+; -----------------------------------------------------------------------------
+global ha_tls_settle:function hidden (ha_tls_settle.end - ha_tls_settle)
+align 16
+ha_tls_settle:
+    mov     eax, -1
+    cmp     rdx, TE_SETTLED_MESSAGE + TE_SETTLED_OUTPUT
+    jb      .done
+    cmp     dword [rdi + httpasm_tls13_connection.state], TS_CONNECTED
+    jne     .done
+    test    dword [rdi + httpasm_tls13_connection.flags], TF_CLIENT | TF_PEER_CHAIN
+    jnz     .done
+    test    byte [rdi + httpasm_tls13_connection.tls12], T2_ON
+    jnz     .done
+    cmp     dword [rdi + httpasm_tls13_connection.auth_state], TA_NONE
+    jne     .done
+    ; (Half a message: a client may cut its KeyUpdate into two records, and send the first one right behind its Finished. The HTTPS server never asks
+    ; while output waits, for it takes that as it comes: this look is for a caller that does.)
+    mov     rcx, [rdi + httpasm_tls13_connection.quic]
+    or      rcx, [rdi + httpasm_tls13_connection.message_length]
+    or      rcx, [rdi + httpasm_tls13_connection.output_end]    ; (0 once all of it was taken: httpasm_tls13_output_done)
+    or      rcx, [rdi + httpasm_tls13_connection.flight]
+    jnz     .done
+    mov     r8, rsi
+    mov     rsi, rdi
+    call    tls_wipe_spans                  ; (rsi kept, eax = 0)
+    mov     [rsi + httpasm_tls13_connection.peer], rax
+    mov     [rsi + httpasm_tls13_connection.peer_capacity], rax
+    mov     [rsi + httpasm_tls13_connection.ech], rax
+    mov     [rsi + httpasm_tls13_connection.ech_capacity], rax
+    mov     [rsi + httpasm_tls13_connection.verify], rax
+    mov     [rsi + httpasm_tls13_connection.message], r8
+    mov     qword [rsi + httpasm_tls13_connection.message_capacity], TE_SETTLED_MESSAGE
+    add     r8, TE_SETTLED_MESSAGE
+    sub     rdx, TE_SETTLED_MESSAGE
+    mov     [rsi + httpasm_tls13_connection.output], r8
+    mov     [rsi + httpasm_tls13_connection.output_capacity], rdx
+.done:
     ret
 .end:

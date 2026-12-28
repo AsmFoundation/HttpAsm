@@ -24,7 +24,8 @@ the key made ready for its AEAD, the IV, the sequence number. Its octets are sec
 
 ## In the server
 
-Each HTTPS connection holds its configuration's memory and about 34 KiB of record buffers. The HTTP layers do
+An HTTPS connection borrows a buffer from its worker for the records that come and one for those that go, each for as long as
+a record is in it, and holds neither while it idles (see [A server's buffers](../memory-and-threads.md#a-servers-buffers)). The HTTP layers do
 not change: they parse plaintext in the connection's input buffer and write plaintext into its output buffer,
 as on cleartext. Only the socket's side does:
 
@@ -35,6 +36,9 @@ as on cleartext. Only the socket's side does:
 - **Writing:** the output buffer's plaintext is sealed straight into whole records of up to 2^14 octets in
   the TLS output, with no copy; while a large answer waits, that output holds four records, so a send takes
   64 KiB.
+- **Closing:** close_notify goes before the FIN, whoever ends the connection: behind an answer that says so, when a connection idled for too
+  long, when the server stops (behind HTTP/2's GOAWAY). Where the end cuts an answer, no close_notify goes, so that the client can tell that
+  it has not got all of it.
 
 **The record layer's tiers:** `httpasm_tls13_open` has an AVX2 path (see [CPU tiers](../cpu-tiers.md)), and the
 AEADs underneath have theirs: AES-GCM with VAES and VPCLMULQDQ, or AES-NI with PCLMULQDQ; ChaCha20-Poly1305

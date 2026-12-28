@@ -28,6 +28,8 @@ SYS_accept4         equ 288
 SYS_sendto          equ 44
 SYS_recvfrom        equ 45
 SYS_shutdown        equ 48
+SYS_madvise         equ 28      ; a freed buffer's pages go back to the kernel (buffers.asm)
+MADV_DONTNEED       equ 4       ; madvise(2): they are nobody's any more, and read as zeros from now on
 SYS_sched_yield     equ 24      ; a lock's holder, or a reader, is off its CPU: it gets ours (proxy.asm; C4c: altsvc.asm)
 SYS_bind            equ 49
 SYS_listen          equ 50
@@ -99,8 +101,22 @@ CLOCK_MONOTONIC_COARSE equ 6
 
 ; ---- Tunables ----
 HA_EVENTS           equ 64          ; epoll events per wait
-HA_BUFFER_INITIAL   equ 16384       ; a connection's input and output buffers to start with
+HA_BUFFER_INITIAL   equ 16384       ; a connection's input to start with; a worker's buffers are so large, four times as large and so
+                                    ; on (buffers.asm), and an upstream connection's input starts with so many octets
+HA_BUFFER_STACKS    equ HA_BUFFER_CLASSES + 1   ; a worker's stacks: the classes', and one of HTTP/2 connections' states (HA_H2_STATE_OCTETS)
+HA_BUFFER_CLASSES   equ 5           ; the sizes a worker keeps: 16 KiB, 64, 256, 1 MiB and 4 MiB, each with room for a head or the
+                                    ; frames around so much content behind it (worker.buffer_extra); a larger one goes back
+                                    ; to the allocator as soon as nothing is in it
+HA_BUFFER_EXTRA     equ 4096        ; ... that room, where the server's max_fields do not need more: 128 fields' records
+    times -(HA_H1_DEFAULT_MAX_FIELDS * httpasm_field_size > HA_BUFFER_EXTRA) db 0
+HA_BUFFER_REST_MS   equ 1000        ; buffers that no connection needed for so long go back to the allocator
+HA_BUFFER_TRIM      equ 4194304     ; so many octets of them in one turn of the worker, or the one buffer that passes it: a quarter
+                                    ; of a millisecond for the pages, while its connections wait
+HA_H2_HOT           equ 1024        ; HTTP/2 connections without a stream whose state a worker keeps ready to use: 21 MiB of them; of
+                                    ; more, the longest quiet ones are folded at the turn's end (fold.asm)
 HA_OUTPUT_HIGH      equ 1048576     ; output pending past this: stop reading the connection
+HA_OUTPUT_GATHER    equ 65536       ; answers of other threads gather in an output up to here before they are sent (server.asm,
+                                    ; handle_completions): many small ones are one send, and large ones do not pile up
 HA_DEFAULT_MAX_BODY equ 1048576     ; request body limit: 413 beyond
 HA_DEFAULT_IDLE_MS  equ 60000       ; idle and request-head timeout
 HA_DEFAULT_MIN_RATE equ 240         ; octets a second a transfer keeps to earn another idle window
@@ -331,11 +347,15 @@ struc conn
     .state:             resd 1  ; CS_*
     .pad:               resd 1
     .worker:            resq 1
+    ; A server's connection borrows its buffers from its worker (buffers.asm): the input from the read that brings octets
+    ; until the last of them left it, the output from the first octet written until the last one was sent. Between
+    ; those it has none, and .rcap or .wcap is 0: whoever writes asks for room first (ha_input_borrow, ha_output_reserve).
+    ; An upstream's connection keeps its own (upstream.asm).
     .rbuf:              resq 1  ; input: the current message starts at offset 0
-    .rcap:              resq 1
+    .rcap:              resq 1  ; its octets; 0: no input now (.rlen is 0 then)
     .rlen:              resq 1
     .wbuf:              resq 1  ; output: wbuf[wsent..wlen) is waiting to be sent
-    .wcap:              resq 1
+    .wcap:              resq 1  ; its octets; 0: no output now (.wlen and .wsent are 0 then)
     .wlen:              resq 1
     .wsent:             resq 1
     .scan_from:         resq 1  ; the head parser's resume point
@@ -347,8 +367,13 @@ struc conn
                                 ; request body received (ha_conn_expire judges them)
     .lru_prev:          resq 1  ; the worker's list, oldest deadline first
     .lru_next:          resq 1
-    .fields:            resq 1  ; httpasm_field[max_fields]
-    .h2:                resq 1  ; HTTP/2: the connection's h2 state (h2.asm); 0 otherwise
+    .fields:            resq 1  ; httpasm_field[max_fields]; a server's connection has them at the start of the buffer
+                                ; that its first HA_BUFFER_INITIAL octets of input lie in, and gives that buffer back by
+                                ; this pointer: 0 without an input, and with one that HTTP/2 took (its records are the
+                                ; worker's h2_fields)
+    .h2:                resq 1  ; HTTP/2: the connection's h2 state (h2.asm); 0 otherwise, and while it is folded
+    .h2_folded:         resq 1  ; that state folded, of a connection that idles (fold.asm); 0: it is not. Who meets a connection that
+                                ; may have idled reads conn.h2 through H2_STATE_KEPT, or calls ha_h2_unfold first
     .proto:             resd 1  ; HA_PROTO_*: decided by the connection's first octets
     .deferred:          resd 1  ; exchanges deferred and not answered yet (HTTP/1.1: 0 or 1;
                                 ; HTTP/2: any number of streams): while above 0, a closed
@@ -371,6 +396,8 @@ struc conn
                                 ; plaintext the HTTP layers parse and write, as on cleartext
     .acked:             resq 1  ; the octets that the client's kernel had acknowledged since the connection opened when
                                 ; ha_conn_expire last asked ours (ha_conn_way); 0: it never did
+    .due_next:          resq 1  ; the next connection whose answers were applied in this batch and that is to be driven at its
+                                ; end (C_DRIVE_DUE: handle_completions)
     ; Phase G: the client's address as accept4 gave it (httpasm_exchange_peer; the server's
     ; tls_select, before the handshake), all zero on an upstream connection (it has a member).
     ; (2026-12-18, one address type everywhere: an httpasm_address, either family whole - the 8
@@ -429,6 +456,9 @@ C_FIN_SEEN          equ 0x0800
 ; The dispatchers send its events to ha_up_event, and ha_interest_mask gives its events from its
 ; state; the generic close, reap and free apply to it unchanged.
 C_UPSTREAM          equ 0x1000
+; On handle_completions' list of the connections to drive once every answer of the batch was applied (conn.due_next), so that the
+; answers of one connection leave in one send however many came: it is there once.
+C_DRIVE_DUE         equ 0x2000
 
 ; conn.uflags (io_uring only)
 U_PENDING           equ 0x01    ; on the worker's pending list
@@ -466,12 +496,16 @@ HA_POOL_FIRST_BITS  equ 3       ; (M5's client, C5) a worker's own slots for its
 ; defined further down: the check stands there).
 HA_ANSWER_HEAD      equ 1024
 HA_SPARE            equ HA_ANSWER_HEAD + 128
+; What worker.sleeping says (0: awake). Between the two: as many ring as it is above HA_ASLEEP.
+HA_ASLEEP           equ 1       ; the worker waits, or is about to, and nobody rings yet
+HA_RUNG             equ 3       ; two ring: who posts from now on leaves it to them (ha_notify_worker says why two)
 struc worker
     .server:            resq 1
     .thread:            resq 1  ; pthread_t
     .queue:             resq 1  ; completions posted by other threads (a lock-free stack)
-    .sleeping:          resq 1  ; 1 (low dword) while the worker waits or is about to: a thread that
-                                ; posts a completion rings the eventfd only then (ha_notify_worker);
+    .sleeping:          resq 1  ; HA_ASLEEP (low dword) while the worker waits or is about to: a thread that
+                                ; posts a completion rings the eventfd only then, and counts it up to HA_RUNG,
+                                ; at which nobody else does (ha_notify_worker);
                                 ; a busy worker takes its queue at the end of every turn instead
     .batch:             resq 1  ; HA_DELIVER_RING: the turn's deferred exchanges (HA_BATCH_MAX
                                 ; pointers), published into the ring at the turn's end
@@ -577,6 +611,24 @@ struc worker
     .sched_since:       resq 1  ; monotonic ms: since when .sched_count counts
     .sched_count:       resd 1  ; the requests taken from the posts' stack since then
     .sched_rest:        resd 1  ; ms SCHED_BATCH rests once a wake came late
+    ; The buffers that no connection holds now (buffers.asm), by size: HA_BUFFER_INITIAL << (2 * class) octets and
+    ; .buffer_extra more. Each class is a stack, linked through its buffers' first qword, so the next connection gets
+    ; the one used last, whose lines the caches still have. No lock: a connection never leaves its worker.
+    ; The last stack has the blocks of HTTP/2 connections' states (ha_h2_state_take): a size of their own, so that a state never
+    ; sits in the memory that a large answer went through, all of its pages touched.
+    .buffers:           resq HA_BUFFER_STACKS
+    .buffer_count:      resd HA_BUFFER_STACKS   ; how many each stack has
+    .buffer_low:        resd HA_BUFFER_STACKS   ; the fewest it had since the last look (ha_buffers_trim): nobody needed those
+    .buffer_due:        resq 1  ; monotonic ms of the next look, or 0: no stack has any, and nothing wakes the worker
+    .buffer_extra:      resq 1  ; octets every buffer has past its class': the records of the server's max_fields,
+                                ; HA_BUFFER_EXTRA at least (written once, by httpasm_server_create)
+    ; HTTP/2 connections without a stream, whose states are folded once they were quiet for a while (fold.asm): a list through the states
+    .h2_resting:        resq 1  ; the first of them, or 0
+    .h2_resting_last:   resq 1  ; the last, where the next one goes
+    .h2_due:            resq 1  ; monotonic ms of the next look through them, or 0: there is none, and nothing wakes the worker
+    .h2_resting_count:  resd 1  ; how many there are
+    .h2_look:           resd 1  ; how many of them the look that has begun still has to see
+    .buffer_look:       resd 1  ; the stack at which the look at the buffers goes on, where a turn did not end it; else 0
     .date:              resb 32 ; IMF-fixdate, 29 octets
     .events:            resb HA_EVENTS * EPOLL_EVENT_SIZE
     .pad:               resd 1
@@ -602,15 +654,18 @@ endstruc
 ; HTTPS (M2 step 5, tls.asm): a connection's TLS layer, between its socket and the HTTP layers.
 ; One allocation (TLS_ALIGN-aligned): this header, which starts with the engine's connection
 ; (its record keys 16-aligned inside it), then the engine's memory (the configuration's
-; .memory), then the ciphertext buffers. The layer reads like a socket for the HTTP layers:
+; .memory). The ciphertext's buffers are the worker's, as the plaintext's are (buffers.asm): .tin
+; from the read that brings records until the last of them was taken in, .tout from the first
+; octet for the socket until the last one left; a client's and an upstream's layer have .tin in
+; their own block. The layer reads like a socket for the HTTP layers:
 ; tls_read copies plaintext into rbuf's room and keeps the rest of a record's (.pt, .pt_len)
 ; for the next call, so a full input stops it as a full socket buffer would - the HTTP layers'
 ; limits (431, 413) and back-pressure work unchanged. Its writes seal wbuf's plaintext straight
 ; into .tout (httpasm_tls13_send_to: whole records, no copy; M2 step 6g) behind what the
 ; engine's output queued (copied into .tout first), and .tout never moves while io_uring's SEND
 ; reads it (the engine's output span is compacted by output_done). While a large answer waits,
-; .tout is a separate buffer of four whole records (.tout_bulk), back to the block's own once
-; everything went.
+; .tout is a buffer of four whole records: which it is gets chosen whenever it is empty, by what
+; waits (tls_out).
 ; -----------------------------------------------------------------------------
 TLS_IN_SIZE         equ 19456   ; ciphertext read: one whole record at the most and part of the
                                 ; next - (M3 step 9) TLS 1.2's framing takes 2^14 + 2048 octets of
@@ -627,35 +682,44 @@ TLS_ALIGN           equ 64
 ; 64 KiB at a time (M2 step 6g, measured: a 64 KiB .tout with whole records cost 21% less CPU a
 ; MiB than 17 KiB with records cut to the engine's span, every round of five - a MiB in 16
 ; sends instead of 60 gave about half of that, alone 1.117, and whole records the rest; the
-; engine's span one record larger instead gave nothing measurable). Allocated only for that
-; answer and freed after it, so idle connections and small answers keep the 17 KiB of the
-; block alone.
+; engine's span one record larger instead gave nothing measurable). Borrowed only for that
+; answer, so small answers fill the 17 KiB alone and idle connections have neither.
 TLS_RECORD_MAX      equ HTTPASM_TLS_RECORD_HEADER + 16384 + HTTPASM_TLS12_EXPLICIT_NONCE + HTTPASM_TLS_TAG
 TLS_OUT_BULK        equ 4 * TLS_RECORD_MAX
-    times -(TLS_OUT_SIZE < TLS_RECORD_MAX) db 0     ; (the block's tout holds a whole record)
+    times -(TLS_OUT_SIZE < TLS_RECORD_MAX) db 0     ; (the smaller tout holds a whole record)
+    ; (a server's: tin and the smaller tout each lie in a buffer of the first class, the larger in one of the second)
+    times -(TLS_IN_SIZE > HA_BUFFER_INITIAL + HA_BUFFER_EXTRA) db 0
+    times -(TLS_OUT_SIZE > HA_BUFFER_INITIAL + HA_BUFFER_EXTRA) db 0
+    times -(TLS_OUT_BULK > 4 * HA_BUFFER_INITIAL + HA_BUFFER_EXTRA) db 0
 
 struc tlsc
     .engine:            resb httpasm_tls13_connection_size  ; first: TLS_ALIGN-aligned
     .tin:               resq 1  ; ciphertext from the socket: [tin_off, tin_len) not taken yet
     .tin_off:           resq 1  ;  (taken records before tin_off hold the plaintext .pt points
-    .tin_len:           resq 1  ;  into, kept until .pt_len is 0)
+    .tin_len:           resq 1  ;  into, kept until .pt_len is 0); 0: a server's, none borrowed now
     .pt:                resq 1  ; the last DATA record's plaintext not copied into rbuf yet
     .pt_len:            resq 1
                                 ; (M5's client, C5) A client's layer has no .tout: its records wait in the engine, and a large
                                 ; content's in .tout_bulk, [tout_sent, tout_len) of it (seal.asm)
-    .tout:              resq 1  ; ciphertext for the socket: [tout_sent, tout_len) waiting - the
-    .tout_len:          resq 1  ;  block's own TLS_OUT_SIZE octets, or .tout_bulk's while a large
-    .tout_sent:         resq 1  ;  answer waits (switched only while empty: no SEND reads it then)
-    .tout_capacity:     resq 1  ; .tout's octets (TLS_OUT_SIZE, or TLS_OUT_BULK)
-    .tout_bulk:         resq 1  ; the bulk buffer (malloc'd; freed when everything went), or 0
+    .tout:              resq 1  ; ciphertext for the socket: [tout_sent, tout_len) waiting, in a
+    .tout_len:          resq 1  ;  buffer of the worker's (switched only while empty: no SEND reads
+    .tout_sent:         resq 1  ;  it then)
+    .tout_capacity:     resq 1  ; .tout's octets: TLS_OUT_SIZE, or TLS_OUT_BULK while a large answer
+                                ; waits; 0: none borrowed now
+    .tout_bulk:         resq 1  ; a client's alone (seal.asm): its large content's records, or 0
     .early_end:         resq 1  ; the plaintext input's octets [0, early_end) came in 0-RTT data
                                 ; (moved down as messages leave the input: ha_tls_consumed)
     .flags:             resd 1  ; TC_*
     .pad:               resd 1
     .under:             resq 1  ; (M5's client, C5) the layer below: its records go into that one's as data and come out of it (upstream.asm's
                                 ; utls_*: an origin's TLS inside a proxy's); 0: the socket
+    .memory:            resq 1  ; a server's: the engine's memory, one of the worker's buffers, while the handshake lasts
+                                ; (ha_tls_rest gives it back); 0: settled, or a client's, whose memory follows this record
+    .memory_octets:     resq 1  ; its octets, as ha_buffer_take told them
 endstruc
-TLSC_SIZE           equ (tlsc_size + TLS_ALIGN - 1) / TLS_ALIGN * TLS_ALIGN   ; the engine's memory after it
+TLSC_SIZE           equ (tlsc_size + TLS_ALIGN - 1) / TLS_ALIGN * TLS_ALIGN   ; a client's engine's memory after it, or
+TLS_ROOM            equ 256     ; a server's room for what its engine still needs once the handshake is over (ha_tls_settle, which refuses a
+                                ; smaller one: nothing would ever be given back)
 
 ; tlsc.flags
 TC_OPEN             equ 0x01    ; the protocol is chosen (ALPN): plaintext may flow to the HTTP layers
@@ -764,11 +828,31 @@ HA_H2_GLITCH_BURST      equ 10000
 HA_H2_GLITCH_RATE       equ 330
 
 struc h2
+    ; What only a connection in use needs: the folded copy of an idle one does without it (fold.asm).
+    .next:              resq 1  ; the worker's list of states that may be folded (worker.h2_resting), or 0 at its end
+    .previous:          resq 1
+    .conn:              resq 1  ; the connection whose state this is
+    .used:              resq 1  ; monotonic ms: the end of its last drive (ha_h2_rest)
     .decoder:           resq 1  ; the HPACK decoder's table (in this block, after the stream table)
     .encoder:           resq 1  ; the encoder's
     .block:             resq 1  ; a field block assembled from HEADERS and CONTINUATION, or 0
     .block_length:      resq 1
     .block_cap:         resq 1
+    .frame_payload:     resq 1  ; the frame being handled: its payload
+    .frame_length:      resd 1  ;   its length
+    .frame_stream:      resd 1  ;   its stream id (the reserved bit cleared)
+    .frame_type:        resd 1
+    .frame_flags:       resd 1
+    .block_stream:      resd 1  ; the stream whose field block is being assembled; 0 when none
+    .block_kind:        resd 1  ; H2K_*: what the block will be once whole
+    .block_flags:       resd 1  ; the HEADERS frame's flags (END_STREAM) and H2B_*
+    .block_frames:      resd 1  ; CONTINUATION frames so far
+    ; (M4 step 8) Server push (RFC 9113 8.4; ha_h2_push, h2_promise).
+    .promises:          resq 1  ; the streams the running handler promised, newest first (linked by
+                                ; h2stream.promised), settled when it returns (h2_dispatch); else 0
+    .resting:           resd 1  ; H2R_*
+    .pad:               resd 1
+    ; What a folded copy keeps as it is, from here up to .closed (H2_KEPT octets).
     .send_window:       resq 1  ; signed: what this side may still send on the connection
     .recv_window:       resq 1  ; what the peer may still send on it
     .recv_unacked:      resq 1  ; received DATA octets not given back with WINDOW_UPDATE yet
@@ -776,27 +860,15 @@ struc h2
     .glitch_tokens:     resq 1  ; the glitch budget left, in thousandths of a glitch (h2_glitch)
     .glitch_time:       resq 1  ; monotonic ms the budget was last refilled to
     .swept:             resq 1  ; monotonic ms the streams were last judged (ha_h2_sweep)
-    .frame_payload:     resq 1  ; the frame being handled: its payload
-    .frame_length:      resd 1  ;   its length
-    .frame_stream:      resd 1  ;   its stream id (the reserved bit cleared)
-    .frame_type:        resd 1
-    .frame_flags:       resd 1
     .state:             resd 1  ; H2S_*
     .flags:             resd 1  ; H2F_*
     .last_stream:       resd 1  ; the highest stream id the peer opened
     .stream_count:      resd 1  ; streams in .streams
-    .block_stream:      resd 1  ; the stream whose field block is being assembled; 0 when none
-    .block_kind:        resd 1  ; H2K_*: what the block will be once whole
-    .block_flags:       resd 1  ; the HEADERS frame's flags (END_STREAM) and H2B_*
-    .block_frames:      resd 1  ; CONTINUATION frames so far
     .peer_window:       resd 1  ; the peer's SETTINGS_INITIAL_WINDOW_SIZE
     .peer_frame:        resd 1  ; the peer's SETTINGS_MAX_FRAME_SIZE
     .resets:            resd 1  ; active streams reset: by the peer, or by this side because of
                                 ; the peer's frames (h2_count_reset)
     .closed_next:       resd 1  ; the ring's next slot
-    ; (M4 step 8) Server push (RFC 9113 8.4; ha_h2_push, h2_promise).
-    .promises:          resq 1  ; the streams the running handler promised, newest first (linked by
-                                ; h2stream.promised), settled when it returns (h2_dispatch); else 0
     .push_enabled:      resd 1  ; the client's SETTINGS_ENABLE_PUSH: 1 (its initial value) or 0
     .peer_streams:      resd 1  ; the client's SETTINGS_MAX_CONCURRENT_STREAMS (no limit until it
                                 ; says: 0xFFFFFFFF) - the streams this side may have open at once,
@@ -814,6 +886,43 @@ struc h2
     ; stream_count hold stale ids (or 0), and the 4 past the last slot pad its 16-octet loads.
     .ids:               resd HA_H2_MAX_STREAMS + HA_H2_PUSHES + 4
 endstruc
+H2_KEPT             equ h2.closed - h2.send_window
+    times -(H2_KEPT % 8 != 0) db 0
+    times -(h2_size % 8 != 0) db 0
+; A state's block: the record above, then HPACK's two tables, 64-aligned in malloc's 16-aligned block; each httpasm_hpack_size(HA_H2_TABLE)
+; octets: a header, a ring of so many slots as is the power of two above the most entries, its data twice.
+HA_H2_TABLE_SLOTS   equ 256
+    times -(HA_H2_TABLE_SLOTS <= HA_H2_TABLE / 32 + 1) db 0
+    times -(HA_H2_TABLE_SLOTS / 2 > HA_H2_TABLE / 32 + 1) db 0
+HA_H2_TABLE_OCTETS  equ 64 + 4 * HA_H2_TABLE_SLOTS + 2 * HA_H2_TABLE + 64
+HA_H2_STATE_OCTETS  equ h2_size + 64 + 2 * HA_H2_TABLE_OCTETS
+
+; An idle connection's state, folded (fold.asm; conn.h2_folded): one allocation, exactly as large as it has to be.
+struc h2folded
+    .kept:              resb H2_KEPT    ; struc h2 from .send_window up to .closed, as it was
+    .remembered:        resq 1          ; how many of the closed streams' records follow
+    ; then those records (h2.closed's, 8 octets each), the decoder's table and the encoder's, packed (ha_hpack_pack)
+endstruc
+
+; H2_STATE_KEPT reg, conn: reg = where the fields of struc h2 that a folded copy keeps are, by their names in struc h2, whether the state of
+; that connection (a register) is folded or not; 0, and ZF set, when it speaks no HTTP/2. Clobbers the flags.
+; Footgun: a folded one has nothing else there: what lies before .send_window or from .closed on is not its memory. It is for who asks
+; for the flags or the last stream of a connection that may have idled; frames and streams need ha_h2_unfold.
+%macro H2_STATE_KEPT 2
+    mov     %1, [%2 + conn.h2]
+    test    %1, %1
+    jnz     %%there
+    mov     %1, [%2 + conn.h2_folded]
+    test    %1, %1
+    jz      %%there
+    sub     %1, h2.send_window - h2folded.kept  ; (never 0: ZF clear)
+%%there:
+%endmacro
+
+; Whether a state is on its worker's list of those that may be folded (h2.resting).
+H2R_NONE            equ 0       ; it is not: it was made, or unfolded, and its first drive has not ended yet, or a stream has been open since
+H2R_LISTED          equ 1       ; it is
+H2R_AGAIN           equ 2       ; it is, and was used again since it went there
 
 H2S_PREFACE         equ 0       ; the client's preface is next
 H2S_SETTINGS        equ 1       ; its first frame must be SETTINGS
@@ -1458,6 +1567,28 @@ extern ha_conn_finish       ; (rdi = conn): the answered message leaves the inpu
 extern ha_conn_free         ; (rdi = conn): frees a closed connection's memory
 extern ha_output_reserve    ; (rdi = conn, rsi = octets) -> eax 0 or -ENOMEM: room after the output's end
 extern ha_input_reserve     ; (rdi = conn, rsi = capacity) -> eax 0 or -ENOMEM: the input holds this much
+; The worker's buffers (buffers.asm), a server's connections' alone:
+extern ha_buffer_take       ; (rdi = worker, rsi = octets) -> rax = a buffer or 0, rdx = what it has
+extern ha_buffer_give       ; (rdi = worker, rsi = buffer, rdx = what it has): back to the worker; keeps rdi
+extern ha_buffers_trim      ; (rdi = worker): those that nobody needed for a while back to the allocator
+extern ha_buffers_free      ; (rdi = worker): all of them
+extern ha_input_borrow      ; (rdi = conn) -> eax 0 or -ENOMEM: an input, if it has none
+extern ha_read_borrow       ; (rdi = conn) -> eax 0 or -ENOMEM: what its socket's next octets go into, if it has none
+extern ha_input_give        ; (rdi = conn, with an input): the input back, its fields' records with it
+extern ha_output_give       ; (rdi = conn): the output back, all of it sent (none: nothing)
+extern ha_conn_rest         ; (rdi = conn): what it borrowed to read back, as far as nothing is in it
+extern ha_h2_state_take     ; (rdi = worker) -> rax: a block for an HTTP/2 connection's state, or 0
+extern ha_h2_state_give     ; (rdi = worker, rsi = block): it back
+extern ha_h2_state_made     ; (rdi = block, rsi = conn) -> rax = the block: a state with nothing in it
+extern ha_h2_state_free     ; (rdi = conn): its state given up, folded or not
+extern ha_h2_rest           ; (rdi = conn, HTTP/2): a drive ended; it may be folded once it was quiet for a while
+extern ha_h2_look           ; (rdi = worker): the quiet ones are folded
+extern ha_h2_crowded        ; (rdi = worker, more than HA_H2_HOT on its list): the longest quiet ones are, until there are so many
+extern ha_h2_unfold         ; (rdi = conn) -> eax 0 or -ENOMEM: conn.h2 is there again
+extern ha_hpack_packed      ; (the core's: rdi = table) -> eax: its packed copy's octets
+extern ha_hpack_pack        ; (the core's: rdi = table, rsi = place) -> rax = the copy's end
+extern ha_hpack_unpack      ; (the core's: rdi = memory, rsi = copy) -> rax = the copy's end
+extern ha_tls_settle        ; (the core's: rdi = engine, rsi = room, rdx = its octets) -> eax 0: its memory is not needed any more; -1: it is
 extern ha_h2_detect         ; (rdi = conn) -> eax 1 HTTP/2's preface, 0 HTTP/1.1, -1 too few octets to tell,
                             ;   2 an HTTP/2 preface broken after its first line (close silently)
 extern ha_h2_start          ; (rdi = conn) -> eax 0 or -ENOMEM: the connection speaks HTTP/2 from now on
@@ -1483,7 +1614,10 @@ extern ha_check_fields      ; (rdi = fields, esi = count, edx = HA_CHECK_*) -> e
 extern ha_status_reason     ; (edi = status) -> rax = its reason phrase, edx = its length (0: none)
 extern ha_tls_open          ; (rdi = conn) -> eax 0, -ENOMEM, -EINVAL: its TLS layer (HTTPS, tls.asm)
 extern ha_tls_free          ; (rdi = conn): the TLS layer's secrets wiped and its memory freed (none: nothing)
+extern ha_tls_borrow        ; (rdi = conn) -> eax 0 or -ENOMEM: a buffer for its socket's records, if it has none
+extern ha_tls_rest          ; (rdi = conn): that buffer back, unless a record is in it
 extern ha_tls_read          ; (rdi = conn) -> eax 1 when something moved: records' plaintext into the input
+extern ha_tls_goodbye       ; (rdi = conn, about to close): what waits, as records, and close_notify
 extern ha_tls_flush         ; (rdi = conn) -> eax 0 or 1 (closed): ha_conn_flush for a TLS connection
 extern ha_tls_consumed      ; (rdi = conn, rsi = octets): they left the input's front (the 0-RTT mark moves)
 extern ha_tls_early         ; (rdi = conn, rsi = offset) -> eax 1 when that input octet came in 0-RTT data
@@ -2462,7 +2596,7 @@ extern ha_up_stop           ; (rdi = worker): a stop begins: idle upstream conne
 extern ha_up_free           ; (rdi = worker): the worker ends: every upstream connection and pool goes
 extern ha_up_posted         ; (rbx = worker): (M5's client) takes the requests posted to it and starts each
 extern ha_up_cancel_posts   ; (rdi = worker): (M5's client) closes its posts' stack; what it held hears -ECANCELED
-extern ha_completion_apply  ; (rdi = completion, esi = 1 drive now / 0 the caller drives): an answer applied on the worker
+extern ha_completion_apply  ; (rdi = completion): an answer applied on the worker; the caller drives its connection
 extern ha_up_retain         ; (rdi = upstream): one more owner (a proxy table routes to it; G2)
 ; (and httpasm_upstream_destroy releases an owner: the creator's, or a proxy table's)
 ; (M5's client, C3a) upstream.asm's routines that HTTP/2's connections (uh2.asm) share - each keeps its contract there

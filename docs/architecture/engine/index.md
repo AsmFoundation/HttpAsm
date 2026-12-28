@@ -8,6 +8,8 @@ core's codecs and engines from them. It lives in `src/HttpAsm/`, one file per pa
 | `server.asm` | A server's life - create, start, stop, destroy - and each worker's event loop |
 | `connection.asm` | One HTTP/1.1 connection: the request loop (head, body, trailers, the handler), answers into the output buffer, flushing with back-pressure, closing |
 | `h2.asm` | HTTP/2 on a connection: frames parsed in place, streams, flow control, SETTINGS, answers framed |
+| `buffers.asm` | A worker's buffers, lent to its connections for as long as something is in them |
+| `fold.asm` | An idle HTTP/2 connection's streams and HPACK tables, packed into what is in them, and unpacked for its next frame |
 | `tls.asm` | HTTPS: each connection's TLS layer between its socket and the HTTP layers, on both backends |
 | `seal.asm` | What a client sends over TLS: large contents in whole records, and in one send what belongs together |
 | `uring.asm` | The io_uring backend, in place of epoll when asked for and offered |
@@ -37,14 +39,15 @@ On a cleartext HTTP/1.1 connection:
 
 1. **Accept.** The kernel spreads new connections across the workers' listeners in the port's
    SO_REUSEPORT group: no accept lock, no hand-off, and a connection never changes thread.
-2. **Read.** The worker reads into the connection's input buffer, which always starts with the current
-   message.
+2. **Read.** The worker reads into an input buffer that it lends to the connection, which always starts with the current
+   message. It has it back once nothing is left in it (see [A server's buffers](../memory-and-threads.md#a-servers-buffers)).
 3. **Parse in place.** The core's HTTP/1.1 parser fills an `httpasm_request` whose pointers point into that
    buffer; the body is read and, when chunked, decoded.
 4. **Deliver.** The handler is called on the worker - or, under ring delivery, the request is published to
    the worker's ring at the end of its turn.
 5. **Answer.** An answer given in the handler is written into the connection's output buffer at once; one
-   given later from another thread is serialized there and posted to the worker.
+   given later from another thread is serialized there and posted to the worker, and all that the worker finds for a connection
+   at once leave in one send.
 6. **Flush.** Every request a read brought is answered before the flush, so pipelined requests cost one
    send, not one each; answers leave in request order, and the octets after an answered request move to the
    front of the input buffer. **Back-pressure:** while more than a set amount of output waits to be sent,

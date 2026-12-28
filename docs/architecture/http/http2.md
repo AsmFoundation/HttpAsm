@@ -18,7 +18,7 @@ The rules by section of RFC 9113 - h2spec's 146 cases exercise them all:
 | 3.4 | the client preface, then SETTINGS first |
 | 4.1, 4.2 | frame headers and sizes (FRAME_SIZE_ERROR past SETTINGS_MAX_FRAME_SIZE), unknown types ignored, the reserved bit masked |
 | 4.3 | field blocks: HEADERS, then CONTINUATIONs of the same stream and nothing between; every block decoded, a refused stream's too, so HPACK stays in step |
-| 5.1 | stream states; a closed stream remembered with how it closed (the last 64), so a late frame gets the error its closing calls for; ids odd and increasing; SETTINGS_MAX_CONCURRENT_STREAMS |
+| 5.1 | stream states; a closed stream remembered with how it closed (the last 64; across a pause of the connection's, those that were reset), so a late frame gets the error its closing calls for; ids odd and increasing; SETTINGS_MAX_CONCURRENT_STREAMS |
 | 5.4, 6.8 | connection errors write GOAWAY and close, stream errors RST_STREAM; every close is preceded by a GOAWAY; a graceful stop first sends GOAWAY with 2^31 - 1 while streams finish, then the last stream's |
 | 6.9 | flow control both ways, windows signed (a SETTINGS change can make them negative), 2^31 - 1 the most; an answer's body waits for window and resumes on WINDOW_UPDATE |
 | 8.1 | a request ends with END_STREAM or trailers; Content-Length must equal the DATA; an answer before the request's end is followed by RST_STREAM(NO_ERROR) |
@@ -61,9 +61,14 @@ times a baseline's CPU per octet (see [Floods and smuggling](../../proof/floods.
 
 ## Memory
 
-A connection's state, with both HPACK tables, is one block; each stream is one block plus its request's
+A connection's state, with both HPACK tables, is one block of 21 KiB; each stream is one block plus its request's
 fields, trailers, body and pending output. Field blocks decode into the worker's scratch first and are
 copied to the stream before any handler runs, because the decoder's output must outlive the input buffer.
+
+The block is the worker's, and a connection has it while it is in use. Once it had no stream and was quiet for a second, its windows,
+its counts and the entries of both tables are packed into a copy of some hundred octets, and the next connection gets the block; the next
+frame unpacks it. A graceful stop's GOAWAY and PING need no block: they read and write the copy
+(see [Memory and threads](../memory-and-threads.md#a-servers-buffers)).
 
 ## The request view for others
 

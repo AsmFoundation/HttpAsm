@@ -10,6 +10,49 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Security: a server could send the rest of an HTTPS answer unencrypted as it closed the connection (2026-12-27)
+
+A server that ends an HTTP/2 connection says GOAWAY first, and sends with it what waits in the connection's output. Over TLS that output is plaintext which waits to be encrypted, and it left as it was. A client that was still reading an answer when a stop's grace of five seconds ended, or its
+window, got what was left of the answer in the clear, as much as the socket had room for: in a test 913,250 octets of a download of 64 MiB on epoll, 337,112 on io_uring. An idle client got a GOAWAY of 17 octets that way, at which its TLS failed. It was so since the server has HTTPS (2026-12-01),
+on both backends; HTTP/1.1 and HTTP/3 never sent plaintext. Whoever runs a build from before this should stop its servers only once their HTTPS/2 clients are done, or update.
+
+What is left goes out as records now, as far as one send takes it, with a `close_notify` behind it. Where an answer is cut there is none, so that its client can tell. HTTP/1.1's connections get it as well when the server ends them, an idle one or at a stop: they had ended with a bare FIN, against RFC 9846 6.1. Not
+released yet.
+
+### Changed: an idle connection costs a server next to nothing (2026-12-27)
+
+A connection had buffers of its own from its accept to its close, HTTP/2's streams and HPACK tables, and over TLS its handshake's memory; what had grown for one large message stayed. A worker owns all of that now and lends it for as long as something is in it. With 5,000 idle connections on one worker, in the
+server's resident memory for each:
+
+| | before | now |
+|---|---:|---:|
+| HTTP/1.1 | 12.7 KiB | 0.4 KiB |
+| HTTP/2 | 25.8 KiB | 1.6 KiB |
+| HTTP/1.1 and TLS 1.3 | 35.2 KiB | 4.8 KiB |
+| HTTP/2 and TLS 1.3 | 48.5 KiB | 5.9 KiB |
+
+- **A connection that once carried a large message** is as small as any other afterwards: one of 1 MiB had left it with 1 MiB until it closed. What no connection needed for a second goes back to the allocator and its pages to the kernel, so a server is as large as what it does, not as its busiest moment was.
+- **It costs no speed.** A small answer takes the CPU cycles that it took, 0.96 to 1.01 times over HTTP/1.1 and HTTP/2, in the clear and over TLS.
+- **What a client can notice:** a HEADERS frame on a stream that had ended before its connection was quiet for a second or more is answered with a connection error `PROTOCOL_ERROR` and no longer `STREAM_CLOSED`.
+- **What does not change:** a TLS connection whose client gave a certificate, or which speaks TLS 1.2, keeps its configuration's memory. QUIC's connections and the clients' keep theirs.
+
+Not released yet.
+
+### Changed: ASP.NET Core over HTTP/2 costs 2.4 times less in the default model, and less than on Kestrel (2026-12-27)
+
+An answer from another thread than the worker's cost two system calls: one to wake the worker, also where it had been woken before and only waited for its processor, and one to send this answer alone, though over HTTP/2 dozens of a connection's streams are answered at once. The first two wake it
+for all that come until it runs now, and what it finds then leaves in one send a connection, 64 KiB of them at a time. It is so for whoever defers an exchange, and for the rings, on which `HttpAsm.AspNetCore.Kestrel` runs by default (`SinglethreadDecoupled`): there a small answer over HTTP/2 had
+taken twice the CPU that Kestrel takes. On one core of a Xeon E5-2690 v2, the CPU time for a request of a minimal API:
+
+| over HTTP/2, 32 requests in flight a connection | before | now | Kestrel |
+|---|---:|---:|---:|
+| `SinglethreadDecoupled` | 11.3 µs | 4.7 µs | 6.4 µs |
+| with `OffloadToThreadPool` | 12.0 µs | 4.1 µs | 6.4 µs |
+| `Inlined` | 4.4 µs | 4.4 µs | 6.4 µs |
+
+One core answers 215,000 such requests a second instead of 89,000 (Kestrel: 159,000). A C program that answers from another thread gets 5.6 times as many. HTTP/1.1, which has one answer at a time under way on a connection, is as it was: 1.5 times less CPU than on Kestrel, and four times
+more where requests are pipelined. Not released yet.
+
 ### Fixed: under a low limit on connections every request waited behind one long answer, once the server had retired its connection (2026-12-27)
 
 A server sends an HTTP/2 or HTTP/3 connection away (`GOAWAY`) before it restarts, or after so many requests (nginx: a thousand). What is under way there goes on, and the next request takes another connection. The C client and `HttpAsmHandler` counted the old one for as long as it was open. So

@@ -526,6 +526,17 @@ uring_conn_work:
     test    dword [rbx + conn.flags], C_CLOSED | C_ZOMBIE
     jnz     .closed
 
+    ; What it is to read goes into a buffer of the worker's (buffers.asm), borrowed here and not when its poll said so: an answer
+    ; may have driven the connection since, which gives an empty input back. And before anything of it is submitted:
+    ; without memory it closes, and a SEND written already would name a descriptor that another thread's socket may have by then.
+    test    dword [rbx + conn.uflags], U_WANT_RECV
+    jz      .borrowed
+    mov     rdi, rbx
+    call    ha_read_borrow
+    test    eax, eax
+    jnz     .no_memory
+.borrowed:
+
     ; The output (HTTPS: the records in tlsc.tout, which nothing moves while the SEND reads them:
     ; tls.asm appends after them and starts tout over only once they all went).
     test    dword [rbx + conn.flags], C_SEND_QUEUED
@@ -610,6 +621,10 @@ uring_conn_work:
     mov     [rax + SQE_USER_DATA], rcx
     or      dword [rbx + conn.uflags], U_RECV
     inc     dword [rbx + conn.uops]
+    jmp     .out
+.no_memory:
+    mov     rdi, rbx
+    call    ha_conn_close                   ; (pending again: this walk comes back to it for its poll)
     jmp     .out
 
 .poll:
@@ -907,9 +922,9 @@ ha_uring_conn:
     jmp     .rearm
 .recv_error:
     cmp     r13, -EAGAIN
-    je      .rearm                          ; nothing after all: wait until readable
+    je      .nothing                        ; nothing after all: wait until readable
     cmp     r13, -EINTR
-    je      .rearm
+    je      .nothing
     mov     rdi, rbx
     call    ha_conn_close
     jmp     .out
@@ -918,7 +933,7 @@ ha_uring_conn:
     test    r13, r13
     jg      .read_on
     cmp     r13, -EAGAIN
-    je      .rearm
+    je      .nothing
     cmp     r13, -EINTR
     je      .read_on
     mov     rdi, rbx                        ; the peer's end (0), or an error
@@ -973,6 +988,8 @@ ha_uring_conn:
     test    rcx, rcx
     jnz     .tls_room
     mov     rax, [rbx + conn.rlen]
+    test    rax, rax
+    jz      .want_recv                      ; empty, or none yet: the walk borrows it
     cmp     rax, [rbx + conn.rcap]
     jb      .want_recv
 .input_full:
@@ -1039,6 +1056,9 @@ ha_uring_conn:
     mov     esi, r13d
     call    ha_up_event
     jmp     .out
+.nothing:
+    mov     rdi, rbx
+    call    ha_conn_rest                    ; what it borrowed for this read goes back
 .rearm:
     mov     rdi, rbx
     call    ha_set_interest                 ; pending: the walk arms what the state wants

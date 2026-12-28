@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Sockets;
 using System.Text;
 
@@ -84,6 +85,84 @@ public sealed class HttpsWireTests
             int lastData = wire.Events.FindLastIndex(e => e.Event.Kind == TlsEngine.EventData);
             Assert.True(closed > lastData, $"{name}: close_notify came before the response's last record");
         }
+    }
+
+    /// <summary>
+    /// The server ends the connection by itself: one that idled for too long, and one that a stop finds idle. It says so in records and in
+    /// nothing else (RFC 9846 6.1), over HTTP/2 with the GOAWAY before it that says which streams it knew (RFC 9113 6.8), and a client that
+    /// reads to the end meets no fault. Until 2026-12-27 HTTP/1.1's connections ended with a bare FIN, and HTTP/2's GOAWAY left in the clear, which
+    /// broke the client's TLS; with it went what was left of an answer that a stop had cut (tests/native/buffers.c, its case stopped).
+    /// </summary>
+    /// <param name="http2">HTTP/2, else HTTP/1.1.</param>
+    /// <param name="stops">The server stops; else the connection's idle timeout passes.</param>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [Requirement("RFC9846-6.1-4", "RFC9113-6.8-5")]
+    public async Task SendsCloseNotifyWhereItEndsTheConnection(bool http2, bool stops)
+    {
+        Platform.RequireLinuxX64();
+        using HttpsConfig config = HttpsServerTests.Config();
+        using var server = new TestServer(Early, idleMs: stops ? 0u : 400u, tls: config);
+        using var wire = new HttpsWire(server.Port, http2 ? Http2 : Http11);
+        Assert.True(wire.Handshake());
+        if (http2)
+        {
+            // the preface, and one GET: a block of the static table's entries and :path /?n=5 (index 4's name)
+            byte[] get = [0x82, 0x86, 0x41, 1, (byte)'a', 0x04, 5, .. "/?n=5"u8];
+            Assert.True(wire.Write([.. "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"u8, .. H2Peer.Frame(4, 0, 0, []), .. H2Peer.Frame(1, 5, 1, get)]) > 0);
+            Assert.True(wire.Pump(w => Frames(w).Any(f => f.Type == 0 && (f.Flags & 1) != 0)), "no answer");
+        }
+        else
+        {
+            Assert.True(wire.Write(Get(5)) > 0);
+            Assert.True(wire.Pump(w => HttpsPlain.Responses(w.Plain).Count == 1), "no answer");
+        }
+
+        Task stop = stops ? server.StopInBackground(TestContext.Current.CancellationToken) : Task.CompletedTask;
+        if (http2 && stops)
+        {
+            // told of the stop first (its PING behind a GOAWAY that names no stream yet), it ends once this side has confirmed that
+            Assert.True(wire.Pump(w => Frames(w).Any(f => f.Type == 6 && f.Flags == 0)), "no PING");
+            Assert.True(wire.Write(H2Peer.Frame(6, 1, 0, Frames(wire).Last(f => f.Type == 6 && f.Flags == 0).Payload)) > 0);
+        }
+
+        Assert.True(wire.PumpToEnd(), "the server did not end the connection");
+        Assert.Null(wire.Alert);
+        Assert.False(wire.Reset, "a reset, not a FIN");
+        Assert.True(wire.PeerClosed, "no close_notify before the FIN");
+        if (http2)
+        {
+            (int Type, int Flags, byte[] Payload) last = Frames(wire).Last();
+            Assert.Equal(7, last.Type);
+            Assert.Equal([0, 0, 0, 1, 0, 0, 0, 0], last.Payload);       // stream 1 the last one, NO_ERROR
+        }
+
+        await stop;
+    }
+
+    /// <summary>The HTTP/2 frames that a connection's plaintext holds whole, in order.</summary>
+    /// <param name="wire">The connection.</param>
+    /// <returns>Each one's type, flags and payload.</returns>
+    private static List<(int Type, int Flags, byte[] Payload)> Frames(HttpsWire wire)
+    {
+        byte[] all = [.. wire.Plain];
+        List<(int, int, byte[])> frames = [];
+        for (int at = 0; at + 9 <= all.Length;)
+        {
+            int length = all[at] << 16 | all[at + 1] << 8 | all[at + 2];
+            if (at + 9 + length > all.Length)
+            {
+                break;
+            }
+
+            frames.Add((all[at + 3], all[at + 4], all[(at + 9)..(at + 9 + length)]));
+            at += 9 + length;
+        }
+
+        return frames;
     }
 
     /// <summary>
@@ -534,6 +613,148 @@ public sealed class HttpsWireTests
         }
 
         Assert.Equal(0, Volatile.Read(ref requests));
+    }
+
+    /// <summary>
+    /// A handshake message that says it is long, on a connection that serves requests: by then the server has given the memory of
+    /// the handshake back and keeps room for a KeyUpdate alone, the one message that may still come (ha_tls_settle). It is refused
+    /// for what it is and not for its size, with the alert that a server with all the room would send: a NewSessionTicket, which is
+    /// nothing a client says, with unexpected_message (RFC 9846 4), and a KeyUpdate of 100 octets, whose body is one, with
+    /// decode_error. Nothing comes behind the alert but the end.
+    /// </summary>
+    /// <param name="type">The message's type.</param>
+    /// <param name="alert">The alert that is due.</param>
+    /// <remarks>The client is the tests' model (<see cref="TlsTestClient"/>), for our engine sends no such message. That the server
+    /// gave the memory back before is not seen here: tests/native/buffers.c counts it, and the coverage gate holds this test to
+    /// the branch.</remarks>
+    [Theory]
+    [InlineData(4, 10)]
+    [InlineData(24, 50)]
+    public void RefusesALongMessageBehindTheHandshake(byte type, byte alert)
+    {
+        Platform.RequireLinuxX64();
+        using HttpsConfig config = HttpsServerTests.Config();
+        using var server = new TestServer(Early, tls: config);
+        using var wire = new Model13Wire(server.Port);
+        wire.Send(wire.Model.Hello());
+        Assert.True(wire.Take(() => wire.Model.ServerFinished), "the handshake did not end");
+        wire.Send(wire.Model.Finished());
+        wire.Send(wire.Model.SealData(Encoding.ASCII.GetBytes(Get(4))));
+        Assert.True(wire.Take(() => wire.Responses.Count == 1), "the request was not answered");
+        Assert.Equal(HttpsServerTests.Pattern(4), wire.Responses[0].Body);
+
+        wire.Send(wire.Model.Seal(22, TlsTestClient.Message(type, new byte[100])));
+        Assert.False(wire.Take(() => false), "(it reads to the end)");
+        Assert.Equal([((byte)2, alert)], wire.Model.Alerts);
+        Assert.Single(wire.Responses);
+    }
+
+    /// <summary>
+    /// Half a message holds the handshake's memory: a client sends the first three octets of a KeyUpdate in the same segment as its
+    /// Finished, and the rest only once the server's tickets came - so after the drive in which the server would have given that memory
+    /// back, with what it holds of the message in it (ha_tls_settle asks for that). The rest completes the message, the request behind
+    /// it is read under the next key, and so is one more after that, by when the memory is gone.
+    /// </summary>
+    [Fact]
+    public void KeepsHalfAMessageThatComesWithTheFinished()
+    {
+        Platform.RequireLinuxX64();
+        (TlsTickets world, HttpsConfig config) = EarlyConfig(Http11);           // (for its tickets: they say that the Finished was read)
+        using (world)
+        using (config)
+        using (var server = new TestServer(Early, tls: config))
+        using (var wire = new Model13Wire(server.Port))
+        {
+            wire.Send(wire.Model.Hello());
+            Assert.True(wire.Take(() => wire.Model.ServerFinished), "the handshake did not end");
+            byte[] finished = wire.Model.Finished();
+            (byte[] first, byte[] rest) = wire.Model.KeyUpdateInTwo(false, 3);
+            wire.Send([.. finished, .. first]);
+            Assert.True(wire.Take(() => wire.Model.Tickets.Count > 0), "no ticket came");
+            wire.Send(rest);
+            for (int n = 1; n <= 2; n++)
+            {
+                wire.Send(wire.Model.SealData(Encoding.ASCII.GetBytes(Get(n))));
+                Assert.True(wire.Take(() => wire.Responses.Count == n), $"request {n} was not answered");
+                Assert.Equal(HttpsServerTests.Pattern(n), wire.Responses[n - 1].Body);
+            }
+
+            Assert.Empty(wire.Model.Alerts);
+        }
+    }
+
+    /// <summary>
+    /// The tests' TLS 1.3 client (<see cref="TlsTestClient"/>) over a socket: what it makes goes out as it is, record by record or
+    /// several at once, and what comes is taken a whole record at a time. For what our engine as a client never sends.
+    /// </summary>
+    private sealed class Model13Wire : IDisposable
+    {
+        /// <summary>The socket, connected to 127.0.0.1.</summary>
+        private readonly Socket socket;
+
+        /// <summary>What came and is no whole record yet.</summary>
+        private readonly List<byte> pending = [];
+
+        /// <summary>Connects; nothing is said yet (<see cref="TlsTestClient.Hello"/> is the caller's to send).</summary>
+        /// <param name="port">The server's port on 127.0.0.1.</param>
+        /// <exception cref="SocketException">The connection was refused.</exception>
+        public Model13Wire(int port)
+        {
+            socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true, ReceiveTimeout = 10_000 };
+            socket.Connect(IPAddress.Loopback, port);
+        }
+
+        /// <summary>The client: it makes the records, and knows what came.</summary>
+        public TlsTestClient Model { get; } = new();
+
+        /// <summary>The HTTP/1.1 answers that came whole, in order.</summary>
+        public List<HttpsPlain.Response> Responses => HttpsPlain.Responses([.. Model.Data.SelectMany(d => d)]);
+
+        /// <summary>Sends octets as they are, in one segment while they are few.</summary>
+        /// <param name="octets">The octets.</param>
+        /// <exception cref="SocketException">The server closed the connection before.</exception>
+        public void Send(ReadOnlySpan<byte> octets)
+        {
+            while (octets.Length > 0)
+            {
+                octets = octets[socket.Send(octets)..];
+            }
+        }
+
+        /// <summary>Takes what comes until a condition holds.</summary>
+        /// <param name="until">The condition, judged before each read.</param>
+        /// <returns>True once it holds; false when the server's end came before.</returns>
+        /// <exception cref="SocketException">Nothing came for 10 s, or a reset did.</exception>
+        /// <exception cref="InvalidDataException">A record does not open or verify.</exception>
+        public bool Take(Func<bool> until)
+        {
+            byte[] buffer = new byte[1 << 16];
+            while (!until())
+            {
+                int n = socket.Receive(buffer);
+                if (n == 0)
+                {
+                    return false;
+                }
+
+                pending.AddRange(buffer.AsSpan(0, n));
+                while (pending.Count >= 5 && pending.Count >= 5 + (pending[3] << 8 | pending[4]))
+                {
+                    int length = 5 + (pending[3] << 8 | pending[4]);
+                    Model.Take(pending.GetRange(0, length).ToArray());
+                    pending.RemoveRange(0, length);
+                }
+            }
+
+            return true;
+        }
+
+        /// <summary>Closes the socket.</summary>
+        public void Dispose()
+        {
+            socket.Dispose();
+            Model.Dispose();
+        }
     }
 
     /// <summary>

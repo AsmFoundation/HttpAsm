@@ -4,7 +4,7 @@ A configuration is everything connections share: the key and certificate chain, 
 signature schemes in the server's order, the flags, the protocols, the tickets, the callbacks. It is
 initialized once (`httpasm_tls13_server_config_init`, `_client_config_init`), which checks it whole and writes
 back what connections need: the Certificate message, the schemes the key can make, the output span and the
-memory each connection takes.
+memory each connection takes (a server's connections for their handshake alone).
 
 **Configurations are read-only while connections run.** Every connection reads them at once, on every worker,
 without a lock. A configuration's callbacks - random, time, server name, tickets, the key log - run on every

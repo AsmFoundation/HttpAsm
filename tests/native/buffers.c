@@ -1,0 +1,2564 @@
+/*
+ * buffers.c - a worker's buffers (src/HttpAsm/buffers.asm): a server's connection holds one only while something is in it, and what one connection has in its own no other ever touches.
+ *
+ * A server's connections read into memory of their worker's and write from it, lent to each of them. Two things can go wrong with that, and a test of one connection at a time sees neither:
+ *   - a buffer is given back too early. Half a request, a request that its handler still reads, an answer that waits for its client: it lies in memory by then that the next connection writes into.
+ *     With one connection alone the same buffer comes back to it, all but its first eight octets as they were;
+ *   - a buffer is not given back, by its connection or by the worker that has no use for it any more: then a connection that is idle costs as much as one that is not, which was the reason to lend them.
+ *
+ * So the library's malloc and free are this program's own here, and count the blocks that have a buffer's size, as long as a thread of the library's asks for them. Each ends at a page that nobody may
+ * touch, and is gone from the address space once it is freed, so whoever writes past its end or uses it later faults. Then, over HTTP/1.1 and HTTP/2, in the clear and over TLS (this program's client
+ * is the library's TLS engine alone, so that a record can be cut anywhere), on two servers of one worker each:
+ *   idle       connections that were served and say nothing hold none; a few buffers served them all; soon no buffer is alive at all, and the workers sleep without waking up for what is not there;
+ *   holding    half heads, half contents, half frames, half records, requests that are answered later and answers that nobody reads: each holds exactly what it has to while hundreds of others are served
+ *              through the same workers, and then goes on as if nobody had been there;
+ *   gathered   what another thread answered while the worker was busy with something else leaves in one segment a connection, however many answers it is and whether or not others are still owed, and those
+ *              of a client that has gone meanwhile hurt nobody (src/HttpAsm/server.asm, handle_completions);
+ *   rung       a worker that sleeps is woken twice at the most for all the answers that come until it runs again (ha_notify_worker), not once for each;
+ *   crossed    clients over HTTP/2 whose requests are relayed to a third server: an answer of that one's may come between the moment in which a client's next octets reached the buffer and the one in which
+ *              they are counted (io_uring), when the connection looks as if nothing were in it;
+ *   steady     large answers and large contents, one after another over a connection: the worker makes its buffers once, not once a request;
+ *   kept       what a worker needs again within a second it keeps, and keeps nothing else;
+ *   frames     HTTP/2's frames of the largest size that is allowed fit the first buffer, so no content of a stream asks for a larger one;
+ *   refused    every buffer that a connection asks for refused in its turn: it is answered or ended, never left waiting, and the next one is served; and where others have all the buffers that the
+ *              worker keeps, those as well that a connection by itself always finds there: it may only discard what comes, promise a push, or say goodbye;
+ *   mixed      some tens of connections at once, their octets cut at any place and sent in any order, some of them gone in the middle: each answer is its own request's, to the last octet;
+ *   folded     HTTP/2 connections that are quiet, whose states are packed away (src/HttpAsm/fold.asm): their clients, which use HPACK's tables in both directions, find both as they left them, and every
+ *              late frame, window and end is answered as before; those that wait for something keep their states;
+ *   crowded    more connections over HTTP/2 than a worker keeps states for: it has no more blocks than it may, and each is served, also where several folded ones come back at once;
+ *   stopped    a server that ends while its connections hold buffers leaves none behind; clients that are reading an answer when its grace is over get it cut there, and over TLS nothing that is no
+ *              record: what is left of the answer never leaves in the clear, and no close_notify says that it was whole.
+ *
+ * Contents are made of their request's number, so one that has another's octets in it, or is a few octets off, is found.
+ *
+ * Usage: buffers [both|epoll|uring [ROUNDS [SEED]]]
+ *   both     the servers on epoll, and at the same time in a process of its own on io_uring: what it does unless said
+ *   ROUNDS   so many times the mixed connections, each time others: 12 unless said
+ *   SEED     where they start: a failure prints its own
+ * Exit status: 0; 1 when a rule was broken (printed: the case, the connection, what came); 2 on a setup error.
+ * Build: tests/native/build.sh.
+ */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "httpasm.h"
+
+enum {
+    FIRST = 16384,              /* a buffer of the smallest size holds so many octets, and each larger size four times as many, */
+    EXTRA = 4096,               /* and so many more each (driver.inc: HA_BUFFER_INITIAL; HA_BUFFER_EXTRA, the room for a head's fields) */
+    CLASSES = 5,                /* so many sizes are kept by a worker, */
+    LARGER = CLASSES,           /* and this stands for all that are larger than those, made for one content each */
+    REST = 1000,                /* ms: a worker looks so often at what it keeps (HA_BUFFER_REST_MS) */
+    PAGE = 4096,
+    STATE = LARGER + 1,         /* An HTTP/2 connection in use has its streams and HPACK's tables in a block of 21 KiB, lent to it like a buffer: the only blocks of a size between the first two. */
+    SORTS = STATE + 1,
+    HOT = 1024,                 /* Of the connections that have no stream so many keep theirs, at the most (HA_H2_HOT). */
+    BLOCKS = 4096,              /* buffers and states alive at once, at the most */
+    BIGGEST = 16 << 20,         /* the largest answer: more than a client that does not read finds room for in the two kernels' sockets */
+    MAX_BODY = 4 << 20,         /* the servers' max_body */
+    ASKS = 600,                 /* requests of one connection, at the most */
+    HELD = 256,                 /* requests that are answered later, at once */
+    PATIENCE = 20,              /* s: nothing here takes so long, on a busy machine either */
+    ALARM = 600,                /* s: a run that takes longer hangs */
+};
+
+/* ---- What failed. */
+
+static const char *running = "the beginning";   /* the case, as it is printed when a rule is broken */
+static const char *backend = "";                /* and what the servers run on */
+static uint64_t seed = 1;                       /* and where the mixed connections of this round started */
+
+/* broken: a rule was broken: the end, with a sentence. */
+static _Noreturn void __attribute__((format(printf, 1, 2))) broken(const char *format, ...)
+{
+    va_list list;
+    va_start(list, format);
+    fprintf(stderr, "buffers: FAILED: %s (%s, seed %llu): ", running, backend, (unsigned long long)seed);
+    vfprintf(stderr, format, list);
+    fprintf(stderr, "\n");
+    va_end(list);
+    _exit(1);                                   /* (the servers' threads still run) */
+}
+
+/* unready: what this program needs is not there. */
+static _Noreturn void unready(const char *what)
+{
+    fprintf(stderr, "buffers: %s (%s): %s (errno %d)\n", running, backend, what, errno);
+    _exit(2);
+}
+
+/* late: SIGALRM's: somebody waits for ever. */
+static void late(int signal)
+{
+    (void)signal;
+    static const char words[] = "buffers: FAILED: it hangs\n";
+    if (write(2, words, sizeof words - 1) < 0) { }
+    _exit(1);
+}
+
+/* ---- Memory. The library's malloc and free are these: libhttpasm.so binds them here, as every program's own come first. */
+
+extern void *__libc_malloc(size_t);
+extern void *__libc_realloc(void *, size_t);
+extern void __libc_free(void *);
+
+static _Thread_local int ours;                  /* 1 on this program's own threads: only what the servers' workers ask for is counted */
+static struct { uint8_t *at; size_t size; } blocks[BLOCKS];     /* the buffers that are alive */
+static pthread_mutex_t blocks_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint8_t begins[PAGE / 16];       /* where in a page one of them ever began, by 16 octets: a pointer to elsewhere is none of them, and most need not be looked for */
+static _Atomic int alive_of[SORTS], made_of[SORTS];     /* by size: so many are alive, so many were made */
+static _Atomic int left_alone, refusing;        /* the next buffers asked for: so many are given, and so many refused then; */
+static _Atomic int with_states;                 /* 1: a state's block counts as one of them */
+static _Atomic int refused;                     /* so many were refused */
+static _Atomic int no_states;                   /* 1: no block for a state is given; */
+static _Atomic int no_copies, copies_refused;   /* 1: none for anything smaller than a buffer, a folded state's copy among it; and how often one was asked for */
+static _Atomic int watched, small_ones;         /* a worker's thread, and so many blocks smaller than a buffer it asked for since it is watched */
+static const uint64_t MARK = 0x6d616c6c6f632d31;        /* Each of those has two words before it, this and its size, where an allocator's own notes are: who frees it is told by that. */
+static _Atomic int small_alive;                 /* so many of them are not freed yet */
+
+/* class_of: which size of buffer n octets are, or -1 when no buffer is so large. */
+static int class_of(size_t n)
+{
+    for (int c = 0; c < CLASSES; c++)
+        if (n == ((size_t)FIRST << (2 * c)) + EXTRA)
+            return c;
+    if (n > FIRST + EXTRA && n < FIRST + EXTRA + 2048)
+        return STATE;
+    return n > ((size_t)FIRST << (2 * (CLASSES - 1))) + EXTRA ? LARGER : -1;
+}
+
+/* refuses: whether the next buffer, of this class, is to be refused. */
+static int refuses(int class)
+{
+    if (atomic_load(&refusing) == 0 || (class == STATE && !atomic_load(&with_states)))
+        return 0;
+    if (atomic_load(&left_alone) > 0) {
+        atomic_fetch_sub(&left_alone, 1);
+        return 0;
+    }
+    atomic_fetch_sub(&refusing, 1);
+    atomic_fetch_add(&refused, 1);
+    return 1;
+}
+
+/* whole: a buffer's pages. */
+static size_t whole(size_t n)
+{
+    return (n + PAGE - 1) / PAGE * PAGE;
+}
+
+void *malloc(size_t n)
+{
+    static _Thread_local int self;
+    int class = ours ? -1 : class_of(n);
+    if (class < 0 && !ours && atomic_load(&watched) != 0) {
+        if (self == 0)
+            self = (int)syscall(SYS_gettid);
+        if (self == atomic_load(&watched))
+            atomic_fetch_add(&small_ones, 1);
+    }
+    if (class < 0 && !ours && atomic_load(&no_copies) != 0) {
+        atomic_fetch_add(&copies_refused, 1);
+        errno = ENOMEM;
+        return NULL;
+    }
+    if (class < 0 && !ours) {
+        uint64_t *marked = __libc_malloc(n + 16);
+        if (marked == NULL)
+            return NULL;
+        marked[0] = MARK;
+        marked[1] = n;
+        atomic_fetch_add(&small_alive, 1);
+        return marked + 2;
+    }
+    if (class < 0)
+        return __libc_malloc(n);
+    if (refuses(class) || (class == STATE && atomic_load(&no_states) != 0)) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    size_t pages = whole(n);
+    uint8_t *from = mmap(NULL, pages + PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (from == MAP_FAILED || mprotect(from + pages, PAGE, PROT_NONE) != 0)
+        unready("no pages for a buffer");
+    uint8_t *at = from + (pages - n) / 16 * 16;         /* its end where the page begins that nobody may touch (a buffer's size is a whole number of pages, one that is larger than all may miss it by 15 octets) */
+    atomic_store(&begins[(uintptr_t)at % PAGE / 16], 1);
+    pthread_mutex_lock(&blocks_lock);
+    int i = 0;
+    while (i < BLOCKS && blocks[i].at != NULL)
+        i++;
+    if (i < BLOCKS) {
+        blocks[i].at = at;
+        blocks[i].size = n;
+    }
+    pthread_mutex_unlock(&blocks_lock);
+    if (i == BLOCKS)
+        broken("more than %d buffers are alive", BLOCKS);
+    atomic_fetch_add(&alive_of[class], 1);
+    atomic_fetch_add(&made_of[class], 1);
+    return at;
+}
+
+void free(void *p)
+{
+    size_t n = 0;
+    if (p != NULL && atomic_load(&begins[(uintptr_t)p % PAGE / 16]) != 0) {
+        pthread_mutex_lock(&blocks_lock);
+        for (int i = 0; i < BLOCKS; i++)
+            if (blocks[i].at == p) {
+                n = blocks[i].size;
+                blocks[i].at = NULL;
+                break;
+            }
+        pthread_mutex_unlock(&blocks_lock);
+    }
+    if (n == 0) {
+        uint64_t *marked = p;
+        if (p != NULL && marked[-2] == MARK) {
+            marked[-2] = 0;
+            atomic_fetch_sub(&small_alive, 1);
+            p = marked - 2;
+        }
+        __libc_free(p);
+        return;
+    }
+    atomic_fetch_sub(&alive_of[class_of(n)], 1);
+    munmap((uint8_t *)p - (whole(n) - n) / 16 * 16, whole(n) + PAGE);
+}
+
+void *realloc(void *p, size_t n)
+{
+    if (p == NULL)
+        return malloc(n);
+    if (atomic_load(&begins[(uintptr_t)p % PAGE / 16]) != 0) {
+        pthread_mutex_lock(&blocks_lock);
+        for (int i = 0; i < BLOCKS; i++)
+            if (blocks[i].at == p)
+                broken("a worker's buffer of %zu octets was reallocated, where it is given back and a larger one taken", blocks[i].size);
+        pthread_mutex_unlock(&blocks_lock);
+    }
+    if (((uint64_t *)p)[-2] == MARK) {          /* (one of the workers': what becomes of it is counted as well) */
+        size_t had = (size_t)((uint64_t *)p)[-1];
+        void *larger = malloc(n);
+        if (larger == NULL)
+            return NULL;
+        memcpy(larger, p, had < n ? had : n);
+        free(p);
+        return larger;
+    }
+    return __libc_realloc(p, n);                /* (a server's connection has no other memory of these sizes that grows) */
+}
+
+/* alive: how many buffers there are, held by a connection or kept by a worker. */
+static int alive(void)
+{
+    int n = 0;
+    for (int c = 0; c <= CLASSES; c++)
+        n += atomic_load(&alive_of[c]);
+    return n;
+}
+
+/* states: how many blocks for HTTP/2's states there are, held by a connection or kept by a worker. */
+static int states(void)
+{
+    return atomic_load(&alive_of[STATE]);
+}
+
+/* made: how many buffers were made since the beginning. */
+static int made(void)
+{
+    int n = 0;
+    for (int c = 0; c <= CLASSES; c++)
+        n += atomic_load(&made_of[c]);
+    return n;
+}
+
+/* ---- Time and chance. */
+
+/* now: ms on a clock that only goes on. */
+static long now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* pause_ms: so many ms without doing anything. (The end of a stopped server's ring may interrupt it, once: interrupted, below. Then it waits for the rest.) */
+static void pause_ms(long ms)
+{
+    struct timespec t = { ms / 1000, ms % 1000 * 1000000 };
+    while (nanosleep(&t, &t) != 0 && errno == EINTR) { }
+}
+
+/* chance: a number below n, the next one of the seed's. */
+static uint32_t chance(uint32_t n)
+{
+    static uint64_t state, of = 0;
+    if (of != seed) {
+        of = seed;
+        state = seed * 0x9e3779b97f4a7c15u + 1;
+    }
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    return (uint32_t)((state >> 11) % n);
+}
+
+/* octet: what stands at place i of the content that belongs to request `whose`. */
+static uint8_t octet(uint32_t whose, size_t i)
+{
+    uint32_t x = (uint32_t)i * 2654435761u + whose * 40503u;
+    return (uint8_t)(x >> 24 ^ x >> 11);
+}
+
+/* differs: the first place at which n octets are not `whose` content from its octet `from` on, or -1. */
+static long differs(const uint8_t *octets, size_t n, uint32_t whose, size_t from)
+{
+    for (size_t i = 0; i < n; i++)
+        if (octets[i] != octet(whose, from + i))
+            return (long)i;
+    return -1;
+}
+
+/* ---- The servers' side. A request's target is /KIND/WHOSE/N, and its field x-whose says WHOSE again:
+ *   g  an answer of N octets
+ *   e  a content of N octets, and the same as its answer
+ *   h  the same, answered by another thread after the handler returned
+ *   u  a content of N octets, and an answer without any
+ *   w  as g, but the handler waits before: until the test lets it go on, and then until the other thread has answered all that it may (may_answer). Its worker does nothing else meanwhile
+ *   p  as g, but the handler promises a push before, which it never answers: the server cancels it as the handler returns, if it was promised at all
+ *   r  as e, but relayed: the handler asks a third server for it, whose answer is the answer
+ *   m  over HTTP/2: the request's own fields as text, and other fields with them (choice, below)
+ * A handler holds the whole request to that: its target, its field and its content lie in the connection's buffer. */
+
+static httpasm_server *servers[2];              /* in the clear, over TLS */
+static uint16_t ports[2];
+static httpasm_server *origin;                  /* and the third, to which requests are relayed */
+static httpasm_upstream *relay;
+static _Atomic int tids[2];                     /* their workers' threads */
+static uint8_t *answers[2];                     /* room for an answer's content, one for each */
+static struct { httpasm_exchange *exchange; uint32_t whose; } held[HELD];       /* what the thread that answers later has to answer, */
+static int held_count;
+static uint32_t may_answer = UINT32_MAX;        /* of which it answers the requests with numbers up to this one, */
+static uint32_t may_answer_next;                /* and up to this one once w's handler says so */
+static int answering;                           /* and is about to answer one (all of them under held_lock) */
+static pthread_mutex_t held_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t held_some = PTHREAD_COND_INITIALIZER;
+enum { OPEN, ENTERED, LET_GO };
+static _Atomic int gate;                        /* where w's handler is: a worker in it (ENTERED) goes on once the test says so (LET_GO) */
+static _Atomic uint32_t nobodys;                /* a request whose client has gone before its turn came: no handler may see it */
+
+/* bare: whether requests of a kind have no content (m's, which ask_fields makes, are not among them). */
+static int bare(char kind)
+{
+    return kind == 'g' || kind == 'w' || kind == 'p';
+}
+
+/* Requests of the kind m carry some of 40 fields and get some of 40 others back, each request its own choice: names and values that come again, so that HPACK's tables have them, and together too long
+ * for a table of 4,096 octets, so that it loses some. */
+
+/* choice: which of its side's 40 ('f' a request's, 'g' its answer's) the j'th field of request `whose` is, or -1 when it has no j'th: there are none to five. */
+static int choice(char side, uint32_t whose, int j)
+{
+    uint32_t x = (whose + (uint32_t)side * 1000003u) * 2654435761u;
+    x ^= x >> 15;
+    return j < (int)(x % 6) ? (int)((x >> 3) * (uint32_t)(2 * j + 1) % 40) : -1;
+}
+
+/* field_made: field `which` of a side, its name and its value of up to 150 octets written into room, which has 200. */
+static httpasm_field field_made(char side, int which, char *room)
+{
+    int name = snprintf(room, 10, "x-%c%d", side, which % 10), value = which * 37 % 151;
+    for (int i = 0; i < value; i++)
+        room[name + i] = (char)('a' + (which + i * 7) % 26);
+    return (httpasm_field) { .name = (const uint8_t *)room, .value = (const uint8_t *)room + name, .name_length = (uint32_t)name, .value_length = (uint32_t)value };
+}
+
+/* line_of: a field as text, behind the n octets that text (1,000) has. Returns how many it has then. */
+static size_t line_of(const httpasm_field *field, char *text, size_t n)
+{
+    int k = snprintf(text + n, 1000 - n, "%.*s: %.*s\n", (int)field->name_length, (const char *)field->name, (int)field->value_length, (const char *)field->value);
+    if (k < 0 || n + (size_t)k >= 1000)
+        broken("a request came with more fields than any was sent with");
+    return n + (size_t)k;
+}
+
+/* text_of: what the answer to request `whose` of the kind m has to say. Returns its octets; text has room for 1,000. */
+static size_t text_of(uint32_t whose, char *text)
+{
+    size_t n = 0;
+    char room[200];
+    for (int j = 0, which; (which = choice('f', whose, j)) >= 0; j++) {
+        httpasm_field field = field_made('f', which, room);
+        n = line_of(&field, text, n);
+    }
+    return n;
+}
+
+/* request_of: what a request is, once all of it was found as its client sent it. Returns its kind; *whose and *n as its target says. */
+static char request_of(const httpasm_exchange *exchange, uint32_t *whose, size_t *n)
+{
+    const httpasm_request *request = httpasm_exchange_request(exchange);
+    char target[64], number[16], kind;
+    size_t length;
+    snprintf(target, sizeof target, "%.*s", (int)(request->target_length < 60 ? request->target_length : 60), (const char *)request->target);
+    if (sscanf(target, "/%c/%u/%zu", &kind, whose, n) != 3)
+        broken("a handler got a target of nobody's: %s", target);
+    if (*whose == atomic_load(&nobodys))
+        broken("a handler got request %u, whose client had gone before", *whose);
+    snprintf(number, sizeof number, "%u", *whose);
+    int named = 0;
+    for (uint32_t i = 0; i < request->field_count; i++) {
+        const httpasm_field *field = &request->fields[i];
+        if (field->name_length == 7 && strncasecmp((const char *)field->name, "x-whose", 7) == 0)
+            named = field->value_length == strlen(number) && memcmp(field->value, number, field->value_length) == 0;
+    }
+    if (!named)
+        broken("request %s came without its own field x-whose", target);
+    const uint8_t *body = httpasm_exchange_body(exchange, &length);
+    if (length != (bare(kind) || kind == 'm' ? 0 : *n))
+        broken("request %s came with a content of %zu octets", target, length);
+    long at = differs(body, length, *whose, 0);
+    if (at >= 0)
+        broken("request %s came with a content that is not its own from octet %ld of %zu on", target, at, length);
+    return kind;
+}
+
+/* answers_up_to: which requests the thread that answers later may answer from now on: those with numbers up to this one. */
+static void answers_up_to(uint32_t whose)
+{
+    pthread_mutex_lock(&held_lock);
+    may_answer = whose;
+    pthread_cond_signal(&held_some);
+    pthread_mutex_unlock(&held_lock);
+}
+
+/* held_up_to: how many requests with numbers up to this one have no answer yet: held, or just being answered. */
+static int held_up_to(uint32_t whose)
+{
+    pthread_mutex_lock(&held_lock);
+    int n = answering;
+    for (int i = 0; i < held_count; i++)
+        n += held[i].whose <= whose;
+    pthread_mutex_unlock(&held_lock);
+    return n;
+}
+
+/* relayed: the third server's answer, which is the client's. */
+static void relayed(void *context, httpasm_exchange *exchange, const httpasm_client_response *response, int error)
+{
+    (void)context;
+    if (error != 0 || response->head.status != 200)
+        broken("a relayed request was not answered: %d", error);
+    if (httpasm_exchange_respond(exchange, 200, NULL, 0, response->body, response->body_length) != 0)
+        broken("a relayed answer was refused");
+}
+
+static void handler(void *context, httpasm_exchange *exchange)
+{
+    int secure = context != NULL;               /* (the context is the TLS server's answers, or NULL) */
+    uint32_t whose;
+    size_t n, length;
+    char kind = request_of(exchange, &whose, &n);
+    const uint8_t *content = httpasm_exchange_body(exchange, &length);
+    atomic_store(&tids[secure], (int)syscall(SYS_gettid));
+    if (kind == 'h') {
+        if (httpasm_exchange_defer(exchange) != 0)
+            broken("httpasm_exchange_defer refused");
+        pthread_mutex_lock(&held_lock);
+        if (held_count == HELD)
+            broken("more than %d requests are held", HELD);
+        held[held_count].exchange = exchange;
+        held[held_count++].whose = whose;
+        pthread_cond_signal(&held_some);
+        pthread_mutex_unlock(&held_lock);
+        return;
+    }
+    if (kind == 'r') {
+        char target[40], number[16];
+        httpasm_field field = { .name = (const uint8_t *)"x-whose", .name_length = 7, .value = (const uint8_t *)number };
+        httpasm_request request = { .method = (const uint8_t *)"POST", .method_length = 4, .target = (const uint8_t *)target, .authority = (const uint8_t *)"a", .authority_length = 1, .fields = &field, .field_count = 1 };
+        field.value_length = (uint32_t)snprintf(number, sizeof number, "%u", whose);
+        request.target_length = (uint32_t)snprintf(target, sizeof target, "/e/%u/%zu", whose, n);
+        if (httpasm_exchange_send(exchange, relay, &request, content, length, relayed, NULL) != 0)
+            broken("a request was not relayed");
+        return;
+    }
+    if (kind == 'm') {
+        const httpasm_request *request = httpasm_exchange_request(exchange);
+        char text[1000], room[5][200];
+        httpasm_field back[5];
+        uint32_t count = 0;
+        size_t said = 0;
+        for (uint32_t i = 0; i < request->field_count; i++)
+            if (request->fields[i].name_length > 3 && memcmp(request->fields[i].name, "x-f", 3) == 0)
+                said = line_of(&request->fields[i], text, said);
+        for (int j = 0, which; (which = choice('g', whose, j)) >= 0; j++)
+            back[count++] = field_made('g', which, room[j]);
+        if (httpasm_exchange_respond(exchange, 200, back, count, (const uint8_t *)text, said) != 0)
+            broken("an answer with fields was refused");
+        return;
+    }
+    if (kind == 'w') {
+        atomic_store(&gate, ENTERED);
+        while (atomic_load(&gate) != LET_GO)
+            pause_ms(1);
+        answers_up_to(may_answer_next);
+        while (held_up_to(may_answer_next) != 0)
+            pause_ms(1);
+        atomic_store(&gate, OPEN);
+    }
+    if (kind == 'p') {
+        const httpasm_request promised = { .method = (const uint8_t *)"GET", .method_length = 3, .target = (const uint8_t *)"/never", .target_length = 6 };
+        httpasm_exchange_push(exchange, &promised);     /* (whether it was promised, its client sees) */
+    }
+    if (bare(kind)) {
+        for (size_t i = 0; i < n; i++)
+            answers[secure][i] = octet(whose, i);
+        content = answers[secure];
+        length = n;
+    } else if (kind == 'u')
+        length = 0;
+    int r = httpasm_exchange_respond(exchange, 200, NULL, 0, content, length);
+    if (r != 0 && !(r == -ENOMEM && atomic_load(&refused) != 0))        /* (no memory for it: the server says 500 for a handler that says nothing) */
+        broken("an answer was refused: %d", r);
+}
+
+/* later: the thread that answers the held requests, in any order, as far as it may. Each is looked at again first, and its content is its answer: it lay in the connection's buffer all that time,
+ * while the worker served others. */
+static void *later(void *nothing)
+{
+    ours = 1;
+    uint32_t which = 1;
+    for (;;) {
+        int may[HELD], n_may;
+        pthread_mutex_lock(&held_lock);
+        answering = 0;
+        for (;;) {
+            n_may = 0;
+            for (int i = 0; i < held_count; i++)
+                if (held[i].whose <= may_answer)
+                    may[n_may++] = i;
+            if (n_may != 0)
+                break;
+            pthread_cond_wait(&held_some, &held_lock);
+        }
+        which = which * 1103515245u + 12345u;
+        int i = may[(which >> 16) % (uint32_t)n_may];
+        httpasm_exchange *exchange = held[i].exchange;
+        held[i] = held[--held_count];
+        answering = 1;
+        pthread_mutex_unlock(&held_lock);
+        uint32_t whose;
+        size_t n, length;
+        request_of(exchange, &whose, &n);
+        const uint8_t *content = httpasm_exchange_body(exchange, &length);
+        if (httpasm_exchange_respond(exchange, 200, NULL, 0, content, length) != 0)
+            broken("a held request's answer was refused");
+    }
+    return nothing;
+}
+
+/* The TLS server's credential: tests/fuzz/tls_server.c's Ed25519 key and its self-signed certificate for "fuzz" (faults.c's and stack.c's too): a test pair, no secret of anyone's. */
+static const uint8_t key_der[48] = {
+    0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+    0x05, 0x55, 0x06, 0x5a, 0xde, 0x7a, 0x65, 0xe3, 0x96, 0x71, 0x53, 0x36, 0x26, 0x7d, 0x7b, 0x22,
+    0xc8, 0x82, 0xde, 0x0a, 0xa2, 0xd4, 0x8a, 0xc0, 0x61, 0x68, 0xee, 0x4e, 0x6e, 0x82, 0xa8, 0x41,
+};
+static const uint8_t certificate_der[312] = {
+    0x30, 0x82, 0x01, 0x34, 0x30, 0x81, 0xe7, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x14, 0x4b, 0xd7,
+    0x09, 0x49, 0xd0, 0xc0, 0xda, 0x8f, 0x6a, 0xb7, 0x51, 0x2a, 0x28, 0x13, 0x87, 0x8a, 0x3e, 0x94,
+    0x3f, 0xe2, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x30, 0x0f, 0x31, 0x0d, 0x30, 0x0b, 0x06,
+    0x03, 0x55, 0x04, 0x03, 0x0c, 0x04, 0x66, 0x75, 0x7a, 0x7a, 0x30, 0x20, 0x17, 0x0d, 0x32, 0x36,
+    0x31, 0x31, 0x32, 0x38, 0x30, 0x34, 0x32, 0x35, 0x34, 0x31, 0x5a, 0x18, 0x0f, 0x32, 0x31, 0x32,
+    0x36, 0x31, 0x31, 0x30, 0x34, 0x30, 0x34, 0x32, 0x35, 0x34, 0x31, 0x5a, 0x30, 0x0f, 0x31, 0x0d,
+    0x30, 0x0b, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x04, 0x66, 0x75, 0x7a, 0x7a, 0x30, 0x2a, 0x30,
+    0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00, 0x43, 0xdf, 0x9b, 0xa0, 0x7b, 0xcb, 0xf6,
+    0xd3, 0x6f, 0x1f, 0x2d, 0x95, 0xe6, 0x84, 0xa4, 0xf1, 0x5e, 0x5a, 0x34, 0xa3, 0x60, 0xf8, 0x54,
+    0x64, 0x3a, 0xd4, 0xc9, 0x53, 0x34, 0xcd, 0x2a, 0x19, 0xa3, 0x53, 0x30, 0x51, 0x30, 0x1d, 0x06,
+    0x03, 0x55, 0x1d, 0x0e, 0x04, 0x16, 0x04, 0x14, 0xb9, 0x3c, 0xa5, 0x04, 0x44, 0xe6, 0x1f, 0x04,
+    0x43, 0x15, 0xba, 0x69, 0x64, 0xd7, 0xf6, 0xeb, 0xe9, 0xba, 0x58, 0x90, 0x30, 0x1f, 0x06, 0x03,
+    0x55, 0x1d, 0x23, 0x04, 0x18, 0x30, 0x16, 0x80, 0x14, 0xb9, 0x3c, 0xa5, 0x04, 0x44, 0xe6, 0x1f,
+    0x04, 0x43, 0x15, 0xba, 0x69, 0x64, 0xd7, 0xf6, 0xeb, 0xe9, 0xba, 0x58, 0x90, 0x30, 0x0f, 0x06,
+    0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xff, 0x30, 0x05,
+    0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x41, 0x00, 0x1f, 0xdd, 0x64, 0x30, 0x0f, 0x64, 0x6b, 0xb9,
+    0xee, 0x3a, 0x8b, 0xd2, 0x47, 0x5e, 0xb4, 0x84, 0xb9, 0x80, 0xbf, 0x58, 0xe4, 0x8e, 0xaa, 0x8d,
+    0x90, 0x65, 0xea, 0x58, 0xb1, 0x19, 0xce, 0x52, 0x4a, 0x5b, 0x4f, 0x95, 0x26, 0x93, 0x22, 0x4e,
+    0x04, 0x59, 0x01, 0x8d, 0x30, 0x03, 0x03, 0xbd, 0x58, 0x2d, 0x9e, 0x5e, 0x72, 0x0a, 0x13, 0xf5,
+    0xc7, 0x1e, 0xed, 0xc8, 0x82, 0x0c, 0x5b, 0x0b,
+};
+static const uint8_t both_protocols[] = "\x02h2\x08http/1.1", protocol_1[] = "\x08http/1.1", protocol_2[] = "\x02h2";
+static httpasm_private_key key;
+static httpasm_tls13_server_config server_tls;
+static httpasm_tls13_client_config client_tls[2];       /* for HTTP/1.1, for HTTP/2 */
+static uint8_t server_certificate[400], client_certificate[2][8];
+
+/* tls_made: the three configurations, once. */
+static void tls_made(void)
+{
+    const uint8_t *chain[1] = { certificate_der };
+    size_t lengths[1] = { sizeof certificate_der };
+    if (httpasm_private_key_load(&key, key_der, sizeof key_der) != HTTPASM_KEY_ED25519)
+        unready("the test key does not load");
+    server_tls.key = &key;
+    server_tls.random = httpasm_tls_random;
+    server_tls.time = httpasm_tls_time;
+    server_tls.alpn = both_protocols;
+    server_tls.alpn_length = sizeof both_protocols - 1;
+    if (httpasm_tls13_server_config_init(&server_tls, chain, lengths, 1, server_certificate, sizeof server_certificate) != 0)
+        unready("the server's TLS configuration");
+    for (int two = 0; two < 2; two++) {
+        client_tls[two].random = httpasm_tls_random;
+        client_tls[two].time = httpasm_tls_time;
+        client_tls[two].alpn = two ? protocol_2 : protocol_1;
+        client_tls[two].alpn_length = two ? sizeof protocol_2 - 1 : sizeof protocol_1 - 1;
+        if (httpasm_tls13_client_config_init(&client_tls[two], NULL, NULL, 0, client_certificate[two], sizeof client_certificate[two]) != 0)
+            unready("the client's TLS configuration");
+    }
+}
+
+/* started: both servers run, their workers new threads without a buffer. */
+static void started(void)
+{
+    for (int secure = 0; secure < 2; secure++) {
+        if (httpasm_server_start(servers[secure]) != 0)
+            unready("a server does not start");
+        ports[secure] = httpasm_server_port(servers[secure]);
+    }
+}
+
+/* ---- The clients' side: a lane is one connection, all of it driven by this program's main thread, a piece at a time. */
+
+struct lane {
+    int fd;
+    int secure, two;            /* over TLS; HTTP/2 */
+    int ended;                  /* the server closed or reset it */
+    int may_end;                /* 1: it may end, or answer with an error, for want of memory */
+    int holds;                  /* so many buffers the server is to hold for it, */
+    int keeps;                  /* and 1 when its HTTP/2 state may not be folded */
+    uint8_t *out;               /* what is to go, as the socket takes it: out[out_gone..out_n) */
+    size_t out_n, out_gone, out_room;
+    uint8_t *plain;             /* over TLS, what is not sealed yet: plain[plain_gone..plain_n) */
+    size_t plain_n, plain_gone, plain_room;
+    uint8_t *in;                /* what came, as HTTP has it: in[in_at..in_n) is not looked at yet */
+    size_t in_n, in_at, in_room;
+    httpasm_tls13_connection *engine;           /* over TLS: the client's engine, */
+    uint8_t *engine_memory;
+    uint8_t *raw;                               /* and the octets of a record that is not whole */
+    size_t raw_n;
+    int connected;
+    struct { uint32_t whose; size_t n, came; char kind; } asked[ASKS];  /* the answers that are to come: whose content, how much of it, how much came (HTTP/2); kind 0: whatever comes */
+    int asks, answered;
+    httpasm_hpack *encoder, *decoder;           /* HTTP/2 with tables (with_tables), or NULL */
+    int told;                   /* 1: RST_STREAM, GOAWAY and PUSH_PROMISE are nothing wrong here, but noted: */
+    uint32_t resets, reset, reset_code;         /* how many streams the server reset, the last one, why; */
+    uint32_t promises;                          /* how many pushes it promised; */
+    uint32_t goaways, last_stream, goaway_code; /* how many GOAWAYs it sent, what the last one says */
+    int notified;               /* 1: over TLS, the server's close_notify came: nothing that it had to say was cut off */
+    int silent;                 /* 1: its PINGs get no answer: */
+    uint32_t pings;             /* how many came, */
+    uint8_t ping[8];            /* and the last one's octets */
+};
+enum { RAW = 40000 };                           /* two records and more */
+
+static uint32_t numbers;                        /* the last request's number: each has its own */
+
+/* interrupted: 1 when a call ended for nothing (EINTR) and has to be made again: the kernel ends a stopped server's ring by interrupting the thread that made it, which is this one. */
+static int interrupted(ssize_t result)
+{
+    return result < 0 && errno == EINTR;
+}
+
+/* append: n octets behind those that a growing block holds. */
+static void append(uint8_t **block, size_t *n, size_t *room, const void *octets, size_t more)
+{
+    if (*n + more > *room) {
+        *room = (*n + more) * 2;
+        *block = realloc(*block, *room);
+        if (*block == NULL)
+            unready("no memory for a client");
+    }
+    memcpy(*block + *n, octets, more);
+    *n += more;
+}
+
+/* seal: over TLS, what the engine has to say, and once the handshake is over the records of all that is to go. */
+static void seal(struct lane *l)
+{
+    const uint8_t *records;
+    size_t n;
+    for (;;) {
+        while ((n = httpasm_tls13_output(l->engine, &records)) > 0) {
+            append(&l->out, &l->out_n, &l->out_room, records, n);
+            httpasm_tls13_output_done(l->engine, n);
+        }
+        if (!l->connected || l->plain_gone == l->plain_n)
+            return;
+        int64_t k = httpasm_tls13_send(l->engine, l->plain + l->plain_gone, l->plain_n - l->plain_gone);
+        if (k < 0)
+            broken("the client's engine does not seal");
+        l->plain_gone += (size_t)k;
+    }
+}
+
+/* put: octets of HTTP's behind those that are to go. */
+static void put(struct lane *l, const void *octets, size_t n)
+{
+    if (l->secure) {
+        append(&l->plain, &l->plain_n, &l->plain_room, octets, n);
+        seal(l);
+    } else
+        append(&l->out, &l->out_n, &l->out_room, octets, n);
+}
+
+/* frame: an HTTP/2 frame of at most 16,384 octets behind what is to go, in one piece: over TLS its head and a small payload are one record. */
+static void frame(struct lane *l, uint8_t type, uint8_t flags, uint32_t stream, const void *payload, size_t n)
+{
+    static uint8_t piece[9 + 16384];
+    const uint8_t head[9] = { (uint8_t)(n >> 16), (uint8_t)(n >> 8), (uint8_t)n, type, flags, (uint8_t)(stream >> 24), (uint8_t)(stream >> 16), (uint8_t)(stream >> 8), (uint8_t)stream };
+    memcpy(piece, head, sizeof head);
+    if (n != 0)
+        memcpy(piece + 9, payload, n);
+    put(l, piece, 9 + n);
+}
+
+static int no_credit;                           /* 1: a new lane over HTTP/2 leaves the connection's window as it is, 65,535 octets */
+
+/* opened: a new connection to one of the servers, nothing sent on it yet (over TLS the engine's first flight waits to go, over HTTP/2 the preface behind it). */
+static struct lane *opened(int secure, int two)
+{
+    struct lane *l = calloc(1, sizeof *l);
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(ports[secure]), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    int one = 1, failed;
+    if (l == NULL || (l->fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)) < 0 || setsockopt(l->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one) != 0)
+        unready("no socket");
+    do
+        failed = connect(l->fd, (struct sockaddr *)&to, sizeof to);
+    while (interrupted(failed));
+    if (failed != 0)
+        unready("no connection");
+    l->secure = secure;
+    l->two = two;
+    if (secure) {
+        l->engine = aligned_alloc(16, (sizeof *l->engine + 15) / 16 * 16);
+        l->engine_memory = malloc(client_tls[two].memory);
+        l->raw = malloc(RAW);
+        if (l->engine == NULL || l->engine_memory == NULL || l->raw == NULL
+            || httpasm_tls13_client_init(l->engine, &client_tls[two], l->engine_memory, client_tls[two].memory, NULL) != 0)
+            unready("no TLS client");
+        seal(l);
+    }
+    if (two) {
+        static const uint8_t window[6] = { 0, 4, 0x7f, 0xff, 0xff, 0xff }, credit[4] = { 0x7f, 0xff, 0, 0 };
+        put(l, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24);
+        frame(l, 4, 0, 0, window, sizeof window);       /* SETTINGS_INITIAL_WINDOW_SIZE, */
+        if (!no_credit)
+            frame(l, 8, 0, 0, credit, sizeof credit);   /* and the connection's window: answers of any size go without waiting for us */
+    }
+    return l;
+}
+
+/* closed: the lane's end: by a reset - what the server had for it is for nobody -, or, politely, by a FIN. */
+static void closed(struct lane *l, int politely)
+{
+    struct linger none = { 1, 0 };
+    if (!politely)
+        setsockopt(l->fd, SOL_SOCKET, SO_LINGER, &none, sizeof none);
+    close(l->fd);
+    if (l->secure) {
+        httpasm_tls13_wipe(l->engine);
+        free(l->engine);
+        free(l->engine_memory);
+        free(l->raw);
+    }
+    free(l->out);
+    free(l->plain);
+    free(l->in);
+    free(l->encoder);
+    free(l->decoder);
+    free(l);
+}
+
+/* with_tables: from its first request on a lane over HTTP/2 encodes what it asks with a table of its own, as its answers are read with one. flags: the encoder's (HTTPASM_HPACK_*). */
+static void with_tables(struct lane *l, uint32_t flags)
+{
+    size_t size = (httpasm_hpack_size(4096) + 63) / 64 * 64;
+    l->encoder = aligned_alloc(64, size);
+    l->decoder = aligned_alloc(64, size);
+    if (l->encoder == NULL || l->decoder == NULL || httpasm_hpack_init(l->encoder, size, 4096, flags) != 0 || httpasm_hpack_init(l->decoder, size, 4096, 0) != 0)
+        unready("no tables");
+}
+
+/* named: a field with a name and a value that end with a NUL. */
+static httpasm_field named(const char *name, const char *value)
+{
+    return (httpasm_field) { .name = (const uint8_t *)name, .value = (const uint8_t *)value, .name_length = (uint32_t)strlen(name), .value_length = (uint32_t)strlen(value) };
+}
+
+/* noted: one more answer that a lane waits for: request `whose`, of a kind, n octets. */
+static void noted(struct lane *l, char kind, uint32_t whose, size_t n)
+{
+    if (l->asks == ASKS)
+        unready("no room for a request");
+    l->asked[l->asks].kind = kind;
+    l->asked[l->asks].whose = whose;
+    l->asked[l->asks].came = 0;
+    l->asked[l->asks++].n = n;
+}
+
+/* ask_fields: a request of the kind m behind what is to go, its fields encoded with the lane's table. */
+static void ask_fields(struct lane *l)
+{
+    uint32_t whose = ++numbers, count = 5;
+    char target[40], number[16], room[5][200], text[1000];
+    uint8_t block[4000];
+    snprintf(target, sizeof target, "/m/%u/0", whose);
+    snprintf(number, sizeof number, "%u", whose);
+    httpasm_field fields[10] = { named(":method", "GET"), named(":scheme", "http"), named(":authority", "a"), named(":path", target), named("x-whose", number) };
+    for (int j = 0, which; (which = choice('f', whose, j)) >= 0; j++)
+        fields[count++] = field_made('f', which, room[j]);
+    int64_t n = httpasm_hpack_encode(l->encoder, fields, count, block, sizeof block);
+    if (n <= 0)
+        unready("a request's fields are not encoded");
+    frame(l, 1, 5, 2 * (uint32_t)l->asks + 1, block, (size_t)n);
+    noted(l, 'm', whose, text_of(whose, text));
+}
+
+/* head_of: the head of a request of the other kinds over HTTP/2: HPACK without its tables' help but for the static one: :method, :scheme http, and three literals that nobody adds to a table. head has
+ * room for 400 octets; returns how many it has. */
+static size_t head_of(char *head, char kind, uint32_t whose, size_t n)
+{
+    char target[40], number[16];
+    int t = snprintf(target, sizeof target, "/%c/%u/%zu", kind, whose, n), w = snprintf(number, sizeof number, "%u", whose);
+    return (size_t)snprintf(head, 400, "%c\x86\x04%c%s\x01\x01" "a%c\x07x-whose%c%s", bare(kind) ? 0x82 : 0x83, t, target, 0x10, w, number);
+}
+
+/* ask: a request behind what is to go: its kind as the handler knows it, n octets of content there, back, or both. more: fields of its own besides, whole lines, however many (HTTP/1.1). */
+static void ask(struct lane *l, char kind, size_t n, const char *more)
+{
+    uint32_t whose = ++numbers;
+    size_t length = bare(kind) ? 0 : n, room = 400 + strlen(more);
+    char *head = malloc(room);
+    uint8_t *content = malloc(length + 1);
+    if (head == NULL || content == NULL)
+        unready("no room for a request");
+    for (size_t i = 0; i < length; i++)
+        content[i] = octet(whose, i);
+    if (!l->two) {
+        int k = snprintf(head, room, "%s /%c/%u/%zu HTTP/1.1\r\nHost: a\r\nx-whose: %u\r\n%s", bare(kind) ? "GET" : "POST", kind, whose, n, whose, more);
+        if (!bare(kind))
+            k += snprintf(head + k, room - (size_t)k, "Content-Length: %zu\r\n", length);
+        k += snprintf(head + k, room - (size_t)k, "\r\n");
+        put(l, head, (size_t)k);
+        put(l, content, length);
+    } else {
+        uint32_t stream = 2 * (uint32_t)l->asks + 1;
+        frame(l, 1, length == 0 ? 5 : 4, stream, head, head_of(head, kind, whose, n));
+        for (size_t gone = 0; gone < length;) {
+            size_t part = length - gone < 16384 ? length - gone : 16384;
+            frame(l, 0, gone + part == length, stream, content + gone, part);
+            gone += part;
+        }
+    }
+    free(content);
+    free(head);
+    noted(l, kind, whose, kind == 'u' ? 0 : n);
+}
+
+/* spent: the lane's next stream is one whose answer nobody waits for, asked for frame by frame. Returns its number. */
+static uint32_t spent(struct lane *l)
+{
+    noted(l, 0, 0, 0);
+    l->answered++;
+    return 2 * (uint32_t)l->asks - 1;
+}
+
+/* push: at most so many octets on their way. Returns how many went: none when the socket has no room, or nothing is to go. */
+static size_t push(struct lane *l, size_t most)
+{
+    size_t n = l->out_n - l->out_gone < most ? l->out_n - l->out_gone : most;
+    if (n == 0 || l->ended)
+        return 0;
+    ssize_t k = send(l->fd, l->out + l->out_gone, n, MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (k <= 0) {
+        if (k < 0 && errno != EAGAIN && errno != EINTR)
+            l->out_gone = l->out_n;             /* the server closed: what it said before is still read */
+        return 0;
+    }
+    l->out_gone += (size_t)k;
+    if (l->out_gone == l->out_n)
+        l->out_gone = l->out_n = 0;
+    return (size_t)k;
+}
+
+/* gone_wrong: an answer that is none of ours: for want of memory, where that was said to happen, or a broken rule. */
+static void __attribute__((format(printf, 2, 3))) gone_wrong(struct lane *l, const char *format, ...)
+{
+    char what[300];
+    va_list list;
+    va_start(list, format);
+    vsnprintf(what, sizeof what, format, list);
+    va_end(list);
+    if (!l->may_end)
+        broken("HTTP/%s%s: %s, answer %d of %d", l->two ? "2" : "1.1", l->secure ? " over TLS" : "", what, l->answered + 1, l->asks);
+    l->ended = 1;
+}
+
+/* digest_1: the HTTP/1.1 answers that came whole: each is the next request's, with its content and no other. */
+static void digest_1(struct lane *l)
+{
+    while (!l->ended && l->in_at < l->in_n) {
+        const uint8_t *from = l->in + l->in_at;
+        size_t n = l->in_n - l->in_at, length = (size_t)-1;
+        const uint8_t *end = memmem(from, n, "\r\n\r\n", 4);
+        if (end == NULL)
+            return;
+        if (l->answered == l->asks) {
+            gone_wrong(l, "octets behind the last answer");
+            return;
+        }
+        if (n < 13 || memcmp(from, "HTTP/1.1 200 ", 13) != 0) {
+            gone_wrong(l, "it begins \"%.*s\"", (int)(n < 40 ? n : 40), (const char *)from);
+            return;
+        }
+        for (const uint8_t *line = from; line < end; line = (const uint8_t *)memchr(line, '\n', (size_t)(end + 2 - line)) + 1)
+            if (strncasecmp((const char *)line, "content-length:", 15) == 0)
+                length = strtoul((const char *)line + 15, NULL, 10);
+        if (length != l->asked[l->answered].n) {
+            gone_wrong(l, "it declares %zu octets and not %zu", length, l->asked[l->answered].n);
+            return;
+        }
+        size_t head = (size_t)(end + 4 - from);
+        if (n < head + length)
+            return;
+        long at = differs(from + head, length, l->asked[l->answered].whose, 0);
+        if (at >= 0)
+            gone_wrong(l, "its content is not its own from octet %ld of %zu on", at, length);
+        l->in_at += head + length;
+        l->answered++;
+    }
+}
+
+/* headed: an answer's head read with the lane's table, as each has to be, in the order in which they come: a 200 with the fields that its request chose, or that the server's table is not ours. */
+static void headed(struct lane *l, uint32_t stream, const uint8_t *block, size_t n)
+{
+    httpasm_field fields[40];
+    uint8_t space[4000];
+    httpasm_hpack_output output = { .fields = fields, .space = space, .space_size = sizeof space, .max_fields = 40 };
+    int64_t read = httpasm_hpack_decode(l->decoder, block, n, &output);
+    if (read != 0) {
+        gone_wrong(l, "stream %u's head does not decode: %lld", stream, (long long)read);
+        return;
+    }
+    int which = -1, j = 0;
+    char room[200];
+    for (uint32_t i = 0; i < output.count; i++) {
+        const httpasm_field *field = &fields[i];
+        if (i == 0 && (field->name_length != 7 || memcmp(field->name, ":status", 7) != 0 || field->value_length != 3 || memcmp(field->value, "200", 3) != 0))
+            gone_wrong(l, "stream %u's head begins with %.*s: %.*s", stream, (int)field->name_length, (const char *)field->name, (int)field->value_length, (const char *)field->value);
+        if (field->name_length < 4 || memcmp(field->name, "x-g", 3) != 0)
+            continue;
+        which = l->asked[stream / 2].kind == 'm' ? choice('g', l->asked[stream / 2].whose, j++) : -1;
+        httpasm_field due = field_made('g', which < 0 ? 0 : which, room);
+        if (which < 0 || field->name_length != due.name_length || memcmp(field->name, due.name, due.name_length) != 0 || field->value_length != due.value_length
+            || memcmp(field->value, due.value, due.value_length) != 0)
+            gone_wrong(l, "stream %u's field %d is %.*s of %u octets, which is not its own", stream, j, (int)field->name_length, (const char *)field->name, field->value_length);
+    }
+    if (l->asked[stream / 2].kind == 'm' && choice('g', l->asked[stream / 2].whose, j) >= 0)
+        gone_wrong(l, "stream %u's head lacks its field %d", stream, j + 1);
+}
+
+/* be32: the four octets of a number as HTTP/2 has it. */
+static uint32_t be32(const uint8_t *at)
+{
+    return (uint32_t)at[0] << 24 | (uint32_t)at[1] << 16 | (uint32_t)at[2] << 8 | at[3];
+}
+
+/* digest_2: the HTTP/2 frames that came whole: the answers' heads and contents in any order, each stream's its own request's. */
+static void digest_2(struct lane *l)
+{
+    while (!l->ended && l->in_n - l->in_at >= 9) {
+        const uint8_t *f = l->in + l->in_at;
+        size_t n = (size_t)f[0] << 16 | (size_t)f[1] << 8 | f[2];
+        if (l->in_n - l->in_at < 9 + n)
+            return;
+        uint8_t type = f[3], flags = f[4];
+        uint32_t stream = ((uint32_t)f[5] << 24 | (uint32_t)f[6] << 16 | (uint32_t)f[7] << 8 | f[8]) & 0x7fffffff;
+        f += 9;
+        l->in_at += 9 + n;                      /* (f stays: nothing is added to `in` meanwhile) */
+        if (type == 6 && !(flags & 1) && n == 8) {
+            l->pings++;
+            memcpy(l->ping, f, 8);
+            if (l->silent)
+                continue;
+        }
+        if (l->told && type == 3 && n == 4) {
+            l->resets++;
+            l->reset = stream;
+            l->reset_code = be32(f);
+            continue;
+        }
+        if (l->told && type == 5) {
+            l->promises++;
+            continue;
+        }
+        if (l->told && type == 7 && n >= 8) {
+            l->goaways++;
+            l->last_stream = be32(f);
+            l->goaway_code = be32(f + 4);
+            continue;
+        }
+        if (type == 4 || type == 6) {
+            if (!(flags & 1))
+                frame(l, type, 1, 0, f, type == 6 ? n : 0);     /* their ACKs */
+            continue;
+        }
+        if (type == 8)
+            continue;
+        if (type > 1 || stream % 2 == 0 || stream / 2 >= (uint32_t)l->asks) {
+            gone_wrong(l, "a frame of type %d on stream %u, of %zu octets, the first %02x %02x %02x %02x", type, stream, n, n > 3 ? f[0] : 0, n > 3 ? f[1] : 0, n > 3 ? f[2] : 0, n > 3 ? f[3] : 0);
+            return;
+        }
+        uint32_t whose = l->asked[stream / 2].whose;
+        char kind = l->asked[stream / 2].kind;
+        size_t *came = &l->asked[stream / 2].came;
+        if (kind == 0)
+            continue;
+        if (type == 1) {
+            if (l->decoder != NULL)
+                headed(l, stream, f, n);
+            else if (*came != 0 || n == 0 || f[0] != 0x88)      /* (:status 200, the static table's eighth) */
+                gone_wrong(l, "stream %u's head begins with %02x", stream, n == 0 ? 0 : f[0]);
+        } else if (kind == 'm') {
+            char text[1000];
+            size_t said = text_of(whose, text);
+            if (*came + n > said || memcmp(text + *came, f, n) != 0)
+                gone_wrong(l, "stream %u's request came with other fields than it was sent with: the server read \"%.*s\"", stream, (int)(n < 200 ? n : 200), (const char *)f);
+            *came += n;
+        } else {
+            long at = differs(f, n, whose, *came);
+            if (at >= 0)
+                gone_wrong(l, "stream %u's content is not its own from octet %zu on", stream, *came + (size_t)at);
+            *came += n;
+        }
+        if (flags & 1) {
+            if (*came != l->asked[stream / 2].n)
+                gone_wrong(l, "stream %u's content ended after %zu octets of %zu", stream, *came, l->asked[stream / 2].n);
+            l->answered++;
+        }
+    }
+}
+
+/* pull: at most so many octets of what came, opened and looked at. Returns how many came: none when nothing is there, or no more ever will (ended). */
+static size_t pull(struct lane *l, size_t most)
+{
+    static uint8_t some[1 << 16];
+    if (l->ended)
+        return 0;
+    if (most > sizeof some)
+        most = sizeof some;
+    if (l->secure && most > RAW - l->raw_n)
+        most = RAW - l->raw_n;
+    ssize_t k = recv(l->fd, some, most, MSG_DONTWAIT);
+    if (k < 0 && (errno == EAGAIN || errno == EINTR))
+        return 0;
+    if (k <= 0) {
+        l->ended = 1;
+        return 0;
+    }
+    if (l->in_at == l->in_n)
+        l->in_at = l->in_n = 0;
+    if (!l->secure)
+        append(&l->in, &l->in_n, &l->in_room, some, (size_t)k);
+    else {
+        size_t at = 0;
+        memcpy(l->raw + l->raw_n, some, (size_t)k);
+        l->raw_n += (size_t)k;
+        while (at < l->raw_n) {
+            httpasm_tls13_event event;
+            int64_t used = httpasm_tls13_receive(l->engine, l->raw + at, l->raw_n - at, &event);
+            if (used == 0)
+                break;
+            if (used < 0) {
+                gone_wrong(l, "a record does not open, or an alert came: %u", event.alert);
+                break;
+            }
+            at += (size_t)used;
+            if (event.kind == HTTPASM_TLS_EVENT_CONNECTED)
+                l->connected = 1;
+            else if (event.kind == HTTPASM_TLS_EVENT_CLOSED)
+                l->notified = 1;
+            else if (event.kind == HTTPASM_TLS_EVENT_DATA)
+                append(&l->in, &l->in_n, &l->in_room, event.data, event.length);
+        }
+        memmove(l->raw, l->raw + at, l->raw_n - at);
+        l->raw_n -= at;
+        if (!l->ended)
+            seal(l);
+    }
+    if (l->two)
+        digest_2(l);
+    else
+        digest_1(l);
+    return (size_t)k;
+}
+
+/* done: whether every answer of a lane came. */
+static int done(const struct lane *l)
+{
+    return l->answered == l->asks;
+}
+
+/* driven: a lane to where all is sent and every answer came. With may_end set its end will do as well: 1 when it was answered, 0 when it ended. */
+static int driven(struct lane *l)
+{
+    long until = now() + PATIENCE * 1000;
+    while (!done(l) || l->out_gone < l->out_n) {
+        size_t moved = push(l, 1 << 20);
+        moved += pull(l, 1 << 16);
+        if (l->ended && !done(l)) {
+            if (l->may_end)
+                return 0;
+            broken("HTTP/%s%s: the server ended a connection after %d answers of %d", l->two ? "2" : "1.1", l->secure ? " over TLS" : "", l->answered, l->asks);
+        }
+        if (l->ended)
+            break;
+        if (moved == 0) {
+            struct pollfd p = { .fd = l->fd, .events = (short)(POLLIN | (l->out_gone < l->out_n ? POLLOUT : 0)) };
+            poll(&p, 1, 100);
+            if (now() > until)
+                broken("HTTP/%s%s: nothing more came for %d s, after %d answers of %d", l->two ? "2" : "1.1", l->secure ? " over TLS" : "", PATIENCE, l->answered, l->asks);
+        }
+    }
+    return 1;
+}
+
+/* sent: a part of what a lane has to send on its way: with a cut of 0 or more, all but so many of the last octets; with one below 0, so many of the first alone. Nothing that comes is read, so an answer
+ * waits in the sockets, and what does not fit there with the server. */
+static void sent(struct lane *l, long cut)
+{
+    long until = now() + PATIENCE * 1000;
+    size_t less = cut >= 0 ? (size_t)cut : l->out_n - l->out_gone - (size_t)-cut;
+    if (l->out_n - l->out_gone <= less || less > l->out_n)
+        broken("a request of %zu octets cannot be cut at %ld", l->out_n - l->out_gone, cut);
+    while (l->out_n - l->out_gone > less)
+        if (push(l, l->out_n - l->out_gone - less) == 0) {
+            pause_ms(1);
+            if (now() > until)
+                broken("the server took nothing for %d s", PATIENCE);
+        }
+}
+
+/* unfolded: soon so many HTTP/2 connections have a state and no others: the rest were folded, and the blocks that they had are the allocator's again. */
+static void unfolded(int expected)
+{
+    long until = now() + PATIENCE * 1000;
+    while (states() != expected) {
+        if (now() > until)
+            broken("%d blocks of states are alive after %d s, where %d connections need theirs", states(), PATIENCE, expected);
+        pause_ms(5);
+    }
+}
+
+/* settled: soon so many buffers are alive and no others, and so many states, and stay it: what the connections hold, for a worker has given back what it kept by its second look. */
+static void settled(int expected, int expected_states)
+{
+    long until = now() + PATIENCE * 1000;
+    while (alive() != expected) {
+        if (now() > until)
+            broken("%d buffers are alive after %d s, where the connections hold %d (by size: %d %d %d %d %d, larger ones %d)", alive(), PATIENCE, expected,
+                alive_of[0], alive_of[1], alive_of[2], alive_of[3], alive_of[4], alive_of[LARGER]);
+        pause_ms(5);
+    }
+    unfolded(expected_states);
+    pause_ms(REST * 3 / 2);
+    if (alive() != expected || states() != expected_states)
+        broken("%d buffers and %d states are alive a look later, where the connections hold %d and %d still", alive(), states(), expected, expected_states);
+}
+
+/* ---- The cases. */
+
+/* wakes: how often a thread went to sleep since it began, which is how often it was woken. */
+static long wakes(int tid)
+{
+    char path[64], line[200];
+    long n = -1;
+    snprintf(path, sizeof path, "/proc/self/task/%d/status", tid);
+    FILE *file = fopen(path, "r");
+    if (file == NULL)
+        unready("no status of a worker's thread");
+    while (fgets(line, sizeof line, file) != NULL)
+        if (sscanf(line, "voluntary_ctxt_switches: %ld", &n) == 1)
+            break;
+    fclose(file);
+    return n;
+}
+
+/* ran: how long a thread ran since it began, in ms, as coarsely as the kernel says it (10 ms). One that polls without ever waiting is not woken, and runs. */
+static long ran(int tid)
+{
+    char path[64], line[1000];
+    unsigned long user, kernel;
+    snprintf(path, sizeof path, "/proc/self/task/%d/stat", tid);
+    FILE *file = fopen(path, "r");
+    if (file == NULL || fgets(line, sizeof line, file) == NULL)
+        unready("no times of a worker's thread");
+    fclose(file);
+    const char *behind = strrchr(line, ')');    /* (the name before it may have anything in it) */
+    if (behind == NULL || sscanf(behind + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu", &user, &kernel) != 2)
+        unready("no times in a worker's stat");
+    return (long)(user + kernel) * 1000 / sysconf(_SC_CLK_TCK);
+}
+
+/* asleep: nothing is there for the workers to look at any more, so nothing wakes them, and they do not run. (The connections' idle timeout is a minute.) */
+static void asleep(void)
+{
+    long woke[2], ran_for[2];
+    for (int secure = 0; secure < 2; secure++) {
+        woke[secure] = wakes(tids[secure]);
+        ran_for[secure] = ran(tids[secure]);
+    }
+    pause_ms(REST * 3 / 2);
+    for (int secure = 0; secure < 2; secure++) {
+        if (wakes(tids[secure]) != woke[secure])
+            broken("a worker with nothing to do woke up %ld times in %d ms", wakes(tids[secure]) - woke[secure], REST * 3 / 2);
+        if (ran(tids[secure]) - ran_for[secure] > REST / 10)
+            broken("a worker with nothing to do ran for %ld of %d ms", ran(tids[secure]) - ran_for[secure], REST * 3 / 2);
+    }
+}
+
+/* idle: connections that were served and say nothing. */
+static void idle(void)
+{
+    enum { MANY = 80 };
+    struct lane *lanes[MANY];
+    running = "idle connections";
+    int before = made();
+    long since = now();
+    for (int i = 0; i < MANY; i++) {
+        lanes[i] = opened(i & 1, i >> 1 & 1);
+        ask(lanes[i], 'e', 300, "");
+        driven(lanes[i]);
+    }
+    /* One worker serves one connection at a time: an input and an output, and over TLS as many for the records. A look in between may give some back that are asked for again. */
+    int most = 8 * (1 + (int)((now() - since) / REST));
+    if (made() - before > most)
+        broken("%d connections, one after another, had %d buffers made for them, and not %d at the most", MANY, made() - before, most);
+    if (alive() > 8)
+        broken("%d buffers are alive for %d connections that say nothing", alive(), MANY);
+    settled(0, 0);
+    asleep();
+    /* And each of them is as good as new. */
+    for (int i = 0; i < MANY; i++) {
+        ask(lanes[i], i % 3 == 0 ? 'e' : 'g', 5000, "");
+        driven(lanes[i]);
+        closed(lanes[i], i % 5 < 3);
+    }
+}
+
+/* others: so many connections besides, of every kind, each with a few requests of its own: they take the worker's buffers and leave their octets in them. */
+static void others(int many)
+{
+    static const size_t sizes[] = { 0, 1, 700, 16000, 21000, 70000 };
+    for (int i = 0; i < many; i++) {
+        struct lane *l = opened(i & 1, i >> 1 & 1);
+        for (int k = 0; k < 3; k++)
+            ask(l, "geu"[chance(3)], sizes[chance(6)], "");
+        driven(l);
+        closed(l, i % 3 == 0);
+    }
+}
+
+/* begun: a connection in the middle of something: a request asked and cut (sent), after one that was answered, so that the handshake and the preface are over and what is cut is the request's own.
+ *   buffers: so many the server is to hold for it; state: 1 when it has a stream, over HTTP/2: then its state as well. */
+static struct lane *begun(int secure, int two, char kind, size_t n, long cut, int buffers, int state)
+{
+    struct lane *l = opened(secure, two);
+    ask(l, 'g', 1, "");
+    driven(l);
+    ask(l, kind, n, "");
+    sent(l, cut);
+    l->holds = buffers;
+    l->keeps = state;
+    return l;
+}
+
+/* greeted: a connection over TLS of whose hello so many octets were sent. buffers: so many the server is to hold for it. */
+static struct lane *greeted(size_t octets, int buffers)
+{
+    struct lane *l = opened(1, 0);
+    if (octets != 0)
+        sent(l, -(long)octets);
+    l->holds = buffers;
+    return l;
+}
+
+/* holding: connections in the middle of something, for as long as it lasts, while others are served. */
+static void holding(void)
+{
+    running = "connections that hold something";
+    answers_up_to(0);
+    struct lane *lanes[] = {
+        /* HTTP/1.1 in the clear. A head of which a part came: its first octet, some, all but the last. */
+        begun(0, 0, 'g', 10, -1, 1, 0),
+        begun(0, 0, 'g', 10, -20, 1, 0),
+        begun(0, 0, 'g', 10, 1, 1, 0),
+        /* A content of which nothing came, a half, all but an octet. */
+        begun(0, 0, 'e', 5000, 5000, 1, 0),
+        begun(0, 0, 'e', 5000, 2500, 1, 0),
+        begun(0, 0, 'e', 5000, 1, 1, 0),
+        /* A large one, whose input outgrew the buffer that has the fields' records: that one stays, for they are in it. */
+        begun(0, 0, 'e', 300000, 100000, 2, 0),
+        begun(0, 0, 'e', 1500000, 1, 2, 0),
+        /* Requests that another thread answers later. */
+        begun(0, 0, 'h', 0, 0, 1, 0),
+        begun(0, 0, 'h', 9000, 0, 1, 0),
+        begun(0, 0, 'h', 200000, 0, 2, 0),
+        begun(0, 0, 'h', 100, 0, 1, 0),
+        /* An answer that nobody reads. */
+        begun(0, 0, 'g', BIGGEST, 0, 1, 0),
+        /* HTTP/2: a frame of which a part came, a head's (no stream yet: its state is folded all the same), a content's. A request that waits for its answer is its stream's, not the connection's: it holds
+         * nothing but the state. An answer that nobody reads is all framed: its stream has ended. */
+        begun(0, 1, 'g', 10, 12, 1, 0),
+        begun(0, 1, 'e', 16384, 9000, 1, 1),
+        begun(0, 1, 'e', 20000, 3, 1, 1),
+        begun(0, 1, 'h', 12000, 0, 0, 1),
+        begun(0, 1, 'g', BIGGEST, 0, 1, 0),
+        /* Over TLS a handshake holds its engine's memory, also before its client says a word, */
+        greeted(0, 1),
+        /* and the records' buffer once a part of its hello is there. */
+        greeted(100, 2),
+        /* After it a record of which a part came holds the records' buffer alone, */
+        begun(1, 0, 'g', 10, -3, 1, 0),
+        begun(1, 0, 'g', 10, 1, 1, 0),
+        begun(1, 1, 'g', 10, 5, 1, 0),
+        /* a content of which some records came and a part of one more the input as well; */
+        begun(1, 0, 'e', 14000, 700, 2, 0),
+        /* a request that is answered later its input alone, over HTTP/2 the state; */
+        begun(1, 0, 'h', 3000, 0, 1, 0),
+        begun(1, 1, 'h', 3000, 0, 0, 1),
+        /* and an answer that nobody reads its octets, and the records made of the first of them. */
+        begun(1, 0, 'g', BIGGEST, 0, 2, 0),
+    };
+    enum { MANY = sizeof lanes / sizeof lanes[0], WITH_ANOTHER = 11 };
+    int holds = 0, keeps = 0;
+    for (int i = 0; i < MANY; i++) {
+        holds += lanes[i]->holds;
+        keeps += lanes[i]->keeps;
+    }
+    ask(lanes[WITH_ANOTHER], 'e', 4000, "");    /* one more request behind one that waits: it lies in the same input */
+    sent(lanes[WITH_ANOTHER], 0);
+    others(120);
+    settled(holds, keeps);
+    answers_up_to(UINT32_MAX);
+    for (int i = 0; i < MANY; i++) {
+        driven(lanes[i]);
+        ask(lanes[i], 'e', 2000, "");           /* and it goes on */
+        driven(lanes[i]);
+    }
+    settled(0, 0);
+    for (int i = 0; i < MANY; i++)
+        closed(lanes[i], i & 1);
+}
+
+/* segments: how many segments with data a connection's client has got since it opened. */
+static uint32_t segments(const struct lane *l)
+{
+    uint32_t info[64] = { 0 };                  /* the kernel's struct tcp_info: its tcpi_data_segs_in, 152 octets into it, which the C library's own did not know for years */
+    socklen_t size = sizeof info;
+    if (getsockopt(l->fd, IPPROTO_TCP, TCP_INFO, info, &size) != 0 || size < 160)
+        unready("no TCP_INFO");
+    return info[38];
+}
+
+/* kept_in: a worker's next request keeps it in the handler until let_go, and then until the thread that answers later has given all that it may from then on, the answers to requests with numbers up
+ *   to `whose`. Returns the connection of that request. */
+static struct lane *kept_in(int secure, uint32_t whose)
+{
+    struct lane *busy = opened(secure, 0);
+    may_answer_next = whose;
+    ask(busy, 'w', 10, "");
+    long until = now() + PATIENCE * 1000;
+    while (atomic_load(&gate) != ENTERED) {
+        push(busy, 1 << 20);
+        pull(busy, 1 << 16);
+        pause_ms(1);
+        if (now() > until)
+            broken("the worker did not come to the request that keeps it");
+    }
+    return busy;
+}
+
+/* let_go: the worker that kept_in keeps goes on: with everything at once that came for it meanwhile. */
+static void let_go(struct lane *busy)
+{
+    atomic_store(&gate, LET_GO);
+    driven(busy);
+    closed(busy, 1);
+}
+
+/* kept_busy: a worker is kept in its handler until the thread that answers later has given the answers to requests with numbers up to `whose`: all of them are there at once when the worker comes to
+ *   them. meanwhile: a connection whose client leaves while the worker is kept, or NULL. */
+static void kept_busy(int secure, uint32_t whose, struct lane *meanwhile)
+{
+    struct lane *busy = kept_in(secure, whose);
+    if (meanwhile != NULL)
+        closed(meanwhile, 0);
+    let_go(busy);
+}
+
+/* gathered: a worker that is busy while another thread answers what it holds. */
+static void gathered(int secure)
+{
+    enum { REQUESTS = 21, LARGE_ONES = 10, SINGLES = 6, PARTS = 3 };
+    running = secure ? "answers that came at once, over TLS" : "answers that came at once";
+    answers_up_to(numbers);
+    /* Over HTTP/2 two connections with many requests each whose clients leave, one while they wait, one in the very turn in which its answers come, and one with large ones; some over HTTP/1.1 with one
+     * each; and last, with the highest numbers, the connection that is looked at. */
+    struct lane *leaves[2], *large, *single[SINGLES], *many, *gone;
+    for (int i = 0; i < 2; i++) {
+        leaves[i] = opened(secure, 1);
+        for (int k = 0; k < REQUESTS; k++)
+            ask(leaves[i], 'h', 100 + (size_t)k, "");
+        put(leaves[i], "\0\0\4", 3);            /* (and a part of a frame, which lies unread in its input as it closes) */
+        sent(leaves[i], 0);
+    }
+    large = opened(secure, 1);
+    for (int k = 0; k < LARGE_ONES; k++)
+        ask(large, 'h', 60000 + (size_t)k, "");
+    gone = opened(secure, 0);
+    ask(gone, 'h', 200, "");
+    ask(gone, 'g', 200, "");                    /* (behind the one that waits, in the same buffer) */
+    nobodys = numbers;
+    for (int i = 0; i < SINGLES; i++) {
+        single[i] = opened(secure, 0);
+        ask(single[i], 'h', 3000, "");
+    }
+    many = opened(secure, 1);
+    uint32_t others_end = numbers;
+    for (int k = 0; k < REQUESTS; k++)
+        ask(many, 'h', 100 + (size_t)k, "");
+    long until = now() + PATIENCE * 1000;
+    const int waiting = 3 * REQUESTS + LARGE_ONES + SINGLES + 1;
+    while (held_up_to(UINT32_MAX) != waiting) {         /* (their handshakes, and the large ones' windows, want to be read) */
+        struct lane *all[] = { leaves[0], leaves[1], large, many, gone };
+        for (int i = 0; i < 5; i++)
+            pull(all[i], 1 << 16), push(all[i], 1 << 20);
+        for (int i = 0; i < SINGLES; i++)
+            pull(single[i], 1 << 16), push(single[i], 1 << 20);
+        pause_ms(1);
+        if (now() > until)
+            broken("%d requests wait for their answers, and not %d", held_up_to(UINT32_MAX), waiting);
+    }
+    pause_ms(20);
+    pull(many, 1 << 16);                        /* (what the server had to say before) */
+    closed(leaves[0], 0);
+    closed(gone, 0);
+    /* The large answers go as they come once there are 64 KiB of them, so the connection's output never holds them all, which would take a buffer of a megabyte. (Under epoll: io_uring sends at a
+     * turn's end, and all of a batch is one turn's.) */
+    int megabytes = made_of[3] + made_of[4];
+    /* Its answers come in three parts, each while the worker is busy. The first two parts leave although others are owed still: nobody waits for those. */
+    for (int part = 1; part <= PARTS; part++) {
+        uint32_t before = segments(many);
+        int answers_due = REQUESTS / PARTS * part;
+        kept_busy(secure, others_end + (uint32_t)answers_due, part == 1 ? leaves[1] : NULL);
+        until = now() + PATIENCE * 1000;
+        while (many->answered < answers_due) {
+            if (pull(many, 1 << 16) == 0)
+                pause_ms(1);
+            if (now() > until)
+                broken("%d answers were given and %d of them came, while others are owed", answers_due, many->answered);
+        }
+        if (many->answered != answers_due)
+            broken("%d answers came where %d were given", many->answered, answers_due);
+        uint32_t came = segments(many) - before;
+        if (came > 2)
+            broken("%d answers that were there at once came in %u segments", REQUESTS / PARTS, came);
+    }
+    if (strcmp(backend, "epoll") == 0 && made_of[3] + made_of[4] != megabytes)
+        broken("%d answers of 60,000 octets were gathered in a buffer of a megabyte or more", LARGE_ONES);
+    driven(large);
+    for (int i = 0; i < SINGLES; i++) {
+        driven(single[i]);
+        closed(single[i], 1);
+    }
+    closed(large, 1);
+    closed(many, 1);
+    answers_up_to(UINT32_MAX);
+}
+
+/* rings: how often this process' workers were rung and have not looked yet: what their eventfds hold. */
+static long rings(void)
+{
+    long sum = 0;
+    DIR *all = opendir("/proc/self/fdinfo");
+    if (all == NULL)
+        unready("no fdinfo");
+    for (struct dirent *entry; (entry = readdir(all)) != NULL;) {
+        char path[300], line[200];
+        unsigned long count;
+        snprintf(path, sizeof path, "/proc/self/fdinfo/%s", entry->d_name);
+        FILE *file = fopen(path, "r");
+        if (file == NULL)
+            continue;                           /* (".", "..", and what was closed meanwhile) */
+        while (fgets(line, sizeof line, file) != NULL)
+            if (sscanf(line, "eventfd-count: %lx", &count) == 1)
+                sum += (long)count;
+        fclose(file);
+    }
+    closedir(all);
+    return sum;
+}
+
+/* rung: whatever is posted to a worker that sleeps wakes it twice at the most until it runs again: the first two who post ring, and all who post after find that it was rung. (Why two and not one is what claims.c
+ * shows: who posts must not wait for one thread that stands still before its write.) The worker does not run meanwhile here: it has one processor with this thread, which gives the answers, and as a batch thread it
+ * takes that from nobody when it wakes. */
+static void rung(void)
+{
+    enum { MANY = 40, ATTEMPTS = 20, RINGS = 2 };
+    running = "a sleeping worker for which many answers come";
+    cpu_set_t any, one;
+    const struct sched_param none = { 0 };
+    if (sched_getaffinity(0, sizeof any, &any) != 0)
+        unready("no processors");
+    long fewest = MANY + 1;
+    /* (A busy machine may let the worker run in between all the same, and then it is rung once more, or has looked before the count is taken: another attempt says it.) */
+    for (int attempt = 0; attempt < ATTEMPTS && fewest > RINGS; attempt++) {
+        answers_up_to(numbers);
+        struct lane *l = opened(0, 1);
+        ask(l, 'g', 1, "");
+        driven(l);
+        int worker = tids[0];
+        for (int k = 0; k < MANY; k++)
+            ask(l, 'h', 50 + (size_t)k, "");
+        sent(l, 0);
+        for (long until = now() + PATIENCE * 1000; held_up_to(UINT32_MAX) != MANY; pause_ms(1))
+            if (now() > until)
+                broken("%d requests wait for their answers, and not %d", held_up_to(UINT32_MAX), MANY);
+        CPU_ZERO(&one);
+        CPU_SET(sched_getcpu(), &one);
+        if (sched_setaffinity(0, sizeof one, &one) != 0 || sched_setaffinity(worker, sizeof one, &one) != 0 || sched_setscheduler(worker, SCHED_BATCH, &none) != 0)
+            unready("no processor for two threads alone");
+        pause_ms(5);                            /* (it has nothing to do, and sleeps) */
+        httpasm_exchange *mine[MANY];
+        pthread_mutex_lock(&held_lock);
+        for (int i = 0; i < MANY; i++)
+            mine[i] = held[i].exchange;
+        held_count = 0;
+        pthread_mutex_unlock(&held_lock);
+        long before = rings();
+        for (int i = 0; i < MANY; i++) {
+            size_t length;
+            const uint8_t *content = httpasm_exchange_body(mine[i], &length);
+            if (httpasm_exchange_respond(mine[i], 200, NULL, 0, content, length) != 0)
+                broken("a held request's answer was refused");
+        }
+        long times = rings() - before;
+        if (times > 0 && times < fewest)
+            fewest = times;
+        if (sched_setscheduler(worker, SCHED_OTHER, &none) != 0 || sched_setaffinity(worker, sizeof any, &any) != 0 || sched_setaffinity(0, sizeof any, &any) != 0)
+            unready("the processors are not given back");
+        driven(l);
+        closed(l, 1);
+    }
+    if (fewest > RINGS)
+        broken("%d answers rang a worker that slept %ld times at the least, where the first two wake it", MANY, fewest);
+    answers_up_to(UINT32_MAX);
+}
+
+/* crossed: clients over HTTP/2 that never wait for an answer before their next request, and every answer another server's: the worker hears of both all the time, in any order. */
+static void crossed(void)
+{
+    enum { LANES = 8, REQUESTS = 500 };
+    struct lane *lanes[LANES];
+    running = "relayed answers between their clients' frames";
+    for (int i = 0; i < LANES; i++)
+        lanes[i] = opened(i & 1, 1);
+    int asked = 0;
+    long until = now() + 2 * PATIENCE * 1000;
+    for (int left = LANES; left > 0;) {
+        left = 0;
+        for (int i = 0; i < LANES; i++) {
+            struct lane *l = lanes[i];
+            if (l->asks < REQUESTS && l->asks - l->answered < 40) {     /* (a stream's room at the server: a hundred at once) */
+                ask(l, 'r', chance(4) == 0 ? 3000 : 20, "");
+                asked++;
+            }
+            push(l, 1 << 16);
+            pull(l, 1 << 16);
+            if (l->ended)
+                broken("the server ended a connection after %d answers of %d", l->answered, l->asks);
+            left += l->asks < REQUESTS || !done(l);
+        }
+        if (now() > until)
+            broken("nothing more came, after %d requests", asked);
+    }
+    for (int i = 0; i < LANES; i++)
+        closed(lanes[i], 1);
+}
+
+/* steady: large messages one after another. */
+static void steady(void)
+{
+    running = "large messages one after another";
+    int before = made(), asked = 0;
+    long since = now();
+    for (int secure = 0; secure < 2; secure++)
+        for (int two = 0; two < 2; two++) {
+            struct lane *l = opened(secure, two);
+            for (int i = 0; i < 10; i++) {
+                ask(l, 'g', 1 << 20, "");
+                driven(l);
+                ask(l, 'u', two ? 60000 : 300000, "");
+                driven(l);
+                asked += 2;
+            }
+            closed(l, 1);
+        }
+    /* Each server has some for its inputs, its outputs, its records and its larger ones; what a worker did not need for a second it asks for again. */
+    int most = 16 * (1 + (int)((now() - since) / REST));
+    if (made() - before > most)
+        broken("%d requests had %d buffers made for them, and not %d at the most", asked, made() - before, most);
+}
+
+/* kept: ten connections in the middle of a request at once, again and again: between two looks of the worker's all ten buffers were needed, so none of them goes, and none has to be made anew. Beside
+ * them lie six of a megabyte, which nobody needs: more than one turn gives back, so that a look at them ends in a later turn, where the ten were looked at already. */
+static void kept(void)
+{
+    enum { AT_ONCE = 10, ROUNDS = 9, LARGE = 6 };
+    running = "buffers that are needed again within a second";
+    for (int again = 0;; again++) {
+        int before = 0;
+        long longest = 0, last = 0;
+        struct lane *large[LARGE];
+        for (int i = 0; i < LARGE; i++)
+            large[i] = begun(0, 0, 'u', 1000000, 1000, 1, 0);
+        pause_ms(20);
+        for (int i = 0; i < LARGE; i++) {
+            driven(large[i]);
+            closed(large[i], 1);
+        }
+        for (int round = 0; round < ROUNDS; round++) {
+            struct lane *lanes[AT_ONCE];
+            for (int i = 0; i < AT_ONCE; i++)
+                lanes[i] = begun(0, 0, 'e', 3000, 1000, 1, 0);
+            pause_ms(20);                       /* (the last of them was read) */
+            if (round == 0)
+                before = made();
+            else if (now() - last > longest)
+                longest = now() - last;
+            for (int i = 0; i < AT_ONCE; i++) {
+                driven(lanes[i]);
+                closed(lanes[i], 1);
+            }
+            last = now();
+            pause_ms(REST / 4);
+        }
+        /* (A machine that was busy elsewhere for so long that a worker looked twice in between says nothing: once more.) */
+        if (longest < REST * 9 / 10) {
+            if (made() != before)
+                broken("%d buffers were made anew in %d rounds that need %d at once", made() - before, ROUNDS, AT_ONCE);
+            return;
+        }
+        if (again == 5) {
+            printf("buffers: %s: this machine is too busy to show that a worker keeps what it needs\n", backend);
+            return;
+        }
+    }
+}
+
+/* frames: HTTP/2's largest frames, one after another, whole ones and cut ones. (From its second request on: what comes with the preface is read into a buffer that was borrowed for HTTP/1.1, whose
+ * first octets are the fields' records' place, and a frame of the largest size does not fit behind them.) */
+static void frames(void)
+{
+    running = "HTTP/2's largest frames";
+    int larger = 0;
+    for (int c = 1; c <= CLASSES; c++)
+        larger -= atomic_load(&made_of[c]);
+    for (int i = 0; i < 6; i++) {
+        struct lane *l = opened(0, 1);
+        ask(l, 'g', 1, "");
+        driven(l);
+        ask(l, 'u', 3 * 16384, "");
+        if (i > 0)
+            while (l->out_gone < l->out_n) {
+                push(l, 4000 * (size_t)i);
+                pause_ms(1);
+            }
+        driven(l);
+        closed(l, 1);
+    }
+    for (int c = 1; c <= CLASSES; c++)
+        larger += atomic_load(&made_of[c]);
+    if (larger != 0)
+        broken("frames of 16,384 octets had %d larger buffers made for them", larger);
+}
+
+/* closing: a connection that the server closes behind an answer, while its client talks on: it is answered, and what comes then is thrown away. */
+static void closing(void)
+{
+    static uint8_t noise[100000];
+    running = "a client that talks on where the server closes";
+    for (int secure = 0; secure < 2; secure++) {
+        struct lane *l = opened(secure, 0);
+        ask(l, 'g', 3000, "Connection: close\r\n");
+        driven(l);
+        append(&l->out, &l->out_n, &l->out_room, noise, sizeof noise);  /* (over TLS too: no records any more) */
+        long until = now() + PATIENCE * 1000;
+        while (l->out_gone < l->out_n && now() < until)
+            if (push(l, 7000) == 0)
+                pause_ms(1);
+        while (!l->ended && now() < until)
+            if (pull(l, 1 << 16) == 0)
+                pause_ms(1);
+        if (!l->ended)
+            broken("the server did not close it");
+        closed(l, 1);
+    }
+}
+
+/* restarted: a server ends and starts again: its worker's buffers went with it, so the next one has to ask for each. */
+static void restarted(int secure)
+{
+    httpasm_server_stop(servers[secure]);
+    if (httpasm_server_start(servers[secure]) != 0)
+        unready("the server again");
+    ports[secure] = httpasm_server_port(servers[secure]);
+}
+
+/* without_memory: every buffer that one connection asks for refused in its turn: the first of them, the second, and so on until it asks for no more. Over TLS one of them must not matter, the one of
+ * four records that a large answer is sealed into: a smaller one does. field: so many octets has one field more of its requests (HTTP/1.1), 0 for none: more than FIRST, and their heads outgrow the
+ * first buffer.
+ *   Returns how many there were. */
+static int without_memory(int secure, int two, size_t field)
+{
+    static char name[100], more[2 * FIRST];
+    int met = 0, survived = 0;
+    if (field + 20 > sizeof more)
+        unready("no room for such a field");
+    more[0] = 0;
+    if (field != 0) {
+        int k = snprintf(more, sizeof more, "x-more: ");
+        memset(more + k, 'a', field);
+        memcpy(more + k + field, "\r\n", 3);
+    }
+    with_states = 1;
+    for (int k = 0;; k++) {                     /* (an answer that came whole is not enough: a connection that closes sends what it can of it) */
+        snprintf(name, sizeof name, "no memory for buffer %d of a connection over HTTP/%s%s%s", k + 1, two ? "2" : "1.1", secure ? " and TLS" : "", field != 0 ? " with long heads" : "");
+        running = name;
+        restarted(secure);
+        refused = 0;
+        left_alone = k;
+        refusing = 1;
+        struct lane *l = opened(secure, two);
+        l->may_end = 1;
+        ask(l, 'e', 30000, more);
+        int whole = driven(l);
+        refusing = 0;
+        int was = refused;
+        if (whole && was != 0) {
+            ask(l, 'g', 100, more);
+            whole = driven(l);
+        }
+        if (field != 0 && !secure && k == 1 && (l->in_n - l->in_at < 13 || memcmp(l->in + l->in_at, "HTTP/1.1 503 ", 13) != 0))
+            broken("a head that found no larger buffer was not answered with a 503");
+        closed(l, 0);
+        if (was == 0 && !whole)
+            broken("it was not answered, and nothing was refused");
+        if (k == 0 && whole)
+            broken("it was answered without a buffer to read into");
+        l = opened(secure, two);                /* the worker goes on */
+        ask(l, 'e', 30000, "");
+        driven(l);
+        closed(l, 0);
+        refused = 0;
+        if (was == 0) {
+            if (secure && survived == 0)
+                broken("each of the %d refused ended it: no smaller buffer was taken for its answer's records", met);
+            with_states = 0;
+            return met;
+        }
+        met++;
+        survived += whole;
+    }
+}
+
+/* mixed: tens of connections at once, their octets cut anywhere, in any order, some of them gone in the middle. */
+static void mixed(void)
+{
+    enum { LANES = 40 };
+    static const size_t sizes[] = { 0, 1, 130, 5000, 16200, 16384, 16500, 20400, 40000, 65000, 70000, 300000 }, pieces[] = { 1, 9, 100, 1500, 16384, 70000, 1 << 20 };
+    struct lane *lanes[LANES];
+    size_t vanishes[LANES];
+    int left = LANES, still = 0;
+    running = "connections all at once";
+    for (int i = 0; i < LANES; i++) {
+        lanes[i] = opened(i & 1, i >> 1 & 1);
+        int asks = 1 + (int)chance(12);
+        for (int k = 0; k < asks; k++) {
+            char kind = "ggeehhu"[chance(7)];
+            size_t n = sizes[chance(12)];
+            if (kind != 'g' && lanes[i]->two && n > 65000)
+                n = 65000;                      /* (a stream's first window) */
+            ask(lanes[i], kind, n, "");
+        }
+        vanishes[i] = i % 7 == 6 ? 1 + chance(200000) : 0;      /* it goes after so many octets */
+    }
+    while (left > 0) {
+        int i = (int)chance(LANES);
+        struct lane *l = lanes[i];
+        if (l == NULL)
+            continue;
+        size_t moved = push(l, 1 + chance((uint32_t)pieces[chance(7)]));
+        if (vanishes[i] != 0 && (vanishes[i] = vanishes[i] > moved ? vanishes[i] - moved : 0) == 0) {
+            closed(l, 0);
+            lanes[i] = NULL;
+            left--;
+            continue;
+        }
+        moved += pull(l, 1 + chance((uint32_t)pieces[chance(7)]));
+        if (done(l) && l->out_gone == l->out_n) {
+            closed(l, i & 4);
+            lanes[i] = NULL;
+            left--;
+            still = 0;
+        } else if (l->ended)
+            broken("HTTP/%s%s: the server ended a connection after %d answers of %d", l->two ? "2" : "1.1", l->secure ? " over TLS" : "", l->answered, l->asks);
+        if (moved != 0)
+            still = 0;
+        else if (++still > 4 * LANES) {
+            if (still > PATIENCE * 10000)
+                broken("nothing moves any more, with %d connections left", left);
+            struct timespec moment = { 0, 100000 };
+            nanosleep(&moment, NULL);
+        }
+    }
+}
+
+/* arrived: all that a lane has to send so far is with the server, over TLS behind the handshake. */
+static void arrived(struct lane *l)
+{
+    long until = now() + PATIENCE * 1000;
+    while ((l->secure && !l->connected) || l->out_gone < l->out_n) {
+        if (push(l, 1 << 20) + pull(l, 1 << 16) == 0)
+            pause_ms(1);
+        if (now() > until)
+            broken("what a client said first did not get through");
+    }
+}
+
+/* seen_out: the server is to end a lane, and what it says before that is read to its end. */
+static void seen_out(struct lane *l, const char *why)
+{
+    long until = now() + PATIENCE * 1000;
+    while (!l->ended) {
+        if (push(l, 1 << 20) + pull(l, 1 << 16) == 0)
+            pause_ms(1);
+        if (now() > until)
+            broken("%s: the server did not end the connection", why);
+    }
+}
+
+/* said_goodbye: a lane heard GOAWAY so many times, the last one with this stream and this error, and where the server has ended it a close_notify behind that. */
+static void said_goodbye(const struct lane *l, uint32_t times, uint32_t stream, uint32_t code, const char *why)
+{
+    if (l->goaways != times || l->last_stream != stream || l->goaway_code != code)
+        broken("%s: %u GOAWAYs, the last with stream %u and error %u, where %u were due, the last with %u and %u", why, l->goaways, l->last_stream, l->goaway_code, times, stream, code);
+    if (l->secure && l->ended && !l->notified)
+        broken("%s: a connection over TLS ended without a close_notify", why);
+}
+
+/* stopping, destroying: threads that stop a server, or end it for good, while the clients still talk to it. */
+static void *stopping(void *server)
+{
+    ours = 1;
+    httpasm_server_stop(server);
+    return NULL;
+}
+
+static void *destroying(void *server)
+{
+    ours = 1;
+    httpasm_server_destroy(server);
+    return NULL;
+}
+
+/* taken_up: connections over HTTP/1.1 that were served before send all of a request but its last octets, one after another, until every buffer is held by one of them: the worker has none left to
+ * lend, and must make the next one. The worker's buffers alone may be alive, and none may be held.
+ *   Returns how many of the many lanes hold one now: each has an answer to come, once the rest is sent (driven). */
+static int taken_up(struct lane **lanes, int many)
+{
+    int before = made(), held = 0;
+    long until = now() + PATIENCE * 1000, next = 0;
+    /* One was made: so none was left at that moment. And there are as many as lanes that wait: so each of these has had its octets read. (By then the last ones may have been sent for nothing.) */
+    while (made() == before || alive() != held) {
+        if (held < many && now() >= next) {
+            ask(lanes[held], 'g', 100, "");
+            sent(lanes[held++], 10);
+            next = now() + 20;
+        }
+        if (now() > until)
+            broken("%d buffers are alive and %d were made, where %d connections in the middle of a request hold one each", alive(), made() - before, held);
+        sched_yield();
+    }
+    return held;
+}
+
+/* scarce: other connections have all the buffers that a worker keeps, and there is no memory for one more. A connection by itself never meets that in these places (without_memory), for there it finds
+ * the buffer that it gave back a moment ago. */
+static void scarce(void)
+{
+    enum { OTHERS = 12, LINGER = 2000 /* ms: so long the server discards what comes behind its last answer (HA_LINGER_MS) */ };
+    struct lane *others[OTHERS], *l;
+    for (int what = 0, again = 0; what < 3; ) {
+        static const char *const names[3] = { "no memory to discard into", "no memory for what a record has in it", "no memory for a promise" };
+        int secure = what == 1, held;
+        running = names[what];
+        restarted(0);
+        restarted(1);
+        for (int i = 0; i < OTHERS; i++) {
+            others[i] = opened(secure, 0);
+            ask(others[i], 'g', 1, "");
+            driven(others[i]);
+        }
+        refused = 0;
+        if (what == 0) {
+            /* The server has said its last word on this connection and waits for its client's end. What comes meanwhile would lie there unread, and the worker would come back to it for good. */
+            l = opened(0, 0);
+            long since = now();
+            ask(l, 'g', 3000, "Connection: close\r\n");
+            driven(l);
+            held = taken_up(others, OTHERS);
+            refusing = 1;
+            append(&l->out, &l->out_n, &l->out_room, "more", 4);
+            push(l, 4);
+            struct pollfd p = { .fd = l->fd };  /* (its end is told unasked: a reset, for nobody has read the four octets) */
+            while ((p.revents & (POLLHUP | POLLERR)) == 0 && now() - since < 2 * LINGER)
+                poll(&p, 1, 10);
+            int early = now() - since < LINGER;
+            if (early && refused != 1)
+                broken("it ended with %d buffers refused", refused);
+            /* (A machine that was busy elsewhere for two seconds says nothing: once more.) */
+            if (!early && ++again < 5) {
+                refusing = 0;
+                for (int i = 0; i < OTHERS; i++)
+                    closed(others[i], 0);
+                closed(l, 0);
+                continue;
+            }
+            if (!early)
+                broken("a connection that finds no buffer to discard into was not ended before its time");
+        } else if (what == 1) {
+            /* The record gets a buffer, and the request in it none: nobody will ever read that, so the connection ends, with a close_notify. */
+            l = opened(1, 0);
+            ask(l, 'g', 1, "");
+            driven(l);
+            held = taken_up(others, OTHERS);
+            left_alone = 1;
+            refusing = 1;
+            l->may_end = 1;
+            ask(l, 'e', 100, "");
+            if (driven(l))
+                broken("it was answered without a buffer to read into");
+            if (refused != 1 || !l->notified)
+                broken("%d buffers were refused, and a close_notify %s", refused, l->notified ? "came" : "did not come");
+        } else {
+            /* The request gets a buffer, and the promise none: the handler hears of it, and the request is answered. */
+            l = opened(0, 1);
+            l->told = 1;
+            ask(l, 'p', 100, "");
+            driven(l);
+            for (long until = now() + PATIENCE * 1000; l->resets == 0; pause_ms(1)) {
+                pull(l, 1 << 16);
+                if (now() > until)
+                    broken("a promise that nobody answers was not taken back");
+            }
+            held = taken_up(others, OTHERS);
+            left_alone = 1;
+            refusing = 1;
+            ask(l, 'p', 100, "");
+            driven(l);
+            ask(l, 'g', 100, "");
+            driven(l);
+            if (refused != 1 || l->promises != 1 || l->resets != 1)
+                broken("%d buffers were refused; %u pushes were promised and %u taken back, where one had memory", refused, l->promises, l->resets);
+        }
+        closed(l, 0);
+        for (int i = 0; i < OTHERS; i++) {      /* those that hold a buffer go on, and the rest of them are as they were */
+            if (i >= held)
+                ask(others[i], 'g', 100, "");
+            driven(others[i]);
+            closed(others[i], 1);
+        }
+        what++;
+    }
+
+    /* A stop, with connections over TLS that idle, when no buffer is left at all: they end without a word. HTTP/2's gets one for the stop's notice, and none for the records that would carry it. */
+    for (int two = 0; two < 2; two++) {
+        running = two ? "no memory for an HTTP/2 connection's last words over TLS" : "no memory for an HTTP/1.1 connection's last words over TLS";
+        restarted(0);
+        restarted(1);
+        l = opened(1, two);
+        l->told = 1;
+        ask(l, 'g', 5, "");
+        driven(l);
+        for (long until = now() + PATIENCE * 1000; alive() != 0; pause_ms(5))
+            if (now() > until)
+                broken("%d buffers are alive, and nobody holds one", alive());
+        refused = 0;
+        left_alone = two;
+        refusing = 1000;
+        httpasm_server_stop(servers[1]);
+        refusing = 0;
+        seen_out(l, "a stop without memory");
+        if (l->notified || l->goaways != 0)
+            broken("a connection that had no buffer for it said goodbye");
+        if (refused != 1 + two)                 /* HTTP/2's asked for one for the notice, and once more as it closed */
+            broken("%d buffers were refused, and not %d", refused, 1 + two);
+        closed(l, 0);
+        if (httpasm_server_start(servers[1]) != 0)
+            unready("the server again");
+        ports[1] = httpasm_server_port(servers[1]);
+    }
+}
+
+/* folded: HTTP/2 connections that are quiet, whose states are packed away. Nothing of that may be seen by their clients but the memory that the server gives back. */
+static void folded(void)
+{
+    enum { MANY = 40, CLOSED = 5, CANCEL = 8 };
+    static const char *const talk = "HTTP/2 connections whose states were folded", *const exceptions = "HTTP/2 connections that cannot be folded, and late frames";
+    static const uint8_t cancel[4] = { 0, 0, 0, CANCEL }, small_table[6] = { 0, 1, 0, 0, 1, 0x90 };
+    struct lane *lanes[MANY];
+    char head[400];
+    size_t n;
+    running = talk;
+    unfolded(0);
+
+    /* A server whose connections may idle for a moment only: it ends one whose state was folded by then. */
+    httpasm_server_options options = { .handler = handler, .workers = 1, .address4 = htonl(INADDR_LOOPBACK), .idle_timeout_ms = 2500,
+        .flags = strcmp(backend, "epoll") == 0 ? 0 : HTTPASM_SERVER_URING };
+    int error = 0;
+    httpasm_server *brief = httpasm_server_create(&options, &error);
+    if (brief == NULL || httpasm_server_start(brief) != 0)
+        unready("the server that waits for nobody");
+    uint16_t port = ports[0];
+    ports[0] = httpasm_server_port(brief);
+    struct lane *idles = opened(0, 1), *used = opened(0, 1);    /* (and one that never idles) */
+    ports[0] = port;
+    ask(used, 'g', 5, "");
+    driven(used);
+    ask(idles, 'g', 100, "");
+    driven(idles);
+    idles->told = 1;
+    enum { AT_ONCE = 8 };
+    small_ones = 0;
+    watched = tids[0];                          /* (that server's worker: its handler was the last) */
+    for (int k = 0; k < AT_ONCE; k++) {
+        ask(used, 'g', 5, "");
+        driven(used);
+    }
+    int for_each = small_ones / AT_ONCE;        /* a request's stream takes some memory, always the same */
+    watched = 0;
+
+    /* Clients with a history: none to 95 requests, so that the tables have nothing in them, something, all that fits, or have lost most of what they had; each with an encoder of its own way. */
+    for (int i = 0; i < MANY; i++) {
+        lanes[i] = opened(i & 1, 1);
+        with_tables(lanes[i], (i >> 1 & 1 ? HTTPASM_HPACK_HUFFMAN : 0) | (i >> 2 & 1 ? HTTPASM_HPACK_INDEX_ALL : 0));
+        if (i % 5 == 4)
+            httpasm_hpack_encoder_limit(lanes[i]->encoder, 100 + 60 * (uint32_t)i);
+        for (int k = 0; k < i * i / 16; k++) {
+            ask_fields(lanes[i]);
+            if (k % 8 == 7)
+                driven(lanes[i]);
+        }
+        arrived(lanes[i]);
+        driven(lanes[i]);
+    }
+    int worker = tids[0];                       /* (the server's own again) */
+
+    /* And those that something is special about. The first three wait for something that only an unfolded state has. */
+    running = exceptions;
+    answers_up_to(numbers);
+    struct lane *pieced = opened(0, 1);         /* a head came in two frames: its room goes with the state that has it */
+    uint32_t pieced_whose = ++numbers;
+    n = head_of(head, 'g', pieced_whose, 700);
+    frame(pieced, 1, 1, 1, head, 10);
+    frame(pieced, 9, 4, 1, head + 10, n - 10);
+    noted(pieced, 'g', pieced_whose, 700);
+    driven(pieced);
+    struct lane *cut = opened(1, 1);            /* a head's first frame came, and its CONTINUATION did not */
+    ask(cut, 'g', 5, "");
+    driven(cut);
+    uint32_t cut_whose = ++numbers;
+    n = head_of(head, 'g', cut_whose, 700);
+    frame(cut, 1, 1, 3, head, 10);
+    arrived(cut);
+    struct lane *waits = opened(0, 1);          /* its request is not answered yet */
+    ask(waits, 'h', 300, "");
+    arrived(waits);
+    struct lane *left = opened(1, 1);           /* its request's stream was reset, and a handler has the request still */
+    ask(left, 'h', 300, "");
+    frame(left, 3, 0, 1, cancel, 4);
+    left->answered++;
+    arrived(left);
+    struct lane *prefaced = opened(0, 1);       /* its preface came and no SETTINGS yet */
+    sent(prefaced, -24);
+    struct lane *gave_up = opened(0, 1);        /* one of its streams was reset by the client before its end */
+    ask(gave_up, 'g', 5, "");
+    frame(gave_up, 1, 4, spent(gave_up), head, head_of(head, 'e', ++numbers, 9000));
+    frame(gave_up, 3, 0, 3, cancel, 4);
+    driven(gave_up);
+    gave_up->told = 1;
+    struct lane *too_much = opened(1, 1);       /* and one by the server: the request says that more comes than the server takes */
+    too_much->told = 1;
+    ask(too_much, 'g', 5, "");
+    driven(too_much);
+    struct lane *trailed = opened(0, 1);        /* and one more such, whose client had begun its trailers by then: no stream has them, and the table that they change must wait for the rest */
+    trailed->told = 1;
+    struct lane *refusals[2] = { too_much, trailed };
+    n = head_of(head, 'e', ++numbers, 9000000);
+    memcpy(head + n, "\x0f\x0d\x07" "9000000", 10);     /* (content-length, the static table's 28th name) */
+    for (int i = 0; i < 2; i++) {
+        frame(refusals[i], 1, 4, spent(refusals[i]), head, n + 10);
+        for (long until = now() + PATIENCE * 1000; refusals[i]->resets == 0; pause_ms(1)) {
+            push(refusals[i], 1 << 20);
+            pull(refusals[i], 1 << 16);
+            if (now() > until)
+                broken("a request with too large a content was not refused");
+        }
+    }
+    frame(trailed, 1, 1, 1, "\x40\x01" "a", 3);    /* (a: b, for the table; its value comes later) */
+    arrived(trailed);
+    struct lane *again[2];                      /* a stream that has ended gets another head: at once, and once the state was folded */
+    for (int i = 0; i < 2; i++) {
+        again[i] = opened(i, 1);
+        ask(again[i], 'g', 5, "");
+        driven(again[i]);
+        again[i]->told = 1;
+    }
+    n = head_of(head, 'g', 1, 5);
+    frame(again[0], 1, 5, 1, head, n);
+    seen_out(again[0], "a head on a stream that has just ended");
+    said_goodbye(again[0], 1, 1, CLOSED, "a head on a stream that has just ended");
+    no_credit = 1;
+    struct lane *narrow = opened(1, 1);         /* a connection's window that is not given back */
+    no_credit = 0;
+    ask(narrow, 'g', 40000, "");
+    driven(narrow);
+
+    /* The one that is used all the time is not folded in between, for that would take one block more each second: the one that idles beside it may take one, once. */
+    int requests = 0;
+    ask(used, 'g', 5, "");
+    driven(used);                               /* (its worker's handler was the last again: tids says which thread that is) */
+    small_ones = 0;
+    watched = tids[0];
+    for (long until = now() + REST * 3; now() < until; pause_ms(REST / 8)) {
+        ask(used, 'g', 5, "");
+        driven(used);
+        requests++;
+    }
+    watched = 0;
+    if (small_ones > requests * for_each + 1)
+        broken("a connection that is used all the time was folded meanwhile: %d requests took %d blocks, and not %d each", requests, small_ones, for_each);
+    closed(used, 1);
+    settled(0, 4);                              /* (all but the three that wait, and the one with half its trailers) */
+    tids[0] = worker;
+    asleep();
+
+    /* The trailers' rest: nothing is said, and the field that they brought is where the next request finds it: at the table's first place. */
+    frame(trailed, 9, 4, 1, "\x01" "b", 2);
+    uint32_t trailed_whose = ++numbers;
+    n = head_of(head, 'g', trailed_whose, 700);
+    head[n] = (char)0xbe;
+    frame(trailed, 1, 5, 3, head, n + 1);
+    noted(trailed, 'g', trailed_whose, 700);
+    driven(trailed);
+    if (trailed->resets != 1 || trailed->goaways != 0)
+        broken("trailers for a stream that the server had reset: %u streams reset, the last %u with error %u", trailed->resets, trailed->reset, trailed->reset_code);
+    ask(pieced, 'g', 900, "");
+    driven(pieced);
+    ask(prefaced, 'g', 900, "");
+    driven(prefaced);
+    n = head_of(head, 'g', cut_whose, 700);
+    frame(cut, 9, 4, 3, head + 10, n - 10);
+    noted(cut, 'g', cut_whose, 700);
+    driven(cut);
+    answers_up_to(UINT32_MAX);
+    driven(waits);
+    ask(waits, 'e', 900, "");
+    driven(waits);
+    ask(left, 'e', 900, "");
+    driven(left);
+    /* Frames for the two streams that were reset, with other streams that end before them, between them and behind them. What the client reset is closed for the client: the server says so, once, for
+     * that resets it from its side as well. What the server reset may be late: not a word. And the connections go on. */
+    for (int k = 0; k < 2; k++) {
+        struct lane *both[2] = { gave_up, too_much };
+        for (int i = 0; i < 2; i++) {
+            ask(both[i], 'e', 900, "");
+            driven(both[i]);
+            frame(both[i], 0, 0, 3, "late", 4);
+            ask(both[i], 'e', 900, "");
+            driven(both[i]);
+        }
+        if (gave_up->resets != 1 || gave_up->reset != 3 || gave_up->reset_code != CLOSED || gave_up->goaways != 0)
+            broken("a content for a stream that its client had reset: %u streams reset, the last %u with error %u", gave_up->resets, gave_up->reset, gave_up->reset_code);
+    }
+    if (too_much->resets != 1 || too_much->reset_code != 0 || too_much->goaways != 0)
+        broken("a content for a stream that the server had reset: %u streams reset, the last %u with error %u", too_much->resets, too_much->reset, too_much->reset_code);
+    n = head_of(head, 'g', 1, 5);
+    frame(again[1], 1, 5, 1, head, n);
+    seen_out(again[1], "a head on a stream that ended long ago");
+    said_goodbye(again[1], 1, 1, 1, "a head on a stream that ended long ago");  /* (forgotten: as one that was never opened, a PROTOCOL_ERROR) */
+    /* 65,535 octets less 40,000 are left of the window, and no more come until the client gives some back. */
+    ask(narrow, 'g', 40000, "");
+    for (long until = now() + PATIENCE * 1000; narrow->asked[1].came < 25535; pause_ms(1)) {
+        push(narrow, 1 << 20);
+        pull(narrow, 1 << 16);
+        if (now() > until)
+            broken("%zu octets came, where the window has 25,535 left", narrow->asked[1].came);
+    }
+    pause_ms(50);
+    pull(narrow, 1 << 16);
+    if (narrow->asked[1].came != 25535)
+        broken("%zu octets came through a window that has 25,535 left", narrow->asked[1].came);
+    static const uint8_t credit[4] = { 0, 0, 0x38, 0x81 };      /* 14,465 */
+    frame(narrow, 8, 0, 0, credit, 4);
+    driven(narrow);
+    struct lane *special[] = { prefaced, cut, waits, left, gave_up, too_much, again[0], again[1], narrow, pieced, trailed };
+    for (size_t i = 0; i < sizeof special / sizeof special[0]; i++)
+        closed(special[i], i & 1);
+
+    /* The clients with a history go on; some have the server use a smaller table, which it says with its next answer: behind the next fold. */
+    running = talk;
+    int back = 0;                               /* (so many had something to say: the others stay folded) */
+    for (int i = 0; i < MANY; i++) {
+        uint32_t some = chance(6);
+        back += some != 0 || i % 3 == 2;
+        for (uint32_t k = some; k > 0; k--)
+            ask_fields(lanes[i]);
+        driven(lanes[i]);
+        if (i % 3 == 2) {
+            frame(lanes[i], 4, 0, 0, small_table, sizeof small_table);
+            arrived(lanes[i]);
+        }
+    }
+    pause_ms(20);
+
+    /* Without memory for the copies nothing is folded, and each is tried once. */
+    running = "HTTP/2 connections that find no memory to be folded into";
+    copies_refused = 0;
+    no_copies = 1;
+    pause_ms(REST * 5 / 2);
+    no_copies = 0;
+    if (states() != back || copies_refused != back)
+        broken("%d states are there, where %d connections could not be folded; %d copies were asked for", states(), back, copies_refused);
+    running = talk;
+    for (int round = 0; round < 2; round++) {
+        for (int i = 0; i < MANY; i++) {
+            ask_fields(lanes[i]);
+            ask_fields(lanes[i]);
+            driven(lanes[i]);
+        }
+        unfolded(0);
+    }
+
+    /* The one that idled has its GOAWAY, and nothing is wrong. */
+    running = "an HTTP/2 connection that idled for too long, folded";
+    seen_out(idles, "its timeout");
+    said_goodbye(idles, 1, 1, 0, "its timeout");
+    closed(idles, 1);
+    httpasm_server_destroy(brief);
+
+    /* Without memory for the state of one that comes back: it ends, and hears which of its requests were served. */
+    running = "HTTP/2 connections that find no memory to be unfolded into";
+    no_states = 1;
+    for (int i = MANY - 2; i < MANY; i++) {
+        lanes[i]->told = 1;
+        ask_fields(lanes[i]);
+        seen_out(lanes[i], "a request that finds no memory");
+        said_goodbye(lanes[i], 1, 2 * (uint32_t)lanes[i]->asks - 3, 2, "a request that finds no memory");
+        closed(lanes[i], 1);
+    }
+    no_states = 0;
+
+    /* A graceful stop: each hears of it, and no state is needed for that. A request that was on its way is served; the rest end once they have confirmed that they heard. HTTP/1.1 has no words for it: an
+     * idle connection closes, over TLS with a close_notify. */
+    running = "a server that stops, its HTTP/2 connections folded";
+    struct lane *plainer = opened(1, 0);
+    ask(plainer, 'g', 5, "");
+    driven(plainer);
+    int before = made_of[STATE];
+    pthread_t threads[2];
+    for (int i = 0; i < MANY - 2; i++)
+        lanes[i]->told = lanes[i]->silent = 1;
+    for (int secure = 0; secure < 2; secure++)
+        if (pthread_create(&threads[secure], NULL, stopping, servers[secure]) != 0)
+            unready("no thread");
+    for (int i = 0; i < MANY - 2; i++) {
+        for (long until = now() + PATIENCE * 1000; lanes[i]->pings == 0; pause_ms(1)) {
+            pull(lanes[i], 1 << 16);
+            if (lanes[i]->ended || now() > until)
+                broken("a connection was not told of the stop, or ended without a round trip");
+        }
+        said_goodbye(lanes[i], 1, 0x7fffffff, 0, "the stop's notice");
+    }
+    if (made_of[STATE] != before)
+        broken("%d states were made to tell %d quiet connections of a stop", made_of[STATE] - before, MANY - 2);
+    for (int i = 0; i < MANY - 2; i++) {
+        if (i % 4 == 1) {
+            ask_fields(lanes[i]);
+            driven(lanes[i]);
+        }
+        frame(lanes[i], 6, 1, 0, lanes[i]->ping, 8);
+        seen_out(lanes[i], "a stop");
+        said_goodbye(lanes[i], 2, lanes[i]->asks == 0 ? 0 : 2 * (uint32_t)lanes[i]->asks - 1, 0, "a stop");
+        closed(lanes[i], i & 1);
+    }
+    seen_out(plainer, "a stop, over HTTP/1.1");
+    if (!plainer->notified)
+        broken("a connection over HTTP/1.1 and TLS ended without a close_notify");
+    closed(plainer, 1);
+    for (int secure = 0; secure < 2; secure++)
+        pthread_join(threads[secure], NULL);
+    if (states() != 0 || alive() != 0)
+        broken("%d states and %d buffers are alive behind the stop", states(), alive());
+    started();
+}
+
+/* crowded: more clients over HTTP/2 come at once than a worker keeps states for, as after a restart: each is served, and is quiet then. */
+static void crowded(void)
+{
+    enum { CROWD = HOT + 300, AT_ONCE = 8 };
+    static struct lane *lanes[CROWD];
+    running = "more HTTP/2 connections than a worker keeps states for";
+    int most = 0;
+    for (int i = 0; i < CROWD; i++) {
+        lanes[i] = opened(0, 1);
+        ask(lanes[i], 'g', 10, "");
+        driven(lanes[i]);
+        if (states() > most)
+            most = states();
+    }
+    if (most > HOT + 8)                         /* (the one that is served, and what the worker has at hand for the next) */
+        broken("%d states were alive for %d connections, and not some %d at the most", most, CROWD, HOT);
+    /* The first ones were folded, the last ones not. Then several of those that were folded come back while the worker is kept, so that it serves them all in one turn: behind that so many states are too
+     * many, and each of these goes in the same turn. (Where all this took longer than a second the worker has folded some of its own accord, and had room for them: once more.) */
+    for (int again = 0, crowd = 0; !crowd && again < 5; again++) {
+        long since = 0;
+        for (int i = 0; i < CROWD; i++) {
+            if (i == CROWD - HOT)
+                since = now();
+            ask(lanes[i], 'e', 30, "");
+            driven(lanes[i]);
+        }
+        struct lane *busy = kept_in(0, UINT32_MAX);
+        for (int i = 0; i < AT_ONCE; i++) {
+            ask(lanes[i], 'g', 20, "");
+            push(lanes[i], 1 << 20);
+        }
+        crowd = now() - since < REST;
+        let_go(busy);
+        for (int i = 0; i < AT_ONCE; i++)
+            driven(lanes[i]);
+    }
+    unfolded(0);                                /* quiet all at once: many more than the worker folds in one turn, and blocks of many more octets than it frees in one */
+    for (int i = 0; i < CROWD; i++) {
+        ask(lanes[i], 'g', 40, "");
+        driven(lanes[i]);
+        closed(lanes[i], i & 1);
+        lanes[i] = NULL;
+    }
+    /* And as many again that wait for their answers at once, more states than a worker keeps for quiet ones. They leave them all behind, and the server stops at that moment. */
+    answers_up_to(numbers);
+    for (int i = 0; i < CROWD / 6; i++) {
+        lanes[i] = opened(0, 1);
+        ask(lanes[i], 'h', 40, "");
+        arrived(lanes[i]);
+    }
+    for (long until = now() + PATIENCE * 1000; held_up_to(UINT32_MAX) != CROWD / 6; pause_ms(1))
+        if (now() > until)
+            broken("%d requests wait for their answers, and not %d", held_up_to(UINT32_MAX), CROWD / 6);
+    if (states() < CROWD / 6)
+        broken("%d states for %d connections that wait for an answer", states(), CROWD / 6);
+    answers_up_to(UINT32_MAX);
+    for (int i = 0; i < CROWD / 6; i++) {
+        driven(lanes[i]);
+        closed(lanes[i], 1);
+    }
+    httpasm_server_stop(servers[0]);
+    if (states() != 0)
+        broken("%d states are alive behind the stop", states());
+    if (httpasm_server_start(servers[0]) != 0)
+        unready("the server again");
+    ports[0] = httpasm_server_port(servers[0]);
+}
+
+/* stopped: the end of the servers, while some of their connections hold something: nothing is left of them. */
+static void stopped(void)
+{
+    enum { UPLOADS = 4, DOWNLOADS = 4 };
+    running = "a server that ends";
+    struct lane *lanes[UPLOADS + DOWNLOADS];
+    for (int k = 0; k < UPLOADS; k++)
+        lanes[k] = begun(k >> 1, k & 1, 'e', 40000, 20000, 1, k & 1);
+    /* The others are reading: a megabyte a second of sixteen, with a small buffer of their own, so that the server has some of the answer still when the five seconds of its grace are over. */
+    for (int k = UPLOADS; k < UPLOADS + DOWNLOADS; k++) {
+        int room = 65536;
+        lanes[k] = opened(k >> 1 & 1, k & 1);
+        setsockopt(lanes[k]->fd, SOL_SOCKET, SO_RCVBUF, &room, sizeof room);
+        lanes[k]->told = 1;
+        arrived(lanes[k]);
+        ask(lanes[k], 'g', BIGGEST, "");
+    }
+    pthread_t threads[2];
+    for (long began = now(), going = 0, left = DOWNLOADS; left > 0;) {
+        left = 0;
+        for (int k = UPLOADS; k < UPLOADS + DOWNLOADS; k++) {
+            push(lanes[k], 1 << 20);
+            pull(lanes[k], 5000);
+            left += !lanes[k]->ended;
+        }
+        if (!going && now() - began > 100) {    /* (they have begun) */
+            for (int secure = 0; secure < 2; secure++)
+                if (pthread_create(&threads[secure], NULL, destroying, servers[secure]) != 0)
+                    unready("no thread");
+            going = 1;
+        }
+        if (now() - began > 2 * PATIENCE * 1000)
+            broken("the servers did not end their connections");
+        pause_ms(5);
+    }
+    for (int secure = 0; secure < 2; secure++)
+        pthread_join(threads[secure], NULL);
+    httpasm_upstream_destroy(relay);
+    httpasm_server_destroy(origin);
+    for (int k = UPLOADS; k < UPLOADS + DOWNLOADS; k++) {
+        if (done(lanes[k]))
+            broken("an answer of %d octets was read whole before the servers' end: it shows nothing", BIGGEST);
+        if (lanes[k]->notified)
+            broken("HTTP/%s over TLS: an answer that was cut ended with a close_notify, as if it were whole", lanes[k]->two ? "2" : "1.1");
+    }
+    if (alive() != 0 || states() != 0 || small_alive != 0)
+        broken("%d buffers, %d states and %d smaller blocks are alive behind their servers", alive(), states(), small_alive);
+    for (int k = 0; k < UPLOADS + DOWNLOADS; k++)
+        closed(lanes[k], 0);
+}
+
+/* on: every case on one backend. */
+static void on(int uring, int rounds)
+{
+    backend = uring ? "io_uring" : "epoll";
+    uint64_t first = seed;
+    for (int secure = 0; secure < 2; secure++) {
+        httpasm_server_options options = { .handler = handler, .context = secure ? answers[1] : NULL, .workers = 1, .address4 = htonl(INADDR_LOOPBACK), .max_body = MAX_BODY,
+            .flags = uring ? HTTPASM_SERVER_URING : 0, .tls = secure ? &server_tls : NULL };
+        int error = 0;
+        servers[secure] = httpasm_server_create(&options, &error);
+        if (servers[secure] == NULL)
+            unready("a server cannot be made");
+    }
+    httpasm_server_options options = { .handler = handler, .workers = 1, .address4 = htonl(INADDR_LOOPBACK), .max_body = MAX_BODY, .flags = uring ? HTTPASM_SERVER_URING : 0 };
+    int error = 0;
+    origin = httpasm_server_create(&options, &error);
+    if (origin == NULL || httpasm_server_start(origin) != 0)
+        unready("the third server");
+    httpasm_upstream_member member = { .address = { .family = AF_INET, .port = httpasm_server_port(origin), .address = { 127, 0, 0, 1 } }, .flags = HTTPASM_UPSTREAM_MEMBER_PLAIN };
+    httpasm_upstream_options way = { .members = &member, .member_count = 1, .keepalive_ms = 500 };
+    relay = httpasm_upstream_create(&way, &error);
+    if (relay == NULL)
+        unready("the way to the third server");
+    started();
+    if (httpasm_server_io(servers[0]) != (uring ? HTTPASM_SERVER_IO_URING : HTTPASM_SERVER_IO_EPOLL))
+        unready("the server has another backend than it was asked for");
+    frames();                                   /* (first, for what a worker keeps would hide what it asks for) */
+    idle();
+    holding();
+    gathered(0);
+    gathered(1);
+    rung();
+    crossed();
+    kept();
+    steady();
+    closing();
+    for (int i = 0; i < rounds; i++) {
+        seed = first + (uint64_t)i;
+        mixed();
+    }
+    seed = first;
+    folded();
+    crowded();
+    running = "after all of them";
+    settled(0, 0);
+    int asked[6];
+    for (int k = 0; k < 4; k++)
+        asked[k] = without_memory(k >> 1, k & 1, 0);
+    for (int secure = 0; secure < 2; secure++)
+        asked[4 + secure] = without_memory(secure, 0, FIRST + 1000);
+    scarce();
+    stopped();
+    if (asked[0] < 3 || asked[1] < 3 || asked[2] < 5 || asked[3] < 5 || asked[4] < 3 || asked[5] < 5)
+        broken("too few buffers were refused for anything to be shown: %d, %d, %d, %d; with long heads %d and %d", asked[0], asked[1], asked[2], asked[3], asked[4], asked[5]);
+    printf("buffers: %s: a connection holds one only while something is in it: %d buffers made for %u requests; %d, %d, %d, %d, %d and %d refused in their turn\n", backend, made(), numbers,
+        asked[0], asked[1], asked[2], asked[3], asked[4], asked[5]);
+    fflush(stdout);
+}
+
+int main(int argc, char **argv)
+{
+    const char *which = argc > 1 ? argv[1] : "both";
+    int rounds = argc > 2 ? atoi(argv[2]) : 12;
+    if (argc > 3)
+        seed = strtoull(argv[3], NULL, 10);
+    if ((strcmp(which, "both") != 0 && strcmp(which, "epoll") != 0 && strcmp(which, "uring") != 0) || rounds < 1 || seed == 0) {
+        fprintf(stderr, "usage: buffers [both|epoll|uring [ROUNDS [SEED]]]\n");
+        return 2;
+    }
+    pid_t other = 0;                            /* both at once, each in a process of its own: neither's workers and blocks are the other's */
+    if (strcmp(which, "both") == 0) {
+        if ((other = fork()) < 0)
+            unready("no process for the other backend");
+        which = other == 0 ? "uring" : "epoll";
+    }
+    ours = 1;
+    signal(SIGALRM, late);
+    alarm(ALARM);
+    struct rlimit files;                        /* (crowded's connections have two descriptors each here) */
+    if (getrlimit(RLIMIT_NOFILE, &files) != 0 || files.rlim_max < 4 * HOT)
+        unready("this process may not have files enough");
+    files.rlim_cur = 4 * HOT;
+    setrlimit(RLIMIT_NOFILE, &files);
+    for (int secure = 0; secure < 2; secure++)
+        if ((answers[secure] = malloc(BIGGEST)) == NULL)
+            unready("no memory");
+    tls_made();
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, later, NULL) != 0)
+        unready("no thread");
+    on(strcmp(which, "uring") == 0, rounds);
+    int ended = 0;
+    if (other > 0 && (waitpid(other, &ended, 0) != other || ended != 0))
+        return WIFEXITED(ended) ? WEXITSTATUS(ended) : 1;       /* (it printed what) */
+    return 0;
+}

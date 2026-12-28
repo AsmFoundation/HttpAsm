@@ -292,7 +292,7 @@ h2_goes_now:
 ; -----------------------------------------------------------------------------
 ; h2_connection_error: GOAWAY with the error and the last stream the peer opened, then the
 ; connection closes once the output is sent (RFC 9113 5.4.1). Input is ignored from now on.
-;   In: rbx = conn, r12 = h2, edi = the error code. Clobbers every caller-saved register.
+;   In: rbx = conn, r12 = h2 (H2_STATE_KEPT's will do), edi = the error code. Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 align 16
 h2_connection_error:
@@ -336,8 +336,7 @@ ha_h2_renegotiation:
     push    r12
     sub     rsp, 8                          ; two pushes + 8: aligned for the call below
     mov     rbx, rdi
-    mov     r12, [rbx + conn.h2]
-    test    r12, r12
+    H2_STATE_KEPT r12, rbx
     jz      .unspoken
     mov     edi, H2_PROTOCOL_ERROR
     call    h2_connection_error             ; (its C_CLOSE_AFTER closes the connection after it)
@@ -383,10 +382,11 @@ h2_goaway_frame:
 ; every close). Then one non-blocking send of whatever the output still holds, the GOAWAY last.
 ; Best effort, on purpose: the descriptor closes right after this returns, whatever the send
 ; did; a full socket or a peer already gone loses the GOAWAY, which costs the client nothing a
-; bare close would not have.
+; bare close would not have. Over TLS the output is plaintext: nothing of it goes from here (ha_tls_goodbye, which ha_conn_close
+; calls next, seals it and sends that).
 ;   Footgun: call it while the descriptor is still open and before ha_h2_free (it reads the
 ;   state's last stream); after a shutdown(SHUT_WR) the send just fails, harmlessly.
-;   In: rdi = conn (conn.h2 may be 0: nothing happens). Clobbers every caller-saved register.
+;   In: rdi = conn (one that speaks no HTTP/2: nothing happens). Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 global ha_h2_goodbye:function hidden (ha_h2_goodbye.end - ha_h2_goodbye)
 align 16
@@ -395,8 +395,7 @@ ha_h2_goodbye:
     push    r12
     sub     rsp, 8                          ; two pushes + 8: aligned for the calls below
     mov     rbx, rdi
-    mov     r12, [rbx + conn.h2]
-    test    r12, r12
+    H2_STATE_KEPT r12, rbx
     jz      .out
     test    dword [r12 + h2.flags], H2F_CLOSING
     jnz     .out                            ; the final GOAWAY was written before (and flushed)
@@ -406,6 +405,8 @@ ha_h2_goodbye:
     call    h2_goaway_frame
     test    eax, eax
     jnz     .out                            ; no memory for it: the close goes ahead without
+    cmp     qword [rbx + conn.tls], 0
+    jne     .out                            ; HTTPS: only as records
     ; io_uring: a SEND submitted in this batch, whose completion is not handled yet, has sent
     ; octets this side still counts as unsent; sending from wsent would repeat them, so the
     ; GOAWAY is given up instead (a SEND only queued is fine: closing drops it unsubmitted).
@@ -439,8 +440,9 @@ ha_h2_goodbye:
 ; two. Every HTTP/2 connection gets it, idle ones included: closing an idle one at once lost a
 ; request already on its way (Http2FrameTests.ShutsDownGracefully failed that way under the
 ; slower coverage build, 2026-11-26). Once per connection; nothing after a connection error. The
-; output is flushed at once (the stop has no other reason to write).
-;   In: rdi = conn (conn.h2 may be 0: nothing happens). Out: eax = 0, or 1 when the flush closed
+; output is flushed at once (the stop has no other reason to write). A folded state (fold.asm) stays so: that the notice was said is noted
+; in the copy, and the PING's ACK unfolds it.
+;   In: rdi = conn (one that speaks no HTTP/2: nothing happens). Out: eax = 0, or 1 when the flush closed
 ;   the connection (a failed send). Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 global ha_h2_notice:function hidden (ha_h2_notice.end - ha_h2_notice)
@@ -451,8 +453,7 @@ ha_h2_notice:
     sub     rsp, 8                          ; two pushes + 8: aligned for the calls below
     mov     rbx, rdi
     xor     eax, eax
-    mov     r12, [rbx + conn.h2]
-    test    r12, r12
+    H2_STATE_KEPT r12, rbx
     jz      .out
     test    dword [r12 + h2.flags], H2F_CLOSING | H2F_NOTICE
     jnz     .out                            ; said already, or closing anyway
@@ -954,7 +955,7 @@ h2_window_update:
 
 ; -----------------------------------------------------------------------------
 ; ha_h2_start: a connection speaks HTTP/2 from now on. Its state (with both HPACK tables) is
-; allocated, the worker's decoding scratch on its first HTTP/2 connection, and this side's
+; one of the worker's blocks (ha_h2_state_take), the worker's decoding scratch is allocated on its first HTTP/2 connection, and this side's
 ; preface is written: SETTINGS (MAX_CONCURRENT_STREAMS, INITIAL_WINDOW_SIZE,
 ; MAX_HEADER_LIST_SIZE; the table and frame sizes stay at their defaults, so they are not
 ; sent; ENABLE_PUSH is a client's setting) and a WINDOW_UPDATE raising the connection's
@@ -1003,28 +1004,22 @@ ha_h2_start:
     mov     [r13 + worker.h2_space], rax
 .scratch_ready:
     ; One block: the state, then the decoder's and the encoder's HPACK tables.
-    mov     edi, HA_H2_TABLE
-    call    httpasm_hpack_size
-    mov     r12, rax                        ; one table's octets
-    lea     rsi, [h2_size + rax * 2 + 64]
-    mov     edi, 1
-    call    calloc wrt ..plt
+    mov     rdi, r13
+    call    ha_h2_state_take
     test    rax, rax
     jz      .no_memory
-    xchg    rax, r12                        ; r12 = the state, rax = one table's octets
+    mov     rdi, rax
+    mov     rsi, rbx
+    call    ha_h2_state_made
+    mov     r12, rax
     mov     [rbx + conn.h2], r12
-    mov     r13, rax
-    lea     rdi, [r12 + h2_size + 63]
-    and     rdi, -64                        ; tables 64-octet aligned
-    mov     [r12 + h2.decoder], rdi
-    lea     rax, [rdi + r13]
-    mov     [r12 + h2.encoder], rax
-    mov     rsi, r13
+    mov     rdi, [r12 + h2.decoder]
+    mov     esi, HA_H2_TABLE_OCTETS
     mov     edx, HA_H2_TABLE
     xor     ecx, ecx
     call    httpasm_hpack_init              ; the decoder: size updates up to 4096
     mov     rdi, [r12 + h2.encoder]
-    mov     rsi, r13
+    mov     esi, HA_H2_TABLE_OCTETS
     mov     edx, HA_H2_TABLE
     xor     ecx, ecx                        ; raw strings: cheaper to make and to read than
     call    httpasm_hpack_init              ; Huffman, and loopback bandwidth is not scarce
@@ -1092,7 +1087,8 @@ ha_h2_start:
 
 ; -----------------------------------------------------------------------------
 ; ha_h2_free: the connection is closing. Every stream is freed but those a handler still
-; holds (deferred): they are detached, each freed when its answer arrives. Then the state.
+; holds (deferred): they are detached, each freed when its answer arrives. Then the state,
+; folded or not (ha_h2_state_free).
 ;   In: rdi = conn. Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 global ha_h2_free:function hidden (ha_h2_free.end - ha_h2_free)
@@ -1104,7 +1100,7 @@ ha_h2_free:
     mov     rbx, rdi
     mov     r12, [rbx + conn.h2]
     test    r12, r12
-    jz      .out
+    jz      .streams_done
 .stream:
     mov     ecx, [r12 + h2.stream_count]
     test    ecx, ecx
@@ -1121,12 +1117,8 @@ ha_h2_free:
     call    h2_free_stream
     jmp     .stream
 .streams_done:
-    mov     rdi, [r12 + h2.block]
-    call    free wrt ..plt
-    mov     rdi, r12
-    call    free wrt ..plt
-    mov     qword [rbx + conn.h2], 0
-.out:
+    mov     rdi, rbx
+    call    ha_h2_state_free
     pop     r13
     pop     r12
     pop     rbx
@@ -1137,7 +1129,8 @@ ha_h2_free:
 ; ha_h2_process: the frames the input holds (see this file's header).
 ;   In: rdi = conn (HTTP/2). Out: eax = 1 when back-pressure stopped it (frames may wait in the
 ;   input: process again once the output drained), 0 otherwise. The consumed octets leave the
-;   input; a partial frame stays, and the input grows to hold it. Clobbers every caller-saved
+;   input; a partial frame stays, and the input grows to hold it. A connection that idled gets its state back first
+;   (ha_h2_unfold); without memory for that it ends, its frames unread (GOAWAY with INTERNAL_ERROR). Clobbers every caller-saved
 ;   register.
 ; -----------------------------------------------------------------------------
 global ha_h2_process:function hidden (ha_h2_process.end - ha_h2_process)
@@ -1151,9 +1144,11 @@ ha_h2_process:
     push    r15
     sub     rsp, 8
     mov     rbx, rdi
-    mov     r12, [rbx + conn.h2]
     xor     r13d, r13d                      ; the offset of the next frame
     xor     r15d, r15d                      ; the result: 1 for back-pressure
+    mov     r12, [rbx + conn.h2]
+    test    r12, r12
+    jz      .idled
 .frame:
     test    dword [r12 + h2.flags], H2F_CLOSING
     jnz     .consumed
@@ -1278,6 +1273,19 @@ ha_h2_process:
 .pressure:
     mov     r15d, 1
     jmp     .consumed
+.idled:
+    cmp     qword [rbx + conn.rlen], 0
+    je      .out                            ; nothing came: its output went, say (a stop's notice, on io_uring): it stays folded
+    call    ha_h2_unfold                    ; (rdi = conn still)
+    test    eax, eax
+    mov     r12, [rbx + conn.h2]
+    jz      .frame
+    H2_STATE_KEPT r12, rbx                  ; no memory for it: folded still, it ends with a GOAWAY, whose last stream tells the
+    mov     edi, H2_INTERNAL_ERROR          ; client that what it asks now was not looked at
+    call    h2_connection_error
+    mov     r13, [rbx + conn.rlen]
+    call    .compact                        ; an input that nobody reads would keep its buffer
+    jmp     .out
 .partial:
     ; A frame not whole yet: the input must hold it from its start once the consumed octets
     ; leave (at most 16393 octets: the frame size this side allows).

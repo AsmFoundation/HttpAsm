@@ -38,20 +38,19 @@ which brings `libhttpasm.so` to `runtimes/linux-x64/native/`.
 **`OffloadToThreadPool`** makes `SinglethreadDecoupled` run every request on the thread pool, as Kestrel does - for an
 app that blocks before its first `await`: a blocked request then holds a pool thread, and the pool grows.
 
-Measured on one core (2026-12-05), Kestrel's CPU per request against each model's - above 1, HttpAsm's server is
+Measured on one core of a Xeon E5-2690 v2 (2026-12-27), Kestrel's CPU per request against each model's - above 1, HttpAsm's server is
 the cheaper; below 1, Kestrel is:
 
 | Scenario | `SinglethreadDecoupled` | with `OffloadToThreadPool` | `Inlined` |
 |---|---:|---:|---:|
-| HTTP/1.1 | 3.07× | 2.57× | 2.67× |
-| HTTP/1.1, a JSON answer | 3.20× | 2.63× | 3.09× |
-| HTTP/2 | 0.88× | 0.76× | 1.69× |
-| HTTP/1.1, pipelined | 0.41× | 0.36× | 0.97× |
+| HTTP/1.1 | 1.52× | 1.34× | 1.03× |
+| HTTP/1.1, a JSON answer | 1.57× | 1.45× | 1.01× |
+| HTTP/2 | 1.40× | 1.56× | 1.44× |
+| HTTP/1.1, pipelined | 0.25× | 0.25× | 0.93× |
 
-So the default model wins plainly on HTTP/1.1 and loses on HTTP/2 and on pipelined requests, where a request's own
-work is small and the hand-off to the taker is not: it adds 3.6 µs a request over HTTP/2 and 6.0 pipelined above the
-network side and the app alone, where `Inlined` adds 1.0 and 2.1. See
-[The ASP.NET Core server](../benchmarks/aspnetcore.md).
+So the default model wins, on HTTP/1.1 and on HTTP/2, but for pipelined HTTP/1.1. There each request waits for the answer to the one before it, and each answer
+is a trip between two threads: take `Inlined` for clients that pipeline. How much it wins depends on the machine: on an i9-13900K HTTP/1.1 costs
+3.07 times less than on Kestrel (2026-12-05). See [The ASP.NET Core server](../benchmarks/aspnetcore.md).
 
 ## The options
 

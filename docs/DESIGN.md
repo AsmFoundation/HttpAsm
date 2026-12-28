@@ -10008,6 +10008,58 @@ below). Phase G was written on M3's tree, before M4; what the two met at, and wh
   step of `tests/native/faults.c` that fails every allocation and system call of the upstream
   client in turn, and 22 entries with their proofs (`tests/coverage/unreachable.tsv`).
 
+**A pass over the server: who owns what, and who wakes whom** (2026-12-27; the owner: "Do a pass on HttpAsm and see if we can get incredible
+wins"; built on the branch `wins`, beside M5's client):
+- *What was asked.* Not whether an instruction could be faster: the parsers, HPACK and the ciphers have had their measurements. Of each path of
+  the server: who owns its memory and for how long, how many cache lines and system calls a request touches that it does not need, and what the work
+  of one thread costs another. Two answers stood out: a connection that did nothing kept all that
+  it might need, 12.7 KiB over HTTP/1.1 to 48.5 over HTTP/2 and TLS; and an answer that another thread gave over HTTP/2 cost five times what it costs now.
+- *How it was measured.* On the lab (a Xeon E5-2690 v2, a VM of 16 CPUs that others use too) by the hardware counters of the server's threads alone, in
+  short turns of the old library and the new that take the load one after the other, each waiting for a quiet machine; each side's cheapest quarter. The tools are the
+  repository's (`benchmarks/server`; caf2e2e00, e2688413e), and the figures below are from the runs of 2e11609d against 05e6653b that lie in `benchmarks/results` under this date.
+  Two that are not there: a first matrix behind ASP.NET Core ran while the machine's load rose to 79 and said nonsense; and an early 0.79 of the cycles for a thousand connections did not come again on a quiet machine with the
+  sides changed over, where the same library differs from itself by a tenth. It is claimed nowhere.
+- *A worker owns the memory and lends it* (87986c085, c39152b23, f4f1f0e09; `buffers.asm`, `fold.asm`). A connection has a buffer while something is in it: an input
+  from the read that brings octets to the end of the drive that takes the last of them, an output from its first octet to its last one's send, over TLS the
+  same for the records. The worker keeps what comes back as stacks by size, so the next connection reads into lines that are in the caches, and what nobody needed for a second goes back
+  to the allocator, its pages to the kernel (free alone makes a process smaller only at its heap's end: 400 folded connections cost what they had cost before, until madvise). A TLS
+  1.3 server's engine moves into 256 octets once its client's Finished was read and its tickets went (`ha_tls_settle`). An HTTP/2 connection that was quiet for a second has its 21
+  KiB of streams, ring and HPACK tables packed into some hundred octets, and unpacked by its next frame. KiB of resident memory for an idle connection, of 5,000:
+
+  | | before | buffers lent | the engine settled | the state folded | the most while they came |
+  |---|---:|---:|---:|---:|---:|
+  | HTTP/1.1 | 12.7 | 0.4 | | 0.4 | 0.4 |
+  | HTTP/2 | 25.8 | 14.0 | | 1.6 | 3.1 |
+  | HTTP/1.1 and TLS 1.3 | 35.2 | 11.6 | 4.8 | 4.8 | 4.8 |
+  | HTTP/2 and TLS 1.3 | 48.5 | 24.8 | 17.9 | 5.9 | 7.4 |
+
+  A connection that had answered 1 MiB kept 1,037 to 1,128 KiB until it closed, and keeps what an idle one does now. It costs no speed: a small answer takes 0.96 to 1.01 of the cycles that it took,
+  over both versions, in the clear and over TLS. A worker keeps the states of the 1,024 connections used last (`HA_H2_HOT`: 16, 256, 1,024, 4,096 and no bound
+  measured alike with 1,000 and 5,000 connections, and 16 cost 15% more in user mode with 200), so 100,000 clients that come back at once need 21 MiB of a worker and not 1.3 GB.
+- *Answers of other threads* (876452edd, 937e19feb, 2e11609d7; `handle_completions`, `ha_notify_worker`). Each had been sent by itself, one system call and one segment. Now the worker applies all that are there and then drives each connection
+  once, or at 64 KiB. That made the write to the worker's eventfd the next cost: a worker that was rung runs only once a processor is free, and looked asleep to all who posted until then, who rang again.
+  The first two who post ring it now, and the rest leave it to them. In C, 32 requests in flight a connection: 30,262 cycles an answer before, 6,034 now, 5.6 times as many a second. In ASP.NET Core's default model, on one processor,
+  11.3 µs a request before and 4.7 now, where Kestrel takes 6.4 and `Inlined` 4.4: P0's one loss over HTTP/2 (0.88 times Kestrel's on the owner's PC, 0.53 here) is 1.40 times, and 1.56 with the thread pool behind the rings. On four processors, with a worker on each: 12.0 µs before and 4.8 now (2.49 times less, round by round; 333,000 requests a second and 791,000), 13.3 and 5.6 with the pool, where Kestrel takes 6.8.
+- *Why two and not one.* The first build let whoever posts first take the flag down and then write, and all others leave it to that one: as few cycles, and less code. CI refused it on its first run. `tests/native/claims` stops a thread before each
+  of its instructions while others post, and where the first one stood between its flag and its write everybody's request waited for it (-110). Until then nobody's post had depended on another thread. Writing first and
+  taking the flag down behind it would touch the worker after the write, when the server may be gone. With two, one thread may stand for as long as it likes.
+- *Found on the way, on `main` since M2:* a server that closed an HTTP/2 connection over TLS sent what its output still held, and its GOAWAY, as plaintext (d7605dcc9: `ha_h2_goodbye` knew nothing of TLS). A download that a stop cut leaked as much as the socket took, 913,250
+  octets in the test. It is sealed now, with a close_notify where nothing is cut. The registry's row for that MUST (RFC9846-6.1-4) had a test, of the closes that a client brings about alone.
+- *Proof.* `tests/native/buffers.c`: the library's malloc and free are the program's own, each block ends at a page that nobody may touch, all are counted, and no connection may hold more than it needs in any of some thirty states, on epoll and
+  io_uring at once. 77 mutants of the change: 72 caught, 2 that change nothing, 2 of time alone, 1 of a race of microseconds. The first round found eight gaps in the test, three of them judges that could not fail (9b7b0bf00).
+  The coverage gate found thirty branches more that nothing took (e28b70254): four ways that this change itself had left dead, and are gone; the moments in which a worker has no buffer left at all, which a connection by itself never
+  meets, for it finds there the one that it gave back a moment ago; and half a KeyUpdate behind a client's Finished, for which the handshake's memory must stay. That look was in the code, and no test had ever needed it.
+- *Measured and not built:*
+  - a rewrite for io_uring: what it could save at the most was measured first, 13% with 64 connections and 1% with a thousand;
+  - large answers sent from the caller's memory at once, sparing the copy into the output: 0.89 of the cycles at 64 KiB, 0.81 at 256 KiB, 0.79 at 1 MiB, but 1.38 at 16 KiB. It belongs to an answer that its caller lends (below);
+  - a ring's taker that wakes its worker at every 16th of its answers, which sleeps for a millisecond at the most meanwhile: no better than the flag (80 lines; `ha_notify_worker` has the figures).
+- *What is left,* by what it would give:
+  - **an answer that is lent, not copied:** a client that reads slowly keeps its answer in the worker's memory, all 16 MiB of 16. With a call that takes the body until a `done()` says that it is over, that is nothing, and large answers cost a fifth less. It
+    is a new function of the C ABI, so the owner's to decide;
+  - **pipelined HTTP/1.1 through the rings** (0.25 times Kestrel here): one request of a connection is under way at a time, so each answer is a round trip between two threads and a send. It takes several exchanges a connection, answered in order;
+  - **the completions' memory:** the taker allocates each and the worker frees it, which on four processors meets in the allocator's lock (0.15 futex calls a request, 10% of the cycles in the C library);
+  - the idle connections of the clients, over TLS above all, keep what a server's no longer do.
+
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built
   once for HTTP/2 and HTTP/3 with the stream logic they share (section 4): complete, above.

@@ -10,7 +10,8 @@
 ; IPv4 on the options' address4, IPv6 (IPV6_V6ONLY) on address6, each family its own SO_REUSEPORT
 ; group on the one port (httpasm.h, HTTPASM_SERVER_IPV4's rule decides which). A worker sleeps
 ; until an event arrives or the earliest idle deadline is due; with no connection it waits without
-; a timeout at all. Nothing ticks.
+; a timeout at all. Nothing ticks, but for the last buffers of a worker that has nothing to do any more: it wakes
+; for them once a second until they are gone, twice at the most (buffers.asm).
 ;
 ; Waiting and I/O, per worker: through epoll by default (epoll_wait, then recv and send per
 ; ready connection), or through the worker's own io_uring when the options ask for it with
@@ -397,8 +398,15 @@ httpasm_server_create:
     mov     rax, rdx
     mov     [rbx + server.workers], rax
     mov     ecx, [rbx + server.worker_count]
+    ; What a buffer has past its class' size (buffers.asm): the records of as many fields as a head may have
+    mov     edx, [rbx + server.limits + httpasm_h1_limits.max_fields]
+    shl     rdx, 5                          ; (0, the default's, is covered by HA_BUFFER_EXTRA)
+    mov     esi, HA_BUFFER_EXTRA
+    cmp     rdx, rsi
+    cmovb   rdx, rsi
 .worker:
     mov     [rax + worker.server], rbx
+    mov     [rax + worker.buffer_extra], rdx
     mov     dword [rax + worker.epfd], -1
     mov     dword [rax + worker.listen_fd], -1
     mov     dword [rax + worker.listen6_fd], -1
@@ -951,7 +959,7 @@ detach_udp:
     ret
 
 ; -----------------------------------------------------------------------------
-; free_server: closes every worker's eventfd and frees the workers (their HTTP/2 scratch, ring
+; free_server: closes every worker's eventfd and frees the workers (the buffers they kept, their HTTP/2 scratch, ring
 ; delivery's lists and rings, and (M4 step 6b) their QUIC state) and the server. The server must
 ; not run, no completion may wait on a queue (drain_queues), and no thread may be in
 ; httpasm_ring_take.
@@ -999,6 +1007,10 @@ free_server:
     imul    rdi, r13, worker_size
     add     rdi, r12
     call    ha_qd_free
+    ; The buffers that zombies gave back after the worker's end (drain_queues); it gave up its own as it ended.
+    imul    rdi, r13, worker_size
+    add     rdi, r12
+    call    ha_buffers_free
 .next:
     inc     r13d
     jmp     .worker
@@ -1405,12 +1417,31 @@ ha_wake_worker:
 ; answer. The pair cannot lose a wake: the push is a locked instruction (a full barrier) before
 ; this load, and the worker's announcement is an xchg (a full barrier) before its last look at
 ; the queue - either the worker sees the completion, or this sees it about to sleep.
+;   Of all who post while it sleeps two ring, the first and the next: each says so in the flag, which goes from HA_ASLEEP up to HA_RUNG, and then
+; writes. A worker that was rung runs again only once a processor is free for it, and until then it had looked asleep to every one that
+; posted, who rang again for nothing: 0.3 system calls a request where a ring's taker shares its processor with the worker (ASP.NET Core over
+; HTTP/2), some hundredths now, and a third of all the CPU that a request took (2026-12-27).
+;   Why two: between its word in the flag and its write a thread may stand still, taken from its processor or starved by others, and
+; whoever trusts that one ring waits as long as it does. With two, one thread that stands holds up nobody; it takes two at once in those few
+; instructions, and then their posts wait until either goes on. (tests/native/claims makes one stand before every instruction of its post.)
+; Nobody can say "my write is done" instead, and spare the second: that would touch the worker behind the write, when what was posted may be over
+; and its server gone.
+;   (Measured beside it and dropped: a taker that wakes the worker only at every 16th of its answers, with a worker that sleeps for a millisecond at
+; the most meanwhile. As good with one, two and four processors, but for 8% less CPU with four and few connections.)
 ;   In: rdi = worker, after the push. Clobbers caller-saved registers.
 ; -----------------------------------------------------------------------------
 global ha_notify_worker:function hidden (ha_notify_worker.end - ha_notify_worker)
 ha_notify_worker:
-    cmp     dword [rdi + worker.sleeping], 0
-    jne     ha_wake_worker
+    mov     eax, [rdi + worker.sleeping]    ; (a look first: the line of a worker that is awake stays where it is)
+.seen:
+    lea     ecx, [rax - HA_ASLEEP]
+    cmp     ecx, HA_RUNG - HA_ASLEEP
+    jae     .out                            ; awake (0 less HA_ASLEEP is above every other), or two ring already
+    lea     ecx, [rax + 1]
+    lock cmpxchg [rdi + worker.sleeping], ecx
+    jne     .seen                           ; it changed meanwhile: awake now, or asleep again, or somebody else rings
+    jmp     ha_wake_worker                  ; (a tail call, and the last touch of the worker)
+.out:
     ret
 .end:
 
@@ -2066,7 +2097,8 @@ arm_listener:
 ; -----------------------------------------------------------------------------
 ; accept_all: accepts every pending connection of one listener (a new connection per accept4 until
 ; EAGAIN). When accept4 runs out of descriptors or memory, the worker's listeners rest
-; (pause_accept). Each connection keeps its client's address (phase G: httpasm_exchange_peer, and
+; (pause_accept). A new connection has no buffers: it borrows them when it has something to read (buffers.asm), so one that
+; never says anything costs its record alone. Each connection keeps its client's address (phase G: httpasm_exchange_peer, and
 ; the options' tls_select before its handshake): accept4 writes it as part of the call, the kernel
 ; copying octets it holds anyway, so there is no getpeername later. (Phase G merged into M5's
 ; branch, 2026-12-12: M4's IPv6 listener gives a sockaddr_in6, so the room is 28 octets. Since
@@ -2136,28 +2168,6 @@ accept_all:
     mov     eax, [rsp + AA_ADDRESS + 4]     ; sockaddr_in: the address at 4, network order
     mov     [r14 + conn.peer + httpasm_address.address], eax
 .addressed:
-    mov     edi, HA_BUFFER_INITIAL
-    call    malloc wrt ..plt
-    mov     [r14 + conn.rbuf], rax
-    test    rax, rax
-    jz      .free_conn
-    mov     qword [r14 + conn.rcap], HA_BUFFER_INITIAL
-    mov     edi, HA_BUFFER_INITIAL
-    call    malloc wrt ..plt
-    mov     [r14 + conn.wbuf], rax
-    test    rax, rax
-    jz      .free_conn
-    mov     qword [r14 + conn.wcap], HA_BUFFER_INITIAL
-    mov     eax, [r12 + server.limits + httpasm_h1_limits.max_fields]
-    mov     ecx, HA_H1_DEFAULT_MAX_FIELDS
-    test    eax, eax
-    cmovz   eax, ecx
-    shl     eax, 5
-    mov     edi, eax
-    call    malloc wrt ..plt
-    mov     [r14 + conn.fields], rax
-    test    rax, rax
-    jz      .free_conn
     ; HTTPS: the connection's TLS layer (tls.asm). A configuration the engine refuses now (edited
     ; since create checked it) or no memory: the connection closes, nothing said.
     cmp     qword [r12 + server.tls], 0
@@ -2233,7 +2243,9 @@ accept_all:
 
 ; -----------------------------------------------------------------------------
 ; read_ready: a connection's socket is readable (or its peer half-closed). HTTPS (conn.tls): the
-; records land in tlsc.tin instead of the input, and ha_conn_drive takes them in (tls.asm).
+; records land in tlsc.tin instead of the input, and ha_conn_drive takes them in (tls.asm). What it reads into is borrowed
+; first (ha_read_borrow), and goes back at once where the socket had nothing after all. Without memory for that the
+; connection closes: left open, its socket would stay readable, and the worker would come back to it for good.
 ;   In: rdi = conn, esi = the epoll events. Keeps rbx, rbp, r12-r15 (r13 saved here). Clobbers
 ;   the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -2245,6 +2257,9 @@ read_ready:
     jnz     .drain
     test    dword [r13 + conn.flags], C_DEFERRED
     jnz     .deferred_event
+    call    ha_read_borrow                  ; (rdi: the connection)
+    test    eax, eax
+    jnz     .close
     mov     rax, [r13 + conn.tls]
     test    rax, rax
     jnz     .tls
@@ -2270,7 +2285,7 @@ read_ready:
     cmp     rax, -EINTR
     je      .read
     cmp     rax, -EAGAIN
-    je      .out
+    je      .nothing
     test    rax, rax
     jz      .eof
     js      .close
@@ -2296,7 +2311,7 @@ read_ready:
     cmp     rax, -EINTR
     je      .tls_again
     cmp     rax, -EAGAIN
-    je      .out
+    je      .nothing
     test    rax, rax
     jz      .eof
     js      .close
@@ -2329,6 +2344,9 @@ read_ready:
     ; that sends as fast as it is read had the worker for itself here until 2026-12-25, for as long as it liked - every other
     ; connection of that worker waited, and the linger's end too, which the worker looks at between its turns. (Under io_uring each
     ; of these reads is a turn of its own.)
+    call    ha_read_borrow                  ; (rdi: the connection)
+    test    eax, eax
+    jnz     .close
     push    r14                             ; (a register that a system call leaves alone; nothing is called with it here)
     mov     r14d, HA_LINGER_READS
 .drain_read:
@@ -2349,10 +2367,13 @@ read_ready:
 .drained:
     pop     r14
     cmp     rax, -EAGAIN
-    je      .out
+    je      .nothing
     test    rax, rax
-    jg      .out                            ; its reads are used up: the rest is the next turn's
-    jmp     .close                          ; the peer closed, or its connection broke
+    jle     .close                          ; the peer closed, or its connection broke
+.nothing:                                   ; (or its reads are used up: the rest is the next turn's)
+    mov     rdi, r13
+    call    ha_conn_rest
+    jmp     .out
 .deferred_event:
     ; Deferred: only EPOLLRDHUP was asked for. The peer finished sending, but may still read
     ; the answer (a half-close after the request): keep the connection, stop asking. Its FIN
@@ -2375,14 +2396,22 @@ read_ready:
 ; same order, so a promise goes before any answer posted after it. A TCP exchange's answer (EK_TCP:
 ; HTTP/1.1's, or an HTTP/2 stream's) goes through ha_completion_apply (phase G, merged into M5's
 ; branch on 2026-12-12), whose steps an answer given inside an upstream done() shares.
+;   A connection on which other answers are owed still is driven once the whole batch was applied, for they may be in it: the answers
+; of an HTTP/2 connection's streams leave in one send. (Until 2026-12-27 each was sent by itself, a system call and a segment an
+; answer, which is nearly all that a small answer costs.) One that waits for no other - HTTP/1.1's always -, or has
+; HA_OUTPUT_GATHER octets to send, is driven at once.
 ;   In: rbx = worker. Keeps rbx, rbp, r12-r15 (r13-r15 saved here). Clobbers the caller-saved
 ;   registers.
 ; -----------------------------------------------------------------------------
+HC_DUE      equ 0       ; the connections to drive (conn.due_next), the last one added first
+HC_FRAME    equ 16      ; three pushes + 16: rsp is 16-byte aligned for the calls
 align 16
 handle_completions:
     push    r13
     push    r14
-    push    r15                             ; three pushes: rsp is 16-byte aligned for the calls
+    push    r15
+    sub     rsp, HC_FRAME
+    mov     qword [rsp + HC_DUE], 0
     ; (M5's client, C0) Requests posted to this worker from other threads (httpasm_upstream_post)
     ; ride the same wake as posted answers: taken here, so every call - a wake, a busy turn's end, the
     ; exit - starts them too (ha_up_posted: each to its pool, or failed when the worker's upstream
@@ -2402,7 +2431,7 @@ handle_completions:
     jmp     .reverse
 .reversed:
     test    r14, r14
-    jz      .out
+    jz      .drive
     mov     r15, r14
     mov     r14, [r15 + completion.next]
     ; (M4 step 6b) A QUIC exchange's answer (hq-interop's): its .conn is a QUIC connection, whose
@@ -2417,12 +2446,33 @@ handle_completions:
     je      .promise
     cmp     dword [r15 + completion.kind], EK_H3_PROMISE
     je      .h3_promise
-    ; A TCP exchange's answer: ha_completion_apply's steps, driving its connection now.
+    ; A TCP exchange's answer: ha_completion_apply's steps, its connection driven below.
+    mov     r13, [r15 + completion.conn]
     mov     rdi, r15
-    mov     esi, 1                          ; drive its connection now
     call    ha_completion_apply             ; (the completion stays ours to free, as the next two's)
     mov     rdi, r15
     call    free wrt ..plt
+.applied:
+    ; r13: a connection with something new in its output - or closed, its client gone (a zombie, as long as an answer was owed on it: a
+    ; drive would do nothing for it, and is spared).
+    test    dword [r13 + conn.flags], C_CLOSED | C_ZOMBIE
+    jnz     .reversed
+    cmp     dword [r13 + conn.deferred], 0
+    je      .now                            ; nothing more to gather
+    mov     rax, [r13 + conn.wlen]
+    sub     rax, [r13 + conn.wsent]
+    cmp     rax, HA_OUTPUT_GATHER
+    jae     .now
+    test    dword [r13 + conn.flags], C_DRIVE_DUE
+    jnz     .reversed                       ; on the list already
+    or      dword [r13 + conn.flags], C_DRIVE_DUE
+    mov     rax, [rsp + HC_DUE]
+    mov     [r13 + conn.due_next], rax
+    mov     [rsp + HC_DUE], r13
+    jmp     .reversed
+.now:
+    mov     rdi, r13                        ; (on the list or not: a drive with nothing to do costs little)
+    call    ha_conn_drive
     jmp     .reversed
 .quic:
     mov     rdi, r15
@@ -2447,11 +2497,7 @@ handle_completions:
     call    ha_h2_promised
     mov     rdi, r15
     call    free wrt ..plt
-    test    dword [r13 + conn.flags], C_ZOMBIE
-    jnz     .reversed
-    mov     rdi, r13
-    call    ha_conn_drive
-    jmp     .reversed
+    jmp     .applied
 .h3_promise:
     ; (M4 step 8b) An HTTP/3 promise posted from another thread: as HTTP/2's, nothing is counted down - the promised
     ; exchange's answer is owed from now on (ha_h3_promised counts it up). Its PUSH_PROMISE joins its request stream's
@@ -2462,7 +2508,21 @@ handle_completions:
     mov     rdi, r15
     call    free wrt ..plt
     jmp     .reversed
+.drive:
+    ; The batch is applied. One that closed since (its own drive's failed send) is passed over: its memory is there until the reap, but
+    ; not its HTTP/2 state, and its input may have a part of a frame.
+    mov     rdi, [rsp + HC_DUE]
+    test    rdi, rdi
+    jz      .out
+    mov     rax, [rdi + conn.due_next]
+    mov     [rsp + HC_DUE], rax
+    and     dword [rdi + conn.flags], ~C_DRIVE_DUE
+    test    dword [rdi + conn.flags], C_CLOSED | C_ZOMBIE
+    jnz     .drive
+    call    ha_conn_drive
+    jmp     .drive
 .out:
+    add     rsp, HC_FRAME
     pop     r15
     pop     r14
     pop     r13
@@ -2482,23 +2542,19 @@ handle_completions:
 ;     the answer - once what its output holds is sent: answers before this one, which their
 ;     handlers were told had gone. (Until 2026-12-26 it closed outright, and an answer that the
 ;     socket had not taken yet, or whose SEND io_uring had not begun, was lost with it.)
-;   Then the connection is driven (the answer goes out, and pipelined requests already read are
-;   handled), unless the caller drives it itself: an upstream done() is followed by its drive,
-;   so that no handler runs nested inside another's callback.
-;   In: rdi = the completion, esi = 1 to drive now, 0 when the caller drives. The completion stays the
-;   caller's to free (M5's client, C5: one that was built in done() may lie in the worker's own room).
-;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+;   The connection is not driven here: nothing of the answer goes, and no pipelined request is handled, before the caller drives it.
+;   handle_completions does so once for all the answers of its batch, and an upstream done() is followed by its drive, so that no
+;   handler runs nested inside another's callback.
+;   In: rdi = the completion. It stays the caller's to free (M5's client, C5: one that was built in done() may lie in the worker's
+;   own room). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_completion_apply:function hidden (ha_completion_apply.end - ha_completion_apply)
 align 16
 ha_completion_apply:
     push    rbx
-    push    r12
     push    r13
-    push    r14
-    push    r15                             ; five pushes: aligned for the calls
+    push    r15                             ; three pushes: aligned for the calls
     mov     r15, rdi                        ; the completion
-    mov     r12d, esi                       ; drive now?
     mov     r13, [r15 + completion.conn]
     mov     rbx, [r13 + conn.worker]
     dec     dword [r13 + conn.deferred]     ; one answer fewer outstanding on its connection
@@ -2516,16 +2572,12 @@ ha_completion_apply:
     jmp     .out
 .h2:
     ; An HTTP/2 stream's answer: the worker encodes and frames it (a stream detached meanwhile
-    ; is freed and the answer dropped), then the output goes.
+    ; is freed and the answer dropped).
     mov     rdi, r13
     mov     rsi, r15
     call    ha_h2_completion
     test    dword [r13 + conn.flags], C_ZOMBIE
     jnz     .zombie_answered
-    test    r12d, r12d
-    jz      .out
-    mov     rdi, r13
-    call    ha_conn_drive
     jmp     .out
 .live:
     and     dword [r13 + conn.flags], ~C_DEFERRED
@@ -2544,24 +2596,14 @@ ha_completion_apply:
     call    ha_conn_finish
     mov     rdi, r13
     call    ha_set_interest                 ; reading resumes
-    test    r12d, r12d
-    jz      .out
-    mov     rdi, r13
-    call    ha_conn_drive                   ; the answer, and pipelined requests already here
     jmp     .out
 .append_failed:
     ; No memory for the response: the client can never get it, so the connection closes behind its
     ; output rather than leave it waiting (no longer deferred: no zombie either).
     or      dword [r13 + conn.flags], C_CLOSE_AFTER
-    test    r12d, r12d
-    jz      .out
-    mov     rdi, r13
-    call    ha_conn_drive
 .out:
     pop     r15
-    pop     r14
     pop     r13
-    pop     r12
     pop     rbx
     ret
 .end:
@@ -2718,8 +2760,7 @@ close_idle:
     jnz     .skip                           ; output waits: the socket's (epoll) or the ring's
     cmp     dword [r13 + conn.deferred], 0
     jne     .skip                           ; HTTP/2: a stream's answer is still to come
-    mov     rax, [r13 + conn.h2]
-    test    rax, rax
+    H2_STATE_KEPT rax, r13                  ; (a folded one is told of the stop as every other: a request may be on its way to it)
     jz      .idle
     cmp     dword [rax + h2.stream_count], 0
     jne     .skip                           ; HTTP/2: requests in progress
@@ -2737,7 +2778,7 @@ close_idle:
     ; Kept open for its requests: an HTTP/2 client is told the stop has begun (once; the
     ; notice may close the connection when its flush fails, which r14 already stepped past).
     mov     rdi, r13
-    call    ha_h2_notice                    ; nothing for HTTP/1.1 (conn.h2 = 0)
+    call    ha_h2_notice                    ; nothing for HTTP/1.1
 .advance:
     mov     r13, r14
     jmp     .next
@@ -2858,6 +2899,30 @@ worker_main:
 .take_pause:
     mov     rdx, rax
 .accepting:
+    ; The next look at the buffers it keeps (ha_buffers_trim), while it keeps any.
+    mov     rax, [rbx + worker.buffer_due]
+    test    rax, rax
+    jz      .buffers_looked
+    sub     rax, [rbx + worker.now_ms]
+    jns     .look_left
+    xor     eax, eax
+.look_left:
+    cmp     rax, rdx
+    jae     .buffers_looked                 ; (unsigned: none, -1, is later than any)
+    mov     rdx, rax
+.buffers_looked:
+    ; The next look at the HTTP/2 connections that may be folded (ha_h2_look), while there are any.
+    mov     rax, [rbx + worker.h2_due]
+    test    rax, rax
+    jz      .states_looked
+    sub     rax, [rbx + worker.now_ms]
+    jns     .fold_left
+    xor     eax, eax
+.fold_left:
+    cmp     rax, rdx
+    jae     .states_looked
+    mov     rdx, rax
+.states_looked:
     ; (M4 step 6b) Resting UDP sockets' return (ha_udp_rest), as a resting listener's.
     mov     rax, [rbx + worker.quic]
     test    rax, rax
@@ -2908,7 +2973,7 @@ worker_main:
     ; barrier, so the look at the queue below cannot happen before the store - then look at the
     ; answers' stack once more. One posted meanwhile turns the wait into a poll that returns at
     ; once (its poster may have seen the flag clear and rung nothing); the turn's end takes it.
-    mov     eax, 1
+    mov     eax, HA_ASLEEP
     xchg    eax, [rbx + worker.sleeping]
     ; (M5's client, C0) Requests posted to this worker (worker.up_posted) follow the same protocol:
     ; either stack non-empty makes the wait a poll.
@@ -2935,8 +3000,8 @@ worker_main:
     jns     .woken
     xor     ebp, ebp                        ; EINTR: no events
 .woken:
-    ; Awake: posters stop ringing until the next announcement (one that saw the flag still set
-    ; rang the eventfd once more, which only makes a later wait return at once).
+    ; Awake: posters stop ringing until the next announcement (one that said it would ring just before
+    ; this writes the eventfd once more, which only makes a later wait return at once).
     mov     dword [rbx + worker.sleeping], 0
     call    refresh_clock
     cmp     qword [rbx + worker.sched_from], 0
@@ -3312,6 +3377,29 @@ worker_main:
     ja      .quic_output_done
     call    udp_resume
 .quic_output_done:
+    ; The buffers that nobody needed since the last look go back to the allocator (buffers.asm).
+    mov     rax, [rbx + worker.buffer_due]
+    test    rax, rax
+    jz      .buffers_kept
+    cmp     rax, [rbx + worker.now_ms]
+    ja      .buffers_kept
+    mov     rdi, rbx
+    call    ha_buffers_trim
+.buffers_kept:
+    ; HTTP/2 connections that were quiet for a while give up the room for their streams and tables (fold.asm).
+    mov     rax, [rbx + worker.h2_due]
+    test    rax, rax
+    jz      .states_kept
+    cmp     rax, [rbx + worker.now_ms]
+    ja      .states_kept
+    mov     rdi, rbx
+    call    ha_h2_look
+.states_kept:
+    cmp     dword [rbx + worker.h2_resting_count], HA_H2_HOT
+    jbe     .states_few
+    mov     rdi, rbx
+    call    ha_h2_crowded
+.states_few:
     ; A resting listener (pause_accept) whose pause is over is watched again; its backlog is
     ; reported by the next wait.
     mov     rax, [rbx + worker.accept_resume]
@@ -3395,6 +3483,8 @@ worker_main:
     call    ha_uring_close                  ; nothing under epoll
     mov     rdi, rbx
     call    ha_conn_reap
+    mov     rdi, rbx
+    call    ha_buffers_free                 ; the last connections' among them
     xor     eax, eax
     add     rsp, 8
     pop     r15

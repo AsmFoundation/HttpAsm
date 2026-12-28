@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# =============================================================================
+# server.sh - what the server costs: the memory of a connection, the cycles of a request, and those of an answer that another thread gives; this tree's library beside those of other commits. For a change to what
+# every connection has or every request takes.
+#
+# Usage: benchmarks/server/server.sh memory NAME=COMMIT...                              KiB of resident memory for one connection: idle, after a large answer, and with a client that does not read (memory.py)
+#        benchmarks/server/server.sh cycles NAME=COMMIT NAME=COMMIT [SCENARIO...]       cycles, instructions and system calls a request, in paired turns (cycles.py, which says what a scenario is)
+#        benchmarks/server/server.sh answers NAME=COMMIT NAME=COMMIT [SCENARIO...]      the same where another thread than the worker gives every answer (ringserve.c)
+# COMMIT is anything git knows, or "here": the tree as it lies there. A commit's library is built once (benchmarks/.build/server, not kept by git); the programs are this tree's, built against each library with
+# that library's own header.
+#
+#   OPTIONS="..."   more for the Python program, e.g. OPTIONS="--connections 1000" or OPTIONS="--states idle"
+# memory says the same on a busy machine; the other two wait for quiet moments, ten minutes altogether at the most, and say how quiet it was.
+# Needs Linux on x64, git, the .NET SDK, cc, python3 and openssl; cycles and answers: h2load, and perf as root.
+# Exit status: 0; 1 when something did not build, start or answer as it should; 2 for a wrong call.
+# =============================================================================
+set -uo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$here" || exit 2
+usage() { sed -n '2,17p' "$0"; exit 2; }
+step="${1:-}"; shift || usage
+case "$step" in memory|cycles|answers) ;; *) usage ;; esac
+work="$here/benchmarks/.build/server"
+mkdir -p "$work"
+export NuGetAudit=false
+
+# library COMMIT: that commit's library and header, and the two programs against it, in a folder that is named by the commit (so what a run that goes on beside this one uses is never exchanged under it), which it
+# leaves in $dir. What was built from the same commit before is kept; "here" is built anew. Returns 1, with the build's first errors printed, when it does not build.
+library() {
+  local commit
+  if [ "$1" = here ]; then
+    dir="$work/here"
+    dotnet build src/HttpAsm -c Release -nologo -v q > "$work/build.log" 2>&1 || { grep -m3 error "$work/build.log"; return 1; }
+    mkdir -p "$dir/include"
+    cp src/HttpAsm/bin/Release/libc/linux-x64/libhttpasm.so "$dir/"; cp src/HttpAsm/include/*.h "$dir/include/"
+  else
+    commit=$(git rev-parse --verify "$1^{commit}") || return 1
+    dir="$work/${commit:0:12}"
+    if [ ! -e "$dir/libhttpasm.so" ]; then
+      rm -rf "${dir:?}"; mkdir -p "$dir/tree" "$dir/include"
+      git archive "$commit" src global.json Directory.Build.props LICENSE README.md | tar xf - -C "$dir/tree"
+      dotnet build "$dir/tree/src/HttpAsm" -c Release -nologo -v q > "$work/build.log" 2>&1 || { grep -m3 error "$work/build.log"; return 1; }
+      cp "$dir/tree/src/HttpAsm/include/"*.h "$dir/include/"; cp "$dir/tree/src/HttpAsm/bin/Release/libc/linux-x64/libhttpasm.so" "$dir/"
+      rm -rf "${dir:?}/tree"
+    fi
+  fi
+  program tests/interop/serve.c serve "$dir" && program benchmarks/server/ringserve.c ringserve "$dir"
+}
+
+# program SOURCE NAME DIR: one C program of this tree against the library and the header in DIR.
+program() {
+  cc -O2 -std=c11 -D_DEFAULT_SOURCE -I "$3/include" "$1" -L "$3" -l:libhttpasm.so -Wl,-rpath,"$3" -lpthread -o "$3/$2"
+}
+
+served=serve; [ "$step" = answers ] && served=ringserve
+servers=()
+while [[ "${1:-}" == *?=?* ]]; do
+  library "${1#*=}" || { echo "server.sh: the library of ${1#*=} does not build" >&2; exit 1; }
+  servers+=("${1%%=*}=$dir/$served")
+  shift
+done
+[ "${#servers[@]}" -gt 0 ] || usage
+
+# What the figures belong to, for whoever files them: the machine, and each name's commit.
+echo "- $(lscpu | awk -F: '/^ *Model name/ {gsub(/^ +/, "", $2); print $2}'), $(nproc) processors, kernel $(uname -r); $(uptime | sed 's/^ *//')"
+for each in "${servers[@]}"; do
+  commit="$(basename "$(dirname "${each#*=}")")"
+  [ "$commit" = here ] && commit="$(git -c core.autocrlf=input describe --always --dirty)"
+  echo "- ${each%%=*}: $commit"
+done
+echo
+# shellcheck disable=SC2086 # OPTIONS are words on purpose
+case "$step" in
+  memory) [ $# -eq 0 ] || usage; python3 benchmarks/server/memory.py ${OPTIONS:-} "${servers[@]}" ;;
+  cycles) [ "${#servers[@]}" -eq 2 ] || usage; [ $# -gt 0 ] || set -- h1-128 h1p-128 h2-128 h2s-128 h1-128-tls h2-128-tls h1-65536 h2-1048576; python3 benchmarks/server/cycles.py ${OPTIONS:-} "${servers[@]}" "$@" ;;
+  answers) [ "${#servers[@]}" -eq 2 ] || usage; [ $# -gt 0 ] || set -- h1-128 h2-128 h2s-128; python3 benchmarks/server/cycles.py --taker ${OPTIONS:-} "${servers[@]}" "$@" ;;
+esac

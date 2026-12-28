@@ -10,6 +10,10 @@ kept.
 - **Whole servers, `run.sh` and `ab.sh`:** HttpAsm against nginx and h2o, its HTTP/1.1-only
   build and its two backends; and what a change costs per request. `tls.sh` does the same over
   HTTPS, and `quic.sh` (M4 step 6c) over QUIC.
+- **What the server costs by itself, [`server/`](server/README.md):** memory a connection, cycles and system calls a
+  request, and answers from other threads, one commit's library beside another's.
+- **The ASP.NET Core server, [`aspnetcore/`](aspnetcore/README.md),** against Kestrel, and
+  the `HttpClient` handler, [`httpclient/`](httpclient/README.md), against .NET's.
 
 ## The framework: `bench.sh`
 

@@ -18,8 +18,10 @@
 ;     cut to the output span the engine's memory leaves; M2 step 6g); the socket sends from
 ;     tout: io_uring's SEND reads it in place, and the engine's own output span is compacted by
 ;     httpasm_tls13_output_done, so it is never what a SEND in flight reads. While a large
-;     answer waits, tout is a buffer of four records (TLS_OUT_BULK, tls_bulk), so a send takes
-;     64 KiB, freed once everything went (tls_unbulk).
+;     answer waits, tout is a buffer of four records (TLS_OUT_BULK, tls_out), so a send takes
+;     64 KiB.
+; Both are the worker's (buffers.asm): tin from a read until its records were taken in, tout from
+; the first octet for the socket until the last one left. So an idle connection has neither.
 ; The protocol is the handshake's: ALPN "h2" makes HTTP/2 (the connection must open with its
 ; preface: RFC 9113 3.4), "http/1.1" or none HTTP/1.1 (RFC 9113 3.3: no HTTP/2 over TLS without
 ; ALPN). 0-RTT data, when the configuration takes it, reaches the HTTP layers before the
@@ -39,10 +41,10 @@ section .text
 ; -----------------------------------------------------------------------------
 ; ha_tls_open: an accepted connection's TLS layer, under the server's configuration - or, with
 ;   the options' tls_select (phase G), the one it chose by the client's address (conn.peer_*,
-;   which accept_all filled first; its NULL keeps the server's): one allocation (TLSC_SIZE, the
-;   configuration's memory, TLS_IN_SIZE, TLS_OUT_SIZE; TLS_ALIGN-aligned), sized by the chosen
-;   configuration, the engine started on it (httpasm_tls13_server_init), conn.tls set. Nothing
-;   goes out yet: the server waits for the ClientHello.
+;   which accept_all filled first; its NULL keeps the server's): one allocation (TLSC_SIZE and
+;   TLS_ROOM; TLS_ALIGN-aligned), and for the handshake the memory that the chosen configuration asks for, a buffer of the
+;   worker's (tlsc.memory: ha_tls_rest gives it back); the engine started on it (httpasm_tls13_server_init), conn.tls set. No buffer for
+;   records yet (tin, tout and tout_capacity 0), and nothing goes out: the server waits for the ClientHello.
 ;   In: rdi = conn (its worker's server has .tls). Out: eax = 0; -ENOMEM; or -EINVAL when the
 ;   engine refused the configuration (edited since httpasm_server_create checked it, or one
 ;   tls_select returned that init never filled: the connection must close, nothing said).
@@ -54,7 +56,9 @@ ha_tls_open:
     push    rbx
     push    r12
     push    r13
-    sub     rsp, 16                         ; three pushes + 16: aligned; [rsp] the allocation
+    push    r14
+    push    r15
+    sub     rsp, 16                         ; five pushes + 16: aligned; [rsp] the allocation
     mov     rbx, rdi
     mov     rax, [rbx + conn.worker]
     mov     rax, [rax + worker.server]
@@ -74,44 +78,57 @@ ha_tls_open:
     test    rax, rax
     cmovnz  r12, rax                        ; NULL: the server's own
 .chosen:
-    mov     rdx, [r12 + httpasm_tls13_server_config.memory]
-    add     rdx, TLSC_SIZE + TLS_IN_SIZE + TLS_OUT_SIZE
+    mov     rdi, [rbx + conn.worker]
+    mov     rsi, [r12 + httpasm_tls13_server_config.memory]
+    call    ha_buffer_take
+    test    rax, rax
+    jz      .no_memory
+    mov     r14, rax                        ; the engine's memory,
+    mov     r15, rdx                        ; and what the worker has to be told of it
+    mov     edx, TLSC_SIZE + TLS_ROOM
     mov     rdi, rsp
     mov     esi, TLS_ALIGN
     call    posix_memalign wrt ..plt        ; (rdi = &block, rsi = alignment, rdx = octets)
     test    eax, eax
-    jnz     .no_memory
+    jnz     .no_block
     mov     r13, [rsp]                      ; the block
     ; the header past the engine's connection zeroed (server_init zeroes the connection itself)
     lea     rdi, [r13 + httpasm_tls13_connection_size]
     xor     eax, eax
     mov     ecx, (tlsc_size - httpasm_tls13_connection_size) / 8
     rep     stosq
-    mov     rdx, [r12 + httpasm_tls13_server_config.memory]
-    lea     rax, [r13 + TLSC_SIZE + rdx]    ; tin after the engine's memory, tout after tin
-    mov     [r13 + tlsc.tin], rax
-    add     rax, TLS_IN_SIZE
-    mov     [r13 + tlsc.tout], rax
-    mov     qword [r13 + tlsc.tout_capacity], TLS_OUT_SIZE     ; (no bulk buffer: zeroed above)
     mov     rdi, r13                        ; the engine's connection: the block's start
     mov     rsi, r12
-    lea     rdx, [r13 + TLSC_SIZE]          ; its memory
-    mov     rcx, [r12 + httpasm_tls13_server_config.memory]
+    mov     rdx, r14                        ; its memory: so much of the buffer as it asks for, for what it has is wiped when it
+    mov     rcx, [r12 + httpasm_tls13_server_config.memory] ; settles
     call    httpasm_tls13_server_init
     test    eax, eax
     jnz     .refused
+    mov     [r13 + tlsc.memory], r14
+    mov     [r13 + tlsc.memory_octets], r15
     mov     [rbx + conn.tls], r13
     xor     eax, eax
     jmp     .out
 .refused:
     mov     rdi, r13
     call    free wrt ..plt
-    mov     eax, -EINVAL
+    mov     r13d, -EINVAL
+    jmp     .give
+.no_block:
+    mov     r13d, -ENOMEM
+.give:
+    mov     rdi, [rbx + conn.worker]        ; (nothing was written into it)
+    mov     rsi, r14
+    mov     rdx, r15
+    call    ha_buffer_give
+    mov     eax, r13d
     jmp     .out
 .no_memory:
     mov     eax, -ENOMEM
 .out:
     add     rsp, 16
+    pop     r15
+    pop     r14
     pop     r13
     pop     r12
     pop     rbx
@@ -120,28 +137,130 @@ ha_tls_open:
 
 ; -----------------------------------------------------------------------------
 ; ha_tls_free: the connection's TLS layer gone: the engine's secrets wiped
-;   (httpasm_tls13_wipe: its keys and secrets), a bulk tout freed, the block freed, conn.tls 0.
-;   Nothing when the connection has none. Called as the connection's memory goes (ha_conn_free:
+;   (httpasm_tls13_wipe: its keys and secrets), the buffers given back that the connection still
+;   holds (closed with records half read, or half sent; its engine's memory, when the handshake was not over or
+;   the connection never settled), the block freed, conn.tls 0. Nothing when the connection has none - as an
+;   upstream's, whose layers are upx.tls and go in ha_up_tls_free. Called as the connection's memory goes (ha_conn_free:
 ;   no event or io_uring operation names it any more, so no SEND still reads tout).
 ;   In: rdi = conn. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_tls_free:function hidden (ha_tls_free.end - ha_tls_free)
 align 16
 ha_tls_free:
-    push    rbx                             ; one push: aligned for the calls
+    push    rbx
+    push    r12
+    sub     rsp, 8                          ; two pushes + 8: aligned for the calls
     mov     rbx, [rdi + conn.tls]
     test    rbx, rbx
     jz      .out
     mov     qword [rdi + conn.tls], 0
+    mov     r12, [rdi + conn.worker]
+    mov     rdi, r12
+    mov     rsi, [rbx + tlsc.tin]
+    test    rsi, rsi
+    jz      .no_tin
+    mov     rdx, [rdi + worker.buffer_extra]
+    add     rdx, HA_BUFFER_INITIAL
+    call    ha_buffer_give                  ; (rdi kept)
+.no_tin:
+    mov     rdx, [rbx + tlsc.tout_capacity]
+    test    rdx, rdx
+    jz      .wipe
+    mov     rsi, [rbx + tlsc.tout]
+    call    ha_buffer_give
+.wipe:
     mov     rdi, rbx
-    call    httpasm_tls13_wipe
-    mov     rdi, [rbx + tlsc.tout_bulk]     ; (a connection closed in the middle of a large
-    call    free wrt ..plt                  ; answer: free(NULL) does nothing otherwise)
+    call    httpasm_tls13_wipe              ; (its memory with it, wherever that is)
+    mov     rsi, [rbx + tlsc.memory]
+    test    rsi, rsi
+    jz      .settled
+    mov     rdi, r12
+    mov     rdx, [rbx + tlsc.memory_octets]
+    call    ha_buffer_give
+.settled:
     mov     rdi, rbx
     call    free wrt ..plt
 .out:
+    add     rsp, 8
+    pop     r12
     pop     rbx
     ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_tls_borrow: a server's connection gets a buffer for the records that its socket brings, if it has none (ha_read_borrow).
+;   In: rdi = conn (with its TLS layer). Out: eax = 0, or -ENOMEM (it has none still). Clobbers the caller-saved registers. Keeps rbx,
+;   rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_tls_borrow:function hidden (ha_tls_borrow.end - ha_tls_borrow)
+align 16
+ha_tls_borrow:
+    mov     rax, [rdi + conn.tls]
+    cmp     qword [rax + tlsc.tin], 0
+    jne     .there
+    push    rbx                             ; (aligned for the call)
+    mov     rbx, rax
+    mov     rdi, [rdi + conn.worker]
+    mov     esi, TLS_IN_SIZE                ; (one of the first class: driver.inc sees to it)
+    call    ha_buffer_take
+    mov     [rbx + tlsc.tin], rax           ; (0 without memory, as it was)
+    pop     rbx
+    test    rax, rax
+    jz      .no_memory
+.there:
+    xor     eax, eax
+    ret
+.no_memory:
+    mov     eax, -ENOMEM
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_tls_rest: the records' buffer back to the worker unless a record is in it: a part of one, or one whose plaintext the input had
+;   no room for yet (tlsc.pt points into it then, and tin_len counts it). ha_conn_rest's part for HTTPS. Once the handshake is over the
+;   engine's memory goes back as well: the engine moves what it still needs into the room behind the record (ha_tls_settle),
+;   as soon as its last flight was taken for the socket. (One that cannot settle is asked at each of its drives: a few compares.)
+;   In: rdi = conn (a server's, with its TLS layer). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_tls_rest:function hidden (ha_tls_rest.end - ha_tls_rest)
+align 16
+ha_tls_rest:
+    mov     rax, [rdi + conn.tls]
+    cmp     qword [rax + tlsc.memory], 0
+    jne     .handshake
+.records:
+    cmp     qword [rax + tlsc.tin_len], 0
+    jne     .out
+    mov     rsi, [rax + tlsc.tin]
+    test    rsi, rsi
+    jz      .out
+    mov     qword [rax + tlsc.tin], 0
+    mov     rdi, [rdi + conn.worker]
+    mov     rdx, [rdi + worker.buffer_extra]
+    add     rdx, HA_BUFFER_INITIAL
+    jmp     ha_buffer_give                  ; (a tail call)
+.out:
+    ret
+.handshake:
+    push    rdi                             ; (aligned for the calls)
+    mov     rdi, rax                        ; the engine's connection: the block's start
+    lea     rsi, [rax + TLSC_SIZE]
+    mov     edx, TLS_ROOM
+    call    ha_tls_settle
+    mov     rdi, [rsp]
+    test    eax, eax
+    mov     rax, [rdi + conn.tls]
+    jnz     .unsettled
+    mov     rsi, [rax + tlsc.memory]
+    mov     rdx, [rax + tlsc.memory_octets]
+    mov     qword [rax + tlsc.memory], 0
+    mov     rdi, [rdi + conn.worker]
+    call    ha_buffer_give                  ; (wiped)
+    mov     rdi, [rsp]
+    mov     rax, [rdi + conn.tls]
+.unsettled:
+    add     rsp, 8
+    jmp     .records
 .end:
 
 ; -----------------------------------------------------------------------------
@@ -184,7 +303,9 @@ tls_choose:
 ;   flights to its output (ha_tls_flush sends them); CONNECTED, or early data first, chooses the
 ;   protocol (tls_choose). Plaintext that came in 0-RTT data moves tlsc.early_end to the input's
 ;   end. A record whose plaintext would pass the input's room is taken whole all the same: its
-;   rest waits in tlsc.pt (in tin, which is not compacted while it does).
+;   rest waits in tlsc.pt (in tin, which is not compacted while it does). The input is borrowed for the first plaintext
+;   there is (a handshake's records bring none); without memory for it the connection ends, since
+;   what its peer said can never be read: C_CLOSE_AFTER, its close_notify first.
 ;   In: rdi = conn (with its TLS layer). Out: eax = 1 when something moved (octets copied, the
 ;   protocol chosen, the peer's end, a failure, a renegotiation's connection error), 0 when
 ;   nothing could. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
@@ -208,6 +329,10 @@ ha_tls_read:
     mov     r13, [r12 + tlsc.pt_len]
     test    r13, r13
     jz      .record
+    mov     rdi, rbx
+    call    ha_input_borrow                 ; (nothing with one)
+    test    eax, eax
+    jnz     .no_memory
     mov     rcx, [rbx + conn.rcap]
     sub     rcx, [rbx + conn.rlen]          ; the input's room
     jz      .done                           ; full: the HTTP layers make room (or refuse) first
@@ -311,6 +436,9 @@ ha_tls_read:
     or      dword [r12 + tlsc.flags], TC_FAILED
     mov     dword [rsp + R_MOVED], 1
     jmp     .done
+.no_memory:
+    or      dword [rbx + conn.flags], C_CLOSE_AFTER     ; (nothing moved: ha_conn_drive must not come back for more)
+    jmp     .done
 .partial:
     ; the next record is not whole: the records taken before it leave tin (their plaintext was
     ; all copied: .record runs only with tlsc.pt empty), and its octets move to tin's start
@@ -346,8 +474,8 @@ ha_tls_read:
 ;   record cut to tout's last octets would be a small one: tout goes to the socket first and the
 ;   next fill seals it whole) - until tout is full, both are empty, or the engine takes no more
 ;   plaintext (before our Finished, after our close_notify, after a failure: then the plaintext
-;   waits, or is dropped by ha_tls_flush). An answer larger than the block's tout, met with tout
-;   empty, makes tout a bulk buffer of four records first (tls_bulk). (M3 step 9) A connected
+;   waits, or is dropped by ha_tls_flush). Without a tout, which means that nothing waits (tls_out), it does nothing.
+;   (M3 step 9) A connected
 ;   connection whose engine takes no more for good - TLS 1.2's write key at AES-GCM's record
 ;   bound - is closed here: its close_notify queued, TC_CLOSING and C_CLOSE_AFTER set, so the
 ;   plaintext left is dropped and the connection ends instead of waiting forever.
@@ -387,17 +515,6 @@ tls_fill:
     jz      .done
     test    dword [r12 + tlsc.flags], TC_FAILED | TC_CLOSING
     jnz     .done
-    ; more than the block's tout holds, and tout empty (no SEND reads it): the bulk buffer
-    cmp     qword [r12 + tlsc.tout_len], 0
-    jne     .whole
-    cmp     rdx, TLS_OUT_SIZE
-    jbe     .whole
-    cmp     qword [r12 + tlsc.tout_bulk], 0
-    jne     .whole                          ; (it is tout already)
-    call    tls_bulk                        ; (refused: tout stays the block's - slower, never wrong)
-    mov     rdx, [rbx + conn.wlen]
-    sub     rdx, [rbx + conn.wsent]
-.whole:
     ; one whole record (2^14 octets of data at most), sealed only when it fits whole - measured
     ; with either version's overhead at its larger (TLS_RECORD_MAX's: TLS 1.2's explicit nonce
     ; outweighs TLS 1.3's type octet), so a TLS 1.2 record is never cut short by 7 octets into
@@ -465,57 +582,70 @@ tls_fill:
     ret
 
 ; -----------------------------------------------------------------------------
-; tls_bulk: tout becomes a buffer of its own, TLS_OUT_BULK octets (four whole records: a send
-;   takes 64 KiB at a time), for an answer larger than the block's tout; tlsc.tout_bulk keeps it
-;   until everything went (tls_unbulk, ha_tls_free). Only while tout is empty: no SEND reads it.
-;   Refused (no memory), tout stays the block's own: slower, never wrong.
-;   In: r12 = the tlsc; called from a frame aligned at 16. Clobbers the caller-saved registers.
+; tls_out: an empty tout is chosen anew, by what waits for it: none when nothing does - so the last octet's leaving gives the
+;   buffer back -, one of TLS_OUT_BULK octets for more plaintext than TLS_OUT_SIZE (four whole records: a send
+;   takes 64 KiB at a time), else one of TLS_OUT_SIZE. The larger refused (no memory), the smaller does: slower, never wrong. Plaintext
+;   that the engine will never take (after a failure or our close_notify) waits for nothing.
+;   In: rbx = conn, r12 = its tlsc, tout empty (tout_len 0: a send that takes all of it starts it over at 0, on either
+;   backend), so no SEND reads it; called from a frame aligned at 16. Out: eax = 0, or -ENOMEM (no tout, and something waits).
+;   Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
-tls_bulk:
-    sub     rsp, 8                          ; (aligned for the call)
-    mov     edi, TLS_OUT_BULK
-    call    malloc wrt ..plt
-    test    rax, rax
-    jz      .out
-    mov     [r12 + tlsc.tout_bulk], rax
+tls_out:
+    push    r13
+    sub     rsp, 16                         ; one push + 16: aligned; [rsp] the output's address (unread here)
+    mov     r13, [rbx + conn.wlen]
+    sub     r13, [rbx + conn.wsent]         ; the plaintext waiting
+    xor     eax, eax
+    test    dword [r12 + tlsc.flags], TC_FAILED | TC_CLOSING
+    cmovnz  r13, rax
+    mov     rsi, [r12 + tlsc.tout]
+    mov     rdx, [r12 + tlsc.tout_capacity]
     mov     [r12 + tlsc.tout], rax
-    mov     qword [r12 + tlsc.tout_capacity], TLS_OUT_BULK
+    mov     [r12 + tlsc.tout_capacity], rax
+    test    rdx, rdx
+    jz      .given
+    mov     rdi, [rbx + conn.worker]
+    call    ha_buffer_give                  ; the one it was: on top of its stack, should the same be taken again
+.given:
+    mov     rdi, r12
+    mov     rsi, rsp
+    call    httpasm_tls13_output
+    or      rax, r13
+    jz      .out                            ; nothing waits (eax: 0)
+    cmp     r13, TLS_OUT_SIZE
+    jbe     .small
+    mov     rdi, [rbx + conn.worker]
+    mov     esi, TLS_OUT_BULK
+    call    ha_buffer_take
+    test    rax, rax
+    jnz     .taken
+.small:
+    mov     rdi, [rbx + conn.worker]
+    mov     esi, TLS_OUT_SIZE
+    call    ha_buffer_take
+    test    rax, rax
+    jz      .no_memory
+.taken:
+    mov     [r12 + tlsc.tout], rax
+    mov     [r12 + tlsc.tout_capacity], rdx ; all that it has: the records' overhead has room besides
+    xor     eax, eax
 .out:
-    add     rsp, 8
+    add     rsp, 16
+    pop     r13
     ret
+.no_memory:
+    mov     eax, -ENOMEM
+    jmp     .out
 
 ; -----------------------------------------------------------------------------
-; tls_unbulk: the bulk tout freed and the block's own back (right after tin), once everything
-;   went - so a connection holds the bulk buffer only for the large answer that wanted it.
-;   Nothing without one. Its caller's precondition: tout empty (tout_len 0: ha_tls_flush's
-;   .sent is reached only so - a send that takes all of tout starts it over at 0, on either
-;   backend), so no SEND reads it.
-;   In: r12 = the tlsc; called from a frame aligned at 16. Clobbers the caller-saved registers.
-; -----------------------------------------------------------------------------
-align 16
-tls_unbulk:
-    mov     rdi, [r12 + tlsc.tout_bulk]
-    test    rdi, rdi
-    jz      .out
-    sub     rsp, 8                          ; (aligned for the call)
-    mov     qword [r12 + tlsc.tout_bulk], 0
-    mov     rax, [r12 + tlsc.tin]
-    add     rax, TLS_IN_SIZE
-    mov     [r12 + tlsc.tout], rax          ; the block's: TLS_OUT_SIZE octets after tin
-    mov     qword [r12 + tlsc.tout_capacity], TLS_OUT_SIZE
-    call    free wrt ..plt
-    add     rsp, 8
-.out:
-    ret
-
-; -----------------------------------------------------------------------------
-; ha_tls_flush: ha_conn_flush for a connection with a TLS layer (its tail call): tout filled
+; ha_tls_flush: ha_conn_flush for a connection with a TLS layer (its tail call): tout chosen while it
+;   is empty (tls_out; without memory for one the connection closes: it cannot say anything any more), filled
 ;   (tls_fill) and sent - epoll: sendto until it is empty and nothing more fills it, or the
 ;   socket is full (C_WANT_WRITE, the interest updated); io_uring: handed to the next submission
 ;   (C_SEND_QUEUED), whose completion calls ha_conn_flush again. With nothing left to send:
 ;   ha_conn_flush's end, for TLS - plaintext the engine will never take (after a failure or our
-;   close_notify) dropped; a bulk tout freed (tls_unbulk: the large answer went); a closing
+;   close_notify) dropped; the output given back; a closing
 ;   response's (C_CLOSE_AFTER) close_notify queued and sent
 ;   first (RFC 9846 6.1), then FIN and the linger, or the close at once when the peer's end was
 ;   read; a failed connection's alert counts as that close_notify. Plaintext the engine does
@@ -532,6 +662,12 @@ ha_tls_flush:
     mov     rbx, rdi
     mov     r12, [rbx + conn.tls]
 .send:
+    cmp     qword [r12 + tlsc.tout_len], 0
+    jne     .fill                           ; records wait in it: more go behind them
+    call    tls_out
+    test    eax, eax
+    jnz     .failed
+.fill:
     call    tls_fill
     mov     rdx, [r12 + tlsc.tout_len]
     mov     rsi, [r12 + tlsc.tout_sent]
@@ -575,11 +711,9 @@ ha_tls_flush:
     test    dword [r12 + tlsc.flags], TC_FAILED | TC_CLOSING
     jz      .waiting                        ; plaintext the engine does not take yet
 .plain_done:
-    xor     eax, eax                        ; sent (or never to be: dropped)
-    mov     [rbx + conn.wlen], rax
-    mov     [rbx + conn.wsent], rax
+    mov     rdi, rbx
+    call    ha_output_give                  ; sent (or never to be: dropped)
     and     dword [rbx + conn.flags], ~C_WANT_WRITE
-    call    tls_unbulk                      ; (everything went: a bulk tout is freed)
     test    dword [rbx + conn.flags], C_CLOSE_AFTER
     jz      .interest
     test    dword [r12 + tlsc.flags], TC_FAILED | TC_CLOSING
@@ -624,6 +758,72 @@ ha_tls_flush:
     mov     eax, 1
 .out:
     pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_tls_goodbye: a connection over TLS is about to close (ha_conn_close), its descriptor still open: what waits in its output leaves as records, as
+;   far as one buffer and one send take it, HTTP/2's GOAWAY the last of it (ha_h2_goodbye wrote it there), and close_notify behind it, which tells
+;   the client that nothing was cut off (RFC 9846 6.1: before a side stops writing). Where the output does not all go, neither does close_notify: an
+;   answer is cut there, and its client must be able to tell. Best effort, as HTTP/2's goodbye in the clear: the descriptor
+;   closes next, whatever the send did.
+;   Nothing happens on a connection without TLS; once the engine said its last word (close_notify, or an alert); before the handshake let
+;   plaintext through; and on io_uring while a SEND is under way, for what it sent is counted as unsent and would go twice.
+;   (Until 2026-12-27 ha_h2_goodbye sent the plaintext itself, on any connection: a client that was reading an answer over HTTPS when a stop's
+;   grace ended got up to a megabyte of it unencrypted, and an idle one a GOAWAY that broke its TLS. HTTP/1.1's were closed without a word.)
+;   In: rdi = conn. Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_tls_goodbye:function hidden (ha_tls_goodbye.end - ha_tls_goodbye)
+align 16
+ha_tls_goodbye:
+    push    rbx
+    push    r12
+    sub     rsp, 8                          ; two pushes + 8: aligned for the calls
+    mov     rbx, rdi
+    mov     r12, [rbx + conn.tls]
+    test    r12, r12
+    jz      .out
+    mov     eax, [r12 + tlsc.flags]
+    and     eax, TC_OPEN | TC_FAILED | TC_CLOSING
+    cmp     eax, TC_OPEN
+    jne     .out
+    test    dword [rbx + conn.uflags], U_SEND
+    jnz     .out
+    cmp     qword [r12 + tlsc.tout_len], 0
+    jne     .fill                           ; records wait in it: more go behind them
+    call    tls_out
+    test    eax, eax
+    jnz     .out                            ; no memory: nothing is said
+.fill:
+    call    tls_fill
+    mov     rax, [rbx + conn.wlen]
+    cmp     rax, [rbx + conn.wsent]
+    jne     .send                           ; an answer is cut
+    mov     rdi, r12
+    call    httpasm_tls13_close
+    or      dword [r12 + tlsc.flags], TC_CLOSING
+    cmp     qword [r12 + tlsc.tout_len], 0
+    jne     .last
+    call    tls_out                         ; nothing had waited (HTTP/1.1): a buffer for the alert alone
+    test    eax, eax
+    jnz     .out
+.last:
+    call    tls_fill
+.send:
+    mov     rsi, [r12 + tlsc.tout_sent]
+    mov     rdx, [r12 + tlsc.tout_len]
+    sub     rdx, rsi
+    add     rsi, [r12 + tlsc.tout]
+    mov     edi, [rbx + conn.fd]
+    mov     r10d, MSG_NOSIGNAL              ; a gone peer is an error code, not a SIGPIPE
+    xor     r8d, r8d
+    xor     r9d, r9d
+    mov     eax, SYS_sendto                 ; the socket is non-blocking: a full one returns at once
+    syscall                                 ; whatever it returns: the descriptor closes next
+.out:
+    add     rsp, 8
     pop     r12
     pop     rbx
     ret
