@@ -392,6 +392,9 @@ public sealed class AspNetCoreAnswersTests
         {
             connection.Send("GET /lent HTTP/1.1\r\nHost: t\r\n\r\n");
             Assert.Equal("ok", connection.ReadResponse().Text);
+            // (Its context is there for the next request once this one is over, a moment behind its answer. Under coverage's build that moment was longer than the next request took to come, twenty times
+            // of twenty, and the test had proved nothing.)
+            Assert.True(SpinWait.SpinUntil(() => Outcome(() => Task.FromResult(kept!.Response.StatusCode)) != "taken", 5000));
             connection.Send("GET /plain HTTP/1.1\r\nHost: t\r\n\r\n");
             Assert.Equal(new string('a', 200), connection.ReadResponse().Text);
         }
