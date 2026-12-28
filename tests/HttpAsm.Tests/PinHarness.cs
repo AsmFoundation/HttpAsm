@@ -335,6 +335,9 @@ internal static unsafe class OwnSocket
     /// <summary>POLLERR: a socket has an error to tell.</summary>
     private const int PollErr = 8;
 
+    /// <summary>getsockopt's SOL_SOCKET, its SO_TYPE, and what that says of a UDP socket (SOCK_DGRAM) and of a TCP one (SOCK_STREAM).</summary>
+    private const int SolSocket = 1, SoType = 3, Datagrams = 2, Stream = 1;
+
     /// <summary>getsockopt's IPPROTO_TCP.</summary>
     private const int SolTcp = 6;
 
@@ -375,7 +378,7 @@ internal static unsafe class OwnSocket
         byte octet = 0;
         if (Native.PeerName(socket, peer, ref length) != 0 || Native.ConnectSocket(socket, nobody, 16) != 0 || Native.SendSocket(socket, &octet, 1, 0) != 1)
         {
-            throw new InvalidOperationException("the socket could not be sent from");
+            throw new InvalidOperationException($"the socket could not be sent from: error {System.Runtime.InteropServices.Marshal.GetLastPInvokeError()}");
         }
 
         long look = 0;
@@ -415,6 +418,17 @@ internal static unsafe class OwnSocket
     public static void Narrow(int socket)
     {
         if (Native.SetSocketOption(socket, 1, 7, 1, sizeof(int)) != 0)      // SOL_SOCKET, SO_SNDBUF: the least there is
+        {
+            throw new InvalidOperationException("the socket's buffer could not be set");
+        }
+    }
+
+    /// <summary>Takes <see cref="Narrow"/> back: the library's end keeps some hundred KiB for its peer from now on. The kernel says at once that there is room, so what waited for it leaves, though the peer has read nothing.</summary>
+    /// <param name="socket">The descriptor (<see cref="To"/>).</param>
+    /// <exception cref="InvalidOperationException">The kernel refused.</exception>
+    public static void Widen(int socket)
+    {
+        if (Native.SetSocketOption(socket, 1, 7, 1 << 20, sizeof(int)) != 0)    // SOL_SOCKET, SO_SNDBUF: more than net.core.wmem_max allows, which it is cut to (twice 208 KiB where nobody changed it)
         {
             throw new InvalidOperationException("the socket's buffer could not be set");
         }
@@ -481,16 +495,18 @@ internal static unsafe class OwnSocket
     /// <summary>The library's end of a connection to an origin of this process.</summary>
     /// <param name="origin">The port it is connected to.</param>
     /// <param name="port">The port it is bound to; 0: any, for an origin that has one connection.</param>
+    /// <param name="quic">Over UDP; else over TCP: <see cref="Find"/> says why it is asked.</param>
     /// <returns>Its descriptor, the library's: not to be closed.</returns>
     /// <exception cref="InvalidOperationException">No socket of this process is that.</exception>
-    public static int To(int origin, int port = 0) =>
-        Find(origin, port) is >= 0 and var socket ? socket : throw new InvalidOperationException($"no socket of this process goes from port {port} to {origin}");
+    public static int To(int origin, int port = 0, bool quic = false) =>
+        Find(origin, port, quic) is >= 0 and var socket ? socket : throw new InvalidOperationException($"no socket of this process goes from port {port} to {origin}");
 
     /// <summary><see cref="To"/>, of a connection that may be closed already.</summary>
     /// <param name="origin">The port it is connected to.</param>
     /// <param name="port">The port it is bound to; 0: any.</param>
+    /// <param name="quic">Over UDP; else over TCP. The number alone does not tell them apart: another test's server may have the same one over the other protocol, and a test took that one's connection for its own once (CI, 2026-12-28).</param>
     /// <returns>Its descriptor, the library's, or -1: no socket of this process is that.</returns>
-    public static int Find(int origin, int port = 0)
+    public static int Find(int origin, int port = 0, bool quic = false)
     {
         byte* address = stackalloc byte[128];                               // sockaddr_storage
         foreach (string entry in Directory.EnumerateFileSystemEntries("/proc/self/fd"))
@@ -503,7 +519,13 @@ internal static unsafe class OwnSocket
             }
 
             length = 128;
-            if (Native.PeerName(fd, address, ref length) == 0 && ((address[2] << 8) | address[3]) == origin)
+            if (Native.PeerName(fd, address, ref length) != 0 || ((address[2] << 8) | address[3]) != origin)
+            {
+                continue;
+            }
+
+            length = sizeof(int);
+            if (Native.GetSocketOption(fd, SolSocket, SoType, out int type, ref length) == 0 && type == (quic ? Datagrams : Stream))
             {
                 return fd;
             }

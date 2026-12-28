@@ -976,7 +976,7 @@ public sealed unsafe partial class UpstreamH3Tests
                 Assert.Equal(1, (int)Native.UpstreamInUse(upstream));
                 if (singly)
                 {
-                    Assert.Equal(0, Native.SetSocketOption(OwnSocket.To(origin.Port), SolSocket, SoNoCheck, 1, sizeof(int)));
+                    Assert.Equal(0, Native.SetSocketOption(OwnSocket.To(origin.Port, quic: true), SolSocket, SoNoCheck, 1, sizeof(int)));
                 }
             }
             finally
@@ -1137,7 +1137,7 @@ public sealed unsafe partial class UpstreamH3Tests
             Assert.Equal((0, "early"), (call.Error, call.BodyText));
             Pause.AtLeast(200);                                                 // (its lifetime is over: nothing but the content keeps the connection. And each side has the other's last acknowledgment)
 
-            int socket = OwnSocket.To(origin.Port);
+            int socket = OwnSocket.To(origin.Port, quic: true);
             for (int i = 0; i < 2; i++)
             {
                 OwnSocket.Refuse(socket);
