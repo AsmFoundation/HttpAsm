@@ -55,6 +55,11 @@ internal sealed class ScriptedProxy : IDisposable
     /// <summary>The port it listens on.</summary>
     public int Port { get; }
 
+    /// <summary>Keeps the port this proxy's own beyond its end: disposed of, it refuses connections there, where another test's server could have been given the number otherwise.</summary>
+    /// <returns>What holds the port, for the test to dispose of.</returns>
+    /// <exception cref="SocketException">The kernel refused it.</exception>
+    public HeldPort KeepPort() => new(listener.Server);
+
     /// <summary>How many connections it accepted.</summary>
     public int Connections => Volatile.Read(ref connections);
 

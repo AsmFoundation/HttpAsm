@@ -142,11 +142,20 @@ internal sealed class TcpProbe : IDisposable
     /// <summary>The probe's clock.</summary>
     private readonly Stopwatch clock = Stopwatch.StartNew();
 
-    /// <summary>The connections, in the order they were accepted.</summary>
+    /// <summary>The connections, in the order they were accepted. What the accepting thread and a look share goes under its lock.</summary>
     private readonly List<Connection> connections = [];
 
     /// <summary>Every accepted socket and every filler, closed by <see cref="Dispose"/>.</summary>
     private readonly ConcurrentBag<Socket> sockets = [];
+
+    /// <summary>It accepts from its beginning on: a look may connect behind the others (<see cref="Connections"/>).</summary>
+    private readonly bool prompt;
+
+    /// <summary>The ports from which looks have connected and which the accepting thread has not come to yet.</summary>
+    private readonly HashSet<int> marks = [];
+
+    /// <summary>The probe is closed: nobody comes to a look's connection any more.</summary>
+    private bool closed;
 
     /// <summary>Listens on 127.0.0.1, and accepts unless told not to.</summary>
     /// <param name="accept">Accept at once; false: <see cref="Fill"/>, then <see cref="Accept"/>, are the test's.</param>
@@ -168,6 +177,7 @@ internal sealed class TcpProbe : IDisposable
             }
         });
         Port = ((IPEndPoint)listener.LocalEndPoint!).Port;
+        prompt = accept;
         if (accept)
         {
             Accept();
@@ -178,11 +188,46 @@ internal sealed class TcpProbe : IDisposable
     public int Port { get; }
 
     /// <summary>The connections so far (a copy of the list; each one's members move on).</summary>
+    /// <remarks>
+    /// All that were made before the call are in it, as with <see cref="UdpProbe.Datagrams"/>: the thread that accepts them may be held up, and a look that came before it saw one connection of two (found on 2026-12-28, by holding up
+    /// listeners alone). So a look connects as well, behind them, and reads the list once the thread has come to that: a listener gives its connections in their order. Not where the test fills the queue itself (<see cref="Fill"/>): there
+    /// a look's own would take the place that the client's is to find, and the list is what the thread has come to.
+    /// </remarks>
     /// <returns>Them, oldest first.</returns>
+    /// <exception cref="TimeoutException">The thread did not come to it within ten seconds.</exception>
+    /// <exception cref="SocketException">The probe could not be connected to.</exception>
     public List<Connection> Connections()
     {
         lock (connections)
         {
+            if (!prompt || closed)
+            {
+                return [.. connections];
+            }
+        }
+
+        // It ends with a reset: a look repeated for seconds would leave a thousand closed connections in the kernel's table otherwise, for a minute each.
+        using var mark = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { LingerState = new LingerOption(true, 0) };
+        mark.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        int from = ((IPEndPoint)mark.LocalEndPoint!).Port;
+        lock (connections)
+        {
+            marks.Add(from);                                        // (before it connects: the thread may be there at once)
+        }
+
+        mark.Connect(IPAddress.Loopback, Port);
+        lock (connections)
+        {
+            for (var waited = Stopwatch.StartNew(); marks.Contains(from) && !closed;)
+            {
+                if (waited.ElapsedMilliseconds > 10_000)
+                {
+                    throw new TimeoutException("the probe's thread did not come to the connections that were there within ten seconds");
+                }
+
+                Monitor.Wait(connections, 100);
+            }
+
             return [.. connections];
         }
     }
@@ -212,6 +257,12 @@ internal sealed class TcpProbe : IDisposable
     /// <summary>Stops listening and closes everything.</summary>
     public void Dispose()
     {
+        lock (connections)
+        {
+            closed = true;                                          // (a look that waits is let go)
+            Monitor.PulseAll(connections);
+        }
+
         listener.Dispose();
         foreach (Socket socket in sockets)
         {
@@ -234,12 +285,21 @@ internal sealed class TcpProbe : IDisposable
                 return;
             }
 
-            sockets.Add(socket);
             var connection = new Connection { AcceptedAt = clock.Elapsed.TotalMilliseconds };
+            int from = ((IPEndPoint)socket.RemoteEndPoint!).Port;
             lock (connections)
             {
+                if (marks.Remove(from))
+                {
+                    Monitor.PulseAll(connections);
+                    socket.Dispose();
+                    continue;                                       // a look's own, and nobody's dial
+                }
+
                 connections.Add(connection);
             }
+
+            sockets.Add(socket);
 
             Task.Factory.StartNew(() => ReadAll(socket, connection), TaskCreationOptions.LongRunning);
         }

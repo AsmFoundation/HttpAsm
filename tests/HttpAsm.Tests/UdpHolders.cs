@@ -21,7 +21,23 @@ internal static class SocketTable
     /// of them is told twice or not at all. Of 201 sockets that stood still while two threads opened and closed others, a look at /proc/net/udp told four in a hundred twice and left out three (Linux 6.12, 2026-12-28), and a test that
     /// expected its own socket alone was red for it that day. So a socket goes by its inode, and is missing only where every look left it out.
     /// </remarks>
-    public static IReadOnlyCollection<string[]> At(string table, int port)
+    public static IReadOnlyCollection<string[]> At(string table, int port) => With(table, 1, port);
+
+    /// <summary>The sockets that one table has with a port at their far end, each of them once: the clients' side of what a listener there took, or had taken.</summary>
+    /// <param name="table">The table, as for <see cref="At"/>.</param>
+    /// <param name="port">The far end's port.</param>
+    /// <returns>The fields of each one's line, as <see cref="At"/> has them.</returns>
+    /// <exception cref="IOException">The table cannot be read.</exception>
+    /// <remarks>Of the whole machine, and of the past too: a client that has not closed its connection to a listener long gone is among them, and the kernel gives that listener's number out again. Whoever wants the clients of one listener goes by their own ports as well.</remarks>
+    public static IReadOnlyCollection<string[]> To(string table, int port) => With(table, 2, port);
+
+    /// <summary>The sockets with a port in one of the two addresses, each of them once.</summary>
+    /// <param name="table">The table.</param>
+    /// <param name="field">Which address: 1 the socket's own, 2 its far end's.</param>
+    /// <param name="port">The port.</param>
+    /// <returns>The fields of each one's line.</returns>
+    /// <exception cref="IOException">The table cannot be read.</exception>
+    private static IReadOnlyCollection<string[]> With(string table, int field, int port)
     {
         var found = new Dictionary<string, string[]>(StringComparer.Ordinal);
         for (int look = 0; look < Looks && File.Exists(table); look++)
@@ -29,7 +45,7 @@ internal static class SocketTable
             foreach (string line in File.ReadLines(table).Skip(1))
             {
                 string[] fields = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                if (fields.Length > 9 && int.Parse(fields[1][(fields[1].LastIndexOf(':') + 1)..], NumberStyles.HexNumber, CultureInfo.InvariantCulture) == port)
+                if (fields.Length > 9 && Port(fields[field]) == port)
                 {
                     found[fields[9] == "0" ? $"{fields[1]} {fields[2]}" : fields[9]] = fields;         // (0: a TCP connection that is over, which has no inode any more)
                 }
@@ -38,6 +54,12 @@ internal static class SocketTable
 
         return found.Values;
     }
+
+    /// <summary>The port in an address of a table's line.</summary>
+    /// <param name="address">The address and the port as the kernel writes them, in hexadecimal with a colon between.</param>
+    /// <returns>The port.</returns>
+    /// <exception cref="FormatException">It is no such address.</exception>
+    public static int Port(string address) => int.Parse(address[(address.LastIndexOf(':') + 1)..], NumberStyles.HexNumber, CultureInfo.InvariantCulture);
 }
 
 /// <summary>

@@ -911,6 +911,7 @@ public sealed class TunnelAskTests
                     }
                 }
             });
+            using HeldPort? nobody = end == End.Gone ? proxy.KeepPort() : null;                 // (gone, it is nobody's port, not the next server's)
             using var asked = new SemaphoreSlim(0);
             var counts = new ConcurrentDictionary<ulong, int>();
             var engine = new H2Engine();

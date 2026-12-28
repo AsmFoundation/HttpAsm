@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -61,8 +62,17 @@ public sealed unsafe class UpstreamIdleTests
         /// <summary>The connections, by number.</summary>
         private readonly ConcurrentDictionary<int, Socket> sockets = new();
 
+        /// <summary>The client's port of each, by number: its name at the far end.</summary>
+        private readonly ConcurrentDictionary<int, int> clients = new();
+
         /// <summary>Those that ended, whoever ended them.</summary>
         private readonly ConcurrentDictionary<int, bool> ended = new();
+
+        /// <summary>Those that <see cref="Break"/> ended from this side: for the message of one that never settles.</summary>
+        private readonly ConcurrentDictionary<int, bool> broken = new();
+
+        /// <summary>The target that came last over each: for that message too.</summary>
+        private readonly ConcurrentDictionary<int, string> asked = new();
 
         /// <summary>How often <see cref="Settle"/> was called: its requests have names of their own.</summary>
         private int settled;
@@ -74,6 +84,7 @@ public sealed unsafe class UpstreamIdleTests
             sockets[number] = socket;
             try
             {
+                clients[number] = ((IPEndPoint)socket.RemoteEndPoint!).Port;
                 if (credential is null)
                 {
                     Serve(socket, number);
@@ -102,6 +113,7 @@ public sealed unsafe class UpstreamIdleTests
         /// Waits until the past is over: every connection that was ever made is accepted and counted, for one of this method's own comes behind them in the listener's queue; and both
         /// sides are done with each that ended.
         /// </summary>
+        /// <exception cref="Xunit.Sdk.XunitException">They were not within twenty seconds; it says what is left.</exception>
         public void Settle()
         {
             string target = $"/settle/{Interlocked.Increment(ref settled)}";
@@ -111,31 +123,53 @@ public sealed unsafe class UpstreamIdleTests
                 Over(target);
             }
 
-            UpstreamPinTests.Until(() => Settled, "the connections never settled");
+            List<(int Number, int Client, string State)> left = [];
+            if (!SpinWait.SpinUntil(() => (left = Left()).Count == 0, 20_000))
+            {
+                Assert.Fail($"the connections never settled: {string.Join("; ", left.Take(4).Select(one => Told(one.Number, one.Client, one.State)))}{(left.Count > 4 ? $"; and {left.Count - 4} more" : "")}");
+            }
         }
 
-        /// <summary>Whether both sides are done with every connection that ended: the client has none that this side closed and it has not, and as many as are open.</summary>
-        private bool Settled
+        /// <summary>What is left of the past: none once both sides are done with every connection that ended here, and have every other one open.</summary>
+        /// <remarks>
+        /// This origin's own connections, one by one, each told by the client's port. The kernel's table has the whole machine's, and who only counts there what has this origin's number at its far end counts another one's at another address of
+        /// the machine too.
+        /// </remarks>
+        /// <returns>Each one's number, the client's port (0: its thread has not begun), and the state of the client's end as proc(5) has it, or "none" where that is gone.</returns>
+        /// <exception cref="IOException">The kernel's table cannot be read.</exception>
+        private List<(int Number, int Client, string State)> Left()
         {
-            get
+            var states = new Dictionary<int, string>();
+            foreach (string[] socket in SocketTable.To("/proc/net/tcp", Port))
             {
-                int open = 0;
-                foreach (string line in File.ReadLines("/proc/self/net/tcp").Skip(1))
-                {
-                    string[] words = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                    if (Convert.ToInt32(words[2].Split(':')[1], 16) == Port)        // (its far end: the client's side)
-                    {
-                        if (words[3] == "08")
-                        {
-                            return false;                                   // CLOSE_WAIT
-                        }
-
-                        open += words[3] == "01" ? 1 : 0;                   // ESTABLISHED
-                    }
-                }
-
-                return open == Open;
+                states[SocketTable.Port(socket[1])] = socket[3];
             }
+
+            var left = new List<(int, int, string)>();
+            var later = new HashSet<int>();                                 // the clients' ports of the connections seen so far: the kernel gives one out again, and then an earlier connection is gone at the client's
+            for (int number = Connections; number > 0; number--)
+            {
+                int client = clients.GetValueOrDefault(number);
+                string state = client != 0 && later.Add(client) ? states.GetValueOrDefault(client, "none") : "none";
+                if (ended.ContainsKey(number) ? state is "01" or "08" : state != "01")          // (ESTABLISHED and CLOSE_WAIT: the client has not closed. Every other state is on its way out, with nothing left for a program to do)
+                {
+                    left.Add((number, client, state));
+                }
+            }
+
+            return left;
+        }
+
+        /// <summary>One that is left, in words. What the kernel's table does not say is whether this process still has the client's end or the kernel alone keeps it, as a poll of a worker's ring that was never removed would: its descriptors do.</summary>
+        /// <param name="number">The connection's number.</param>
+        /// <param name="client">The client's port.</param>
+        /// <param name="state">The state of the client's end.</param>
+        /// <returns>What is known of it.</returns>
+        private string Told(int number, int client, string state)
+        {
+            int descriptor = OwnSocket.Find(Port, client);
+            return $"connection {number} from port {client} {(ended.ContainsKey(number) ? "ended" : "is open")} here{(broken.ContainsKey(number) ? ", broken from this side" : "")}, its last request was for {asked.GetValueOrDefault(number, "nothing")}; "
+                + $"the client's end was in state {state} and {(descriptor < 0 ? "is no descriptor's of this process" : $"is descriptor {descriptor}")}";
         }
 
         /// <summary>Waits until a request came.</summary>
@@ -168,12 +202,32 @@ public sealed unsafe class UpstreamIdleTests
             {
                 if (sockets.TryGetValue(connection, out Socket? socket))
                 {
+                    broken[connection] = true;
                     socket.Shutdown(SocketShutdown.Send);
                 }
             }
             catch (Exception e) when (e is SocketException or ObjectDisposedException)
             {
                 // The client was faster.
+            }
+        }
+
+        /// <summary>Ends the connection that a target came over last, from this side: as a server does that closes behind an answer without having said so. Nothing, where the target never came.</summary>
+        /// <param name="target">The target.</param>
+        public void BreakBehind(string target)
+        {
+            if (came.TryGetValue(target, out int connection))
+            {
+                Break(connection);
+            }
+        }
+
+        /// <summary>Ends every connection from this side.</summary>
+        public void BreakAll()
+        {
+            for (int connection = Connections; connection > 0; connection--)
+            {
+                Break(connection);
             }
         }
 
@@ -196,6 +250,7 @@ public sealed unsafe class UpstreamIdleTests
             while (reader.ReadHead())
             {
                 string target = reader.Head.Split(' ')[1];
+                asked[number] = target;
                 byte[]? body = reader.ReadBody();
                 if (body is null)
                 {
@@ -1013,8 +1068,13 @@ public sealed unsafe class UpstreamIdleTests
 
     /// <summary>
     /// After whatever happened the counts are what idles: requests by eight threads at once, of every kind, cancelled at any moment, the origin closing idle connections and
-    /// busy ones, and then, all quiet, as many requests at once as connections are open: none dials.
+    /// busy ones, and one right behind its answer, and then, all quiet, as many requests at once as connections are open: none dials. Behind the second storm the origin closes
+    /// whatever idles, all at once, before that.
     /// </summary>
+    /// <remarks>
+    /// A connection that the origin closed has to be closed by the client too, and <see cref="Origin.Settle"/> says where it was not. In the storm that rarely shows: whoever asks next takes a broken connection up again and finds out. A library that asks for no events on an idle
+    /// connection passed this test until the origin closed them all at the end (2026-12-28).
+    /// </remarks>
     /// <param name="workers">The engine's workers.</param>
     [Theory]
     [InlineData(2)]
@@ -1037,9 +1097,10 @@ public sealed unsafe class UpstreamIdleTests
                     for (int i = 0; i < 60; i++)
                     {
                         int what = random.Next(10);
+                        string target = random.Next(3) switch { 0 => "/0", 1 => "/1000", _ => "/200000/chunked" };
                         StreamCall call = engine.Message(up, new PinMessage(Mode: modes[random.Next(modes.Length)])
                         {
-                            Flags = 0, Target = random.Next(3) switch { 0 => "/0", 1 => "/1000", _ => "/200000/chunked" },
+                            Flags = 0, Target = target,
                             Pull = what != 0 && random.Next(2) == 0,              // (nobody reads a stream that a cancel may end between two reads)
                             Body = UpstreamPinTests.Pattern(random.Next(1, 5_000)),
                         });
@@ -1062,10 +1123,26 @@ public sealed unsafe class UpstreamIdleTests
                         {
                             call.WaitEnd();
                         }
+
+                        if (what == 2)
+                        {
+                            Thread.SpinWait(random.Next(400));
+                            origin.BreakBehind(target);                             // (its own, or that of whoever asked for the same a moment later)
+                        }
                     }
                 }, TaskCreationOptions.LongRunning))];
                 Assert.True(Task.WaitAll(tasks, 60_000), "the storm never ended");
+                if (round == 1)
+                {
+                    origin.BreakAll();
+                }
+
                 origin.Settle();
+                if (origin.Open == 0)
+                {
+                    Assert.Equal((0, 200), engine.Message(up, new PinMessage { Flags = 0, Target = "/10" }).Finish().Outcome);      // (it broke every connection there was, as one of a hundred storms does by itself: one to say something of)
+                }
+
                 Pause.AtLeast(100);
                 int before = origin.Connections, open = origin.Open;
                 Assert.True(open > 0, "no connection is left to say anything of");

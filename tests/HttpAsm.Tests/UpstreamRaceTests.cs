@@ -843,12 +843,11 @@ public sealed unsafe partial class UpstreamRaceTests
                 Race(udp.Port, upstream =>
                 {
                     using var engine = new H2Engine();
-                    var clock = Stopwatch.StartNew();
+                    var clock = Stopwatch.StartNew();                       // (from before TCP's failure: QUIC's 100 ms begin as the client hears of it, and this thread may be told later than that)
                     H2Call[] calls = [.. Enumerable.Range(0, 3).Select(i => engine.Send(upstream, "GET", $"/{i}"))];
                     if (side is RawH2Origin origin)
                     {
                         Until(() => origin.Protocols.Count == 1, "TCP's handshake");
-                        clock.Restart();
                     }
 
                     Volatile.Write(ref deaf, false);

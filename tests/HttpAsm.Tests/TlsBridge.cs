@@ -188,6 +188,17 @@ internal sealed class TlsBridge : IDisposable
         }
         finally
         {
+            // Whatever ended it, nothing comes through the pair any more, so the peer's reads end. Whoever closes the pair (Dispose) comes behind those reads in many a test: where the accepted socket was disposed under the turn, a peer that waited in one
+            // stayed for the rest of the run, with its thread and both ends (five in one run of the suite, 2026-12-28).
+            try
+            {
+                outer.Shutdown(SocketShutdown.Send);
+            }
+            catch (Exception e) when (e is SocketException or ObjectDisposedException)
+            {
+                // the peer's end is gone already, or Dispose was faster
+            }
+
             // Actions asked for after the end are answered, so no test waits its 10 s for a bridge that stopped.
             while (commands.TryDequeue(out (Action<EngineTlsPeer> Act, ManualResetEventSlim Done) command))
             {
