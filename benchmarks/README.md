@@ -14,6 +14,8 @@ kept.
   request, and answers from other threads, one commit's library beside another's.
 - **The ASP.NET Core server, [`aspnetcore/`](aspnetcore/README.md),** against Kestrel, and
   the `HttpClient` handler, [`httpclient/`](httpclient/README.md), against .NET's.
+- **In a virtual machine, `host-load.sh`** tells the last two groups how busy others keep the host, which no counter of the guest
+  shows ([what that costs](server/README.md)).
 
 ## The framework: `bench.sh`
 

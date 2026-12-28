@@ -15,6 +15,9 @@ and never cheaper (the processor's other thread takes its share, memory answers 
 beside it, and the two should say the same. A turn also waits until the rest of the machine keeps fewer than --quiet processors busy, --patience seconds altogether at the most: after that it runs in whatever
 noise there is, and the last line says how much there was.
 
+In a virtual machine that is the guest's own word, and its host may be busy all the same. With QUIET_ASK in the environment, a command that prints how many processors others keep busy on the host, at the most
+over the last seconds (../host-load.sh), a turn also waits until they are fewer than QUIET_HOST (3), and one that they walked into is made again, out of the same patience. Nothing printed counts as busy.
+
 --taker says that another thread than the worker gives the answers (ringserve): both threads are counted, the taker on the fourth processor after its worker's.
 Needs Linux, h2load, perf with the right to count the kernel's cycles (sudo is used unless this runs as root) and openssl for the scenarios over TLS.
 Exit status: 0; 1 when a server or h2load did not do its work, with what it said.
@@ -88,34 +91,73 @@ class Quiet:
     One object serves a whole run: its patience is spent across all turns, so a machine that never gets quiet delays a run by that much once, and not at every turn.
     """
 
-    def __init__(self, bound, patience):
+    def __init__(self, bound, patience, ask="", host_bound=3.0):
         """Nothing was waited for yet.
 
         Args:
             bound: how many busy processors are quiet enough; 0 and less is never reached, so every turn then waits until the patience is used up.
-            patience: how many seconds all the waits together may take.
+            patience: how many seconds all the waits together may take, and the turns that are made again with them.
+            ask: a shell command that prints how many processors of the host others keep busy; empty in a machine that is nobody's guest.
+            host_bound: how many of those are quiet enough.
         """
         self.bound, self.patience, self.seen = bound, patience, []
+        self.ask, self.host_bound, self.told, self.host, self.again = ask, host_bound, None, [], 0
+
+    def host_busy(self):
+        """Whether others keep too many of the host's processors busy. What was said is kept in told, None where nobody knows.
+
+        Returns:
+            True as well when nobody knows, for a noise that goes unseen is what this is for; False without a command.
+        """
+        if not self.ask:
+            return False
+        words = subprocess.run(self.ask, shell=True, capture_output=True, text=True).stdout.split()
+        self.told = float(words[0]) if words else None
+        return self.told is None or self.told >= self.host_bound
 
     def wait(self):
-        """Returns once fewer than bound processors are busy, or at once when the patience is used up; what the last look saw is kept for said()."""
+        """Returns once fewer than bound processors are busy, and few enough of the host's, or at once when the patience is used up; what the last look saw is kept for said()."""
         now = busy()
-        while now >= self.bound and self.patience > 0:
+        while (now >= self.bound or self.host_busy()) and self.patience > 0:
             time.sleep(1)
             self.patience -= 1.05
             now = busy()
         self.seen.append(now)
 
+    def disturbed(self, seconds):
+        """Asked right behind a turn: whether it has to be made again, because the host's others walked into it. Without a command, and once the patience is used up, every turn stands.
+
+        Args:
+            seconds: how long the turn was; it goes off the patience when it is made again.
+
+        Returns:
+            True for a turn whose figures must not be used.
+        """
+        if self.host_busy() and self.patience > 0:
+            self.patience -= seconds
+            self.again += 1
+            return True
+        if self.ask:
+            self.host.append(self.told)
+        return False
+
     def said(self):
         """The report's word on the noise: a run whose turns began beside many busy processors is one to repeat.
 
         Returns:
-            One sentence.
+            One sentence, and one more where the host was asked.
 
         Raises:
             statistics.StatisticsError: when wait() was never called.
         """
-        return f"Processors that others kept busy as a turn began: median {statistics.median(self.seen):.1f}, at the most {max(self.seen):.1f} of {os.cpu_count()}."
+        words = f"Processors that others kept busy as a turn began: median {statistics.median(self.seen):.1f}, at the most {max(self.seen):.1f} of {os.cpu_count()}."
+        if self.ask:
+            known = [told for told in self.host if told is not None]
+            unknown = len(self.host) - len(known)
+            words += " This is a virtual machine; on its host others kept busy, through the turns that stand, "
+            words += f"{statistics.median(known):.1f} at the median and {max(known):.1f} at the most" if known else "nobody knows how many"
+            words += (f" (for {unknown} of them nobody knows)" if known and unknown else "") + f". {self.again} turns were made again."
+        return words
 
 
 def turn(pid, arguments, url, seconds, cpus, work, h3client):
@@ -187,7 +229,7 @@ def main():
     resource.setrlimit(resource.RLIMIT_NOFILE, (most, most))
     names, programs = zip(*(each.split("=", 1) for each in options.servers))
     cpus = [int(cpu) for cpu in options.server_cpus.split(",")]
-    quiet = Quiet(options.quiet, options.patience)
+    quiet = Quiet(options.quiet, options.patience, os.environ.get("QUIET_ASK", ""), float(os.environ.get("QUIET_HOST", 3)))
     one, two = names
     print(f"| scenario | {one}: cycles in user mode | kernel | instructions | system calls | {two}: cycles in user mode | kernel | instructions | system calls | {two} over {one}, cheapest quarter | paired | requests a second, {two} over {one} |")
     print("|---|" + "---:|" * 11, flush=True)
@@ -215,9 +257,13 @@ def main():
                         raise SystemExit(f"{process.args[3]} ended with {process.returncode} at {url}: {open(f'{work}/said').read()[-400:]}")
                 for number in range(options.rounds):
                     for which in ((0, 1) if number % 2 == 0 else (1, 0)):
-                        quiet.wait()
                         process, url = servers[which]
-                        rows[which].append(turn(process.pid, arguments, url, options.turn, options.load_cpus, work, options.h3client))
+                        while True:
+                            quiet.wait()
+                            row = turn(process.pid, arguments, url, options.turn, options.load_cpus, work, options.h3client)
+                            if not quiet.disturbed(options.turn):
+                                break
+                        rows[which].append(row)
             finally:
                 for process, _ in servers:
                     process.terminate()

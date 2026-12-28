@@ -54,6 +54,8 @@ QUIET=4 benchmarks/aspnetcore/aspnetcore.sh              # on a machine that oth
   `HttpAsm.AspNetCore.Kestrel` is worth. One of the two at a time.
 - **`QUIET`** makes every measurement wait for a quiet machine, `PATIENCE` seconds (900) altogether at the most, and the report says how quiet it was. Do not
   publish a run without it from a machine that somebody else may use: one whose load rose to 79 while it ran had a library 1.3 times dearer than itself.
+  In a virtual machine it sees the guest alone, and the host has to be asked too ([why](../server/README.md)): `QUIET_ASK` is a command that says how many processors others keep busy there,
+  as [`../host-load.sh`](../host-load.sh) does. A measurement then waits for a quiet host as well, and one that others walked into is made again.
 - **`SERVER_CPUS`** (0) gives the server more than one processor, and it starts a worker for each.
 
 The report goes to `benchmarks/results/<date>-<hhmm>-aspnetcore.md`. Nothing may build while a

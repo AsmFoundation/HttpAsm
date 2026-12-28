@@ -20,7 +20,12 @@
 # commit for instance; default the folder's name), QUIET (for a machine that others use too: every
 # measurement waits until they keep fewer than so many processors busy, and the report says how
 # quiet it was; not set: nothing waits), PATIENCE (with QUIET: the seconds that all these waits
-# may take together, default 900; after them a measurement starts in whatever noise there is).
+# may take together, default 900; after them a measurement starts in whatever noise there is),
+# QUIET_ASK (with QUIET, in a virtual machine: a command that prints how many processors others keep
+# busy on the host, which the guest cannot see: ../host-load.sh; it should tell the most of the last
+# seconds, as many as a run takes and one more. Nothing printed counts as busy. A measurement then waits
+# for both, and one that the host's others walked into is made again, within PATIENCE), QUIET_HOST (how
+# many of the host's processors they may keep busy, default 3: ../server/README.md has what that costs).
 #
 # The measurements, every round, interleaved:
 #   httpasm           samples/Hello, one worker: HttpAsm's network side (and the kernel's) for a
@@ -151,8 +156,19 @@ done
 # What each answers, for the report: the header lines that differ between servers.
 answers="$(for entry in "${servers[@]}"; do IFS=: read -r name h1 _ _ <<<"$entry"; echo "  - $name: $(curl -s -i "http://127.0.0.1:$h1/" | tr -d '\r' | grep -i -E '^(content-type|content-length|transfer-encoding|server):' | tr '\n' ' ')"; done)"
 
+# host_busy: whether others keep QUIET_HOST of the host's processors busy, or nobody knows. Without a
+# QUIET_ASK never. What it was told goes to $work/told, a - for nothing.
+host_busy() {
+  [ -n "${QUIET_ASK:-}" ] || return 1
+  local said
+  said="$(eval "$QUIET_ASK" 2>/dev/null)"
+  echo "${said:--}" >"$work/told"
+  [ -z "$said" ] || awk -v x="$said" -v q="${QUIET_HOST:-3}" 'BEGIN { exit !(x >= q) }'
+}
+
 # quiet: with QUIET, returns once the rest of the machine keeps fewer than so many of its processors
-# busy, with a look every second, or once the patience is used up. What the last look saw goes to
+# busy, and the host's others as few as QUIET_HOST has it, with a look every second, or once the patience
+# is used up. What the last look saw goes to
 # $work/busy, for the report. The measurements run in subshells, where a variable's change is lost: what
 # is left of the patience is kept in a file.
 quiet() {
@@ -165,12 +181,27 @@ quiet() {
       { all = 0; for (i = 2; i <= NF; i++) all += $i; idle = $5 + $6 }
       NR == 1 { all1 = all; idle1 = idle }
       END { printf "%.1f", (1 - (idle - idle1) / (all - all1)) * n }')"
-    awk -v x="$now" -v q="$QUIET" 'BEGIN { exit !(x < q) }' && break
+    awk -v x="$now" -v q="$QUIET" 'BEGIN { exit !(x < q) }' && ! host_busy && break
     [ "$left" -gt 0 ] || break
     left=$((left - 1)); sleep 1
   done
   echo "$left" >"$work/patience"
   echo "$now" >>"$work/busy"
+}
+
+# disturbed: asked right behind a measurement: whether the host's others walked into it and there is
+# patience to make it again, which this counts, and takes its seconds off. One that stands has what others
+# did meanwhile written to $work/host.
+disturbed() {
+  local left
+  left="$(cat "$work/patience" 2>/dev/null || echo 0)"
+  if host_busy && [ "$left" -gt 0 ]; then
+    echo "$((left - seconds))" >"$work/patience"
+    echo >>"$work/again"
+    return 0
+  fi
+  [ -z "${QUIET_ASK:-}" ] || cat "$work/told" >>"$work/host"
+  return 1
 }
 
 # cpu_ticks PID: utime + stime of the process (every thread's), in ticks.
@@ -198,10 +229,13 @@ load() {
 # run SCENARIO PORT PATH PID: one measured run; prints "requests/s cpu-µs-per-request".
 run() {
   local before after rps requests
-  quiet
-  before="$(cpu_ticks "$4")"
-  read -r rps requests < <(load "$1" "$2" "$3" "$seconds")
-  after="$(cpu_ticks "$4")"
+  while :; do
+    quiet
+    before="$(cpu_ticks "$4")"
+    read -r rps requests < <(load "$1" "$2" "$3" "$seconds")
+    after="$(cpu_ticks "$4")"
+    disturbed || break
+  done
   awk -v r="$rps" -v n="$requests" -v d="$((after - before))" -v t="$tick" \
     'BEGIN { printf "%.0f %.3f\n", r, (n > 0 ? d / t * 1e6 / n : 0) }'
 }
@@ -209,8 +243,11 @@ run() {
 # alone APP PATH: the app driven in-process on the server CPUs; prints "requests/s cpu-µs-per-request".
 alone() {
   local line requests cpu
-  quiet
-  line="$(taskset -c "$server_cpus" "$dotnet" "$app" alone "$1" "$2" "$seconds")"
+  while :; do
+    quiet
+    line="$(taskset -c "$server_cpus" "$dotnet" "$app" alone "$1" "$2" "$seconds")"
+    disturbed || break
+  done
   requests="$(echo "$line" | awk '{print $1}')"
   cpu="$(echo "$line" | awk '{print $2}')"
   echo "$line" | cut -d' ' -f3- >"$work/alone-$1${2//\//_}.sample"
@@ -277,6 +314,10 @@ ratio_median() {
   if [ -n "${QUIET:-}" ]; then
     echo "- The machine is shared: each measurement waited until others kept fewer than $QUIET processors busy (${PATIENCE:-900} s altogether at the most). As they began, others kept busy: $(
       sort -g "$work/busy" | awk '{ v[NR] = $1 } END { printf "median %.1f, at the most %.1f", v[int((NR + 1) / 2)], v[NR] }') of $(nproc --all)"
+  fi
+  if [ -n "${QUIET_ASK:-}" ]; then
+    echo "- It is a virtual machine, and its host was asked too: a measurement in which others kept ${QUIET_HOST:-3} of the host's processors busy was made again ($(cat "$work/again" 2>/dev/null | wc -l) were). Through those that stand they kept busy: $(
+      sort -g "$work/host" | awk '$1 == "-" { unknown++; next } { v[++n] = $1 } END { printf "median %.1f, at the most %.1f", v[int((n + 1) / 2)], v[n]; if (unknown) printf ", and for %d of them nobody knows", unknown }')"
   fi
   echo "- $rounds rounds of ${seconds} s per measurement, interleaved; medians, the CPU range over the rounds, and paired ratios (round by round); DOTNET_TC_CallCountingDelayMs=0 and a warm-up"
   echo "- What each server answers to GET /:"
