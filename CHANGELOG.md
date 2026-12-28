@@ -41,6 +41,10 @@ the collection by index now. Compiled ahead of time it had worked.
 How large a thread's stack is by itself the C library decides, and musl gives it 128 KiB where glibc has 8 MiB. The library needs no more than 62 KiB, but its workers call the program: in the `Inlined` model an ASP.NET Core application runs there until its first `await`, and one that went deep ended the process. A worker has 1.5 MiB
 at least now, and more where the default is more.
 
+### Fixed: on Windows and macOS an ASP.NET Core application heard of a missing library (2026-12-28)
+
+`HttpAsm.AspNetCore.Kestrel` runs on Linux x64, and its page promises a `PlatformNotSupportedException` anywhere else. The start threw a `DllNotFoundException`: in one method with the check stood a native call that .NET binds as it compiles that method. It names the platform now, and what to do there. An application builds on both systems, and is published for Linux from them.
+
 ### Changed: built with AsmFoundation.Sdk 0.5.0 (2026-12-28)
 
 It was 0.3.0, whose packages the AsmSdk projects of today refuse (`ASM0109`). No octet of the library's code or data changed with it. A program that references the project finds the library beside itself now, without `LD_LIBRARY_PATH`.

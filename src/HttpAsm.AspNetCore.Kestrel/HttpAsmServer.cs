@@ -71,7 +71,7 @@ public class HttpAsmServer : IServer
     /// <exception cref="NotSupportedException">An endpoint or setting P0 cannot serve yet (the message names it).</exception>
     /// <exception cref="IOException">The native server could not be made or bound (the errno's text: an address in use, ...).</exception>
     /// <exception cref="InvalidOperationException">The server was started already.</exception>
-    public unsafe Task StartAsync<TContext>(IHttpApplication<TContext> application, CancellationToken cancellationToken)
+    public Task StartAsync<TContext>(IHttpApplication<TContext> application, CancellationToken cancellationToken)
         where TContext : notnull
     {
         ArgumentNullException.ThrowIfNull(application);
@@ -81,6 +81,24 @@ public class HttpAsmServer : IServer
             throw new PlatformNotSupportedException(
                 $"HttpAsm.AspNetCore.Kestrel runs on Linux x64 only; this process is {RuntimeInformation.OSDescription} {RuntimeInformation.ProcessArchitecture}. " +
                 "Run the app on Linux x64 (WSL, a container), or serve it with Kestrel here (UseKestrel).");
+        return Start(application);
+    }
+
+    /// <summary>The start itself, on a platform that the library is for.</summary>
+    /// <typeparam name="TContext">Hosting's per-request context type.</typeparam>
+    /// <param name="application">The app, wrapped by hosting.</param>
+    /// <returns>A completed task once the workers listen.</returns>
+    /// <exception cref="NotSupportedException">As <see cref="StartAsync{TContext}"/>'s.</exception>
+    /// <exception cref="BadImageFormatException">As <see cref="StartAsync{TContext}"/>'s.</exception>
+    /// <exception cref="IOException">As <see cref="StartAsync{TContext}"/>'s.</exception>
+    /// <remarks>Apart from the check of the platform, and never inlined into it: .NET binds a native call without a GC transition
+    /// (<see cref="Native.ServerPort"/>) while it compiles the method that makes it. In one method with the check the library was looked for before
+    /// the check could run, and an application started on Windows heard of a missing DLL instead of where it runs
+    /// (tests/packages/elsewhere.sh).</remarks>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private unsafe Task Start<TContext>(IHttpApplication<TContext> application)
+        where TContext : notnull
+    {
         Native.CheckAbi();
         IPEndPoint endpoint = ResolveEndpoint();
         if (_options.MaxRequestBodySize <= 0)
