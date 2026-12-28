@@ -214,6 +214,8 @@ struc httpasm_response
 endstruc
 
 HTTPASM_RESPONSE_LENGTH         equ 0x0001  ; in: content_length is the body's length
+; httpasm_exchange_respond's length for the answer to a HEAD when nobody knows how long GET's would be: none is sent.
+HTTPASM_LENGTH_UNKNOWN          equ -1
 HTTPASM_RESPONSE_CLOSE          equ 0x0002  ; in/out: the connection closes after this response
 HTTPASM_RESPONSE_CHUNKED        equ 0x0004  ; out: send the body chunked
 HTTPASM_RESPONSE_NO_BODY        equ 0x0008  ; out: this response has no body at all

@@ -1,3 +1,4 @@
+using System.Net;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
@@ -73,6 +74,36 @@ internal unsafe struct HttpAsmRequest
     public uint Reserved1;
     /// <summary>Zero.</summary>
     public ulong Reserved2;
+}
+
+/// <summary>
+/// A socket address as libhttpasm.so has it everywhere (httpasm.h's httpasm_address, 24 octets): here the client's end of a request's
+/// connection. All zero is no address.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct HttpAsmAddress
+{
+    /// <summary>2 (AF_INET) or 10 (AF_INET6), as Linux numbers them; 0: no address.</summary>
+    public ushort Family;
+    /// <summary>The port, in host byte order.</summary>
+    public ushort Port;
+    /// <summary>The interface of a link-local IPv6 address; 0 for any other.</summary>
+    public uint ScopeId;
+    /// <summary>The address in network byte order; an IPv4 one's are the first four octets.</summary>
+    public fixed byte Address[16];
+
+    /// <summary>The address as .NET has it, a new object each time.</summary>
+    /// <returns>The address; null where there is none.</returns>
+    internal readonly IPAddress? ToIPAddress()
+    {
+        fixed (byte* octets = Address)
+            return Family switch
+            {
+                2 => new IPAddress(new ReadOnlySpan<byte>(octets, 4)),
+                10 => new IPAddress(new ReadOnlySpan<byte>(octets, 16), ScopeId),
+                _ => null,
+            };
+    }
 }
 
 /// <summary>What one HTTP/1.1 head may take (httpasm_h1_limits, 16 octets); a zero takes its default.</summary>
@@ -172,7 +203,7 @@ internal static unsafe partial class Native
     internal const uint AbiVersion = 0;
 
     /// <summary>httpasm_struct_size's ids of the structures mirrored above.</summary>
-    internal const uint StructField = 1, StructRequest = 2, StructServerOptions = 7;
+    internal const uint StructField = 1, StructRequest = 2, StructServerOptions = 7, StructAddress = 87;
 
     /// <summary>(M4 step 6a) HTTPASM_SERVER_IPV4: listen on <see cref="NativeServerOptions.Address4"/> alone (without
     /// it, an all-zero address with no IPv6 address listens on both families).</summary>
@@ -181,6 +212,9 @@ internal static unsafe partial class Native
     /// <summary>HTTPASM_REQUEST_* flags the server reads.</summary>
     internal const uint RequestKeepAlive = 0x0001, RequestContentLength = 0x0002, RequestChunked = 0x0004,
                         RequestEarlyData = 0x0100;
+
+    /// <summary>HTTPASM_LENGTH_UNKNOWN: the length of an answer to HEAD whose app did not say how long GET's would be.</summary>
+    internal static readonly nuint LengthUnknown = nuint.MaxValue;
 
     /// <summary>HTTPASM_FIELD_HOST (httpasm_fields.h).</summary>
     internal const ushort FieldHost = 29;
@@ -320,6 +354,17 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_exchange_refuse")]
     internal static partial int ExchangeRefuse(nint exchange, ushort status, uint retryAfter);
 
+    /// <summary>
+    /// Who the exchange's connection came from, as the kernel said it when the worker accepted it: 24 octets copied, so it is asked
+    /// for with every request. The same for each request of a connection. Footgun: behind a proxy this is the proxy.
+    /// </summary>
+    /// <param name="exchange">The exchange.</param>
+    /// <param name="peer">Receives the address.</param>
+    /// <returns>0; -EOPNOTSUPP over QUIC, whose clients the library does not name yet (nothing is written then).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_exchange_peer")]
+    [SuppressGCTransition]
+    internal static partial int ExchangePeer(nint exchange, HttpAsmAddress* peer);
+
     /// <summary>The TLS state of the exchange's connection, or null on a cleartext one.</summary>
     /// <param name="exchange">The exchange.</param>
     /// <returns>The connection's TLS state.</returns>
@@ -341,6 +386,7 @@ internal static unsafe partial class Native
         Check(StructField, sizeof(HttpAsmField), nameof(HttpAsmField));
         Check(StructRequest, sizeof(HttpAsmRequest), nameof(HttpAsmRequest));
         Check(StructServerOptions, sizeof(NativeServerOptions), nameof(NativeServerOptions));
+        Check(StructAddress, sizeof(HttpAsmAddress), nameof(HttpAsmAddress));
 
         // One structure: the library's size against this mirror's.
         static void Check(uint id, int managed, string name)

@@ -560,6 +560,13 @@ const httpasm_field *httpasm_exchange_trailers(const httpasm_exchange *exchange,
 int httpasm_exchange_defer(httpasm_exchange *exchange);
 ```
 
+```c
+/* httpasm_exchange_respond's length for the answer to a HEAD when nobody knows how long GET's would be:
+ * the answer says nothing of it. Not 0: a Content-Length that is not what GET would send must not be sent
+ * (RFC 9110 8.6), and a client that asks for a file's size with HEAD believes it. */
+#define HTTPASM_LENGTH_UNKNOWN ((size_t)-1)
+```
+
 <a id="httpasm_exchange_respond"></a>
 
 ### `httpasm_exchange_respond`
@@ -568,7 +575,8 @@ int httpasm_exchange_defer(httpasm_exchange *exchange);
 /* Answers the exchange: status, the caller's fields (the library adds Date, Content-Length or
  * chunked, Connection), and the body (left out for HEAD, 1xx, 204, 304 - and then never read, so
  * body may be NULL; for HEAD, length is still the Content-Length sent: what GET would send, as a
- * proxy relays an upstream's HEAD answer). In the handler, or
+ * proxy relays an upstream's HEAD answer, or HTTPASM_LENGTH_UNKNOWN; any other method's answer with
+ * that one is refused, CONTENT_LENGTH's code). In the handler, or
  * after httpasm_exchange_defer from any thread; once. The fields and body are copied before it
  * returns. 0; -(HTTPASM_ERROR_RULE + the rule's HTTPASM_ERROR_*) when the status or a field is
  * refused (nothing sent: answer again); -EINVAL when already answered; -ENOMEM - apart since M3

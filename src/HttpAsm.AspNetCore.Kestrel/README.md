@@ -28,9 +28,12 @@ It is for trying out, behind a proxy or inside a network, and not for an applica
 | HTTPS | HTTP/1.1, and HTTP/2 with prior knowledge, in the clear | HTTPS |
 | Endpoints | one, over IPv4 | several, and IPv6; Unix sockets later |
 | Bodies | whole: a request's is read before the application runs (1 MiB at most, `MaxRequestBodySize`), an answer's is sent once the application is done | streaming both ways |
+| What an application asks for | no trailers, which gRPC services need, no WebSockets, and `RequestAborted` never fires | each of them |
 | Kestrel's settings | the few of `HttpAsmServerOptions`; the configuration's `Kestrel` section is not read | the rest |
 
-What it cannot serve it refuses at start, with a message that says what is missing.
+An endpoint that it cannot serve it refuses at start, with a message that says what is missing.
+[What an application finds different from Kestrel](https://asmfoundation.github.io/HttpAsm/guide/aspnetcore.html#what-an-app-finds) is
+listed; the tests run the same applications on both servers.
 
 ## What it costs
 

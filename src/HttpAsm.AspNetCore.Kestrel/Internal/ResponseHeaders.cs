@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Primitives;
@@ -14,6 +15,8 @@ namespace HttpAsm.AspNetCore.Kestrel.Internal;
 /// OrdinalIgnoreCase and keep the spelling that came first, setting no values removes a name, and an empty value is a value,
 /// whose field is sent. Everything else, a change once the answer has started, and an answer with more than <see
 /// cref="Most"/> names are the framework's dictionary's, which takes the list over on the first such call.</para>
+/// <para>What nobody could send is refused where the app sets it, as on Kestrel and in its words (<see cref="ThrowIfUnsendable"/>).
+/// The framework's dictionary takes everything.</para>
 /// <para>There is one for each <see cref="RequestContext{TContext}"/>, used again for its next request, as on Kestrel.</para>
 /// </remarks>
 internal sealed class ResponseHeaders : IHeaderDictionary
@@ -21,6 +24,12 @@ internal sealed class ResponseHeaders : IHeaderDictionary
     /// <summary>The most names that the list takes. Beyond it a search by hash is the cheaper one, and an app that sets a
     /// name for each of a thousand rows must not wait for a million comparisons.</summary>
     internal const int Most = 16;
+
+    /// <summary>What a field's name is made of: a token's characters (RFC 9110 5.6.2).</summary>
+    private static readonly SearchValues<char> s_ofNames = SearchValues.Create("!#$%&'*+-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ^_`abcdefghijklmnopqrstuvwxyz|~");
+
+    /// <summary>What a value may have in it: all of ASCII that is printed, the space and the tab.</summary>
+    private static readonly SearchValues<char> s_ofValues = SearchValues.Create("\t !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~");
 
     /// <summary>The names, <see cref="_count"/> of them, in the order in which they were set.</summary>
     private string[] _names = new string[Most];
@@ -124,10 +133,45 @@ internal sealed class ResponseHeaders : IHeaderDictionary
         return _all = new HeaderDictionary(store) { IsReadOnly = _isReadOnly };
     }
 
+    /// <summary>
+    /// Refuses a field that nobody could send, in Kestrel's words. Here, where the app sets it and an exception names the line: the library
+    /// refuses such a field too, but with the whole answer, and its client got a 500 while the log said a number. And letters that
+    /// Latin-1 does not have were sent as question marks. (Both until 2026-12-28.)
+    /// </summary>
+    /// <param name="key">The name.</param>
+    /// <param name="values">The values under it. (A null among them is none, and left out where the answer is written.)</param>
+    /// <exception cref="ArgumentNullException"><paramref name="key"/> is null.</exception>
+    /// <exception cref="InvalidOperationException">The name is empty or no token; a value has a control character, which could end the field's
+    /// line and begin another, or anything beyond ASCII; or it is a Content-Length that is no number.</exception>
+    private static void ThrowIfUnsendable(string key, StringValues values)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        if (key.Length == 0)
+            throw new InvalidOperationException("Header name cannot be a null or empty string.");
+        ThrowIfOther(key, s_ofNames);
+        for (int i = 0; i < values.Count; i++)
+            ThrowIfOther(values[i], s_ofValues);
+        if (key.Length == HeaderNames.ContentLength.Length && key.Equals(HeaderNames.ContentLength, StringComparison.OrdinalIgnoreCase)
+            && !(values.Count == 1 && HeaderUtilities.TryParseNonNegativeInt64(values[0], out _)))
+            throw new InvalidOperationException($"Invalid Content-Length: \"{values}\". Value must be a positive integral number.");
+    }
+
+    /// <summary>Refuses text with a character that has no place in it.</summary>
+    /// <param name="text">The text; null has none.</param>
+    /// <param name="allowed">The characters that have one.</param>
+    /// <exception cref="InvalidOperationException">There is another, which the message names by its number.</exception>
+    private static void ThrowIfOther(string? text, SearchValues<char> allowed)
+    {
+        int at = text.AsSpan().IndexOfAnyExcept(allowed);
+        if (at >= 0)
+            throw new InvalidOperationException($"Invalid non-ASCII or control character in header: 0x{(int)text![at]:X4}");
+    }
+
     /// <summary>The values under a name; none for one that was not set. Setting no values removes the name.</summary>
     /// <param name="key">The name.</param>
     /// <exception cref="ArgumentNullException"><paramref name="key"/> is null.</exception>
-    /// <exception cref="InvalidOperationException">Set once the answer has started.</exception>
+    /// <exception cref="InvalidOperationException">Set once the answer has started, or to something that nobody could send (<see
+    /// cref="ThrowIfUnsendable"/>).</exception>
     public StringValues this[string key]
     {
         get
@@ -139,9 +183,13 @@ internal sealed class ResponseHeaders : IHeaderDictionary
         }
         set
         {
-            if (_all is not null || _isReadOnly)
+            if (_isReadOnly)
+                TakenOver()[key] = value;       // (which throws, for the answer has started)
+            if (value.Count != 0)
+                ThrowIfUnsendable(key, value);
+            if (_all is not null)
             {
-                TakenOver()[key] = value;       // (which throws, once the answer has started)
+                _all[key] = value;
                 return;
             }
             int at = IndexOf(key);
@@ -176,7 +224,7 @@ internal sealed class ResponseHeaders : IHeaderDictionary
     /// <summary>The same through the dictionary's interface, which has a name that is not there throw.</summary>
     /// <param name="key">The name.</param>
     /// <exception cref="KeyNotFoundException">It was not set.</exception>
-    /// <exception cref="InvalidOperationException">Set once the answer has started.</exception>
+    /// <exception cref="InvalidOperationException">Set once the answer has started, or to something that nobody could send.</exception>
     StringValues IDictionary<string, StringValues>.this[string key]
     {
         get => ((IDictionary<string, StringValues>)TakenOver())[key];
@@ -233,10 +281,25 @@ internal sealed class ResponseHeaders : IHeaderDictionary
     public ICollection<string> Keys => TakenOver().Keys;
     /// <inheritdoc/>
     public ICollection<StringValues> Values => TakenOver().Values;
-    /// <inheritdoc/>
-    public void Add(string key, StringValues value) => TakenOver().Add(key, value);
-    /// <inheritdoc/>
-    public void Add(KeyValuePair<string, StringValues> item) => TakenOver().Add(item);
+    /// <summary>Sets a name that was not set.</summary>
+    /// <param name="key">The name.</param>
+    /// <param name="value">The values.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="key"/> is null.</exception>
+    /// <exception cref="ArgumentException">It was set.</exception>
+    /// <exception cref="InvalidOperationException">The answer has started, or nobody could send this (<see cref="ThrowIfUnsendable"/>).</exception>
+    public void Add(string key, StringValues value)
+    {
+        if (!_isReadOnly)
+            ThrowIfUnsendable(key, value);
+        TakenOver().Add(key, value);
+    }
+
+    /// <summary>The same with the pair.</summary>
+    /// <param name="item">The name and its values.</param>
+    /// <exception cref="ArgumentNullException">The name is null.</exception>
+    /// <exception cref="ArgumentException">It was set.</exception>
+    /// <exception cref="InvalidOperationException">The answer has started, or nobody could send this.</exception>
+    public void Add(KeyValuePair<string, StringValues> item) => Add(item.Key, item.Value);
     /// <inheritdoc/>
     public void Clear() => TakenOver().Clear();
     /// <inheritdoc/>

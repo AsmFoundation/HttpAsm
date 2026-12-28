@@ -645,7 +645,8 @@ public sealed class AspNetCoreServerTests
 
     /// <summary>
     /// The fields the library writes itself (Content-Length, Date, Connection) come out once, whatever
-    /// the app set: an app's copy is dropped, not sent beside the library's.
+    /// the app set: an app's length and connection are dropped, not sent beside the library's, and its Date is sent
+    /// in place of the library's, as on Kestrel. (Until 2026-12-28 that was dropped as well.)
     /// </summary>
     /// <returns>The test.</returns>
     [Fact]
@@ -662,8 +663,9 @@ public sealed class AspNetCoreServerTests
         using var connection = new RawConnection(host.Port);
         connection.Send("GET / HTTP/1.1\r\nHost: test\r\n\r\n");
         RawResponse response = connection.ReadResponse();
-        Assert.Equal("4", response.Field("Content-Length"));
-        Assert.NotEqual("Thu, 01 Jan 1970 00:00:00 GMT", response.Field("Date"));
+        Assert.Equal("4", response.Field("Content-Length"));    // (Field takes one line alone)
+        Assert.Equal("Thu, 01 Jan 1970 00:00:00 GMT", response.Field("Date"));
+        Assert.Null(response.Field("Connection"));
         Assert.Equal("body", response.Text);
     }
 

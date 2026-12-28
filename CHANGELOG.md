@@ -49,6 +49,44 @@ at least now, and more where the default is more.
 
 It was 0.3.0, whose packages the AsmSdk projects of today refuse (`ASM0109`). No octet of the library's code or data changed with it. A program that references the project finds the library beside itself now, without `LD_LIBRARY_PATH`.
 
+### Security: an ASP.NET Core app believed whoever called itself another (2026-12-28)
+
+`HttpAsm.AspNetCore.Kestrel` did not tell its app who a client is: `HttpContext.Connection.RemoteIpAddress` was null. ASP.NET Core takes a client without an address for one of a server without a network, a test's, and does not ask then whether it is a proxy that the app knows. So `UseForwardedHeaders` believed the `X-Forwarded-For`,
+`X-Forwarded-Proto` and `X-Forwarded-Host` of every client that could reach the server itself: each could pass for any address, for HTTPS and for any host. Where only the app's own proxy reaches the server, nobody else could. A check that takes a client without an address for a local one said yes to all, and a limit by address was one for all.
+It was so since the server's first phase (2026-12-05).
+
+An app is told both ends of the connection now, addresses and ports, and an id: before its answer, behind it, and with what it put in their place for as long as its request lasts, as on Kestrel. [ASP.NET Core](docs/guide/aspnetcore.md) has the two things that differ.
+
+### Security: what an ASP.NET Core app wrote could show the process's memory, or end it (2026-12-28)
+
+An app on `HttpAsm.AspNetCore.Kestrel` that counted more octets than its `BodyWriter` had given it (`Advance`) sent what lay behind that memory, a mebibyte of the process's own in the test. An `OnStarting` callback that wrote to the answer ran itself again until the stack ended, and the process with it. And what a
+task that nobody awaited wrote behind its answer stood at the front of the next request's, which may be any client's. It was so since the server's first phase (2026-12-05).
+
+`Advance` refuses what was not given, as on Kestrel. A callback runs once, and what it writes comes before what the app writes. Behind its answer an app's stream and writer refuse everything, and memory that it asked for and never counted is not used for another answer.
+
+### Fixed: an ASP.NET Core app's answer is a whole one or an error (2026-12-28)
+
+Its client could not tell when it was neither. Where an app failed after its first write, where its task was cancelled, or where it wrote less than it had announced, what there was left as a whole answer, with a length that fitted; for a cancelled app that was a 200 with nothing. The client gets a 500 in its place now. Nothing of the answer
+has left before the app is done, so that is possible also where the app had begun to write; Kestrel, which sends as the app writes, cuts the connection there.
+
+And these are as on Kestrel now:
+
+- **An answer to HEAD** says how long GET's would be, if the app announces or writes it, and nothing of it otherwise. It had said 0, for static files as well.
+- **What comes too late or is too much is refused at the call:** more than was announced, content where the status has none, anything behind `CompleteAsync`.
+- **A `BadHttpRequestException`** answers with the status that it has, 413 say, and not with 500.
+- **A header that nobody could send** is refused where the app sets it: with the end of a line in it, or a letter beyond ASCII, which had been sent as a question mark. Spaces around a value are left out. They had made a 500 of the answer, as a `Proxy-Connection` had, and an `Upgrade` over HTTP/2.
+- **The app's own `Date`** is sent.
+- **A callback that another one registers** runs too, `OnStarting`'s and `OnCompleted`'s.
+- **A status below 200** is a 500, as one beyond 599 was: behind it a client had waited for the answer itself.
+
+[ASP.NET Core](docs/guide/aspnetcore.md) lists what an app still finds different.
+
+### Fixed: how long the answer to a HEAD says that GET's is (2026-12-28)
+
+- **A reverse proxy** passed on a length of 0 where its upstream's answer had none, as one has whose GET would come in chunks. Nothing is said of it now.
+- **`HTTPASM_LENGTH_UNKNOWN`** is new for this: `httpasm_exchange_respond` takes it as the length of the answer to a HEAD, and to no other method, and writes no Content-Length then.
+- **Over HTTP/3 a HEAD could end the server's process.** An answer without a content - a HEAD's, a 204, a 304 - may come with a length and no octets (`httpasm.h`), and where another thread gave it, those octets were copied all the same. It was so since the server has HTTP/3 (2026-12-08); the reverse proxy does not speak HTTP/3 yet.
+
 ### Security: what an ASP.NET Core application read behind its answer could be another request's (2026-12-28)
 
 In `HttpAsm.AspNetCore.Kestrel` a request's content and its headers lie in memory of the worker's, which is another request's once the answer has left. An application that read on behind its answer read what lay there then: after `EnableBuffering`, which took a stream that could seek for one that needs no copy; from a

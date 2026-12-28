@@ -66,6 +66,10 @@ its own fields and the body, all copied before `respond` returns. A status or fi
 with nothing sent, so the caller may answer again. **A 2xx to CONNECT is refused:** the server does not carry
 tunnels; answer CONNECT with 501 or 405.
 
+**An answer to HEAD** sends no body, so `body` may be NULL, but its `length` is sent: give the one that GET's answer would have, or
+`HTTPASM_LENGTH_UNKNOWN`, and nothing is said of it. **Footgun:** 0 is a length too, and tells a client that asks for a file's size that the file is
+empty. A 204 and a 304 send neither body nor length.
+
 ## Rings
 
 With `ring_slots` set instead of a handler, the workers never call the program: each defers its requests and

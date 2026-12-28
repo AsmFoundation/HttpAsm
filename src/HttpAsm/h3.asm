@@ -1737,8 +1737,10 @@ h3_answer:
     jne     .length
     mov     dword [rsp + A_NOBODY], 1
 .length:
-    ; content-length: the body's decimal digits.
+    ; content-length: the body's decimal digits, or nothing where a HEAD's GET is not known.
     mov     rax, [rsp + A_LENGTH]
+    cmp     rax, HTTPASM_LENGTH_UNKNOWN
+    je      .caller_fields
     lea     rdi, [rsp + A_DIGITS + 24]
     mov     ecx, 10
 .digit:
@@ -2062,7 +2064,8 @@ PO_FIELDS   equ 16
 PO_COUNT    equ 24
 PO_BODY     equ 32
 PO_LENGTH   equ 40
-PO_FRAME    equ 48      ; one push and 48: rsp aligned for the calls
+PO_COPIED   equ 48      ; how much of the body is copied: all of it, or nothing where it is not sent
+PO_FRAME    equ 64      ; one push and 64: rsp aligned for the calls
 
 global ha_h3_post:function hidden (ha_h3_post.end - ha_h3_post)
 align 16
@@ -2094,10 +2097,23 @@ ha_h3_post:
     neg     eax
     jmp     .out
 .checked:
-    ; One block: the completion, the records, their strings, the body.
+    ; A HEAD's answer, a 204 and a 304 send no body, and it may be NULL, or shorter than its length (httpasm.h; exchange.asm's
+    ; RESPOND_BODY for the other versions). Until 2026-12-28 it was copied here all the same: a HEAD answered with GET's
+    ; length and no octets, from another thread or a ring, ended the process.
+    mov     rax, [rsp + PO_EXCHANGE]
+    mov     rax, [rax + exchange.request]
+    mov     rdi, [rsp + PO_LENGTH]
+    xor     ecx, ecx
+    cmp     word [rax + httpasm_request.method_id], HTTPASM_METHOD_HEAD
+    cmove   rdi, rcx
+    cmp     dword [rsp + PO_STATUS], 204
+    cmove   rdi, rcx
+    cmp     dword [rsp + PO_STATUS], 304
+    cmove   rdi, rcx
+    mov     [rsp + PO_COPIED], rdi
+    ; One block: the completion, the records, their strings, the body (when it is sent).
     mov     eax, [rsp + PO_COUNT]
     shl     rax, 5
-    mov     rdi, [rsp + PO_LENGTH]
     lea     rdi, [rax + rdi + completion_size]
     mov     ecx, [rsp + PO_COUNT]
     mov     rdx, [rsp + PO_FIELDS]
@@ -2166,7 +2182,8 @@ ha_h3_post:
 .body:
     mov     [rbx + completion.body], r8
     mov     rcx, [rsp + PO_LENGTH]
-    mov     [rbx + completion.body_length], rcx
+    mov     [rbx + completion.body_length], rcx     ; declared: HEAD's content-length too
+    mov     rcx, [rsp + PO_COPIED]
     mov     rdi, r8
     mov     rsi, [rsp + PO_BODY]
     COPY_OCTETS

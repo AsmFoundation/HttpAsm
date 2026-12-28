@@ -1,5 +1,7 @@
 using System.Buffers;
+using System.Diagnostics;
 using System.IO.Pipelines;
+using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text;
 using HttpAsm.AspNetCore.Kestrel.Interop;
@@ -21,8 +23,8 @@ namespace HttpAsm.AspNetCore.Kestrel.Internal;
 /// reuses its context through <see cref="IHostContextContainer{TContext}"/>, as with Kestrel).</typeparam>
 /// <remarks>
 /// <para>Ownership: the request's octets live in the worker's connection memory and stay valid until the exchange is
-/// answered. The request line and the headers are copied before the app runs, for they are asked for behind the answer too
-/// (an OnCompleted callback, hosting's log of the finished request). The body is not: its stream reads the worker's memory,
+/// answered. The request line, the headers and the client's address are copied before the app runs, for they are asked for behind the answer
+/// too (an OnCompleted callback, hosting's log of the finished request). The body is not: its stream reads the worker's memory,
 /// and is closed as the answer leaves. Footgun: an app that keeps HttpContext past its request reads the next request's
 /// state. That is an error on Kestrel too, but there the next request is the same connection's, for its contexts are the
 /// connection's; here it may be anyone's.</para>
@@ -31,7 +33,7 @@ namespace HttpAsm.AspNetCore.Kestrel.Internal;
 /// </remarks>
 internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHttpRequestFeature, IHttpResponseFeature,
     IHttpResponseBodyFeature, IHttpRequestBodyDetectionFeature, IHttpBodyControlFeature, IHttpRequestLifetimeFeature,
-    IEndpointFeature, IRouteValuesFeature, IHostContextContainer<TContext>, IThreadPoolWorkItem
+    IHttpConnectionFeature, IEndpointFeature, IRouteValuesFeature, IHostContextContainer<TContext>, IThreadPoolWorkItem
     where TContext : notnull
 {
     /// <summary>The longest target that is remembered for the next request.</summary>
@@ -56,6 +58,26 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     private byte[] _body = Array.Empty<byte>();
     /// <summary>Octets of <see cref="_body"/> written.</summary>
     private int _bodyLength;
+    /// <summary>How many octets behind those the app was given to write into: the most that it may count as written
+    /// (<see cref="BodyAdvance"/>). More would send what lies behind the buffer in this process' memory.</summary>
+    private int _given;
+    /// <summary>Whether the app has memory of <see cref="_body"/>'s that it has not counted yet. One that ends so may still write
+    /// there, so the buffer is nobody's from then on (<see cref="Reset"/>).</summary>
+    private bool _lent;
+    /// <summary>Whether the client asked with HEAD, whatever the app makes of <see cref="Method"/>: the answer has no content, and
+    /// says how long GET's would be.</summary>
+    private bool _head;
+    /// <summary>Whether the request came over HTTP/2, whatever the app makes of <see cref="Protocol"/>.</summary>
+    private bool _multiplexed;
+    /// <summary>Whether something may be written: from <see cref="Bind"/> until the answer leaves. What an app writes behind that,
+    /// from a task that nobody awaited, would stand at the front of the next request's answer.</summary>
+    private bool _writable;
+    /// <summary>Whether the app said that its answer is whole (<see cref="CompleteAsync"/>): nothing may follow, and what fails
+    /// behind it spoils it no more.</summary>
+    private bool _completed;
+    /// <summary>What an OnStarting callback failed with (null: nothing). The answer is an error then, even where the app went on as if
+    /// nothing had been.</summary>
+    private Exception? _failure;
     /// <summary>The body writer, made once.</summary>
     private readonly BodyWriter _writer;
     /// <summary>The body stream, made once.</summary>
@@ -81,14 +103,22 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     private int _statusCode = 200;
     /// <summary>The answer's reason phrase (null: the status' own).</summary>
     private string? _reasonPhrase;
-    /// <summary>OnStarting callbacks, run last first when the answer starts.</summary>
+    /// <summary>OnStarting callbacks, run last first when the answer starts, each taken off before it runs.</summary>
     private readonly List<(Func<object, Task> Callback, object State)> _onStarting = new();
-    /// <summary>OnCompleted callbacks, run last first after the answer.</summary>
+    /// <summary>OnCompleted callbacks, run last first after the answer, each taken off before it runs.</summary>
     private readonly List<(Func<object, Task> Callback, object State)> _onCompleted = new();
     /// <summary>Bumped on every Set, so DefaultHttpContext's cached lookups notice a change.</summary>
     private int _revision;
     /// <summary>The route values, made once and cleared per request.</summary>
     private RouteValueDictionary? _routeValues;
+    /// <summary>The client's end of the request's connection, as the kernel said it.</summary>
+    private HttpAsmAddress _peer;
+    /// <summary>The client's address: <see cref="_peer"/>'s, once the app has asked for it, or what the app put in its place.</summary>
+    private IPAddress? _remoteIpAddress;
+    /// <summary>Whether the app put one there, null among them: <see cref="_peer"/> is not asked then.</summary>
+    private bool _remoteIsSet;
+    /// <summary>The connection's id, once the app has asked for it or set it.</summary>
+    private string? _connectionId;
     /// <summary>The target that <see cref="_lastPath"/> and <see cref="_lastQuery"/> were made of, as it came. A server is asked
     /// for few targets again and again, so the three strings mostly serve the next request as well.</summary>
     private string _lastTarget = "/";
@@ -104,8 +134,6 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     private readonly Action _completeLater;
     /// <summary>The app's task while it runs asynchronously, and after the answer an OnCompleted callback's.</summary>
     private Task? _pending;
-    /// <summary>The next of <see cref="_onCompleted"/> to run, counted down (-1: none is left).</summary>
-    private int _nextCompleted;
     /// <summary>What the app failed with, for hosting's end of the request, while the OnCompleted callbacks run (null: nothing).</summary>
     private Exception? _error;
 
@@ -119,15 +147,16 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         _stream = new BodyStream(this);
         _finishLater = FinishPending;
         _completeLater = CompletePending;
-        // A new context starts as Reset leaves a returned one: the options' switch, not the default.
+        // A new context starts as Reset leaves a returned one: the options' switch, not the default, and at rest.
         AllowSynchronousIO = dispatcher.Options.AllowSynchronousIO;
+        Rest();
     }
 
     // ---- the request's life ------------------------------------------------------------------
 
     /// <summary>
     /// Points this context at a new exchange, and takes from the worker's memory what may be asked for behind the answer:
-    /// the request line and the headers. Called on the lane's thread, before anything else.
+    /// the request line, the headers and who the client is. Called on the lane's thread, before anything else.
     /// </summary>
     /// <param name="exchange">The exchange the handler was given, or that the ring held.</param>
     /// <param name="lane">The calling thread's lane, which has counted the request in.</param>
@@ -135,6 +164,9 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     {
         _exchange = exchange;
         _lane = lane;
+        HasStarted = false;                     // (at rest it is one that has: Rest)
+        _responseHeaders.IsReadOnly = false;
+        _writable = true;
         HttpAsmRequest* request = Native.ExchangeRequest(exchange);
         ReadRequestLine(request);
         _requestHeaders.Load(request);
@@ -146,6 +178,14 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         // without Content-Length.
         CanHaveBody = (request->Flags & Native.RequestChunked) != 0
             || ((request->Flags & Native.RequestContentLength) != 0 ? request->ContentLength > 0 : length > 0);
+        HttpAsmAddress peer;
+        if (Native.ExchangePeer(exchange, &peer) == 0)
+        {
+            _peer = peer;
+            RemotePort = peer.Port;
+        }
+        LocalIpAddress = _dispatcher.LocalAddress;
+        LocalPort = _dispatcher.LocalPort;
     }
 
     /// <summary>
@@ -224,34 +264,66 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     /// <summary>
     /// Ends the request, on whichever thread the app finished: the answer started (OnStarting), handed
     /// to the worker, the OnCompleted callbacks run, hosting's context disposed, this context returned.
-    /// Never throws: a failure is logged and the client gets a 500 if nothing was answered yet. The last three
-    /// may come later, from another thread: a callback that is not over yet is awaited (<see cref="Complete"/>).
+    /// Never throws. The last three may come later, from another thread: a callback that is not over yet is awaited (<see
+    /// cref="Complete"/>).
     /// </summary>
+    /// <remarks>
+    /// An answer is whole or an error. Whatever fails before the answer is whole is logged, and the client gets a 500 in place of
+    /// what there was of it, also where the app had begun to write: nothing of it has left yet. Kestrel, which sends as the app
+    /// writes, cuts the connection then. Both tell the client, which must never take half an answer for one. (Until 2026-12-28 it
+    /// got the half, with a length that fitted; and an app whose task was cancelled, as one is that let an
+    /// OperationCanceledException go, counted as one that had done its work.)
+    /// </remarks>
     /// <param name="processing">The app's completed task.</param>
     private void Finish(Task processing)
     {
-        Exception? error = processing.IsFaulted ? processing.Exception!.InnerException ?? processing.Exception : null;
-        if (error is not null)
-            _dispatcher.Logger.LogError(error, "An unhandled exception was thrown by the application.");
-        try
-        {
-            if (error is not null && !HasStarted)
-                ClearForError();
-            StartIfNeeded();
-        }
-        catch (Exception e)
-        {
-            // An OnStarting callback failed: what it would have changed is unknown, so the client gets a 500.
-            _dispatcher.Logger.LogError(e, "An OnStarting callback threw.");
-            error ??= e;
-            ClearForError();
-        }
+        Exception? error = processing.IsCompletedSuccessfully ? null : FailureOf(processing);
+        if (error is null && _failure is null && !HasStarted)
+            TryStart();
+        error ??= _failure ?? TooShort();
+        if (error is not null && !IsWhole())
+            ClearForError(error);
+        MarkStarted();
+        _writable = false;
         _dispatcher.Answering();
         Respond();
         _error = error;
-        _nextCompleted = _onCompleted.Count - 1;
         Complete();
     }
+
+    /// <summary>What the app failed with, logged: its exception, or the cancellation that it let go.</summary>
+    /// <param name="processing">Its task: faulted or cancelled.</param>
+    /// <returns>The exception as the app threw it.</returns>
+    private Exception FailureOf(Task processing)
+    {
+        try
+        {
+            processing.GetAwaiter().GetResult();
+        }
+        catch (Exception e)
+        {
+            _dispatcher.Logger.LogError(e, "An unhandled exception was thrown by the application.");
+            return e;
+        }
+        throw new UnreachableException("a task that did not succeed throws");
+    }
+
+    /// <summary>What is wrong with an answer that has fewer octets than the app announced in Content-Length, logged: a file that got shorter
+    /// meanwhile, say. Its client could not tell. Not asked of a HEAD's answer, nor of a 304, which announce another answer's.</summary>
+    /// <returns>The error, or null: nothing is missing, or nothing was announced.</returns>
+    private InvalidOperationException? TooShort()
+    {
+        if (_responseHeaders.ContentLength is not long announced || _bodyLength >= announced || _head || _statusCode == StatusCodes.Status304NotModified)
+            return null;
+        var error = new InvalidOperationException($"Response Content-Length mismatch: too few bytes written ({_bodyLength} of {announced}).");
+        _dispatcher.Logger.LogError(error, "The application announced more than it wrote.");
+        return error;
+    }
+
+    /// <summary>Whether an app that failed had given all of its answer before: it said so (<see cref="CompleteAsync"/>), or wrote
+    /// as much as it had announced. Its client gets that then, as it does on Kestrel.</summary>
+    /// <returns>True when nothing of the answer is missing.</returns>
+    private bool IsWhole() => HasStarted && (_completed || (_responseHeaders.ContentLength is long announced && announced == _bodyLength));
 
     /// <summary>
     /// Runs the OnCompleted callbacks, last registered first, and ends the request behind them. One that is not over when it
@@ -261,9 +333,11 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     /// </summary>
     private void Complete()
     {
-        while (_nextCompleted >= 0)
+        while (_onCompleted.Count != 0)
         {
-            (Func<object, Task> callback, object state) = _onCompleted[_nextCompleted--];
+            // (Taken off first: one that registers another has that run next, as on Kestrel, where RegisterForDispose is such a one.)
+            (Func<object, Task> callback, object state) = _onCompleted[^1];
+            _onCompleted.RemoveAt(_onCompleted.Count - 1);
             Task task;
             try
             {
@@ -328,7 +402,10 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         _lane = null!;
         _application = default;
         _hasApplication = false;
-        if (_body.Length > (stays ? KeptBody : 0))
+        if (_lent)
+            // The app never counted what it was given last, and may still write there: neither the next request nor the pool gets it.
+            _body = Array.Empty<byte>();
+        else if (_body.Length > (stays ? KeptBody : 0))
         {
             ArrayPool<byte>.Shared.Return(_body);
             _body = Array.Empty<byte>();
@@ -355,43 +432,109 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         _onStarting.Clear();
         _onCompleted.Clear();
         _routeValues?.Clear();
+        _peer = default;
+        _remoteIpAddress = LocalIpAddress = null;
+        _remoteIsSet = false;
+        RemotePort = LocalPort = 0;
+        _connectionId = null;
         Endpoint = null;
         _statusCode = 200;
         _reasonPhrase = null;
-        HasStarted = false;
         AllowSynchronousIO = _dispatcher.Options.AllowSynchronousIO;
         RequestAborted = default;
         _pending = null;
+        Rest();
+    }
+
+    /// <summary>
+    /// Leaves the answer's side as it is between two requests: as one that has started, and that nobody may write to. So an app that
+    /// goes on behind its answer, from a task that nobody awaited, is refused like one that comes too late, with a status, a header or
+    /// content, and the next request finds nothing of it. (Behind the next <see cref="Bind"/> it cannot be told from that one's
+    /// app: whoever keeps HttpContext has the next request's.)
+    /// </summary>
+    private void Rest()
+    {
+        _given = 0;
+        _lent = false;
+        _writable = false;
+        _completed = false;
+        _failure = null;
+        HasStarted = true;
+        _responseHeaders.IsReadOnly = true;
     }
 
     // ---- the answer ------------------------------------------------------------------------------
 
-    /// <summary>An error before the answer started: 500, no headers, no body, and no OnStarting callbacks, for what those would
-    /// add belongs to the answer that the app did not give (as on Kestrel).</summary>
-    private void ClearForError()
+    /// <summary>An answer that is not one: an error in its place, without headers, without content, and without the OnStarting callbacks
+    /// that have not run, for what those would add belongs to the answer that the app did not give (as on Kestrel).</summary>
+    /// <param name="error">What failed: a BadHttpRequestException has a status of its own, 400 mostly; for all others it is 500.</param>
+    private void ClearForError(Exception error)
     {
         _onStarting.Clear();
-        _statusCode = 500;
+        _statusCode = error is BadHttpRequestException refused ? refused.StatusCode : StatusCodes.Status500InternalServerError;
         _reasonPhrase = null;
         _responseHeaders.Reset();
         _bodyLength = 0;
+        if (_head)
+            _responseHeaders.ContentLength = 0;     // (known, where nothing written says it: this is what GET would get)
     }
 
     /// <summary>
-    /// Starts the answer once: its OnStarting callbacks, last registered first, then the headers frozen
-    /// (as Kestrel makes them read-only once sent). Footgun, until answers can be streamed (P2): a callback that is not over
-    /// when it returns is waited for here, on the worker's own thread where the app runs there, and every connection of
-    /// the worker's waits with it.
+    /// Runs the OnStarting callbacks, last registered first. Each is taken off the list before it runs: one that writes to the answer, or starts
+    /// it, comes back here, and would run itself again for good. (Until 2026-12-28 it did, until the stack and with it the process ended.)
+    /// Footgun, until answers can be streamed (P2): a callback that is not over when it returns is waited for here, on the worker's own
+    /// thread where the app runs there, and every connection of the worker's waits with it.
     /// </summary>
-    /// <exception cref="Exception">Whatever a callback throws.</exception>
+    /// <exception cref="ObjectDisposedException">One of them failed, now or before: what it would have changed is unknown, so the
+    /// client gets an error whatever the app does next. What it failed with is inside, as on Kestrel.</exception>
+    private void RunOnStarting()
+    {
+        while (_onStarting.Count != 0)
+        {
+            (Func<object, Task> callback, object state) = _onStarting[^1];
+            _onStarting.RemoveAt(_onStarting.Count - 1);
+            try
+            {
+                callback(state).GetAwaiter().GetResult();
+            }
+            catch (Exception e)
+            {
+                _dispatcher.Logger.LogError(e, "An OnStarting callback threw.");
+                _failure ??= e;
+                break;                          // (the others run if the app writes again, as on Kestrel)
+            }
+        }
+        if (_failure is not null)
+            throw new ObjectDisposedException("The response has been aborted due to an unhandled application exception.", _failure);
+    }
+
+    /// <summary>From here on the answer has started: its status and headers stand, as Kestrel's do once they are sent.</summary>
+    private void MarkStarted()
+    {
+        HasStarted = true;
+        _responseHeaders.IsReadOnly = true;
+    }
+
+    /// <summary>Starts the answer once: its OnStarting callbacks, then its status and headers stand.</summary>
+    /// <exception cref="ObjectDisposedException">A callback failed (<see cref="RunOnStarting"/>).</exception>
     internal void StartIfNeeded()
     {
         if (HasStarted)
             return;
-        for (int i = _onStarting.Count - 1; i >= 0; i--)
-            _onStarting[i].Callback(_onStarting[i].State).GetAwaiter().GetResult();
-        HasStarted = true;
-        _responseHeaders.IsReadOnly = true;
+        RunOnStarting();
+        MarkStarted();
+    }
+
+    /// <summary>The same behind the app, where nobody is left to be told: a failure stays in <see cref="_failure"/>.</summary>
+    private void TryStart()
+    {
+        try
+        {
+            StartIfNeeded();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     /// <summary>
@@ -410,11 +553,20 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
             _received.End();
         _responseHeaders.All(out ReadOnlySpan<string> names, out ReadOnlySpan<StringValues> values);
         if (!_fields.Are(names, values))
-            _fields.Write(names, values);
-        int status = StatusCode is >= 100 and <= 599 ? StatusCode : 500;
+            _fields.Write(names, values, _multiplexed);
+        // (Below 200 is no answer: its client would wait for the one behind it. Beyond 599 is no status: RFC 9110 15.)
+        int status = StatusCode is >= 200 and <= 599 ? StatusCode : 500;
+        nuint length = (nuint)_bodyLength;
+        if (_head)
+            // How long GET's answer would be: the app said so, or wrote it, as one does that answers both alike. Else nobody knows, and
+            // nothing is said of it: a length that is not GET's must not be there (RFC 9110 8.6). (Until 2026-12-28 it was that of
+            // what the app had written: a file asked for with HEAD had 0.)
+            length = _responseHeaders.ContentLength is long announced ? (nuint)announced : length != 0 ? length : Native.LengthUnknown;
+        if (status == StatusCodes.Status205ResetContent)
+            length = 0;                         // (which has no content and says so: RFC 9110 15.3.6)
         fixed (byte* body = _body)
         {
-            int rc = Native.ExchangeRespond(_exchange, (ushort)status, _fields.Records, _fields.Count, body, (nuint)_bodyLength);
+            int rc = Native.ExchangeRespond(_exchange, (ushort)status, _fields.Records, _fields.Count, body, length);
             if (rc < 0 && rc != -22)
             {
                 // A field or status the library refused (nothing was sent): the client gets a 500 instead.
@@ -430,9 +582,13 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     /// </summary>
     /// <param name="sizeHint">The least the writer needs; 0 means any.</param>
     /// <returns>The free part of the buffer.</returns>
+    /// <exception cref="ObjectDisposedException">The answer has left.</exception>
+    /// <exception cref="InvalidOperationException">The app has completed its answer.</exception>
+    /// <exception cref="OverflowException">The answer would have more than 2 GiB.</exception>
     internal Memory<byte> BodyMemory(int sizeHint)
     {
-        int need = _bodyLength + Math.Max(sizeHint, 1);
+        ThrowUnlessWritable();
+        int need = checked(_bodyLength + Math.Max(sizeHint, 1));
         if (need > _body.Length)
         {
             byte[] larger = ArrayPool<byte>.Shared.Rent(Math.Max(need, Math.Max(_body.Length * 2, 4096)));
@@ -441,12 +597,80 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
                 ArrayPool<byte>.Shared.Return(_body);
             _body = larger;
         }
+        _given = _body.Length - _bodyLength;
+        _lent = true;
         return _body.AsMemory(_bodyLength);
     }
 
     /// <summary>Counts octets the app wrote into <see cref="BodyMemory"/>.</summary>
     /// <param name="count">How many.</param>
-    internal void BodyAdvance(int count) => _bodyLength += count;
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="count"/> is negative, or more than the memory that was given: what lies
+    /// behind it is this process' own. (Until 2026-12-28 it was sent.)</exception>
+    /// <exception cref="InvalidOperationException">With them there are more than the app announced in Content-Length, or the answer has
+    /// started with a status that has no content.</exception>
+    internal void BodyAdvance(int count)
+    {
+        if ((uint)count > (uint)_given)         // (a negative one is a large one here)
+            throw new ArgumentOutOfRangeException(nameof(count), count, "More than the memory that was given.");
+        ThrowIfTooMany(count);
+        if (HasStarted)
+            ThrowIfWithoutContent();
+        _bodyLength += count;
+        _given -= count;
+        _lent = false;
+    }
+
+    /// <summary>
+    /// Takes octets that the app writes, and starts the answer with the first of them. In Kestrel's order: the OnStarting callbacks before the octets,
+    /// for one of them may write too, and the length held against what was announced before the answer has started.
+    /// </summary>
+    /// <param name="octets">The octets.</param>
+    /// <exception cref="ObjectDisposedException">The answer has left, or an OnStarting callback failed.</exception>
+    /// <exception cref="InvalidOperationException">The app has completed its answer; or these are more than it announced in Content-Length; or
+    /// the answer's status has no content.</exception>
+    private void BodyWrite(ReadOnlySpan<byte> octets)
+    {
+        ThrowUnlessWritable();
+        if (!HasStarted)
+            RunOnStarting();
+        ThrowIfTooMany(octets.Length);
+        MarkStarted();
+        ThrowIfWithoutContent();
+        if (octets.IsEmpty)
+            return;
+        octets.CopyTo(BodyMemory(octets.Length).Span);
+        _bodyLength += octets.Length;
+        _given = 0;
+        _lent = false;
+    }
+
+    /// <summary>Refuses a write that comes too late.</summary>
+    /// <exception cref="ObjectDisposedException">The answer has left.</exception>
+    /// <exception cref="InvalidOperationException">The app has completed its answer.</exception>
+    private void ThrowUnlessWritable()
+    {
+        if (!_writable)
+            throw new ObjectDisposedException("HttpResponse", "The answer has left: nothing can be written behind it.");
+        if (_completed)
+            throw new InvalidOperationException("Writing is not allowed after writer was completed.");
+    }
+
+    /// <summary>Refuses octets beyond what the app announced, in Kestrel's words.</summary>
+    /// <param name="count">How many come now.</param>
+    /// <exception cref="InvalidOperationException">With them there are more than Content-Length says.</exception>
+    private void ThrowIfTooMany(int count)
+    {
+        if (_responseHeaders.ContentLength is long announced && _bodyLength + (long)count > announced)
+            throw new InvalidOperationException($"Response Content-Length mismatch: too many bytes written ({_bodyLength + (long)count} of {announced}).");
+    }
+
+    /// <summary>Refuses content where the status has none, in Kestrel's words. What an app writes for a HEAD is taken, and not sent.</summary>
+    /// <exception cref="InvalidOperationException">The status is 204, 205 or 304.</exception>
+    private void ThrowIfWithoutContent()
+    {
+        if (_statusCode is StatusCodes.Status204NoContent or StatusCodes.Status205ResetContent or StatusCodes.Status304NotModified && !_head)
+            throw new InvalidOperationException($"Writing to the response body is invalid for responses with status code {_statusCode}.");
+    }
 
     // ---- the request line, read eagerly ------------------------------------------------------------
 
@@ -457,6 +681,8 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     /// <param name="r">The request, in the worker's memory.</param>
     private void ReadRequestLine(HttpAsmRequest* r)
     {
+        _head = r->MethodId == 2;
+        _multiplexed = r->Version >= 20;
         Method = r->MethodId switch
         {
             1 => HttpMethods.Get,
@@ -524,18 +750,19 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     [
         typeof(IHttpRequestFeature), typeof(IHttpResponseFeature), typeof(IHttpResponseBodyFeature),
         typeof(IHttpRequestBodyDetectionFeature), typeof(IHttpBodyControlFeature), typeof(IHttpRequestLifetimeFeature),
-        typeof(IEndpointFeature), typeof(IRouteValuesFeature), typeof(IHostContextContainer<TContext>),
+        typeof(IHttpConnectionFeature), typeof(IEndpointFeature), typeof(IRouteValuesFeature), typeof(IHostContextContainer<TContext>),
     ];
 
     /// <summary>Whether this object implements the feature <paramref name="key"/>. Asked some ten times a request, so it is
-    /// nine comparisons of a pointer and not a search through a list. Footgun: a feature that joins the class joins this, <see
+    /// ten comparisons of a pointer and not a search through a list. Footgun: a feature that joins the class joins this, <see
     /// cref="Own"/> and <see cref="Get{TFeature}"/>, or the app never finds it.</summary>
     /// <param name="key">A feature's interface type.</param>
-    /// <returns>True for the nine features of this class.</returns>
+    /// <returns>True for the ten features of this class.</returns>
     private static bool IsOwn(Type key) =>
         key == typeof(IHttpRequestFeature) || key == typeof(IHttpResponseFeature) || key == typeof(IHttpResponseBodyFeature)
         || key == typeof(IHttpRequestBodyDetectionFeature) || key == typeof(IHttpBodyControlFeature) || key == typeof(IHttpRequestLifetimeFeature)
-        || key == typeof(IEndpointFeature) || key == typeof(IRouteValuesFeature) || key == typeof(IHostContextContainer<TContext>);
+        || key == typeof(IEndpointFeature) || key == typeof(IRouteValuesFeature) || key == typeof(IHostContextContainer<TContext>)
+        || key == typeof(IHttpConnectionFeature);
 
     /// <summary>The feature <typeparamref name="TFeature"/>, as the indexer finds it.</summary>
     /// <typeparam name="TFeature">The feature's interface.</typeparam>
@@ -549,7 +776,8 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         // up, and the comparison has said what this object is.
         if (typeof(TFeature) == typeof(IHttpRequestFeature) || typeof(TFeature) == typeof(IHttpResponseFeature) || typeof(TFeature) == typeof(IHttpResponseBodyFeature)
             || typeof(TFeature) == typeof(IHttpRequestBodyDetectionFeature) || typeof(TFeature) == typeof(IHttpBodyControlFeature) || typeof(TFeature) == typeof(IHttpRequestLifetimeFeature)
-            || typeof(TFeature) == typeof(IEndpointFeature) || typeof(TFeature) == typeof(IRouteValuesFeature) || typeof(TFeature) == typeof(IHostContextContainer<TContext>))
+            || typeof(TFeature) == typeof(IEndpointFeature) || typeof(TFeature) == typeof(IRouteValuesFeature) || typeof(TFeature) == typeof(IHostContextContainer<TContext>)
+            || typeof(TFeature) == typeof(IHttpConnectionFeature))
         {
             RequestContext<TContext> self = this;
             return Unsafe.As<RequestContext<TContext>, TFeature>(ref self);
@@ -630,6 +858,48 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
 
     /// <summary>Aborting needs the library's resets (P2); until then the app's request runs to its end.</summary>
     public void Abort() { }
+
+    // ---- IHttpConnectionFeature -----------------------------------------------------------------------------
+
+    /// <summary>
+    /// The client's address: the other end of the connection, or what the app put in its place for this request, as UseForwardedHeaders does with
+    /// what a proxy says. The same behind the answer as before it. IPv4 for an IPv4 client: Kestrel gives it mapped to IPv6
+    /// (::ffff:203.0.113.7) where it listens on every address, and a list of addresses that only has those finds nobody here.
+    /// </summary>
+    /// <remarks>
+    /// Until 2026-12-28 there was none, and null is no harmless answer: it is what an app gets of a server without a network, a test's. So
+    /// UseForwardedHeaders does not ask whether such a client is a known proxy, and believed everyone's X-Forwarded-For.
+    /// </remarks>
+    public IPAddress? RemoteIpAddress
+    {
+        get => _remoteIpAddress ?? (_remoteIsSet ? null : _remoteIpAddress = _peer.ToIPAddress());
+        set
+        {
+            _remoteIpAddress = value;
+            _remoteIsSet = true;
+        }
+    }
+
+    /// <summary>The client's port, or what the app put in its place for this request.</summary>
+    public int RemotePort { get; set; }
+
+    /// <summary>The server's address that the client reached, where the server listens on one; null where it listens on all (<see
+    /// cref="Dispatcher.LocalAddress"/>). Kestrel knows it there as well.</summary>
+    public IPAddress? LocalIpAddress { get; set; }
+
+    /// <summary>The server's port: what an app looks at that answers some of its paths on one port alone, its health checks say.</summary>
+    public int LocalPort { get; set; }
+
+    /// <summary>
+    /// What tells this connection from the others: the client's address and port, whatever the app made of <see cref="RemoteIpAddress"/>. The
+    /// same for every request of a connection, and no other's while it is open. Footgun: once it is closed another may get the
+    /// same, which Kestrel's never do: good for a log, not for remembering who somebody is.
+    /// </summary>
+    public string ConnectionId
+    {
+        get => _connectionId ??= _peer.ToIPAddress() is { } address ? new IPEndPoint(address, _peer.Port).ToString() : string.Empty;
+        set => _connectionId = value;
+    }
 
     // ---- IHttpResponseFeature -----------------------------------------------------------------------------
 
@@ -723,9 +993,28 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     public Task SendFileAsync(string path, long offset, long? count, CancellationToken cancellationToken = default) =>
         SendFileFallback.SendFileAsync(_stream, path, offset, count, cancellationToken);
 
-    /// <summary>Starts the answer if the app wrote nothing; the answer leaves when the app's task completes.</summary>
-    /// <returns>A completed task, or a faulted one if a callback threw.</returns>
-    public Task CompleteAsync() => StartAsync();
+    /// <summary>
+    /// The app says that its answer is whole: it starts, if it had not, and nothing can be written to it any more. What the app fails
+    /// with behind this is logged, and the client gets the answer. It still leaves when the app's task completes, until P2.
+    /// </summary>
+    /// <returns>A completed task; or a faulted one, if a callback threw or there is less than the app announced.</returns>
+    public Task CompleteAsync()
+    {
+        try
+        {
+            StartIfNeeded();
+        }
+        catch (Exception e)
+        {
+            return Task.FromException(e);
+        }
+        if (!_writable)
+            return Task.CompletedTask;          // (it has left)
+        if (TooShort() is { } error)
+            return Task.FromException(error);
+        _completed = true;
+        return Task.CompletedTask;
+    }
 
     // ---- IEndpointFeature, IRouteValuesFeature, IHostContextContainer --------------------------------------
 
@@ -752,34 +1041,71 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     {
         /// <summary>Counts octets written into the memory handed out.</summary>
         /// <param name="bytes">How many.</param>
+        /// <exception cref="ArgumentOutOfRangeException">Negative, or more than that memory.</exception>
+        /// <exception cref="InvalidOperationException">More than was announced, or the status has no content.</exception>
         public override void Advance(int bytes) => owner.BodyAdvance(bytes);
 
         /// <summary>Room for at least <paramref name="sizeHint"/> octets.</summary>
         /// <param name="sizeHint">The least needed; 0 means any.</param>
-        /// <returns>Memory to write into.</returns>
+        /// <returns>Memory to write into, until the next call of this writer's.</returns>
+        /// <exception cref="ObjectDisposedException">The answer has left.</exception>
+        /// <exception cref="InvalidOperationException">The answer was completed.</exception>
         public override Memory<byte> GetMemory(int sizeHint = 0) => owner.BodyMemory(sizeHint);
 
         /// <summary>As <see cref="GetMemory"/>.</summary>
         /// <param name="sizeHint">The least needed.</param>
         /// <returns>Memory to write into.</returns>
+        /// <exception cref="ObjectDisposedException">The answer has left.</exception>
+        /// <exception cref="InvalidOperationException">The answer was completed.</exception>
         public override Span<byte> GetSpan(int sizeHint = 0) => owner.BodyMemory(sizeHint).Span;
 
         /// <summary>Starts the answer; the octets stay buffered.</summary>
         /// <param name="cancellationToken">Unused.</param>
-        /// <returns>A completed flush.</returns>
-        /// <exception cref="Exception">Whatever an OnStarting callback throws.</exception>
+        /// <returns>A completed flush, or a faulted one if an OnStarting callback failed.</returns>
         public override ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
         {
-            owner.StartIfNeeded();
-            return new ValueTask<FlushResult>(new FlushResult(isCanceled: false, isCompleted: false));
+            try
+            {
+                owner.StartIfNeeded();
+                return Flushed;
+            }
+            catch (Exception e)
+            {
+                return ValueTask.FromException<FlushResult>(e);
+            }
         }
+
+        /// <summary>Writes octets and starts the answer. Its own, for PipeWriter's takes the octets before the answer starts, and so
+        /// before those that an OnStarting callback writes.</summary>
+        /// <param name="source">The octets.</param>
+        /// <param name="cancellationToken">Unused.</param>
+        /// <returns>A completed flush, or a faulted one if they were refused or a callback failed.</returns>
+        public override ValueTask<FlushResult> WriteAsync(ReadOnlyMemory<byte> source, CancellationToken cancellationToken = default)
+        {
+            try
+            {
+                owner.BodyWrite(source.Span);
+                return Flushed;
+            }
+            catch (Exception e)
+            {
+                return ValueTask.FromException<FlushResult>(e);
+            }
+        }
+
+        /// <summary>A flush that is over: no reader ever stops this writer.</summary>
+        private static ValueTask<FlushResult> Flushed => new(new FlushResult(isCanceled: false, isCompleted: false));
 
         /// <summary>No flush ever waits, so there is none to cancel.</summary>
         public override void CancelPendingFlush() { }
 
         /// <summary>The app is done writing; the answer leaves with the app's task.</summary>
-        /// <param name="exception">Unused.</param>
-        public override void Complete(Exception? exception = null) { }
+        /// <param name="exception">Not looked at, as on Kestrel: what was written is the answer, whatever ended it. An app that wants its client
+        /// to know throws.</param>
+        /// <exception cref="InvalidOperationException">There is less than the app announced.</exception>
+        /// <exception cref="ObjectDisposedException">An OnStarting callback failed.</exception>
+        public override void Complete(Exception? exception = null) =>
+            owner.CompleteAsync().GetAwaiter().GetResult();         // (which is over when it returns)
 
         /// <inheritdoc/>
         public override bool CanGetUnflushedBytes => true;
@@ -824,11 +1150,12 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         /// <param name="buffer">The octets.</param>
         /// <param name="offset">Where they start.</param>
         /// <param name="count">How many.</param>
-        /// <exception cref="InvalidOperationException">Synchronous I/O is not allowed.</exception>
+        /// <exception cref="InvalidOperationException">Synchronous I/O is not allowed; or these octets are not (<see cref="BodyWrite"/>).</exception>
+        /// <exception cref="ObjectDisposedException">The answer has left, or an OnStarting callback failed.</exception>
         public override void Write(byte[] buffer, int offset, int count)
         {
             RequireSynchronous();
-            Append(buffer.AsSpan(offset, count));
+            owner.BodyWrite(buffer.AsSpan(offset, count));
         }
 
         /// <summary>Appends octets and starts the answer.</summary>
@@ -836,12 +1163,12 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         /// <param name="offset">Where they start.</param>
         /// <param name="count">How many.</param>
         /// <param name="cancellationToken">Unused.</param>
-        /// <returns>A completed task, or a faulted one if an OnStarting callback threw.</returns>
+        /// <returns>A completed task, or a faulted one if they were refused or an OnStarting callback failed.</returns>
         public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         {
             try
             {
-                Append(buffer.AsSpan(offset, count));
+                owner.BodyWrite(buffer.AsSpan(offset, count));
                 return Task.CompletedTask;
             }
             catch (Exception e)
@@ -853,27 +1180,18 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         /// <summary>Appends octets and starts the answer.</summary>
         /// <param name="buffer">The octets.</param>
         /// <param name="cancellationToken">Unused.</param>
-        /// <returns>A completed task, or a faulted one if an OnStarting callback threw.</returns>
+        /// <returns>A completed task, or a faulted one if they were refused or an OnStarting callback failed.</returns>
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
         {
             try
             {
-                Append(buffer.Span);
+                owner.BodyWrite(buffer.Span);
                 return ValueTask.CompletedTask;
             }
             catch (Exception e)
             {
                 return ValueTask.FromException(e);
             }
-        }
-
-        /// <summary>Copies octets into the body buffer and starts the answer.</summary>
-        /// <param name="octets">The octets.</param>
-        private void Append(ReadOnlySpan<byte> octets)
-        {
-            octets.CopyTo(owner.BodyMemory(octets.Length).Span);
-            owner.BodyAdvance(octets.Length);
-            owner.StartIfNeeded();
         }
 
         /// <summary>Refuses synchronous I/O unless the app allowed it, with Kestrel's message.</summary>
