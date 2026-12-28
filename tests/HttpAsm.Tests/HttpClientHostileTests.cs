@@ -1268,7 +1268,15 @@ public sealed class HttpClientHostileTests : IDisposable
                 bool ended;
                 for (int went = 0; !(ended = socket.Poll(2_000, SelectMode.SelectRead)) && (on ? Environment.TickCount64 - from < 20_000 : went < 5); went++)
                 {
-                    socket.Send(model.Seal(22, TlsTestServer.TicketMessage(7200, 1, [1], [9], [])));
+                    try
+                    {
+                        socket.Send(model.Seal(22, TlsTestServer.TicketMessage(7200, 1, [1], [9], [])));
+                    }
+                    catch (SocketException)
+                    {
+                        ended = true;                                           // (it closed between the look and this ticket, with an earlier one unread: a reset)
+                        break;
+                    }
                 }
 
                 said.SetResult(ended);
