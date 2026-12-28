@@ -5,7 +5,8 @@
 ; Computed here rather than with strftime: strftime's day and month names follow the process's
 ; locale, and a host (a .NET program, Python) may have set one. RFC 9110 requires the English
 ; names, case-sensitive. A worker formats the date once per second of realtime and reuses it in
-; every response of that second (RFC9110-6.6.1-5: the best available approximation).
+; every response of that second (RFC9110-6.6.1-5: the best available approximation), and so do the
+; threads that answer for it (ha_date_now).
 ; =============================================================================
 default rel
 %include "httpasm.inc"
@@ -30,6 +31,47 @@ two_digits:
     mov     [rdi], al
     mov     [rdi + 1], dl
     ret
+
+; -----------------------------------------------------------------------------
+; ha_date_now: the current IMF-fixdate, on any thread: the worker's (worker.date) where that stands for this second, as it does while the
+;   worker has anything to do; formatted here where it does not. A format is some fourteen divisions, which a worker does once a
+;   second and a thread that answers for it did for each answer until 2026-12-28 (some 400 cycles of a Xeon E5-2690 v2's).
+;   The worker may be writing it meanwhile. It says so in .date_second before it begins and names the new second when it has ended
+;   (server.asm's refresh_clock), and x86 keeps the order of one thread's stores and of another's loads: the same second before and
+;   behind the copy means that nothing was written in between.
+;   In: rdi = a buffer of 32 octets, rsi = the worker, whose thread need not be this one. Out: the buffer's first 29 octets
+;   hold the date; rax = the realtime second it stands for. Clobbers every other caller-saved register. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_date_now:function hidden (ha_date_now.end - ha_date_now)
+align 16
+ha_date_now:
+    push    rbx
+    push    r12
+    sub     rsp, 24                         ; struct timespec, and 8: aligned for the call
+    mov     rbx, rdi
+    mov     r12, rsi
+    mov     edi, CLOCK_REALTIME_COARSE
+    mov     rsi, rsp
+    call    clock_gettime wrt ..plt
+    mov     rax, [rsp]
+    cmp     rax, [r12 + worker.date_second]
+    jne     .format                         ; the worker rests since, or writes another now
+    movdqu  xmm0, [r12 + worker.date]
+    movdqu  xmm1, [r12 + worker.date + 16]
+    cmp     rax, [r12 + worker.date_second]
+    jne     .format                         ; it began to write another one meanwhile
+    movdqu  [rbx], xmm0
+    movdqu  [rbx + 16], xmm1
+    jmp     .out
+.format:
+    mov     rdi, rbx
+    call    ha_date_format
+.out:
+    add     rsp, 24
+    pop     r12
+    pop     rbx
+    ret
+.end:
 
 ; -----------------------------------------------------------------------------
 ; ha_date_format: the current IMF-fixdate.

@@ -103,7 +103,9 @@ CLOCK_MONOTONIC_COARSE equ 6
 HA_EVENTS           equ 64          ; epoll events per wait
 HA_BUFFER_INITIAL   equ 16384       ; a connection's input to start with; a worker's buffers are so large, four times as large and so
                                     ; on (buffers.asm), and an upstream connection's input starts with so many octets
-HA_BUFFER_STACKS    equ HA_BUFFER_CLASSES + 1   ; a worker's stacks: the classes', and one of HTTP/2 connections' states (HA_H2_STATE_OCTETS)
+HA_STREAM_STACK     equ HA_BUFFER_CLASSES + 1
+HA_BUFFER_STACKS    equ HA_BUFFER_CLASSES + 2   ; a worker's stacks: the classes', one of HTTP/2 connections' states (HA_H2_STATE_OCTETS), and one
+                                    ; of HTTP/2 streams (HA_H2_STREAM_OCTETS)
 HA_BUFFER_CLASSES   equ 5           ; the sizes a worker keeps: 16 KiB, 64, 256, 1 MiB and 4 MiB, each with room for a head or the
                                     ; frames around so much content behind it (worker.buffer_extra); a larger one goes back
                                     ; to the allocator as soon as nothing is in it
@@ -115,6 +117,9 @@ HA_BUFFER_TRIM      equ 4194304     ; so many octets of them in one turn of the 
 HA_H2_HOT           equ 1024        ; HTTP/2 connections without a stream whose state a worker keeps ready to use: 21 MiB of them; of
                                     ; more, the longest quiet ones are folded at the turn's end (fold.asm)
 HA_OUTPUT_HIGH      equ 1048576     ; output pending past this: stop reading the connection
+HA_AHEAD_MAX        equ 32          ; ring delivery: so many requests of one HTTP/1.1 connection are with the program at once, at the most
+                                    ; (struc ahead). Their answers are kept until their turn comes, so this bounds what one client can have
+                                    ; the server keep; HTTP/2 allows a connection three times as many streams
 HA_OUTPUT_GATHER    equ 65536       ; answers of other threads gather in an output up to here before they are sent (server.asm,
                                     ; handle_completions): many small ones are one send, and large ones do not pile up
 HA_DEFAULT_MAX_BODY equ 1048576     ; request body limit: 413 beyond
@@ -122,7 +127,8 @@ HA_DEFAULT_IDLE_MS  equ 60000       ; idle and request-head timeout
 HA_DEFAULT_MIN_RATE equ 240         ; octets a second a transfer keeps to earn another idle window
                                     ; (ha_conn_expire; ASP.NET Core Kestrel's MinRequestBodyDataRate)
 HA_LINGER_MS        equ 2000        ; after a closing response: read and discard this long, then close
-HA_LINGER_READS     equ 16          ; (M5's client, C5) and so many reads of such a socket in one turn of its worker (server.asm)
+HA_LINGER_READS     equ 16          ; (M5's client, C5) and so many reads of such a socket in one turn of its worker (server.asm),
+HA_LINGER_READ      equ 65536       ; each of so many octets at the most, which the kernel throws away itself (MSG_TRUNC)
 HA_STOP_GRACE_MS    equ 5000        ; httpasm_server_stop waits this long for in-flight exchanges
 HA_SCHED_REST_MS    equ 1000        ; (C4g) SCHED_BATCH rests this long once a client engine's worker was woken late under it, and
                                     ; twice as long each time after (upstream.asm)
@@ -293,7 +299,13 @@ struc exchange
     .stream:            resq 1  ; HTTP/2: the h2stream; 0 for HTTP/1.1; (6b) QUIC: the hqstream; (7c) HTTP/3: the
                                 ; h3stream
     .kind:              resd 1  ; (M4 step 6b) EK_*: whose exchange - .stream alone no longer tells
-    .pad:               resd 1
+    .room_octets:       resd 1  ; .room's; 0: it has none
+    .room:              resq 1  ; memory for an answer that comes from another thread (completion.lent), beside the request, and as
+                                ; long as that the exchange's own: nothing else is written there, so the answering thread asks
+                                ; nobody. HTTP/1.1: what the request's records leave of their area, or (struc ahead) its share
+                                ; of the buffer; HTTP/2: what the stream and its request's head leave of their block
+                                ; (HA_H2_STREAM_OCTETS). HTTP/3 and hq-interop have none: their answers cost many times what
+                                ; malloc does
 endstruc
 
 ; exchange.kind (M4 step 6b): HTTP/1.1 and HTTP/2 kept their test of .stream; a QUIC exchange is
@@ -375,8 +387,8 @@ struc conn
     .h2_folded:         resq 1  ; that state folded, of a connection that idles (fold.asm); 0: it is not. Who meets a connection that
                                 ; may have idled reads conn.h2 through H2_STATE_KEPT, or calls ha_h2_unfold first
     .proto:             resd 1  ; HA_PROTO_*: decided by the connection's first octets
-    .deferred:          resd 1  ; exchanges deferred and not answered yet (HTTP/1.1: 0 or 1;
-                                ; HTTP/2: any number of streams): while above 0, a closed
+    .deferred:          resd 1  ; exchanges deferred and not answered yet (HTTP/1.1: 0 or 1, and as many more as were
+                                ; handed over with it, .ahead; HTTP/2: any number of streams): while above 0, a closed
                                 ; connection stays allocated as a zombie
     ; io_uring (uring.asm; unused under epoll). conn.pad holds the mask of the armed poll.
     .u_next:            resq 1  ; the worker's pending list: work to submit before the next wait
@@ -398,6 +410,8 @@ struc conn
                                 ; ha_conn_expire last asked ours (ha_conn_way); 0: it never did
     .due_next:          resq 1  ; the next connection whose answers were applied in this batch and that is to be driven at its
                                 ; end (C_DRIVE_DUE: handle_completions)
+    .ahead:             resq 1  ; ring delivery: the requests that were handed over together with the one in .request, which the
+                                ; client had pipelined behind it (struc ahead, in a buffer of the worker's); 0: none
     ; Phase G: the client's address as accept4 gave it (httpasm_exchange_peer; the server's
     ; tls_select, before the handshake), all zero on an upstream connection (it has a member).
     ; (2026-12-18, one address type everywhere: an httpasm_address, either family whole - the 8
@@ -459,6 +473,11 @@ C_UPSTREAM          equ 0x1000
 ; On handle_completions' list of the connections to drive once every answer of the batch was applied (conn.due_next), so that the
 ; answers of one connection leave in one send however many came: it is there once.
 C_DRIVE_DUE         equ 0x2000
+; Something came from the peer while an exchange was deferred (C_DEFERRED): it stays in the socket, and EPOLLIN is not asked for
+; again before the answer. Until something comes it is, though nothing would be read: nearly every client waits for its answer
+; and sends nothing, and to take the interest back for each request and ask for it again behind the answer were two system calls of the
+; four that a request cost.
+C_HELD              equ 0x4000
 
 ; conn.uflags (io_uring only)
 U_PENDING           equ 0x01    ; on the worker's pending list
@@ -515,7 +534,6 @@ struc worker
     .lru_tail:          resq 1
     .conn_count:        resq 1
     .now_ms:            resq 1  ; monotonic, refreshed after every wait
-    .date_second:       resq 1  ; the realtime second .date was formatted for
     .stop_deadline:     resq 1  ; monotonic ms when stopping forces the remaining connections closed
     .closed:            resq 1  ; connections closed during this batch, linked by conn.lru_next
     .zombies:           resq 1  ; closed connections whose deferred answer has not come yet: a
@@ -614,8 +632,8 @@ struc worker
     ; The buffers that no connection holds now (buffers.asm), by size: HA_BUFFER_INITIAL << (2 * class) octets and
     ; .buffer_extra more. Each class is a stack, linked through its buffers' first qword, so the next connection gets
     ; the one used last, whose lines the caches still have. No lock: a connection never leaves its worker.
-    ; The last stack has the blocks of HTTP/2 connections' states (ha_h2_state_take): a size of their own, so that a state never
-    ; sits in the memory that a large answer went through, all of its pages touched.
+    ; The last two stacks have the blocks of HTTP/2 connections' states (ha_h2_state_take) and of its streams (ha_h2_stream_take): sizes of their own, so
+    ; that neither ever sits in the memory that a large answer went through, all of its pages touched.
     .buffers:           resq HA_BUFFER_STACKS
     .buffer_count:      resd HA_BUFFER_STACKS   ; how many each stack has
     .buffer_low:        resd HA_BUFFER_STACKS   ; the fewest it had since the last look (ha_buffers_trim): nobody needed those
@@ -629,13 +647,15 @@ struc worker
     .h2_resting_count:  resd 1  ; how many there are
     .h2_look:           resd 1  ; how many of them the look that has begun still has to see
     .buffer_look:       resd 1  ; the stack at which the look at the buffers goes on, where a turn did not end it; else 0
-    .date:              resb 32 ; IMF-fixdate, 29 octets
     .events:            resb HA_EVENTS * EPOLL_EVENT_SIZE
-    .pad:               resd 1
+    ; The Date, in a cache line that changes once a second: threads that answer the worker's requests read it as well (ha_date_now), and
+    ; beside something that each turn writes they would wait for the line each time.
+    alignb 64
+    .date_second:       resq 1  ; the realtime second that .date stands for; -1 while it is being written (and before the first)
+    .date:              resb 32 ; IMF-fixdate, 29 octets
     ; (M5's client, C5) Room for the one answer that must not fail for want of memory: one with neither fields nor content, given
     ; inside an upstream's done() where malloc has nothing for it (exchange.asm's .spare). ha_completion_apply takes it before that
-    ; call returns, on this worker, so one is enough; and it is no block of malloc's, which exchange.asm knows by its address.
-    alignb 8
+    ; call returns, on this worker, so one is enough; and it is no block of malloc's, which completion.lent says.
     .spare:             resb HA_SPARE
     ; (M4 step 6b) A whole number of cache lines, the workers' array 64-aligned (httpasm_server_create):
     ; each worker starts a line of its own, so every qword field is 8-aligned in every worker - the
@@ -783,6 +803,8 @@ endstruc
 struc completion
     .next:              resq 1
     .conn:              resq 1
+    .exchange:          resq 1  ; HTTP/1.1: the exchange that it answers, by which the answer to one of a pipeline finds its
+                                ; place (ha_ahead_answered)
     .length:            resq 1  ; HTTP/1.1: the serialized response's octets, after this header
     .stream:            resq 1  ; HTTP/2: the h2stream; 0 for HTTP/1.1
     .fields:            resq 1  ; HTTP/2: httpasm_field[field_count], in this block
@@ -797,8 +819,39 @@ struc completion
                                 ; by it; every completion sets it (they are malloc'd). (7c) EK_H3:
                                 ; .stream the h3stream, .fields and .body copies as HTTP/2's, .status
                                 ; 0 httpasm_exchange_refuse's (our side reset: H3_REQUEST_REJECTED)
+    .lent:              resd 1  ; 1: it lies in its exchange's room (exchange.room) or in worker.spare, and nobody frees it; 0: it is a
+                                ; block of malloc's. Whoever frees one asks before it is applied: the room goes back with its request
+    .pad:               resd 1
 endstruc
     times -(completion_size + HA_ANSWER_HEAD > HA_SPARE) db 0       ; worker.spare holds one and its head
+
+; -----------------------------------------------------------------------------
+; Requests handed over ahead of their turn (ring delivery, HTTP/1.1; connection.asm). A client may send requests without waiting for
+; the answers (RFC 9112 9.3.2). One at a time each of them costs a trip to the taker's thread and one back, with a send of
+; its own, where HTTP/2's streams share one of each. So what is whole in the input behind the request that is handed over goes
+; with it, as long as the program may work on them side by side: all have safe methods and none has a content. Each has an
+; exchange, a request and its fields' records of its own here, in a buffer that the worker lends the connection until the last
+; one is answered; their octets stay in the input, which does not move meanwhile. The answers leave in the requests'
+; order, whatever order they come in: one that comes early waits in its request's place.
+;   What the records leave of the buffer is shared out among them as the rooms of their answers (exchange.room). A share too small for a short
+; answer would only cost a try: they have none then.
+; -----------------------------------------------------------------------------
+HA_AHEAD_ROOM       equ 1024        ; a share at the most: a completion, a head, and a content of some 700 octets
+HA_AHEAD_ROOM_LEAST equ 256         ; and at the least: a completion, a head with a few fields, and a line of text
+struc ahead
+    .octets:            resq 1  ; the buffer's, which ha_buffer_give must be told
+    .turn:              resq 1  ; the exchange whose answer goes into the output next: conn.exchange at first
+    .first:             resq 1  ; the first aheadreq, 0 for none
+    .end:               resq 1  ; where the last of them ends in the input
+    .requests:                  ; the aheadreqs, each behind the records of the one before it; behind the last one's, the rooms
+endstruc
+struc aheadreq
+    .exchange:          resb exchange_size          ; (first: an exchange's address is its aheadreq's)
+    .request:           resb httpasm_request_size
+    .answer:            resq 1  ; its answer (a completion), come before its turn; 0
+    .next:              resq 1  ; the aheadreq behind it, 0 for the last
+    .fields:                    ; httpasm_field[request.field_count]
+endstruc
 
 ; -----------------------------------------------------------------------------
 ; HTTP/2 (h2.asm): what this side advertises, and the engine's state.
@@ -967,7 +1020,7 @@ struc h2stream
     .out:               resq 1  ; the response body not sent yet (a copy), or 0
     .out_length:        resq 1
     .out_sent:          resq 1
-    .head:              resq 1  ; the request's fields and their strings, one block
+    .head:              resq 1  ; the request's fields and their strings, a block of their own; 0: they lie behind the stream, in its own
     .tail:              resq 1  ; the trailers' fields and strings, one block, or 0
     .conn:              resq 1
     .moved:             resq 1  ; DATA octets in either direction since .moved_since (ha_h2_sweep)
@@ -988,6 +1041,14 @@ struc h2stream
     .request:           resb httpasm_request_size
     .exchange:          resb exchange_size
 endstruc
+; A client's stream, its request's head and the room of its answer (exchange.room) are one block of so many octets, which the worker keeps for the next one (ha_h2_stream_take): a
+; request without a content, answered with a few hundred octets by whatever thread, asks the allocator for nothing. A head that does not fit has a block of its own (.head),
+; an answer as well (completion.lent), and a stream that a program holds for long costs these 2 KiB, a tenth of what a held HTTP/1.1 request may touch.
+;   Until 2026-12-28 there were three blocks, the answer's allocated by one thread and freed by another, which is the allocator's slow way at both ends: a ninth of what
+; a small answer cost ASP.NET Core. (Rooms alone, in a larger block of malloc's for each stream, gained nothing: a thread's own cache keeps seven blocks of a size.)
+HA_H2_STREAM_OCTETS equ 2032                                                ; (with malloc's own 16 octets: 2 KiB)
+    times -(h2stream_size + completion_size + 512 > HA_H2_STREAM_OCTETS) db 0   ; (512 octets of records, strings and content at the least)
+    times -(h2stream_size % 32 != 0) db 0                                       ; h2_new_stream clears it by 32 octets
 
 HSF_END_RECEIVED    equ 0x0001  ; the request ended (END_STREAM): half-closed (remote)
 HSF_HEADERS_SENT    equ 0x0002  ; the final response's HEADERS went out
@@ -1542,6 +1603,7 @@ H3Q_ANSWER_WAITING  equ 0x40000 ; (M4 step 8c) the answer is made (.answer, .ans
 
 ; ---- functions shared between the driver's files ----
 extern ha_date_format       ; (rdi = 32-octet buffer) -> the current IMF-fixdate, rax = its second
+extern ha_date_now          ; (rdi = 32-octet buffer, rsi = worker): the same on any thread, from the worker's where that is this second's
 extern ha_conn_process      ; (rdi = conn) -> eax 1 when back-pressure stopped it: parse, dispatch, answer
 extern ha_conn_drive        ; (rdi = conn): process and flush until no more can be done now
 extern ha_conn_flush        ; (rdi = conn) -> eax 0 ok, 1 the connection was closed
@@ -1569,6 +1631,7 @@ extern ha_uring_unpoll      ; (rdi = worker, esi = tag): removes the poll armed 
 extern ha_uring_cqe         ; (rdi = worker) -> rax = user_data (0: none left), edx = res
 extern ha_conn_append       ; (rdi = conn, rsi = octets, rdx = count) -> eax 0 or -ENOMEM
 extern ha_conn_finish       ; (rdi = conn): the answered message leaves the input
+extern ha_ahead_answered    ; (rdi = conn, rsi = completion) -> eax 1 it waits for its turn and is the connection's: an answer to one of a pipeline
 extern ha_conn_free         ; (rdi = conn): frees a closed connection's memory
 extern ha_output_reserve    ; (rdi = conn, rsi = octets) -> eax 0 or -ENOMEM: room after the output's end
 extern ha_input_reserve     ; (rdi = conn, rsi = capacity) -> eax 0 or -ENOMEM: the input holds this much
@@ -1584,6 +1647,8 @@ extern ha_output_give       ; (rdi = conn): the output back, all of it sent (non
 extern ha_conn_rest         ; (rdi = conn): what it borrowed to read back, as far as nothing is in it
 extern ha_h2_state_take     ; (rdi = worker) -> rax: a block for an HTTP/2 connection's state, or 0
 extern ha_h2_state_give     ; (rdi = worker, rsi = block): it back
+extern ha_h2_stream_take    ; (rdi = worker) -> rax: a block for an HTTP/2 stream (HA_H2_STREAM_OCTETS), or 0
+extern ha_h2_stream_give    ; (rdi = worker, rsi = block): it back
 extern ha_h2_state_made     ; (rdi = block, rsi = conn) -> rax = the block: a state with nothing in it
 extern ha_h2_state_free     ; (rdi = conn): its state given up, folded or not
 extern ha_h2_rest           ; (rdi = conn, HTTP/2): a drive ended; it may be folded once it was quiet for a while

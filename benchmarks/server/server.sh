@@ -74,5 +74,5 @@ echo
 case "$step" in
   memory) [ $# -eq 0 ] || usage; python3 benchmarks/server/memory.py --h3client "$dir/h3client" ${OPTIONS:-} "${servers[@]}" ;;    # (the last library's, for all of them: the clients are not measured)
   cycles) [ "${#servers[@]}" -eq 2 ] || usage; [ $# -gt 0 ] || set -- h1-128 h1p-128 h2-128 h2s-128 h1-128-tls h2-128-tls h1-65536 h2-1048576; python3 benchmarks/server/cycles.py --h3client "$dir/h3client" ${OPTIONS:-} "${servers[@]}" "$@" ;;
-  answers) [ "${#servers[@]}" -eq 2 ] || usage; [ $# -gt 0 ] || set -- h1-128 h2-128 h2s-128; python3 benchmarks/server/cycles.py --taker ${OPTIONS:-} "${servers[@]}" "$@" ;;
+  answers) [ "${#servers[@]}" -eq 2 ] || usage; [ $# -gt 0 ] || set -- h1-128 h1p-128 h2-128 h2s-128; python3 benchmarks/server/cycles.py --taker ${OPTIONS:-} "${servers[@]}" "$@" ;;
 esac

@@ -28,7 +28,8 @@
 ; allocates nothing, a burst's buffers are gone two looks later, and a worker that has none sleeps without a timer.
 ;
 ; HTTP/2's states (h2.asm, fold.asm) are lent in the same way, from a stack of their own: 21 KiB, from the preface until the connection was quiet
-; for a second, and again from its next octets on.
+; for a second, and again from its next octets on. So are its streams' blocks, 2 KiB each, from a request's HEADERS until its stream has closed and nobody
+; owes it an answer.
 ;
 ; Footguns:
 ;   - A buffer comes as its last holder left it: another connection's octets are in it. Read nothing that was not written first, as with
@@ -159,6 +160,29 @@ ha_h2_state_give:
 .end:
 
 ; -----------------------------------------------------------------------------
+; ha_h2_stream_take: a block for a client's HTTP/2 stream (HA_H2_STREAM_OCTETS), from a stack of its own, or a new one.
+;   In: rdi = worker. Out: rax = the block, whatever is in it (h2.asm's h2_new_stream), or 0 without memory. Clobbers every caller-saved register.
+; -----------------------------------------------------------------------------
+global ha_h2_stream_take:function hidden (ha_h2_stream_take.end - ha_h2_stream_take)
+align 16
+ha_h2_stream_take:
+    mov     ecx, HA_STREAM_STACK
+    mov     edx, HA_H2_STREAM_OCTETS
+    jmp     ha_buffer_take.class            ; (a tail call into it)
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_h2_stream_give: such a block back onto its stack: whoever still has the exchange in it has another request's soon. In: rdi = worker, rsi = the block.
+;   Clobbers rax, rcx (kept: rdi).
+; -----------------------------------------------------------------------------
+global ha_h2_stream_give:function hidden (ha_h2_stream_give.end - ha_h2_stream_give)
+align 16
+ha_h2_stream_give:
+    mov     ecx, HA_STREAM_STACK
+    jmp     ha_buffer_give.stack            ; (a tail call into it)
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_buffers_trim: the worker's look at its buffers, once HA_BUFFER_REST_MS passed since the last: so many of each class go
 ;   back to the allocator as lay on its stack all that time (worker.buffer_low), their pages to the kernel. After HA_BUFFER_TRIM octets the
 ;   look goes on in the worker's next turn, which comes at once (worker.buffer_due is now, worker.buffer_look where it goes on): thousands of
@@ -185,10 +209,11 @@ ha_buffers_trim:
     mov     [rbx + worker.buffers + r12*8], rax
     dec     dword [rbx + worker.buffer_count + r12*4]
     dec     dword [rbx + worker.buffer_low + r12*4]
-    ; Its octets: a class' and the extra ones, or a state's.
+    ; Its octets: a class' and the extra ones, or a state's, or a stream's.
     mov     esi, HA_H2_STATE_OCTETS
     cmp     r12d, HA_BUFFER_CLASSES
     je      .sized
+    ja      .stream
     lea     ecx, [r12 + r12]
     mov     esi, HA_BUFFER_INITIAL
     shl     esi, cl
@@ -196,6 +221,10 @@ ha_buffers_trim:
 .sized:
     sub     r13d, esi
     call    buffer_freed
+    jmp     .class
+.stream:
+    sub     r13d, HA_H2_STREAM_OCTETS
+    call    free wrt ..plt                  ; (less than a page: there is none of its own for the kernel)
     jmp     .class
 .looked:
     mov     eax, [rbx + worker.buffer_count + r12*4]
@@ -310,7 +339,7 @@ ha_input_borrow:
 
 ; -----------------------------------------------------------------------------
 ; ha_read_borrow: a server's connection gets what its socket's next octets go into, if it has none: its input, or over TLS the
-;   records' buffer (ha_tls_borrow) - but for one that only discards what comes (C_DRAINING), whose octets are no records any more.
+;   records' buffer (ha_tls_borrow). One that only discards what comes (C_DRAINING) needs neither.
 ;   In: rdi = conn (not an upstream's). Out: eax = 0, or -ENOMEM. Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_read_borrow:function hidden (ha_read_borrow.end - ha_read_borrow)
@@ -318,8 +347,6 @@ align 16
 ha_read_borrow:
     cmp     qword [rdi + conn.tls], 0
     je      ha_input_borrow                 ; (tail calls: each keeps to this contract)
-    test    dword [rdi + conn.flags], C_DRAINING
-    jnz     ha_input_borrow
     jmp     ha_tls_borrow
 .end:
 

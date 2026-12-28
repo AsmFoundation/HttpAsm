@@ -7,7 +7,8 @@
 ; (pipelined requests) move to the front. Responses are appended to the output buffer and leave
 ; in one send per batch: every request a read brought is answered before the flush, so
 ; pipelined requests cost one system call, not one each (RFC9112-9.3.2-1#2: responses go out in
-; request order).
+; request order). With ring delivery those that may be worked on side by side are handed over together (struc ahead), and
+; ha_ahead_answered puts their answers in that order.
 ;
 ; Back-pressure: while more than HA_OUTPUT_HIGH octets wait to be sent, the connection is not
 ; read. A client that sends requests but never reads the responses cannot make the server
@@ -46,8 +47,9 @@ section .text
 ; connection still waits for its deferred answers then (an HTTP/2 one does: its deferred
 ; streams keep it, ha_conn_drive). Otherwise: RDHUP until the peer's FIN was seen (a peer's
 ; close is noticed even while deferred; once seen, C_FIN_SEEN or C_PEER_DONE, asking again
-; would wake the worker in a loop, since it stays raised), and IN unless an exchange is
-; deferred or reading is paused. A deferred connection whose FIN was seen waits for nothing
+; would wake the worker in a loop, since it stays raised), and IN unless reading is paused, or
+; something came while an exchange was deferred (C_HELD: nothing is read then, and it would wake the
+; worker in a loop as well). A deferred connection whose FIN was seen waits for nothing
 ; until its answer; then IN again, for the requests still ahead of the end.
 ;   Why not RDHUP while output waits: RDHUP stays raised from the peer's FIN on, and is cleared
 ;   only by reading the end of the stream (C_PEER_DONE). Output past HA_OUTPUT_HIGH stops the
@@ -77,7 +79,7 @@ ha_interest_mask:
     jnz     .rdhup_set                      ; the FIN came: RDHUP no more, IN still
     mov     esi, EPOLLRDHUP
 .rdhup_set:
-    test    ecx, C_DEFERRED | C_READ_PAUSED
+    test    ecx, C_HELD | C_READ_PAUSED
     jnz     .out
     or      esi, EPOLLIN
     jmp     .out
@@ -570,6 +572,8 @@ ha_conn_free:
 .no_input:
     mov     rdi, rbx
     call    ha_output_give                  ; (nothing without one)
+    mov     rdi, rbx
+    call    ha_ahead_free                   ; (likewise)
     jmp     .record
 .upstream:
     ; An upstream connection's input past HA_UP_MAP_THRESHOLD is a mapping (upstream.asm's
@@ -676,7 +680,7 @@ ha_conn_flush:
     jz      .interest
     test    dword [rbx + conn.flags], C_PEER_DONE
     jnz     .failed                         ; nothing left to drain: close now
-    and     dword [rbx + conn.flags], ~C_CLOSE_AFTER
+    and     dword [rbx + conn.flags], ~(C_CLOSE_AFTER | C_HELD)     ; (what was held back is discarded as well, a request still out or not)
     or      dword [rbx + conn.flags], C_DRAINING
     mov     edi, [rbx + conn.fd]
     mov     esi, SHUT_WR
@@ -1279,9 +1283,12 @@ ha_conn_drive:
 ; The frame: [rsp] the chunked decoder's produced count, [rsp + 8] the trailer count, [rsp + 16]
 ; a limits record (16), then:
 P_NO_ROOM       equ 32      ; 1 while the trailers parse into P_SPARE_FIELD (the array is full)
+P_MORE          equ P_NO_ROOM   ; (once the message is complete) how many more requests may be handed over with it
 P_SPARE_FIELD   equ 40      ; one httpasm_field (32): a trailer section's destination when the
                             ; array has no room left (.trailers says why)
 P_FRAME         equ 72      ; six pushes + 72 + the return address: rsp 16-byte aligned for calls
+; The methods that are safe (RFC 9110 9.2.1), a bit for each method_id.
+P_SAFE_METHODS  equ (1 << HTTPASM_METHOD_GET) | (1 << HTTPASM_METHOD_HEAD) | (1 << HTTPASM_METHOD_OPTIONS) | (1 << HTTPASM_METHOD_TRACE)
 
 global ha_conn_process:function hidden (ha_conn_process.end - ha_conn_process)
 align 16
@@ -1602,6 +1609,15 @@ ha_conn_process:
     shl     rax, 5
     add     rax, [rbx + conn.fields]
     mov     [r14 + exchange.trailers], rax
+    ; What the records leave of their area, 3 KiB and more behind nearly every request, is the room of an answer that another thread gives.
+    mov     ecx, [r14 + exchange.trailer_count]
+    shl     rcx, 5
+    add     rcx, rax
+    mov     [r14 + exchange.room], rcx
+    mov     rax, [rbx + conn.fields]
+    add     rax, [r12 + worker.buffer_extra]
+    sub     rax, rcx
+    mov     [r14 + exchange.room_octets], eax
     lea     rax, [rbx + conn.request]
     mov     [r14 + exchange.request], rax
     mov     qword [r14 + exchange.stream], 0
@@ -1634,10 +1650,8 @@ ha_conn_process:
     call    ha_conn_finish
     jmp     .loop
 .deferred:
-    or      dword [rbx + conn.flags], C_DEFERRED
+    or      dword [rbx + conn.flags], C_DEFERRED        ; nothing is read until the response comes (C_HELD)
     inc     dword [rbx + conn.deferred]
-    mov     rdi, rbx
-    call    ha_set_interest                 ; stop reading until the response comes
     jmp     .out
 .collect:
     ; Ring delivery (server.asm's header): the worker defers the exchange itself, as a handler's
@@ -1646,14 +1660,154 @@ ha_conn_process:
     ; answer given then (a full ring's refusal) is only posted, and taken by the turn's end, when
     ; the connection already waits for it.
     mov     dword [r14 + exchange.state], X_DEFERRED
-    or      dword [rbx + conn.flags], C_DEFERRED
+    or      dword [rbx + conn.flags], C_DEFERRED        ; nothing is read until the response comes (C_HELD)
     inc     dword [rbx + conn.deferred]
-    mov     rdi, rbx
-    call    ha_set_interest                 ; stop reading until the response comes
-    mov     rdi, [rbx + conn.worker]
+    mov     rdi, r12
     mov     rsi, r14
     call    ha_collect
+
+    ; What the client sent behind it without waiting goes with it (struc ahead), as far as RFC 9112 9.3.2 lets a server work on
+    ; requests side by side - "if they all have safe methods" -, as each is whole, a head alone, and the connection goes on
+    ; behind it. What stops this - a head of which a part came, one to refuse, a content, a method that changes something, no more
+    ; room - is the connection's next message once these are answered, and is looked at then as any other.
+    mov     rax, [rbx + conn.message_end]
+    cmp     rax, [rbx + conn.rlen]
+    jae     .out                            ; nothing: as with nearly every client
+    lea     rdx, [rbx + conn.request]
+    call    .may_be_followed
+    jnc     .out
+    mov     rdi, r12
+    xor     esi, esi
+    call    ha_buffer_take
+    test    rax, rax
+    jz      .out                            ; no memory: one at a time, then
+    mov     rbp, rax
+    mov     [rbx + conn.ahead], rbp
+    mov     [rbp + ahead.octets], rdx
+    mov     [rbp + ahead.turn], r14         ; the first answer to leave is this one's
+    mov     qword [rbp + ahead.first], 0
+    mov     rax, [rbx + conn.message_end]
+    mov     [rbp + ahead.end], rax
+    lea     r14, [rbp + ahead.first]        ; where the next one's address goes
+    lea     r15, [rbp + ahead.requests]     ; the next one
+    mov     dword [rsp + P_MORE], HA_AHEAD_MAX - 1
+    mov     eax, [r13 + server.limits + httpasm_h1_limits.max_head]
+    mov     [rsp + 16 + httpasm_h1_limits.max_head], eax
+    mov     eax, [r13 + server.limits + httpasm_h1_limits.max_target]
+    mov     [rsp + 16 + httpasm_h1_limits.max_target], eax
+    mov     eax, [r13 + server.limits + httpasm_h1_limits.flags]
+    mov     [rsp + 16 + httpasm_h1_limits.flags], eax
+.ahead:
+    ; Its records: as many as the server allows a request, or as fit in what is left of the buffer (one with more is refused here,
+    ; and has the connection's whole array when its turn comes).
+    mov     rdi, [rbx + conn.rbuf]
+    mov     rsi, [rbx + conn.rlen]
+    add     rdi, [rbp + ahead.end]
+    sub     rsi, [rbp + ahead.end]
+    jz      .ahead_over                     ; all that came is with the program
+    lea     r9, [r15 + aheadreq.fields]
+    mov     rax, rbp
+    add     rax, [rbp + ahead.octets]
+    sub     rax, r9
+    sar     rax, 5
+    jle     .ahead_over                     ; the buffer is full
+    mov     ecx, [r13 + server.limits + httpasm_h1_limits.max_fields]
+    mov     edx, HA_H1_DEFAULT_MAX_FIELDS
+    test    ecx, ecx
+    cmovz   ecx, edx
+    cmp     eax, ecx
+    cmova   eax, ecx
+    mov     [rsp + 16 + httpasm_h1_limits.max_fields], eax
+    mov     qword [rsp], 0                  ; the parser's resume point: each is read from its start
+    lea     rdx, [rsp]
+    lea     rcx, [rsp + 16]
+    lea     r8, [r15 + aheadreq.request]
+    call    httpasm_h1_parse_request
+    test    rax, rax
+    jle     .ahead_over                     ; not whole yet, or refused
+    lea     rdx, [r15 + aheadreq.request]
+    call    .may_be_followed
+    jnc     .ahead_over
+    test    dword [r15 + aheadreq.request + httpasm_request.flags], HTTPASM_REQUEST_CONTENT_LENGTH | HTTPASM_REQUEST_CHUNKED
+    jnz     .ahead_over
+    ; It goes along: its exchange is what .ready makes of the connection's own, without a content.
+    mov     rsi, [rbp + ahead.end]
+    add     [rbp + ahead.end], rax
+    mov     rdi, rbx
+    call    ha_tls_early                    ; HTTPS: a head that began in 0-RTT data, as .parse_head says
+    test    eax, eax
+    jz      .ahead_not_early
+    or      dword [r15 + aheadreq.request + httpasm_request.flags], HTTPASM_REQUEST_EARLY_DATA
+.ahead_not_early:
+    xor     eax, eax
+    mov     [r15 + aheadreq.answer], rax
+    mov     [r15 + aheadreq.next], rax
+    mov     [r15 + exchange.conn], rbx
+    mov     dword [r15 + exchange.state], X_DEFERRED
+    mov     [r15 + exchange.trailer_count], eax
+    mov     [r15 + exchange.body_length], rax
+    mov     [r15 + exchange.stream], rax
+    mov     dword [r15 + exchange.kind], EK_TCP
+    mov     rcx, [rbx + conn.rbuf]
+    add     rcx, [rbp + ahead.end]
+    mov     [r15 + exchange.body], rcx      ; (a valid pointer all the same: httpasm_exchange_body)
+    lea     rcx, [r15 + aheadreq.request]
+    mov     [r15 + exchange.request], rcx
+    mov     ecx, [rcx + httpasm_request.field_count]
+    shl     rcx, 5
+    lea     rcx, [r15 + rcx + aheadreq.fields]
+    mov     [r15 + exchange.trailers], rcx
+    mov     [r14], r15
+    lea     r14, [r15 + aheadreq.next]
+    mov     r15, rcx                        ; the next one: behind its records
+    dec     dword [rsp + P_MORE]
+    jnz     .ahead
+.ahead_over:
+    mov     r14, [rbp + ahead.first]
+    test    r14, r14
+    jz      .ahead_none
+    ; How many there are says how much each one's answer may have of what they leave of the buffer (exchange.room).
+    mov     eax, [rbp + ahead.octets]
+    add     eax, ebp
+    sub     eax, r15d                       ; (what is left: no buffer is as large as 4 GiB, so the low halves tell)
+    mov     ecx, HA_AHEAD_MAX - 1
+    sub     ecx, [rsp + P_MORE]
+    xor     edx, edx
+    div     ecx
+    and     eax, -16
+    mov     ecx, HA_AHEAD_ROOM
+    cmp     eax, ecx
+    cmova   eax, ecx
+    xor     ecx, ecx
+    cmp     eax, HA_AHEAD_ROOM_LEAST
+    cmovb   eax, ecx
+    mov     ebp, eax
+.ahead_next:
+    mov     [r14 + exchange.room], r15
+    mov     [r14 + exchange.room_octets], ebp
+    add     r15, rbp
+    mov     rsi, r14
+    mov     r14, [r14 + aheadreq.next]
+    inc     dword [rbx + conn.deferred]     ; (counted before ha_collect, as above)
+    mov     rdi, r12
+    call    ha_collect
+    test    r14, r14
+    jnz     .ahead_next
     jmp     .out
+.ahead_none:
+    mov     rdi, rbx                        ; none went along
+    call    ha_ahead_free
+    jmp     .out
+; .may_be_followed: whether what comes behind a request may be handed over beside it: its method is safe (RFC 9110 9.2.1), and the
+; connection goes on behind its answer. A local call. In: rdx = the request. Out: CF set when it may. Clobbers rcx, r8.
+.may_be_followed:
+    test    dword [rdx + httpasm_request.flags], HTTPASM_REQUEST_KEEP_ALIVE
+    jz      .not_followed                   ; (a test leaves CF clear)
+    movzx   ecx, word [rdx + httpasm_request.method_id]     ; (0 to 9; 0, a method the parser does not know, is not safe)
+    mov     r8d, P_SAFE_METHODS
+    bt      r8d, ecx
+.not_followed:
+    ret
 
 .h2:
     ; An HTTP/2 connection: the engine takes the input (h2.asm), with the same contract.
@@ -1704,10 +1858,143 @@ ha_conn_process:
 .end:
 
 ; -----------------------------------------------------------------------------
+; ha_ahead_answered: an answer for a connection whose requests were handed over together (conn.ahead). It goes into the output when
+; its request's turn has come, and those that came before it and are next follow; one whose turn has not come waits in its
+; request's place. Behind the last one the connection goes on with what its input holds then, as behind any answer.
+;   An answer that closes the connection, or that there is no memory for, is the last one that leaves: nothing may follow it, so
+; those behind it are let go of as they come. The connection ends at once, as behind any such answer (RFC 9112 9.6), and keeps its
+; input until they all came: their requests lie in it, and are the program's until then.
+;   In: rdi = conn (open: no zombie; conn.deferred counted down), rsi = the completion (never in the worker's spare room: a ring's exchange is
+;   never an upstream's). Out: eax = 0: the completion is the caller's, as every other; 1: it waits, and is the connection's
+;   (ha_ahead_free). Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_ahead_answered:function hidden (ha_ahead_answered.end - ha_ahead_answered)
+align 16
+ha_ahead_answered:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, 8                          ; four pushes + 8: aligned for the calls
+    mov     rbx, rdi
+    mov     r12, [rbx + conn.ahead]
+    mov     r13, rsi
+    xor     r14d, r14d                      ; 1: r13 is one that had waited, a block of malloc's, and ours to free
+    test    dword [rbx + conn.flags], C_CLOSE_AFTER | C_DRAINING
+    jnz     .dropped                        ; behind the last one that leaves. (Without this look it would wait for its turn, which does
+                                            ; not come any more, and be freed with the connection, two seconds later at the most.)
+    mov     rax, [r13 + completion.exchange]
+    cmp     rax, [r12 + ahead.turn]
+    je      .write
+    mov     [rax + aheadreq.answer], r13    ; (never the connection's own exchange, whose turn was the first)
+    mov     eax, 1
+    jmp     .out
+.write:
+    mov     rdi, rbx
+    lea     rsi, [r13 + completion_size]
+    mov     rdx, [r13 + completion.length]
+    call    ha_conn_append
+    or      eax, [r13 + completion.close]
+    mov     [rsp], eax                      ; not 0: no answer leaves behind this one
+    test    r14d, r14d
+    jz      .written
+    mov     rdi, r13
+    call    free wrt ..plt
+.written:
+    cmp     dword [rsp], 0
+    jne     .last
+    ; Whose turn is it now? The first of the others' behind the connection's own.
+    mov     rax, [r12 + ahead.turn]
+    mov     rdx, [r12 + ahead.first]
+    lea     rcx, [rbx + conn.exchange]
+    cmp     rax, rcx
+    je      .next
+    mov     rdx, [rax + aheadreq.next]
+.next:
+    test    rdx, rdx
+    jz      .over
+    mov     [r12 + ahead.turn], rdx
+    mov     r13, [rdx + aheadreq.answer]
+    test    r13, r13
+    jz      .taken                          ; still with the program
+    mov     qword [rdx + aheadreq.answer], 0
+    mov     r14d, [r13 + completion.lent]
+    xor     r14d, 1
+    jmp     .write
+.last:
+    or      dword [rbx + conn.flags], C_CLOSE_AFTER
+.dropped:
+    cmp     dword [rbx + conn.deferred], 0
+    jne     .taken                          ; (those that came and waited are freed with the buffer)
+.over:
+    ; The program has none of them any more: they leave the input together.
+    mov     rax, [r12 + ahead.end]
+    mov     [rbx + conn.message_end], rax
+    mov     rdi, rbx
+    call    ha_ahead_free
+    and     dword [rbx + conn.flags], ~(C_DEFERRED | C_HELD)
+    mov     rdi, rbx
+    call    ha_conn_finish
+    mov     rdi, rbx
+    call    ha_set_interest                 ; reading resumes
+.taken:
+    xor     eax, eax
+.out:
+    add     rsp, 8
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_ahead_free: the buffer of the requests that were handed over together goes back to the worker, and the answers that waited in it for
+; a turn that never came with it, or to the allocator where they had no room there.
+;   In: rdi = conn (the program has none of those requests any more). Nothing without such a buffer. Clobbers every caller-saved
+;   register. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_ahead_free:function hidden (ha_ahead_free.end - ha_ahead_free)
+align 16
+ha_ahead_free:
+    cmp     qword [rdi + conn.ahead], 0
+    je      .none
+    push    rbx
+    push    r12
+    push    r13                             ; three pushes: aligned for the calls
+    mov     r13, [rdi + conn.worker]
+    mov     r12, [rdi + conn.ahead]
+    mov     qword [rdi + conn.ahead], 0
+    mov     rbx, [r12 + ahead.first]
+.request:
+    test    rbx, rbx
+    jz      .give
+    mov     rdi, [rbx + aheadreq.answer]
+    mov     rbx, [rbx + aheadreq.next]
+    test    rdi, rdi
+    jz      .request                        ; as nearly always
+    cmp     dword [rdi + completion.lent], 0
+    jne     .request
+    call    free wrt ..plt
+    jmp     .request
+.give:
+    mov     rdi, r13
+    mov     rsi, r12
+    mov     rdx, [r12 + ahead.octets]
+    call    ha_buffer_give
+    pop     r13
+    pop     r12
+    pop     rbx
+.none:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_conn_finish: the current message is answered. Its octets leave the input (what follows
 ; moves to the front), the head parser starts over, and the deadline moves on: the next request
 ; gets a full timeout. A request that does not persist the connection was answered with a
-; closing response (C_CLOSE_AFTER), so nothing more is parsed. HTTPS: the 0-RTT mark moves down
+; closing response (C_CLOSE_AFTER), so nothing more is parsed; where the connection lingers behind one
+; already (C_DRAINING: ha_ahead_answered), its deadline is the linger's end, and stays. HTTPS: the 0-RTT mark moves down
 ; with the octets that left (ha_tls_consumed), so a later request is judged by its own start.
 ;   In: rdi = conn. Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -1735,8 +2022,11 @@ ha_conn_finish:
     mov     dword [rbx + conn.state], CS_HEAD
     mov     dword [rbx + conn.exchange + exchange.state], X_IDLE
     mov     dword [rbx + conn.exchange + exchange.trailer_count], 0
+    test    dword [rbx + conn.flags], C_DRAINING
+    jnz     .lingers
     mov     rdi, rbx
     call    ha_lru_touch
+.lingers:
     pop     rbx
     ret
 .end:

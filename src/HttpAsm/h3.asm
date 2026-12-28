@@ -2125,6 +2125,7 @@ ha_h3_post:
     xor     eax, eax
     mov     [rbx + completion.length], rax
     mov     [rbx + completion.close], eax
+    mov     [rbx + completion.lent], eax
     mov     eax, [rsp + PO_STATUS]
     mov     [rbx + completion.status], eax
     mov     eax, [rsp + PO_COUNT]
@@ -2965,6 +2966,7 @@ ha_h3_push:
     mov     [r12 + completion.close], ecx
     mov     [r12 + completion.status], ecx
     mov     [r12 + completion.field_count], ecx
+    mov     [r12 + completion.lent], ecx
     mov     rdi, [rdx + qconn.worker]
 .post:
     mov     rax, [rdi + worker.queue]

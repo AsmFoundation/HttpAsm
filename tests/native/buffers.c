@@ -15,6 +15,8 @@
  *   gathered   what another thread answered while the worker was busy with something else leaves in one segment a connection, however many answers it is and whether or not others are still owed, and those
  *              of a client that has gone meanwhile hurt nobody (src/HttpAsm/server.asm, handle_completions);
  *   rung       a worker that sleeps is woken twice at the most for all the answers that come until it runs again (ha_notify_worker), not once for each;
+ *   lent       a short answer to a request that was held, over HTTP/1.1 or HTTP/2, takes nothing from the allocator: the request has the room for it. No case of its own, but asked of each such
+ *              answer in all of them;
  *   crossed    clients over HTTP/2 whose requests are relayed to a third server: an answer of that one's may come between the moment in which a client's next octets reached the buffer and the one in which
  *              they are counted (io_uring), when the connection looks as if nothing were in it;
  *   overtaken  the same, made to happen: crossed meets that moment by luck, on some machines never. Here the worker stands still, twice, until both are there;
@@ -22,7 +24,9 @@
  *   kept       what a worker needs again within a second it keeps, and keeps nothing else;
  *   frames     HTTP/2's frames of the largest size that is allowed fit the first buffer, so no content of a stream asks for a larger one;
  *   refused    every buffer that a connection asks for refused in its turn: it is answered or ended, never left waiting, and the next one is served; and where others have all the buffers that the
- *              worker keeps, those as well that a connection by itself always finds there: it may only discard what comes, promise a push, or say goodbye;
+ *              worker keeps, those as well that a connection by itself always finds there: it may only want to promise a push, or to say goodbye. What it only discards it needs none for;
+ *   cut short  two clients' pipelined requests, handed over together, of which the first one's answer finds no memory: the connection ends there. The answers to the others, which come later, go nowhere and
+ *              give it no more time than it has behind any last answer; and what its client has sent and goes on sending is thrown away, not left for the kernel to answer with a reset;
  *   mixed      some tens of connections at once, their octets cut at any place and sent in any order, some of them gone in the middle: each answer is its own request's, to the last octet;
  *   folded     HTTP/2 connections that are quiet, whose states are packed away (src/HttpAsm/fold.asm): their clients, which use HPACK's tables in both directions, find both as they left them, and every
  *              late frame, window and end is answered as before; those that wait for something keep their states;
@@ -88,6 +92,7 @@ enum {
     MAX_BODY = 4 << 20,         /* the servers' max_body */
     ASKS = 600,                 /* requests of one connection, at the most */
     HELD = 256,                 /* requests that are answered later, at once */
+    SHORT = 400,                /* an answer with so much content has room in its request's memory, whatever fields the request has here */
     PATIENCE = 20,              /* s: nothing here takes so long, on a busy machine either */
     ALARM = 600,                /* s: a run that takes longer hangs */
 };
@@ -134,6 +139,7 @@ extern void *__libc_realloc(void *, size_t);
 extern void __libc_free(void *);
 
 static _Thread_local int ours;                  /* 1 on this program's own threads: only what the servers' workers ask for is counted */
+static _Thread_local long asked_here;           /* so many blocks this thread asked for, whoever's it is */
 static struct { uint8_t *at; size_t size; int class; } blocks[BLOCKS];  /* the buffers that are alive */
 static pthread_mutex_t blocks_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint8_t begins[PAGE / 16];       /* where in a page one of them ever began, by 16 octets: a pointer to elsewhere is none of them, and most need not be looked for */
@@ -231,6 +237,7 @@ void *malloc(size_t n)
 {
     static _Thread_local int self;
     int class = ours ? -1 : class_of(n);
+    asked_here++;
     if (class < 0 && !ours && atomic_load(&watched) != 0) {
         if (self == 0)
             self = (int)syscall(SYS_gettid);
@@ -426,6 +433,7 @@ static _Atomic uint32_t stands_behind;          /* a request of the kind s, or 0
 static _Atomic uint32_t nobodys;                /* a request whose client has gone before its turn came: no handler may see it */
 static _Atomic int early_ones;                  /* so many came before their clients' handshakes were over (0-RTT) */
 static _Atomic uint32_t handled;                /* the last request that came to a handler */
+static _Atomic int short_ones[2];               /* so many held requests got a short answer, over HTTP/1.1 and over HTTP/2 */
 
 /* bare: whether requests of a kind have no content (m's, which ask_fields makes, are not among them). */
 static int bare(char kind)
@@ -645,8 +653,15 @@ static void *later(void *nothing)
         size_t n, length;
         request_of(exchange, &whose, &n);
         const uint8_t *content = httpasm_exchange_body(exchange, &length);
+        int version = httpasm_exchange_request(exchange)->version;
+        long before = asked_here;
         if (httpasm_exchange_respond(exchange, 200, NULL, 0, content, length) != 0)
             broken("a held request's answer was refused");
+        if (version != 30 && length <= SHORT) {     /* (HTTP/3's exchanges have no room) */
+            if (asked_here != before)
+                broken("an answer of %zu octets to a held request took %ld blocks of the allocator's", length, asked_here - before);
+            atomic_fetch_add(&short_ones[version == 20], 1);
+        }
     }
     return nothing;
 }
@@ -2144,7 +2159,8 @@ static void scarce(void)
         }
         refused = 0;
         if (what == 0) {
-            /* The server has said its last word on this connection and waits for its client's end. What comes meanwhile would lie there unread, and the worker would come back to it for good. */
+            /* The server has said its last word on this connection and waits for its client's end. What comes meanwhile it must read, or the worker would come back to it for good, and its end would be
+             * a reset; but nobody wants it, so it goes nowhere. (Until 2026-12-28 it went into a buffer: without one the connection ended at once.) */
             l = opened(0, 0);
             long since = now();
             ask(l, 'g', 3000, "Connection: close\r\n");
@@ -2153,22 +2169,24 @@ static void scarce(void)
             refusing = 1;
             append(&l->out, &l->out_n, &l->out_room, "more", 4);
             push(l, 4);
-            struct pollfd p = { .fd = l->fd };  /* (its end is told unasked: a reset, for nobody has read the four octets) */
+            shutdown(l->fd, SHUT_WR);
+            struct pollfd p = { .fd = l->fd };  /* (the end of both ways is told unasked, and so is a reset, which it would be if anybody had left the four octets unread) */
             while ((p.revents & (POLLHUP | POLLERR)) == 0 && now() - since < 2 * LINGER)
                 poll(&p, 1, 10);
-            int early = now() - since < LINGER;
-            if (early && refused != 1)
-                broken("it ended with %d buffers refused", refused);
-            /* (A machine that was busy elsewhere for two seconds says nothing: once more.) */
-            if (!early && ++again < 5) {
+            int in_order = (p.revents & (POLLHUP | POLLERR)) == POLLHUP;
+            if (refused != 0)
+                broken("it asked for %d buffers", refused);
+            /* (A machine that was busy elsewhere for two seconds says nothing, for the server may have gone before the octets came: once more.) */
+            if (!in_order && ++again < 5) {
                 refusing = 0;
                 for (int i = 0; i < OTHERS; i++)
                     closed(others[i], 0);
                 closed(l, 0);
                 continue;
             }
-            if (!early)
-                broken("a connection that finds no buffer to discard into was not ended before its time");
+            if (!in_order)
+                broken("a connection that only discards what comes did not end with its client");
+            refusing = 0;                       /* (nobody asked: the others find what they ask for) */
         } else if (what == 1) {
             /* The record gets a buffer, and the request in it none: nobody will ever read that, so the connection ends, with a close_notify. */
             l = opened(1, 0);
@@ -2241,6 +2259,79 @@ static void scarce(void)
             unready("the server again");
         ports[1] = httpasm_server_port(servers[1]);
     }
+}
+
+/* cut_short: requests that two clients pipelined and a ring handed over together (connection.asm, struc ahead), of which the first one's answer finds no memory in the output. Nothing may follow it, so the
+ * connection ends in its place, while this program has the others still. Then
+ *   the first client's others are answered. That goes nowhere, and the connection does not take it for a new beginning: it lingers for two seconds from its end on (HA_LINGER_MS), as any, and does not
+ *   idle for a minute;
+ *   the second's are not, before it is gone. It had sent more while all three were out: that stays in the socket for as long as a request's memory is in use (C_HELD). Once nothing is to be read any more
+ *   it is thrown away, though the others are out still: a socket that is closed with octets unread resets the connection, and a reset takes along what the client has not read yet.
+ * uring: the backend. */
+static void cut_short(int uring)
+{
+    enum { CLIENTS = 2, TOGETHER = 3, LINGER = 2000 /* ms */ };
+    running = "a pipeline whose first answer finds no memory";
+    httpasm_server_options options = { .ring_slots = 16, .workers = 1, .address4 = htonl(INADDR_LOOPBACK), .flags = uring ? HTTPASM_SERVER_URING : 0 };
+    int error = 0;
+    httpasm_server *ringed = httpasm_server_create(&options, &error);
+    if (ringed == NULL || httpasm_server_start(ringed) != 0)
+        unready("a server with a ring");
+    static const char asks[] = "GET /1 HTTP/1.1\r\nHost: a\r\n\r\nGET /2 HTTP/1.1\r\nHost: a\r\n\r\nGET /3 HTTP/1.1\r\nHost: a\r\n\r\n";
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(httpasm_server_port(ringed)), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    struct timeval patience = { .tv_sec = PATIENCE };
+    int fds[CLIENTS];
+    httpasm_exchange *taken[CLIENTS][TOGETHER];
+    for (int i = 0; i < CLIENTS; i++) {
+        fds[i] = socket(AF_INET, SOCK_STREAM, 0);
+        if (fds[i] < 0 || setsockopt(fds[i], SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof patience) != 0 || connect(fds[i], (struct sockaddr *)&to, sizeof to) != 0
+            || send(fds[i], asks, sizeof asks - 1, MSG_NOSIGNAL) != (ssize_t)sizeof asks - 1)
+            unready("a client of the server with a ring");
+        int n = httpasm_ring_take(ringed, 0, taken[i], TOGETHER, PATIENCE * 1000);
+        if (n != TOGETHER)
+            broken("%d of %d requests that came in one send were handed over", n, TOGETHER);
+    }
+    if (send(fds[1], "more", 4, MSG_NOSIGNAL) != 4)
+        unready("the second client's rest did not go");
+    pause_ms(50);                               /* (the worker meets it, and leaves it; on a busy machine perhaps not yet, and then this run shows less) */
+
+    long since = now();
+    for (int i = 0; i < CLIENTS; i++) {
+        refused = 0;
+        left_alone = 0;
+        refusing = 1;                           /* the larger buffer that the worker needs for this answer */
+        if (httpasm_exchange_respond(taken[i][0], 200, NULL, 0, answers[0], 30000) != 0)
+            broken("the first answer was not taken");
+        char octet;
+        ssize_t came = recv(fds[i], &octet, 1, 0);
+        if (came != 0 || refused != 1)
+            broken("%d buffers were refused, and then came %s", refused, came > 0 ? "an answer" : came == 0 ? "the end" : "no end, or a reset");
+    }
+
+    pause_ms(LINGER / 4);
+    for (int k = TOGETHER - 1; k > 0; k--)      /* one with a block of its own, and one that lies beside its request */
+        if (httpasm_exchange_respond(taken[0][k], 200, NULL, 0, answers[0], k == 1 ? 100 : 30000) != 0)
+            broken("answer %d, which goes nowhere, was not taken", k + 1);
+    while (send(fds[0], "x", 1, MSG_NOSIGNAL) == 1) {   /* (thrown away while the connection lingers, refused once it is gone) */
+        if (now() - since > PATIENCE * 1000 / 2)
+            broken("the connection is still there %ld ms after its end", now() - since);
+        pause_ms(20);
+    }
+    if (now() - since < LINGER - 50)            /* (its time began behind `since`; the worker's clock goes in steps) */
+        broken("the connection was gone %ld ms after its end: a late answer took the rest of its time", now() - since);
+
+    pause_ms(LINGER / 4);                       /* (the second one's time ended a moment behind the first one's) */
+    struct pollfd p = { .fd = fds[1] };
+    poll(&p, 1, 0);
+    if (p.revents & POLLERR)
+        broken("a connection's end became a reset: what its client had sent was left unread");
+    for (int k = TOGETHER - 1; k > 0; k--)
+        if (httpasm_exchange_respond(taken[1][k], 200, NULL, 0, answers[0], k == 1 ? 100 : 30000) != 0)
+            broken("answer %d to a client that is gone was not taken", k + 1);
+    for (int i = 0; i < CLIENTS; i++)
+        close(fds[i]);
+    httpasm_server_stop(ringed);
+    httpasm_server_destroy(ringed);
 }
 
 /* folded: HTTP/2 connections that are quiet, whose states are packed away. Nothing of that may be seen by their clients but the memory that the server gives back. */
@@ -3394,6 +3485,8 @@ static void on(int uring, int over_quic, int rounds)
         mixed();
     }
     seed = first;
+    if (short_ones[0] < 4 * rounds || short_ones[1] < 4 * rounds)
+        broken("too few short answers to held requests for anything to be shown: %d over HTTP/1.1, %d over HTTP/2", short_ones[0], short_ones[1]);
     folded();
     crowded();
     running = "after all of them";
@@ -3404,6 +3497,7 @@ static void on(int uring, int over_quic, int rounds)
     for (int secure = 0; secure < 2; secure++)
         asked[4 + secure] = without_memory(secure, 0, FIRST + 1000);
     scarce();
+    cut_short(uring);
     stopped();
     if (asked[0] < 3 || asked[1] < 3 || asked[2] < 5 || asked[3] < 5 || asked[4] < 3 || asked[5] < 5)
         broken("too few buffers were refused for anything to be shown: %d, %d, %d, %d; with long heads %d and %d", asked[0], asked[1], asked[2], asked[3], asked[4], asked[5]);

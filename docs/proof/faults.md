@@ -10,7 +10,7 @@ turn, at every point a whole server's life reaches, and requires the server to s
 One run of the scenario is a whole life, through the public API as any caller drives it:
 
 - **The cleartext server:** created and started on 127.0.0.1 and ::1; an HTTP/1.1 request; a deferred one
-  answered from another thread; a chunked 40 KB upload with a trailer, echoed; over QUIC, hq-interop
+  answered from another thread; requests that a client pipelined, taken together from a ring and answered in any order, with short answers and long ones; a chunked 40 KB upload with a trailer, echoed; over QUIC, hq-interop
   requests over IPv4 and IPv6 and the same over HTTP/3 (a GET whose QPACK instruction comes cut, a POST
   with a body and trailers deferred and answered with 256 KiB), HTTP/3 pushes; HTTP/2 requests whose
   heads span CONTINUATION frames, uploads with trailers, a 256 KiB answer past its stream's window,

@@ -725,7 +725,7 @@ ha_tls_flush:
 .closing_sent:
     test    dword [rbx + conn.flags], C_PEER_DONE
     jnz     .failed                         ; nothing left to drain: close now
-    and     dword [rbx + conn.flags], ~C_CLOSE_AFTER
+    and     dword [rbx + conn.flags], ~(C_CLOSE_AFTER | C_HELD)     ; (as ha_conn_flush's)
     or      dword [rbx + conn.flags], C_DRAINING
     mov     edi, [rbx + conn.fd]
     mov     esi, SHUT_WR

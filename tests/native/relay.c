@@ -16,8 +16,9 @@
  *   - the connection's end, before anything of an answer came: an answer goes whole or not at all (tests/native/edges.c), and the window is wide enough for all of one here.
  * The last three only where an allocation failed. Then memory is there again, and the next request must have the origin's answer.
  *
- * An answer from another thread has no such room: any number of those may wait for one worker at once, which frees each. So a thread of this program's answers a deferred request, first without memory, which must be refused for that
- * reason however little is said, and then with it.
+ * And since 2026-12-28 an answer lies in the memory that its request has left over, where that is enough, and asks for none (exchange.room). So some of the requests here have as many fields as it takes to leave nothing, and the
+ * rest none but their own: what a worker's own room is for shows with the first kind alone. How many that is this program finds out by itself, with an answer from another thread. Such a one never gets the worker's room, for any
+ * number of them may wait for one worker at once, which frees each: a status alone, given without memory, is taken beside a request of few fields and refused, for that reason, beside one of many. Then it is given with memory.
  *
  * And nothing is wrong with the origin where no connection to it can be made: a client is told 503 for that too, once the upstream has tried for as long as it may (TRY). So the proxy's worker gets no socket, for each of the three
  * reasons there are (EMFILE, ENFILE, ENOBUFS). And it loses its allocations in the same way over connections that are still to be made, from the first one of a request's handler on. A connection's own must be among them, or nothing was
@@ -59,6 +60,7 @@
 enum {
     LARGE = 300000,             /* the largest content there is */
     MOST = 60,                  /* more allocations than one request makes on its way: a sweep that has not ended by then never does */
+    FIELDS = 128,               /* so many fields a server takes of a request unless it is told otherwise (max_fields), Host among them */
     ALL = 999,                  /* so many failures: every allocation from there on */
     TRY = 200,                  /* ms: a request whose connection to the origin broke waits for another, and where none can be made for so long it is told so (httpasm_upstream_options.try_duration_ms). That it waits is no fault.
                                    (The upstream looks every 250 ms: one look, and it is over) */
@@ -68,12 +70,16 @@ enum {
 
 static const int runs_of[] = { 1, 2, 3, ALL };  /* how many fail in a row */
 
-/* What is asked for: a content that fits everywhere, into an input as it is at first and into an output; one for which both have to grow; and that one's head, which declares it and has nothing behind it. */
+/* What is asked for: a content that fits everywhere, into an input as it is at first and into an output; one for which both have to grow; and that one's head, which declares it and has nothing behind it. The first and the last
+ * once by a request that leaves room for a short answer, and once by one that does not. */
 typedef struct {
     const char *method;
     size_t n;                   /* the content's octets */
+    int full;                   /* 1: the request has as many fields as leave no room beside it (full_of) */
 } asking;
-static const asking askings[] = { { "GET", 1000 }, { "GET", LARGE }, { "HEAD", LARGE } };
+static const asking askings[] = { { "GET", 1000, 0 }, { "GET", 1000, 1 }, { "GET", LARGE, 0 }, { "HEAD", LARGE, 0 }, { "HEAD", LARGE, 1 } };
+static int fields;                              /* so many fields has the next request besides those that it needs */
+static int full_of[3];                          /* and with so many over HTTP/1.1 [1] and over HTTP/2 [2] it leaves room for no answer (answered_later) */
 
 /* follow: so many of the octets that an answer declares come behind its head. */
 static size_t follow(const asking *what, long length)
@@ -290,7 +296,8 @@ static void own_done(void *context, httpasm_exchange *exchange, const httpasm_cl
         broken("a status alone was refused in a done(): %d", result);
 }
 
-/* later: (a thread) a deferred request's answer, a status alone, given without memory and then with it. */
+/* later: (a thread) a deferred request's answer, a status alone, given without memory, and with it where that was refused. */
+static _Atomic int later_refused, later_over;   /* whether it was; and that the thread is done, behind which another one may lose its memory */
 static void *later(void *exchange)
 {
     who = LATE;
@@ -299,11 +306,12 @@ static void *later(void *exchange)
     int result = httpasm_exchange_respond(exchange, 503, NULL, 0, NULL, 0);
     failing = 0;
     loses = WORKER;
-    if (result != -ENOMEM)
-        broken("without memory another thread's answer was not refused for it: %d", result);
-    result = httpasm_exchange_respond(exchange, 503, NULL, 0, NULL, 0);
-    if (result != 0)
+    if (result != 0 && result != -ENOMEM)
+        broken("without memory another thread's answer was refused for something else: %d", result);
+    later_refused = result != 0;
+    if (result != 0 && (result = httpasm_exchange_respond(exchange, 503, NULL, 0, NULL, 0)) != 0)
         broken("another thread's answer was refused: %d", result);
+    later_over = 1;
     return NULL;
 }
 
@@ -403,10 +411,14 @@ static int judged(int status, long length, size_t n)
 /* over_1: a request over HTTP/1.1. Returns what came of it. */
 static int over_1(const asking *what)
 {
-    char request[64];
+    char request[64 + 6 * FIELDS];
     uint8_t *end;
+    size_t k = (size_t)snprintf(request, sizeof request, "%s /%zu HTTP/1.1\r\nHost: a\r\n", what->method, what->n);
+    for (int i = 0; i < fields; i++, k += 6)
+        memcpy(request + k, "f: 1\r\n", 6);
+    memcpy(request + k, "\r\n", 2);
     opened();
-    sent(request, (size_t)snprintf(request, sizeof request, "%s /%zu HTTP/1.1\r\nHost: a\r\n\r\n", what->method, what->n));
+    sent(request, k + 2);
     while ((end = memmem(in, have, "\r\n\r\n", 4)) == NULL)
         if (!more()) {
             if (have != 0)
@@ -456,19 +468,22 @@ static long value_of(const httpasm_field *field)
 /* over_2: a request over HTTP/2, whose windows take any content at once. Returns what came of it. */
 static int over_2(const asking *what)
 {
-    /* The preface; SETTINGS: INITIAL_WINDOW_SIZE 2^20; WINDOW_UPDATE of the connection's by as much; and the request, its fields by RFC 7541's static names (2 :method, 6 :scheme http, 4 :path, 1 :authority). */
+    /* The preface; SETTINGS: INITIAL_WINDOW_SIZE 2^20; WINDOW_UPDATE of the connection's by as much; and the request, its fields by RFC 7541's static names (2 :method, 6 :scheme http, 4 :path, 1 :authority), those besides as
+     * literals that no table takes. */
     static const uint8_t opening[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" "\0\0\x06\x04\0\0\0\0\0" "\0\x04\0\x10\0\0" "\0\0\x04\x08\0\0\0\0\0" "\0\x10\0";
-    uint8_t request[sizeof opening + 64], *p = request;
+    uint8_t request[sizeof opening + 64 + 5 * FIELDS], *p = request;
     char path[16];
-    int k = snprintf(path, sizeof path, "/%zu", what->n), m = (int)strlen(what->method);
+    int k = snprintf(path, sizeof path, "/%zu", what->n), m = (int)strlen(what->method), length_of_head = 2 + m + 1 + 2 + k + 3 + 5 * fields;
     memcpy(p, opening, sizeof opening), p += sizeof opening;       /* (its last octet, a string's 0, is the WINDOW_UPDATE's) */
-    const uint8_t head[9] = { 0, 0, (uint8_t)(2 + m + 1 + 2 + k + 3), HEADERS, END_STREAM | END_HEADERS, 0, 0, 0, 1 };
+    const uint8_t head[9] = { 0, (uint8_t)(length_of_head >> 8), (uint8_t)length_of_head, HEADERS, END_STREAM | END_HEADERS, 0, 0, 0, 1 };
     memcpy(p, head, 9), p += 9;
     *p++ = 0x02, *p++ = (uint8_t)m;
     memcpy(p, what->method, (size_t)m), p += m;
     *p++ = 0x86, *p++ = 0x04, *p++ = (uint8_t)k;
     memcpy(p, path, (size_t)k), p += k;
     memcpy(p, "\x01\x01" "a", 3), p += 3;
+    for (int i = 0; i < fields; i++, p += 5)
+        memcpy(p, "\0\1f\0011", 5);
     if (httpasm_hpack_init(table, httpasm_hpack_size(4096), 4096, 0) != 0)
         unready("the client's HPACK table");
     opened();
@@ -566,7 +581,8 @@ static void outlived(void)
 /* asked: one request, the plan its worker follows, and then one more with memory there again. */
 static int asked(int version, int which, const asking *what, int first, int fail)
 {
-    snprintf(running, sizeof running, "%s /%zu over HTTP/%s, the origin over %s; %d allocations left alone, then %d fail", what->method, what->n, version == 1 ? "1.1" : "2", way_names[which], first, fail);
+    fields = what->full ? full_of[version] : 0;
+    snprintf(running, sizeof running, "%s /%zu over HTTP/%s with %d fields more, the origin over %s; %d allocations left alone, then %d fail", what->method, what->n, version == 1 ? "1.1" : "2", fields, way_names[which], first, fail);
     through = which;
     plan_first = first;
     plan_fail = fail;
@@ -592,14 +608,15 @@ static int asked(int version, int which, const asking *what, int first, int fail
     return failed;
 }
 
-/* swept: requests that lose so many allocations behind each of those that the one before had left alone, until one loses none. Returns how many were left alone then. */
+/* swept: requests that lose so many allocations behind each of those that the one before had left alone, until one loses none. Returns how many were left alone then: none only where a short answer has room beside its request,
+ * for nothing else on its way needs any. */
 static int swept(int version, int which, const asking *what, int fail)
 {
     int first = 0;
     while (asked(version, which, what, first, fail) != 0)
         if (++first == MOST)
             broken("%d allocations were left alone, and there was still one to fail", first);
-    if (first == 0)
+    if (first == 0 && (what->full || follow(what, (long)what->n) == LARGE))
         broken("no allocation failed: nothing was shown");
     return first;
 }
@@ -619,23 +636,37 @@ static void over_new_connections(int version, int which)
     from_start = 0;
 }
 
-/* answered_later: a request that another thread answers, over each version. */
+/* answered_later: requests that another thread answers, over each version, with ever more fields. It finds out with how many of them a request has left room for not even a status (full_of): the least number, by which there is
+ * room for nothing else either. (Over HTTP/2 more than those leave some again, for a head that is too long for its stream's block gets one of its own.) */
 static void answered_later(void)
 {
     through = LATER;
     for (int version = 1; version <= 2; version++) {
-        snprintf(running, sizeof running, "a request over HTTP/%s that another thread answers", version == 1 ? "1.1" : "2");
-        int outcome = version == 1 ? over_1(&askings[0]) : over_2(&askings[0]);
-        if (outcome != OWN)
-            broken("it had %s, not its 503", outcome_names[outcome]);
+        full_of[version] = 0;
+        for (fields = 0; fields + (version == 1 ? 1 : 4) <= FIELDS; fields++) {        /* (besides its own: Host, or the four that begin with a colon) */
+            snprintf(running, sizeof running, "a request over HTTP/%s with %d fields more that another thread answers", version == 1 ? "1.1" : "2", fields);
+            later_over = 0;
+            int outcome = version == 1 ? over_1(&askings[0]) : over_2(&askings[0]);
+            if (outcome != OWN)
+                broken("it had %s, not its 503", outcome_names[outcome]);
+            while (!later_over)
+                usleep(20);
+            if (later_refused && fields == 0)
+                broken("a status alone was refused for want of memory, beside a request that has hardly a field");
+            if (later_refused && full_of[version] == 0)
+                full_of[version] = fields;
+        }
+        if (full_of[version] == 0)
+            broken("there is room for an answer beside every request: nothing would be shown");
     }
+    fields = 0;
 }
 
-/* a_server: a server of one worker, listening. */
-static httpasm_server *a_server(httpasm_handler handler, int uring)
+/* a_server: a server of one worker, listening. most: the fields that it takes of a request, 0 for what is said nowhere. */
+static httpasm_server *a_server(httpasm_handler handler, int uring, uint32_t most)
 {
     int error = 0;
-    httpasm_server_options options = { .handler = handler, .workers = 1, .address4 = htonl(INADDR_LOOPBACK), .flags = uring ? HTTPASM_SERVER_URING : 0 };
+    httpasm_server_options options = { .handler = handler, .workers = 1, .address4 = htonl(INADDR_LOOPBACK), .flags = uring ? HTTPASM_SERVER_URING : 0, .limits.max_fields = most };
     httpasm_server *server = httpasm_server_create(&options, &error);
     if (server == NULL || httpasm_server_start(server) != 0)
         unready("a server");
@@ -649,7 +680,7 @@ static void without_sockets(int uring)
     through = ONCE_1;
     for (size_t i = 0; i < sizeof reasons / sizeof reasons[0]; i++) {
         snprintf(running, sizeof running, "a request through a proxy that gets no socket (errno %d)", reasons[i]);
-        httpasm_server *front = a_server(front_handler, uring);
+        httpasm_server *front = a_server(front_handler, uring, 0);
         port = httpasm_server_port(front);
         no_socket = reasons[i];
         int outcome = over_1(&askings[0]);
@@ -666,7 +697,7 @@ static void backend(int uring)
 {
     long before = live;
     int error = 0;
-    httpasm_server *origin = a_server(origin_handler, uring), *front = a_server(front_handler, uring);
+    httpasm_server *origin = a_server(origin_handler, uring, 2 * FIELDS), *front = a_server(front_handler, uring, 0);      /* (the origin gets the client's fields and the proxy's own) */
     port = httpasm_server_port(front);
     for (int i = 0; i < WAYS; i++) {
         httpasm_upstream_member member = { .flags = i == KEPT_2 || i == ONCE_2 ? HTTPASM_UPSTREAM_MEMBER_H2C : HTTPASM_UPSTREAM_MEMBER_PLAIN };
@@ -689,6 +720,7 @@ static void backend(int uring)
 
     memset(seen, 0, sizeof seen);
     requests = deepest = 0;
+    answered_later();                           /* (first: it says what a full request is) */
     for (int version = 1; version <= 2; version++)
         for (int which = 0; which < WAYS; which++) {
             if (which == ONCE_1 || which == ONCE_2) {
@@ -705,7 +737,7 @@ static void backend(int uring)
             }
         }
 
-    answered_later();
+    fields = 0;
     without_sockets(uring);
 
     httpasm_server_stop(front);
@@ -721,8 +753,8 @@ static void backend(int uring)
         broken("%ld blocks of the library's are left behind", live - before);
     if (seen[OWN] == 0)
         broken("the proxy never had to answer by itself: nothing was shown");
-    printf("relay: %s: %ld requests, up to %d allocations behind each: %ld had the origin's answer, %ld a 503, %ld a reset, %ld the connection's end; nobody waited\n",
-           uring ? "io_uring" : "epoll", requests, deepest, seen[WHOLE], seen[OWN], seen[RESET], seen[CLOSED]);
+    printf("relay: %s: %ld requests, up to %d allocations behind each: %ld had the origin's answer, %ld a 503, %ld a reset, %ld the connection's end; nobody waited. %d fields over HTTP/1.1 and %d over HTTP/2 leave no room for an answer\n",
+           uring ? "io_uring" : "epoll", requests, deepest, seen[WHOLE], seen[OWN], seen[RESET], seen[CLOSED], full_of[1], full_of[2]);
 }
 
 int main(int argc, char **argv)

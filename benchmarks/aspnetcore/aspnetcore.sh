@@ -269,7 +269,8 @@ ratio_median() {
   echo "# ASP.NET Core server, $(date '+%F %H:%M')"
   echo
   echo "- Machine: $(lscpu | awk -F: '/^ *Model name/ {gsub(/^ +/, "", $2); print $2}'), $(nproc) logical CPUs; kernel $(uname -r)"
-  echo "- Servers and the in-process runs on CPU $server_cpus (one core); load generators on CPUs $client_cpus"
+  width="$(taskset -c "$server_cpus" nproc)"
+  echo "- Servers and the in-process runs on CPU $server_cpus ($([ "$width" = 1 ] && echo "one core" || echo "$width of them")); load generators on CPUs $client_cpus"
   echo "- Versions: HttpAsm $measured; ASP.NET Core $("$dotnet" --list-runtimes | awk '/AspNetCore.App/ {v = $2} END {print v}'); $(wrk -v 2>&1 | head -1 | awk '{print "wrk " $2}'), h2load $(h2load --version | awk '{print $2}')"
   if [ -n "${HTTPASM_BASE_LIB:-}" ]; then echo "- The base library: $base_name"; fi
   if [ -n "${HTTPASM_BASE_APP:-}" ]; then echo "- The base, HttpAsm's ASP.NET Core server with its library: $base_name"; fi
@@ -304,12 +305,14 @@ ratio_median() {
   fi
   echo
   echo "Kestrel's share = Kestrel's CPU per request - the same app alone; the best HttpAsm's server could"
-  echo "cost = HttpAsm's network side (httpasm) + the app alone, before its hand-off:"
+  echo "cost = HttpAsm's network side (httpasm) + the app alone, before its hand-off (-: httpasm was not measured):"
   echo
   echo "| scenario | app | Kestrel | app alone | Kestrel's share | httpasm + app alone | Kestrel / that |"
   echo "|---|---|---:|---:|---:|---:|---:|"
+  # (without httpasm among SERVERS nothing is known of the best possible: until 2026-12-28 it was taken for free then, and the
+  # reports of four processors say that Kestrel costs 52 times as much as that)
   for scenario in h1 h1-pipelined h2 json-h1; do
-    net="$(median 2 "${results["${scenario/json-h1/h1}|httpasm"]:-}")"
+    net="${results["${scenario/json-h1/h1}|httpasm"]:-}"; [ -z "$net" ] || net="$(median 2 "$net")"
     for kind in minimal raw; do
       [ "$scenario" = json-h1 ] && [ "$kind" = raw ] && continue
       [ -n "${results["$scenario|kestrel-$kind"]:-}" ] || continue
@@ -317,7 +320,7 @@ ratio_median() {
       k="$(median 2 "${results["$scenario|kestrel-$kind"]}")"
       a="$(median 2 "${results["alone|$apath"]}")"
       awk -v s="$scenario" -v app="$kind" -v k="$k" -v a="$a" -v n="$net" \
-        'BEGIN { printf "| %s | %s | %.3f | %.3f | %.3f (%.0f%%) | %.3f | %.2fx |\n", s, app, k, a, k - a, 100 * (k - a) / k, n + a, k / (n + a) }'
+        'BEGIN { printf "| %s | %s | %.3f | %.3f | %.3f (%.0f%%) | %s | %s |\n", s, app, k, a, k - a, 100 * (k - a) / k, n == "" ? "-" : sprintf("%.3f", n + a), n == "" ? "-" : sprintf("%.2fx", k / (n + a)) }'
     done
   done
   echo
@@ -327,7 +330,7 @@ ratio_median() {
   echo "| scenario | server | CPU µs/request | Kestrel / it (paired) | above httpasm + app alone |"
   echo "|---|---|---:|---:|---:|"
   for scenario in h1 h1-pipelined h2 json-h1; do
-    net="$(median 2 "${results["${scenario/json-h1/h1}|httpasm"]:-}")"
+    net="${results["${scenario/json-h1/h1}|httpasm"]:-}"; [ -z "$net" ] || net="$(median 2 "$net")"
     for entry in "${servers[@]}"; do
       IFS=: read -r name _ _ _ <<<"$entry"
       [[ "$name" == aspnet-* ]] || continue
@@ -338,7 +341,7 @@ ratio_median() {
       a="$(median 2 "${results["alone|$apath"]}")"
       r="$(ratio_median "${results["$scenario|kestrel-$kind"]:-}" "${results["$scenario|$name"]}")"
       awk -v s="$scenario" -v n="$name" -v c="$c" -v r="$r" -v a="$a" -v net="$net" \
-        'BEGIN { printf "| %s | %s | %.3f | %sx | %+.3f |\n", s, n, c, r, c - (net + a) }'
+        'BEGIN { printf "| %s | %s | %.3f | %sx | %s |\n", s, n, c, r, net == "" ? "-" : sprintf("%+.3f", c - (net + a)) }'
     done
   done
   if [ -n "$base_app" ]; then

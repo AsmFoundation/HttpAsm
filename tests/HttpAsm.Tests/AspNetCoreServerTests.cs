@@ -90,6 +90,52 @@ public sealed class AspNetCoreServerTests
         Assert.Equal("later", await host.Client.GetStringAsync("/later", Ct));
     }
 
+    /// <summary>
+    /// Requests that a client pipelines run side by side where the app does not run on the worker: here each of ten waits until the last one runs, which
+    /// a server that takes them one at a time never lets happen. The client reads the answers in its requests' order, though the last request's was the first to be
+    /// ready; and a POST behind them, which must not run beside anything, sees all ten done.
+    /// </summary>
+    /// <param name="model">The model: "ring" (the taker runs it) or "ringpool" (the thread pool does).</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("ring")]
+    [InlineData("ringpool")]
+    public async Task RunsAPipelineSideBySide(string model)
+    {
+        Platform.RequireLinuxX64();
+        const int Together = 10;
+        var last = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int done = 0;
+        await using var host = await AppHost.StartAsync(model, app =>
+        {
+            app.MapGet("/{n:int}", async (int n) =>
+            {
+                if (n == Together - 1)
+                {
+                    last.SetResult();
+                }
+                else
+                {
+                    await last.Task.WaitAsync(TimeSpan.FromSeconds(20), Ct);
+                    await Task.Delay(Together - n, Ct);              // (the later ones first)
+                }
+
+                Interlocked.Increment(ref done);
+                return $"answer {n}";
+            });
+            app.MapPost("/after", () => $"{Volatile.Read(ref done)} were done");
+        });
+        using var c = new RawConnection(host.Port, timeoutMs: 30_000);
+        c.Send(string.Concat(Enumerable.Range(0, Together).Select(n => $"GET /{n} HTTP/1.1\r\nHost: t\r\n\r\n"))
+            + "POST /after HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n");
+        for (int n = 0; n < Together; n++)
+        {
+            Assert.Equal($"answer {n}", c.ReadResponse().Text);
+        }
+
+        Assert.Equal($"{Together} were done", c.ReadResponse().Text);
+    }
+
     /// <summary>A request body reaches the app whole (100 KiB, read before the app runs) and is echoed back.</summary>
     /// <param name="model">The model: "inlined", "ring" (the taker runs it) or "ringpool" (the thread pool does).</param>
     /// <returns>The test.</returns>

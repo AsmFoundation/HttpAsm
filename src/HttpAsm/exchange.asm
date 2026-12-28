@@ -12,7 +12,8 @@
 ; pure: no worker state is touched), posts it to the connection's worker on a lock-free stack,
 ; and rings the worker's eventfd if the worker sleeps (ha_notify_worker; a busy worker takes its
 ; stack at the end of its turn). The worker appends the octets and resumes the connection.
-; Pipelined requests behind a deferred one wait for it: responses leave in request order.
+; Pipelined requests behind a deferred one wait for it: responses leave in request order. (With ring delivery
+; those that may be worked on side by side are deferred together, and their answers put in that order: connection.asm.)
 ; =============================================================================
 default rel
 %include "httpasm.inc"
@@ -298,31 +299,33 @@ httpasm_exchange_respond:
 .body_decided:
     cmp     qword [rbx + exchange.stream], 0
     jne     .later_h2
-    ; The response record. The Date is formatted on this thread: the worker's cached value
-    ; belongs to the worker.
+    ; The response record.
     lea     rdi, [rsp + httpasm_response_size]
-    call    ha_date_format
+    mov     rsi, [rbx + exchange.conn]
+    mov     rsi, [rsi + conn.worker]
+    call    ha_date_now
     lea     rax, [rsp + httpasm_response_size]
     mov     [rsp + httpasm_response.date], rax
     mov     [rsp + httpasm_response.fields], r13
     mov     [rsp + httpasm_response.field_count], r14d
     mov     [rsp + httpasm_response.status], r12w
     mov     [rsp + httpasm_response.content_length], rbp
-    mov     rcx, [rbx + exchange.conn]
-    mov     al, [rcx + conn.request + httpasm_request.version]
+    mov     rcx, [rbx + exchange.request]   ; (its own: one of a pipeline's is not the connection's)
+    mov     al, [rcx + httpasm_request.version]
     mov     [rsp + httpasm_response.request_version], al
-    mov     ax, [rcx + conn.request + httpasm_request.method_id]
+    mov     ax, [rcx + httpasm_request.method_id]
     mov     [rsp + httpasm_response.request_method], al
     mov     eax, HTTPASM_RESPONSE_LENGTH
-    test    dword [rcx + conn.request + httpasm_request.flags], HTTPASM_REQUEST_KEEP_ALIVE
+    test    dword [rcx + httpasm_request.flags], HTTPASM_REQUEST_KEEP_ALIVE
     jnz     .persists
     or      eax, HTTPASM_RESPONSE_CLOSE
 .persists:
     mov     [rsp + httpasm_response.flags], eax
+    mov     rcx, [rbx + exchange.conn]
     ; (M4 step 7d) The server's HTTP/3 advertisement on an HTTPS connection's first final answer, as ha_conn_respond
     ; gives it (read on this thread: the start wrote it before any worker ran, and nothing writes it while the server
-    ; runs). conn.advertised is read here, off the worker: an HTTP/1.1 connection has one deferred answer at most, so
-    ; the worker writes no answer of its own meanwhile, and a stale 0 would only advertise once more.
+    ; runs). conn.advertised is read here, off the worker, which writes no answer of its own to an HTTP/1.1 connection while
+    ; one is deferred. A stale 0 would only advertise once more, as do two threads that answer one pipeline's requests at once.
     xor     eax, eax
     mov     [rsp + httpasm_response.alt_svc_length], eax
     mov     [rsp + httpasm_response.alt_svc], rax
@@ -338,8 +341,26 @@ httpasm_exchange_respond:
     mov     [rsp + httpasm_response.alt_svc], rax
 .advertised:
 
-    ; Serialize into a completion: its header, the response head, the body. The head's size is
-    ; not known before writing it: start with 1 KiB and double until it fits.
+    ; Serialize into a completion: its header, the response head, the body. Where that fits it goes into the exchange's own room (exchange.room),
+    ; which costs nothing. A block of malloc's costs most where one thread takes it and another gives it back, as here: the
+    ; heap then grew and shrank with every batch of answers, page faults included (a sixth of a pipelined request's cost until 2026-12-28).
+    xor     ecx, ecx
+    cmp     dword [rsp + RESPOND_BODY], 0
+    cmovne  rcx, rbp                        ; the body's octets: none when it is not sent
+    mov     esi, [rbx + exchange.room_octets]
+    sub     rsi, completion_size
+    jbe     .no_room                        ; (none at all)
+    sub     rsi, rcx
+    jbe     .no_room                        ; the body alone is longer
+    mov     r13, [rbx + exchange.room]      ; the completion (the fields are in the record)
+    mov     dword [r13 + completion.lent], 1
+    lea     rdi, [r13 + completion_size]
+    mov     rdx, rsp
+    call    httpasm_h1_write_response
+    test    rax, rax
+    jnz     .written                        ; there, or refused
+.no_room:
+    ; Its own block. The head's size is not known before writing it: start with 1 KiB and double until it fits.
     mov     r12d, HA_ANSWER_HEAD            ; the room for the head (the status is in the record now)
 .allocate:
     xor     eax, eax
@@ -347,12 +368,14 @@ httpasm_exchange_respond:
     cmovne  rax, rbp                        ; the body's room: none when it is not sent
     lea     rdi, [r12 + rax + completion_size]
     call    malloc wrt ..plt
+    xor     ecx, ecx                        ; malloc's: completion.lent 0
     test    rax, rax
     jnz     .allocated
     call    .spare                          ; (a head without the program's fields has room in the first 1 KiB: r12 is that still)
     test    rax, rax
     jz      .no_memory
 .allocated:
+    mov     [rax + completion.lent], ecx
     mov     r13, rax                        ; the completion (the fields are in the record)
     lea     rdi, [r13 + completion_size]
     mov     rsi, r12
@@ -382,7 +405,7 @@ httpasm_exchange_respond:
     lea     rdi, [r13 + completion_size + r14]
     mov     rsi, r15
     mov     rcx, rbp
-    rep     movsb
+    COPY_OCTETS
     add     r14, rbp
 .no_body:
     mov     [r13 + completion.length], r14
@@ -390,6 +413,7 @@ httpasm_exchange_respond:
     mov     qword [r13 + completion.stream], 0  ; HTTP/1.1 (malloc'd: every field the worker
     mov     rax, [rbx + exchange.conn]          ; reads is set, this one decides the path)
     mov     [r13 + completion.conn], rax
+    mov     [r13 + completion.exchange], rbx
     xor     ecx, ecx
     test    dword [rsp + httpasm_response.flags], HTTPASM_RESPONSE_CLOSE
     setnz   cl
@@ -413,20 +437,20 @@ httpasm_exchange_respond:
     ; once done() returned (upstream.asm). worker.cb_answered tells it so; the exchange is not
     ; read again after this, since an HTTP/2 stream's answer may free its stream.
     mov     rax, [rbx + exchange.conn]
-    mov     r12, [rax + conn.worker]
-    mov     dword [r12 + worker.cb_answered], 1
+    mov     rax, [rax + conn.worker]
+    mov     dword [rax + worker.cb_answered], 1
     mov     rdi, r13
-    call    ha_completion_apply
-    mov     rax, r12
-    call    .release
+    call    ha_completion_apply             ; (the completion is its to free)
     xor     eax, eax
     jmp     .out
 .refused:
     sub     rax, HTTPASM_ERROR_RULE         ; the writer's -rule as the rule's code, apart from errno's
     mov     r12, rax
-    mov     rax, [rbx + exchange.conn]
-    mov     rax, [rax + conn.worker]
-    call    .release
+    cmp     dword [r13 + completion.lent], 0
+    jne     .nothing_kept                   ; the exchange's room, or the worker's: as free as it was
+    mov     rdi, r13
+    call    free wrt ..plt
+.nothing_kept:
     call    .give_back                      ; the caller may answer again, correctly
     mov     rax, r12
     jmp     .out
@@ -470,13 +494,22 @@ httpasm_exchange_respond:
     dec     ecx
     jmp     .h2_strings
 .h2_sized:
+    mov     eax, [rbx + exchange.room_octets]
+    cmp     rdi, rax
+    ja      .h2_allocate
+    mov     rax, [rbx + exchange.room]      ; behind the stream, in its block: nothing to take and nothing to give back
+    mov     ecx, 1
+    jmp     .h2_allocated
+.h2_allocate:
     call    malloc wrt ..plt
+    xor     ecx, ecx
     test    rax, rax
     jnz     .h2_allocated
     call    .spare
     test    rax, rax
     jz      .no_memory
 .h2_allocated:
+    mov     [rax + completion.lent], ecx
     mov     [rsp + httpasm_response_size], rax      ; the completion (the date slot is unused here)
     mov     rdx, rax
     mov     rax, [rbx + exchange.conn]
@@ -641,7 +674,9 @@ httpasm_exchange_respond:
     ; answer goes now, or its connection ends where the output cannot take it either (ha_completion_apply). One posted from
     ; another thread waits in the worker's queue, beside others, so it has no such room, and its caller hears -ENOMEM.
     ;   A local call (one return address): the frame's slots sit 8 octets higher here.
-    ;   In: rbx = the exchange, r14d = its answer's fields, rbp = the content's length. Out: rax = the room, or 0. Clobbers nothing else.
+    ;   In: rbx = the exchange, r14d = its answer's fields, rbp = the content's length. Out: rax = the room, or 0; ecx = 1, what
+    ;   completion.lent says of it. Clobbers nothing else.
+    mov     ecx, 1
     xor     eax, eax
     cmp     dword [rsp + 8 + RESPOND_APPLY], 0
     je      .no_spare
@@ -656,20 +691,6 @@ httpasm_exchange_respond:
     mov     rax, [rax + conn.worker]
     add     rax, worker.spare
 .no_spare:
-    ret
-
-.release:
-    ; A completion that nobody needs any more goes back to malloc; the worker's own room, which is none of malloc's, is free as
-    ; it is. A local call.
-    ;   In: r13 = the completion, rax = its worker. Clobbers the caller-saved registers.
-    add     rax, worker.spare
-    cmp     r13, rax
-    je      .released
-    mov     rdi, r13
-    sub     rsp, 8                          ; (this call's return address lies there: aligned again)
-    call    free wrt ..plt
-    add     rsp, 8
-.released:
     ret
 
 .give_back:
@@ -839,6 +860,7 @@ httpasm_exchange_refuse:
     mov     [rax + completion.close], ecx
     mov     [rax + completion.status], ecx
     mov     [rax + completion.field_count], ecx
+    mov     [rax + completion.lent], ecx
     mov     rdx, rax
     mov     rdi, [rsp + XR_WORKER]
 .push:

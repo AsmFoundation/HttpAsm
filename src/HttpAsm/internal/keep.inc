@@ -51,17 +51,18 @@
 %endmacro
 
 ; -----------------------------------------------------------------------------
-; HA_KEEP_HEAD name, request, head: expands the function `name` - a decoded request head into its stream's own block:
+; HA_KEEP_HEAD name, request, head[, exchange]: expands the function `name` - a decoded request head into its stream's own block:
 ; the records, then the strings that are not the static table's, every pointer moved with them (the request's method,
 ; target, authority, scheme and fields too). Several cookie fields become one, joined with "; " (RFC9113-8.2.3-4,
 ; RFC9114-4.2.1-2#2: a generic application sees one).
 ;   request: the stream's httpasm_request's offset in the stream; head: the offset of the stream's qword that takes
-;   the block (malloc'd: its owner frees it with the stream).
+;   the block (malloc'd: its owner frees it with the stream). exchange, where it is given (HTTP/2): the stream's exchange's offset, from whose room
+;   (exchange.room) the block comes if it fits, what is left of that being its answer's; the head slot is not written then, for there is nothing to free.
 ;   The function's contract - In: rdi = the httpasm_hpack_output (scratch), rsi = the stream (its request filled by
 ;   the version's request view, its fields pointing into the scratch). Out: eax = 0 or -ENOMEM (nothing kept: the
 ;   head slot untouched). Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
-%macro HA_KEEP_HEAD 3
+%macro HA_KEEP_HEAD 3-4
 K_COOKIES   equ 0       ; how many cookie fields
 K_JOINED    equ 8       ; their values' octets joined, separators included
 K_FRAME     equ 24
@@ -103,11 +104,25 @@ align 16
     mov     r14, rax                        ; the records' octets
     add     rax, [rbx + httpasm_hpack_output.space_used]
     add     rax, [rsp + K_JOINED]
+%if %0 > 3
+    lea     rdx, [rax + 15]
+    and     rdx, -16                        ; (what is left begins as aligned as this did)
+    mov     ecx, [r12 + %4 + exchange.room_octets]
+    sub     rcx, rdx
+    jb      .own_block                      ; the stream has less room than that
+    mov     [r12 + %4 + exchange.room_octets], ecx
+    mov     rax, [r12 + %4 + exchange.room]
+    add     rdx, rax
+    mov     [r12 + %4 + exchange.room], rdx
+    jmp     .placed
+.own_block:
+%endif
     mov     rdi, rax
     call    malloc wrt ..plt
     test    rax, rax
     jz      .no_memory
     mov     [r12 + %3], rax
+.placed:
     mov     r15, rax                        ; the records go here
     lea     rbp, [rax + r14]                ; and the strings here
     mov     rdi, r15
