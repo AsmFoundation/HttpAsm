@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
@@ -280,8 +281,20 @@ internal sealed class UdpProbe : IDisposable
     /// <summary>Whether each datagram is answered with an octet.</summary>
     private readonly bool answers;
 
-    /// <summary>The dials that wrote, each by its mark (<see cref="Dial"/>), in the order they first did, and how many datagrams each.</summary>
+    /// <summary>The dials that wrote, each by its mark (<see cref="Dial"/>), in the order they first did, and how many datagrams each. What the reader and a look share goes under its lock.</summary>
     private readonly List<(string Dial, int Datagrams)> clients = [];
+
+    /// <summary>Sends the looks' own datagrams (<see cref="Datagrams"/>).</summary>
+    private readonly Socket marker;
+
+    /// <summary>What a look's datagram begins with, its number behind: eight octets drawn for this probe, so that nothing a client sends is taken for one.</summary>
+    private readonly byte[] nonce = [.. Guid.NewGuid().ToByteArray().AsSpan(0, 8)];
+
+    /// <summary>How many looks there were, and the last one whose datagram the reader has come to.</summary>
+    private long looks, met;
+
+    /// <summary>The probe is closed: its reader comes to nothing more.</summary>
+    private bool closed;
 
     /// <summary>Binds and reads.</summary>
     /// <param name="port">The port (0: one the kernel chooses).</param>
@@ -303,27 +316,59 @@ internal sealed class UdpProbe : IDisposable
         }
 
         Port = ((IPEndPoint)socket.LocalEndPoint!).Port;
+        marker = new Socket(socket.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
         Task.Factory.StartNew(Read, TaskCreationOptions.LongRunning);
     }
 
     /// <summary>The port.</summary>
     public int Port { get; }
 
-    /// <summary>How many QUIC dials reached it.</summary>
+    /// <summary>How many QUIC dials reached it: all whose first datagram had arrived by the call (<see cref="Datagrams"/>).</summary>
+    /// <exception cref="TimeoutException">As <see cref="Datagrams"/>'s.</exception>
     public int Clients => Datagrams().Length;
 
     /// <summary>The datagrams each dial sent so far: a handshake given up sends no more, one that goes on probes again.</summary>
+    /// <remarks>
+    /// All that had arrived by the call is counted. The reader is a thread, and while the machine lets it wait a datagram lies unread in the socket: a look at that moment told less than had come, and the next look took the rest for
+    /// news. (CI, 2026-12-28: a dial that had ended seemed to go on. The same look could have missed a dial that should never have come.) So each look sends a datagram of its own behind what is there, and reads the counts once the
+    /// reader has come to it: a socket gives its datagrams in the order in which they arrived. Behind the probe's end a look tells what the reader had come to by then.
+    /// </remarks>
     /// <returns>One count a dial, the first dial's first.</returns>
+    /// <exception cref="TimeoutException">The reader did not come to it within ten seconds.</exception>
     public int[] Datagrams()
     {
         lock (clients)
         {
+            byte[] mark = [.. nonce, .. new byte[8]];
+            long look = ++looks;
+            BinaryPrimitives.WriteInt64LittleEndian(mark.AsSpan(8), look);
+            for (var clock = Stopwatch.StartNew(); !closed && met < look;)
+            {
+                if (clock.ElapsedMilliseconds > 10_000)
+                {
+                    throw new TimeoutException("the probe's reader did not come to what had arrived within ten seconds");
+                }
+
+                marker.SendTo(mark, socket.LocalEndPoint!);                 // (again after a while: a full socket drops it)
+                Monitor.Wait(clients, 100);
+            }
+
             return [.. clients.Select(c => c.Datagrams)];
         }
     }
 
     /// <summary>Closes the socket: from then on the port refuses (ICMP).</summary>
-    public void Dispose() => socket.Dispose();
+    public void Dispose()
+    {
+        lock (clients)
+        {
+            closed = true;                                                  // (a look that waits is let go: nobody comes to its datagram any more)
+            Monitor.PulseAll(clients);
+        }
+
+        socket.Dispose();
+        marker.Dispose();
+    }
 
     /// <summary>
     /// Whose a datagram is: the Destination Connection ID's, which a dial draws at random and keeps until its server says something (RFC 9000 7.2), so for good here. Its address is no
@@ -348,6 +393,17 @@ internal sealed class UdpProbe : IDisposable
             {
                 EndPoint from = new IPEndPoint(socket.AddressFamily == AddressFamily.InterNetwork ? IPAddress.Any : IPAddress.IPv6Any, 0);
                 int length = socket.ReceiveFrom(buffer, ref from);
+                if (length == nonce.Length + 8 && buffer.AsSpan(0, nonce.Length).SequenceEqual(nonce))
+                {
+                    lock (clients)
+                    {
+                        met = BinaryPrimitives.ReadInt64LittleEndian(buffer.AsSpan(nonce.Length));
+                        Monitor.PulseAll(clients);
+                    }
+
+                    continue;                                               // a look's own, and nobody's dial
+                }
+
                 string dial = Dial(buffer.AsSpan(0, length), from);
                 lock (clients)
                 {

@@ -61,6 +61,8 @@ the static table alone, so its answers never block a stream.
   read of them. `quic_connections`, `initial_max_streams_bidi`, `max_body` and the size of your answers bound what it
   holds ([Limits](../architecture/http/limits.md#connections)).
 - **One server per port:** another program's SO_REUSEPORT UDP socket on the port, under the same user, joins the group
-  and takes a share of the datagrams.
+  and takes a share of the datagrams. It need not name the port: a UDP socket that has the option set and asks for any
+  port (a bind to 0) may be given your server's, for Linux does not pass over ports that are held so. In programs that
+  run beside the server, set the option once the socket is bound.
 - **A fork keeps a copy of the UDP sockets** until it execs; HttpAsm takes its sockets out of the port's group when it
   stops, on Linux 5.7 and later.

@@ -329,7 +329,9 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * share of the port's datagrams and moves no worker of a restart off its index; on an older kernel
  * such a copy keeps its place until it closes. Footgun: one server per port - another process's
  * SO_REUSEPORT UDP socket on the port, under the same user, joins the group and receives a share
- * of the datagrams the steering program sends by index. */
+ * of the datagrams the steering program sends by index. It need not name the port: a UDP socket that
+ * has the option set and asks for any port (a bind to 0) may be given this one, for Linux does not
+ * pass over ports that are held so. One that sets the option once it is bound gets a port of its own. */
 #define HTTPASM_SERVER_QUIC_RETRY   0x0008  /* every new QUIC connection proves its address with a
                                               * Retry first (RFC 9000 8.1.2): a round trip more for
                                               * every client; needs quic->token_key */

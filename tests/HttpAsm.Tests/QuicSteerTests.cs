@@ -463,6 +463,11 @@ public sealed unsafe class QuicSteerTests
         private readonly int port;
 
         /// <summary>Binds the group and attaches the program.</summary>
+        /// <remarks>
+        /// The first socket asks for any port, and has SO_REUSEPORT only once it is bound. Where the option is set before, Linux does not pass over a UDP port that the same user holds with that option: of 3,000 such binds beside
+        /// 3,000 held ports 314 got one of those. The group was another test's server's then, whose sockets come first in it: what the program sends to index 0 went there, and nobody here got it (CI, 2026-12-28; beside 9,000 held
+        /// ports of each family 30 of 110 groups).
+        /// </remarks>
         /// <param name="ipv6">The family is IPv6 (::1; IPV6_V6ONLY), else IPv4 (127.0.0.1).</param>
         /// <param name="count">The sockets.</param>
         /// <param name="program">The steering program (HTTPASM_QUIC_STEER_LENGTH records).</param>
@@ -478,9 +483,18 @@ public sealed unsafe class QuicSteerTests
                     s.DualMode = false;
                 }
 
-                s.SetRawSocketOption(SolSocket, SoReuseport, BitConverter.GetBytes(1));
+                if (i > 0)
+                {
+                    s.SetRawSocketOption(SolSocket, SoReuseport, BitConverter.GetBytes(1));
+                }
+
                 s.Bind(new IPEndPoint(address, port));
-                port = ((IPEndPoint)s.LocalEndPoint!).Port;
+                if (i == 0)
+                {
+                    port = ((IPEndPoint)s.LocalEndPoint!).Port;                             // nobody else's: the others join this one
+                    s.SetRawSocketOption(SolSocket, SoReuseport, BitConverter.GetBytes(1));
+                }
+
                 sockets[i] = s;
             }
 
