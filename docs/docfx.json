@@ -4,7 +4,7 @@
     "content": [
       {
         "files": [ "**/*.{md,yml}" ],
-        "exclude": [ "_site/**", "obj/**", "template/**", "DESIGN.md" ]
+        "exclude": [ "_site/**", "obj/**", "template/**", "DESIGN.md", "releases/**" ]
       }
     ],
     "resource": [
