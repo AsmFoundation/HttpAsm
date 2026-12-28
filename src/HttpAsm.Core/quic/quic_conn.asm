@@ -1437,16 +1437,14 @@ ha_quic_accept_lent:
 ; (ha_tls_settle: not while a certificate of the client's is there to be read, tickets are owed or output waits). What it held is wiped. The pointers
 ; into it are 0 from here on: code that would still follow one stops there instead of reading somebody else's handshake.
 ;   Footgun: events of the last call may point into it (stream data that came in a packet that waited for its key). Ask when they were acted on.
-;   In: rdi the connection. Out: rax the memory, its lender's again (ha_quic_accept_lent's r10; for a connection given one
-;   block, the rest of it), or 0: still needed - ask again after the next datagram - or gone already. Clobbers the caller-saved registers.
+;   In: rdi the connection, which has that memory still (nothing here looks: the driver asks while .lent says so, and no more). Out: rax the
+;   memory, its lender's again (ha_quic_accept_lent's r10), or 0: still needed - ask again after the next datagram. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global ha_quic_handshake_over:function hidden (ha_quic_handshake_over.end - ha_quic_handshake_over)
 align 16
 ha_quic_handshake_over:
     push    rbx
     mov     rbx, rdi
-    cmp     qword [rbx + ha_quic_conn.handshake], 0
-    je      .kept
     ; (One that ends keeps it until then: where a packet that had waited for its key made it fail, others may wait behind it, and the
     ; next datagram goes through them.)
     cmp     dword [rbx + ha_quic_conn.state], QC_CONNECTED

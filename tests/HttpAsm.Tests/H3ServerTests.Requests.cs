@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace HttpAsm.Tests;
@@ -813,6 +814,39 @@ public sealed partial class H3ServerTests
         Assert.True(client.Connect());
         Assert.Equal(200, client.Exchange(H3Client.Request("GET", "/")).Code);
         Assert.Equal("h3", alpn);
+    }
+
+    /// <summary>A client's certificate can be read for as long as its connection lives (httpasm_exchange_tls,
+    /// httpasm_tls13_peer_certificates), not only while its handshake does. The chain lies in the memory that the worker lends to a
+    /// handshake, so this connection keeps it, where one whose client gave none returns it as the handshake ends. Five clients with another
+    /// certificate come between two requests of the first: had that memory gone back, their chain would lie where the first
+    /// one's was, and the handler would take the one client for the other. (Clients without a certificate would not show it:
+    /// their handshakes write nothing there.)</summary>
+    [Fact]
+    public unsafe void KeepsTheClientsCertificateBeyondItsHandshake()
+    {
+        Platform.RequireLinuxX64();
+        TlsInteropTests.Credential mine = TlsClientTests.Credential("p384"), theirs = TlsClientTests.Credential("p256");
+        string first = Convert.ToHexString(SHA256.HashData(mine.Certificate)), others = Convert.ToHexString(SHA256.HashData(theirs.Certificate));
+        using var quic = new QuicServerConfig(protocols: H3Client.Alpn, tlsSettings: c => c->Flags |= TlsEngine.ClientAuthRequest);
+        using var server = new TestServer(HttpsServerTests.Who, workers: 1, edit: quic.Options());
+        using var named = new H3Client(server.Port, credential: mine);
+        Assert.True(named.Connect());
+        Assert.Equal(first, Told(named));
+        for (int i = 0; i < 5; i++)
+        {
+            using var other = new H3Client(server.Port, credential: theirs);
+            Assert.True(other.Connect());
+            Assert.Equal(others, Told(other));
+        }
+
+        Assert.Equal(first, Told(named));
+        using var anonymous = new H3Client(server.Port);
+        Assert.True(anonymous.Connect());
+        Assert.Equal("none", Told(anonymous));
+
+        // What the handler read of this client's certificate: its SHA-256, or "none".
+        static string Told(H3Client client) => client.Exchange(H3Client.Request("GET", "/")).Head!.Single(f => f.Name == "x-client").Value;
     }
 
     /// <summary>A field the handler flags HTTPASM_FIELD_FLAG_NEVER_INDEXED keeps QPACK's 'N' bit in the answer (RFC 9204

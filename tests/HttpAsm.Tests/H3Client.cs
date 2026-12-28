@@ -88,12 +88,13 @@ internal sealed class H3Client : IDisposable
     /// <param name="sections">How many sections that reference the dynamic table the encoder keeps unacknowledged at once
     /// (64: the encoder's tracking room; past it, sections go without references until acknowledgments come) - a test
     /// that needs every one of many sections acknowledged (the server's decoder stream piling up) asks for more.</param>
+    /// <param name="credential">The certificate, with its key, that the client gives to a server that asks for one (null: it has none).</param>
     /// <exception cref="InvalidOperationException">The client's configuration or start was refused.</exception>
     public H3Client(int port, uint dynamicTable = 0, QuicConfigSetter? configure = null, QuicWorld? world = null,
-        byte[]? session = null, bool early = false, uint sections = 64)
+        byte[]? session = null, bool early = false, uint sections = 64, TlsInteropTests.Credential? credential = null)
     {
         ownWorld = world is null ? new QuicWorld(Protocols.List(Alpn)) : null;
-        Quic = new QuicUdpClient(world ?? ownWorld!, port, configure: configure, session: session, early: early);
+        Quic = new QuicUdpClient(world ?? ownWorld!, port, configure: configure, session: session, early: early, credential: credential);
         encoder = new QpackEncoder(dynamicTable, sections,
             dynamicTable > 0 ? Abi.QpackHuffman | Abi.QpackDynamic : Abi.QpackHuffman);
         decoder = new QpackDecoder(0, 0);

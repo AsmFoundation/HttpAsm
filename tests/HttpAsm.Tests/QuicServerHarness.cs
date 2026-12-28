@@ -147,10 +147,12 @@ internal sealed unsafe class QuicUdpClient : IDisposable
     /// (null: a full handshake).</param>
     /// <param name="early">(7c) Offer 0-RTT with the session: what the test writes before the handshake completes goes in
     /// 0-RTT packets.</param>
+    /// <param name="credential">The certificate, with its key, that the client gives to a server that asks for one (null: it has none).</param>
     /// <exception cref="InvalidOperationException">The client's configuration was refused, or httpasm_quic_connect
     /// refused to start the connection.</exception>
     public QuicUdpClient(QuicWorld world, int port, bool ipv6 = false, QuicConfigSetter? configure = null, Socket? socket = null,
-        ClientConfigSetter? tlsSettings = null, IPAddress? at = null, byte[]? session = null, bool early = false)
+        ClientConfigSetter? tlsSettings = null, IPAddress? at = null, byte[]? session = null, bool early = false,
+        TlsInteropTests.Credential? credential = null)
     {
         // Room for the tests' many requests at once (the library's 16 streams and 8 unacknowledged writes a stream are a
         // core test's defaults; a client here opens 50 streams, or writes a request one octet at a time), then the test's.
@@ -159,7 +161,7 @@ internal sealed unsafe class QuicUdpClient : IDisposable
             c->Streams = 128;
             c->Segments = 64;
             configure?.Invoke(c);
-        }, clientTls: tlsSettings);
+        }, credential: credential, clientTls: tlsSettings);
         if (side.TlsAnswer != 0 || side.Answer != 0)
         {
             throw new InvalidOperationException($"the client's configuration: TLS {side.TlsAnswer}, QUIC {side.Answer}");
