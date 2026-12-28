@@ -46,6 +46,8 @@ SERVERS="kestrel-minimal aspnet-ring-minimal" benchmarks/aspnetcore/aspnetcore.s
 HTTPASM_BASE_LIB=/path/of/a/folder benchmarks/aspnetcore/aspnetcore.sh   # beside another libhttpasm.so, which lies in that folder
 HTTPASM_BASE_APP=/path/of/a/folder benchmarks/aspnetcore/aspnetcore.sh   # beside another commit's server: App/bin/Release/net10.0 as it built it
 QUIET=4 benchmarks/aspnetcore/aspnetcore.sh              # on a machine that others use: wait until they keep fewer than 4 processors busy
+SERVER_CPUS=0-3 CLIENT_CPUS=4-13 benchmarks/aspnetcore/aspnetcore.sh   # four processors for each server, and the load on others
+dotnet build benchmarks/aspnetcore/App -c Release -p:HttpAsmPackages=0.1.0-prerelease1   # a published version, as its users get it, in the tree's place
 ```
 
 - **`HTTPASM_BASE_LIB`** runs `samples/Hello` and HttpAsm's three models on that library as well, and the report gets a table of what the library's
@@ -56,7 +58,12 @@ QUIET=4 benchmarks/aspnetcore/aspnetcore.sh              # on a machine that oth
   publish a run without it from a machine that somebody else may use: one whose load rose to 79 while it ran had a library 1.3 times dearer than itself.
   In a virtual machine it sees the guest alone, and the host has to be asked too ([why](../server/README.md)): `QUIET_ASK` is a command that says how many processors others keep busy there,
   as [`../host-load.sh`](../host-load.sh) does. A measurement then waits for a quiet host as well, and one that others walked into is made again.
-- **`SERVER_CPUS`** (0) gives the server more than one processor, and it starts a worker for each.
+- **`SERVER_CPUS`** (0) gives the server more than one processor, and it starts a worker for each, `samples/Hello` too. The report then has what the owner asked for on 2026-12-28, C# on
+  four cores beside assembly on four cores: requests a second of each, and how many of its processors each kept busy. One that left some idle was not the limit: something else was, the load generator or
+  what cannot run side by side, and its requests a second are the least it can do.
+- **Four processors of a virtual machine are not four cores** until something holds them there: [`../host-pin.sh`](../host-pin.sh) does, for the time of a run.
+- **`-p:HttpAsmPackages=VERSION`** builds the app on the packages of nuget.org. `HTTPASM_LIB` then names the folder of the package's library for `samples/Hello`, and `MEASURED` is what the report
+  calls it all.
 
 The report goes to `benchmarks/results/<date>-<hhmm>-aspnetcore.md`. Nothing may build while a
 run is going: servers start from the built files round after round, and a rebuilt library would

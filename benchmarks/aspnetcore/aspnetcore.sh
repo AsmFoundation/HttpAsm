@@ -11,25 +11,21 @@
 #   benchmarks/aspnetcore/aspnetcore.sh [seconds per run, default 10]
 # Environment: ROUNDS (default 5), SERVER_CPUS (default 0: one core, "1 core everywhere"),
 # CLIENT_CPUS (default 8-15), DOTNET (default $HOME/.dotnet/dotnet), SERVERS (a space-separated
-# subset of the server names below, default all of them), HTTPASM_BASE_LIB (a folder holding
+# subset of the server names below, default all of them), MEASURED (what the report calls the version
+# measured; default git describe's), HTTPASM_LIB (the folder of the libhttpasm.so that httpasm runs on;
+# default the tree's: with an app built from the packages, theirs), HTTPASM_BASE_LIB (a folder holding
 # another libhttpasm.so: httpasm-base runs samples/Hello on it, the paired A/B of a library change
 # on the plain native path, and aspnet-<model>-base-minimal the app, the same change behind ASP.NET
 # Core; without it they are left out), HTTPASM_BASE_APP (in its place, the output folder of this app as
 # another commit built it: aspnet-<model>-base-minimal is that commit's server, its .NET side and its
 # library), HTTPASM_BASE_NAME (what the report calls the base, its
-# commit for instance; default the folder's name), QUIET (for a machine that others use too: every
-# measurement waits until they keep fewer than so many processors busy, and the report says how
-# quiet it was; not set: nothing waits), PATIENCE (with QUIET: the seconds that all these waits
-# may take together, default 900; after them a measurement starts in whatever noise there is),
-# QUIET_ASK (with QUIET, in a virtual machine: a command that prints how many processors others keep
-# busy on the host, which the guest cannot see: ../host-load.sh; it should tell the most of the last
-# seconds, as many as a run takes and one more. Nothing printed counts as busy. A measurement then waits
-# for both, and one that the host's others walked into is made again, within PATIENCE), QUIET_HOST (how
-# many of the host's processors they may keep busy, default 3: ../server/README.md has what that costs).
+# commit for instance; default the folder's name), and for a machine that others use too QUIET, PATIENCE,
+# QUIET_ASK and QUIET_HOST: ../quiet.sh.
 #
 # The measurements, every round, interleaved:
-#   httpasm           samples/Hello, one worker: HttpAsm's network side (and the kernel's) for a
-#                     plaintext answer, with no app at all.
+#   httpasm           samples/Hello, a worker for each of the server's processors: HttpAsm's network
+#                     side (and the kernel's) for a plaintext answer of a handler in assembly, with no app
+#                     and no .NET at all.
 #   httpasm-base      the same on $HTTPASM_BASE_LIB's library (the A/B of a library change).
 #   kestrel-<app>     Kestrel serving the app (benchmarks/aspnetcore/App): minimal (minimal APIs
 #                     with routing: GET / as a string result, GET /json) or raw (one middleware).
@@ -47,7 +43,9 @@
 # Scenarios over sockets, as benchmarks/run.sh runs them: h1 (wrk -c256, keep-alive), h1-pipelined
 # (h2load --h1 -c256 -m16), h2 (h2load -c64 -m32, h2c with prior knowledge), and json-h1 for the
 # minimal app's /json. CPU per request = utime + stime of the server process from /proc over the
-# run, divided by the requests the load generator counted.
+# run, divided by the requests the load generator counted. Times the requests a second that is how many
+# processors a server kept busy: where it is less than it was given, something else was the limit - the
+# load generator, or what cannot run side by side -, and its requests a second are the least it can do.
 #
 # Output: benchmarks/results/<date>-<hhmm>-aspnetcore.md (tables and environment), also printed.
 # =============================================================================
@@ -61,13 +59,15 @@ dotnet="${DOTNET:-$HOME/.dotnet/dotnet}"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 base_name="${HTTPASM_BASE_NAME:-$(basename "${HTTPASM_BASE_LIB:-${HTTPASM_BASE_APP:-none}}")}"
 # The version measured (see run.sh: core.autocrlf=input keeps a Windows checkout from reading dirty).
-measured="$(git -C "$repo" -c core.autocrlf=input describe --always --dirty)"
+measured="${MEASURED:-$(git -C "$repo" -c core.autocrlf=input describe --always --dirty)}"
+# How many processors the servers have: the workers of httpasm, and what the report says.
+width="$(taskset -c "$server_cpus" nproc)"
 work="$(mktemp -d)"
 mkdir -p "$repo/benchmarks/results"
 report="$repo/benchmarks/results/$(date +%F-%H%M)-aspnetcore.md"
 
 hello="$repo/samples/Hello/bin/Release/libc/linux-x64/hello"
-lib="$repo/src/HttpAsm/bin/Release/libc/linux-x64"
+lib="${HTTPASM_LIB:-$repo/src/HttpAsm/bin/Release/libc/linux-x64}"
 app="$repo/benchmarks/aspnetcore/App/bin/Release/net10.0/aspnetcore-bench.dll"
 for f in "$hello" "$lib/libhttpasm.so" "$app" "$dotnet"; do
   [ -e "$f" ] || { echo "aspnetcore.sh: $f is missing (see Usage)" >&2; exit 2; }
@@ -134,9 +134,9 @@ trap cleanup EXIT
 for entry in "${servers[@]}"; do
   IFS=: read -r name h1 h2 how <<<"$entry"
   if [ "$how" = native ]; then
-    LD_LIBRARY_PATH="$lib" HELLO_PORT="$h1" HELLO_WORKERS=1 taskset -c "$server_cpus" "$hello" >"$work/$name.log" 2>&1 &
+    LD_LIBRARY_PATH="$lib" HELLO_PORT="$h1" HELLO_WORKERS="$width" taskset -c "$server_cpus" "$hello" >"$work/$name.log" 2>&1 &
   elif [ "$how" = native-base ]; then
-    LD_LIBRARY_PATH="$HTTPASM_BASE_LIB" HELLO_PORT="$h1" HELLO_WORKERS=1 taskset -c "$server_cpus" "$hello" >"$work/$name.log" 2>&1 &
+    LD_LIBRARY_PATH="$HTTPASM_BASE_LIB" HELLO_PORT="$h1" HELLO_WORKERS="$width" taskset -c "$server_cpus" "$hello" >"$work/$name.log" 2>&1 &
   elif [[ "$how" == "base "* ]]; then
     # shellcheck disable=SC2086 # the app's arguments are words on purpose
     taskset -c "$server_cpus" "$dotnet" "$base_app/$(basename "$app")" ${how#base } >"$work/$name.log" 2>&1 &
@@ -156,53 +156,9 @@ done
 # What each answers, for the report: the header lines that differ between servers.
 answers="$(for entry in "${servers[@]}"; do IFS=: read -r name h1 _ _ <<<"$entry"; echo "  - $name: $(curl -s -i "http://127.0.0.1:$h1/" | tr -d '\r' | grep -i -E '^(content-type|content-length|transfer-encoding|server):' | tr '\n' ' ')"; done)"
 
-# host_busy: whether others keep QUIET_HOST of the host's processors busy, or nobody knows. Without a
-# QUIET_ASK never. What it was told goes to $work/told, a - for nothing.
-host_busy() {
-  [ -n "${QUIET_ASK:-}" ] || return 1
-  local said
-  said="$(eval "$QUIET_ASK" 2>/dev/null)"
-  echo "${said:--}" >"$work/told"
-  [ -z "$said" ] || awk -v x="$said" -v q="${QUIET_HOST:-3}" 'BEGIN { exit !(x >= q) }'
-}
-
-# quiet: with QUIET, returns once the rest of the machine keeps fewer than so many of its processors
-# busy, and the host's others as few as QUIET_HOST has it, with a look every second, or once the patience
-# is used up. What the last look saw goes to
-# $work/busy, for the report. The measurements run in subshells, where a variable's change is lost: what
-# is left of the patience is kept in a file.
-quiet() {
-  [ -n "${QUIET:-}" ] || return 0
-  local left now a b
-  left="$(cat "$work/patience" 2>/dev/null || echo "${PATIENCE:-900}")"
-  while :; do
-    read -r a </proc/stat; sleep 0.1; read -r b </proc/stat
-    now="$(printf '%s\n%s\n' "$a" "$b" | awk -v n="$(nproc --all)" '
-      { all = 0; for (i = 2; i <= NF; i++) all += $i; idle = $5 + $6 }
-      NR == 1 { all1 = all; idle1 = idle }
-      END { printf "%.1f", (1 - (idle - idle1) / (all - all1)) * n }')"
-    awk -v x="$now" -v q="$QUIET" 'BEGIN { exit !(x < q) }' && ! host_busy && break
-    [ "$left" -gt 0 ] || break
-    left=$((left - 1)); sleep 1
-  done
-  echo "$left" >"$work/patience"
-  echo "$now" >>"$work/busy"
-}
-
-# disturbed: asked right behind a measurement: whether the host's others walked into it and there is
-# patience to make it again, which this counts, and takes its seconds off. One that stands has what others
-# did meanwhile written to $work/host.
-disturbed() {
-  local left
-  left="$(cat "$work/patience" 2>/dev/null || echo 0)"
-  if host_busy && [ "$left" -gt 0 ]; then
-    echo "$((left - seconds))" >"$work/patience"
-    echo >>"$work/again"
-    return 0
-  fi
-  [ -z "${QUIET_ASK:-}" ] || cat "$work/told" >>"$work/host"
-  return 1
-}
+# quiet, disturbed and quiet_report: waiting for a quiet machine, and measuring again what others walked into
+# shellcheck source=benchmarks/quiet.sh
+. "$repo/benchmarks/quiet.sh"
 
 # cpu_ticks PID: utime + stime of the process (every thread's), in ticks.
 cpu_ticks() {
@@ -234,7 +190,7 @@ run() {
     before="$(cpu_ticks "$4")"
     read -r rps requests < <(load "$1" "$2" "$3" "$seconds")
     after="$(cpu_ticks "$4")"
-    disturbed || break
+    disturbed "$seconds" || break
   done
   awk -v r="$rps" -v n="$requests" -v d="$((after - before))" -v t="$tick" \
     'BEGIN { printf "%.0f %.3f\n", r, (n > 0 ? d / t * 1e6 / n : 0) }'
@@ -246,7 +202,7 @@ alone() {
   while :; do
     quiet
     line="$(taskset -c "$server_cpus" "$dotnet" "$app" alone "$1" "$2" "$seconds")"
-    disturbed || break
+    disturbed "$seconds" || break
   done
   requests="$(echo "$line" | awk '{print $1}')"
   cpu="$(echo "$line" | awk '{print $2}')"
@@ -295,6 +251,15 @@ median() {
 range() {
   echo "$2" | tr ';' '\n' | awk -v f="$1" 'NF { print $f }' | sort -g | awk 'NR == 1 { lo = $1 } { hi = $1 } END { print lo "-" hi }'
 }
+# busy "a b;c d;...": how many processors the server kept busy, the median over the rounds: requests a second times the CPU time of one.
+busy() {
+  echo "$1" | tr ';' '\n' | awk 'NF { print $1 * $2 / 1e6 }' | sort -g | awk '{ v[NR] = $1 } END { printf "%.2f\n", (NR % 2 ? v[(NR + 1) / 2] : (v[NR / 2] + v[NR / 2 + 1]) / 2) }'
+}
+# rate_ratio A B: "median, lowest to highest" over the rounds of A's requests a second divided by B's, paired as in ratio_median.
+rate_ratio() {
+  paste -d' ' <(echo "$1" | tr ';' '\n' | awk 'NF { print $1 }') <(echo "$2" | tr ';' '\n' | awk 'NF { print $1 }') \
+    | awk '$2 > 0 { print $1 / $2 }' | sort -g | awk '{ v[NR] = $1 } END { if (NR == 0) print "- | -"; else printf "%.2fx | %.2f-%.2f\n", (NR % 2 ? v[(NR + 1) / 2] : (v[NR / 2] + v[NR / 2 + 1]) / 2), v[1], v[NR] }'
+}
 # ratio_median A B: the median over the rounds of A's CPU per request divided by B's (paired: round
 # i of A with round i of B), so drift between rounds cancels instead of widening the comparison.
 ratio_median() {
@@ -306,29 +271,21 @@ ratio_median() {
   echo "# ASP.NET Core server, $(date '+%F %H:%M')"
   echo
   echo "- Machine: $(lscpu | awk -F: '/^ *Model name/ {gsub(/^ +/, "", $2); print $2}'), $(nproc) logical CPUs; kernel $(uname -r)"
-  width="$(taskset -c "$server_cpus" nproc)"
   echo "- Servers and the in-process runs on CPU $server_cpus ($([ "$width" = 1 ] && echo "one core" || echo "$width of them")); load generators on CPUs $client_cpus"
   echo "- Versions: HttpAsm $measured; ASP.NET Core $("$dotnet" --list-runtimes | awk '/AspNetCore.App/ {v = $2} END {print v}'); $(wrk -v 2>&1 | head -1 | awk '{print "wrk " $2}'), h2load $(h2load --version | awk '{print $2}')"
   if [ -n "${HTTPASM_BASE_LIB:-}" ]; then echo "- The base library: $base_name"; fi
   if [ -n "${HTTPASM_BASE_APP:-}" ]; then echo "- The base, HttpAsm's ASP.NET Core server with its library: $base_name"; fi
-  if [ -n "${QUIET:-}" ]; then
-    echo "- The machine is shared: each measurement waited until others kept fewer than $QUIET processors busy (${PATIENCE:-900} s altogether at the most). As they began, others kept busy: $(
-      sort -g "$work/busy" | awk '{ v[NR] = $1 } END { printf "median %.1f, at the most %.1f", v[int((NR + 1) / 2)], v[NR] }') of $(nproc --all)"
-  fi
-  if [ -n "${QUIET_ASK:-}" ]; then
-    echo "- It is a virtual machine, and its host was asked too: a measurement in which others kept ${QUIET_HOST:-3} of the host's processors busy was made again ($(cat "$work/again" 2>/dev/null | wc -l) were). Through those that stand they kept busy: $(
-      sort -g "$work/host" | awk '$1 == "-" { unknown++; next } { v[++n] = $1 } END { printf "median %.1f, at the most %.1f", v[int((n + 1) / 2)], v[n]; if (unknown) printf ", and for %d of them nobody knows", unknown }')"
-  fi
+  quiet_report
   echo "- $rounds rounds of ${seconds} s per measurement, interleaved; medians, the CPU range over the rounds, and paired ratios (round by round); DOTNET_TC_CallCountingDelayMs=0 and a warm-up"
   echo "- What each server answers to GET /:"
   echo "$answers"
   echo "- The in-process answers: minimal / = $(cat "$work/alone-minimal_.sample"); raw / = $(cat "$work/alone-raw_.sample"); minimal /json = $(cat "$work/alone-minimal_json.sample")"
   echo
-  echo "| scenario | measurement | requests/s | CPU µs/request | CPU range |"
-  echo "|---|---|---:|---:|---:|"
+  echo "| scenario | measurement | requests/s | CPU µs/request | CPU range | processors busy |"
+  echo "|---|---|---:|---:|---:|---:|"
   for key in $(printf '%s\n' "${!results[@]}" | sort); do
     IFS='|' read -r scenario name <<<"$key"
-    echo "| $scenario | $name | $(median 1 "${results[$key]}") | $(median 2 "${results[$key]}") | $(range 2 "${results[$key]}") |"
+    echo "| $scenario | $name | $(median 1 "${results[$key]}") | $(median 2 "${results[$key]}") | $(range 2 "${results[$key]}") | $(busy "${results[$key]}") |"
   done
   if [ -n "${results["h1|httpasm-base"]:-}" ]; then
     echo
@@ -362,6 +319,21 @@ ratio_median() {
       a="$(median 2 "${results["alone|$apath"]}")"
       awk -v s="$scenario" -v app="$kind" -v k="$k" -v a="$a" -v n="$net" \
         'BEGIN { printf "| %s | %s | %.3f | %.3f | %.3f (%.0f%%) | %s | %s |\n", s, app, k, a, k - a, 100 * (k - a) / k, n == "" ? "-" : sprintf("%.3f", n + a), n == "" ? "-" : sprintf("%.2fx", k / (n + a)) }'
+    done
+  done
+  echo
+  echo "Requests a second beside Kestrel's, both on the same $width processor(s) (paired: the median of the round-by-round"
+  echo "ratios, and the least and the most of them). httpasm has no app: its handler is assembly."
+  echo
+  echo "| scenario | server | Kestrel, requests/s | processors busy | it, requests/s | processors busy | it / Kestrel (paired) | over the rounds |"
+  echo "|---|---|---:|---:|---:|---:|---:|---:|"
+  for scenario in h1 json-h1 h2 h1-pipelined; do
+    k="${results["$scenario|kestrel-minimal"]:-}"
+    [ -n "$k" ] || continue
+    for name in httpasm aspnet-inlined-minimal aspnet-ring-minimal aspnet-ringpool-minimal; do
+      s="${results["$scenario|$name"]:-}"
+      [ -n "$s" ] || continue
+      echo "| $scenario | $name | $(median 1 "$k") | $(busy "$k") | $(median 1 "$s") | $(busy "$s") | $(rate_ratio "$s" "$k") |"
     done
   done
   echo

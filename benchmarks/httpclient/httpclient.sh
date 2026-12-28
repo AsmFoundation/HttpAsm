@@ -117,7 +117,13 @@
 # one kind's took 19,900 to 42,000 a request. They are no time: a ratio of them says who does less, not who is faster by how
 # much, and the kernel's part still depends on how many answers a wake finds. PERF names the command (default "perf";
 # "sudo -n perf" where the machine lets root alone count: kernel.perf_event_paranoid above 1).
-# Nothing else may load the machine meanwhile. On Windows' WSL that includes Windows itself, which no
+# TIMES=N (2026-12-28; default 1): every scenario has N times its requests in flight, serial excepted. For a client of N cores (CLIENT_CPU, WORKERS): 32 requests keep one core busy, and four
+# cores would wait for eight each. With several cores requests a second tell more than the cost does, for a handler may leave cores idle where one connection carries everything: each
+# scenario has both, and how many processors each kind kept busy.
+# SERVER_GC=on (2026-12-28): the collector that ASP.NET Core applications have, a heap for each core, for every kind. The bench's own is the workstation's, which stops all cores for one heap.
+# Nothing else may load the machine meanwhile. On one that others use too QUIET, PATIENCE, QUIET_ASK and QUIET_HOST have every measurement wait for a quiet moment, and made again where
+# others walked into it (../quiet.sh); a run takes its warm-up and its window. SLICE names the systemd slice into which H3's scopes go, for a QUIET_ASK that tells this script's own work from
+# others' by it. On Windows' WSL the machine includes Windows itself, which no
 # tool inside WSL sees: check its load first (typeperf's Processor(_Total) less vmmemWSL's share).
 #
 # Output: benchmarks/results/<date>-<hhmm>-httpclient.md (also printed).
@@ -137,6 +143,11 @@ h2="${H2:-off}"
 case "$h2" in on|off) ;; *) echo "httpclient.sh: H2 is on or off, not $h2" >&2; exit 2 ;; esac
 workers="${WORKERS:-1}"
 case "$workers" in ''|*[!0-9]*|0) echo "httpclient.sh: WORKERS is a count of 1 or more, not $workers" >&2; exit 2 ;; esac
+# (2026-12-28) A client of several cores: its requests in flight, and its collector (the header)
+times="${TIMES:-1}"
+case "$times" in ''|*[!0-9]*|0) echo "httpclient.sh: TIMES is a count of 1 or more, not $times" >&2; exit 2 ;; esac
+server_gc="${SERVER_GC:-off}"
+case "$server_gc" in on) export DOTNET_gcServer=1 ;; off) ;; *) echo "httpclient.sh: SERVER_GC is on or off, not $server_gc" >&2; exit 2 ;; esac
 # (C4g) HTTP/3 alone, over TLS always
 h3="${H3:-off}"
 case "$h3" in on|off) ;; *) echo "httpclient.sh: H3 is on or off, not $h3" >&2; exit 2 ;; esac
@@ -189,8 +200,8 @@ export HTTPCLIENT_BENCH_CONNECTIONS="$connections"
 keep=(taskset -c "$client_cpu")
 kept="taskset"
 if [ "$h3" = on ]; then
-  if [ "$(id -u)" = 0 ] && systemd-run --scope -q -p AllowedCPUs="$client_cpu" -- true 2> /dev/null; then
-    keep=(systemd-run --scope -q -p AllowedCPUs="$client_cpu" --)
+  if [ "$(id -u)" = 0 ] && systemd-run --scope -q ${SLICE:+--slice="$SLICE"} -p AllowedCPUs="$client_cpu" -- true 2> /dev/null; then
+    keep=(systemd-run --scope -q ${SLICE:+--slice="$SLICE"} -p AllowedCPUs="$client_cpu" --)
     kept="a cgroup's CPU set, which holds msquic's threads too"
   else
     kept="taskset, which msquic's threads leave: sockets may use other CPUs as well"
@@ -232,6 +243,9 @@ fi
 work="$(mktemp -d)"
 mkdir -p "$repo/benchmarks/results"
 report="$repo/benchmarks/results/$(date +%F-%H%M)-httpclient.md"
+# quiet, disturbed and quiet_report: waiting for a quiet machine, and measuring again what others walked into
+# shellcheck source=benchmarks/quiet.sh
+. "$repo/benchmarks/quiet.sh"
 # The JIT promotes hot methods at once instead of after its default delay: on one core under load the default
 # leaves .NET running unoptimized code for seconds (this repository's CRC-32C lesson); the same for every kind.
 export DOTNET_TC_CallCountingDelayMs=0 DOTNET_NOLOGO=1 DOTNET_CLI_TELEMETRY_OPTOUT=1
@@ -419,6 +433,7 @@ for round in $(seq "$rounds"); do
   [ $(( round % 2 )) -eq 0 ] && order="$(echo "$kinds" | tr ' ' '\n' | tac | tr '\n' ' ')"
   for scenario in $scenarios; do
     read -r path inflight expected upload close readsize readdelay content expect above < <(scenario_args "$scenario")
+    [ "$scenario" = serial ] || inflight=$(( inflight * times ))
     [ "$chunked" = off ] || case "$path ${upload:-0}" in /bytes/*" 0") ;; *) echo "httpclient.sh: CHUNKED=on has /bytes/N alone: leave $scenario out" >&2; exit 2 ;; esac
     for token in $order; do
       # A kind may name a build of its own - LABEL:KIND@DIR runs KIND from DIR/httpclient-bench.dll, a whole bench
@@ -440,9 +455,14 @@ for round in $(seq "$rounds"); do
       [ "${expect:-}" = expect ] && expectflag=1
       decompressflag=""; credentialsflag=""; proxyurl="${PROXY:-}"
       case "${above:-}" in decompress) decompressflag="${DECOMPRESS:-1}" ;; credentials) credentialsflag=1 ;; asked) credentialsflag=asked ;; proxy) proxyurl="http://$host:$port" ;; esac
-      line="$(HTTPCLIENT_BENCH_DECOMPRESS="$decompressflag" HTTPCLIENT_BENCH_CREDENTIALS="$credentialsflag" HTTPCLIENT_BENCH_PROXY="$proxyurl" HTTPCLIENT_BENCH_CLOSE="$closeflag" HTTPCLIENT_BENCH_EXPECT="$expectflag" HTTPCLIENT_BENCH_UPLOAD="${upload:-0}" HTTPCLIENT_BENCH_READ="${readsize:-0}" \
-        HTTPCLIENT_BENCH_READ_DELAY_MS="${readdelay:-0}" HTTPCLIENT_BENCH_UPLOAD_CONTENT="${content:-bytes}" "${keep[@]}" "$dotnet" "$dll" "$kind" "$scheme://$host:$port$path" \
-        "$inflight" "$seconds" "$expected" "$warmup" 2> "$work/err")" || code=$?
+      # (2026-12-28) Once, or until nobody walked into it (../quiet.sh). A run that failed is not made again: it ends the script below.
+      while :; do
+        quiet
+        line="$(HTTPCLIENT_BENCH_DECOMPRESS="$decompressflag" HTTPCLIENT_BENCH_CREDENTIALS="$credentialsflag" HTTPCLIENT_BENCH_PROXY="$proxyurl" HTTPCLIENT_BENCH_CLOSE="$closeflag" HTTPCLIENT_BENCH_EXPECT="$expectflag" HTTPCLIENT_BENCH_UPLOAD="${upload:-0}" HTTPCLIENT_BENCH_READ="${readsize:-0}" \
+          HTTPCLIENT_BENCH_READ_DELAY_MS="${readdelay:-0}" HTTPCLIENT_BENCH_UPLOAD_CONTENT="${content:-bytes}" "${keep[@]}" "$dotnet" "$dll" "$kind" "$scheme://$host:$port$path" \
+          "$inflight" "$seconds" "$expected" "$warmup" 2> "$work/err")" || code=$?
+        [ "$code" = 0 ] && disturbed $(( seconds + warmup )) || break
+      done
       read -r _ requests octets failures cpu wall user sys minflt nvcsw nivcsw alloc gen0 gen1 gen2 <<< "$line"
       # A line without the usage and heap fields is a bench older than this script (built before 2026-12-14): its run
       # is no use to the report's usage table, so it stops here rather than print zeros there.
@@ -475,6 +495,9 @@ done
   if [ "${PROXY:-}" = default ]; then echo "- both handlers ask the system for a proxy at each request; http_proxy: ${http_proxy:-none}"
   elif [ -n "${PROXY:-}" ]; then echo "- every request through a proxy, ${PROXY%%:*}://${PROXY_NAME:+ ($PROXY_NAME)}"; fi
   echo "- tree: $repo ($measured); $(lscpu | awk -F: '/^ *Model name/ {gsub(/^ +/, "", $2); print $2}'), kernel $(uname -r)"
+  [ "$times" = 1 ] || echo "- $times times each scenario's requests in flight (TIMES), serial excepted: a client of several cores"
+  [ "$server_gc" = off ] || echo "- every kind with the server's garbage collector (SERVER_GC), a heap for each core"
+  quiet_report
   echo "- the client on CPU $client_cpu ($kept), $server on $server_cpus; $rounds rounds of $seconds s after a $warmup s warm-up; $("$dotnet" --list-runtimes | grep -m1 'Microsoft.NETCore.App 10\.' | cut -d' ' -f1-2) (the bench's net10.0)"
   echo
   for scenario in $scenarios; do
@@ -492,15 +515,17 @@ done
       }' "$raw" | sort -t'|' -k2,2n -k3,3
     echo
     awk -F'\t' -v s="$scenario" -v scale="$scale" -v per="$per" '
-      $2 == s { c = $6 * scale / (per == "octets" ? $5 : $4); cost[$1, $3] = c; seen[$1]; kinds[$3] }
+      $2 == s { c = $6 * scale / (per == "octets" ? $5 : $4); cost[$1, $3] = c; rate[$1, $3] = $4 / $7; seen[$1]; kinds[$3] }
       END {
         for (k in kinds) {
-          n = 0; logsum = 0; lo = 1e300; hi = 0
+          n = 0; logsum = 0; lo = 1e300; hi = 0; ratesum = 0; slow = 1e300; fast = 0
           for (r in seen) if ((r, k) in cost && (r, "sockets") in cost) {
             q = cost[r, "sockets"] / cost[r, k]; logsum += log(q); n++
             if (q < lo) lo = q; if (q > hi) hi = q
+            q = rate[r, k] / rate[r, "sockets"]; ratesum += log(q)
+            if (q < slow) slow = q; if (q > fast) fast = q
           }
-          if (n) printf "- **%s, %s: %.3f** (geometric mean of %d rounds of sockets / %s, %.3f to %.3f)\n", k, s, exp(logsum / n), n, k, lo, hi
+          if (n) printf "- **%s, %s: %.3f** (geometric mean of %d rounds of sockets / %s, %.3f to %.3f); requests/s, %s / sockets: **%.3f** (%.3f to %.3f)\n", k, s, exp(logsum / n), n, k, lo, hi, k, exp(ratesum / n), slow, fast
         }
       }' "$raw" | sort
     # The verdicts are a list, one a line, sorted by kind: printed with a blank line after each, as they were until
@@ -511,14 +536,14 @@ done
     # The managed heap's columns (since 2026-12-14, C1's buffer study): what a request allocated, and the collections
     # of each generation per 1,000 requests - a kind's faults turned out to be the collector freeing and recommitting
     # large-object memory, which these attribute.
-    echo "| kind | busy (CPU / wall) | kernel's share | minor faults / request | voluntary switches / request | involuntary / request | KiB allocated / request | GCs per 1,000 requests (gen0/1/2) |"
-    echo "|---|---:|---:|---:|---:|---:|---:|---:|"
+    echo "| kind | requests/s, all rounds | busy (CPU / wall) | kernel's share | minor faults / request | voluntary switches / request | involuntary / request | KiB allocated / request | GCs per 1,000 requests (gen0/1/2) |"
+    echo "|---|---:|---:|---:|---:|---:|---:|---:|---:|"
     awk -F'\t' -v s="$scenario" '
       $2 == s { k = $3; kinds[k]; req[k] += $4; cpu[k] += $6; wall[k] += $7; user[k] += $8; sys[k] += $9
                 flt[k] += $10; vol[k] += $11; inv[k] += $12; al[k] += $13; g0[k] += $14; g1[k] += $15; g2[k] += $16 }
       END {
         for (k in kinds)
-          printf "| %s | %.2f | %.2f | %.2f | %.2f | %.2f | %.1f | %.1f / %.1f / %.1f |\n", k, cpu[k] / wall[k], \
+          printf "| %s | %.0f | %.2f | %.2f | %.2f | %.2f | %.2f | %.1f | %.1f / %.1f / %.1f |\n", k, req[k] / wall[k], cpu[k] / wall[k], \
             (user[k] + sys[k] > 0 ? sys[k] / (user[k] + sys[k]) : 0), flt[k] / req[k], vol[k] / req[k], inv[k] / req[k], \
             al[k] / req[k] / 1024, 1000 * g0[k] / req[k], 1000 * g1[k] / req[k], 1000 * g2[k] / req[k]
       }' "$raw" | sort

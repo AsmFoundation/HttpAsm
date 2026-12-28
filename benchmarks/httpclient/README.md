@@ -104,6 +104,18 @@ H2=on WORKERS=4 CLIENT_CPU=0-3 SERVER_CPUS=4-7 KINDS="sockets sockets-multi work
   benchmarks/httpclient/httpclient.sh 8                                       # past the server's stream limit
 ```
 
+`TIMES=4` is for a client of four cores: four times each scenario's requests in flight, for 32 keep one core busy, and four cores would wait for eight each. With it `SERVER_GC=on`, the collector that
+ASP.NET Core applications have. The report says requests a second beside `SocketsHttpHandler`'s as well as the cost, and how many processors each kept busy: where one connection carries everything, over
+HTTP/2 and HTTP/3, neither handler fills four cores:
+
+```sh
+TLS=on TIMES=4 WORKERS=4 SERVER_GC=on CLIENT_CPU=0-3 SERVER_CPUS=4-13 SERVER_WORKERS=10 KINDS="sockets workers" benchmarks/httpclient/httpclient.sh 5
+```
+
+`QUIET`, `PATIENCE`, `QUIET_ASK` and `QUIET_HOST` (`../quiet.sh`) are for a machine that others use too: a measurement waits for a quiet moment, and is made again where somebody walked into it. Four
+processors of a virtual machine are four cores only while [`../host-pin.sh`](../host-pin.sh) holds them there. A client built with `-p:HttpAsmPackages=VERSION` has that version's package of nuget.org in
+the tree's place.
+
 `H3=on` (C4g, the client's HTTP/3) makes every request HTTP/3 alone, version 3.0 under `RequestVersionExact`, over
 `TLS=on`'s certificates: httpasm-serve takes QUIC on the same port. Its kinds default to `sockets workers`. .NET speaks
 HTTP/3 through msquic, whose `libmsquic.so.2` it must find: `MSQUIC` names its folder where the system has none, as the
