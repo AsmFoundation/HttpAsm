@@ -1,14 +1,23 @@
 # =============================================================================
 # Release - publishes one version of HttpAsm's packages when its tag is pushed: v0.1.0-prerelease1, v0.1.0.
 #
-#   1. versions  the tag names <Version> of Directory.Build.props, CHANGELOG.md has a section for it, and its commit is on main
+#   1. versions  the tag names <Version> of Directory.Build.props, its commit is on main, CHANGELOG.md has a section for it, and its notes,
+#                docs/releases/RELEASE_<version>.md, are fit for a release's page
 #   2. ci        the whole of ci.yml on that commit. Its job "packages" makes the packages, looks into them and uses them
-#   3. nuget     pushes those very files to nuget.org. Nothing is packed again, so nothing is published that no program has used
-#   4. release   a GitHub release with the packages: its text is what the CHANGELOG's section says before its first entry
-#   5. used      the packages as nuget.org gives them, in the same programs once more
+#   3. page      the release's page: the notes, and behind them how to install those packages. The run shows it on its front, and keeps it
+#   4. nuget     pushes those very files to nuget.org. Nothing is packed again, so nothing is published that no program has used
+#   5. release   a GitHub release with that page and the packages
+#   6. used      the packages as nuget.org gives them, in the same programs once more
 #
-# What nuget.org has once taken stays there for good (a version can be hidden, not replaced), so 1 and 2 come before anything
-# leaves. A step that failed can run again from the Actions page: a version that is there already is passed over.
+# tests/packages/release.py makes the page and the release, and says what is wrong with either. What nuget.org has once taken stays there for good (a version
+# can be hidden, not replaced), so 1 to 3 come before anything leaves.
+#
+# A rehearsal, on any branch: gh workflow run release.yml --ref BRANCH, or "Run workflow" on the Actions page. It is 1 to 3 for the version that the branch's
+# Directory.Build.props names, and nothing of it leaves the run. 4 to 6 are for a tag that was pushed: each says so itself, release.py says so again, and
+# the environment that nuget.org trusts admits no branch.
+#
+# What failed can run again from the Actions page, "Re-run failed jobs", with the files that the CI has made: a package that nuget.org has from this commit is
+# passed over, and a release that broke off is gone on with. "Re-run all jobs" makes the packages anew, and those are other files.
 #
 # Set up once, on 2026-12-28:
 #   - nuget.org's trusted publishing policy "HttpAsm" (owner elibelash, repository AsmFoundation/HttpAsm, workflow release.yml, environment
@@ -22,6 +31,7 @@ name: Release
 on:
   push:
     tags: ["v*.*.*"]
+  workflow_dispatch:   # (a rehearsal)
 
 permissions:
   contents: read
@@ -37,7 +47,7 @@ env:
 
 jobs:
   versions:
-    name: Tag, version, changelog and main agree
+    name: Tag, version, main, changelog and notes agree
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -49,25 +59,62 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
+      # A rehearsal has no tag, and is there for what is not on main yet.
       - name: Compare them
         id: check
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME#v}"
           version="$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' Directory.Build.props)"
-          [ "$tag" = "$version" ] || { echo "::error::the tag names $tag, and Directory.Build.props $version"; exit 1; }
-          grep -qF "## [$tag] - " CHANGELOG.md || { echo "::error::CHANGELOG.md has no section '## [$tag] - <date>'"; exit 1; }
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::$GITHUB_SHA is not on main, whose CI has to have passed it first"; exit 1; }
-          echo "version=$tag" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::the tag is $GITHUB_REF_NAME, and Directory.Build.props names $version"; exit 1; }
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::$GITHUB_SHA is not on main, whose CI has to have passed it first"; exit 1; }
+          fi
+          python3 -I tests/packages/release.py notes "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
   ci:
     name: CI on the tagged commit
     needs: versions
     uses: ./.github/workflows/ci.yml
 
+  page:
+    name: The release's page
+    needs: [versions, ci]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch the packages that the CI made and used
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: packages
+
+      - name: Compose it, and show it on the front of this run
+        env:
+          VERSION: ${{ needs.versions.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 -I tests/packages/release.py compose "$VERSION" packages page.md
+          [ "$GITHUB_EVENT_NAME" = push ] || printf '> A rehearsal: nothing was published. The release would be this:\n\n' >> "$GITHUB_STEP_SUMMARY"
+          cat page.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep it, for the release takes this one
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: page
+          path: page.md
+          if-no-files-found: error
+          retention-days: 14
+
   nuget:
     name: The packages to nuget.org
-    needs: [versions, ci]
+    needs: [versions, page]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     # nuget.org's policy looks at the repository, at this file's name and at the environment: without it the identity is refused.
@@ -76,6 +123,11 @@ jobs:
       contents: read
       id-token: write   # (lets NuGet/login ask for this job's identity)
     steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Set up .NET 10
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
@@ -97,6 +149,13 @@ jobs:
           [ "$(ls packages | wc -l)" = 7 ] && [ "$(ls packages | grep -cE "^HttpAsm(\.[A-Za-z.]+)?\.${VERSION//./\\.}\.s?nupkg$")" = 7 ] \
             || { echo "::error::these are not the seven files of $VERSION"; exit 1; }
 
+      # The CI has taken its time, and behind this nothing can be taken back.
+      - name: The tag still names this commit, and nuget.org has no other commit's packages under this version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.versions.outputs.version }}
+        run: python3 -I tests/packages/release.py ready "$VERSION" packages
+
       - name: The nuget.org profile's name is known
         env:
           NUGET_USER: ${{ vars.NUGET_USER }}
@@ -108,17 +167,24 @@ jobs:
         with:
           user: ${{ vars.NUGET_USER }}
 
-      # The symbols (.snupkg) beside a package go with it.
+      # What others ask for goes first, so that a push that breaks off leaves nothing there that cannot be installed. The symbols (.snupkg) go by themselves: beside
+      # a package that nuget.org has already dotnet leaves them out without a word, and a run that goes on where one broke off would never bring them.
       - name: Push
         env:
           NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+          VERSION: ${{ needs.versions.outputs.version }}
         run: |
           set -euo pipefail
-          dotnet nuget push "packages/*.nupkg" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+          push() { dotnet nuget push "$@" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate; }
+          push "packages/HttpAsm.$VERSION.nupkg" --no-symbols
+          push "packages/HttpAsm.Net.Http.$VERSION.nupkg" --no-symbols
+          push "packages/*.nupkg" --no-symbols
+          push "packages/*.snupkg"
 
   release:
     name: The GitHub release
     needs: [versions, nuget]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -133,30 +199,24 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: packages
-          path: ${{ runner.temp }}/packages
+          path: packages
 
-      # A section begins with what the version is, and its entries follow, each under a heading of its own: far more than a release's page
-      # should hold, so that links to them.
-      - name: Create it
+      - name: Fetch the page
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: page
+          path: page
+
+      - name: Make it, or go on with one that broke off
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.versions.outputs.version }}
-        run: |
-          set -euo pipefail
-          awk -v heading="## [$VERSION] - " '
-            index($0, heading) == 1 { on = 1; next }
-            on && /^##/ { exit }
-            on { print }
-          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
-          grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md" || { echo "::error::the CHANGELOG's section begins with no text"; exit 1; }
-          printf '[Every change, one by one](https://github.com/%s/blob/%s/CHANGELOG.md).\n' "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" >> "$RUNNER_TEMP/notes.md"
-          kind=(); case "$VERSION" in *-*) kind=(--prerelease) ;; esac
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag "${kind[@]}" --title "HttpAsm $VERSION" \
-            --notes-file "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP"/packages/*
+        run: python3 -I tests/packages/release.py publish "$VERSION" packages page/page.md
 
   used:
     name: The packages from nuget.org, used
     needs: [versions, nuget]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
