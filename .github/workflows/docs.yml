@@ -1,9 +1,10 @@
 # =============================================================================
 # Docs - the documentation site, https://asmfoundation.github.io/HttpAsm/.
 #
-# The site is the knowledge base under docs/ (everything there but DESIGN.md, which is not part
-# of it), built with DocFX - pinned in .config/dotnet-tools.json - in the foundation's theme
-# (docs/template/public), the same setup as AsmSdk's site. What runs, in one job:
+# The site is the knowledge base under docs/ (everything there but DESIGN.md and releases/, the
+# text of each GitHub release, which are no part of it), built with DocFX - pinned in
+# .config/dotnet-tools.json - in the foundation's theme (docs/template/public), the same setup as
+# AsmSdk's site. What runs, in one job:
 #   1. The knowledge base is current and keeps its rules, before anything is built:
 #      - docs/reference.cs check: the Reference section's 61 pages are exactly what httpasm.h,
 #        httpasm_fields.h and httpasm.inc make (a declaration changed without its page fails);
@@ -26,7 +27,7 @@
 # The examples' programs (docs/examples/verify.sh) are not run here: they need the built library,
 # and ci.yml runs them.
 #
-# The triggers are the site's inputs: docs/ (but DESIGN.md), the generators' inputs (the public
+# The triggers are the site's inputs: docs/ (but those two), the generators' inputs (the public
 # headers; the registry, its deferral files and the tests), the tool manifest and this file. A
 # push that changes an input without regenerating the pages fails here, at the commit that made
 # them stale, rather than at the next docs change.
@@ -34,14 +35,15 @@
 # =============================================================================
 name: Docs
 
-# The two path lists are the same list, written out twice: the order matters (the negation after
-# docs/** takes DESIGN.md back out), so change both together.
+# The two path lists are the same list, written out twice: the order matters (the negations after
+# docs/** take back out what is no part of the site), so change both together.
 on:
   push:
     branches: [main]
     paths:
       - "docs/**"
       - "!docs/DESIGN.md"
+      - "!docs/releases/**"
       - "src/HttpAsm/include/**"
       - "specs/documents.json"
       - "specs/requirements.tsv"
@@ -54,6 +56,7 @@ on:
     paths:
       - "docs/**"
       - "!docs/DESIGN.md"
+      - "!docs/releases/**"
       - "src/HttpAsm/include/**"
       - "specs/documents.json"
       - "specs/requirements.tsv"
@@ -102,7 +105,7 @@ jobs:
       - name: No page names another .md file
         run: |
           if grep -rnE '\b(DESIGN|README|CHANGELOG|CONTRIBUTING|SECURITY)\.md\b|results/[A-Za-z0-9._-]+\.md\b' docs \
-               --include='*.md' --include='*.yml' --exclude=DESIGN.md --exclude-dir=_site; then
+               --include='*.md' --include='*.yml' --exclude=DESIGN.md --exclude-dir=releases --exclude-dir=_site; then
             echo "::error::the lines above name an .md file outside the knowledge base"
             exit 1
           fi
