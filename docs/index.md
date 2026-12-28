@@ -9,9 +9,9 @@ per-core event loops drive it, or a host's own loop, or a test. It belongs to th
 builds it.
 
 > [!NOTE]
-> **Not released yet.** HttpAsm is in development: nothing is published as a package, and its C ABI may
-> still change. Milestones 1 to 4 are complete, QUIC and HTTP/3 the fourth; the fifth, the .NET interfaces, is under way.
-> It builds and runs on Linux x64 only.
+> **A prerelease.** HttpAsm is in development. Its packages are on nuget.org ([Getting started](guide/getting-started.md)), and
+> any version may still change the C ABI and the .NET API. Milestones 1 to 4 are complete, QUIC and HTTP/3 the fourth; the fifth, the
+> .NET interfaces, is under way. It runs on Linux x64 only.
 
 ## What it implements
 

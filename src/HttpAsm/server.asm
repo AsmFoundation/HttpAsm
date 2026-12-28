@@ -1188,6 +1188,58 @@ alt_svc_write:
     ret
 
 ; -----------------------------------------------------------------------------
+; worker_thread: makes the thread that runs worker_main for a worker, on a stack of WORKER_STACK octets at least.
+;
+; How large a thread's stack is by itself the C library decides: glibc by the process' limit (ulimit -s, 8 MiB as a rule),
+; musl with 128 KiB. A worker needs 62 KiB for itself at the most (a certificate that came in Brotli: tests/native/stack
+; measures it), but it calls the program too: a handler, a client's done(), and in .NET whatever an application does there, compiled
+; on that thread when it is met for the first time. One that went deep ended the process on Alpine (an ASP.NET Core application in
+; the Inlined model, 512 KiB down). 1.5 MiB is what .NET gives its own threads there. A larger default stays: whoever set one
+; has a reason. It costs address space alone, for a stack's pages come as they are touched.
+;   In: rcx = the worker, whose .thread takes the thread's id.
+;   Out: eax = 0, or the error number that pthread_create returned. Clobbers the caller-saved registers.
+; (The three calls before it cannot fail: the attribute is a local one, and the size is above every minimum.)
+;
+; A weak reference to one of them: AsmSdk's list of the C library's names, which it links its programs against, has the other
+; two and lacks it, and lld refuses a program whose libraries need a name that nobody has, but for weak ones. So a NASM
+; program could not be linked with the package (tests/packages/run.sh). It is never missing where it runs: glibc and musl have it.
+; -----------------------------------------------------------------------------
+extern pthread_attr_getstacksize:weak
+WORKER_STACK        equ 1536 * 1024
+WT_ATTR             equ 0                   ; a pthread_attr_t: 56 octets on x86-64, glibc's and musl's alike
+WT_SIZE             equ 56                  ; size_t: the default
+WT_FRAME            equ 64                  ; (with the push below, calls stay aligned)
+
+align 16
+worker_thread:
+    push    rbx
+    mov     rbx, rcx
+    sub     rsp, WT_FRAME
+    lea     rdi, [rsp + WT_ATTR]
+    call    pthread_attr_init wrt ..plt
+    lea     rdi, [rsp + WT_ATTR]
+    lea     rsi, [rsp + WT_SIZE]
+    call    pthread_attr_getstacksize wrt ..plt
+    lea     rdi, [rsp + WT_ATTR]
+    mov     rsi, [rsp + WT_SIZE]
+    mov     eax, WORKER_STACK
+    cmp     rsi, rax
+    cmovb   rsi, rax
+    call    pthread_attr_setstacksize wrt ..plt
+    lea     rdi, [rbx + worker.thread]
+    lea     rsi, [rsp + WT_ATTR]
+    lea     rdx, [rel worker_main]
+    mov     rcx, rbx                        ; worker_main's argument
+    call    pthread_create wrt ..plt
+    mov     ebx, eax
+    lea     rdi, [rsp + WT_ATTR]
+    call    pthread_attr_destroy wrt ..plt
+    mov     eax, ebx
+    add     rsp, WT_FRAME
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
 ; int httpasm_server_start(httpasm_server *server)
 ;   Opens every worker's sockets and starts its thread. Returns 0, or -errno (EADDRINUSE, ...);
 ;   on failure nothing is left running or open. Starting twice returns -EINVAL.
@@ -1314,10 +1366,7 @@ httpasm_server_start:
     ; and the thread takes whatever lands on it from its first turn (pthread_create orders this
     ; store before the thread's first instruction).
     mov     qword [rcx + worker.up_posted], 0
-    lea     rdi, [rcx + worker.thread]
-    xor     esi, esi
-    lea     rdx, [rel worker_main]
-    call    pthread_create wrt ..plt
+    call    worker_thread
     test    eax, eax
     jnz     .thread_failed
     inc     r14d

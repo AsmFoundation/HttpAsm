@@ -6,7 +6,6 @@
     Microsoft.Extensions.Http and its abstractions (dependency injection, options, logging) for an application that
     news its HttpClient itself, as gRPC (Grpc.Net.ClientFactory), Refit (Refit.HttpClientFactory) and Polly
     (Microsoft.Extensions.Http.Polly) ship their factory integrations apart from their clients.
-    Not released: no package is pushed until the owner decides.
   -->
   <PropertyGroup>
     <!-- net10.0, as HttpAsm.Net.Http: the handler it configures exists for no other framework. -->
@@ -17,9 +16,13 @@
     <!-- Every public member documented: with TreatWarningsAsErrors (Directory.Build.props), a
          missing comment fails the build. -->
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <!-- For applications that are published trimmed or compiled ahead of time: .NET's analyzers judge every build of this assembly for both, and the
+         mark that it bears for them spares the application their warnings. tests/packages/run.sh runs one of each kind. -->
+    <IsAotCompatible>true</IsAotCompatible>
+    <IsPackable>true</IsPackable>
     <PackageId>HttpAsm.Extensions.Http</PackageId>
     <Description>UseHttpAsm for IHttpClientFactory: named and typed HttpClients carried by HttpAsmHandler, whose HTTP/1.1, HTTP/2, HTTP/3, QUIC, TLS and connections are x86-64 assembly (HttpAsm). Linux x64.</Description>
-    <PackageTags>httpclient;httpclientfactory;http;http2;http3;quic;tls;assembly</PackageTags>
+    <PackageTags>httpclient;httpclientfactory;http;http2;http3;quic;tls;client;networking;assembly;linux</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <!-- The first version of net10.0's line, the least the extension needs (ConfigurePrimaryHttpMessageHandler with

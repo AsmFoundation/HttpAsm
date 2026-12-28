@@ -18,8 +18,8 @@
 - **The structures' layouts are fixed.** `httpasm.h` declares them for C, and `httpasm_abi.inc` the same
   offsets for assembly. `httpasm_struct_size(id)` returns each structure's size, ids 1 to 119, so a binding
   can check its own copy at run time, and returns 0 for an id it does not know.
-- **The ABI version is 0** (`httpasm_abi_version()`). Nothing is released, and no compatibility is promised
-  before the first release: a program checks the version against the header it compiled with.
+- **The ABI version is 0** (`httpasm_abi_version()`) until 0.1.0 is released. Any prerelease may change the ABI, so a
+  program takes the header and the library from one package, and the .NET packages ask for the library's at exactly their own version.
 - **Errors are negative numbers, never two things at once:**
   - `-errno` for the system's failures (`-ENOMEM`, `-EINVAL`, `-EADDRINUSE` ...);
   - `-(HTTPASM_ERROR_RULE + rule)` for an HTTP rule broken (`HTTPASM_ERROR_RULE` is 0x3000, above every

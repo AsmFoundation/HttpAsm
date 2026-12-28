@@ -2802,6 +2802,9 @@ extern free
 extern posix_memalign
 extern pthread_create
 extern pthread_join
+extern pthread_attr_init
+extern pthread_attr_setstacksize
+extern pthread_attr_destroy
 extern clock_gettime
 
 %endif

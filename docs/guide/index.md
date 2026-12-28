@@ -5,8 +5,8 @@ certificates, cryptography and compression of its own, as server and client. A p
 and calls it through one C ABI.
 
 > [!NOTE]
-> **Not released yet.** HttpAsm is in development and runs on Linux x64 only. Nothing is published as a
-> package, and its ABI may still change: its version is 0 until the first release.
+> **A prerelease.** HttpAsm is in development and runs on Linux x64 only. Its packages are on nuget.org, and any version may
+> still change the C ABI, whose own version is 0 until then, and the .NET API.
 
 ## What is there
 
@@ -33,7 +33,7 @@ and calls it through one C ABI.
 
 ## Where to go
 
-1. [Getting started](getting-started.md): build it, run the tests, run a first server.
+1. [Getting started](getting-started.md): the packages, a first server, and building it yourself.
 2. [Serving HTTP](server.md), [HTTPS](https.md), [HTTP/3](http3.md): a server, step by step.
 3. [Fetching with the client](client.md) and [Validating certificates](certificates.md).
 4. [ASP.NET Core](aspnetcore.md): an ASP.NET Core app on HttpAsm's workers.

@@ -4,8 +4,8 @@ The C ABI of `libhttpasm.so`, section by section, as `httpasm.h` declares it: ev
 with its contract - what it takes, what it returns, what it refuses, its footguns - in the header's own words. 563 functions and 160 types in 65 sections.
 
 > [!NOTE]
-> **Not released yet.** The ABI's version is 0 (`httpasm_abi_version`), and nothing is promised before the first
-> release: check the version against the header a program was compiled with.
+> **A prerelease.** The ABI's version is 0 (`httpasm_abi_version`) until 0.1.0 is released, and any version before may
+> change it: take the header and the library from one package.
 
 ## Conventions
 

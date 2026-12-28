@@ -28,7 +28,9 @@ typedef struct httpasm_exchange httpasm_exchange;   /* one request and its respo
  * answers later from any thread. It must not block the worker for long: every connection of
  * that worker waits meanwhile. A handler that returns without either answers 500, which ends an
  * HTTP/1.1 connection, and over HTTP/2 and HTTP/3 its stream alone (over hq-interop, which has no
- * statuses, the stream is reset with 500). */
+ * statuses, the stream is reset with 500).
+ * A worker's stack is the C library's default - glibc's is 8 MiB unless ulimit -s says less -, and 1.5 MiB
+ * where that is less, as with musl, whose own is 128 KiB. */
 typedef void (*httpasm_handler)(void *context, httpasm_exchange *exchange);
 ```
 

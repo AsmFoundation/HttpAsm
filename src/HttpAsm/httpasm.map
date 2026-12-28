@@ -1,7 +1,7 @@
 /*
  * httpasm.map - the symbols libhttpasm.so exports: the C ABI of include/httpasm.h, nothing
- * else. Nothing is released, so nothing is promised yet; HTTPASM_0 is the node of this
- * pre-release ABI (httpasm_abi_version() returns 0).
+ * else. HTTPASM_0 is the node of the prereleases' ABI (httpasm_abi_version() returns 0), of
+ * which nothing is promised: any version before 0.1.0 may change it.
  */
 HTTPASM_0 {
   global:

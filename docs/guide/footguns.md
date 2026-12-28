@@ -84,5 +84,6 @@
 ## Memory
 
 - **Deep frames:** RSA signing (about 48 KiB), loading a private key (90 KiB), a PKCS #12 file (125 KiB), Brotli
-  certificates (60 KiB more) need that much of the calling thread's stack.
+  certificates (60 KiB more) need that much of the calling thread's stack. The library's own threads have 1.5 MiB at least; a
+  thread of your own on Alpine has 128 KiB unless you give it more.
 - **Structures that hold secrets are the caller's to wipe:** a private key, an AES-GCM key, a QUIC packet key.

@@ -14,7 +14,8 @@
 #   random    tests/native/random.c: httpasm_random's fills, under timer signals (short reads and
 #             EINTR), and behind seccomp's refusals (EPERM, ENOSYS, no octets and no error)
 #   stack     tests/native/stack.c: the large frames (ML-KEM's) touch their stack a page at a time:
-#             on a stack too small, a fault in the guard page and nothing written below it
+#             on a stack too small, a fault in the guard page and nothing written below it; and a worker's
+#             own stack is 1.5 MiB where the C library would give 128 KiB, as musl does
 #   forks     tests/native/forks.c: a child holding copies of the server's descriptors (what
 #             every fork does until its exec): no event for a connection or listener closed, a
 #             stopped listener (or a failed start's) refusing, a restart's taking every

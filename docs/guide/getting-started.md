@@ -1,14 +1,54 @@
 # Getting started
 
-## What you need
+## In a .NET application
+
+```sh
+dotnet add package HttpAsm.Net.Http --prerelease             # HttpClient over HTTP/1.1, HTTP/2 and HTTP/3
+dotnet add package HttpAsm.Extensions.Http --prerelease      # the same under IHttpClientFactory
+dotnet add package HttpAsm.AspNetCore.Kestrel --prerelease   # an ASP.NET Core server, in its first phase
+```
+
+Each brings the package `HttpAsm` with it, which has `libhttpasm.so`, at exactly its own version. They are for .NET 10 and later. An
+application that has them builds anywhere and runs on Linux x64; elsewhere it gets a `PlatformNotSupportedException` that says so.
+
+It may be published as .NET publishes any other: for a machine that has .NET, self-contained, in a single file, trimmed, or compiled
+ahead of time. A build for Alpine finds the library too.
+
+[HttpClient](httpclient.md) and [ASP.NET Core](aspnetcore.md) go on from here.
+
+## In a C program
+
+The package `HttpAsm` is a zip archive with the library and the headers:
+
+```sh
+curl -Lo httpasm.zip https://www.nuget.org/api/v2/package/HttpAsm/0.1.0-prerelease1
+unzip -q httpasm.zip -d httpasm
+gcc -O2 -I httpasm/include hello.c \
+    -L httpasm/runtimes/linux-x64/native -lhttpasm -Wl,-rpath,$PWD/httpasm/runtimes/linux-x64/native -o hello
+./hello 8080 &
+curl http://127.0.0.1:8080/
+curl --http2-prior-knowledge http://127.0.0.1:8080/
+```
+
+`hello.c` is [a first server](../examples/hello.md), a whole program; [the examples](../examples/index.md) have more. For NASM there is
+`httpasm/include/httpasm.inc`, and an [AsmSdk](https://asmfoundation.github.io/AsmSdk/) project takes the package as a C# project does,
+with a `PackageReference`.
+
+## Debugging and profiling
+
+The library in the package has no symbols. A Release build of the same version is its symbols: the code and the data are the same octets at the
+same addresses. Build it as below from the tag, `v0.1.0-prerelease1` for this one, and name that file to the debugger, or load it in place of the
+package's.
+
+## To build it yourself
+
+You need:
 
 - **To build:** the .NET 10 SDK, on Windows, Linux or macOS. [AsmSdk](https://asmfoundation.github.io/AsmSdk/) -
   the `AsmFoundation.Sdk` package, which `global.json` pins - brings its own NASM and lld from NuGet, so nothing
   else is installed: the build assembles and links `libhttpasm.so` for Linux x64 on any of the three.
 - **To run:** Linux x64 - a machine, a container, or WSL2 on Windows. The library is a Linux ELF shared object.
 - **To build your own C programs against it:** a C compiler on that Linux side.
-
-## Build
 
 From the repository's root:
 
@@ -36,9 +76,9 @@ host: on Linux itself, in WSL2, or in Docker (`HTTPASM_RUNNER=native|wsl|docker`
 `tests/tools.sh` fetches the external tools the tests use - h2spec, Intel SDE, the crypto's official vectors -
 each pinned by its SHA-256.
 
-## A first server
+## Against your own build
 
-[A first server](../examples/hello.md) is a whole program. Built against the headers and the library:
+The same first server, with the build's headers and library:
 
 ```sh
 gcc -O2 -I src/HttpAsm/include hello.c \

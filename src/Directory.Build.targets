@@ -1,0 +1,50 @@
+<Project>
+  <!--
+    What the packages share: HttpAsm, HttpAsm.Net.Http, HttpAsm.Extensions.Http and HttpAsm.AspNetCore.Kestrel, the projects of this
+    folder that say IsPackable (Directory.Build.props says no for every project of the repository, so that a test, a benchmark or the core
+    never becomes a package by chance). A .targets file, because a .props file is read before the project has said it.
+
+    dotnet pack makes them, and tests/packages/run.sh packs, checks and uses them as somebody does who has nothing but the packages.
+  -->
+  <PropertyGroup Condition="'$(IsPackable)' == 'true'">
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <!-- The A of the AsmFoundation, as every package of its repositories has it: nuget.org and the IDEs show it in place of NuGet's box. -->
+    <PackageIcon>icon.png</PackageIcon>
+    <PackageReleaseNotes>https://github.com/AsmFoundation/HttpAsm/blob/v$(Version)/CHANGELOG.md</PackageReleaseNotes>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(IsPackable)' == 'true'">
+    <!-- Each package's page on nuget.org is the README.md beside its project. -->
+    <None Include="$(MSBuildProjectDirectory)/README.md" Pack="true" PackagePath="/" Visible="false" />
+    <None Include="$(MSBuildThisFileDirectory)icon.png" Pack="true" PackagePath="/" Visible="false" />
+    <None Include="$(MSBuildThisFileDirectory)../LICENSE" Pack="true" PackagePath="/" Visible="false" />
+  </ItemGroup>
+
+  <PropertyGroup Condition="'$(IsPackable)' == 'true' and '$(UsingAsmFoundationSdk)' != 'true'">
+    <!-- A .NET package's symbols go to nuget.org's symbol server as a .snupkg beside it. Source Link, which the .NET SDK brings, leads each
+         line to this repository at the package's commit; what the build itself writes (LibraryImport's marshalling) is in no commit, so
+         it goes into the symbols. (A native library has no such package: HttpAsm.asmproj says how its symbols are made.) -->
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+  </PropertyGroup>
+
+  <!--
+    One version of these packages needs the others at exactly that version: [x], where NuGet writes "x or later" for a project reference.
+    The .NET packages mirror the C ABI's structures and call it by their layout, and while HTTPASM_ABI_VERSION is 0 any version may change
+    both. "Or later" would let an application that takes a newer HttpAsm beside an older HttpAsm.Net.Http run one over the other's
+    structures; an exact version makes its restore say so (NU1107, NU1608).
+    Hangs on the item NuGet's pack hands to the .nuspec's writer, which has no public name: when an SDK renames it, the count below is
+    0 and the pack stops, rather than write the looser dependency.
+  -->
+  <Target Name="HttpAsmExactDependencies" AfterTargets="_GetProjectReferenceVersions" Condition="'$(IsPackable)' == 'true' and '$(UsingAsmFoundationSdk)' != 'true'">
+    <ItemGroup>
+      <_HttpAsmDependency Include="@(_ProjectReferencesWithVersions)" />
+      <_ProjectReferencesWithVersions Remove="@(_ProjectReferencesWithVersions)" />
+      <_ProjectReferencesWithVersions Include="@(_HttpAsmDependency)" ProjectVersion="[%(_HttpAsmDependency.ProjectVersion)]" />
+    </ItemGroup>
+    <Error Condition="'@(_HttpAsmDependency->Count())' == '0'"
+           Text="$(MSBuildProjectName) references other projects of this repository, and NuGet's pack named none of their versions (_ProjectReferencesWithVersions is empty): the target HttpAsmExactDependencies in src/Directory.Build.targets has to follow the SDK's change." />
+  </Target>
+</Project>

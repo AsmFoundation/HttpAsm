@@ -41,7 +41,7 @@ be ignored.
 
 ## Handling requests
 
-The handler runs on the worker that read the request, with the request whole: its head (`httpasm_exchange_request`),
+The handler runs on the worker that read the request, whose stack has 1.5 MiB at least, with the request whole: its head (`httpasm_exchange_request`),
 its body decoded (`httpasm_exchange_body`), its trailers (`httpasm_exchange_trailers`). Every pointer stays valid
 until the exchange is answered.
 

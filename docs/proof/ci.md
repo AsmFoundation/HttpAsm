@@ -2,7 +2,7 @@
 
 Every push to `main` runs every gate HttpAsm has, on Linux x64 (the only platform built so far), in jobs side by side:
 the tests in six parts (the suite at each CPU tier, the program that fails every call in its turn, the other native ones),
-the coverage run in the same six and the gate that judges them together, the fuzzers in thirds, .NET's own tests over three ways through the `HttpClient` handler, grpc-dotnet's over HTTP/2 and HTTP/3, and the tables, the TLS suites and interop
+the coverage run in the same six and the gate that judges them together, the fuzzers in thirds, .NET's own tests over three ways through the `HttpClient` handler, grpc-dotnet's over HTTP/2 and HTTP/3, and the tables, the TLS suites, interop and the packages
 each on a machine of its own.
 A step that fails fails the run, and `main` moves only once a run passes.
 
@@ -23,6 +23,7 @@ A step that fails fails the run, and `main` moves only once a run passes.
 | Constant time | Every secret through valgrind's memcheck, a negative control first (see [Constant time](constant-time.md)) |
 | The documentation's examples | Each program on the pages of [Examples](../examples/index.md) builds against `httpasm.h` with warnings as errors, runs, and answers as its page says; the guide's pieces of C compile |
 | Fuzzing | Each fuzzer 30 seconds at every CPU tier; a finding fails the run and prints its input |
+| The packages | The four NuGet packages are packed, and each holds exactly the files, the dependencies and the words it should; the library in them has the code and the data of the one that the tests ran on. Then programs that have nothing but the packages: every example in C and in NASM, the program of each package's page, a client published in each of .NET's ways, a client and a server on Alpine. A release publishes these very files |
 
 ## Nothing passes by not running
 

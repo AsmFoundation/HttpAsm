@@ -11,10 +11,9 @@
     where the kernel gives each worker a ring). It serves until SIGINT or SIGTERM, then stops
     gracefully.
 
-    TargetFramework libc: glibc for getenv; the server itself comes from libhttpasm.so. AsmSdk
-    0.3.0 does not copy a referenced library next to a program, and the program carries no
-    RUNPATH, so it runs with LD_LIBRARY_PATH naming src/HttpAsm/bin/<config>/libc/linux-x64
-    (benchmarks/run.sh does that).
+    TargetFramework libc: glibc for getenv; the server itself comes from libhttpasm.so, which AsmSdk
+    puts next to the program, where its RUNPATH ($ORIGIN) finds it. LD_LIBRARY_PATH comes before a
+    RUNPATH: benchmarks/run.sh and its kin name another build of the library with it.
   -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>

@@ -2,11 +2,15 @@
   <!--
     Shared settings for every project in HttpAsm: the assembly projects (.asmproj, built with
     AsmFoundation.Sdk, pinned in global.json), the .NET test projects, and the specs/ tool.
-    Nothing is released yet (no tags, NuGet pushes or GitHub releases until the owner decides),
-    so the version below is a placeholder that no package carries.
+    The version below is that of every package, and a release's tag is "v" and this number
+    (.github/workflows/release.yml refuses another): it changes in the commit that is released.
   -->
   <PropertyGroup>
-    <Version>0.1.0</Version>
+    <Version>0.1.0-prerelease1</Version>
+    <!-- A project becomes a package only by saying so: the four of src/ that somebody installs. The core's
+         objects are in the library already, and "dotnet pack HttpAsm.slnx" had made packages of it, of the sample and of a
+         benchmark. src/Directory.Build.targets has what the four share. -->
+    <IsPackable>false</IsPackable>
     <Authors>Eli Belash</Authors>
     <Company>AsmFoundation</Company>
     <Copyright>Copyright 2026 Eli Belash</Copyright>

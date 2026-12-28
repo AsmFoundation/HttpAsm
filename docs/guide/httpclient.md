@@ -12,6 +12,10 @@ answers a server or a proxy that asks who is there. Compressed answers come deco
 
 ## Using it
 
+```sh
+dotnet add package HttpAsm.Net.Http --prerelease
+```
+
 ```csharp
 using var client = new HttpClient(new HttpAsmHandler());
 string page = await client.GetStringAsync("https://example.com/");
@@ -25,7 +29,8 @@ An application that has settings for .NET's handler keeps them under their names
 
 ## With IHttpClientFactory
 
-The `HttpAsm.Extensions.Http` package gives a named or typed client's builder `UseHttpAsm`, beside `AddHttpClient`:
+The package `HttpAsm.Extensions.Http` (`dotnet add package HttpAsm.Extensions.Http --prerelease`) gives a named or typed client's builder
+`UseHttpAsm`, beside `AddHttpClient`:
 
 ```csharp
 builder.Services.AddHttpClient("api", c => c.BaseAddress = new Uri("https://api.example.com/"))

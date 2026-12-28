@@ -11,6 +11,10 @@ connections - parsing, framing, refusals - and the app runs unchanged.
 
 ## Using it
 
+```sh
+dotnet add package HttpAsm.AspNetCore.Kestrel --prerelease
+```
+
 ```csharp
 var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.UseHttpAsm(options =>
@@ -24,8 +28,7 @@ app.Run();
 ```
 
 `UseHttpAsm` lives in Kestrel's namespace, so it reads as `UseKestrel` does; the last server registered wins, so it
-replaces the Kestrel that `WebApplication`'s builder registers. The project references `HttpAsm.AspNetCore.Kestrel`,
-which brings `libhttpasm.so` to `runtimes/linux-x64/native/`.
+replaces the Kestrel that `WebApplication`'s builder registers. The package brings `libhttpasm.so` with it.
 
 ## Where the app's code runs
 

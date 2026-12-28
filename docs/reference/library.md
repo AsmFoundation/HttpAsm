@@ -14,8 +14,9 @@ The library
 
 ```c
 /* The ABI version of the loaded library. A program compiled against this header should refuse a
- * library whose version differs from HTTPASM_ABI_VERSION: before the first release, any change
- * may break the ABI. */
+ * library whose version differs from HTTPASM_ABI_VERSION. Footgun: it is 0 in every prerelease,
+ * and any of them may break the ABI, so there the check tells a prerelease from a release and not one
+ * prerelease from another: take the header and the library from one package. */
 uint32_t httpasm_abi_version(void);
 ```
 

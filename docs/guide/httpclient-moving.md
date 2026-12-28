@@ -28,8 +28,9 @@ Going back is the same line again. Only a program with a store of cookies of its
 ## Before a service moves
 
 1. **Where does it run?** On Linux x64 with .NET 10, on any x86-64 processor. Its tests run on Ubuntu 24.04 and Debian 13 (glibc 2.39 and
-   2.41), on kernels from 5.15 on. With .NET 11, on Alpine (musl) and published with Native AOT it was tried once each, with 200 requests in
-   the clear and 200 over TLS (2026-12-25), and worked; the tests have not run there.
+   2.41), on kernels from 5.15 on. Trimmed, in a single file, compiled ahead of time and on Alpine (musl), an application asks over each
+   version of HTTP with every commit; the other tests do not run there. With .NET 11 it was tried once, with 200 requests in the clear and 200
+   over TLS (2026-12-25), and worked.
 2. **Does it use something of the next section?** A setting that is missing does not compile. That traces and metrics are
    missing, nobody tells you.
 3. **Does it talk to old servers?** One that has nothing newer than TLS 1.2 with CBC suites is refused

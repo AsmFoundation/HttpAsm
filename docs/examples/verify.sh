@@ -11,6 +11,8 @@
 #   the configuration whose library is used (Release by default: src/HttpAsm/bin/<it>/libc/linux-x64);
 #   the work directory receives the programs, a copy of the library, the test certificates and each
 #   program's output (default: a new one from mktemp -d, removed at the end; a given one is kept).
+#   HTTPASM_PACKAGE names the folder of an unpacked HttpAsm package: its headers and its library are taken
+#   then, and nothing of the tree's (tests/packages/run.sh).
 # Needs: Linux x64 (WSL2 too), gcc, nasm, curl with HTTP/2, openssl's command line.
 # Exit: 0 every example answered as its page says; 1 one did not (each failure named); 2 usage, a
 # missing tool or no built library.
@@ -23,6 +25,11 @@ config=${1:-Release}
 library="$root/src/HttpAsm/bin/$config/libc/linux-x64/libhttpasm.so"
 include_c="$root/src/HttpAsm/include"
 include_asm="$root/src/HttpAsm.Core/include"
+if [ -n "${HTTPASM_PACKAGE:-}" ]; then
+    library="$HTTPASM_PACKAGE/runtimes/linux-x64/native/libhttpasm.so"
+    include_c="$HTTPASM_PACKAGE/include"
+    include_asm=$include_c
+fi
 
 for tool in gcc nasm curl openssl awk; do
     command -v "$tool" > /dev/null || { echo "verify: $tool is missing" >&2; exit 2; }

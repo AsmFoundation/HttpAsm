@@ -72,10 +72,24 @@ public sealed class HttpAsmTlsOptions
         // copy snapshotted again keeps its octets.
         return new HttpAsmTlsOptions
         {
-            TrustedRootsDer = TrustedRoots is { } roots
-                ? roots.Select(static c => c.RawDataMemory.ToArray()).ToArray()
-                : TrustedRootsDer,
+            TrustedRootsDer = TrustedRoots is { } roots ? Octets(roots) : TrustedRootsDer,
             AllowTlsResume = AllowTlsResume,
         };
+    }
+
+    /// <summary>The DER octets of each certificate, copied.</summary>
+    /// <param name="roots">The caller's collection.</param>
+    /// <returns>An array for each, in the collection's order.</returns>
+    /// <exception cref="ObjectDisposedException">A certificate in it was disposed.</exception>
+    /// <remarks>By index, never through <see cref="IEnumerable{T}"/>, LINQ's way in. .NET 10's trimmer keeps that interface of a collection which a
+    /// program never makes, and drops the method behind it: the type does not load then, and every <see cref="HttpAsmHandler"/> of an application published
+    /// with PublishTrimmed threw a TypeLoadException as it was made, with roots or without. Compiled ahead of time it worked.
+    /// (tests/packages/run.sh has an application of each kind.)</remarks>
+    private static byte[][] Octets(X509Certificate2Collection roots)
+    {
+        var octets = new byte[roots.Count][];
+        for (int i = 0; i < octets.Length; i++)
+            octets[i] = roots[i].RawDataMemory.ToArray();
+        return octets;
     }
 }

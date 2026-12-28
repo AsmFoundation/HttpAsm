@@ -9,7 +9,8 @@ This file is the single plan: the decisions, the architecture and the milestones
 decisions are made. Evidence (measurements, test reports) lives next to the code that produced
 it.
 
-**Status (2026-12-26):** in development. M1 is complete, and so are phase H (M1's code hardened
+**Status (2026-12-28):** in development, its first packages on nuget.org since that day
+(0.1.0-prerelease1; section 7, "The first packages"). M1 is complete, and so are phase H (M1's code hardened
 and accelerated), M2 (crypto and TLS 1.3: the engine both ways, HTTPS on both backends, and
 its proof - the registry gate, RFC 8448's traces, BoGo, tlsfuzzer, interop, the fuzzing
 campaign, the benchmarks against OpenSSL, nginx and h2o), M3 (TLS 1.2 and certificates) and M4
@@ -57,7 +58,9 @@ Working on Linux x64:
   passing (every row of their documents proven or deferred with a reason); benchmarks against
   nginx and h2o, and over HTTP/3 against quiche, ngtcp2, OpenSSL and msquic too.
 
-Nothing is released.
+Released: 0.1.0-prerelease1 (2026-12-28), as four NuGet packages, `HttpAsm`, `HttpAsm.Net.Http`,
+`HttpAsm.Extensions.Http` and `HttpAsm.AspNetCore.Kestrel`, and a GitHub release of the same files. The C
+ABI's version stays 0 until 0.1.0: any version before may break it, and the .NET API with it.
 
 ## 1. Decisions
 
@@ -134,6 +137,7 @@ The owner's decisions, from the brainstorm of 2026-11-21 to 2026-11-23:
 | 2026-12-22 | **HTTP/3 is raced against TCP from an origin's first request on; early data is an option, off** (the owner's "go" for C4 and two picks of options shown as pages; section 7, "C4's plan"): "Race from the first request", with the comment "Do it smartly using our incredible assembly skills", beside .NET's rule (HTTP/3 only after an Alt-Svc answer, the next request waiting for QUIC) and a background dial after Alt-Svc. The race runs in the worker, and TLS over TCP waits for QUIC a little longer than the round trip that the TCP connect measured, so that where both would answer one handshake is computed, not two. And "An option, off" for 0-RTT (`HttpAsmClientOptions.EnableEarlyData`): whoever watches the network can repeat it. |
 | 2026-12-24 | **What nobody disposed goes with the garbage collector, as with .NET's own handler** (C4h; section 7, "C4h"): a response that can be reached no more gives its connection or stream back, and a handler ends with its workers and connections, by finalizers. Until then both stayed for good. It costs a streamed answer some 1,600 instructions, 1% of one of 64 KiB. |
 | 2026-12-24 | **What a program sees of C5** (section 7, "C5's plan"; three questions shown as pages, each option with what really goes over the wire or what .NET's class really did). (1) A plain `new HttpAsmHandler()`: "And decompress" - what .NET's handler does (redirects followed, cookies kept, the system's proxy used), and decompression besides -, beside .NET's behavior as it is and nothing unasked; with the comment "Start with a copy from .net's source code (no decompile, clone to refs/dotnet)". (2) The cookies' store: "Ours alone", beside ours with .NET's `CookieContainer` accepted and .NET's alone. (3) The settings' names: "Short, one each" (`MaxRedirects`, `Cookies`, `Decompression`, `Credentials`, `PreAuthenticate`, `Proxy`, `DefaultProxyCredentials`; 0 or null is off), beside .NET's ten; with the comment "But a second class acceptable with .NET's names that converts to the httpasm's options with short ones". |
+| 2026-12-28 | **The first packages go to nuget.org as 0.1.0-prerelease1** (the owner: "Lets release a prerelease nuget 0.1.0-prerelease1"; section 7, "The first packages"). How was left to the lead: all four projects that somebody installs, `HttpAsm.AspNetCore.Kestrel` among them as the first phase that it is, and as which its page begins; net10.0 alone; each package asks for the others at exactly its own version, for the .NET ones mirror the C ABI's structures and any version may change those; a version goes out by its tag, after the whole CI has run on it, as the very files that the CI has used, by nuget.org's trusted publishing, so without a stored key. The row of 2026-11-23 stands for every version after this one: none goes out until the owner says so. |
 | 2026-12-10 | **AF_XDP is built whole, opt-in, for zero-copy NICs only** (M4 step 11; the owner's pick of three shown as pages after the prototype's measure - measured and not built, receive only, all for zero-copy NICs): in VM 920 AF_XDP could run in copy mode only (veth and virtio-net refuse `XDP_ZEROCOPY`), where its sends cost 5.5x the kernel UDP's CPU an octet (GSO's trains lost) and its receives 10% less (step 11's record). So the datapath refuses a NIC without zero-copy (a test-only switch lets the tests run it in copy mode), and its speed stays unmeasured - nothing claimed - until a zero-copy NIC on a spare port exists. |
 | 2026-12-07 | **Teardown is tested under glibc's checked allocator** (M4 step 6b): `tests/run-linux.sh`'s `run_heap` runs the tests tagged `Heap=checked` - answers and zombie connections left to a stop, a restart or a destroy - again on both backends with `libc_malloc_debug.so` and `MALLOC_CHECK_=3`, where a double free aborts instead of corrupting the heap quietly. It was found by `drain_queues` freeing an HTTP/2 zombie at the first of its two queued answers, which the plain allocator let pass with the suite green. |
 | 2026-12-07 | **The server listens on IPv6** (M4 step 6a; the architecture's "IPv6 for both listeners"): the options' IPv4-only `bind_address` became `address4` beside `address6` and `scope_id`, a hard break. **Which families listen**: the flags `HTTPASM_SERVER_IPV4` / `_IPV6` when either is set; else each family whose address is set; else both on their unspecified addresses, IPv6 left out only where the kernel has none - so a server told 127.0.0.1 never listens on every IPv6 interface, and one told nothing serves both. An unknown flag fails create. |
@@ -10268,9 +10272,9 @@ the same app):
   waits for parse-ahead - several requests of one connection in flight at once, answered in order.
 
 HttpAsm keeps refusing bare LF line endings for now (RFC 9112 2.2 allows either; Kestrel 11 accepts
-and counts them), to revisit in P4. Open: the alias package's name; the .NET target frameworks;
-whether the C ABI's .NET bindings get a package of their own (M5's `HttpClient` handler needs them
-too).
+and counts them), to revisit in P4. Open: the alias package's name; .NET target frameworks beside
+net10.0, which the first packages are for; whether the C ABI's .NET bindings get a package of their own
+(M5's `HttpClient` handler needs them too: until then each of the two has its own, internal).
 
 **M5's client: the `HttpClient` handler** (designed 2026-12-12 with the owner, one round of four
 questions shown as pages, after the owner's "All of M5 here, client first"; built before the
@@ -14944,3 +14948,23 @@ beside QUIC's own deadlines, judged as over HTTP/2 stream by stream (408 for a r
 belongs with the server's .NET side, whose limits (Kestrel's) ask for the same.
 
 *Left, for C6 and on the owner's word:* what the records above name under "Left"; the questions for the owner are written down as pages. Next: C6, parity.
+
+**The first packages, 0.1.0-prerelease1** (2026-12-28; the owner: "Lets release a prerelease nuget 0.1.0-prerelease1"). Four go out: `HttpAsm` (the library, the C header and the NASM include), `HttpAsm.Net.Http`, `HttpAsm.Extensions.Http` and `HttpAsm.AspNetCore.Kestrel`. nuget.org keeps for good what it has once taken, and none of them had ever
+been used as a package. So that came first: `tests/packages/run.sh` packs them, holds each to a list of what it may hold and say of itself, and uses them in programs that have nothing else of this repository. Those are the documentation's examples in C and in NASM, the programs on the packages' own pages, a client over the three versions
+of HTTP as each of the five kinds of application that .NET publishes (on the machine's .NET, the same for linux-x64, one file, trimmed, ahead of time), and a client and a server in .NET's Alpine images. CI does all of it on every push.
+
+*What packing had been like.* `dotnet pack` had worked since milestone 1, and nobody had opened what it made. The package was called `httpasm`, had no page, and lacked two files that its own NASM include asks for, so nobody could have built a program in assembly with it; and packing the solution made packages of the sample, of the core and of a
+benchmark besides. The AsmSdk projects of today refuse what AsmFoundation.Sdk 0.3.0 packs (ASM0109), so the library is built with 0.5.0: every section that a process maps is the same octet for octet. The names of NASM's labels, half a million of them, were seven eighths of the file, each source's path among them. A packed library is linked
+without: 3.3 MB for 27.7, one file for one commit wherever it is built, and a Release build serves as its symbols, for its code and data are the same octets at the same addresses.
+
+*What using them found,* where every test that builds against the source tree had passed:
+- **A trimmed application could not make a handler** (`TypeLoadException`). .NET 10.0.16's trimmer keeps `X509Certificate2Collection` of a program that never makes one, and drops the method by which LINQ enumerates it; a program without HttpAsm shows the same. The handler reads the collection by index.
+- **On Alpine a worker had musl's 128 KiB of stack.** The library itself went 62 KiB deep at the most where `tests/native/stack` measures it (63,096 octets, for a certificate that came in Brotli), but a worker calls the program: an ASP.NET Core application in the `Inlined` model that went 512 KiB deep ended the process. A worker has 1.5 MiB at
+  least now, which is what .NET gives its own threads there.
+- **That mend broke what the script had just seen work:** it asks for `pthread_attr_getstacksize`, which AsmSdk's list of the C library's names lacks, and lld refuses a program whose libraries need a name that nobody has. No AsmSdk program could be linked with the package any more. The reference is a weak one now, which lld lets pass.
+
+*How a version goes out* (`.github/workflows/release.yml`). `<Version>` in Directory.Build.props is that of every package, and its tag is pushed by hand. The workflow refuses a tag that names another version, that has no section in the CHANGELOG or whose commit is not on `main`. Then it runs all of `ci.yml` on the tag, and pushes the files that the
+CI's job has made and used, without packing anything again. nuget.org trades the job's GitHub identity for a key that lives an hour (its policy "HttpAsm"; the environment `nuget`, which admits `v*.*.*` tags alone), so no key is stored. A GitHub release takes the same files, and the words with which the changelog's section begins. A last job waits until
+nuget.org lists the four, and uses them from there. The .NET packages ask for the others as `[x]`, where NuGet would write "x or later": one of them over another version's library would read one structure as the other, and an exact version has the restore say so.
+
+Lesson: a suite that builds against the source tree says nothing of a package, nor of the applications that people make with it. What they get is used as they will use it, in every form that they can give it, before it is out for good.

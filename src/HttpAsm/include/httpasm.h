@@ -7,11 +7,14 @@
  * declares the same offsets, and httpasm_struct_size() reports each size so a binding can
  * check its copy.
  *
- * Nothing is released yet. HTTPASM_ABI_VERSION is 0, and no compatibility is promised before
- * the first release: check httpasm_abi_version() against the header you compiled with.
+ * HTTPASM_ABI_VERSION is 0 until 0.1.0 is released, and no compatibility is promised before: any
+ * prerelease may change what is declared here. Compile with the header of the library you load, and
+ * check httpasm_abi_version() against it.
  *
- * Memory: no function allocates. Parsers fill structures the caller provides, with pointers into
- * the caller's own buffer; those pointers are valid while that buffer is.
+ * Memory: the parsers, the codecs, the cryptography and the TLS and QUIC engines allocate nothing. They
+ * work in memory the caller provides, and what a parser fills points into the caller's own buffer: it is
+ * valid while that buffer is. A server, a client, an upstream, a proxy and a store that is loaded or made
+ * here take what they own from malloc, and each has a function that gives it back.
  */
 #ifndef HTTPASM_H
 #define HTTPASM_H
@@ -441,8 +444,9 @@ typedef struct httpasm_hpack_output {
  * ------------------------------------------------------------------------------------------ */
 
 /* The ABI version of the loaded library. A program compiled against this header should refuse a
- * library whose version differs from HTTPASM_ABI_VERSION: before the first release, any change
- * may break the ABI. */
+ * library whose version differs from HTTPASM_ABI_VERSION. Footgun: it is 0 in every prerelease,
+ * and any of them may break the ABI, so there the check tells a prerelease from a release and not one
+ * prerelease from another: take the header and the library from one package. */
 uint32_t httpasm_abi_version(void);
 
 /* The size of one of the ABI's structures, for bindings to check their copies: 1 httpasm_field,
@@ -8672,7 +8676,9 @@ typedef struct httpasm_exchange httpasm_exchange;   /* one request and its respo
  * answers later from any thread. It must not block the worker for long: every connection of
  * that worker waits meanwhile. A handler that returns without either answers 500, which ends an
  * HTTP/1.1 connection, and over HTTP/2 and HTTP/3 its stream alone (over hq-interop, which has no
- * statuses, the stream is reset with 500). */
+ * statuses, the stream is reset with 500).
+ * A worker's stack is the C library's default - glibc's is 8 MiB unless ulimit -s says less -, and 1.5 MiB
+ * where that is less, as with musl, whose own is 128 KiB. */
 typedef void (*httpasm_handler)(void *context, httpasm_exchange *exchange);
 
 /* (Phase G) Chooses the TLS configuration a new connection's handshake starts under, by its

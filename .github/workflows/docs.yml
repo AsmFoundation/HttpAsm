@@ -16,7 +16,7 @@
 #      lacks, fails the build (DocFX reports both as warnings and exits non-zero under the flag).
 #   3. docs/llms.cs: llms.txt, llms-full.txt and a .html.md copy of every page, for AI tools; it
 #      fails on a toc entry or a page link that leads nowhere, and once the landing page stops
-#      saying HttpAsm is unreleased (its llms.txt sentence must change with it).
+#      saying HttpAsm is a prerelease (its llms.txt sentence must change with it).
 #   4. docs/og.cs: Open Graph and Twitter tags on every page, so a shared link gets the
 #      repository's card. DocFX's template writes none.
 # On main the second job deploys the result to GitHub Pages (the repository's Pages source is

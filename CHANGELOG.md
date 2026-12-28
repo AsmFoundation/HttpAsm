@@ -4,11 +4,46 @@ All notable changes to HttpAsm: libhttpasm.so's C ABI and the .NET packages besi
 HttpAsm.Extensions.Http, HttpAsm.AspNetCore.Kestrel). The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-HttpAsm is not released yet: nothing below is in a package, and the C ABI's version (`httpasm_abi_version`) stays 0
-until the first release, so any change may break it. This file begins on 2026-12-18; what came before - milestones 1
-to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decision log first.
+The C ABI's version (`httpasm_abi_version`) stays 0 until 0.1.0 is released: any prerelease may break it, and the .NET
+API with it. This file begins on 2026-12-18; what came before - milestones 1 to 4 and M5's client phases C0 and C1 -
+is recorded in docs/DESIGN.md, its decision log first.
 
 ## [Unreleased]
+
+## [0.1.0-prerelease1] - 2026-12-28
+
+HttpAsm's first packages, on nuget.org:
+
+| Package | What it is |
+|---|---|
+| [HttpAsm.Net.Http](https://www.nuget.org/packages/HttpAsm.Net.Http/0.1.0-prerelease1) | `HttpAsmHandler`: an `HttpClient` over HTTP/1.1, HTTP/2 and HTTP/3, in place of .NET's own handler |
+| [HttpAsm.Extensions.Http](https://www.nuget.org/packages/HttpAsm.Extensions.Http/0.1.0-prerelease1) | the same under `IHttpClientFactory` |
+| [HttpAsm.AspNetCore.Kestrel](https://www.nuget.org/packages/HttpAsm.AspNetCore.Kestrel/0.1.0-prerelease1) | an ASP.NET Core server in Kestrel's place. Its first phase: HTTP/1.1 and HTTP/2 in the clear on one IPv4 endpoint, bodies whole, no HTTPS yet |
+| [HttpAsm](https://www.nuget.org/packages/HttpAsm/0.1.0-prerelease1) | what the three stand on, and what a program in C or in assembly takes: `libhttpasm.so`, the C header and the NASM include. Servers and clients for the three versions, with QUIC, TLS 1.3 and 1.2, certificates, cryptography and content codings of its own |
+
+They run on Linux x64, with glibc or with musl (Alpine), the .NET ones on .NET 10 or later. This is a prerelease: any later version may change the C ABI and the .NET API, so each package asks for the others at exactly its own version.
+
+[Getting started](https://asmfoundation.github.io/HttpAsm/guide/getting-started.html), and [what the handler does not have yet](https://asmfoundation.github.io/HttpAsm/guide/httpclient-moving.html#what-is-not-there-yet) beside .NET's.
+
+### Added: packages (2026-12-28)
+
+- **The library in a package has no symbols:** 3.3 MB where a build's has 27.7, and one commit gives one file wherever it is built. A Release build of the same version is its symbols: the code and the data are the same octets at the same addresses.
+- **`THIRD-PARTY-NOTICES.txt` names all that the binaries hold of others:** beside .NET's files BearSSL's forms of AES and GHASH, the tables of RFCs, and what comes of the Unicode Character Database, each with its license.
+- **The three .NET assemblies are fit for applications that are trimmed or compiled ahead of time:** .NET's analyzers judge every build of them for both.
+
+### Fixed: a trimmed application could not make a handler (2026-12-28)
+
+`new HttpAsmHandler()` threw a `TypeLoadException` in an application published with `PublishTrimmed`. .NET 10's trimmer keeps `X509Certificate2Collection` of a program that never makes one, but not the method by which LINQ enumerates it, and the handler asked for that one whether it was given roots of its own or not. It reads
+the collection by index now. Compiled ahead of time it had worked.
+
+### Fixed: on Alpine a worker had 128 KiB of stack (2026-12-28)
+
+How large a thread's stack is by itself the C library decides, and musl gives it 128 KiB where glibc has 8 MiB. The library needs no more than 62 KiB, but its workers call the program: in the `Inlined` model an ASP.NET Core application runs there until its first `await`, and one that went deep ended the process. A worker has 1.5 MiB
+at least now, and more where the default is more.
+
+### Changed: built with AsmFoundation.Sdk 0.5.0 (2026-12-28)
+
+It was 0.3.0, whose packages the AsmSdk projects of today refuse (`ASM0109`). No octet of the library's code or data changed with it. A program that references the project finds the library beside itself now, without `LD_LIBRARY_PATH`.
 
 ### Security: a server could send the rest of an HTTPS answer unencrypted as it closed the connection (2026-12-27)
 
@@ -16,8 +51,7 @@ A server that ends an HTTP/2 connection says GOAWAY first, and sends with it wha
 window, got what was left of the answer in the clear, as much as the socket had room for: in a test 913,250 octets of a download of 64 MiB on epoll, 337,112 on io_uring. An idle client got a GOAWAY of 17 octets that way, at which its TLS failed. It was so since the server has HTTPS (2026-12-01),
 on both backends; HTTP/1.1 and HTTP/3 never sent plaintext. Whoever runs a build from before this should stop its servers only once their HTTPS/2 clients are done, or update.
 
-What is left goes out as records now, as far as one send takes it, with a `close_notify` behind it. Where an answer is cut there is none, so that its client can tell. HTTP/1.1's connections get it as well when the server ends them, an idle one or at a stop: they had ended with a bare FIN, against RFC 9846 6.1. Not
-released yet.
+What is left goes out as records now, as far as one send takes it, with a `close_notify` behind it. Where an answer is cut there is none, so that its client can tell. HTTP/1.1's connections get it as well when the server ends them, an idle one or at a stop: they had ended with a bare FIN, against RFC 9846 6.1.
 
 ### Security: noise could take every client's place at an HTTP/3 server (2026-12-28)
 
@@ -25,7 +59,7 @@ A datagram of 1,200 octets that began like a client's first packet and held nois
 kept every other client away for half a minute: each was told CONNECTION_REFUSED. It was so since the server has QUIC (2026-12-08). The packet has to open now, as RFC 9000 5.2.2 asks, or nothing is kept of it: `httpasm_quic_accept` answers -1.
 
 It keeps noise away, and not whoever means harm: a first packet that opens needs no secret, for its keys come from its own header. Against those there is `quic_retry_above`, past which a new client proves its address first. And `httpasm_quic_set_token` refuses a connection that has ended; behind
-`httpasm_quic_wipe` it had written to address 0. Not released yet.
+`httpasm_quic_wipe` it had written to address 0.
 
 ### Changed: an idle connection costs a server next to nothing (2026-12-27)
 
@@ -48,8 +82,6 @@ server's resident memory for each:
 - **`httpasm_quic_wipe` zeroes what may hold a secret or somebody's octets,** and no longer the whole of `config.memory`. Numbers and pointers stay behind.
 - **What does not change:** a TLS connection whose client gave a certificate, or which speaks TLS 1.2, keeps its configuration's memory. The clients' connections keep theirs.
 
-Not released yet.
-
 ### Changed: ASP.NET Core over HTTP/2 costs 2.4 times less in the default model, and less than on Kestrel (2026-12-27)
 
 An answer from another thread than the worker's cost two system calls: one to wake the worker, also where it had been woken before and only waited for its processor, and one to send this answer alone, though over HTTP/2 dozens of a connection's streams are answered at once. The first two wake it
@@ -63,29 +95,28 @@ taken twice the CPU that Kestrel takes. On one core of a Xeon E5-2690 v2, the CP
 | `Inlined` | 4.4 µs | 4.4 µs | 6.4 µs |
 
 One core answers 215,000 such requests a second instead of 89,000 (Kestrel: 159,000). A C program that answers from another thread gets 5.6 times as many. HTTP/1.1, which has one answer at a time under way on a connection, is as it was: 1.5 times less CPU than on Kestrel, and four times
-more where requests are pipelined. Not released yet.
+more where requests are pipelined.
 
 ### Fixed: under a low limit on connections every request waited behind one long answer, once the server had retired its connection (2026-12-27)
 
 A server sends an HTTP/2 or HTTP/3 connection away (`GOAWAY`) before it restarts, or after so many requests (nginx: a thousand). What is under way there goes on, and the next request takes another connection. The C client and `HttpAsmHandler` counted the old one for as long as it was open. So
 where that reached `MaxConnectionsPerOrigin` (`max_connections`), as it does at once with a limit of 1, every request waited for the last answer on the old connection, and for ever where that was an event stream's. What counts now are the connections that take requests, so another opens at once,
 as with .NET's handler, whose limit counts HTTP/1.1's connections alone, and as with ours where a connection's lifetime had ended. A server may see one connection more than the limit for as long as such an answer lasts; of those that take requests there are never more. Over HTTP/1.1, whose
-connections take the next request behind their answer, nothing changes. Not released yet.
+connections take the next request behind their answer, nothing changes.
 
 ### Fixed: inside a gVisor sandbox an HTTP/3 server answered nobody (2026-12-27)
 
 The server sends several datagrams in one call where the kernel can cut them (`UDP_SEGMENT`). gVisor, the sandbox in which some platforms run containers, refuses such a call with `EINVAL`. The server knew `EIO` alone for a refusal of that kind and dropped those datagrams each time, so its
-handshakes had no end. They go one at a time there now, as the clients' did already. One thing has to be known there: a server on `0.0.0.0` answers QUIC from the address that gVisor picks for the route, not from the one its client used, so name the address where a container has several. Not
-released yet.
+handshakes had no end. They go one at a time there now, as the clients' did already. One thing has to be known there: a server on `0.0.0.0` answers QUIC from the address that gVisor picks for the route, not from the one its client used, so name the address where a container has several.
 
 The C client's workers, `HttpAsmHandler`'s with them, took every `EINVAL` for such a kernel. Linux may say it of one train alone, whose datagrams no longer fit the link or whose address has gone: from such a change of network on a worker sent its datagrams one a call for as long as the program
-ran. The kernel is asked now whether it knows the option. Not released yet.
+ran. The kernel is asked now whether it knows the option.
 
 ### Fixed: inside a gVisor sandbox a content could lose its end over HTTP/2 when its answer came first (2026-12-27)
 
 A server may answer a request before it has read the content, and read on. When such a connection ends, because its time is over, its server retires it or the client is disposed, the C client and `HttpAsmHandler` ask the kernel how much is still on its way, and wait for the server's close where
 anything is. gVisor does not answer that question. Its silence counted as nothing and the connection closed at once: of a content of 1,000,000 octets 160,000 to 320,000 arrived in the test that stands in for such a kernel. The connection waits for its server's close there now, unless it sent no
-more than 12,000 octets altogether, for so much leaves at once. Not released yet.
+more than 12,000 octets altogether, for so much leaves at once.
 
 ### Fixed: a slow but steady peer was cut, because our own kernel's count was taken for its pace (2026-12-27)
 
@@ -94,49 +125,49 @@ A server judged a client, and a client its server, by the octets that its own ke
 - **The server, over HTTP/1.1:** a client that read 500,000 octets a second was cut with `idle_timeout_ms` at one second, 2,083 times the pace that `min_data_rate` asks of it. HTTPS had the same fault. And a connection whose last answer the server's kernel had whole passed for idle, over HTTP/2 too: it was closed with the answer on its way, and whatever the client said next cost it the rest.
 - **The C client and the proxy module:** a request whose content the server read at 50,000 to 500,000 octets a second failed with `-ETIMEDOUT` where `response_timeout_ms` was one second, over HTTP/2 with every other request of its connection. Over HTTP/1.1 so did one whose server had begun its answer and still read the request. A content behind an early answer was given up once the keep-alive's time, five seconds at the least, went by without such a gulp. (`HttpAsmHandler` sets no `response_timeout_ms`.)
 
-Both ask their kernel, as a window ends, what the other side's has acknowledged (`TCP_INFO`); no request pays for it. Not released yet.
+Both ask their kernel, as a window ends, what the other side's has acknowledged (`TCP_INFO`); no request pays for it.
 
 ### Fixed: over HTTP/3 a busy machine could cost a server the content behind an early answer (2026-12-27)
 
-The client stops waiting for such a content once the server's port has refused two probes (ICMP), and told two probes from one burst by the 20 ms between the readings of their refusals. A worker that the machine holds up for so long reads those of one burst that far apart. What counts is when the refused datagram left now. Not released yet.
+The client stops waiting for such a content once the server's port has refused two probes (ICMP), and told two probes from one burst by the 20 ms between the readings of their refusals. A worker that the machine holds up for so long reads those of one burst that far apart. What counts is when the refused datagram left now.
 
 ### Fixed: a client that a full QUIC server had refused could take a connection's place all the same (2026-12-27)
 
 A worker that holds `quic_connections` refuses the next client with CONNECTION_REFUSED. A client's hello takes two datagrams with a post-quantum key share, and where a connection ended between the two, the second began one: for a client that was gone, until the configuration's idle timeout
-(`max_idle_timeout`), and for good where it names none. What else comes of a refused hello is refused with it now, for half a second. Not released yet.
+(`max_idle_timeout`), and for good where it names none. What else comes of a refused hello is refused with it now, for half a second.
 
 ### Fixed: a process at its limit of open files was told that the server refused it (2026-12-27)
 
 A request for which there was no descriptor for a connection (`EMFILE`, `ENFILE`), no buffer (`ENOBUFS`) or no memory (`ENOMEM`) waited for five seconds and failed then with `ECONNREFUSED`: "connection refused", over `HttpAsmHandler`. Nobody had been asked. It fails at once now, as over .NET's handler, and says
 what was missing: "this process has as many files and sockets open as it may (EMFILE; ulimit -n)", a `ConnectionError` with `SocketError.TooManyOpenSockets` inside. (The `Blocking` engine had told the number alone.) In the C ABI it is the errno with `HTTPASM_ERROR_CONNECT`. An upstream without
-`HTTPASM_UPSTREAM_FAIL_FAST`, such as a reverse proxy's, still tries for `try_duration_ms`, for a descriptor may be there again soon; then the request hears the same, and the proxy answers 503 where it had answered 502. Not released yet.
+`HTTPASM_UPSTREAM_FAIL_FAST`, such as a reverse proxy's, still tries for `try_duration_ms`, for a descriptor may be there again soon; then the request hears the same, and the proxy answers 503 where it had answered 502.
 
 ### Fixed: a reverse proxy without memory left its client waiting (2026-12-26)
 
 `httpasm_proxy_handler` answers its client once the upstream has answered or failed. Where there was no memory for that answer, and none for the 502 in its place, nobody answered: the client waited for as long as it cared to. The proxy says 503 there now, for which each worker keeps room, and where the connection's output cannot take even that, the
-stream is reset or the connection closes. It is so for every program that sends exchanges on: in a `done()`, an answer without fields that sends no content never gets `-ENOMEM` from `httpasm_exchange_respond`. Not released yet.
+stream is reset or the connection closes. It is so for every program that sends exchanges on: in a `done()`, an answer without fields that sends no content never gets `-ENOMEM` from `httpasm_exchange_respond`.
 
 ### Fixed: a handler that nobody disposed held what its program gave it until its engine had ended (2026-12-26)
 
 An `HttpAsmHandler` that a program lets go of without disposing it ends by itself, once the garbage collector has found it. That end can take five seconds, the time that a server has to take a content whose answer came first, and for as long the handler was kept, with the proxy, the credentials and whatever else the program had
-given it. It is let go of at once now; the content gets there as before. Not released yet.
+given it. It is let go of at once now; the content gets there as before.
 
 ### Changed: a request that its server refuses a second time goes again after a pause (2026-12-26)
 
 Over HTTP/2 and HTTP/3 a server may say that it did not process a request (REFUSED_STREAM, H3_REQUEST_REJECTED), and the asynchronous client, `HttpAsmHandler` with it, sends it again, three times at the most. All three went at once. A server that had
 retired the connection was asked for the fourth time before its GOAWAY, whose datagram was lost, could come again, and the request failed. Now the first repeat goes at once as it did, the second 40 ms behind the server's word and the third 160 ms. A
-connection that goes meanwhile, by its GOAWAY or its end, ends the pause, for the request goes over another then. Not released yet.
+connection that goes meanwhile, by its GOAWAY or its end, ends the pause, for the request goes over another then.
 
 ### Fixed: a cancel did not find every request that waited for a connection (2026-12-26)
 
 A posted request waits where its upstream has `max_connections` open. `httpasm_upstream_cancel` found it there if its worker had one upstream with such a wait; of several it missed whoever waited in one that was made after the first it looked at, and the request
-went on to its answer or to the end of its time. In `HttpAsmHandler` that took a program's limit reached at two servers at once. It was so since 2026-12-25. Not released yet.
+went on to its answer or to the end of its time. In `HttpAsmHandler` that took a program's limit reached at two servers at once. It was so since 2026-12-25.
 
 ### Fixed: a keep-alive PING behind an upload over a slow line (2026-12-26)
 
 With `ping_delay_ms` set (`KeepAlivePingDelay`), an HTTP/2 connection that hears nothing for so long sends a PING, whose answer has `ping_timeout_ms` (`KeepAlivePingTimeout`): 20 seconds, if nobody says otherwise. The PING goes behind what waits to be
 sent, up to 1 MiB of an upload and whatever the socket holds. To a server that lets its client send without a word of its own, a line of 50 KB a second needs longer than that, so the upload failed at the same place each time, though the server read it. The time
-begins anew now for as long as the server takes something. One that is gone is found as soon as before. Not released yet.
+begins anew now for as long as the server takes something. One that is gone is found as soon as before.
 
 ### Added: redirects, cookies, credentials, proxies and content codings in the `HttpClient` handler (2026-12-25)
 
@@ -158,7 +189,7 @@ library's now, and tests run .NET's handler beside this one. Where the two diffe
   `HttpAsmClientEngine.Blocking`, which refuses a request that has one before it.
 - `SocketsHttpHandlerOptions` has the same settings under .NET's names and with .NET's defaults, for an application that moves over: `new HttpAsmHandler(new SocketsHttpHandlerOptions { AllowAutoRedirect = false })`.
 - **An application that moves up** sees four defaults change with this: redirects are followed, cookies are kept, compressed answers come decoded, and the machine's proxy is gone through. `MaxRedirects = 0`,
-  `Cookies = null`, `Decompression = DecompressionMethods.None` and `Proxy = null` are what was. Not released yet.
+  `Cookies = null`, `Decompression = DecompressionMethods.None` and `Proxy = null` are what was.
 
 ### Added: what computes them, in the library's C ABI (2026-12-25)
 
@@ -174,7 +205,7 @@ library's now, and tests run .NET's handler beside this one. Where the two diffe
   asked before each CONNECT and told once how the way ended; `httpasm_upstream_tunnel_authorize` answers a proxy that asks who is there. `HTTPASM_ERROR_PROXY` in a code says that the way failed, and that the request may go another one, whatever its
   method. HTTP/3 goes through no proxy.
 - **Names where reserved members were,** at their old places: `httpasm_response_head.idle_seconds`, how long a server's `Keep-Alive` says that it waits; `httpasm_h1_chunked.flags` (`HTTPASM_CHUNKED_PADDED`) and `httpasm_h1_limits.flags`
-  (`HTTPASM_H1_JOIN_FOLDS`), with which a program that decodes an answer's chunks or parses its trailers by itself reads what servers send; without them it stays as strict as for a request. Not released yet.
+  (`HTTPASM_H1_JOIN_FOLDS`), with which a program that decodes an answer's chunks or parses its trailers by itself reads what servers send; without them it stays as strict as for a request.
 
 ### Added: an answer's trailer fields, and gRPC over `HttpAsmHandler` (2026-12-25)
 
@@ -182,14 +213,14 @@ library's now, and tests run .NET's handler beside this one. Where the two diffe
   `httpasm_upstream_trailers` tells them of a streamed body, inside `on_body`'s call with status 1; an answer that comes whole has them in its response, as before.
 - **gRPC's client for .NET** (`Grpc.Net.Client`) works over the handler, with calls that stream both ways: it says in the trailers, and nowhere else, whether a call succeeded.
 - **`TE: trailers` goes out** in a request, over HTTP/1.1 with the `TE` option in `Connection` that belongs to it (`httpasm_h1_write_request`, and every client over it). It had been refused. Any other `TE` asks for a transfer
-  coding that nothing here undoes: the writer refuses it, and the handler leaves it out. Not released yet.
+  coding that nothing here undoes: the writer refuses it, and the handler leaves it out.
 
 ### Changed: an answer whose trailers came with it is told whole (2026-12-25)
 
 Over HTTP/2 and HTTP/3 an answer whose head, content and trailer fields come in one read reaches a streamed post's `head()` whole - no stream, no `on_body`, its trailers in the response -, as an answer without trailers does, and as HTTP/1.1's do. It had been
 streamed. A server answers every unary gRPC call that way: over `HttpAsmHandler` one takes one hand-off between the worker and the program now where it took three, and 315,667 instructions of the
 client's machine where it took 369,132 (.NET's handler: 340,919); with 32 calls at once 62,971 where it took 78,133 (74,430). An answer whose content came in more than one DATA frame, or whose trailers come later,
-streams as before. Not released yet.
+streams as before.
 
 ### Changed: a request over HTTP/2 or HTTP/3 tells which error code ended it, and whose it was (2026-12-25)
 
@@ -208,7 +239,7 @@ by it whether asking again makes sense.
 - **In `HttpAsmHandler`** the `HttpRequestException` (`HttpProtocolError`) has .NET's `HttpProtocolException` inside, the code in its `ErrorCode`, and a content's read throws that one itself. A server that speaks no version which the request may go by
   is a `VersionNegotiationError`.
 - **A request whose answer had begun goes again in no case.** One whose answer the library held whole did, when the server said behind it that it had processed nothing.
-- **A read whose response is disposed on another thread** ends with an `IOException`, as with .NET's handler: a loop that reads has a catch for that. It was an `ObjectDisposedException`. Not released yet.
+- **A read whose response is disposed on another thread** ends with an `IOException`, as with .NET's handler: a loop that reads has a catch for that. It was an `ObjectDisposedException`.
 
 ### Changed: a root beside the system's bundle is trusted (2026-12-25)
 
@@ -224,7 +255,7 @@ by it whether asking again makes sense.
 - **Nothing in a folder can hold a load up:** a pipe, a device and a file of more than 64 MiB are left out there. A pipe that nobody wrote to had held the first `https` request for good, and the others had failed it. The same
   goes for the folders that `httpasm_trust_store_load` is given, and for a pipe or a device in those of `httpasm_crl_store_load`.
 
-What counts under which variable is .NET's handler's rule too, wherever OpenSSL's own `cert.pem` leads to the bundle, as on Debian 12 and 13, Ubuntu 24.04, Alpine and Fedora. Not released yet.
+What counts under which variable is .NET's handler's rule too, wherever OpenSSL's own `cert.pem` leads to the bundle, as on Debian 12 and 13, Ubuntu 24.04, Alpine and Fedora.
 
 ### Changed: requests that follow each other keep to one connection (2026-12-25)
 
@@ -233,7 +264,7 @@ now to a worker where a connection to its origin idles, and to the next worker i
 largest burst had (16 at once over four workers had left 41).
 
 - That is `HttpAsmHandler` (its default is one worker a CPU), and `httpasm_upstream_post`, `_post_borrowed`, `_post_streamed` and `_post_upload` of a server with several workers. Nothing in the interface changed.
-- Servers that share one upstream share its count of idle connections: give each an upstream of its own. Not released yet.
+- Servers that share one upstream share its count of idle connections: give each an upstream of its own.
 
 ### Changed: a disposal ends no request, and a server that nobody asks for is forgotten (2026-12-25)
 
@@ -242,13 +273,13 @@ largest burst had (16 at once over four workers had left 41).
 - **A server that no request went to in a while is forgotten,** with all that was kept of it, once its connections are closed. A program that reaches many servers no longer grows by each of them, nor slows down: with 16,000 others known, a request
   had taken 860 microseconds where one without them took 135.
 - **In the C ABI:** `httpasm_upstream_in_use` says whether anything beside its owner still holds an upstream, so a program knows when the TLS configuration that its options named may go; `httpasm_upstream_retire` closes what idles and lets what is
-  under way end. A worker keeps nothing of an upstream that it has no connection to and no request for. Not released yet.
+  under way end. A worker keeps nothing of an upstream that it has no connection to and no request for.
 
 ### Changed: a request waits for a name only where it opens a connection (2026-12-25)
 
 A name is still looked up once a minute, now beside the requests, and the next one follows a server that moved. A request had waited for the name server once a minute, a quarter of a second at the most. A name whose answer has its addresses in another
 order each time keeps to one of them while connections are open there, for `ConnectionLifetime` at the most: it had cost a new connection a minute. A name that is gone ends no connection. And a request that fails over a connection
-has nobody else wait: each failure had sent all the others to the name server first, for 1.8 seconds where that was out. Not released yet.
+has nobody else wait: each failure had sent all the others to the name server first, for 1.8 seconds where that was out.
 
 ### Changed: a program's limit on its connections holds, and nobody waits beside a connection that idles (2026-12-25)
 
@@ -256,13 +287,12 @@ has nobody else wait: each failure had sent all the others to the name server fi
   and a request waited for its worker's connection, behind a long answer say, while another worker's idled. Requests over HTTP/1.1 that come past the limit wait in one row, in the order they came, and the end of an answer sends the next one.
 - **Where the server chooses between HTTP/2 and HTTP/1.1,** a limit that gives each worker fewer than 64 connections, below 1,024 on a machine with 16 CPUs, has one worker carry the origin: enough for HTTP/2, and a ceiling where the server
   chooses HTTP/1.1.
-- **In the C ABI:** `HTTPASM_UPSTREAM_ONE_WORKER` with a raced member spreads HTTP/1.1 requests over the workers only where `max_connections` gives each of them 64 or more. With fewer they stay on the one worker, whose limit is the whole one. Not
-  released yet.
+- **In the C ABI:** `HTTPASM_UPSTREAM_ONE_WORKER` with a raced member spreads HTTP/1.1 requests over the workers only where `max_connections` gives each of them 64 or more. With fewer they stay on the one worker, whose limit is the whole one.
 
 ### Changed: a request that needs nothing of what was added costs less than before it (2026-12-25)
 
 16,045 instructions a request over HTTP/1.1, where the handler took 16,831 before redirects, cookies, credentials, proxies and codings were there; 18,797 over HTTP/2, where it took 19,249. .NET's handler, set to decode as ours does, takes 22,499 and
-29,319 ([how that was counted](docs/benchmarks/httpclient.md)). Not released yet.
+29,319 ([how that was counted](docs/benchmarks/httpclient.md)).
 
 ### Fixed: what one answer or one request held went to another (2026-12-25)
 
@@ -271,8 +301,7 @@ Each of these takes a mistake of the program's, and was paid for by a request th
 - **An answer read by two at once.** A program that gives a read up without cancelling it (`stream.ReadAsync(...).WaitAsync(...)`) and then copies the rest had its buffer lent for the next answer too: each reader got octets that the other's server had
   sent. Whatever comes beside a read that waits is refused now with an `InvalidOperationException`, and touches nothing.
 - **A content written by two at once** could end the process ("free(): double free detected"). A second write beside one that goes on is refused with an `InvalidOperationException`; a flush is none, and may come at any time.
-- **A content that writes on behind its own end** - a task of its own that nobody waited for - hears an `ObjectDisposedException`, as with .NET's handler. The blocking engine had taken it into an array that was another request's by then. Not released
-  yet.
+- **A content that writes on behind its own end** - a task of its own that nobody waited for - hears an `ObjectDisposedException`, as with .NET's handler. The blocking engine had taken it into an array that was another request's by then.
 
 ### Fixed: one server could hold up the requests to all others (2026-12-25)
 
@@ -285,13 +314,13 @@ One `SETTINGS` frame may name the window of a stream 2,730 times, and each of th
 goes through the open requests once now.
 
 Every frame that names a stream was carried to it through a list of all that were open: 11 ns for the first of them, 130 for the last of a hundred, some 4,000 for the last of a thousand, at 13 octets of the server's a time. A connection has a table of them
-now, and a frame takes 10 to 14 ns whichever stream it names, with a thousand open as with one. A small request among a hundred costs 200 instructions less for it. Not released yet.
+now, and a frame takes 10 to 14 ns whichever stream it names, with a thousand open as with one. A small request among a hundred costs 200 instructions less for it.
 
 ### Fixed: behind a limit on connections the next request waited for a tick where a connection had failed (2026-12-26)
 
 Past `max_connections` a request that waits takes the place of a connection that ends: at once behind an answer, but up to a quarter of a second later where the connection had been hung up on, reset, out of time, or answered in no HTTP. So a
 server that hung up on every request got four a second for each connection it was allowed, however many waited. The next one goes at once in every case now. In the `HttpClient` handler this showed only under a limit that leaves each worker 64
-connections or more. Not released yet.
+connections or more.
 
 ### Fixed: what .NET's stress program found in the `HttpClient` handler (2026-12-26)
 
@@ -300,7 +329,7 @@ connections or more. Not released yet.
 - **A request that was cancelled just as its answer's head came** could return that answer, though its content had been given up by then: `SendAsync` succeeded and the first read failed, for one of some 260 requests that were cancelled. It throws the cancel's
   exception now.
 - **A content that flushes a few octets at a time** waited for the handler's worker with every fifth flush, which on a busy machine is milliseconds. A flush that finds three pieces on their way leaves its octets where the next ones are written, and they go together as soon
-  as one of the three has gone. On one core, a content of a million octets flushed every hundred takes 31 to 64 times less processor time than over .NET's handler with HTTP/1.1, by the machine, and 50 times less with HTTP/2; it had taken 2.4 and 3.7 times more. Not released yet.
+  as one of the three has gone. On one core, a content of a million octets flushed every hundred takes 31 to 64 times less processor time than over .NET's handler with HTTP/1.1, by the machine, and 50 times less with HTTP/2; it had taken 2.4 and 3.7 times more.
 
 ### Fixed: long answers over HTTP/1.1 in chunks, or over TLS, cost more than over .NET's handler (2026-12-26)
 
@@ -309,19 +338,19 @@ to the reader. A read gets all that is there now. Over TLS such an answer takes 
 
 - **In the C ABI** `httpasm_upstream_read` without `HTTPASM_UPSTREAM_READ_FILL` gathers what one turn of the connection brings, over HTTP/1.1 as over HTTP/2 and HTTP/3. What came before the connection broke is an answer with status 0, and the failure is the next read's.
 - **Over HTTP/2** a server that sends a malformed answer and closes hears of it by a RST_STREAM. The connection used to close with that frame unsent.
-- **Chunks are decoded up to 21 times faster on Intel's processors** (`httpasm_h1_chunked_decode`: chunks of 16 KiB) and by a quarter and more on AMD's, in the server's requests too. A chunk's data was moved to its place by an instruction that is slow there where the two places are near each other. Not released yet.
+- **Chunks are decoded up to 21 times faster on Intel's processors** (`httpasm_h1_chunked_decode`: chunks of 16 KiB) and by a quarter and more on AMD's, in the server's requests too. A chunk's data was moved to its place by an instruction that is slow there where the two places are near each other.
 
 ### Fixed: contents over TLS cost more than over .NET's handler (2026-12-26)
 
 A request's content went over TLS in records of some 10 KiB with a send for each, over HTTP/1.1 and HTTP/2 and with both clients. 1 MiB took up to 1.9 times the processor time that .NET's handler takes for it over HTTP/1.1, on one core. It goes in whole records now, four to a send: 1 MiB takes 1.2 to 1.5 times less than
 over .NET's handler over HTTP/1.1, by the machine, and 1.3 to 1.9 times less over HTTP/2; 16 KiB over HTTP/1.1 about half. A head leaves in one send with its small content, and a chunk with its size line, where these had taken two and three: 1 KiB costs 1.6 to 1.9 times less than over .NET's handler over HTTP/1.1, where it had been 1.1 to 1.4.
 
-- **What it takes:** a connection has 64 KiB for it while a content is on its way, and gives them back before its answer is awaited, while an upload waits for its writer, and over HTTP/2 once no stream is open. Not released yet.
+- **What it takes:** a connection has 64 KiB for it while a content is on its way, and gives them back before its answer is awaited, while an upload waits for its writer, and over HTTP/2 once no stream is open.
 
 ### Changed: an answer with a length and in chunks is its connection's last (2026-12-26)
 
 Such an answer is read by its chunks, as before. Its connection was used again, by `HttpAsmHandler`, both clients and the reverse proxy; it closes now. Something between the client and the server may have gone by the length, and would hand on what lies behind the last chunk as the answer to
-the next request, which over the connection of an HTTP proxy may be another server's. RFC 9112 (6.3) says that such a message "ought to be handled as an error". `httpasm_h1_parse_response` says it by leaving out `HTTPASM_RESPONSE_HEAD_KEEP_ALIVE`. Not released yet.
+the next request, which over the connection of an HTTP proxy may be another server's. RFC 9112 (6.3) says that such a message "ought to be handled as an error". `httpasm_h1_parse_response` says it by leaving out `HTTPASM_RESPONSE_HEAD_KEEP_ALIVE`.
 
 ### Fixed: an answer that found no memory left a part of itself in its connection (2026-12-26)
 
@@ -332,20 +361,20 @@ A server's handler hears `-ENOMEM` when there is no memory for its answer, and m
 
 An answer goes whole now, or nothing of it does: that is what `-ENOMEM` says, over every version. Where the server has no memory for a word of its own, HTTP/1.1's connection closes and HTTP/2's stream is reset with INTERNAL_ERROR. An HTTP/2 connection ends where a reset, a WINDOW_UPDATE
 or an ACK finds no memory, for its client would wait for it. A deferred answer that finds none closes its HTTP/1.1 connection behind the answers before it, where some of these had been lost under io_uring; and an HTTP/2 connection that finds none as it begins is closed, where it had been
-told so by an answer over HTTP/1.1. Not released yet.
+told so by an answer over HTTP/1.1.
 
 ### Fixed: what many uploads at once hold (2026-12-26)
 
 - **A content that writes a little at a time holds 64 KiB, not 1 MiB.** Whatever came behind the first 64 KiB of a content took a buffer of 1 MiB until it had left, an octet as well: a gateway that passed on some hundred slow uploads held one for each.
 - **Many uploads to a slow server no longer take a process's memory.** Each may have 4 MiB on its way, so a hundred of them could end a container of 512 MB. All of them together take an eighth of the memory now, and 256 MiB at the most; who comes later goes on with
-  a quarter of a megabyte. Not released yet.
+  a quarter of a megabyte.
 
 ### Fixed: what grpc-dotnet's own tests found in the `HttpClient` handler (2026-12-25)
 
 - **A message written as its call ended** came back to a gRPC program as an `ObjectDisposedException`, once in a while: the write of a content whose request is over threw that, whatever had ended it, and grpc-dotnet makes an `RpcException` of a
   cancel's exception alone. Such a write throws an `OperationCanceledException` now where the request was cancelled or answered, and an `IOException` where it failed, with the server's error code (`HttpProtocolException`) where there was one, as .NET's
   handler has it over HTTP/2 and HTTP/3.
-- **Basic or Digest beside NTLM**, as IIS offers them: the answer to such a refusal could open a connection of its own while the refusal's was being given back. It goes over that one now. (.NET's own tests of its handler found this one.) Not released yet.
+- **Basic or Digest beside NTLM**, as IIS offers them: the answer to such a refusal could open a connection of its own while the refusal's was being given back. It goes over that one now. (.NET's own tests of its handler found this one.)
 
 ### Fixed: a new HTTP/2 connection was asked for more than its server allows (2026-12-25)
 
@@ -353,7 +382,7 @@ A server says how many requests it takes at a time in its first frame, and until
 the third, and the request that was refused waited in vain, or failed, where it was an upload that cannot go twice. A hundred go at first, as with .NET's handler, and the others where the server's word lets them.
 
 Two more with `HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS` and `_HTTP3_`: an HTTP/3 server that allowed no request yet was dialled once more for each that came; and a request that waited behind a server which took no more of them stayed there until its
-time passed, though another connection could have been made for it. Not released yet.
+time passed, though another connection could have been made for it.
 
 ### Fixed: one request that was too large for its server ended the others on its connection (2026-12-25)
 
@@ -362,43 +391,43 @@ fails alone now, and nothing of it is sent.
 
 - **In the C ABI** it is `-(HTTPASM_ERROR_RULE + HTTPASM_ERROR_PEER_FIELD_LIMIT)`, over HTTP/3 too, where it was `HTTPASM_ERROR_HEAD_TOO_LARGE`, the error of an answer that is too large; `httpasm_upstream_field_limit` tells the server's limit.
 - **In `HttpAsmHandler`** it is an `HttpRequestException` whose message has the number, as with .NET's handler.
-- Over HTTP/2 what a server said holds for the first requests on its next connection as well, which leave before its own word comes. Not released yet.
+- Over HTTP/2 what a server said holds for the first requests on its next connection as well, which leave before its own word comes.
 
 ### Fixed: an HTTP/2 server that reads nothing filled its client's memory (2026-12-25)
 
 Each PING and each SETTINGS frame of a server's is answered. One that sends them without an end and reads none of the answers had the client hold them all (CVE-2019-9512 and CVE-2019-9515, against which the library's server was proof from the start).
-Once a thousand answers wait behind one that cannot leave, the connection ends, with `ENHANCE_YOUR_CALM`. A server that reads may ping as often as it likes. Not released yet.
+Once a thousand answers wait behind one that cannot leave, the connection ends, with `ENHANCE_YOUR_CALM`. A server that reads may ping as often as it likes.
 
 ### Fixed: a connect that hangs held every later request to its server (2026-12-25)
 
 HTTP/2's requests to a server wait for one connect, and it went on to the end of its window when the request that began it was cancelled. Where no window is set for a connect (`HttpAsmHandler` sets none by default, as .NET's handler), a server that
 took the connection and then said nothing, or a proxy that said nothing to a CONNECT, held every later request to that server until its own timeout, for as long as the connection stood. Such a connect ends now five seconds after the request that
-began it was cancelled, or was served by another connection, as with .NET's handler; the requests that wait for it begin another, and hear nothing of it. In the C ABI too, for HTTP/2 and HTTP/3 (`connect_timeout_ms`). Not released yet.
+began it was cancelled, or was served by another connection, as with .NET's handler; the requests that wait for it begin another, and hear nothing of it. In the C ABI too, for HTTP/2 and HTTP/3 (`connect_timeout_ms`).
 
 ### Fixed: HTTP/3 connections that stood still for good (2026-12-25)
 
 A QUIC connection could lose the place of a stream that was over. It took an acknowledgment that came late: the stream's last octets had been taken for lost and stood in line to go again. From then on a server allowed its client one request fewer
 at a time, and a client had one stream fewer of its own. Of a connection that allows a hundred requests at a time one of the hundred was gone each time; one that allows a single request stood still, and every later one waited until its timeout.
-It was so in everything here that speaks QUIC: the server, both HTTP/3 clients, and the core for whoever drives it. The place is free now when the call that tells the stream's end returns, wherever the stream stood in line. Not released yet.
+It was so in everything here that speaks QUIC: the server, both HTTP/3 clients, and the core for whoever drives it. The place is free now when the call that tells the stream's end returns, wherever the stream stood in line.
 
 ### Fixed: a request's content and its answer waited for each other (2026-12-25)
 
 - **A content goes on beside its answer.** Over HTTP/2 and HTTP/3 a server may answer while it still reads. An answer's head had ended the request's content, so a server that sends back what it reads waited for the rest of it for
   good. `SendAsync` completes at the head, as with .NET's handler, and .NET's own kinds of content are sent first, for a program disposes them once it has the answer.
-- **A flush sends the request's head,** though nothing is written yet: who flushes then wants the server to speak first. It had sent nothing, and both sides waited. Not released yet.
+- **A flush sends the request's head,** though nothing is written yet: who flushes then wants the server to speak first. It had sent nothing, and both sides waited.
 
 ### Fixed: a request whose content had begun to leave failed where its server had done nothing with it (2026-12-25)
 
 A server over HTTP/2 or HTTP/3 that retires a connection leaves out by its `GOAWAY` what it did not take, and one with too much to do refuses a stream. `HttpAsmHandler` sent such a request again while it had the whole content still: one that is kept, or
 that is written in less than 20 ms. Any other failed. Now the content is asked for the same once more, three times at the most, as by .NET's handler. One that cannot say it again fails the request with the refusal, where .NET's
 handler sends what is left: a gRPC call that streams its messages reaches its service without them. A content that fails by itself fails the request with its own exception there too. (Until 2026-12-27 the program heard the refusal instead, where that had come between
-the content's last octet and its failure.) Not released yet.
+the content's last octet and its failure.)
 
 ### Fixed: a request that had waited longer than five seconds was not sent again (2026-12-25)
 
 What no server processed may go again whatever its method, and the library sends it again itself. The five seconds that it has for that (`try_duration_ms` in the C ABI) were counted from the moment a worker took the request, so its wait for a connection
 or a stream used them up. Of a burst to a server that ends each connection after a number of requests, as nginx does after a thousand, every request that still waited after five seconds failed with the connection; and one that its server
-refused after holding it that long was asked for once, where it is asked for up to four times. The time counts from the first attempt now, and a server's word that it processed nothing is counted, not timed. In `HttpAsmHandler` and the C ABI. Not released yet.
+refused after holding it that long was asked for once, where it is asked for up to four times. The time counts from the first attempt now, and a server's word that it processed nothing is counted, not timed. In `HttpAsmHandler` and the C ABI.
 
 ### Fixed: connections that closed in the middle of a request's content (2026-12-25)
 
@@ -409,7 +438,7 @@ server. One that takes nothing more of it is left after five seconds.
 What lay in the socket by then was lost as well, up to 4 MiB: the kernel answers what comes for a closed socket with a reset and drops what it still has to send, and a server says `WINDOW_UPDATE` while it reads. Such a connection closes in stages now: the
 library's side first, the rest once the server has closed its own. So a content whose answer came first also arrives where the program disposes the handler, releases the upstream or stops the server right behind that answer; the disposal and the stop wait
 for it, five seconds at the most, and neither for a server that is gone nor for a content whose request was cancelled or failed. (Until 2026-12-27 a server that was at the last of the content just then, in its socket and not read yet, could lose that all the
-same, over HTTP/2.) Not released yet.
+same, over HTTP/2.)
 
 ### Fixed: answers, contents and connections that the `HttpClient` handler lost (2026-12-25)
 
@@ -426,7 +455,7 @@ same, over HTTP/2.) Not released yet.
   is disposed while a copy of it still runs keeps its array to itself, where the copy could end with another answer's octets in it; an answer that finds no memory ends its connection, which had stayed open for as long as the process; an answer
   that no array can hold is refused at its head, or where it passes 2 GB, with `HttpRequestError.ConfigurationLimitExceeded`, where the engine had read on for as long as the server sent; an `IdleTimeout` or `ConnectionLifetime` of less
   than a millisecond is a short one, where it had been none; a content that knows no cancellation token, as most programs' own, hears with its next write that its request was cancelled or timed out, where the request had waited until all of it
-  was written; and a request that comes in the moment in which the engine looks through its idle connections, every few seconds, finds them there, where it had opened one more. Not released yet.
+  was written; and a request that comes in the moment in which the engine looks through its idle connections, every few seconds, finds them there, where it had opened one more.
 
 ### Fixed: decoded contents and cookies, for whoever built `main` on 25 December (2026-12-25)
 
@@ -435,7 +464,7 @@ same, over HTTP/2.) Not released yet.
 - **A Brotli body of 2,298 octets could keep a request at work for two minutes:** commands that give nothing were counted from two thousand millions, where RFC 7932 has 16,777,216 to a block. More is a fault of the body's now.
 - **At an absolute name's host (`https://a.co.uk./`) a server could set a cookie for all of `co.uk.`:** the program was asked about "co.uk.", which no list of public suffixes has. It is asked about "co.uk".
 - **A cookie whose path holds a ";"**, which a request to `/books;author=x/1` gives it, can be saved, loaded and removed like any other. `HttpAsmCookies.Add` had thrown for it, and `Remove` had found none.
-- **A cookie for `127.1` or `a..b`** is kept under the name that a request there would have, or refused with a `CookieException`; it had been kept, and never sent. Not released yet.
+- **A cookie for `127.1` or `a..b`** is kept under the name that a request there would have, or refused with a `CookieException`; it had been kept, and never sent.
 
 ### Fixed: what HTTP/1.1 servers really send is read (2026-12-25)
 
@@ -445,12 +474,12 @@ same, over HTTP/2.) Not released yet.
 - **A server's `Keep-Alive: timeout=N` is heard,** by the upstream client, the blocking one, and `HttpAsmHandler` over either: a connection that idled for N-1 seconds is closed, or carries no further request, where a POST had met the server's close and
   failed. (`httpasm_client_send` answers `-ENOTCONN` for it.) `timeout=1`, `timeout=0` and `max=0` end the connection behind its answer.
 
-A request with any of the first two is refused as before: there two readers of one message must not differ. Not released yet.
+A request with any of the first two is refused as before: there two readers of one message must not differ.
 
 ### Fixed: a client that sends on behind its last answer kept a server's worker (2026-12-25)
 
 A server that has answered a connection's last request reads what its client still sends, for two seconds, so that the answer is not lost to a reset. Under epoll it read until nothing more was there: a client that sent as fast as it was read had the
-worker for itself, its other connections waited, and those two seconds never ended. Sixteen reads are a turn now. Under io_uring each read was one from the start. Not released yet.
+worker for itself, its other connections waited, and those two seconds never ended. Sixteen reads are a turn now. Under io_uring each read was one from the start.
 
 ### Fixed: a request's content that took longer than a window (2026-12-25)
 
@@ -460,23 +489,23 @@ worker for itself, its other connections waited, and those two seconds never end
   of 60 MB over a line of 5 Mbit/s failed over the very connection that a GET had just used.
 - Over HTTP/2 a server that opens its windows wide at once says nothing before its answer, so a content that took longer to leave than one window failed, and every other request on the connection with it. (`HttpAsmHandler` sets no such window.)
 
-Each now has the time it needs, as long as it moves. Not released yet.
+Each now has the time it needs, as long as it moves.
 
 ### Fixed: what a proxy says while nobody asked it answered the next CONNECT (2026-12-25)
 
 While `on_tunnel`'s answer is on its way - a ticket's, a password's that somebody types - the connection to the proxy waits. A proxy that lost its patience (`408`) had that taken for the answer to a CONNECT that had not left yet, for every
-request that waited for the tunnel, and a `2xx` would have opened it. Now whatever came meanwhile moves the dial to a new connection, where the CONNECT goes at once (RFC 9112 9.2). Not released yet.
+request that waited for the tunnel, and a `2xx` would have opened it. Now whatever came meanwhile moves the dial to a new connection, where the CONNECT goes at once (RFC 9112 9.2).
 
 ### Fixed: a body disposed between two reads seemed to have ended (2026-12-25)
 
 A streamed answer that one thread disposed while another read it could say 0, the end of a body, in the middle of it, over HTTP/1.1 with the workers engine: the end of the worker's own drain of the rest was told to
-the reader. It is an `ObjectDisposedException` now, as for every read after a disposal. Not released yet.
+the reader. It is an `ObjectDisposedException` now, as for every read after a disposal.
 
 ### Changed: a trailer section that speaks of the connection is refused (2026-12-25)
 
 Over HTTP/2 and HTTP/3 a message with a connection-specific field (`Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`, `Upgrade`, a `TE` that is not `trailers`) is malformed wherever the field stands (RFC 9113
 8.2.2, RFC 9114 4.2). Behind the body it had been let in. `httpasm_h2_trailers` and `httpasm_h3_trailers` answer `-HTTPASM_ERROR_H2_CONNECTION_FIELD` now: the server answers such a request as any malformed one, and an answer with
-such a trailer fails. .NET's handler takes them. Not released yet.
+such a trailer fails. .NET's handler takes them.
 
 ### Added: a blocking client that another thread can stop (2026-12-24)
 
@@ -486,12 +515,12 @@ closes with it; the server may have the request all the same.
 
 - `httpasm_client_create` and `httpasm_client_open` make a client in two steps, so that there is one to cancel while it connects. `httpasm_client_connect` and `httpasm_client_connect_tls`
   are the two steps in one and keep their contracts.
-- An HTTP/3 client answers `-EOPNOTSUPP`: `httpasm_client_limit` bounds its calls. Not released yet.
+- An HTTP/3 client answers `-EOPNOTSUPP`: `httpasm_client_limit` bounds its calls.
 
 ### Fixed: `HttpAsmHandler` over its blocking engine heard no cancel (2026-12-24)
 
 With `HttpAsmClientEngine.Blocking` a request that had begun ended with its answer or not at all: neither its token nor `HttpClient.Timeout` reached it, and a server that never answered
-held the request, a thread of the pool and one of the origin's connections. Both end it at once now, wherever it waits. Not released yet.
+held the request, a thread of the pool and one of the origin's connections. Both end it at once now, wherever it waits.
 
 ### Fixed: where `HttpAsmHandler` differed from .NET's handler without a reason (2026-12-25)
 
@@ -524,7 +553,7 @@ held the request, a thread of the pool and one of the origin's connections. Both
 - `IdleTimeout`, `ConnectionLifetime`, `KeepAlivePingDelay` and `KeepAlivePingTimeout` take spans of any length, and one of more than 24 days has no end: `TimeSpan.MaxValue`, which programs write for "never", had been
   refused.
 - What a request's content throws while it writes itself comes out as it was thrown, but for an `IOException` and an `InvalidOperationException`, which stand inside an `HttpRequestException`. The workers engine had put
-  everything into one, so a program's own exception was not caught where it had been. Not released yet.
+  everything into one, so a program's own exception was not caught where it had been.
 
 ### Changed: a blocking client says when nothing was sent (2026-12-25)
 
@@ -534,7 +563,7 @@ which the server may have acted on. It answers `-ENOTCONN` now, for a FIN, a res
 - So `-ENOTCONN` and `-EPROTO` on a connection that had answered mean that a new one may have the request, whatever its method; `-ECONNRESET`, `-EPIPE` and a TLS failure mean that only a request that
   may be repeated goes again. A TLS failure met before a connection's first answer keeps its code: a server that refuses the client's certificate says so behind the handshake.
 - `HttpAsmHandler` over `HttpAsmClientEngine.Blocking` passes over such connections now, as many as there are. It had failed a POST at the first connection that the server's own keep-alive timeout had
-  closed, and a GET at the second. The workers engine never did. Not released yet.
+  closed, and a GET at the second. The workers engine never did.
 
 ### Changed: a failed dial says that it was one (2026-12-25)
 
@@ -545,7 +574,7 @@ inside the TLS handshake as well as one that closed under a request. A dial's er
 - `HttpAsmHandler` tells such failures as .NET's handler does: `SecureConnectionError` for a server that closes inside the handshake, a `TaskCanceledException` with a `TimeoutException` inside once
   `ConnectTimeout` passed. They had been `ResponseEnded` and `ConnectionError`. A keep-alive ping that nobody answers is an `HttpProtocolError`; it had been a `ConnectionError`.
 - `httpasm_client_timeout` gives a connected blocking client's waits a bound of their own. `HttpAsmHandler` over `HttpAsmClientEngine.Blocking` needed it: `ConnectTimeout` had bounded every wait for
-  an answer too. Not released yet.
+  an answer too.
 
 ### Fixed: a server could keep a client asking, or reading, for as long as it liked (2026-12-25)
 
@@ -554,17 +583,17 @@ inside the TLS handshake as well as one that closed under a request. A dial's er
   handler, and then ends with `-EAGAIN`: it may safely be sent again. `HttpAsmHandler` tells `HttpProtocolError`, the reverse proxy answers 503. One that had gone
   again because its connection broke under it, as a `GET` may, ends with `-ECONNRESET` instead: the first server may have done what it asked for.
 - **Interim answers (1xx) have a bound:** 64 KiB together before one final answer, a head's own limit, in the blocking and the asynchronous client, over HTTP/1.1, HTTP/2 and HTTP/3. Past it
-  the request fails with `HTTPASM_ERROR_HEAD_TOO_LARGE`. A server that sent nothing else had been read at full speed for as long as the request had time. Not released yet.
+  the request fails with `HTTPASM_ERROR_HEAD_TOO_LARGE`. A server that sent nothing else had been read at full speed for as long as the request had time.
 
 ### Changed: an upstream tells a broken rule apart from an errno (2026-12-24)
 
 A request that the asynchronous upstream client refuses to write, and an HTTP/1.1 answer it cannot read, end with `-(HTTPASM_ERROR_RULE + rule)`, as `httpasm_client_send` has told them. They
-had ended with the rule's bare number, so -12 was a control character in a field as well as `ENOMEM`. Who compares with `-HTTPASM_ERROR_*` there adds the base. Not released yet.
+had ended with the rule's bare number, so -12 was a control character in a field as well as `ENOMEM`. Who compares with `-HTTPASM_ERROR_*` there adds the base.
 
 ### Changed: a status line may end with its code (2026-12-24)
 
 `HTTP/1.1 200` without the space that RFC 9112 4 asks of a server behind the code is read as an answer without a reason, by `httpasm_h1_parse_response` and by every client over it, as
-browsers, curl and .NET's client read it. Any other octet in that place is refused as before. Not released yet.
+browsers, curl and .NET's client read it. Any other octet in that place is refused as before.
 
 ### Fixed: the reverse proxy gave one client's authenticated connection to the next (2026-12-24)
 
@@ -572,7 +601,7 @@ NTLM and Negotiate prove who a client is for a whole connection, and `httpasm_pr
 request that came over it was served as the first one's. An upstream connection ends now with the answer to a request whose `Authorization` names NTLM, Negotiate, Kerberos or CredSSP, or
 cannot be read; every other scheme goes over shared connections as before.
 
-- NTLM does not get through the proxy, for its messages need one connection; Negotiate with Kerberos does. Not released yet.
+- NTLM does not get through the proxy, for its messages need one connection; Negotiate with Kerberos does.
 
 ### Fixed: responses and handlers that nobody disposed (2026-12-24)
 
@@ -581,7 +610,7 @@ connection, an origin's next request waited for ever. .NET's own handler gives s
 itself when nobody holds it. So does `HttpAsmHandler` now, over HTTP/1.1, HTTP/2 and HTTP/3: a response is given up as its disposal would give it up, and a handler ends with its workers'
 threads and its connections, of either engine. A body lives on in the stream taken from it, and in a read or a copy under way, whatever else is gone.
 
-- Dispose both all the same: the collector runs when memory asks for it, not when connections run out. Not released yet.
+- Dispose both all the same: the collector runs when memory asks for it, not when connections run out.
 
 ### Fixed: a cancelled HTTP/2 or HTTP/3 answer that nobody had read to its end (2026-12-24)
 
@@ -591,7 +620,7 @@ ends such an answer now with `-ECANCELED`, as it does over HTTP/1.1.
 
 - `HttpAsmHandler` leaked with it: a response over HTTP/2 or HTTP/3 disposed unread, with `MaxResponseDrainSize` or `ResponseDrainTimeout` at zero, kept what had come of its
   body - up to 64 KiB from a server nearby, up to 16 MiB from a far one - until the handler was disposed. With their defaults it did only where a disposal met a read on another
-  thread. Not released yet.
+  thread.
 
 ### Added: large answers at the speed of their path, over HTTP/2 and HTTP/3 (2026-12-23)
 
@@ -606,7 +635,7 @@ Next to an HTTP/2 server a reader's read is its window: the server may send what
   as before.
 - `httpasm_upstream_read` of an HTTP/2 or HTTP/3 answer gets everything that came in one turn of the connection, where it got the first frame's octets or the
   first datagram's. Lend large buffers.
-- A stream that was read fast and then is not read at all may hold as much as its window came to, or as its last read had room for. Not released yet.
+- A stream that was read fast and then is not read at all may hold as much as its window came to, or as its last read had room for.
 
 ### Fixed: a client's requests waited for other programs on a busy host (2026-12-23)
 
@@ -615,27 +644,27 @@ keeps busy it also held back every answer for that program's time slice, 3 ms or
 `SocketsHttpHandler`'s rate, over HTTP/1.1 and HTTP/2 alike. A worker takes that policy now only while many requests come and it finds itself woken in time.
 On a quiet CPU nothing is lost: small requests gather as before, over HTTP/1.1, HTTP/2 and HTTP/3.
 
-- A worker keeps the scheduling policy its starter's thread has, when that is not the usual one (`HTTPASM_SERVER_NO_LISTEN`). Not released yet.
+- A worker keeps the scheduling policy its starter's thread has, when that is not the usual one (`HTTPASM_SERVER_NO_LISTEN`).
 
 ### Changed: QUIC's sockets ask for room, and its pacer reads the path's least RTT (2026-12-23)
 
 - Every QUIC socket, a server's and a client's, asks for a receive buffer of 4 MiB (`SO_RCVBUF`), where the kernel's default dropped what came while a thread was off its
   CPU. The kernel grants `net.core.rmem_max` at most: raise it where clients upload over HTTP/3.
 - The pacer sends trains of up to 64 KiB on paths whose least round trip is under 1 ms, not the smoothed one, which a queue at the receiver raises: a 1 MiB upload to
-  the same host costs the client 19% less CPU. Not released yet.
+  the same host costs the client 19% less CPU.
 
 ### Fixed: one refused clock read could stop the blocking HTTP/3 client for hours (2026-12-23)
 
 Where a seccomp filter refuses `clock_gettime`, the client over QUIC counts time by its own waits. A read refused once, between a deadline and
 the wait for it, made that wait as long as the machine had been up. A refused read now repeats the last one. Found by the fault sweep, which
-fails every read of that clock from now on. Not released yet.
+fails every read of that clock from now on.
 
 ### Fixed: a connection ended by its first datagram never told CLOSED (2026-12-23)
 
 A client's first datagram may carry a CONNECTION_CLOSE. `httpasm_quic_accept` answered -2 as documented, but no later call told
 `HTTPASM_QUIC_EVENT_CLOSED`, on which a program of the C API frees what it keeps for a connection. The next `httpasm_quic_receive` or `_expire`
 tells it now, as it did where the server itself had closed. The library's own server ends such a connection by the answer and was not
-affected. Found by fuzzing. An events array with no slot left keeps CLOSED for the next call too, whatever its size. Not released yet.
+affected. Found by fuzzing. An events array with no slot left keeps CLOSED for the next call too, whatever its size.
 
 ### Fixed: an HTTP/3 upload could stop for good after one lost packet (2026-12-23)
 
@@ -648,7 +677,7 @@ needed and given back once nothing waits.
   `httpasm_quic_room`, the heap, where a configuration names none. A connection of the caller's own, with neither, holds
   `config.reassembly`'s octets as before.
 - `httpasm_quic_config` grew to 488 octets and `HTTPASM_QUIC_CONNECTION_SIZE` to 9,024. `httpasm_quic_config_h3_client` keeps 32 KiB in each
-  connection where it kept 1 MiB. Not released yet.
+  connection where it kept 1 MiB.
 
 ### Added: sessions resumed, and early data as an option, over HTTP/3 (2026-12-23)
 
@@ -665,18 +694,18 @@ Sessions and tokens stay in memory, eight of each a member at most, and each is 
   5.2).
 
 For any caller of the QUIC core: what `httpasm_quic_connect`'s TLS options point at - the server's name, the identity, the ECH configs - must stay
-valid until the handshake ended, as the session's octets had to already (the next entry says why). Not released yet.
+valid until the handshake ended, as the session's octets had to already (the next entry says why).
 
 ### Fixed: a QUIC client that a Version Negotiation sent to another version forgot the server's name (2026-12-23)
 
 Its second attempt carried no server name and no identity, so a client with a trust store failed with an internal error, and one without
 could be shown another site's certificate. It asks for the same server now, and leaves the first version's address token behind. Only servers
-that do not speak QUIC version 1 answer so. Not released yet.
+that do not speak QUIC version 1 answer so.
 
 ### Fixed: an HTTP/2 answer whose rest found no memory leaked, and left its client waiting (2026-12-23)
 
 When a window opened for an answer that waited and the connection's output could not grow, the server lost the copy of its rest and sent
-nothing more until the idle timeout. The stream is reset with INTERNAL_ERROR at once now, and its memory freed. Not released yet.
+nothing more until the idle timeout. The stream is reset with INTERNAL_ERROR at once now, and its memory freed.
 
 ### Added: HTTP/3 in the `HttpClient` handler (2026-12-23)
 
@@ -699,8 +728,6 @@ libhttpasm.so, for it:
   all of them while its server speaks HTTP/1.1, each with its share of `max_connections`;
 - when a raced member's HTTP/3 may be tried again, one dial finds out for every worker.
 
-Not released yet.
-
 ### Fixed: requests past a server's stream limit, in an upstream that may open more connections (2026-12-23)
 
 `HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS`, and in rarer cases `_HTTP2_`. Requests that came before the first connection opened all
@@ -709,7 +736,7 @@ at a time, when each opens. And a connection more that cannot be had - refused, 
 requests it was dialled for, or rests a member whose other connections serve: they wait for a stream there.
 
 What waits past `max_connections` waited behind one connection's streams, whichever ended first elsewhere. The first stream that ends
-on any of the member's connections takes the oldest request that waits, and one that closes makes room for another. Not released yet.
+on any of the member's connections takes the oldest request that waits, and one that closes makes room for another.
 
 ### Added: Alt-Svc in the asynchronous upstream client (2026-12-23)
 
@@ -727,8 +754,6 @@ HTTP/2's ALTSVC frame. A raced member learns from both, on the worker that reads
 - `httpasm_upstream_network_changed` forgets what the machine's last network taught: alternatives that do not persist, and
   every failure;
 - `httpasm_alt_svc_next` reads an Alt-Svc value one alternative at a time, for any program that wants to.
-
-Not released yet.
 
 ### Added: HTTP/3 raced against TCP in the asynchronous upstream client (2026-12-23)
 
@@ -748,7 +773,7 @@ address for TCP and UDP:
   when both fail the error is TCP's. A request its server would serve over a lower version alone (H3_VERSION_FALLBACK) goes
   again over TCP.
 
-`H2C | H3` without TLS is refused, as before. Not released yet.
+`H2C | H3` without TLS is refused, as before.
 
 ### Fixed: a QUIC stream's last octets that waited for the idle timeout behind a lost probe (2026-12-23)
 
@@ -759,7 +784,7 @@ only that its size did not fit. With the window at its least, two datagrams, a l
 acknowledged. A stream's last octets then stood until the idle timeout ended the connection. Now, with no acknowledgment on
 its way, a datagram as large as the room goes, from 256 octets; with less room the data goes past the window on a probe
 timeout, as RFC 9002 7.5 lets a probe go. Either one's acknowledgment finds the lost probe and gives its octets back. Of
-144,000 simulated uploads with one datagram in three lost, 10 stood still before and none now. Not released yet.
+144,000 simulated uploads with one datagram in three lost, 10 stood still before and none now.
 
 ### Added: HTTP/3 in the asynchronous upstream client (2026-12-23)
 
@@ -780,7 +805,7 @@ io_uring alike:
 one with the library's own choices. For any caller of the QUIC core: `httpasm_quic_stream_detach` gives a lent buffer back
 before its acknowledgment by moving what is unacknowledged to a copy, `httpasm_quic_streams_left` says how many streams may
 open, `httpasm_quic_idle_timeout` the timeout in force; and a write whose octets lie in memory right behind the last write's
-joins it, so many small writes from one buffer take one of `config.segments`. Not released yet.
+joins it, so many small writes from one buffer take one of `config.segments`.
 
 ### Fixed: a QUIC handshake that stood still behind its own data (2026-12-22)
 
@@ -791,7 +816,7 @@ set, until the idle timeout ended the connection: the case RFC 9002's own pseudo
 timeout covers it, and the probe passes the window (RFC 9002 7.5). A resuming client also keeps its timeout while only 0-RTT
 packets are in flight, as RFC 9002 6.2.2.1 asks. Measured on 1,000 simulated connections that fill their window at once
 and lose one datagram in seven each way: 10 of 500 full handshakes and 66 of 500 with 0-RTT stood still before, none
-now. Not released yet.
+now.
 
 ### Added: `HttpAsmClientOptions.Http2ConnectionPerWorker` (2026-12-19)
 
@@ -801,7 +826,7 @@ by default all of the origin's requests go to one worker's connection. Measured 
 `SocketsHttpHandler`: 1 MiB answers 1.29 times faster (four threads read them, not one) at 20% more CPU an octet, and
 more CPU a request than the default in every other scenario (1.59 times on small answers with many in flight). Default
 `false`; no counterpart in `SocketsHttpHandler`. Footgun: an origin then sees one connection per worker, against RFC
-9113 9.1's "SHOULD NOT open more than one". Not released yet.
+9113 9.1's "SHOULD NOT open more than one".
 
 ### Changed: the client's HTTP/2, measured against .NET's (2026-12-19)
 
@@ -821,7 +846,6 @@ writes about 25 requests' frames at once. Three changes, each measured, close it
 
 The per-worker model carried 1 MiB answers faster on four workers (four threads): the owner's pick made it a public
 option, `HttpAsmClientOptions.Http2ConnectionPerWorker` (false by default; above).
-Not released yet.
 
 ### Changed: no post-handshake authentication on HTTP/2 (2026-12-19)
 
@@ -829,7 +853,7 @@ RFC 9113 9.2.3 in the TLS engine (M5's client, C3d step 1), both roles. A client
 CertificateRequest on a connection whose ALPN chose `h2` - `unexpected_message`, the connection failed - even
 when its configuration offered `post_handshake_auth` (`HTTPASM_TLS_CLIENT_POST_AUTH`); after another protocol
 it is answered as before. A server's `httpasm_tls13_request_certificate` refuses such a connection (-1,
-nothing sent), as it refuses a QUIC one. Not released yet.
+nothing sent), as it refuses a QUIC one.
 
 ### Added: `HTTPASM_UPSTREAM_ONE_WORKER` (2026-12-19)
 
@@ -838,7 +862,7 @@ A new `httpasm_upstream_flags` member (M5's client, C3c step 3): every post of t
 server, a turn the upstream takes at its creation from a process-wide counter (upstreams made one after another land
 on the workers in turn), modulo the server's worker count. An HTTP/2 member then sees one connection per upstream,
 where without the flag each worker that posts keeps its own. `httpasm_exchange_send` stays on its exchange's worker.
-HttpAsm.Net.Http sets it on its HTTP/2 upstreams by default since C3e's measurement (above). Not released yet.
+HttpAsm.Net.Http sets it on its HTTP/2 upstreams by default since C3e's measurement (above).
 
 ### Added: the keep-alive PING, and .NET's HTTP/2 options in the `HttpClient` handler (2026-12-19)
 
@@ -848,7 +872,7 @@ one from which nothing came for that long sends a PING - while a stream is open,
 `ping_timeout_ms` (default 20000) breaks: its requests fail `-ETIMEDOUT`, or go again where a broken connection's
 may (an idempotent request, no upload, whose answer had not begun, on a connection that had answered before). Only
 the ping's own ACK ends the wait; a ping that went is awaited after the last stream ended too; pings never keep an
-idle connection open. HTTP/1.1 connections never ping. Not released yet.
+idle connection open. HTTP/1.1 connections never ping.
 
 | `httpasm_upstream_options` before | Now |
 |---|---|
@@ -873,13 +897,13 @@ not -, and in the clear by prior knowledge for 2.0 under `RequestVersionExact` o
 `HttpResponseMessage.Version` is the answer's own (2.0 over HTTP/2). An origin's requests of each kind (HTTP/1.1
 alone, the server's choice, HTTP/2 alone) have connections of their own. A request for 3.0 is refused unless it may go
 lower; the blocking engine sends a request that may go lower as HTTP/1.1 and refuses one that must be HTTP/2 (before
-this every request above 1.1 that could not go lower was refused). Not released yet.
+this every request above 1.1 that could not go lower was refused).
 
 ### Fixed: `:scheme` over TLS (2026-12-19)
 
 An HTTP/2 request over TLS to an upstream member now carries `:scheme: https`; C3a step 4 sent `http` on every
 connection, which Kestrel answers with RST_STREAM(PROTOCOL_ERROR) on every stream ("does not match the transport
-scheme"). Not released yet.
+scheme").
 
 ### Added: HTTP/2 to upstream members (2026-12-18)
 
@@ -888,15 +912,14 @@ A member marked `HTTPASM_UPSTREAM_MEMBER_H2C` (2) is spoken to in HTTP/2 in the 
 stream there - as many at once as the server's `MAX_CONCURRENT_STREAMS` allows, the rest waiting for a stream - its
 head through HPACK, its content within the server's flow-control windows, its answer coming whole to `done()` at the
 stream's end. Cancels reset the request's stream alone. Not yet: uploads and `CONNECT` (`-EOPNOTSUPP`), Expect:
-100-continue waiting for the server, HTTP/2 over TLS (create refuses TLS with H2C). Not released yet.
+100-continue waiting for the server, HTTP/2 over TLS (create refuses TLS with H2C).
 
 (2026-12-19, C3a step 2) A streamed post's answer (`httpasm_upstream_post_streamed`) streams over HTTP/2 too:
 `head()` names the stream at the answer's head, and the body comes from the stream's frames - pushed, or pulled
 straight into the read waiting - with the same resumes, reads, fill reads, drains and cancels. The stream's window
 (64 KiB) is granted back only as the reader takes octets, so a reader that waits holds its own stream's server alone,
 and no response timeout. A body whose end or failure came while its reader waited keeps the octets held for it, then
-the end. A drain resets the stream (RST_STREAM CANCEL) and gives status 1 at once, the connection kept. Not released
-yet.
+the end. A drain resets the stream (RST_STREAM CANCEL) and gives status 1 at once, the connection kept.
 
 (2026-12-19, C3a step 3) Each request's response timeout over HTTP/2 is its own, as over HTTP/1.1: a stream the
 server stalls fails alone with `-ETIMEDOUT` (its stream reset with CANCEL) while the others go on, and a request
@@ -904,7 +927,7 @@ waiting for a stream fails `-ETIMEDOUT` once `response_timeout_ms` passed. A con
 for a stream's whole window is still taken for dead, whole. A new flag, `HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS`
 (2, `httpasm_upstream_options.flags`; .NET's `EnableMultipleHttp2Connections`), opens another connection when every
 one has its server's `MAX_CONCURRENT_STREAMS` open, within `max_connections` per member and worker; past that a
-request waits on the shortest queue. Not released yet.
+request waits on the shortest queue.
 
 (2026-12-19, C3a step 4) HTTP/2 over TLS, its protocol chosen by ALPN. A member marked `HTTPASM_UPSTREAM_MEMBER_TLS`
 speaks HTTP/2 when the upstream's TLS configuration offers `h2` and the server chooses it, HTTP/1.1 otherwise (.NET's
@@ -912,7 +935,7 @@ speaks HTTP/2 when the upstream's TLS configuration offers `h2` and the server c
 dialling one each, and a server that chose HTTP/1.1 marks the member HTTP/1.1 on that worker. `TLS | H2C` (3), refused
 by create until now, is HTTP/2 over TLS alone (`RequestVersionExact` 2.0): create takes it only when the
 configuration offers `h2`, and a server that chooses anything else fails its requests with `-EPROTO`. Before this a
-TLS member's server choosing `h2` failed the request with `-EPROTO`. Not released yet.
+TLS member's server choosing `h2` failed the request with `-EPROTO`.
 
 (2026-12-19, C3b) Request bodies over HTTP/2 beyond a whole one. An upload (`httpasm_upstream_post_upload`) to an
 HTTP/2 member is a stream whose pieces go as DATA frames as they come: each copied into frames within the stream's
@@ -924,7 +947,7 @@ or past GOAWAY's last stream id) goes again only while none of its pieces went b
 Expect: 100-continue holds a whole body or an upload's pieces until the server's 100 or `expect_timeout_ms`; a
 final answer first refuses the content, the stream reset with CANCEL at the answer's end and the connection kept,
 where HTTP/1.1 closes it. Before this an upload to an HTTP/2 member failed with `-EOPNOTSUPP`, and an expectation's
-content went at once. Not released yet.
+content went at once.
 
 ### Added: streamed answers for posted requests (2026-12-18)
 

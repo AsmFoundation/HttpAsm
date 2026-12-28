@@ -13,13 +13,38 @@
       ExportsFile            httpasm.map exports the C ABI (httpasm_*) and nothing else. The
                              core's internal ha_* symbols are hidden anyway.
       LinkerArg -z defs      an undefined symbol fails the link instead of the first load.
+
+    The package HttpAsm carries the library under runtimes/linux-x64/native/, where every .NET build finds it, and the headers under
+    include/. The .NET packages depend on it, so an application rarely names it itself; a C or NASM program does.
   -->
   <PropertyGroup>
     <OutputType>Library</OutputType>
     <TargetFramework>libc</TargetFramework>
     <AssemblyName>httpasm</AssemblyName>
     <ExportsFile>httpasm.map</ExportsFile>
+    <IsPackable>true</IsPackable>
+    <PackageId>HttpAsm</PackageId>
+    <Description>HTTP/1.1, HTTP/2 and HTTP/3 for servers and clients, with QUIC, TLS 1.3 and 1.2, certificates and cryptography of its own, written in x86-64 assembly: libhttpasm.so, its C header and its NASM include. Linux x64. A .NET application takes HttpAsm.Net.Http (an HttpClient handler), HttpAsm.Extensions.Http (IHttpClientFactory) or HttpAsm.AspNetCore.Kestrel (an ASP.NET Core server), and gets this package with them.</Description>
+    <PackageTags>http;http2;http3;quic;tls;server;client;networking;assembly;nasm;x86-64;linux;native</PackageTags>
   </PropertyGroup>
+
+  <!--
+    A package's library has no static symbol table. The names of NASM's labels, half a million, are seven eighths of a Release build's
+    file (24 of 28 MB), and every source's path is among them, so no two checkouts would give the same file. Without them one commit gives
+    one file, wherever it is built. A Release build keeps them for profilers and debuggers, and serves as the symbols of a packed library
+    too: its code and data are the same octets at the same addresses (tests/packages/run.sh compares them).
+
+    dotnet pack sets _IsPacking, which the .NET SDK's own targets read; HttpAsmStrip=true asks for the same by hand. The stripped library
+    has a folder of its own because a link does not run again for an argument that changed: one built before, symbols and all, would
+    be packed.
+  -->
+  <PropertyGroup>
+    <HttpAsmStrip Condition="'$(HttpAsmStrip)' == '' and '$(_IsPacking)' == 'true'">true</HttpAsmStrip>
+    <BaseOutputPath Condition="'$(HttpAsmStrip)' == 'true'">bin/stripped/</BaseOutputPath>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(HttpAsmStrip)' == 'true'">
+    <LinkerArg Include="-s" />
+  </ItemGroup>
 
   <ItemGroup>
     <!-- Its objects are linked in, so nothing that packs this project should depend on it. -->
@@ -37,6 +62,17 @@
          Declaring any public directory replaces the SDK's default (include/), so both are named. -->
     <AsmPublicIncludeDirectory Include="$(MSBuildProjectDirectory)/include/" />
     <AsmPublicIncludeDirectory Include="$(MSBuildProjectDirectory)/../HttpAsm.Core/include/" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The same for the package's include/ folder, file by file: whoever has the package has these alone, and httpasm.inc includes the two
+         that live with the core. (The SDK's default is this project's include/, with which a NASM program built against the project and
+         not against its package.) Nothing else of the core's is public. -->
+    <AsmPublicInclude Include="include/**/*" />
+    <AsmPublicInclude Include="../HttpAsm.Core/include/**/httpasm_abi.inc" />
+    <AsmPublicInclude Include="../HttpAsm.Core/include/**/field_ids.inc" />
+    <!-- What the library holds of others', with their licenses. -->
+    <None Include="../../THIRD-PARTY-NOTICES.txt" Pack="true" PackagePath="/" Visible="false" />
   </ItemGroup>
 
 </Project>

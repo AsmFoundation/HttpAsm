@@ -17,12 +17,12 @@ Whole programs, each on its own page with its source, how it works and how to tr
 Each program is one file, built against `httpasm.h` and linked with `libhttpasm.so`, on Linux x64 (or WSL2):
 
 ```sh
-gcc -O2 -I <HttpAsm>/src/HttpAsm/include hello.c \
+gcc -O2 -I <dir of httpasm.h> hello.c \
     -L <dir of libhttpasm.so> -lhttpasm -Wl,-rpath,<dir of libhttpasm.so> -o hello
 ```
 
-A Release build puts `libhttpasm.so` in `src/HttpAsm/bin/Release/libc/linux-x64/` (see
-[Getting started](../guide/getting-started.md)).
+The package `HttpAsm` has the headers under `include/` and the library under `runtimes/linux-x64/native/`; a Release build of your own
+puts the library in `src/HttpAsm/bin/Release/libc/linux-x64/` (see [Getting started](../guide/getting-started.md) for both).
 
 ## They are tested
 

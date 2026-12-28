@@ -1,0 +1,195 @@
+# =============================================================================
+# Release - publishes one version of HttpAsm's packages when its tag is pushed: v0.1.0-prerelease1, v0.1.0.
+#
+#   1. versions  the tag names <Version> of Directory.Build.props, CHANGELOG.md has a section for it, and its commit is on main
+#   2. ci        the whole of ci.yml on that commit. Its job "packages" makes the packages, looks into them and uses them
+#   3. nuget     pushes those very files to nuget.org. Nothing is packed again, so nothing is published that no program has used
+#   4. release   a GitHub release with the packages: its text is what the CHANGELOG's section says before its first entry
+#   5. used      the packages as nuget.org gives them, in the same programs once more
+#
+# What nuget.org has once taken stays there for good (a version can be hidden, not replaced), so 1 and 2 come before anything
+# leaves. A step that failed can run again from the Actions page: a version that is there already is passed over.
+#
+# Set up once, on 2026-12-28:
+#   - nuget.org's trusted publishing policy "HttpAsm" (owner elibelash, repository AsmFoundation/HttpAsm, workflow release.yml, environment
+#     nuget): nuget.org trades this job's GitHub identity for a key that lives an hour, so no key is stored anywhere;
+#   - the GitHub environment "nuget", which admits tags v*.*.* alone, so that no branch and no pull request ever gets such an identity;
+#   - the repository variable NUGET_USER: the name of the nuget.org profile.
+# Actions are pinned by commit, like ci.yml's.
+# =============================================================================
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  # Never two publications of one tag at once, and none cancelled midway.
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DOTNET_NOLOGO: "1"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+
+jobs:
+  versions:
+    name: Tag, version, changelog and main agree
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Check out, with the whole history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Compare them
+        id: check
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          version="$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' Directory.Build.props)"
+          [ "$tag" = "$version" ] || { echo "::error::the tag names $tag, and Directory.Build.props $version"; exit 1; }
+          grep -qF "## [$tag] - " CHANGELOG.md || { echo "::error::CHANGELOG.md has no section '## [$tag] - <date>'"; exit 1; }
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::$GITHUB_SHA is not on main, whose CI has to have passed it first"; exit 1; }
+          echo "version=$tag" >> "$GITHUB_OUTPUT"
+
+  ci:
+    name: CI on the tagged commit
+    needs: versions
+    uses: ./.github/workflows/ci.yml
+
+  nuget:
+    name: The packages to nuget.org
+    needs: [versions, ci]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # nuget.org's policy looks at the repository, at this file's name and at the environment: without it the identity is refused.
+    environment: nuget
+    permissions:
+      contents: read
+      id-token: write   # (lets NuGet/login ask for this job's identity)
+    steps:
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Fetch the packages that the CI made and used
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: packages
+
+      # Four packages and three packages of symbols, each of this version: the CI held what is in them to a list (tests/packages/check.py).
+      - name: They are the seven files of this version
+        env:
+          VERSION: ${{ needs.versions.outputs.version }}
+        run: |
+          set -euo pipefail
+          sha256sum packages/*
+          [ "$(ls packages | wc -l)" = 7 ] && [ "$(ls packages | grep -cE "^HttpAsm(\.[A-Za-z.]+)?\.${VERSION//./\\.}\.s?nupkg$")" = 7 ] \
+            || { echo "::error::these are not the seven files of $VERSION"; exit 1; }
+
+      - name: The nuget.org profile's name is known
+        env:
+          NUGET_USER: ${{ vars.NUGET_USER }}
+        run: '[ -n "${NUGET_USER:-}" ] || { echo "::error::the repository variable NUGET_USER is not set (gh variable set NUGET_USER)"; exit 1; }'
+
+      - name: Log in to nuget.org (trusted publishing)
+        id: login
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        with:
+          user: ${{ vars.NUGET_USER }}
+
+      # The symbols (.snupkg) beside a package go with it.
+      - name: Push
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: |
+          set -euo pipefail
+          dotnet nuget push "packages/*.nupkg" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+
+  release:
+    name: The GitHub release
+    needs: [versions, nuget]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch the packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: ${{ runner.temp }}/packages
+
+      # A section begins with what the version is, and its entries follow, each under a heading of its own: far more than a release's page
+      # should hold, so that links to them.
+      - name: Create it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.versions.outputs.version }}
+        run: |
+          set -euo pipefail
+          awk -v heading="## [$VERSION] - " '
+            index($0, heading) == 1 { on = 1; next }
+            on && /^##/ { exit }
+            on { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md" || { echo "::error::the CHANGELOG's section begins with no text"; exit 1; }
+          printf '[Every change, one by one](https://github.com/%s/blob/%s/CHANGELOG.md).\n' "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" >> "$RUNNER_TEMP/notes.md"
+          kind=(); case "$VERSION" in *-*) kind=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag "${kind[@]}" --title "HttpAsm $VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP"/packages/*
+
+  used:
+    name: The packages from nuget.org, used
+    needs: [versions, nuget]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      # nuget.org looks into a package before it lists it: minutes as a rule. Both places have to know it: the files', and the registration's, by which
+      # "dotnet add package" finds the newest version.
+      - name: Wait until nuget.org lists them
+        env:
+          VERSION: ${{ needs.versions.outputs.version }}
+        run: |
+          set -uo pipefail
+          for id in httpasm httpasm.net.http httpasm.extensions.http httpasm.aspnetcore.kestrel; do
+            until curl -sf "https://api.nuget.org/v3-flatcontainer/$id/index.json" | grep -qF "\"${VERSION,,}\"" \
+              && curl -sf --compressed "https://api.nuget.org/v3/registration5-gz-semver2/$id/index.json" | grep -qF "\"$VERSION\""; do
+              [ "$SECONDS" -lt 3000 ] || { echo "::error::nuget.org does not list $id $VERSION after 50 minutes"; exit 1; }
+              sleep 20
+            done
+            echo "$id $VERSION is listed ($SECONDS s)"
+          done
+
+      # The examples' assembler comes with AsmFoundation.Sdk's toolchain, which a build of the library fetches.
+      - name: Use them, and nothing of this repository's own
+        env:
+          HTTPASM_REQUIRE_DOCKER: "1"
+        run: |
+          dotnet build src/HttpAsm/HttpAsm.asmproj -c Release -v q --nologo
+          bash tests/packages/run.sh use nuget.org

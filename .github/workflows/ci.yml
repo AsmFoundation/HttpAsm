@@ -1,13 +1,13 @@
 # =============================================================================
-# CI - every gate HttpAsm has, on every push to main and every pull request.
+# CI - every gate HttpAsm has, on every push to main and every pull request, and on a release's tag before anything is published (release.yml).
 #
 # On Linux x64, the only platform for now. Until 2026-12-24 one job did all of it in turn, and took 127 to 170 minutes: more than half
 # of that were the suite's eight runs (four tiers, two backends), once for themselves and once for their coverage. Now jobs
 # do it side by side, each on a machine of its own: the tables and constant time (1 and 5 below); the tests in six parts (2, 3): the suite at each
 # tier, the program that fails every call in its turn, the other native ones; the TLS suites (3b, 3c); interop (3d); .NET's own tests of its
 # HttpClient handler, a machine for each way through ours (3e); coverage, in the tests' six parts, and the gate that judges their marks
-# together (4); the fuzzers in three thirds (6). No job may take much longer than the others, or the whole run waits for it: until 2026-12-26 those
-# of the suite had two tiers each, and took 44 to 47 minutes where most were done in 25. (GitHub gives 20 machines at once. There are 22 jobs
+# together (4); the fuzzers in three thirds (6); the packages (7). No job may take much longer than the others, or the whole run waits for it: until 2026-12-26 those
+# of the suite had two tiers each, and took 44 to 47 minutes where most were done in 25. (GitHub gives 20 machines at once. There are 23 jobs
 # before the gate, and the shortest are over in four minutes.)
 #
 # What runs:
@@ -128,6 +128,9 @@
 #   6. tests/fuzz/run.sh: each fuzzer for 30 s with libFuzzer, AddressSanitizer and
 #      UndefinedBehaviorSanitizer, steered by the assembly's own branch edges. A finding fails
 #      the run and is printed in base64, so the log alone reproduces it.
+#   7. tests/packages/run.sh: the four NuGet packages, made, looked into, and used by programs that have nothing
+#      else of HttpAsm: the examples in C and in NASM, each package's page, a client published in each
+#      of .NET's ways, a client and a server on Alpine. The files are kept, and a release pushes them.
 # Benchmarks do not run here: they are local only (benchmarks/bench.sh, the owner's choice of
 # 2026-11-26), where a change is measured against the commit before it.
 #
@@ -142,6 +145,8 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # A release runs all of this on its tag, and publishes what the job "packages" kept.
+  workflow_call:
 
 permissions:
   contents: read
@@ -636,3 +641,31 @@ jobs:
           mapfile -t names < <(basename -s .c tests/fuzz/*.c | grep -vx replay | awk 'NR % 3 == ${{ matrix.third }} - 1')
           echo "${#names[@]} fuzzers: ${names[*]}"
           bash tests/fuzz/run.sh 30 "${names[@]}"
+
+  # What nuget.org gets: made here and used as somebody uses it who has nothing of this repository. A release calls this workflow on its tag and
+  # pushes the files that this job kept, so that nothing is published which no program has used.
+  packages:
+    name: The NuGet packages, made and used
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *dotnet
+
+      - name: Make the four packages, and hold each to what it should have in it and say of itself
+        run: |
+          bash tests/packages/run.sh pack
+          bash tests/packages/run.sh check
+
+      - name: Use them - the examples in C and in NASM, each package's page, a client published in each of .NET's ways, a client and a server on Alpine
+        env:
+          HTTPASM_REQUIRE_DOCKER: "1"
+        run: bash tests/packages/run.sh use
+
+      - name: Keep them, as they were used
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: artifacts/packages
+          if-no-files-found: error
+          retention-days: 14

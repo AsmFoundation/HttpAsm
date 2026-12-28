@@ -13,6 +13,7 @@
 
 <p align="center">
   <a href="https://github.com/AsmFoundation/HttpAsm/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/AsmFoundation/HttpAsm/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://www.nuget.org/packages/HttpAsm.Net.Http"><img alt="NuGet: HttpAsm.Net.Http" src="https://img.shields.io/nuget/vpre/HttpAsm.Net.Http.svg?label=HttpAsm.Net.Http"></a>
   <img alt="Platforms: Linux, Windows, macOS" src="https://img.shields.io/badge/platform-Linux%20%C2%B7%20Windows%20%C2%B7%20macOS-0e7490.svg">
   <img alt="Architectures: x86-64, ARM64" src="https://img.shields.io/badge/arch-x86--64%20%C2%B7%20ARM64-0e7490.svg">
   <a href="https://github.com/summerwind/h2spec"><img alt="h2spec: 146 of 146" src="https://img.shields.io/badge/h2spec-146%2F146-2da44e.svg"></a>
@@ -156,7 +157,24 @@ handshakes and 4.5x its resumptions (2026-12-04).
 
 ## Quick start
 
-A server answering every request "Hello, World!", over HTTP/1.1 and HTTP/2 alike:
+An `HttpClient` over HTTP/1.1, HTTP/2 and HTTP/3:
+
+```bash
+dotnet add package HttpAsm.Net.Http --prerelease
+```
+
+```csharp
+using HttpAsm.Net.Http;
+
+using var client = new HttpClient(new HttpAsmHandler());
+Console.WriteLine(await client.GetStringAsync("https://example.com/"));
+```
+
+[HttpAsm.Extensions.Http](https://www.nuget.org/packages/HttpAsm.Extensions.Http) brings it to
+`IHttpClientFactory`, and [HttpAsm.AspNetCore.Kestrel](https://www.nuget.org/packages/HttpAsm.AspNetCore.Kestrel)
+puts an ASP.NET Core application on HttpAsm's workers.
+
+In C, a server answering every request "Hello, World!", over HTTP/1.1 and HTTP/2 alike:
 
 ```c
 // hello.c
@@ -184,9 +202,12 @@ int main(void)
 }
 ```
 
+The package [HttpAsm](https://www.nuget.org/packages/HttpAsm) has the headers and the library:
+
 ```bash
-cc hello.c -I src/HttpAsm/include -L src/HttpAsm/bin/Release/libc/linux-x64 -lhttpasm -o hello
-LD_LIBRARY_PATH=src/HttpAsm/bin/Release/libc/linux-x64 ./hello
+httpasm=~/.nuget/packages/httpasm/<version>
+cc hello.c -I $httpasm/include -L $httpasm/runtimes/linux-x64/native -lhttpasm \
+    -Wl,-rpath,$httpasm/runtimes/linux-x64/native -o hello
 ```
 
 Handlers may also answer later, from any thread (`httpasm_exchange_defer`), and a `tls`

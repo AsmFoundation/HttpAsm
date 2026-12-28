@@ -84,10 +84,16 @@
  * values in its frame and wipes them before it returns; run on a painted stack at v1 and the best
  * tier, httpasm_pem_read of the RSA key's PEM must leave no eight of the key's values in a row
  * (a control that leaves 32 of them in its frame must be seen).
+ * And how large a stack the library gives its own threads (server.asm's worker_thread): with the C library's default set to
+ * musl's 128 KiB a server's worker has 1.5 MiB, on which its handler goes a megabyte down; a default above that stays.
  * Usage: stack
  * Exit status: 0 when every check holds; 1 when one fails (printed); 2 on a setup error.
  * Build: tests/native/build.sh.
  */
+#define _GNU_SOURCE                      /* pthread_getattr_np, pthread_setattr_default_np */
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -96,6 +102,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -4228,6 +4235,85 @@ static int block_check(const uint64_t *caps, const char *const *names, int count
     return 0;
 }
 
+/* ---- the stack of a worker's own thread ---- */
+
+#define WORKER_STACK ((size_t)1536 * 1024)      /* server.asm's */
+
+static size_t worker_stack;                     /* what the handler found: read once the server is gone */
+
+/* worker_handler: goes a megabyte down the stack that the worker runs it on, a page at a time - on musl's default the first
+ * steps would be a fault -, and notes how large it is. */
+static void worker_handler(void *context, httpasm_exchange *exchange)
+{
+    (void)context;
+    volatile uint8_t deep[1 << 20];
+    for (size_t at = sizeof deep; at > 4096; at -= 4096)
+        deep[at - 1] = 1;
+    pthread_attr_t attr;
+    void *low = NULL;
+    if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+        pthread_attr_getstack(&attr, &low, &worker_stack);
+        pthread_attr_destroy(&attr);
+    }
+    httpasm_exchange_respond(exchange, deep[4095 + 4096] == 1 ? 200 : 500, NULL, 0, NULL, 0);
+}
+
+/* worker_stack_of: the stack that a server's worker has when a thread's default is `size` octets. Returns 0 with it in worker_stack, 2 when
+ * the default was not taken, or the server did not start or did not answer 200 (printed). */
+static int worker_stack_of(size_t size)
+{
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0 || pthread_attr_setstacksize(&attr, size) != 0 || pthread_setattr_default_np(&attr) != 0) {
+        fprintf(stderr, "stack: a default of %zu octets for threads was refused\n", size);
+        return 2;
+    }
+    pthread_attr_destroy(&attr);
+    worker_stack = 0;
+    httpasm_server_options options = { .handler = worker_handler, .workers = 1, .address4 = htonl(INADDR_LOOPBACK), .flags = HTTPASM_SERVER_IPV4 };
+    int error = 0;
+    httpasm_server *server = httpasm_server_create(&options, &error);
+    if (server == NULL || (error = httpasm_server_start(server)) != 0) {
+        fprintf(stderr, "stack: the server did not start (%d)\n", error);
+        return 2;
+    }
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(httpasm_server_port(server)), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    static const char ask[] = "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
+    char answer[64] = "";
+    int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int asked = s >= 0 && connect(s, (struct sockaddr *)&to, sizeof to) == 0 && write(s, ask, sizeof ask - 1) == (ssize_t)(sizeof ask - 1)
+                && read(s, answer, sizeof answer - 1) > 12 && strncmp(answer, "HTTP/1.1 200", 12) == 0;
+    if (s >= 0)
+        close(s);
+    httpasm_server_stop(server);
+    httpasm_server_destroy(server);
+    if (!asked) {
+        fprintf(stderr, "stack: the server answered '%s'\n", answer);
+        return 2;
+    }
+    return 0;
+}
+
+/* worker_check: a worker's stack with threads' default at musl's 128 KiB, and at 16 MiB. (What pthread_getattr_np tells may be a guard page
+ * or two less than what was asked for, by the C library's version: 64 KiB are allowed.) Returns 0 when both are as they should be, 1 otherwise
+ * (printed), 2 on a setup error. */
+static int worker_check(void)
+{
+    static const struct {
+        size_t common, least;
+    } cases[2] = { { 128 * 1024, WORKER_STACK }, { 16 * 1024 * 1024, 16 * 1024 * 1024 } };
+    for (size_t c = 0; c < 2; c++) {
+        int failed = worker_stack_of(cases[c].common);
+        if (failed)
+            return failed;
+        if (worker_stack + 65536 < cases[c].least || worker_stack > cases[c].least + (1 << 20)) {
+            fprintf(stderr, "stack: with a default of %zu octets a worker's stack has %zu, not %zu\n", cases[c].common, worker_stack, cases[c].least);
+            return 1;
+        }
+        printf("stack: where a thread's stack is %zu KiB by default, a worker's has %zu KiB\n", cases[c].common >> 10, worker_stack >> 10);
+    }
+    return 0;
+}
+
 int main(void)
 {
     static const struct {
@@ -4277,7 +4363,7 @@ int main(void)
     const uint64_t residue_caps[2] = { tiers[0].cap, tiers[1].cap };
     const char *const residue_names[2] = { tiers[0].name, tiers[1].name };
     int residue = residue_check(residue_caps, residue_names, 2);
-    if (residue != 0)
-        return residue;
-    return block_check(residue_caps, residue_names, 2);
+    if (residue == 0)
+        residue = block_check(residue_caps, residue_names, 2);
+    return residue != 0 ? residue : worker_check();
 }

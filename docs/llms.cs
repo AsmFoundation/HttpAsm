@@ -15,14 +15,14 @@
 //   - Its navigation nests. A section's toc.yml may group pages under a name ("items:"), and an
 //     entry may name another toc.yml whose pages it takes in as a group (the Proof section's
 //     registry, which specs/pages.cs writes). llms.txt gives every group a heading of its own.
-//   - HttpAsm has no release, so llms.txt says so, and refuses to run once the landing page
-//     stops saying it: the first release must rewrite that sentence rather than leave it stale.
+//   - HttpAsm has prereleases alone, so llms.txt says so, and refuses to run once the landing page
+//     stops saying it: 0.1.0 must rewrite that sentence rather than leave it stale.
 //
 // Usage (a .NET 10 file-based app; the docs workflow runs it after "docfx build"):
 //   dotnet run docs/llms.cs -- <docs folder> <site folder> <base URL>
 //   dotnet run docs/llms.cs -- docs docs/_site https://asmfoundation.github.io/HttpAsm/
 // Exit status: 0 written; 1 a toc entry, a page or a link target is missing, a toc.yml has a shape
-// this reader does not know, or the landing page no longer says HttpAsm is unreleased (nothing is
+// this reader does not know, or the landing page no longer says HttpAsm is a prerelease (nothing is
 // written then); 2 wrong arguments.
 using System.Text;
 using System.Text.Json;
@@ -80,9 +80,9 @@ internal static partial class Llms
     /// navigation names hold slashes of their own ("HTTP/1.1", "Milestone 1: HTTP/1.1 and HTTP/2").</summary>
     private const string GroupSeparator = " › ";
 
-    /// <summary>The landing page's note while HttpAsm is unreleased. <see cref="Index"/> says the same,
+    /// <summary>The landing page's note while HttpAsm has prereleases alone. <see cref="Index"/> says the same,
     /// so this tool refuses to run once the landing page drops it.</summary>
-    private const string UnreleasedNote = "**Not released yet.**";
+    private const string PrereleaseNote = "**A prerelease.**";
 
     /// <summary>A Markdown link or image target: [text](target) or ![alt](target), without a title part.</summary>
     [GeneratedRegex(@"(!?\[[^\]]*\]\()([^)\s]+)(\))")]
@@ -106,7 +106,7 @@ internal static partial class Llms
     /// <param name="baseUrl">The site's public URL, ending in "/".</param>
     /// <exception cref="InvalidDataException">The site folder is missing; a toc entry names a missing
     /// file or has a shape this reader does not know; a page links to a missing page; docfx.json has
-    /// no description; or the landing page no longer says HttpAsm is unreleased.</exception>
+    /// no description; or the landing page no longer says HttpAsm is a prerelease.</exception>
     /// <remarks>
     /// Everything is read and checked before the first file is written, so a failure leaves the
     /// site as DocFX built it.
@@ -634,11 +634,11 @@ internal static partial class Llms
     /// <param name="baseUrl">The site's URL.</param>
     /// <returns>The file's text.</returns>
     /// <exception cref="InvalidDataException">docfx.json has no _description, or the landing page no longer
-    /// says HttpAsm is unreleased.</exception>
+    /// says HttpAsm is a prerelease.</exception>
     /// <remarks>
     /// The state sentence is written here, not read from the pages, so it is guarded instead: while the
-    /// landing page carries its "Not released yet" note this text says the same, and the day it drops
-    /// the note (the first release) this tool fails until the sentence below is rewritten to match.
+    /// landing page carries its "A prerelease" note this text says the same, and the day it drops
+    /// the note (0.1.0) this tool fails until the sentence below is rewritten to match.
     /// </remarks>
     private static string Index(string docs, List<Page> pages, string baseUrl)
     {
@@ -646,17 +646,20 @@ internal static partial class Llms
         string description = docfx.RootElement.GetProperty("build").GetProperty("globalMetadata").TryGetProperty("_description", out JsonElement d)
             ? d.GetString()!
             : throw new InvalidDataException("docfx.json has no build.globalMetadata._description");
-        if (!File.ReadAllText(Path.Combine(docs, "index.md")).Contains(UnreleasedNote, StringComparison.Ordinal))
+        if (!File.ReadAllText(Path.Combine(docs, "index.md")).Contains(PrereleaseNote, StringComparison.Ordinal))
         {
-            throw new InvalidDataException($"the landing page (index.md) no longer says {UnreleasedNote} - rewrite the state sentence in docs/llms.cs's Index to match it");
+            throw new InvalidDataException($"the landing page (index.md) no longer says {PrereleaseNote} - rewrite the state sentence in docs/llms.cs's Index to match it");
         }
 
         var text = new StringBuilder();
         text.Append("# HttpAsm\n\n")
             .Append("> ").Append(description).Append("\n\n")
-            .Append("HttpAsm is not released yet: nothing is published as a package, and its C ABI may still change.\n")
-            .Append("A program links `libhttpasm.so`, a Linux x64 shared library, and calls it through one C ABI,\n")
-            .Append("`httpasm.h`, or from NASM through `httpasm.inc`. It builds from a clone of\n")
+            .Append("HttpAsm is a prerelease, on nuget.org: any version may still change its C ABI and its .NET API. A .NET\n")
+            .Append("application takes `HttpAsm.Net.Http` (an `HttpClient` handler), `HttpAsm.Extensions.Http` (the same under\n")
+            .Append("`IHttpClientFactory`) or `HttpAsm.AspNetCore.Kestrel` (an ASP.NET Core server, in its first phase), each with\n")
+            .Append("`dotnet add package <name> --prerelease`. A C or NASM program takes the package `HttpAsm`: it links\n")
+            .Append("`libhttpasm.so`, a Linux x64 shared library, and calls it through one C ABI, `httpasm.h`, or from NASM through\n")
+            .Append("`httpasm.inc`. It builds from a clone of\n")
             .Append("https://github.com/AsmFoundation/HttpAsm with the .NET 10 SDK on Windows, Linux or macOS -\n")
             .Append("`dotnet build HttpAsm.slnx -c Release` - since AsmSdk brings its own NASM and lld from NuGet.\n\n")
             .Append("Every page below is linked as Markdown. [llms-full.txt](").Append(baseUrl)

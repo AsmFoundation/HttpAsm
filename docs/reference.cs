@@ -675,7 +675,7 @@ internal static class Reference
         b.Append("The C ABI of `libhttpasm.so`, section by section, as `httpasm.h` declares it: every function, structure and callback\n");
         b.Append("with its contract - what it takes, what it returns, what it refuses, its footguns - in the header's own words. ");
         b.Append($"{functions} functions and {types} types in {header.All.Count} sections.\n\n");
-        b.Append("> [!NOTE]\n> **Not released yet.** The ABI's version is 0 (`httpasm_abi_version`), and nothing is promised before the first\n> release: check the version against the header a program was compiled with.\n\n");
+        b.Append("> [!NOTE]\n> **A prerelease.** The ABI's version is 0 (`httpasm_abi_version`) until 0.1.0 is released, and any version before may\n> change it: take the header and the library from one package.\n\n");
         b.Append("## Conventions\n\n");
         b.Append("- **System V AMD64**, Linux x64. Every function is `httpasm_*`; nothing else is exported.\n");
         // The function's contract is on the Basics section's library page, not the structures page: DocFX's
