@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO.Pipelines;
 using System.Net;
@@ -16,6 +17,7 @@ using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Primitives;
 using BadHttpRequestException = Microsoft.AspNetCore.Http.BadHttpRequestException;
 
 namespace HttpAsm.Tests;
@@ -131,6 +133,8 @@ public sealed class AspNetCoreAnswersTests
         starting-fails-once HEAD         | 500 (0) [ObjectDisposed]                                     | =                          | =
         starting-fails-alone GET         | 500 (0)                                                      | =                          | =
         starting-fails-alone HEAD        | 500 (0)                                                      | =                          | =
+        starting-completes GET           | 200 (0) [InvalidOperation]                                   | =                          | =
+        starting-completes HEAD          | 200 (-) [InvalidOperation]                                   | =                          | =
         completes GET                    | 200 (-) body [InvalidOperation, taken]                       | =                          | 200 (4) body [InvalidOperation, taken]
         completes HEAD                   | 200 (-) [InvalidOperation, taken]                            | =                          | 200 (4) [InvalidOperation, taken]
         completes-and-fails GET          | 200 (-) body                                                 | =                          | 200 (4) body
@@ -479,6 +483,62 @@ public sealed class AspNetCoreAnswersTests
     }
 
     /// <summary>
+    /// Headers that change as they are sent, which only a task can do that nobody awaited, cost that request its answer at the most, and nobody anything else: its client gets
+    /// a 500, or the header as it was at one moment. The app ends on .NET's thread pool here, where nobody catches what the server throws.
+    /// </summary>
+    /// <param name="model">The model: "inlined", "ring" (the taker runs it) or "ringpool" (the thread pool does).</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Models))]
+    public async Task HeadersThatChangeAsTheyAreSentCostOneAnswerAtTheMost(string model)
+    {
+        Platform.RequireLinuxX64();
+        const string Short = "short";
+        string grown = new('g', 5000);
+        string[] value = [Short];
+        await using var host = await StartAsync(model, app => app.Run(async context =>
+        {
+            await Task.Yield();
+            context.Response.Headers["X-A"] = new StringValues(value);
+        }));
+        bool over = false;
+        var other = new Thread(() =>
+        {
+            while (!Volatile.Read(ref over))
+            {
+                Volatile.Write(ref value[0], grown);
+                Volatile.Write(ref value[0], Short);
+            }
+        });
+        other.Start();
+        int refused = 0, sent = 0;
+        try
+        {
+            using var connection = new RawConnection(host.Port);
+            var clock = Stopwatch.StartNew();
+            while ((refused < 10 || sent < 10) && clock.ElapsedMilliseconds < 10_000)
+            {
+                connection.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+                RawResponse answer = connection.ReadResponse();
+                if (answer.Status == 500)
+                {
+                    refused++;
+                    continue;
+                }
+                sent++;
+                Assert.Equal(200, answer.Status);
+                Assert.True(answer.Field("X-A") is Short || answer.Field("X-A") == grown, "a header of neither value");
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref over, true);
+            other.Join();
+        }
+        Assert.True(refused > 0 && sent > 0, $"{refused} refused and {sent} sent, so this proved nothing");
+    }
+
+    /// <summary>
     /// A log that cannot be written, on a full disk say, costs nobody an answer: neither the client of the app that failed, who gets the 500, nor the next one. The
     /// framework's logger throws what a provider throws, and it did so where a request ends: until 2026-12-28 the process ended with it, unless the app had
     /// failed at once in the inlined model.
@@ -517,6 +577,33 @@ public sealed class AspNetCoreAnswersTests
             Assert.Equal((path, "fine"), (path, connection.ReadResponse().Text));
             Assert.True(log.Refused > before, "nothing was logged, so this proved nothing");
         }
+    }
+
+    /// <summary>Memory that an app was given before its answer left is counted no more behind it: a callback that tries is refused, as on Kestrel, which has an
+    /// ObjectDisposedException for it. What it counted would be the next request's otherwise.</summary>
+    /// <param name="model">The model: "inlined", "ring" (the taker runs it) or "ringpool" (the thread pool does).</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Models))]
+    public async Task MemoryIsCountedNoMoreBehindTheAnswer(string model)
+    {
+        Platform.RequireLinuxX64();
+        var told = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var host = await StartAsync(model, app => app.Run(async context =>
+        {
+            PipeWriter writer = context.Response.BodyWriter;
+            context.Response.OnCompleted(() =>
+            {
+                told.TrySetResult(Outcome(() => { writer.Advance(4); return Task.CompletedTask; }));
+                return Task.CompletedTask;
+            });
+            await context.Response.WriteAsync("body");
+            writer.GetSpan(4);
+        }));
+        using var connection = new RawConnection(host.Port);
+        connection.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+        Assert.Equal("body", connection.ReadResponse().Text);
+        Assert.Equal("ArgumentOutOfRangeException", await told.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct));
     }
 
     /// <summary>An answer has 2 GiB at the most, for it is one buffer: an app that asks for memory beyond that is told, where it had been given
@@ -736,6 +823,12 @@ public sealed class AspNetCoreAnswersTests
                 return Task.CompletedTask;
             });
             await context.Response.WriteAsync("body");
+        },
+        ["starting-completes"] = async (context, told) =>
+        {
+            // (The stream itself: Response.WriteAsync starts the answer by a call of its own before it writes.)
+            context.Response.OnStarting(() => context.Response.CompleteAsync());
+            await Tried(told, () => context.Response.Body.WriteAsync("body"u8.ToArray()).AsTask());
         },
         ["starting-fails"] = async (context, told) =>
         {
