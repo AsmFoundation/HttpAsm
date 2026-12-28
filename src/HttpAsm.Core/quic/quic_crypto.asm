@@ -16,10 +16,12 @@
 ; (ha_quic_hello_taken, quic/quic_conn.asm, runs between).
 ;
 ; Keys: a server reads 1-RTT packets only once the handshake completes (RFC9001-5.7-2): TLS makes
-; the client's 1-RTT secret with its own Finished, and the pump installs it only after
-; QF_COMPLETE. 0-RTT keys are made under the client's original version (RFC9369-4.1-9: never the
-; negotiated one); every other level under the connection's version as it stands when TLS makes
-; the secret - after a compatible switch, the new one.
+; the client's 1-RTT secret with its own Finished and gives it out behind the client's, and the pump
+; installs it only after QF_COMPLETE. (Mutation testing: either lock alone holds, so the pump's look
+; can go and nothing changes. With both gone a request reaches its handler before its client has shown
+; that it is the one who shook hands: tests/native/buffers.c sees that.) 0-RTT keys are made under the
+; client's original version (RFC9369-4.1-9: never the negotiated one); every other level under the
+; connection's version as it stands when TLS makes the secret - after a compatible switch, the new one.
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
