@@ -10097,6 +10097,27 @@ wins"; built on the branch `wins`, beside M5's client):
 - *What is left:* 48.9 KiB. Ten of the 48 pages of its own block are written: six for the connection, its keys and the tables that every packet reads, and one each for the first streams, their segments, the packets' frames and the session tickets that it sent, which grow each from a place of its
   own. Tables that grew towards each other would share pages, and 8 KiB would go. Nine KiB more lie beside that block, for HTTP/3's own state: its QPACK decoder is given room for 14 KiB at once, whether or not the client's encoder ever has a dynamic table.
 
+**The pass, its fifth part: what a client gets of an ASP.NET Core app's answer** (2026-12-28; built on the branch `wins-layer`, with the tests named below):
+- *What was asked.* The guide was to list what an app finds different from Kestrel, and each sentence of it was tried on both servers before it was written. A HEAD for a static file said that it had 0 octets. So an app was made that has a path for every way to end an answer, asked with GET and with HEAD over both versions on both
+  servers, and later one for every kind of header and status. Whatever stood in one server's column and not in the other's had to have a reason.
+- *An answer is whole or an error* (`RequestContext.Finish`). P0's server answered with whatever the app had left behind when its task was over. Now one who fails, is cancelled, or writes less than announced gets a 500 sent in the answer's place, unless all of it was there: the app had said so (`CompleteAsync`), or written as much as it had
+  announced. Kestrel is the measure for everything but this: it has sent the head by then, and can only cut. To cut here as well was turned down. A client that gets a 500 knows what it has.
+- *What was wrong,* all of it on `main` since P0 (2026-12-05), by weight:
+  - `BodyWriter.Advance` took any number. Counted as a mebibyte, four octets sent a mebibyte of the process's memory.
+  - An `OnStarting` callback that wrote started the answer, which ran the callbacks, itself first. The stack ended, and with it the process.
+  - What a task that nobody awaited wrote behind its answer went into the context's buffer, and stood at the front of whatever answer that context gave next. It refuses everything now between two requests, as one whose answer has started (`Rest`), and memory that was lent and not counted goes to nobody.
+  - Half an answer, a cancelled app's nothing and one shorter than announced went out as whole ones; a longer one was sent as it was.
+  - A HEAD said how much the app had written, 0 mostly, whatever it had announced.
+  - A `BadHttpRequestException` was a 500. A callback that another one registered never ran. A status from 100 on was sent as the final one, behind which a client waits.
+  - A space behind a header's value, a `Proxy-Connection`, and an `Upgrade` over HTTP/2 made a 500 of the answer, for the library refuses it whole. The app was not told of a header with a line's end in it. A letter beyond Latin-1 was sent as a question mark, and the app's own Date dropped.
+- *What the library had to learn.* An answer to a HEAD whose length nobody knows: `HTTPASM_LENGTH_UNKNOWN`, for HEAD alone, since any other answer's client needs the length to find its end. The reverse proxy needed it too, which had passed on a 0 of its own making. And the tests for it ended the process over HTTP/3: a body that is not sent
+  is never read, says `httpasm.h`, and so may be NULL, but `ha_h3_post` copied it for an answer of another thread's. The other versions had the rule in one macro; HTTP/3 was written later and beside it.
+- *Proof.* `AspNetCoreAnswersTests` has a table: 48 ways, by GET and HEAD, with what Kestrel gives over either version and what this server does, and holds both servers to it, so what it says of Kestrel stays true or fails. On the old layer every one of its tests fails, two by ending the process. `BodilessAnswerTests`: the library's half, over three
+  versions, inside the handler and from another thread.
+- *Why nothing had shown it.* `AspNetCoreSideBySideTests` compares all that an app sees and answers, thousands of times on both servers, and leaves four fields out, for both write them for themselves. Content-Length is one of them. And its app failed only before it had begun, set headers that are in order, and awaited everything. What a comparison leaves out is the list
+  of what nobody looks at.
+- *What is left:* an app's `Connection: close`, which needs a word in the C ABI that an answer is its connection's last. The client's address, trailers, upgrades and the reason phrase are P1's and P2's.
+
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built
   once for HTTP/2 and HTTP/3 with the stream logic they share (section 4): complete, above.

@@ -182,6 +182,9 @@ internal static unsafe partial class Native
     internal const uint RequestKeepAlive = 0x0001, RequestContentLength = 0x0002, RequestChunked = 0x0004,
                         RequestEarlyData = 0x0100;
 
+    /// <summary>HTTPASM_LENGTH_UNKNOWN: the length of an answer to HEAD whose app did not say how long GET's would be.</summary>
+    internal static readonly nuint LengthUnknown = nuint.MaxValue;
+
     /// <summary>HTTPASM_FIELD_HOST (httpasm_fields.h).</summary>
     internal const ushort FieldHost = 29;
 

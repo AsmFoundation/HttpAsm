@@ -142,8 +142,6 @@ RFC9110-7.6.2-*			M6	Max-Forwards is a proxy's field
 RFC9110-7.6.3-*			M6	Via is written by proxies and gateways
 RFC9110-7.7-*			M6	message transformations are a proxy's
 RFC9110-7.8-*			M6	switching protocols (101, 426) serves extensions such as WebSocket, still undecided; the server ignores Upgrade (ServerTests.IgnoresUpgrades)
-RFC9110-8.6-12			M6	forwarding a message is a proxy's
-RFC9110-8.6-13#1			M6	forwarding a message is a proxy's
 RFC9110-9.1-9#2			app	every method reaches the handler: which others it implements is its own choice
 RFC9110-9.2.1-6			app	a resource owner's rule
 RFC9110-9.3.2-2#2			app	which fields a HEAD answer carries is the handler's (the library keeps Content-Length: ServerTests.AnswersHeadWithoutTheBody)

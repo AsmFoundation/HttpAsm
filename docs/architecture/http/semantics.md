@@ -64,6 +64,9 @@ checks the caller's status and fields by the same rules it reads with: an answer
 refused, nothing sent. A 2xx answer to CONNECT is refused, because it would start a tunnel the server does
 not carry; over HTTP/1.1 the error that answers it closes the connection (RFC 9931 8).
 
+An answer to HEAD says how long GET's would be, or, where nobody knows (`HTTPASM_LENGTH_UNKNOWN`), nothing of it: a length that is
+not GET's must not be sent (RFC 9110 8.6). A reverse proxy passes on its upstream's in this way.
+
 ## URLs
 
 `httpasm_url_read` reads an `http` URI - what a certificate's CRL distribution point or authority

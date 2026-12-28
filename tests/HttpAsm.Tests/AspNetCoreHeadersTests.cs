@@ -15,7 +15,8 @@ namespace HttpAsm.Tests;
 /// <summary>
 /// What the ASP.NET Core server gives an app in place of the framework's own classes - the headers of a request and of an
 /// answer, the features - held to those classes: each of thousands of operations is made on both, and both have to say the
-/// same, exceptions with their words among it. And what stays from one request for the next: that it is the next one's.
+/// same, exceptions with their words among it. (But for a header that nobody could send: the framework's class takes it, and Kestrel's
+/// does not.) And what stays from one request for the next: that it is the next one's.
 /// </summary>
 /// <remarks>Plain .NET, no server and no library: these run everywhere. A whole server beside Kestrel is
 /// <see cref="AspNetCoreSideBySideTests"/>.</remarks>
@@ -28,9 +29,15 @@ public sealed class AspNetCoreHeadersTests
         "X-A", "x-a", "X-B", "X-Ab", "Authorization", "Date", "Server", "server", "TE", "Connection", "Keep-Alive", "Transfer-Encoding",
     ];
 
-    /// <summary>Values: none at all, numbers good and bad, a list, one with an octet above ASCII, a long one.</summary>
+    /// <summary>Values: none at all, numbers good and bad, a list, one with a tab in it, one with an octet above ASCII, a long one.</summary>
     private static readonly string[] s_values =
-        ["", "a", "42", " 17 ", "-1", "9223372036854775807", "9223372036854775808", "text/html, */*", "caf\u00e9", new('v', 300), "localhost:5000", "example.org"];
+        ["", "a", "42", " 17 ", "-1", "9223372036854775807", "9223372036854775808", "text/html, */*", "a\tb", "caf\u00e9", new('v', 300), "localhost:5000", "example.org"];
+
+    /// <summary>Names that no field can have: with a space, a colon, a letter beyond ASCII; and none.</summary>
+    private static readonly string[] s_badNames = ["X A", "X:A", "X-\u00e9", ""];
+
+    /// <summary>Values that no field can have: with the end of a line, a zero, a DEL, letters of Latin-1 and beyond.</summary>
+    private static readonly string[] s_badValues = ["a\r\nX-Injected: b", "a\nb", "\0", "a\u007f", "caf\u00e9", "\u05e9\u05dc\u05d5\u05dd"];
 
     /// <summary>
     /// A request's headers answer everything as the framework's dictionary of the same lines does, whatever was asked before,
@@ -79,7 +86,8 @@ public sealed class AspNetCoreHeadersTests
 
     /// <summary>
     /// An answer's headers do what the framework's dictionary does, up to the refusal of every change once the answer has
-    /// started; and whoever writes the answer gets just what is in them, also with more names than their list takes.
+    /// started, and refuse beyond that what nobody could send, as Kestrel's do; and whoever writes the answer gets just what is in them,
+    /// also with more names than their list takes.
     /// </summary>
     /// <param name="seed">The cases' seed.</param>
     [Theory]
@@ -91,7 +99,7 @@ public sealed class AspNetCoreHeadersTests
     {
         var random = new Random(seed);
         var headers = new ResponseHeaders();
-        int refused = 0, many = 0;
+        int refused = 0, many = 0, unsendable = 0;
         for (int answer = 0; answer < 1500; answer++)
         {
             var framework = new HeaderDictionary();
@@ -104,9 +112,10 @@ public sealed class AspNetCoreHeadersTests
                 if (random.Next(30) == 0)
                     framework.IsReadOnly = headers.IsReadOnly = true;
                 int what = random.Next(6) == 0 ? random.Next(8, 18) : random.Next(9);
-                string told = Told(framework, what, random.Next(), framework.IsReadOnly);
+                string told = Told(framework, what, random.Next(), framework.IsReadOnly, answers: true);
                 refused += told.Contains("already started", StringComparison.Ordinal) ? 1 : 0;
-                Assert.Equal(told, Told(headers, what, s_last, framework.IsReadOnly));
+                unsendable += told.Contains("Exception: Invalid ", StringComparison.Ordinal) ? 1 : 0;
+                Assert.Equal(told, Told(headers, what, s_last, framework.IsReadOnly, answers: true));
                 Assert.Equal(framework.IsReadOnly, headers.IsReadOnly);
             }
             Assert.Equal(framework.Count, headers.Count);
@@ -122,6 +131,7 @@ public sealed class AspNetCoreHeadersTests
             headers.Reset();
         }
         Assert.True(refused > 100, $"{refused} changes were refused");
+        Assert.True(unsendable > 100, $"{unsendable} headers could not be sent");
         Assert.True(many > 20, $"{many} answers had more names than the list takes");
     }
 
@@ -173,9 +183,10 @@ public sealed class AspNetCoreHeadersTests
     }
 
     /// <summary>
-    /// The records for the library say what the headers say: a line for each value in its order, none of the six that the
-    /// library writes itself, a Server where the app named none and the option is on. They are kept for the next answer
-    /// where that has the same strings, and made anew for any other; and they do not move when the collector moves things.
+    /// The records for the library say what the headers say: a line for each value in its order, without the spaces around it; none of
+    /// the six that are the library's and the connection's, and no Upgrade over HTTP/2; a Server where the app named none and the option
+    /// is on. They are kept for the next answer where that has the same strings, and made anew for any other; and they do not move when
+    /// the collector moves things.
     /// </summary>
     /// <param name="addsServer">The option AddServerHeader.</param>
     [Theory]
@@ -185,15 +196,15 @@ public sealed class AspNetCoreHeadersTests
     {
         var random = new Random(7);
         var fields = new AnswerFields(addsServer);
-        string[] librarys = ["Content-Length", "Transfer-Encoding", "Connection", "Keep-Alive", "TE", "Date"];
-        int kept = 0;
+        string[] librarys = ["Content-Length", "Transfer-Encoding", "Connection", "Keep-Alive", "TE", "Proxy-Connection"], others = [.. s_names, "Upgrade"];
+        int kept = 0, upgrades = 0;
         string[] names = [];
         StringValues[] values = [];
         for (int answer = 0; answer < 4000; answer++)
         {
             if (random.Next(3) != 0 || answer == 0)
             {
-                names = [.. Enumerable.Range(0, random.Next(5)).Select(i => Cased(random, i == 0 && random.Next(2) == 0 ? Pick(random, librarys) : Pick(random, s_names)))];
+                names = [.. Enumerable.Range(0, random.Next(5)).Select(i => Cased(random, i == 0 && random.Next(2) == 0 ? Pick(random, librarys) : Pick(random, others)))];
                 values = [.. names.Select(_ => random.Next(6) switch
                 {
                     0 => new StringValues([Pick(random, s_values), Pick(random, s_values)]),
@@ -204,19 +215,20 @@ public sealed class AspNetCoreHeadersTests
                     names = [.. names, .. Enumerable.Range(0, 30).Select(i => $"X-Many-{i}")];
                 values = [.. values, .. Enumerable.Repeat(new StringValues(new string('w', 100)), names.Length - values.Length)];
             }
-            bool same = fields.Are(names, values);
+            bool same = fields.Are(names, values), multiplexed = random.Next(2) == 0, upgrade = names.Contains("Upgrade", StringComparer.OrdinalIgnoreCase);
             if (same)
                 kept++;
             else
-                fields.Write(names, values);
-            Assert.Equal(names.Length <= ResponseHeaders.Most && values.All(value => value.Count == 1), fields.Are(names, values));
+                fields.Write(names, values, multiplexed);
+            upgrades += upgrade ? 1 : 0;
+            Assert.Equal(names.Length <= ResponseHeaders.Most && values.All(value => value.Count == 1) && !upgrade, fields.Are(names, values));
             if (random.Next(300) == 0)
                 GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
 
             var expected = new List<string>();
             for (int i = 0; i < names.Length; i++)
-                if (!librarys.Contains(names[i], StringComparer.OrdinalIgnoreCase))
-                    expected.AddRange(values[i].Select(value => $"{names[i]}: {value}"));
+                if (!librarys.Contains(names[i], StringComparer.OrdinalIgnoreCase) && !(multiplexed && names[i].Equals("Upgrade", StringComparison.OrdinalIgnoreCase)))
+                    expected.AddRange(values[i].Where(value => value is not null).Select(value => $"{names[i]}: {value!.Trim(' ', '\t')}"));
             if (addsServer && !names.Contains("Server", StringComparer.OrdinalIgnoreCase))
                 expected.Add("Server: HttpAsm");
             var said = new List<string>();
@@ -231,6 +243,7 @@ public sealed class AspNetCoreHeadersTests
                 fields.Reset();
         }
         Assert.InRange(kept, 300, 2000);
+        Assert.True(upgrades > 100, $"{upgrades} answers had an Upgrade");
     }
 
     /// <summary>Records are kept for the same strings alone: not for equal ones of their own (whose octets nobody compared), not for
@@ -240,14 +253,14 @@ public sealed class AspNetCoreHeadersTests
     {
         var fields = new AnswerFields(addsServer: true);
         string name = "Content-Type", value = "text/plain", copy = new(value);
-        fields.Write([name], [value]);
+        fields.Write([name], [value], multiplexed: false);
         Assert.True(fields.Are([name], [value]));
         Assert.False(fields.Are([name], [copy]));
         Assert.False(fields.Are([new string(name)], [value]));
         Assert.False(fields.Are([name], [new StringValues([value, value])]));
         Assert.False(fields.Are([], []));
         Assert.False(fields.Are([name, "X-A"], [value, "a"]));
-        fields.Write([], []);
+        fields.Write([], [], multiplexed: true);
         Assert.True(fields.Are([], []));
         Assert.Equal(1u, fields.Count);             // Server
     }
@@ -430,14 +443,29 @@ public sealed class AspNetCoreHeadersTests
     /// <param name="what">Which operation: 0 to 3 ask for a name; from 4 on they need all of a request's.</param>
     /// <param name="choice">What name and value it takes.</param>
     /// <param name="readOnly">Whether changes are refused: then a removal that would change nothing is still one.</param>
+    /// <param name="answers">Whether they are an answer's: now and then something comes that nobody could send, and the framework's collection,
+    /// which takes everything, is not asked then: Kestrel's words are the answer.</param>
     /// <returns>What it said.</returns>
-    private static string Told(IHeaderDictionary headers, int what, int choice, bool readOnly)
+    private static string Told(IHeaderDictionary headers, int what, int choice, bool readOnly, bool answers = false)
     {
         s_last = choice;
         var random = new Random(choice);
-        string key = Pick(random, s_names), value = Pick(random, s_values);
+        string key = Pick(random, answers && random.Next(12) == 0 ? s_badNames : s_names), value = Pick(random, answers && random.Next(12) == 0 ? s_badValues : s_values);
         StringValues several = random.Next(5) switch { 0 => default, 1 => new StringValues([value, "second"]), _ => value };
         var pair = new KeyValuePair<string, StringValues>(key, several);
+        if (answers && headers is HeaderDictionary { IsReadOnly: false })
+        {
+            string? refusal = what switch
+            {
+                4 when several.Count != 0 => Refusal(key, several),
+                5 when key.Length != 0 && Appended(key, headers[key], several) is { Count: > 0 } all => Refusal(key, all),
+                7 => Refusal("Content-Type", value),
+                10 or 11 => Refusal(key, several),
+                _ => null,
+            };
+            if (refusal is not null)
+                return $"{nameof(InvalidOperationException)}: {refusal}";
+        }
         try
         {
             switch (what)
@@ -475,6 +503,35 @@ public sealed class AspNetCoreHeadersTests
         {
             return $"{e.GetType().Name}: {e.Message}";
         }
+    }
+
+    /// <summary>What a name has once Append gave it more: the framework's own business, for onto nothing it takes no empty value.</summary>
+    /// <param name="key">The name.</param>
+    /// <param name="before">Its values before.</param>
+    /// <param name="more">What is appended.</param>
+    /// <returns>Its values.</returns>
+    private static StringValues Appended(string key, StringValues before, StringValues more)
+    {
+        var alone = new HeaderDictionary { [key] = before };
+        alone.Append(key, more);
+        return alone[key];
+    }
+
+    /// <summary>What Kestrel says to an app that sets a header which nobody could send. Looked for letter by letter here, by the grammar (RFC
+    /// 9110 5.6.2, 5.5 and 8.6).</summary>
+    /// <param name="key">The name.</param>
+    /// <param name="values">The values.</param>
+    /// <returns>Its words, or null: the header is in order.</returns>
+    private static string? Refusal(string key, StringValues values)
+    {
+        if (key.Length == 0)
+            return "Header name cannot be a null or empty string.";
+        IEnumerable<char> bad = key.Where(letter => !char.IsAsciiLetterOrDigit(letter) && !"!#$%&'*+-.^_`|~".Contains(letter))
+            .Concat(values.SelectMany(value => (value ?? "").Where(letter => letter != '\t' && letter is < ' ' or > '~')));
+        foreach (char letter in bad)
+            return $"Invalid non-ASCII or control character in header: 0x{(int)letter:X4}";
+        bool number = values.Count == 1 && !string.IsNullOrEmpty(values[0]) && values[0]!.All(char.IsAsciiDigit) && long.TryParse(values[0], out _);
+        return key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) && !number ? $"Invalid Content-Length: \"{values}\". Value must be a positive integral number." : null;
     }
 
     /// <summary>Values as text: how many, and each.</summary>

@@ -980,7 +980,9 @@ ha_conn_respond:
     mov     [rsp + httpasm_response.request_version], al
     movzx   eax, word [rbx + conn.request + httpasm_request.method_id]
     mov     [rsp + httpasm_response.request_method], al
-    mov     eax, HTTPASM_RESPONSE_LENGTH
+    xor     eax, eax
+    cmp     r13, HTTPASM_LENGTH_UNKNOWN     ; (a HEAD's alone: httpasm_exchange_respond refuses it for others)
+    setne   al                              ; HTTPASM_RESPONSE_LENGTH
     test    r14d, r14d
     jnz     .closing
     test    dword [rbx + conn.request + httpasm_request.flags], HTTPASM_REQUEST_KEEP_ALIVE

@@ -2995,8 +2995,10 @@ ha_h2_respond:
     jne     .length
     mov     dword [rsp + R_NOBODY], 1
 .length:
-    ; content-length: the body's decimal digits.
+    ; content-length: the body's decimal digits, or nothing where a HEAD's GET is not known.
     mov     rax, [rsp + R_LENGTH]
+    cmp     rax, HTTPASM_LENGTH_UNKNOWN
+    je      .caller_fields
     lea     rdi, [rsp + R_DIGITS + 24]      ; written backwards
     mov     ecx, 10
 .digit:

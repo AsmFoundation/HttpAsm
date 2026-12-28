@@ -61,12 +61,13 @@ internal sealed unsafe class AnswerFields
     }
 
     /// <summary>
-    /// Makes the records of these headers: a line for each value; without those that the library writes itself, and with a
-    /// Server where the app named none.
+    /// Makes the records of these headers: a line for each value; without those that are the library's or the connection's (<see
+    /// cref="IsDropped"/>), and with a Server where the app named none.
     /// </summary>
     /// <param name="names">The names.</param>
-    /// <param name="values">The values under each.</param>
-    internal void Write(ReadOnlySpan<string> names, ReadOnlySpan<StringValues> values)
+    /// <param name="values">The values under each. A null is none, as on Kestrel, and has no line.</param>
+    /// <param name="multiplexed">Whether the request came over HTTP/2 (or a later version), where Upgrade must not be sent.</param>
+    internal void Write(ReadOnlySpan<string> names, ReadOnlySpan<StringValues> values, bool multiplexed)
     {
         int count = 0;
         long octets = 0;
@@ -75,13 +76,17 @@ internal sealed unsafe class AnswerFields
         {
             string name = names[i];
             int several = values[i].Count;
-            single &= several == 1;
-            if (IsLibrarys(name))
+            // (An Upgrade is sent or not by the request's version: records with one, or without it, fit this answer alone.)
+            single &= several == 1 && !Same(name, "Upgrade");
+            if (IsDropped(name, multiplexed))
                 continue;
             hasServer |= Same(name, "Server");
-            count += several;
             for (int k = 0; k < several; k++)
-                octets += name.Length + (long)(values[i][k]?.Length ?? 0);
+                if (values[i][k] is { } value)
+                {
+                    count++;
+                    octets += name.Length + (long)Trimmed(value).Length;
+                }
         }
         bool addsServer = _addsServer && !hasServer;
         if (addsServer)
@@ -98,11 +103,12 @@ internal sealed unsafe class AnswerFields
         byte* text = (byte*)(record + count);
         for (int i = 0; i < names.Length; i++)
         {
-            if (IsLibrarys(names[i]))
+            if (IsDropped(names[i], multiplexed))
                 continue;
             int several = values[i].Count;
             for (int k = 0; k < several; k++)
-                text = Put(record++, names[i], values[i][k] ?? string.Empty, text);
+                if (values[i][k] is { } value)
+                    text = Put(record++, names[i], Trimmed(value), text);
         }
         if (addsServer)
             Put(record, "Server", ServerName, text);
@@ -128,6 +134,13 @@ internal sealed unsafe class AnswerFields
         Array.Clear(_values);
     }
 
+    /// <summary>A value as it is sent: without the spaces and tabs around it, which are no part of it (RFC 9110 5.5) and which HTTP/2
+    /// forbids (RFC 9113 8.2.1). Kestrel sends them. The library refuses them, and so a space behind some app's value made
+    /// a 500 of its answer until 2026-12-28.</summary>
+    /// <param name="value">The value.</param>
+    /// <returns>What is sent.</returns>
+    private static ReadOnlySpan<char> Trimmed(string value) => value.AsSpan().Trim(" \t");
+
     /// <summary>One record and its octets: the name and the value as Latin-1, for a header's string has one octet in each
     /// char.</summary>
     /// <param name="record">The record.</param>
@@ -135,7 +148,7 @@ internal sealed unsafe class AnswerFields
     /// <param name="value">The value.</param>
     /// <param name="text">Where the octets go.</param>
     /// <returns>Where the next ones go.</returns>
-    private static byte* Put(HttpAsmField* record, string name, string value, byte* text)
+    private static byte* Put(HttpAsmField* record, string name, ReadOnlySpan<char> value, byte* text)
     {
         record->Name = text;
         record->NameLength = (uint)Encoding.Latin1.GetBytes(name, new Span<byte>(text, name.Length));
@@ -149,16 +162,20 @@ internal sealed unsafe class AnswerFields
         return text;
     }
 
-    /// <summary>Whether the library writes this field itself (httpasm_exchange_respond adds Date, Content-Length or chunked, and
-    /// Connection): an app's own is dropped, for the library would refuse it. Asked by length first, where most names end.</summary>
+    /// <summary>Whether an app's own field is left out: the library would refuse the answer for it. The body's length and the connection are its
+    /// own to speak of (httpasm_exchange_respond adds Content-Length or chunked, and Connection), and Upgrade is HTTP/1.1's
+    /// alone (RFC 9113 8.2.2), where Kestrel leaves it out as well. A Date of the app's is sent in place of the library's. Asked by length first,
+    /// where most names end.</summary>
     /// <param name="name">The name.</param>
-    /// <returns>True for the six.</returns>
-    private static bool IsLibrarys(string name) => name.Length switch
+    /// <param name="multiplexed">Whether the request came over HTTP/2.</param>
+    /// <returns>True for the six, and over HTTP/2 for Upgrade.</returns>
+    private static bool IsDropped(string name, bool multiplexed) => name.Length switch
     {
         2 => Same(name, "TE"),
-        4 => Same(name, "Date"),
+        7 => multiplexed && Same(name, "Upgrade"),
         10 => Same(name, "Connection") || Same(name, "Keep-Alive"),
         14 => Same(name, "Content-Length"),
+        16 => Same(name, "Proxy-Connection"),
         17 => Same(name, "Transfer-Encoding"),
         _ => false,
     };

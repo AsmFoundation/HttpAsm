@@ -847,7 +847,7 @@ proxy_done:
     jne     .with_body
     mov     rdi, [r12 + httpasm_client_response.head + httpasm_response_head.fields]
     mov     esi, [r12 + httpasm_client_response.head + httpasm_response_head.field_count]
-    call    declared_length                 ; rax = the length, 0 for none (or none to trust)
+    call    declared_length                 ; rax = the length, or HTTPASM_LENGTH_UNKNOWN
     mov     r9, rax
     xor     r8d, r8d
     jmp     .body_set
@@ -886,14 +886,15 @@ proxy_done:
 ; -----------------------------------------------------------------------------
 ; declared_length: what a HEAD's answer said its GET would send: its Content-Length field's
 ;   value (RFC 9110 8.6: 1*DIGIT). Several fields must agree. A value that is not a number of at
-;   most 19 digits (no overflow), or fields that disagree, are not trusted: 0, so the relayed
-;   answer claims an empty body rather than a wrong one.
+;   most 19 digits (no overflow), or fields that disagree, are not trusted, and the relayed answer
+;   says nothing of its length then, as where the upstream's said nothing: one that GET would send in
+;   chunks says none. (Until 2026-12-28 it said 0, which is a length too, and a wrong one.)
 ;   In: rdi = the answer's field records, esi = their count.
-;   Out: rax = the length, or 0. Clobbers rcx, rdx, rsi, rdi, r8, r9.
+;   Out: rax = the length, or HTTPASM_LENGTH_UNKNOWN. Clobbers rcx, rdx, rsi, rdi, r8, r9.
 ; -----------------------------------------------------------------------------
 align 16
 declared_length:
-    mov     r9, -1                          ; the value so far: none
+    mov     r9, HTTPASM_LENGTH_UNKNOWN      ; the value so far: none
 .field:
     test    esi, esi
     jz      .done
@@ -916,7 +917,7 @@ declared_length:
     inc     r8
     dec     ecx
     jnz     .digit
-    cmp     r9, -1
+    cmp     r9, HTTPASM_LENGTH_UNKNOWN
     je      .first
     cmp     r9, rax
     jne     .untrusted                      ; fields that disagree
@@ -927,12 +928,10 @@ declared_length:
     dec     esi
     jmp     .field
 .done:
-    xor     eax, eax
-    cmp     r9, -1
-    cmovne  rax, r9
+    mov     rax, r9
     ret
 .untrusted:
-    xor     eax, eax
+    mov     rax, HTTPASM_LENGTH_UNKNOWN
     ret
 
 ; -----------------------------------------------------------------------------

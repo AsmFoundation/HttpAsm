@@ -216,10 +216,13 @@ public sealed unsafe class ProxyPathTests
     /// <summary>
     /// A HEAD's answer relays the upstream's declared length only when it is plain: two Content-Length lines that agree
     /// give their value; a list ("7, 7", which the parser accepts as one value) is not read as a number, nor is a value
-    /// of more than 19 digits (here 7 with twenty leading zeros, which the parser accepts: its value is small) - the
-    /// relayed answer claims 0 rather than a length it did not parse.
+    /// of more than 19 digits (here 7 with twenty leading zeros, which the parser accepts: its value is small). The
+    /// relayed answer says nothing of its length then, as where the upstream's said nothing, for its GET would come in
+    /// chunks: a length that is known to be wrong must not be passed on, nor one made up (RFC 9110 8.6). Until 2026-12-28
+    /// it said 0, and this test asked for that.
     /// </summary>
     [Fact]
+    [Requirement("RFC9110-8.6-6#2", "RFC9110-8.6-12", "RFC9110-8.6-13#1")]
     public void RelaysAHeadAnswersLengthOnlyWhenPlain()
     {
         Platform.RequireLinuxX64();
@@ -227,6 +230,7 @@ public sealed unsafe class ProxyPathTests
         {
             "/twice" => UpstreamReply.Raw("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nContent-Length: 7\r\n\r\n"),
             "/zeros" => UpstreamReply.Raw("HTTP/1.1 200 OK\r\nContent-Length: 000000000000000000007\r\n\r\n"),
+            "/chunked" => UpstreamReply.Raw("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"),
             _ => UpstreamReply.Raw("HTTP/1.1 200 OK\r\nContent-Length: 7, 7\r\n\r\n"),
         });
         using var proxy = new TestProxy([("a.test", a.Port)]);
@@ -237,14 +241,21 @@ public sealed unsafe class ProxyPathTests
         RawResponse twice = c.ReadResponse(head: true);
         Assert.Equal(200, twice.Status);
         Assert.Equal("7", twice.Field("Content-Length"));
-        c.Send("HEAD /list HTTP/1.1\r\nHost: a.test\r\n\r\n");
-        RawResponse list = c.ReadResponse(head: true);
-        Assert.Equal(200, list.Status);
-        Assert.Equal("0", list.Field("Content-Length"));
-        c.Send("HEAD /zeros HTTP/1.1\r\nHost: a.test\r\n\r\n");
-        RawResponse zeros = c.ReadResponse(head: true);
-        Assert.Equal(200, zeros.Status);
-        Assert.Equal("0", zeros.Field("Content-Length"));
+        using var h2 = new H2Connection(server.Port);
+        int stream = 1;
+        foreach (string target in new[] { "/list", "/zeros", "/chunked" })
+        {
+            c.Send($"HEAD {target} HTTP/1.1\r\nHost: a.test\r\n\r\n");
+            RawResponse unsaid = c.ReadResponse(head: true);
+            Assert.Equal((target, 200, null), (target, unsaid.Status, unsaid.Field("Content-Length")));
+            Assert.Null(unsaid.Field("Transfer-Encoding"));
+            h2.SendFrame(H2Connection.Headers, H2Connection.EndHeaders | H2Connection.EndStream, stream,
+                h2.Block((":method", "HEAD"), (":scheme", "http"), (":path", target), (":authority", "a.test")));
+            H2Response over2 = h2.ReadResponse(stream);
+            Assert.Equal((target, 200), (target, over2.Status));
+            Assert.DoesNotContain(over2.Fields, f => f.Name == "content-length");
+            stream += 2;
+        }
     }
 
     /// <summary>

@@ -159,7 +159,8 @@ httpasm_exchange_defer:
 ;   Answers the exchange: the status, the caller's fields (the library adds Date, the framing
 ;   and Connection), and the body (none for HEAD, 1xx, 204, 304: such a body is never read, and
 ;   may be NULL; HEAD's length is its Content-Length, what GET would send - phase G, so a proxy
-;   relays an upstream's HEAD answer without octets it never had). Inside the handler, or after
+;   relays an upstream's HEAD answer without octets it never had -, or HTTPASM_LENGTH_UNKNOWN, and
+;   then it has none). Inside the handler, or after
 ;   httpasm_exchange_defer from any thread; once. Inside an upstream done() (phase G: the
 ;   exchange is X_CALLBACK, on its own worker) the answer is built as a deferred one is and
 ;   applied at once (ha_completion_apply), not posted; the caller of done() drives it out.
@@ -206,6 +207,9 @@ httpasm_exchange_respond:
     jmp     .out
 
 .answerable:
+    cmp     rbp, HTTPASM_LENGTH_UNKNOWN
+    je      .length_unknown
+.length_said:
     cmp     dword [rbx + exchange.kind], EK_QUIC
     je      .quic
     ; A 2xx to CONNECT would make the connection (HTTP/1.1) or the stream (HTTP/2) a tunnel,
@@ -315,7 +319,9 @@ httpasm_exchange_respond:
     mov     [rsp + httpasm_response.request_version], al
     mov     ax, [rcx + httpasm_request.method_id]
     mov     [rsp + httpasm_response.request_method], al
-    mov     eax, HTTPASM_RESPONSE_LENGTH
+    xor     eax, eax
+    cmp     rbp, HTTPASM_LENGTH_UNKNOWN     ; (a HEAD's alone: .length_unknown)
+    setne   al                              ; HTTPASM_RESPONSE_LENGTH
     test    dword [rcx + httpasm_request.flags], HTTPASM_REQUEST_KEEP_ALIVE
     jnz     .persists
     or      eax, HTTPASM_RESPONSE_CLOSE
@@ -582,6 +588,21 @@ httpasm_exchange_respond:
     mov     r12, rax
     call    .give_back                      ; the caller may answer again, correctly
     mov     rax, r12
+    jmp     .out
+
+.length_unknown:
+    ; Nobody knows how long GET's answer would be: a HEAD's may leave it unsaid (RFC 9110 8.6), and the versions' writers do. Any
+    ; other answer's client needs the length to find its end, so such a one is refused before anything is written, as a length
+    ; past 2^63 - 1 is. A 205 is known after all: it has no content, and says so (15.3.6).
+    mov     rax, [rbx + exchange.request]
+    cmp     word [rax + httpasm_request.method_id], HTTPASM_METHOD_HEAD
+    jne     .length_missing
+    cmp     r12w, 205
+    jne     .length_said
+    xor     ebp, ebp
+    jmp     .length_said
+.length_missing:
+    mov     eax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_CONTENT_LENGTH)
     jmp     .out
 
 .quic:

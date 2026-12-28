@@ -52,6 +52,37 @@ So the default model wins, on HTTP/1.1 and on HTTP/2, but for pipelined HTTP/1.1
 is a trip between two threads: take `Inlined` for clients that pipeline. How much it wins depends on the machine: on an i9-13900K HTTP/1.1 costs
 3.07 times less than on Kestrel (2026-12-05). See [The ASP.NET Core server](../benchmarks/aspnetcore.md).
 
+## What an app finds
+
+The app runs unchanged. The tests run the same apps on this server and on Kestrel, send both the same octets, and compare what the app saw, what its client got
+and what the app found behind its answer, over HTTP/1.1 and HTTP/2. These things differ:
+
+- **An answer leaves whole,** once the app is done with it, and has a `Content-Length` where Kestrel sends chunks. Flushing fixes the status and the headers, as there, but
+  sends nothing yet: an answer without an end, server-sent events for one, has to wait for the next phase.
+- **An app that fails half-way answers 500,** for nothing of its answer has left. It is the same for one that is cancelled, and for one that writes less than it announced. Kestrel has sent
+  the beginning by then, and cuts the connection.
+- **`RequestAborted` never fires** yet, and `HttpContext.Abort` does nothing.
+- **Requests that an HTTP/1.1 client pipelines overlap** in the decoupled model, up to 32 of them, as long as all have a method that only reads (GET, HEAD, OPTIONS, TRACE) and none has a
+  content; Kestrel runs them one after the other. Their answers leave in the requests' order either way.
+- **Header names have the letters that the client sent** (`user-agent`), where Kestrel writes the names that it knows its own way (`User-Agent`). Asking for one goes without case on both.
+- **Where a target is a whole URI, the host is that URI's,** whatever the Host line says (RFC 9112 3.2.2). Kestrel answers 400 where the two differ, unless its `AllowHostHeaderOverride` is set.
+- **The connection is the server's.** What an app says of it is left out: `Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`, `TE`. So `Connection: close` closes nothing yet.
+- **A status below 200 or beyond 599** is sent as 500: there is no such answer (RFC 9110 15).
+
+These are not there yet, and an app that asks for them is told so in ASP.NET Core's own way:
+
+- **The client's address:** `HttpContext.Connection.RemoteIpAddress` is null, and so is the server's.
+- **Trailers,** a request's and an answer's: `SupportsTrailers()` says no. gRPC services need them.
+- **WebSockets** and other upgrades: `IsWebSocketRequest` is false.
+- **A size of its own for one endpoint's requests** (`[RequestSizeLimit]`): the server's `MaxRequestBodySize` is for all.
+
+And these are as on Kestrel, and easily got wrong on either:
+
+- **A request's content is read once, forwards, and ends with the answer.** `EnableBuffering` keeps a copy that can be read again until the request is over, also by an `OnCompleted` callback that is
+  registered behind it. A task that nobody awaited and that goes on reading gets an `ObjectDisposedException`, and so does one that goes on writing.
+- **`HttpContext` ends with its request:** the server uses it again for a later one, which here may be any client's. Take along the values that you need, never the context.
+- **An answer to HEAD** says how long GET's would be, where the app says so in `ContentLength` or writes the content all the same. What it writes is not sent.
+
 ## The options
 
 | Option | Default | Kestrel's |
