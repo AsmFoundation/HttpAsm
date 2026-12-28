@@ -77,6 +77,9 @@ internal sealed class H2Connection : IDisposable
     /// frame of the server's may be larger.</summary>
     private int maxFrame = 16384;
 
+    /// <summary>The connection's own port (the kernel's choice): what the server sees as the client's.</summary>
+    public int LocalPort { get; }
+
     /// <summary>The Last-Stream-ID of the server's most recent GOAWAY, or null before one.</summary>
     public uint? LastGoAwayStream { get; private set; }
 
@@ -143,18 +146,33 @@ internal sealed class H2Connection : IDisposable
     public static H2Connection WithSmallSegments(int port, int receiveBuffer, int maxSegment, params (int Id, uint Value)[] settings) =>
         new(port, receiveBuffer, true, settings, maxSegment);
 
+    /// <summary>Connects from an address of the client's own, then does the handshake: any of 127.0.0.0/8, which Linux all answers for, so
+    /// that a server's clients differ (<see cref="RawConnection"/> has the same).</summary>
+    /// <param name="local">The client's address.</param>
+    /// <param name="port">The server's port.</param>
+    /// <returns>The connection, its handshake done.</returns>
+    /// <exception cref="IOException">The server closed the connection during the handshake.</exception>
+    /// <exception cref="SocketException">The connection was refused, a read timed out, or the address cannot be bound.</exception>
+    public static H2Connection From(IPAddress local, int port) => new(port, 0, true, [], 0, local);
+
     /// <summary>The constructors' common part.</summary>
     /// <param name="port">The server's port.</param>
     /// <param name="receiveBuffer">The receive buffer (0: the kernel's default).</param>
     /// <param name="handshake">Whether to do the handshake now.</param>
     /// <param name="settings">This side's SETTINGS.</param>
     /// <param name="maxSegment">The MSS to advertise (0: the kernel's own, from the route).</param>
+    /// <param name="local">The client's own address (null: the kernel's choice, 127.0.0.1).</param>
     /// <exception cref="IOException">The server closed the connection during the handshake.</exception>
     /// <exception cref="SocketException">The connection was refused, a read timed out, or the kernel
-    /// refused the segment size.</exception>
-    private H2Connection(int port, int receiveBuffer, bool handshake, (int Id, uint Value)[] settings, int maxSegment = 0)
+    /// refused the segment size or the address.</exception>
+    private H2Connection(int port, int receiveBuffer, bool handshake, (int Id, uint Value)[] settings, int maxSegment = 0, IPAddress? local = null)
     {
         socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true, ReceiveTimeout = 5000 };
+        if (local is not null)
+        {
+            socket.Bind(new IPEndPoint(local, 0));
+        }
+
         if (receiveBuffer > 0)
         {
             socket.ReceiveBufferSize = receiveBuffer;   // before the connect: the window it offers
@@ -168,6 +186,7 @@ internal sealed class H2Connection : IDisposable
         }
 
         socket.Connect(IPAddress.Loopback, port);
+        LocalPort = ((IPEndPoint)socket.LocalEndPoint!).Port;
         if (!handshake)
         {
             return;

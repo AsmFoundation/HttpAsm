@@ -67,7 +67,7 @@ public sealed class AspNetCoreSideBySideTests
                 RawResponse Asked(Served server)
                 {
                     if (!connections.TryGetValue((server, which), out RawConnection? connection))
-                        connections[(server, which)] = connection = new RawConnection(server.Port);
+                        connections[(server, which)] = connection = new RawConnection(server.Port, local: IPAddress.Parse($"127.0.0.{which + 2}"));
                     server.Number = number;             // (which request it is: not in the request, for asking it would read its headers)
                     connection.Send(request);
                     RawResponse response = connection.ReadResponse(head);
@@ -109,7 +109,7 @@ public sealed class AspNetCoreSideBySideTests
         var answers = new Dictionary<Served, List<string>> { [kestrel] = [], [ours] = [] };
         foreach (Served server in new[] { kestrel, ours })
         {
-            using var c = new H2Connection(server.PortOfHttp2);
+            using var c = H2Connection.From(IPAddress.Parse("127.0.0.9"), server.PortOfHttp2);
             c.SendU32(H2Connection.WindowUpdate, 0, 1 << 30);       // (the client reads on, and says so once for all)
             for (int round = 0; round < Rounds; round++)
             {
@@ -159,6 +159,10 @@ public sealed class AspNetCoreSideBySideTests
             .Append($"{context.Features.Get<Marker>()} {context.Items["ambient"]} {context.Features.Get<IHttpResponseFeature>()!.ReasonPhrase}\n");
         context.Items["marker"] = number;
         context.Features.Set(new Marker(number));
+
+        // Who asks, or not before the answer has left.
+        if (random.Next(2) == 0)
+            told.Append(Client(context, server));
 
         // The request line.
         told.Append($"{request.Method} {request.PathBase}|{request.Path}|{request.QueryString} {context.Features.Get<IHttpRequestFeature>()!.RawTarget} {request.Protocol} {request.Scheme} {request.IsHttps}\n");
@@ -260,6 +264,14 @@ public sealed class AspNetCoreSideBySideTests
             request.RouteValues["changed"] = "yes";
             context.SetEndpoint(new Endpoint(null, null, "changed"));
         }
+        if (random.Next(3) == 0)
+        {
+            context.Connection.RemoteIpAddress = random.Next(2) == 0 ? null : IPAddress.Parse("203.0.113.7");
+            context.Connection.RemotePort = 0;
+            context.Connection.LocalIpAddress = null;
+            context.Connection.LocalPort = 1;
+            context.Connection.Id = "changed";
+        }
         if (random.Next(10) == 0)
             context.Features.Get<IHttpResponseFeature>()!.ReasonPhrase = "Changed";
         if (server.IsHttp2(context) && random.Next(3) == 0)
@@ -319,6 +331,7 @@ public sealed class AspNetCoreSideBySideTests
             await Task.Delay(number % 3);
         var told = new StringBuilder($"{context.Request.Method} {context.Request.Path} {context.Response.StatusCode} {context.Response.HasStarted} {context.Items["marker"]} {reads} ");
         Ask(context.Request, told);
+        told.Append(Client(context, server));
         if (number % 2 == 0)
             All(context.Request, told);
         try
@@ -330,6 +343,17 @@ public sealed class AspNetCoreSideBySideTests
             told.Append(e.GetType().Name);
         }
         server.Behind[number] = told.ToString();
+    }
+
+    /// <summary>What a request's connection says of its two ends, as far as it is the same on both servers: the client's port, the
+    /// server's and the connection's id are not, so it is said whether they are what the server has there by itself.</summary>
+    /// <param name="context">The request.</param>
+    /// <param name="server">The server it came to.</param>
+    /// <returns>The text.</returns>
+    private static string Client(HttpContext context, Served server)
+    {
+        ConnectionInfo connection = context.Connection;
+        return $"{connection.RemoteIpAddress} {connection.RemotePort != 0} {connection.LocalIpAddress} {connection.LocalPort == (server.IsHttp2(context) ? server.PortOfHttp2 : server.Port)} {(connection.Id == "changed" ? "changed" : connection.Id.Length != 0)}\n";
     }
 
     /// <summary>Asks a request for some names, and says what it answers.</summary>

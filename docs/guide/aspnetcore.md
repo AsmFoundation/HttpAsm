@@ -68,10 +68,12 @@ and what the app found behind its answer, over HTTP/1.1 and HTTP/2. These things
 - **Where a target is a whole URI, the host is that URI's,** whatever the Host line says (RFC 9112 3.2.2). Kestrel answers 400 where the two differ, unless its `AllowHostHeaderOverride` is set.
 - **The connection is the server's.** What an app says of it is left out: `Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`, `TE`. So `Connection: close` closes nothing yet.
 - **A status below 200 or beyond 599** is sent as 500: there is no such answer (RFC 9110 15).
+- **Of its own address the server says what it listens on.** Where that is every address, `Connection.LocalIpAddress` is null, and Kestrel names the one that the client reached. An IPv4 client is `203.0.113.7` here also then, where
+  Kestrel has it mapped to IPv6, `::ffff:203.0.113.7`: mind it in a list of addresses.
+- **`Connection.Id` is the client's address and port.** No other open connection has the same, but a later one may.
 
 These are not there yet, and an app that asks for them is told so in ASP.NET Core's own way:
 
-- **The client's address:** `HttpContext.Connection.RemoteIpAddress` is null, and so is the server's.
 - **Trailers,** a request's and an answer's: `SupportsTrailers()` says no. gRPC services need them.
 - **WebSockets** and other upgrades: `IsWebSocketRequest` is false.
 - **A size of its own for one endpoint's requests** (`[RequestSizeLimit]`): the server's `MaxRequestBodySize` is for all.
@@ -82,6 +84,8 @@ And these are as on Kestrel, and easily got wrong on either:
   registered behind it. A task that nobody awaited and that goes on reading gets an `ObjectDisposedException`, and so does one that goes on writing.
 - **`HttpContext` ends with its request:** the server uses it again for a later one, which here may be any client's. Take along the values that you need, never the context.
 - **An answer to HEAD** says how long GET's would be, where the app says so in `ContentLength` or writes the content all the same. What it writes is not sent.
+- **Behind a proxy `Connection.RemoteIpAddress` is the proxy's,** until `UseForwardedHeaders` puts the client's in its place. Say in `KnownProxies` or `KnownIPNetworks` who your proxies are: it takes the word of those, by itself of this machine alone, and from
+  anybody else an `X-Forwarded-For` is what somebody claims.
 
 ## The options
 

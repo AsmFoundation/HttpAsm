@@ -293,7 +293,7 @@ public sealed class AspNetCoreHeadersTests
 
     /// <summary>
     /// The context finds every feature that it has, by its type and by its type argument, says the same of one that the app
-    /// replaced or took away as a collection of the framework's with those nine for defaults, and enumerates what it finds.
+    /// replaced or took away as a collection of the framework's with those ten for defaults, and enumerates what it finds.
     /// </summary>
     [Fact]
     public void TheContextFindsItsFeatures()

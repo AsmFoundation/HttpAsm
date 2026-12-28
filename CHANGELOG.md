@@ -10,6 +10,14 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Security: an ASP.NET Core app believed whoever called itself another (2026-12-28)
+
+`HttpAsm.AspNetCore.Kestrel` did not tell its app who a client is: `HttpContext.Connection.RemoteIpAddress` was null. ASP.NET Core takes a client without an address for one of a server without a network, a test's, and does not ask then whether it is a proxy that the app knows. So `UseForwardedHeaders` believed the `X-Forwarded-For`,
+`X-Forwarded-Proto` and `X-Forwarded-Host` of every client that could reach the server itself: each could pass for any address, for HTTPS and for any host. Where only the app's own proxy reaches the server, nobody else could. A check that takes a client without an address for a local one said yes to all, and a limit by address was one for all.
+It was so since the server's first phase (2026-12-05).
+
+An app is told both ends of the connection now, addresses and ports, and an id: before its answer, behind it, and with what it put in their place for as long as its request lasts, as on Kestrel. [ASP.NET Core](docs/guide/aspnetcore.md) has the two things that differ.
+
 ### Security: what an ASP.NET Core app wrote could show the process's memory, or end it (2026-12-28)
 
 An app on `HttpAsm.AspNetCore.Kestrel` that counted more octets than its `BodyWriter` had given it (`Advance`) sent what lay behind that memory, a mebibyte of the process's own in the test. An `OnStarting` callback that wrote to the answer ran itself again until the stack ended, and the process with it. And what a

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net;
 using System.Runtime.CompilerServices;
 using HttpAsm.AspNetCore.Kestrel.Interop;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -26,6 +27,29 @@ internal enum NativeDelivery
 /// </summary>
 internal abstract unsafe class Dispatcher
 {
+    /// <summary>The native server that this dispatcher's requests come from; 0 until <see cref="ListensOn"/>.</summary>
+    private nint _server;
+    /// <summary><see cref="LocalPort"/>, once a request has asked for it; 0 before. (Several may ask at once: each writes the same.)</summary>
+    private int _localPort;
+
+    /// <summary>The address that the server listens on, which is the server's end of each connection; null where it listens on every
+    /// one (0.0.0.0): which of them a client reached the library does not say, and to say 0.0.0.0 would be wrong of all of them.</summary>
+    public IPAddress? LocalAddress { get; private set; }
+
+    /// <summary>The port that the server listens on, the kernel's choice where 0 was asked for. Read from the server by the first request
+    /// that is here: under Inlined that one may come before the call that starts the server has returned. Footgun: only for a
+    /// request that is not over, for the server is freed behind the last.</summary>
+    public int LocalPort => _localPort != 0 ? _localPort : _localPort = Native.ServerPort(_server);
+
+    /// <summary>Says where the requests will come from. Called before the server starts, or its first ones would not know.</summary>
+    /// <param name="server">The native server, made and not started.</param>
+    /// <param name="endpoint">What it listens on, as it was asked for.</param>
+    public void ListensOn(nint server, IPEndPoint endpoint)
+    {
+        _server = server;
+        LocalAddress = endpoint.Address.Equals(IPAddress.Any) ? null : endpoint.Address;
+    }
+
     /// <summary>
     /// Inlined: takes one request from the worker that read it and runs it there. Runs on the worker,
     /// inside the library's handler: this is the only place an exchange can be deferred.

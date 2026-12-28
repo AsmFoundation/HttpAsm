@@ -10110,13 +10110,16 @@ wins"; built on the branch `wins`, beside M5's client):
   - A HEAD said how much the app had written, 0 mostly, whatever it had announced.
   - A `BadHttpRequestException` was a 500. A callback that another one registered never ran. A status from 100 on was sent as the final one, behind which a client waits.
   - A space behind a header's value, a `Proxy-Connection`, and an `Upgrade` over HTTP/2 made a 500 of the answer, for the library refuses it whole. The app was not told of a header with a line's end in it. A letter beyond Latin-1 was sent as a question mark, and the app's own Date dropped.
+- *Who the client is* came last, and by another way: ASP.NET Core's own middleware, some 65 requests to each server over either version, for compression, caching, sessions, cookies, limits, files, forms, health checks and the rest. All answered the same but for ids and ports, save `UseForwardedHeaders`, which believed any client that called itself another. It asks
+  whether the connection's other end is a known proxy where there is an address, and this server gave none: `IHttpConnectionFeature` had been put off to P1, as a convenience. A feature that is not there is not neutral: what stands in for it means a server without a network. `httpasm_exchange_peer` had the answer since phase G. Its 24 octets are copied with each request,
+  before the app runs, and become an `IPAddress` when the app asks. The server's end is the listener's address, and null for 0.0.0.0, for the connection's own would take a getsockname for each one accepted. The id is the client's address and port, since the library numbers no connections (`AspNetCoreConnectionTests`, each test on Kestrel as well).
 - *What the library had to learn.* An answer to a HEAD whose length nobody knows: `HTTPASM_LENGTH_UNKNOWN`, for HEAD alone, since any other answer's client needs the length to find its end. The reverse proxy needed it too, which had passed on a 0 of its own making. And the tests for it ended the process over HTTP/3: a body that is not sent
   is never read, says `httpasm.h`, and so may be NULL, but `ha_h3_post` copied it for an answer of another thread's. The other versions had the rule in one macro; HTTP/3 was written later and beside it.
 - *Proof.* `AspNetCoreAnswersTests` has a table: 48 ways, by GET and HEAD, with what Kestrel gives over either version and what this server does, and holds both servers to it, so what it says of Kestrel stays true or fails. On the old layer every one of its tests fails, two by ending the process. `BodilessAnswerTests`: the library's half, over three
   versions, inside the handler and from another thread.
 - *Why nothing had shown it.* `AspNetCoreSideBySideTests` compares all that an app sees and answers, thousands of times on both servers, and leaves four fields out, for both write them for themselves. Content-Length is one of them. And its app failed only before it had begun, set headers that are in order, and awaited everything. What a comparison leaves out is the list
   of what nobody looks at.
-- *What is left:* an app's `Connection: close`, which needs a word in the C ABI that an answer is its connection's last. The client's address, trailers, upgrades and the reason phrase are P1's and P2's.
+- *What is left:* an app's `Connection: close`, which needs a word in the C ABI that an answer is its connection's last. Trailers, upgrades and the reason phrase are P1's and P2's.
 
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built

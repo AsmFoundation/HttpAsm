@@ -120,6 +120,7 @@ public class HttpAsmServer : IServer
             _handle.Free();
             throw new IOException($"HttpAsm could not make its server: {Errno(-error)}");
         }
+        dispatcher.ListensOn(server, endpoint);
         int started = Native.ServerStart(server);
         if (started < 0)
         {

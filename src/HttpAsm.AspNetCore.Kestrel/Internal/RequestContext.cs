@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Diagnostics;
 using System.IO.Pipelines;
+using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text;
 using HttpAsm.AspNetCore.Kestrel.Interop;
@@ -22,8 +23,8 @@ namespace HttpAsm.AspNetCore.Kestrel.Internal;
 /// reuses its context through <see cref="IHostContextContainer{TContext}"/>, as with Kestrel).</typeparam>
 /// <remarks>
 /// <para>Ownership: the request's octets live in the worker's connection memory and stay valid until the exchange is
-/// answered. The request line and the headers are copied before the app runs, for they are asked for behind the answer too
-/// (an OnCompleted callback, hosting's log of the finished request). The body is not: its stream reads the worker's memory,
+/// answered. The request line, the headers and the client's address are copied before the app runs, for they are asked for behind the answer
+/// too (an OnCompleted callback, hosting's log of the finished request). The body is not: its stream reads the worker's memory,
 /// and is closed as the answer leaves. Footgun: an app that keeps HttpContext past its request reads the next request's
 /// state. That is an error on Kestrel too, but there the next request is the same connection's, for its contexts are the
 /// connection's; here it may be anyone's.</para>
@@ -32,7 +33,7 @@ namespace HttpAsm.AspNetCore.Kestrel.Internal;
 /// </remarks>
 internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHttpRequestFeature, IHttpResponseFeature,
     IHttpResponseBodyFeature, IHttpRequestBodyDetectionFeature, IHttpBodyControlFeature, IHttpRequestLifetimeFeature,
-    IEndpointFeature, IRouteValuesFeature, IHostContextContainer<TContext>, IThreadPoolWorkItem
+    IHttpConnectionFeature, IEndpointFeature, IRouteValuesFeature, IHostContextContainer<TContext>, IThreadPoolWorkItem
     where TContext : notnull
 {
     /// <summary>The longest target that is remembered for the next request.</summary>
@@ -110,6 +111,14 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     private int _revision;
     /// <summary>The route values, made once and cleared per request.</summary>
     private RouteValueDictionary? _routeValues;
+    /// <summary>The client's end of the request's connection, as the kernel said it.</summary>
+    private HttpAsmAddress _peer;
+    /// <summary>The client's address: <see cref="_peer"/>'s, once the app has asked for it, or what the app put in its place.</summary>
+    private IPAddress? _remoteIpAddress;
+    /// <summary>Whether the app put one there, null among them: <see cref="_peer"/> is not asked then.</summary>
+    private bool _remoteIsSet;
+    /// <summary>The connection's id, once the app has asked for it or set it.</summary>
+    private string? _connectionId;
     /// <summary>The target that <see cref="_lastPath"/> and <see cref="_lastQuery"/> were made of, as it came. A server is asked
     /// for few targets again and again, so the three strings mostly serve the next request as well.</summary>
     private string _lastTarget = "/";
@@ -147,7 +156,7 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
 
     /// <summary>
     /// Points this context at a new exchange, and takes from the worker's memory what may be asked for behind the answer:
-    /// the request line and the headers. Called on the lane's thread, before anything else.
+    /// the request line, the headers and who the client is. Called on the lane's thread, before anything else.
     /// </summary>
     /// <param name="exchange">The exchange the handler was given, or that the ring held.</param>
     /// <param name="lane">The calling thread's lane, which has counted the request in.</param>
@@ -169,6 +178,14 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         // without Content-Length.
         CanHaveBody = (request->Flags & Native.RequestChunked) != 0
             || ((request->Flags & Native.RequestContentLength) != 0 ? request->ContentLength > 0 : length > 0);
+        HttpAsmAddress peer;
+        if (Native.ExchangePeer(exchange, &peer) == 0)
+        {
+            _peer = peer;
+            RemotePort = peer.Port;
+        }
+        LocalIpAddress = _dispatcher.LocalAddress;
+        LocalPort = _dispatcher.LocalPort;
     }
 
     /// <summary>
@@ -415,6 +432,11 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         _onStarting.Clear();
         _onCompleted.Clear();
         _routeValues?.Clear();
+        _peer = default;
+        _remoteIpAddress = LocalIpAddress = null;
+        _remoteIsSet = false;
+        RemotePort = LocalPort = 0;
+        _connectionId = null;
         Endpoint = null;
         _statusCode = 200;
         _reasonPhrase = null;
@@ -728,18 +750,19 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     [
         typeof(IHttpRequestFeature), typeof(IHttpResponseFeature), typeof(IHttpResponseBodyFeature),
         typeof(IHttpRequestBodyDetectionFeature), typeof(IHttpBodyControlFeature), typeof(IHttpRequestLifetimeFeature),
-        typeof(IEndpointFeature), typeof(IRouteValuesFeature), typeof(IHostContextContainer<TContext>),
+        typeof(IHttpConnectionFeature), typeof(IEndpointFeature), typeof(IRouteValuesFeature), typeof(IHostContextContainer<TContext>),
     ];
 
     /// <summary>Whether this object implements the feature <paramref name="key"/>. Asked some ten times a request, so it is
-    /// nine comparisons of a pointer and not a search through a list. Footgun: a feature that joins the class joins this, <see
+    /// ten comparisons of a pointer and not a search through a list. Footgun: a feature that joins the class joins this, <see
     /// cref="Own"/> and <see cref="Get{TFeature}"/>, or the app never finds it.</summary>
     /// <param name="key">A feature's interface type.</param>
-    /// <returns>True for the nine features of this class.</returns>
+    /// <returns>True for the ten features of this class.</returns>
     private static bool IsOwn(Type key) =>
         key == typeof(IHttpRequestFeature) || key == typeof(IHttpResponseFeature) || key == typeof(IHttpResponseBodyFeature)
         || key == typeof(IHttpRequestBodyDetectionFeature) || key == typeof(IHttpBodyControlFeature) || key == typeof(IHttpRequestLifetimeFeature)
-        || key == typeof(IEndpointFeature) || key == typeof(IRouteValuesFeature) || key == typeof(IHostContextContainer<TContext>);
+        || key == typeof(IEndpointFeature) || key == typeof(IRouteValuesFeature) || key == typeof(IHostContextContainer<TContext>)
+        || key == typeof(IHttpConnectionFeature);
 
     /// <summary>The feature <typeparamref name="TFeature"/>, as the indexer finds it.</summary>
     /// <typeparam name="TFeature">The feature's interface.</typeparam>
@@ -753,7 +776,8 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         // up, and the comparison has said what this object is.
         if (typeof(TFeature) == typeof(IHttpRequestFeature) || typeof(TFeature) == typeof(IHttpResponseFeature) || typeof(TFeature) == typeof(IHttpResponseBodyFeature)
             || typeof(TFeature) == typeof(IHttpRequestBodyDetectionFeature) || typeof(TFeature) == typeof(IHttpBodyControlFeature) || typeof(TFeature) == typeof(IHttpRequestLifetimeFeature)
-            || typeof(TFeature) == typeof(IEndpointFeature) || typeof(TFeature) == typeof(IRouteValuesFeature) || typeof(TFeature) == typeof(IHostContextContainer<TContext>))
+            || typeof(TFeature) == typeof(IEndpointFeature) || typeof(TFeature) == typeof(IRouteValuesFeature) || typeof(TFeature) == typeof(IHostContextContainer<TContext>)
+            || typeof(TFeature) == typeof(IHttpConnectionFeature))
         {
             RequestContext<TContext> self = this;
             return Unsafe.As<RequestContext<TContext>, TFeature>(ref self);
@@ -834,6 +858,48 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
 
     /// <summary>Aborting needs the library's resets (P2); until then the app's request runs to its end.</summary>
     public void Abort() { }
+
+    // ---- IHttpConnectionFeature -----------------------------------------------------------------------------
+
+    /// <summary>
+    /// The client's address: the other end of the connection, or what the app put in its place for this request, as UseForwardedHeaders does with
+    /// what a proxy says. The same behind the answer as before it. IPv4 for an IPv4 client: Kestrel gives it mapped to IPv6
+    /// (::ffff:203.0.113.7) where it listens on every address, and a list of addresses that only has those finds nobody here.
+    /// </summary>
+    /// <remarks>
+    /// Until 2026-12-28 there was none, and null is no harmless answer: it is what an app gets of a server without a network, a test's. So
+    /// UseForwardedHeaders does not ask whether such a client is a known proxy, and believed everyone's X-Forwarded-For.
+    /// </remarks>
+    public IPAddress? RemoteIpAddress
+    {
+        get => _remoteIpAddress ?? (_remoteIsSet ? null : _remoteIpAddress = _peer.ToIPAddress());
+        set
+        {
+            _remoteIpAddress = value;
+            _remoteIsSet = true;
+        }
+    }
+
+    /// <summary>The client's port, or what the app put in its place for this request.</summary>
+    public int RemotePort { get; set; }
+
+    /// <summary>The server's address that the client reached, where the server listens on one; null where it listens on all (<see
+    /// cref="Dispatcher.LocalAddress"/>). Kestrel knows it there as well.</summary>
+    public IPAddress? LocalIpAddress { get; set; }
+
+    /// <summary>The server's port: what an app looks at that answers some of its paths on one port alone, its health checks say.</summary>
+    public int LocalPort { get; set; }
+
+    /// <summary>
+    /// What tells this connection from the others: the client's address and port, whatever the app made of <see cref="RemoteIpAddress"/>. The
+    /// same for every request of a connection, and no other's while it is open. Footgun: once it is closed another may get the
+    /// same, which Kestrel's never do: good for a log, not for remembering who somebody is.
+    /// </summary>
+    public string ConnectionId
+    {
+        get => _connectionId ??= _peer.ToIPAddress() is { } address ? new IPEndPoint(address, _peer.Port).ToString() : string.Empty;
+        set => _connectionId = value;
+    }
 
     // ---- IHttpResponseFeature -----------------------------------------------------------------------------
 
