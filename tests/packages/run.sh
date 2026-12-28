@@ -14,7 +14,7 @@
 #            HttpAsm       its README's server in C, and its README's assembly project, which AsmFoundation.Sdk builds
 #            the clients   the READMEs' programs of HttpAsm.Net.Http and HttpAsm.Extensions.Http; and Versions.cs, which asks over HTTP/1.1,
 #                          HTTP/2 and HTTP/3, as each kind of application that .NET publishes, and for the framework of the newest SDK here
-#            the server    the README's application of HttpAsm.AspNetCore.Kestrel
+#            the server    the README's application of HttpAsm.AspNetCore.Kestrel, as each of these kinds too
 #            Alpine        a client and the server in .NET's own images, on musl
 #          "nuget.org" for FOLDER takes the published packages of this version instead: the last look after a release.
 #   all    the three in turn, the default
@@ -130,20 +130,32 @@ application() {
 # built NAME: builds that project, a warning being an error: what a package's own build files say to a user would be one.
 # (NuGet's audit is off: an advisory about somebody else's package is no fault of these.)
 built() { cd "$work/$1" && quietly "$work/$1.build" dotnet build -c Release -v q -warnaserror -p:NuGetAudit=false; }
-# published NAME [ARGUMENT...]: Versions.cs as one kind of application, which dotnet publish makes with these arguments, over the three versions of HTTP.
-published() {
-  local name="$1" got; shift
-  if (cd "$work/versions" && quietly "$work/publish.log" dotnet publish -c Release -v q -p:NuGetAudit=false -o "$work/$name" "$@"); then
-    grep -E "warning" "$work/publish.log" | sed "s#$work/##g" | sort -u | head -8
-    got="$(cd / && "${trusting[@]}" "$work/$name/versions" "$address" 2>&1)"
-    expect "an application of its own, $name: HTTP/1.1, HTTP/2, HTTP/3 ($(du -sh "$work/$name" | cut -f1))" "$got" "$three"
-  else
-    fail "publish an application of its own, $name"
-  fi
+# publish PROJECT NAME [ARGUMENT...]: a project as one kind of application, which dotnet publish makes with these arguments in a folder of that name. It leaves its
+# verdict to ready, for two projects are published side by side.
+publish() {
+  local project="$1" name="$2"; shift 2
+  (cd "$work/$project" && dotnet publish -c Release -v q -p:NuGetAudit=false -o "$work/$name" "$@" > "$work/$name.publish" 2>&1 < /dev/null) && : > "$work/$name.ready"
+}
+# ready NAME: whether it was made; shows what the publishing warned of, or why it failed.
+ready() {
+  [ -e "$work/$1.ready" ] || { tail -n 40 "$work/$1.publish" >&2; fail "publish $1"; return 1; }
+  grep -E "warning" "$work/$1.publish" | sed "s#$work/##g" | sort -u | head -8
+  return 0
+}
+# kinds PROJECT PREFIX: the project as each kind of application, in the folders PREFIX-portable and so on: those that $every names. The last is for the framework of
+# the newest SDK, where that is later than .NET 10: ".NET 10 or later", say the pages, and GitHub's machines have a later one. (It stands in the project
+# then, for the restore that publish does by itself hears of no framework beside it.)
+kinds() {
+  publish "$1" "$2-portable"
+  publish "$1" "$2-for-linux-x64" -r linux-x64 --no-self-contained
+  publish "$1" "$2-one-file" -r linux-x64 --self-contained -p:PublishSingleFile=true
+  publish "$1" "$2-trimmed" -r linux-x64 --self-contained -p:PublishTrimmed=true
+  publish "$1" "$2-ahead-of-time" -r linux-x64 -p:PublishAot=true
+  [ "$newest" = net10.0 ] || { sed -i "s#>net10\.0<#>$newest<#" "$work/$1/$1.csproj"; publish "$1" "$2-$newest"; }
 }
 
 use() {
-  local native package address three name newest trusting
+  local native package address three name newest every kind publishing trusting
   work="$(mktemp -d)"; server=
   trap 'finish; rm -rf "${work:?}"' EXIT
   export NUGET_PACKAGES="$work/nuget"            # (a cache of its own: another build of the same version would be taken in place of these files)
@@ -168,6 +180,17 @@ use() {
   </packageSourceMapping>
 </configuration>
 CONFIG
+  fi
+
+  newest="net$(cd "$work" && dotnet --version | cut -d. -f1).0"
+  every=(portable for-linux-x64 one-file trimmed ahead-of-time); [ "$newest" = net10.0 ] || every+=("$newest")
+
+  # The server's application is published in the background, beside all that follows, and asked at the end.
+  publishing=
+  if application web web HttpAsm.AspNetCore.Kestrel && block "$root/src/HttpAsm.AspNetCore.Kestrel/README.md" csharp 1 > Program.cs && built web; then
+    kinds web server & publishing=$!
+  else
+    fail "HttpAsm.AspNetCore.Kestrel's README"
   fi
 
   # As somebody without .NET takes it: a zip archive.
@@ -230,48 +253,44 @@ CONFIG
 
     # Every version of HTTP, from an application of each kind.
     if application versions console HttpAsm.Net.Http && cp "$here/Versions.cs" Program.cs; then
-      published portable
-      published for-linux-x64 -r linux-x64 --no-self-contained
-      published one-file -r linux-x64 --self-contained -p:PublishSingleFile=true
-      published trimmed -r linux-x64 --self-contained -p:PublishTrimmed=true
-      published ahead-of-time -r linux-x64 -p:PublishAot=true
-      # ".NET 10 or later", say the pages: GitHub's machines have a later one.
-      newest="net$(cd "$work" && dotnet --version | cut -d. -f1).0"
-      [ "$newest" = net10.0 ] || published "$newest" -p:TargetFramework="$newest"
+      kinds versions client
+      for kind in "${every[@]}"; do
+        ready "client-$kind" || continue
+        expect "a client, $kind: HTTP/1.1, HTTP/2, HTTP/3 ($(du -sh "$work/client-$kind" | cut -f1))" "$(cd / && "${trusting[@]}" "$work/client-$kind/versions" "$address" 2>&1)" "$three"
+      done
     else
-      fail "an application of its own"
+      fail "a client of each kind"
     fi
 
-    alpine "the client" mcr.microsoft.com/dotnet/runtime:10.0-alpine "$work/portable" "$three" dotnet /app/versions.dll "$address"
+    alpine "the client" mcr.microsoft.com/dotnet/runtime:10.0-alpine "$work/client-portable" "$three" dotnet /app/versions.dll "$address"
     finish
   else
     fail "the clients: the documentation's HTTP/3 server did not start"
   fi
 
   # The server.
-  name="HttpAsm.AspNetCore.Kestrel's README"
-  if application web web HttpAsm.AspNetCore.Kestrel && block "$root/src/HttpAsm.AspNetCore.Kestrel/README.md" csharp 1 > Program.cs && built web \
-      && quietly "$work/web.publish" dotnet publish -c Release -v q -p:NuGetAudit=false -o "$work/site"; then
-    if serve "$work/web.out" env ASPNETCORE_URLS=http://127.0.0.1:0 "$work/site/web"; then
-      expect "$name: HTTP/1.1" "$(curl -s --http1.1 "http://127.0.0.1:$port/")" "Hello from HttpAsm"
-      expect "$name: HTTP/2" "$(curl -s --http2-prior-knowledge "http://127.0.0.1:$port/")" "Hello from HttpAsm"
-      expect "$name: is what serves" "$(curl -sI "http://127.0.0.1:$port/" | tr -d '\r' | sed -n 's/^server: //Ip')" "HttpAsm"
+  [ -n "$publishing" ] || return
+  wait "$publishing"
+  for kind in "${every[@]}"; do
+    ready "server-$kind" || continue
+    if serve "$work/server-$kind.out" env ASPNETCORE_URLS=http://127.0.0.1:0 "$work/server-$kind/web"; then
+      expect "HttpAsm.AspNetCore.Kestrel's README, $kind: HTTP/1.1, HTTP/2, and who serves ($(du -sh "$work/server-$kind" | cut -f1))" \
+        "$(curl -s --http1.1 "http://127.0.0.1:$port/"), $(curl -s --http2-prior-knowledge "http://127.0.0.1:$port/"), $(curl -sI "http://127.0.0.1:$port/" | tr -d '\r' | sed -n 's/^server: //Ip')" \
+        "Hello from HttpAsm, Hello from HttpAsm, HttpAsm"
       finish
     else
-      fail "$name: did not start"
+      fail "HttpAsm.AspNetCore.Kestrel's README, $kind: did not start"
     fi
-    if docker_here mcr.microsoft.com/dotnet/aspnet:10.0-alpine; then
-      if serve "$work/web-alpine.out" on_alpine mcr.microsoft.com/dotnet/aspnet:10.0-alpine "$work/site" -e ASPNETCORE_URLS=http://127.0.0.1:0 -- dotnet /app/web.dll; then
-        expect "on Alpine, the server: HTTP/2" "$(curl -s --http2-prior-knowledge "http://127.0.0.1:$port/")" "Hello from HttpAsm"
-        finish
-      else
-        fail "on Alpine, the server"
-      fi
+  done
+  if docker_here mcr.microsoft.com/dotnet/aspnet:10.0-alpine; then
+    if serve "$work/server-alpine.out" on_alpine mcr.microsoft.com/dotnet/aspnet:10.0-alpine "$work/server-portable" -e ASPNETCORE_URLS=http://127.0.0.1:0 -- dotnet /app/web.dll; then
+      expect "on Alpine, the server: HTTP/2" "$(curl -s --http2-prior-knowledge "http://127.0.0.1:$port/")" "Hello from HttpAsm"
+      finish
     else
-      no_docker "the server"
+      fail "on Alpine, the server"
     fi
   else
-    fail "$name"
+    no_docker "the server"
   fi
 }
 

@@ -129,8 +129,8 @@
 #      UndefinedBehaviorSanitizer, steered by the assembly's own branch edges. A finding fails
 #      the run and is printed in base64, so the log alone reproduces it.
 #   7. tests/packages/run.sh: the four NuGet packages, made, looked into, and used by programs that have nothing
-#      else of HttpAsm: the examples in C and in NASM, each package's page, a client published in each
-#      of .NET's ways, a client and a server on Alpine. The files are kept, and a release pushes them.
+#      else of HttpAsm: the examples in C and in NASM, each package's page, a client and a server published
+#      in each of .NET's ways, both on Alpine. The files are kept, and a release pushes them.
 # Benchmarks do not run here: they are local only (benchmarks/bench.sh, the owner's choice of
 # 2026-11-26), where a change is measured against the commit before it.
 #
@@ -657,7 +657,7 @@ jobs:
           bash tests/packages/run.sh pack
           bash tests/packages/run.sh check
 
-      - name: Use them - the examples in C and in NASM, each package's page, a client published in each of .NET's ways, a client and a server on Alpine
+      - name: Use them - the examples in C and in NASM, each package's page, a client and a server published in each of .NET's ways, both on Alpine
         env:
           HTTPASM_REQUIRE_DOCKER: "1"
         run: bash tests/packages/run.sh use
