@@ -1007,6 +1007,71 @@ public sealed unsafe class QuicConnRulesTests
     }
 
     /// <summary>
+    /// (2026-12-28) Streams that a client opened early and its server refused give their places back: any slot of the client's table serves any
+    /// stream, and the table has as many as both sides' limits together. So all of these are opened at once after the refusal - three of the
+    /// client's own, as many as it had opened early, and two of each kind of the server's -, and each carries its octets.
+    /// </summary>
+    [Fact]
+    public void HasEveryStreamSlotAgainAfterRefusedEarlyData()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        QuicParams few = QuicSide.DefaultParams();
+        few.InitialMaxStreamsBidi = 2;
+        few.InitialMaxStreamsUni = 2;
+        using var server = new QuicSide(world, true, maxEarlyData: 16384);
+        using var client = new QuicSide(world, false, parameters: few, configure: c => c->Streams = 3);
+        byte[] session;
+        ulong later;
+        using (var first = new QuicLink(client, server))
+        {
+            first.Run();
+            session = first.Client.Sessions[0];
+            world.Tickets.Server.Now += 1000;
+            world.Tickets.Client.Now += 1000;
+            later = first.Now + 1_000_000;
+        }
+
+        QuicParams changed = QuicSide.DefaultParams();
+        changed.InitialMaxData -= 1;
+        using var other = new QuicSide(world, true, maxEarlyData: 16384, parameters: changed);
+        using var link = new QuicLink(client, other, now: later, session: session, early: true);
+        for (int i = 0; i < 3; i++)
+        {
+            Assert.Equal(i * 4, link.Client.OpenStream());
+            Assert.Equal(0, link.Client.Write((ulong)i * 4, "early"u8.ToArray()));
+        }
+
+        link.Run();
+        Assert.Equal(QuicApi.EfResumed | QuicApi.EfRejected, Assert.Single(link.Client.Events, e => e.Kind == QuicApi.EventConnected).Flags);
+        List<(QuicEndpoint From, QuicEndpoint To, long Stream)> opened = [];
+        for (int i = 0; i < 3; i++)
+        {
+            opened.Add((link.Client, link.Server!, link.Client.OpenStream()));
+        }
+
+        Assert.Equal(-1, link.Client.OpenStream());                     // (its own are spent: config.streams)
+        for (int i = 0; i < 2; i++)
+        {
+            opened.Add((link.Server!, link.Client, link.Server!.OpenStream()));
+            opened.Add((link.Server!, link.Client, link.Server.OpenStream(unidirectional: true)));
+        }
+
+        foreach ((QuicEndpoint from, _, long stream) in opened)
+        {
+            Assert.True(stream >= 0, $"{stream}: {link.Describe()}");
+            Assert.Equal(0, from.Write((ulong)stream, System.Text.Encoding.ASCII.GetBytes($"stream {stream}")));
+        }
+
+        link.Run();
+        Assert.True(link.Client.State == QuicApi.StateConnected, link.Describe());
+        foreach ((_, QuicEndpoint to, long stream) in opened)
+        {
+            Assert.Equal($"stream {stream}", System.Text.Encoding.ASCII.GetString(to.Delivered((ulong)stream).Data));
+        }
+    }
+
+    /// <summary>
     /// A session from one connection resumes the next (RFC 9001 4.5, httpasm_quic_session_save): RESUMED, and with 0-RTT
     /// offered and allowed, EARLY; a version 1 session is not offered on a version 2 connection (RFC9369-5-1: the client
     /// starts a full handshake instead).

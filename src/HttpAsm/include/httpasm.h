@@ -8651,7 +8651,9 @@ int httpasm_quic_update_keys(httpasm_quic_connection *c, uint64_t now);
  * when not connected (closing, closed, or the handshake not complete). */
 int httpasm_quic_ping(httpasm_quic_connection *c);
 
-/* Wipes the connection's secrets (its keys, TLS's, the memory's) and leaves it closed. */
+/* Wipes the connection's secrets - its keys, TLS's - and what its memory kept of anybody's data (stream data that came out of order,
+ * datagrams, the handshake's octets, a token, the close's reason), and leaves it closed. Of its memory only what was written: numbers and
+ * pointers stay - when packets went, how far a stream was -, so whoever gives the memory to somebody who must not learn those zeroes it. */
 void httpasm_quic_wipe(httpasm_quic_connection *c);
 
 /* ------------------------------------------------------------------------------------------
@@ -8778,7 +8780,10 @@ typedef struct httpasm_server_options {
      * create refuses them (-EINVAL), as it refuses a flag it does not know. */
     const httpasm_quic_config *quic;
     uint32_t quic_connections;  /* (6b) QUIC connections a worker holds at once at most (0: 1024):
-                                   each takes quic->memory and about 9 KiB; a client past it is
+                                   each takes about 9 KiB and two thirds of quic->memory, of which
+                                   an idle one has written a quarter. The other third is the
+                                   worker's, lent to a connection for its handshake (for as long as
+                                   it lives where its client gave a certificate). A client past it is
                                    refused (CONNECTION_REFUSED), and what else comes of its hello
                                    within half a second with it, room or not */
     uint32_t quic_retry_above;  /* (6b) handshakes in progress on a worker past which a new

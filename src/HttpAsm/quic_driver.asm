@@ -848,6 +848,14 @@ ha_qd_start:
     test    eax, eax
     mov     eax, -EINVAL
     jnz     .out
+    ; What each connection's memory is, and its handshake's (qd_new).
+    lea     rdi, [r12 + quicw.config]
+    xor     esi, esi
+    xor     edx, edx
+    call    ha_quic_layout
+    mov     [r12 + quicw.own_octets], rdx
+    sub     rax, rdx
+    mov     [r12 + quicw.handshake_octets], rax
     ; The table key: 16 random octets (a client's chosen IDs must not pick their slots).
     mov     rdi, [r13 + httpasm_quic_config.random_context]
     lea     rsi, [r12 + quicw.table_key]
@@ -1320,20 +1328,28 @@ qd_take_strays:
     ret
 
 ; -----------------------------------------------------------------------------
-; qd_new: a connection's memory - the driver's header, then (64-aligned) the core's connection, then the configuration's
-; .memory octets - the header cleared, out of the heap and every list.
+; qd_new: a connection's memory - the driver's header, then (64-aligned) the core's connection, then the part of the
+; configuration's .memory octets that it needs while it lives - the header cleared, out of the heap and every list; and a buffer of the
+; worker's for the rest, which its handshake needs (.lent): a round trip later the next connection has it, its pages already there.
 ;   In: rbx = the worker, r12 = its quicw. Out: rax = the qconn, or 0 (no memory). Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 align 16
 qd_new:
-    sub     rsp, 24                         ; posix_memalign's answer; rsp aligned
+    sub     rsp, 24                         ; posix_memalign's answer, the buffer, its octets; rsp aligned
+    mov     rdi, rbx
+    mov     rsi, [r12 + quicw.handshake_octets]
+    call    ha_buffer_take
+    test    rax, rax
+    jz      .no_memory
+    mov     [rsp + 8], rax
+    mov     [rsp + 16], rdx
     lea     rdi, [rsp]
     mov     esi, 64
-    mov     rdx, [r12 + quicw.config + httpasm_quic_config.memory]
+    mov     rdx, [r12 + quicw.own_octets]
     add     rdx, QCONN_SIZE + HTTPASM_QUIC_CONNECTION_SIZE
     call    posix_memalign wrt ..plt
     test    eax, eax
-    jnz     .no_memory
+    jnz     .no_connection
     mov     rdi, [rsp]
     xor     eax, eax
     mov     ecx, QCONN_SIZE
@@ -1344,12 +1360,35 @@ qd_new:
     mov     [rax + qconn.quic], rcx
     mov     dword [rax + qconn.heap_index], HA_HEAP_NONE
     mov     qword [rax + qconn.deadline], -1
+    mov     rcx, [rsp + 8]
+    mov     [rax + qconn.lent], rcx
+    mov     rcx, [rsp + 16]
+    mov     [rax + qconn.lent_octets], rcx
     add     rsp, 24
     ret
+.no_connection:
+    mov     rdi, rbx
+    mov     rsi, [rsp + 8]
+    mov     rdx, [rsp + 16]
+    call    ha_buffer_give
 .no_memory:
     xor     eax, eax
     add     rsp, 24
     ret
+
+; -----------------------------------------------------------------------------
+; qd_lent_back: the memory that a connection's handshake had, back to the worker (buffers.asm: kept for the next, its pages the kernel's again
+;   once nobody asked for them for a while).
+;   In: rbx = the worker, r13 = the connection, .lent not 0 and nothing of the core's in it any more: ha_quic_handshake_over gave it back, the
+;   connection was wiped, or it never started. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+qd_lent_back:
+    mov     rdi, rbx
+    mov     rsi, [r13 + qconn.lent]
+    mov     rdx, [r13 + qconn.lent_octets]
+    mov     qword [r13 + qconn.lent], 0
+    jmp     ha_buffer_give                  ; (a tail call)
 
 ; -----------------------------------------------------------------------------
 ; qd_start_connection: a client's first Initial (of a version the configuration accepts). (M4 step 12a) Refused while the
@@ -1445,11 +1484,12 @@ qd_start_connection:
     mov     [rsp + 16], rax
     mov     rdi, [r13 + qconn.quic]
     lea     rsi, [r12 + quicw.config]
-    lea     rdx, [rdi + HTTPASM_QUIC_CONNECTION_SIZE]   ; the memory, right after the connection
-    mov     rcx, [r12 + quicw.config + httpasm_quic_config.memory]
+    lea     rdx, [rdi + HTTPASM_QUIC_CONNECTION_SIZE]   ; its own memory, right after the connection
+    mov     rcx, [r12 + quicw.own_octets]
     mov     r8, [rsp + 32 + SC_DATA]
     mov     r9d, [rsp + 32 + SC_SIZE]
-    call    httpasm_quic_accept
+    mov     r10, [r13 + qconn.lent]         ; and its handshake's
+    call    ha_quic_accept_lent
     add     rsp, 32
     cmp     eax, -1
     je      .not_started
@@ -1526,6 +1566,7 @@ qd_start_connection:
     ; -1: no connection started (httpasm.h) - the core refused before writing a secret, or scrubbed what it wrote
     ; (quic_conn.asm's .refused) - so there is nothing to wipe: httpasm_quic_wipe here would read the never-initialized
     ; connection's pointers (qd_new clears only the driver's header), as the QUIC fuzzer found in its first minutes.
+    call    qd_lent_back
     mov     rdi, r13
     call    free wrt ..plt
     jmp     .out
@@ -1615,7 +1656,8 @@ ha_qd_pend:
 
 ; -----------------------------------------------------------------------------
 ; qd_receive: a datagram for a connection: httpasm_quic_receive, its events, then the events that waited for room
-; (httpasm_quic_deadline 0: httpasm_quic_expire gives them), and the connection joins the send list.
+; (httpasm_quic_deadline 0: httpasm_quic_expire gives them), and the connection joins the send list. Where that datagram ended the handshake, its
+; memory goes back to the worker, once the events were acted on: one may point into it.
 ;   In: rbx = the worker, r12 = its quicw, r13 = the connection, rdi = the datagram, esi = its octets, rdx = its path,
 ;   ecx = its ECN mark. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -1651,9 +1693,19 @@ qd_receive:
 .ended:
     or      dword [r13 + qconn.flags], QF_ENDED
 .pend:
+    cmp     qword [r13 + qconn.lent], 0
+    jne     .handshake
+.settled:
     call    qd_pend
     pop     r14
     ret
+.handshake:
+    mov     rdi, [r13 + qconn.quic]
+    call    ha_quic_handshake_over
+    test    rax, rax
+    jz      .settled                        ; (not over; or with a certificate of the client's in it, which stays readable)
+    call    qd_lent_back
+    jmp     .settled
 
 ; -----------------------------------------------------------------------------
 ; qd_expire: httpasm_quic_expire for a connection and its events.
@@ -1963,6 +2015,10 @@ qd_end:
     dec     dword [r12 + quicw.conns]
     mov     rdi, [r13 + qconn.quic]
     call    httpasm_quic_wipe
+    cmp     qword [r13 + qconn.lent], 0
+    je      .returned
+    call    qd_lent_back                    ; its handshake was not over
+.returned:
     cmp     dword [r13 + qconn.deferred], 0
     je      .free
     or      dword [r13 + qconn.flags], QF_ZOMBIE

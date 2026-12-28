@@ -1246,6 +1246,8 @@ struc quicw
                                 ; the send pass flushes when this or tx_count is not 0 (an AF_XDP send adds no message)
     .refused_next:      resd 1  ; (M5's client, C5) refusals so far: the next one's slot, modulo QD_REFUSED
     .refused_until:     resq 1  ; (C5) us until when the last of them is remembered; past, or 0 before the first: nobody to look for
+    .own_octets:        resq 1  ; what a connection's memory is made of (ha_quic_layout, as .config is this start): the part it has while it
+    .handshake_octets:  resq 1  ; lives, and its handshake's, lent from the worker's buffers (qd_new)
     .refused:           resb QD_REFUSED * qrefused_size ; (C5) the last of them
     .events:            resb QD_EVENTS * httpasm_quic_event_size
 endstruc
@@ -1274,7 +1276,8 @@ QCONN_IDS           equ HTTPASM_QUIC_IDS_MAX + 1    ; our IDs in the table at on
 QCONN_ID            equ 24      ; one remembered ID: its length (1), 3 spare, the octets (20)
 
 ; A QUIC connection the driver holds: this header, then (64-aligned) the core's connection, then
-; its memory (the configuration's .memory octets). One allocation, freed when the core says CLOSED
+; its memory: the part of the configuration's .memory octets that it needs for as long as it lives (quicw.own_octets; the rest is lent to
+; its handshake: .lent). One allocation, freed when the core says CLOSED
 ; and no answer from another thread is still owed (a zombie until then).
 struc qconn
     .worker:            resq 1
@@ -1292,6 +1295,8 @@ struc qconn
     .app_kind:          resd 1  ; (M4 step 7c) QA_*: which application .app is - the driver's hooks call its
                                 ; functions by it (hq.asm's or h3.asm's); 0 before one opened
     .odcid:             resb 24
+    .lent:              resq 1  ; the memory for its handshake, a buffer of the worker's (buffers.asm); 0 once it went back (qd_lent_back)
+    .lent_octets:       resq 1  ; that buffer's octets, as ha_buffer_take said them
     .ids:               resb QCONN_IDS * QCONN_ID
 endstruc
 QCONN_SIZE          equ (qconn_size + 63) / 64 * 64     ; the core's connection follows, 64-aligned
@@ -1589,6 +1594,9 @@ extern ha_hpack_packed      ; (the core's: rdi = table) -> eax: its packed copy'
 extern ha_hpack_pack        ; (the core's: rdi = table, rsi = place) -> rax = the copy's end
 extern ha_hpack_unpack      ; (the core's: rdi = memory, rsi = copy) -> rax = the copy's end
 extern ha_tls_settle        ; (the core's: rdi = engine, rsi = room, rdx = its octets) -> eax 0: its memory is not needed any more; -1: it is
+extern ha_quic_layout       ; (the core's: rdi = configuration, rsi = 0, rdx = 0: measured) -> rax = a connection's octets, rdx of them its own part's
+extern ha_quic_accept_lent  ; (the core's: httpasm_quic_accept, rdx = the memory of the connection's own part, r10 = of its handshake's)
+extern ha_quic_handshake_over   ; (the core's: rdi = connection) -> rax = its handshake's memory, wiped, once it needs it no more; 0: it does
 extern ha_h2_detect         ; (rdi = conn) -> eax 1 HTTP/2's preface, 0 HTTP/1.1, -1 too few octets to tell,
                             ;   2 an HTTP/2 preface broken after its first line (close silently)
 extern ha_h2_start          ; (rdi = conn) -> eax 0 or -ENOMEM: the connection speaks HTTP/2 from now on

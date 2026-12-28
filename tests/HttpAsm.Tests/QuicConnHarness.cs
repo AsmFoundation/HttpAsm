@@ -499,6 +499,10 @@ internal sealed unsafe class QuicEndpoint : IDisposable
     /// <summary>The memory's octets given to the start call.</summary>
     public nuint MemorySize { get; }
 
+    /// <summary>The memory given to the start call, for a test that looks for what is left in it. Footgun: it is the endpoint's own and not a
+    /// copy, so it changes with every call, and is gone once the endpoint is disposed.</summary>
+    public ReadOnlySpan<byte> Memory => new(memory, (int)MemorySize);
+
     /// <summary>Starts a client connection (httpasm_quic_connect).</summary>
     /// <param name="side">A client's configuration.</param>
     /// <param name="now">Now, microseconds.</param>

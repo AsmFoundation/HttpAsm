@@ -1746,13 +1746,13 @@ ha_quic_flow_heads:
     push    r13
     sub     rsp, 8                          ; (two pushes and 8: aligned for the calls)
     mov     r12, [rbx + ha_quic_conn.streams]
-    mov     r13d, [rbx + ha_quic_conn.slot_count]
+    mov     r13d, [rbx + ha_quic_conn.slots_used]
 .stream:
     test    r13d, r13d
     jz      .done
     mov     rax, [r12 + ha_quic_stream.send_next]
     cmp     rax, [r12 + ha_quic_stream.send_acked]
-    jbe     .next                           ; nothing sent past the prefix (a never-used slot's are both 0)
+    jbe     .next                           ; nothing sent past the prefix
     ; A slot in use: the index finds it under its ID. A freed slot keeps its counters - ha_quic_stream_free
     ; zeroes its state alone - and one our reset ended may have had octets unacknowledged: taken here, its
     ; state 0 passing every test of ha_quic_stream_lost, it would go into a send list as no stream (the first
@@ -1827,9 +1827,10 @@ ha_quic_peer_limits:
 .uni_kept:
     mov     rax, [r13 + httpasm_quic_params.max_datagram_frame_size]
     mov     [rbx + ha_quic_conn.datagram_max], rax
-    ; Every live stream with a sending part: its limit up to its kind's new initial one.
+    ; Every live stream with a sending part: its limit up to its kind's new initial one. (A slot whose stream ended
+    ; says neither ours nor anything: its state is 0.)
     mov     r12, [rbx + ha_quic_conn.streams]
-    mov     ecx, [rbx + ha_quic_conn.slot_count]
+    mov     ecx, [rbx + ha_quic_conn.slots_used]
 .stream:
     test    ecx, ecx
     jz      .done
@@ -1913,7 +1914,7 @@ ha_quic_blocked_again:
     and     dword [rbx + ha_quic_conn.flags], ~QF_BLOCKED_TOLD
     xor     r14d, r14d                      ; 1 once any stream has octets waiting
     mov     r12, [rbx + ha_quic_conn.streams]
-    mov     r15d, [rbx + ha_quic_conn.slot_count]
+    mov     r15d, [rbx + ha_quic_conn.slots_used]
 .slot:
     test    r15d, r15d
     jz      .connection
@@ -2042,9 +2043,6 @@ ha_quic_early_rejected:
     xor     eax, eax
     mov     [rbx + ha_quic_conn.sframe_head], eax
     mov     [rbx + ha_quic_conn.sframe_count], eax
-    mov     [rbx + ha_quic_conn.free_slots], eax
-    mov     [rbx + ha_quic_conn.free_slots + 4], eax
-    mov     [rbx + ha_quic_conn.free_slots + 8], eax
     mov     [rbx + ha_quic_conn.news_head], eax
     mov     [rbx + ha_quic_conn.news_tail], eax
     mov     [rbx + ha_quic_conn.control_head], eax

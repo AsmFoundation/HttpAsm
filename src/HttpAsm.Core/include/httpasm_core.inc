@@ -18,6 +18,12 @@
 %define HTTPASM_CORE_INC
 
 ; -----------------------------------------------------------------------------
+; The octets that a server's TLS engine still needs once a QUIC handshake is over (ha_tls_settle): a QUIC connection has them
+; behind its own keys (quic/conn.inc), and tls/engine.inc, whose spans they are, holds this number to its parts.
+; -----------------------------------------------------------------------------
+HA_TLS_SETTLED_QUIC equ 608
+
+; -----------------------------------------------------------------------------
 ; Character classes: bits of the 256-byte table ha_char_class (semantics/tables.asm), one byte
 ; per octet value. A byte is in a class when its bit is set.
 ; -----------------------------------------------------------------------------

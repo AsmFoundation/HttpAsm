@@ -5,11 +5,14 @@
 ; is quic/quic_flow.asm.
 ;
 ; The table: every stream the connection knows has a slot (ha_quic_stream, 512 octets since M4 step
-; 5a's recovery window: conn.inc) in the caller's memory - the peer's bidirectional streams (as
-; many as our initial_max_streams_bidi), its unidirectional ones (initial_max_streams_uni) and ours
-; (config.streams) - found by ID through an
+; 5a's recovery window: conn.inc) in the caller's memory - as many slots as the peer may have bidirectional streams
+; (our initial_max_streams_bidi) and unidirectional ones (initial_max_streams_uni) and we of ours
+; (config.streams), any slot for any of them - found by ID through an
 ; open-addressed index (dwords of slot + 1, at least twice the slots, linear probing, deletion by
-; backward shift so no tombstone ever slows a lookup). A peer's stream named for the first time
+; backward shift so no tombstone ever slows a lookup). A slot is written when it gets its first stream, and the last one
+; given back is the next one taken: so a connection touches as many as it ever had streams open at once. (Until 2026-12-27
+; each kind had slots of its own in a list made at the start: 119 slots with the usual limits, 64 KiB written before the
+; first octet of a connection that needs seven of them.) A peer's stream named for the first time
 ; opens every lower one of its type with it (RFC 9000 3.2-6), each into a slot of its own: so an ID
 ; below what the peer opened that the index no longer holds is a stream that ended, and its frames
 ; are retransmissions, ignored. Nothing grows: what we advertise (MAX_STREAMS) is exactly what the
@@ -216,9 +219,8 @@ ha_quic_hash_remove:
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_streams_setup - a connection's stream state from its configuration (ha_quic_setup, after
-; the carve): every slot free in its pool (the peer's bidi, its uni, ours: lower slots first), each
-; with its segment ring; the index empty; the pool's chunks free; the limits we advertise (our
-; parameters' initial_max_streams_* and initial_max_data); the datagrams' urgency. (Run again when a server
+; the carve): no slot used yet, and none of them touched; the index empty; the pool's chunks free; the limits we
+; advertise (our parameters' initial_max_streams_* and initial_max_data); the datagrams' urgency. (Run again when a server
 ; refuses 0-RTT: its word comes before the first packet a client could open with stream data in it, so
 ; the pool is where it was, in the connection's own memory, and empty.)
 ;   In: rbx the connection (carved). Clobbers the caller-saved registers.
@@ -242,50 +244,14 @@ ha_quic_streams_setup:
     mov     [rbx + ha_quic_conn.segment_slots], eax
     mov     eax, [r12 + httpasm_quic_config.streams]
     mov     [rbx + ha_quic_conn.local_free], eax    ; (C4a) ours, every one free
-    ; The slots, last first so that each pool's free list hands out its lowest slot first: slot i's
-    ; pool by where i falls (the peer's bidi below peer_slots[0], its uni below both, ours after).
-    mov     ecx, [rbx + ha_quic_conn.slot_count]
-    mov     r8, [rbx + ha_quic_conn.streams]
-    mov     r9d, [rbx + ha_quic_conn.segment_slots]
-    shl     r9, 4                           ; a stream's segment ring: 16 octets a segment
-    mov     r10, rcx
-    shl     r10, HQ_STREAM_SHIFT
-    add     r10, r8                         ; the rings follow the slots (ha_quic_layout)
-    mov     rax, r9
-    imul    rax, rcx
-    add     r10, rax                        ; past the last ring
-.slot:
-    dec     ecx
-    js      .slots_done
-    sub     r10, r9
-    mov     edx, ecx
-    shl     rdx, HQ_STREAM_SHIFT
-    lea     rdi, [r8 + rdx]
-    mov     qword [rdi + ha_quic_stream.id], -1
-    mov     dword [rdi + ha_quic_stream.state], 0
-    mov     [rdi + ha_quic_stream.segments], r10
-    mov     eax, SP_LOCAL
-    mov     rdx, [rbx + ha_quic_conn.peer_slots]
-    add     rdx, [rbx + ha_quic_conn.peer_slots + 8]
-    cmp     rcx, rdx
-    jae     .pooled
-    mov     eax, SP_UNI
-    cmp     rcx, [rbx + ha_quic_conn.peer_slots]
-    jae     .pooled
-    mov     eax, SP_BIDI
-.pooled:
-    mov     edx, [rbx + ha_quic_conn.free_slots + rax * 4]
-    mov     [rdi + ha_quic_stream.next_news], edx
-    lea     edx, [rcx + 1]
-    mov     [rbx + ha_quic_conn.free_slots + rax * 4], edx
-    jmp     .slot
-.slots_done:
-    ; The index, empty.
+    ; The index, empty: whatever the slots hold, nothing names one.
     mov     rdi, [rbx + ha_quic_conn.stream_hash]
     mov     ecx, [rbx + ha_quic_conn.hash_mask]
     inc     ecx
     xor     eax, eax
     rep     stosd
+    mov     [rbx + ha_quic_conn.free_slot], eax
+    mov     [rbx + ha_quic_conn.slots_used], eax
     mov     [rbx + ha_quic_conn.spent_chunks], eax
     pop     r12
     ; (falls through: the pool)
@@ -293,7 +259,7 @@ ha_quic_streams_setup:
 ; -----------------------------------------------------------------------------
 ; ha_quic_pool_home - the reassembly pool in the connection's own memory, every block free: where it starts, and
 ; where it comes back to from memory of config.room's (ha_quic_pool_settle).
-;   In: rbx the connection, .pool_taken 0. Clobbers rax, rcx, rdx, rdi, r8.
+;   In: rbx the connection, .pool_taken 0. Clobbers rax, rcx, rdi, r8.
 ; -----------------------------------------------------------------------------
 ha_quic_pool_home:
     mov     rdi, [rbx + ha_quic_conn.pool_own]
@@ -302,9 +268,10 @@ ha_quic_pool_home:
     mov     ecx, [r8 + httpasm_quic_config.reassembly]
     add     rdi, rcx                        ; the blocks' records, right behind them (ha_quic_layout)
     mov     [rbx + ha_quic_conn.chunks], rdi
-    mov     edx, ecx
-    shr     edx, HQ_BLOCK_SHIFT - HQ_CHUNK_SHIFT
-    add     rdi, rdx                        ; and their free map
+    mov     edi, [rbx + ha_quic_conn.hash_mask]     ; and their free map behind the ID index, 16-aligned: every connection writes
+    lea     rdi, [rdi * 4 + 4 + 15]                 ; both, few a block
+    and     rdi, -16
+    add     rdi, [rbx + ha_quic_conn.stream_hash]
     mov     [rbx + ha_quic_conn.chunk_map], rdi
     shr     ecx, HQ_BLOCK_SHIFT             ; the blocks (config_init rounded the pool to them)
     mov     [rbx + ha_quic_conn.pool_blocks], ecx
@@ -501,6 +468,15 @@ ha_quic_chunk_take:
     mov     eax, ecx
     shl     eax, 6
     add     eax, edx                        ; (CF: bsf found one, btr's CF the bit's old 1 - set:
+    ; How many blocks of its own pool ever held octets, for the wipe. (In memory of config.room's the chunks' numbers go on past
+    ; the own pool's: it is left when every block of it is taken, so all of them were counted by then.)
+    cmp     qword [rbx + ha_quic_conn.pool_grown], 0
+    jne     .taken
+    cmp     eax, [rbx + ha_quic_conn.pool_used]
+    jb      .taken
+    lea     edx, [rax + 1]
+    mov     [rbx + ha_quic_conn.pool_used], edx
+.taken:
     clc                                     ; cleared here, the answer's convention)
     ret
 .none:
@@ -531,12 +507,14 @@ ha_quic_chunk_put:
     ret
 
 ; -----------------------------------------------------------------------------
-; ha_quic_stream_new - a stream with ID rsi in a free slot of pool edx: its parts as its kind has
+; ha_quic_stream_new - a stream with ID rsi, of kind edx, in the slot given back last, or in the first one never
+; used: its parts as its kind has
 ; them (ours unidirectional: no receiving part; the peer's unidirectional: no sending part), the
 ; receive window ours for its kind, the send limit the peer's for its kind (.stream_limits), the
 ; default urgency, indexed.
-;   In: rbx the connection, rsi the ID, edx the pool (SP_*). Out: rax the stream, or 0 when the pool
-;   has no free slot. Clobbers the caller-saved registers.
+;   In: rbx the connection, rsi the ID, edx the kind (SP_*). Out: rax the stream, or 0 when no slot is free (never:
+;   each kind's streams stay within its count, and the slots are all of these together). Clobbers the caller-saved
+;   registers.
 ; -----------------------------------------------------------------------------
 align 16
 ha_quic_stream_new:
@@ -545,19 +523,35 @@ ha_quic_stream_new:
     push    r14
     mov     r13, rsi
     mov     r14d, edx
-    mov     eax, [rbx + ha_quic_conn.free_slots + rdx * 4]
-    test    eax, eax
-    jz      .none
-    dec     eax
+    mov     r12, [rbx + ha_quic_conn.streams]
+    mov     eax, [rbx + ha_quic_conn.free_slot]
+    dec     eax                             ; (the list has slot + 1, 0 at its end)
+    js      .unused
     mov     ecx, eax
     shl     rcx, HQ_STREAM_SHIFT
-    mov     r12, [rbx + ha_quic_conn.streams]
     add     r12, rcx
     mov     ecx, [r12 + ha_quic_stream.next_news]
-    mov     [rbx + ha_quic_conn.free_slots + rdx * 4], ecx
+    mov     [rbx + ha_quic_conn.free_slot], ecx
+    jmp     .slot
+.unused:
+    ; Every slot that ever had a stream has one: the first of the others, whose octets are the caller's until now.
+    mov     eax, [rbx + ha_quic_conn.slots_used]
+    cmp     eax, [rbx + ha_quic_conn.slot_count]
+    jae     .none
+    inc     dword [rbx + ha_quic_conn.slots_used]
+    mov     ecx, eax
+    shl     rcx, HQ_STREAM_SHIFT
+    add     r12, rcx
+.slot:
     push    rax                             ; the slot
-    ; Zeroed whole but for its segment ring, which belongs to the slot.
-    mov     r8, [r12 + ha_quic_stream.segments]
+    ; Its segment ring: they follow the slots, one for each, 16 octets a segment (ha_quic_layout).
+    mov     r8d, [rbx + ha_quic_conn.segment_slots]
+    shl     r8, 4
+    imul    r8, rax
+    mov     ecx, [rbx + ha_quic_conn.slot_count]
+    shl     rcx, HQ_STREAM_SHIFT
+    add     r8, rcx
+    add     r8, [rbx + ha_quic_conn.streams]
     mov     rdi, r12
     xor     eax, eax
     mov     ecx, ha_quic_stream_size / 8
@@ -837,7 +831,7 @@ ha_quic_settle:
 .end:
 
 ; -----------------------------------------------------------------------------
-; ha_quic_stream_free - the stream's slot back to its pool: out of the index, its held chunks freed,
+; ha_quic_stream_free - the stream's slot free, the first one to be taken again: out of the index, its held chunks freed,
 ; and - a peer's stream - counted retired, which may make MAX_STREAMS due.
 ;   In: rbx the connection, r12 the stream. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -853,16 +847,16 @@ ha_quic_stream_free:
     mov     eax, [r12 + ha_quic_stream.state]
     mov     edx, SP_LOCAL
     test    eax, SS_LOCAL
-    jnz     .pooled
+    jnz     .kind
     mov     edx, SP_UNI
     test    eax, SS_UNI
-    jnz     .pooled
+    jnz     .kind
     mov     edx, SP_BIDI
-.pooled:
-    mov     ecx, [rbx + ha_quic_conn.free_slots + rdx * 4]
+.kind:
+    mov     ecx, [rbx + ha_quic_conn.free_slot]
     mov     [r12 + ha_quic_stream.next_news], ecx
     lea     ecx, [rsi + 1]
-    mov     [rbx + ha_quic_conn.free_slots + rdx * 4], ecx
+    mov     [rbx + ha_quic_conn.free_slot], ecx
     mov     dword [r12 + ha_quic_stream.state], 0
     cmp     edx, SP_LOCAL
     je      .local
@@ -2107,7 +2101,7 @@ httpasm_quic_stream_open:
     mov     rax, [rbx + ha_quic_conn.local_opened + r13 * 8]
     cmp     rax, [rbx + ha_quic_conn.local_limit + r13 * 8]
     jae     .blocked
-    cmp     dword [rbx + ha_quic_conn.free_slots + SP_LOCAL * 4], 0
+    cmp     dword [rbx + ha_quic_conn.local_free], 0
     je      .refused
     ; Its ID: the sequence, the kind, our role (RFC 9000 2.1).
     shl     rax, 2
