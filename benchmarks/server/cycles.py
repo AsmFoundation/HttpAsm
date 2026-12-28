@@ -7,7 +7,8 @@ A scenario is PROTOCOL-OCTETS[-tls]: GET /bytes/OCTETS over
   h1    HTTP/1.1, 64 connections (8 from 64 KiB up), one request at a time on each;
   h1p   HTTP/1.1, 32 connections, 16 requests in flight on each;
   h2    HTTP/2, 16 connections, 32 streams on each (4 and 4 from 64 KiB up, with windows that never close);
-  h2s   HTTP/2, 16 connections, one request at a time on each: every request finds its connection quiet.
+  h2s   HTTP/2, 16 connections, one request at a time on each: every request finds its connection quiet;
+and h3v-128 is a visit over HTTP/3: a client connects (a full handshake), asks for /bytes/128, reads the answer and leaves, and the next one comes, at 32 places (h3client.c, --h3client).
 
 Both servers stay up for a scenario's whole length, one worker each on a processor of its own, and take the load in turn: first, second, second, first, ... What else runs on the machine makes a turn dearer
 and never cheaper (the processor's other thread takes its share, memory answers later), so a side's figure is the mean of its cheapest quarter of turns; the paired ratio, the median of the rounds' own, stands
@@ -39,13 +40,15 @@ def load(scenario, connections):
         connections: how many, instead of the scenario's own number; 0 keeps that.
 
     Returns:
-        Three things: h2load's arguments, the path that it asks for, and whether it goes over TLS.
+        Three things: h2load's arguments, or for a visit the number of places; the path that is asked for; and what the server is told besides a certificate's place: nothing, "tls" or "h3".
 
     Raises:
-        KeyError: for a protocol that is none of the four.
+        KeyError: for a protocol that is none of the five.
         ValueError: for a size that is no number.
     """
     protocol, size, *tls = scenario.split("-")
+    if scenario == "h3v-128":
+        return connections or 32, "/bytes/128", "h3"
     large = int(size) >= 65536
     arguments = {
         "h1": ["--h1", "-t4", f"-c{connections or (8 if large else 64)}", "-m1"],
@@ -53,7 +56,7 @@ def load(scenario, connections):
         "h2": ["-t4", f"-c{connections or (4 if large else 16)}", "-m4" if large else "-m32"] + (["-w24", "-W26"] if large else []),
         "h2s": ["-t4", f"-c{connections or 16}", "-m1"],
     }[protocol]
-    return arguments, f"/bytes/{size}", bool(tls)
+    return arguments, f"/bytes/{size}", "tls" if tls else ""
 
 
 def busy(over=0.05):
@@ -115,28 +118,31 @@ class Quiet:
         return f"Processors that others kept busy as a turn began: median {statistics.median(self.seen):.1f}, at the most {max(self.seen):.1f} of {os.cpu_count()}."
 
 
-def turn(pid, arguments, url, seconds, cpus, work):
-    """One turn of load on a server, counted by perf while h2load runs. Requests that failed are printed and count as none, so a turn with some looks dearer and not cheaper.
+def turn(pid, arguments, url, seconds, cpus, work, h3client):
+    """One turn of load on a server, counted by perf while the clients run. Requests that failed are printed and count as none, so a turn with some looks dearer and not cheaper.
 
     Args:
         pid: the server's process: the counters are those of all its threads, and of nobody else.
-        arguments: h2load's, from load().
-        url: what it asks for.
+        arguments: h2load's, or the number of places for visitors: load()'s first answer.
+        url: what is asked for.
         seconds: how long.
-        cpus: h2load's processors, as taskset writes them; none of the server's may be among them.
+        cpus: the clients' processors, as taskset writes them; none of the server's may be among them.
         work: a folder for perf's output, whose last one is overwritten.
+        h3client: the program that visits; any value for the other scenarios.
 
     Returns:
         Five figures: user cycles, kernel cycles, user instructions and system calls for one request, and the requests a second.
 
     Raises:
-        SystemExit: with h2load's own words when it did not finish.
+        SystemExit: with the client program's own words when it did not finish.
     """
+    ms = round(seconds * 1000)
+    clients = [h3client, "come", url.split(":")[2].split("/")[0], str(arguments), str(ms)] if isinstance(arguments, int) else ["h2load", *arguments, "-D", f"{ms}ms", url]
     command = [*AS_ROOT, "perf", "stat", "-x,", "-o", f"{work}/stat", "-e", EVENTS, "-p", str(pid), "--",
-               "taskset", "-c", cpus, "timeout", "-s", "KILL", str(round(seconds + 20)), "h2load", *arguments, "-D", f"{round(seconds * 1000)}ms", url]
+               "taskset", "-c", cpus, "timeout", "-s", "KILL", str(round(seconds + 20)), *clients]
     ended = subprocess.run(command, capture_output=True, text=True)
     if " succeeded" not in ended.stdout:
-        raise SystemExit(f"h2load said nothing of its requests (status {ended.returncode}): {ended.stdout[-600:]}{ended.stderr[-600:]}")
+        raise SystemExit(f"{clients[0]} said nothing of its requests (status {ended.returncode}): {ended.stdout[-600:]}{ended.stderr[-600:]}")
     done, failed = (int(re.search(rf"(\d+) {word}", ended.stdout).group(1)) for word in ("succeeded", "failed"))
     if failed or not done:
         print(f"({failed} requests failed at {url}, {done} did not)")
@@ -172,6 +178,7 @@ def main():
     options.add_argument("--load-cpus", default="10-15")
     options.add_argument("--quiet", type=float, default=3)
     options.add_argument("--patience", type=float, default=600)
+    options.add_argument("--h3client", help="h3client, built: h3v-128's visitors")
     options.add_argument("servers", nargs=2, metavar="NAME=PROGRAM")
     options.add_argument("scenarios", nargs="+", metavar="SCENARIO")
     options = options.parse_args()
@@ -189,14 +196,17 @@ def main():
                         "-subj", "/CN=localhost", "-keyout", f"{work}/key.pem", "-out", f"{work}/cert.pem"], check=True, stderr=subprocess.DEVNULL)
         port = 20000 + os.getpid() % 12000                  # (below 32768: a client's own port may be any above)
         for scenario in options.scenarios:
-            arguments, path, tls = load(scenario, options.connections)
+            arguments, path, over = load(scenario, options.connections)
+            if over == "h3" and not options.h3client:
+                raise SystemExit(f"{scenario} needs --h3client")
             servers = []
             for program, cpu in zip(programs, cpus):
                 port += 1
-                secure = ["--cert", f"{work}/cert.pem", "--key", f"{work}/key.pem"] if tls else []
+                secure = ["--cert", f"{work}/cert.pem", "--key", f"{work}/key.pem"] if over else []
+                secure += ["--h3", "on"] if over == "h3" else []
                 process = subprocess.Popen(["taskset", "-c", f"{cpu},{cpu + 4}" if options.taker else str(cpu), program, "--port", str(port), "--workers", "1", *secure],
                                            stdout=open(f"{work}/said", "a"), stderr=subprocess.STDOUT)
-                servers.append((process, f"{'https' if tls else 'http'}://127.0.0.1:{port}{path}"))
+                servers.append((process, f"{'https' if over else 'http'}://127.0.0.1:{port}{path}"))
             rows = ([], [])
             try:
                 time.sleep(0.4)
@@ -207,7 +217,7 @@ def main():
                     for which in ((0, 1) if number % 2 == 0 else (1, 0)):
                         quiet.wait()
                         process, url = servers[which]
-                        rows[which].append(turn(process.pid, arguments, url, options.turn, options.load_cpus, work))
+                        rows[which].append(turn(process.pid, arguments, url, options.turn, options.load_cpus, work, options.h3client))
             finally:
                 for process, _ in servers:
                     process.terminate()
@@ -216,7 +226,7 @@ def main():
             base, other = (cheapest(side) for side in rows)
             cells = [f"{side[0]:,.0f} | {side[1]:,.0f} | {side[2]:,.0f} | {side[3]:.2f}" for side in (base, other)]
             print(f"| {scenario} | {cells[0]} | {cells[1]} | {(other[0] + other[1]) / (base[0] + base[1]):.3f} | {paired:.3f} | {other[4] / base[4]:.2f} |", flush=True)
-    print(f"\n{options.rounds} rounds of two turns of {options.turn:g} s, the workers on processors {options.server_cpus}, h2load on {options.load_cpus}. {quiet.said()}")
+    print(f"\n{options.rounds} rounds of two turns of {options.turn:g} s, the workers on processors {options.server_cpus}, the clients on {options.load_cpus}. {quiet.said()}")
 
 
 if __name__ == "__main__":

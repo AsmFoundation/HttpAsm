@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """memory.py - the memory that one connection costs HttpAsm's server, one library beside others (server.sh builds them and calls this).
 
-Usage: memory.py [--connections N] [--states idle,after,slow] NAME=PROGRAM...      a PROGRAM is httpasm-serve (tests/interop/serve.c), built against its library
+Usage: memory.py [--connections N] [--states idle,after,slow] [--h3client PROGRAM] NAME=PROGRAM...      a PROGRAM is httpasm-serve (tests/interop/serve.c), built against its library
 
 Three questions, each over HTTP/1.1 and HTTP/2, in the clear and over TLS 1.3:
   idle    a connection that had one answer of 128 octets and now waits, as a keep-alive client's does: what a server full of them holds;
@@ -10,6 +10,7 @@ Three questions, each over HTTP/1.1 and HTTP/2, in the clear and over TLS 1.3:
 A fresh server for each, one worker. The figure is the growth of its resident memory, divided by the connections, five and a half seconds after the last of them came, and in brackets the same of the most that it
 ever had: what they cost while they came. The kernel's socket buffers are in neither: they are not the process's.
 Every connection that waited is asked once more afterwards and has to answer whole: one that costs nothing because it is gone would look best of all.
+With --h3client (h3client.c, built) `idle` has HTTP/3 as well, of 1,000 connections at the most: a worker takes 1,024 of them unless it is told otherwise.
 
 It measures no time, so a busy machine does not change its answer. N is 5,000 for `idle`, a tenth of it for `after`, a hundred and twenty-fifth for `slow`.
 Needs Linux and openssl. Exit status: 0; 1 when a connection was refused, closed or answered wrongly, with what came.
@@ -242,6 +243,55 @@ def measure(program, folder, http2, secure, state, count):
         server.wait()
 
 
+def measure_h3(program, client, folder, count):
+    """What an idle connection over HTTP/3 costs a fresh server. h3client holds them, for Python speaks no QUIC; it stands still for each look, and asks every one of them once more at the end.
+
+    Args:
+        program: httpasm-serve, built against the library that is measured.
+        client: h3client, built against any.
+        folder: where cert.pem and key.pem are.
+        count: how many connections, behind the first twenty.
+
+    Returns:
+        Octets of resident memory for each connection, at the end and at the most.
+
+    Raises:
+        SystemExit: with what h3client said, when a connection did not start, live and answer to the end.
+    """
+    port = free_port()
+    server = subprocess.Popen([program, "--port", str(port), "--workers", "1", "--cert", f"{folder}/cert.pem", "--key", f"{folder}/key.pem", "--h3", "on"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    visitors = subprocess.Popen([client, "hold", str(port), "20", str(count)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        def told(word):
+            """Waits for h3client's next line.
+
+            Args:
+                word: what it has to be.
+
+            Raises:
+                SystemExit: when it is another one: why it ended.
+            """
+            line = visitors.stdout.readline().strip()
+            if line != word:
+                raise SystemExit(f"h3client said '{line}', and not that its connections are {word}")
+
+        told("held")
+        before = settled(server.pid)
+        print(file=visitors.stdin, flush=True)
+        told("held")
+        time.sleep(5.5)                                     # (as measure does)
+        cost, most = ((octets(server.pid) - before) / count for octets in (settled, peak))
+        print(file=visitors.stdin, flush=True)
+        told("answered")
+        return cost, most
+    finally:
+        visitors.kill()
+        visitors.wait()
+        server.terminate()
+        server.wait()
+
+
 def main():
     """Measures every kind, state and library, six at a time, and prints one Markdown table a state.
 
@@ -251,6 +301,7 @@ def main():
     options = argparse.ArgumentParser(description="The memory of a connection", usage=__doc__.split("\n")[2][7:])
     options.add_argument("--connections", type=int, default=5000)
     options.add_argument("--states", default="idle,after,slow")
+    options.add_argument("--h3client", help="h3client, built: then idle connections over HTTP/3 are measured too")
     options.add_argument("servers", nargs="+", metavar="NAME=PROGRAM")
     options = options.parse_args()
     servers = [each.split("=", 1) for each in options.servers]
@@ -263,10 +314,13 @@ def main():
         for state in options.states.split(","):
             count = max(options.connections // SHARE[state], 1)
             costs[state] = count, {(kind, name): pool.submit(measure, program, folder, http2, secure, state, count) for kind, http2, secure in KINDS for name, program in servers}
+            if state == "idle" and options.h3client:
+                kind = f"HTTP/3, of {min(count, 1000):,}"
+                costs[state][1].update({(kind, name): pool.submit(measure_h3, program, options.h3client, folder, min(count, 1000)) for name, program in servers})
         for state, (count, figures) in costs.items():
             print(f"\n| KiB a connection, {state}, of {count:,} | " + " | ".join(name for name, _ in servers) + " |")
             print("|---|" + "---:|" * len(servers))
-            for kind, _, _ in KINDS:
+            for kind in dict.fromkeys(kind for kind, _ in figures):
                 print(f"| {kind} | " + " | ".join("{:.1f} ({:.1f})".format(*(octets / 1024 for octets in figures[kind, name].result())) for name, _ in servers) + " |", flush=True)
 
 
