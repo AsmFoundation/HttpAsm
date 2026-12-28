@@ -10,7 +10,9 @@
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <!-- The A of the AsmFoundation, as every package of its repositories has it: nuget.org and the IDEs show it in place of NuGet's box. -->
     <PackageIcon>icon.png</PackageIcon>
-    <PackageReleaseNotes>https://github.com/AsmFoundation/HttpAsm/blob/v$(Version)/CHANGELOG.md</PackageReleaseNotes>
+    <!-- The release's page, which .github/workflows/release.yml makes of docs/releases/RELEASE_$(Version).md. nuget.org keeps a package as it is for good, and with it
+         whatever its release notes say; the page can still be mended. -->
+    <PackageReleaseNotes>https://github.com/AsmFoundation/HttpAsm/releases/tag/v$(Version)</PackageReleaseNotes>
   </PropertyGroup>
 
   <ItemGroup Condition="'$(IsPackable)' == 'true'">
