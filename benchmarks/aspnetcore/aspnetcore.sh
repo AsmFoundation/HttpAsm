@@ -160,11 +160,23 @@ for entry in "${servers[@]}"; do
   pids+=($!)
   pid_of[$name]=$!
 done
-# Wait until each answers (.NET servers take a moment to start), over HTTP/1.1 and h2c.
+# holds NAME PORT: whether the server started here as NAME listens on the port, and nobody else does. Every run of this script has the same ports. Where another one is at work, or waits for a quiet moment,
+# ours end as they start, or, as HttpAsm's listeners share a port with others of the same user, get a part of the connections: what is measured is then somebody else's version on the processors that they
+# chose. (It happened on 2026-12-28. All requests a second looked right; only the processor time, asked of a process that was gone, was 0.) A listener whose process ss does not name is another user's.
+holds() {
+  ss -H -ltnp "sport = :$2" | awk -v own="pid=${pid_of[$1]}," '{ all++; if (index($0, own)) mine++ } END { exit !(all > 0 && all == mine) }'
+}
+# Wait until each answers (.NET servers take a moment to start), over HTTP/1.1 and h2c, and until it is ours that does.
 for entry in "${servers[@]}"; do
   IFS=: read -r name h1 h2 how <<<"$entry"
   for _ in $(seq 100); do curl -s -o /dev/null "http://127.0.0.1:$h1/" && break; sleep 0.1; done
   for _ in $(seq 100); do curl -s --http2-prior-knowledge -o /dev/null "http://127.0.0.1:$h2/" && break; sleep 0.1; done
+  for port in "$h1" "$h2"; do
+    # (a .NET server finds its port taken a second after a stranger's has answered)
+    for _ in $(seq 50); do holds "$name" "$port" && continue 2; sleep 0.1; done
+    echo "aspnetcore.sh: $name does not have port $port to itself: another run's servers are there, or it did not start. Its last words: $(tail -3 "$work/$name.log" | cut -c1-300)" >&2
+    exit 1
+  done
 done
 # What each answers, for the report: the header lines that differ between servers.
 answers="$(for entry in "${servers[@]}"; do IFS=: read -r name h1 _ _ <<<"$entry"; echo "  - $name: $(curl -s -i "http://127.0.0.1:$h1/" | tr -d '\r' | grep -i -E '^(content-type|content-length|transfer-encoding|server):' | tr '\n' ' ')"; done)"
