@@ -1,9 +1,14 @@
 // The ASP.NET Core app of the ASP.NET Core server's measurements (benchmarks/aspnetcore/README.md):
 // the same app, served three ways, so the CPU each way spends per request can be told apart.
 //
-// Usage: aspnetcore-bench kestrel <minimal|raw> <h1 port> <h2c port>
+// Usage: aspnetcore-bench kestrel <minimal|raw> <h1 port> <h2c port> [tuned|inlined]
 //          Kestrel on 127.0.0.1: HTTP/1.1 on the first port, h2c (HTTP/2 with prior knowledge) on
 //          the second (Kestrel speaks h2c only on an HTTP/2-only endpoint). Runs until SIGTERM.
+//          As it comes; or tuned, the transport's one setting in .NET's own TechEmpower entry
+//          (WaitForDataBeforeAllocatingBuffer off; aspnetcore.sh sets that entry's environment); or
+//          inlined, the application on the thread that reads the socket (UnsafePreferInlineScheduling,
+//          and in the environment DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS=1, which belongs to it):
+//          what HttpAsm's Inlined is there, with the same danger for an application that blocks.
 //        aspnetcore-bench alone <minimal|raw> <path> <seconds>
 //          No server and no network: the app driven in-process (AloneServer), one request after
 //          another on one thread, for a warm-up and then <seconds>. Prints one line:
@@ -30,7 +35,7 @@ using HttpAsm.Benchmarks.AspNetCore;
 
 if (args.Length < 2 || args[0] is not ("kestrel" or "alone" or "httpasm") || args[1] is not ("minimal" or "raw"))
 {
-    Console.Error.WriteLine("usage: aspnetcore-bench kestrel <minimal|raw> <h1 port> <h2c port>");
+    Console.Error.WriteLine("usage: aspnetcore-bench kestrel <minimal|raw> <h1 port> <h2c port> [tuned|inlined]");
     Console.Error.WriteLine("       aspnetcore-bench alone <minimal|raw> <path> <seconds>");
     Console.Error.WriteLine("       aspnetcore-bench httpasm <minimal|raw> <port> <inlined|decoupled> [ring|ringpool]");
     return 2;
@@ -51,6 +56,13 @@ if (server == "kestrel")
         o.Listen(IPAddress.Loopback, h1Port, l => l.Protocols = HttpProtocols.Http1);
         o.Listen(IPAddress.Loopback, h2Port, l => l.Protocols = HttpProtocols.Http2);
     });
+    string transport = args.Length > 4 ? args[4] : "as it comes";
+    if (transport is "tuned" or "inlined")
+        builder.WebHost.UseSockets(o =>
+        {
+            o.WaitForDataBeforeAllocatingBuffer = false;
+            o.UnsafePreferInlineScheduling = transport == "inlined";
+        });
 }
 else if (server == "httpasm")
 {

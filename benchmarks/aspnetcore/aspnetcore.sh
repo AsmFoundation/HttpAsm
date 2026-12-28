@@ -29,6 +29,10 @@
 #   httpasm-base      the same on $HTTPASM_BASE_LIB's library (the A/B of a library change).
 #   kestrel-<app>     Kestrel serving the app (benchmarks/aspnetcore/App): minimal (minimal APIs
 #                     with routing: GET / as a string result, GET /json) or raw (one middleware).
+#   kestrel-tuned-minimal, kestrel-inlined-minimal  (only where SERVERS names them) Kestrel at its best,
+#                     for whoever asks whether it was: tuned as .NET's own TechEmpower entry has it
+#                     (its transport setting and its three variables, read there on 2026-12-28), and with
+#                     the application on the thread that reads the socket, the counterpart of inlined.
 #   aspnet-<model>-<app>  HttpAsm's ASP.NET Core server serving the same app: inlined (the Inlined
 #                     model), ring (SinglethreadDecoupled, its worker's taker running the app) or
 #                     ringpool (SinglethreadDecoupled with OffloadToThreadPool). P0's other hand-offs
@@ -95,13 +99,16 @@ if [ -n "${HTTPASM_BASE_LIB:-}" ]; then
 fi
 
 # The servers: name, HTTP/1.1 port, h2c port, and how to start it (the app's arguments, "native" for
-# samples/Hello, or "base" and the app's arguments: the base's folder). HttpAsm's
+# samples/Hello, "base" and the app's arguments: the base's folder, or "with", variables of its
+# environment with commas between them, and the app's arguments). HttpAsm's
 # servers speak h2c on their HTTP/1.1 port.
 all_servers=(
   "httpasm:18181:18181:native"
   "httpasm-base:18182:18182:native-base"
   "kestrel-minimal:18190:18191:kestrel minimal 18190 18191"
   "kestrel-raw:18192:18193:kestrel raw 18192 18193"
+  "kestrel-tuned-minimal:18194:18195:with DOTNET_GCDynamicAdaptationMode=0,DOTNET_ReadyToRun=0,DOTNET_HillClimbing_Disable=1 kestrel minimal 18194 18195 tuned"
+  "kestrel-inlined-minimal:18196:18197:with DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS=1 kestrel minimal 18196 18197 inlined"
   "aspnet-inlined-minimal:18200:18200:httpasm minimal 18200 inlined"
   "aspnet-inlined-raw:18201:18201:httpasm raw 18201 inlined"
   "aspnet-ring-minimal:18208:18208:httpasm minimal 18208 decoupled ring"
@@ -117,6 +124,8 @@ for entry in "${all_servers[@]}"; do
   # The A/B's base runs only when one was given, and on the plain native path only when it is a library.
   if [[ "$name-" == *-base-* ]] && [ -z "$base_app" ]; then continue; fi
   if [ "$name" = httpasm-base ] && [ -z "${HTTPASM_BASE_LIB:-}" ]; then continue; fi
+  # Kestrel's other two are for the question that they answer.
+  if [[ "$name" == kestrel-*-minimal ]] && [ -z "${SERVERS:-}" ]; then continue; fi
   if [ -z "${SERVERS:-}" ] || [[ " $SERVERS " == *" $name "* ]]; then servers+=("$entry"); fi
 done
 
@@ -140,6 +149,10 @@ for entry in "${servers[@]}"; do
   elif [[ "$how" == "base "* ]]; then
     # shellcheck disable=SC2086 # the app's arguments are words on purpose
     taskset -c "$server_cpus" "$dotnet" "$base_app/$(basename "$app")" ${how#base } >"$work/$name.log" 2>&1 &
+  elif [[ "$how" == "with "* ]]; then
+    read -r _ variables arguments <<<"$how"
+    # shellcheck disable=SC2086 # the variables and the app's arguments are words on purpose
+    env ${variables//,/ } taskset -c "$server_cpus" "$dotnet" "$app" $arguments >"$work/$name.log" 2>&1 &
   else
     # shellcheck disable=SC2086 # the app's arguments are words on purpose
     taskset -c "$server_cpus" "$dotnet" "$app" $how >"$work/$name.log" 2>&1 &
@@ -330,7 +343,7 @@ ratio_median() {
   for scenario in h1 json-h1 h2 h1-pipelined; do
     k="${results["$scenario|kestrel-minimal"]:-}"
     [ -n "$k" ] || continue
-    for name in httpasm aspnet-inlined-minimal aspnet-ring-minimal aspnet-ringpool-minimal; do
+    for name in httpasm aspnet-inlined-minimal aspnet-ring-minimal aspnet-ringpool-minimal kestrel-tuned-minimal kestrel-inlined-minimal; do
       s="${results["$scenario|$name"]:-}"
       [ -n "$s" ] || continue
       echo "| $scenario | $name | $(median 1 "$k") | $(busy "$k") | $(median 1 "$s") | $(busy "$s") | $(rate_ratio "$s" "$k") |"
