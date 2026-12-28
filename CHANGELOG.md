@@ -12,7 +12,7 @@ is recorded in docs/DESIGN.md, its decision log first.
 
 ### Changed: a release has notes of its own, and the packages lead to them (2026-12-28)
 
-A version's page at GitHub is written for it: `docs/releases/RELEASE_<version>.md`, with the commands that install its packages behind it. 0.1.0-prerelease1's had been cut out of this file. The release notes that nuget.org shows of a package lead to that page, and no longer to this file: nuget.org keeps a package as it is, and the
+A version's page at GitHub is written for it: `docs/releases/RELEASE_<version>.md`, with the commands that install its packages behind it. 0.1.0-prerelease1's was cut out of this file at first, and has notes of its own since that evening. The release notes that nuget.org shows of a package lead to that page, and no longer to this file: nuget.org keeps a package as it is, and the
 page can still be mended.
 
 ## [0.1.0-prerelease1] - 2026-12-28
