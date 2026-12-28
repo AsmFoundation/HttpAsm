@@ -492,6 +492,21 @@ internal static unsafe class OwnSocket
             "the client never read what the origin said");
     }
 
+    /// <summary>
+    /// Waits until a socket has something to tell whoever reads it: octets, its peer's end, or a reset. A peer in this process that has closed or sent is not proof of that: the kernel hands it over in its own time, which on a machine with
+    /// no processor to spare comes behind the call that caused it. A library that looks at the connection in between is right to find nothing (CI, 2026-12-28: a request that had to hear "gone" was sent, and heard of the reset). It takes nothing from the socket.
+    /// </summary>
+    /// <param name="socket">The descriptor (<see cref="To"/>), asked for before the peer acted: a connection that was reset has no peer to be found by.</param>
+    /// <exception cref="InvalidOperationException">Nothing came within twenty seconds, or the descriptor is none.</exception>
+    public static void AwaitNews(int socket)
+    {
+        long record = (uint)socket | (1L << 32);                            // struct pollfd: POLLIN
+        if (Native.PollOne(ref record, 1, 20_000) != 1)
+        {
+            throw new InvalidOperationException("the socket never had anything to read, nor an end");
+        }
+    }
+
     /// <summary>The library's end of a connection to an origin of this process.</summary>
     /// <param name="origin">The port it is connected to.</param>
     /// <param name="port">The port it is bound to; 0: any, for an origin that has one connection.</param>
