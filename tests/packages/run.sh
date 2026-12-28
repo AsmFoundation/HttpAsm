@@ -13,7 +13,7 @@
 #            the examples  every program of docs/examples, in C and in NASM, with the package's headers and library
 #            HttpAsm       its README's server in C, and its README's assembly project, which AsmFoundation.Sdk builds
 #            the clients   the READMEs' programs of HttpAsm.Net.Http and HttpAsm.Extensions.Http; and Versions.cs, which asks over HTTP/1.1,
-#                          HTTP/2 and HTTP/3, as each kind of application that .NET publishes
+#                          HTTP/2 and HTTP/3, as each kind of application that .NET publishes, and for the framework of the newest SDK here
 #            the server    the README's application of HttpAsm.AspNetCore.Kestrel
 #            Alpine        a client and the server in .NET's own images, on musl
 #          "nuget.org" for FOLDER takes the published packages of this version instead: the last look after a release.
@@ -117,10 +117,11 @@ finish() {
   wait "$server" 2> /dev/null; server=
 }
 
-# application NAME TEMPLATE PACKAGE: a new project of .NET's template with the package, added by the command that its README gives.
+# application NAME TEMPLATE PACKAGE: a new project of .NET's template with the package, added by the command that its README gives. For .NET 10, the first
+# that the packages are for: a newer SDK's template takes its own framework by itself.
 application() {
   mkdir -p "$work/$1" && cd "$work/$1" || return 1
-  quietly "$work/$1.new" dotnet new "$2" --no-restore || return 1
+  quietly "$work/$1.new" dotnet new "$2" -f net10.0 --no-restore || return 1
   if [ "$folder" = nuget.org ] || [ "$(block "$root/src/$3/README.md" sh 1)" = "dotnet add package $3 --prerelease" ]; then :
   else fail "$3's README does not begin with 'dotnet add package $3 --prerelease'"; fi
   quietly "$work/$1.add" dotnet add package "$3" --prerelease || return 1
@@ -129,9 +130,20 @@ application() {
 # built NAME: builds that project, a warning being an error: what a package's own build files say to a user would be one.
 # (NuGet's audit is off: an advisory about somebody else's package is no fault of these.)
 built() { cd "$work/$1" && quietly "$work/$1.build" dotnet build -c Release -v q -warnaserror -p:NuGetAudit=false; }
+# published NAME [ARGUMENT...]: Versions.cs as one kind of application, which dotnet publish makes with these arguments, over the three versions of HTTP.
+published() {
+  local name="$1" got; shift
+  if (cd "$work/versions" && quietly "$work/publish.log" dotnet publish -c Release -v q -p:NuGetAudit=false -o "$work/$name" "$@"); then
+    grep -E "warning" "$work/publish.log" | sed "s#$work/##g" | sort -u | head -8
+    got="$(cd / && "${trusting[@]}" "$work/$name/versions" "$address" 2>&1)"
+    expect "an application of its own, $name: HTTP/1.1, HTTP/2, HTTP/3 ($(du -sh "$work/$name" | cut -f1))" "$got" "$three"
+  else
+    fail "publish an application of its own, $name"
+  fi
+}
 
 use() {
-  local native package address three name wanted got trusting
+  local native package address three name newest trusting
   work="$(mktemp -d)"; server=
   trap 'finish; rm -rf "${work:?}"' EXIT
   export NUGET_PACKAGES="$work/nuget"            # (a cache of its own: another build of the same version would be taken in place of these files)
@@ -218,23 +230,14 @@ CONFIG
 
     # Every version of HTTP, from an application of each kind.
     if application versions console HttpAsm.Net.Http && cp "$here/Versions.cs" Program.cs; then
-      while IFS='|' read -r name wanted; do
-        cd "$work/versions" || exit 2
-        # shellcheck disable=SC2086 # (the arguments are words)
-        if quietly "$work/publish.log" dotnet publish -c Release -v q -p:NuGetAudit=false -o "$work/$name" $wanted; then
-          grep -E "warning" "$work/publish.log" | sed "s#$work/##g" | sort -u | head -8
-          got="$(cd / && "${trusting[@]}" "$work/$name/versions" "$address" 2>&1)"
-          expect "an application of its own, $name: HTTP/1.1, HTTP/2, HTTP/3 ($(du -sh "$work/$name" | cut -f1))" "$got" "$three"
-        else
-          fail "publish an application of its own, $name"
-        fi
-      done <<'KINDS'
-portable|
-for-linux-x64|-r linux-x64 --no-self-contained
-one-file|-r linux-x64 --self-contained -p:PublishSingleFile=true
-trimmed|-r linux-x64 --self-contained -p:PublishTrimmed=true
-ahead-of-time|-r linux-x64 -p:PublishAot=true
-KINDS
+      published portable
+      published for-linux-x64 -r linux-x64 --no-self-contained
+      published one-file -r linux-x64 --self-contained -p:PublishSingleFile=true
+      published trimmed -r linux-x64 --self-contained -p:PublishTrimmed=true
+      published ahead-of-time -r linux-x64 -p:PublishAot=true
+      # ".NET 10 or later", say the pages: GitHub's machines have a later one.
+      newest="net$(cd "$work" && dotnet --version | cut -d. -f1).0"
+      [ "$newest" = net10.0 ] || published "$newest" -p:TargetFramework="$newest"
     else
       fail "an application of its own"
     fi

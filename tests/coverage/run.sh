@@ -59,6 +59,7 @@ for d in src/HttpAsm.Core src/HttpAsm tests/HttpAsm.Tests; do
 done
 echo "run.sh: building the Coverage configuration" >&2
 dotnet build "$here/tests/HttpAsm.Tests/HttpAsm.Tests.csproj" -c Coverage -nologo -v q
+bash "$here/tests/coverage/marked.sh" Coverage
 
 rm -rf "${dumps:?}"
 mkdir -p "$dumps"

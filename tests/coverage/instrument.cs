@@ -110,15 +110,27 @@ internal static partial class Instrumenter
             return 2;
         }
 
-        string obj = nasmArgs[o + 1], source = nasmArgs[^1];
+        // The SDK names a source from its project's folder, which is the working directory here (since 0.4.0; the whole path until then). Whose it is
+        // stands in the whole path alone, and the maps and NASM's %line directives name it by that too. tests/coverage/marked.sh counts, behind the
+        // build, that none of ours went by as a stub.
+        string obj = nasmArgs[o + 1], source = Path.GetFullPath(nasmArgs[^1]).Replace('\\', '/');
         if (!IsHttpAsmSource(source))
         {
             return Nasm(nasm, nasmArgs);                    // the SDK's own stubs: as they are
         }
 
+        nasmArgs[^1] = source;
         string preprocessed = obj + ".pre.asm", instrumented = obj + ".cov.asm", map = obj + ".covmap";
-        var preArgs = nasmArgs.Take(o).Append("-E").Append("-o").Append(preprocessed).Append(source).ToList();
-        string normalizedSource = source.Replace('\\', '/');
+        // The preprocessor's messages are kept back (below), so they may not go into the file in which the SDK reads the assembler's: -Z, since 0.4.0.
+        var options = nasmArgs.Take(o).ToList();
+        int messages = options.IndexOf("-Z");
+        if (messages >= 0)
+        {
+            options.RemoveRange(messages, 2);
+        }
+
+        var preArgs = options.Append("-E").Append("-o").Append(preprocessed).Append(source).ToList();
+        string normalizedSource = source;
         if (Nasm(nasm, preArgs, out string preprocessErrors) != 0)
         {
             // Some sources cannot be preprocessed alone: an %if over equ symbols (semantics/
@@ -178,11 +190,11 @@ internal static partial class Instrumenter
     /// Whether a source is HttpAsm's own (src/HttpAsm.Core, src/HttpAsm), as opposed to a stub
     /// the SDK generates. Only HttpAsm's are measured.
     /// </summary>
-    /// <param name="source">The source path as the SDK passes it.</param>
+    /// <param name="path">The source's whole path, with forward slashes. (A path from the project's folder names neither, and would make a
+    /// stub of every source.)</param>
     /// <returns>True for HttpAsm's sources.</returns>
-    private static bool IsHttpAsmSource(string source)
+    private static bool IsHttpAsmSource(string path)
     {
-        string path = source.Replace('\\', '/');
         return path.Contains("/src/HttpAsm.Core/", StringComparison.Ordinal) || path.Contains("/src/HttpAsm/", StringComparison.Ordinal)
             ? !path.Contains("/obj/", StringComparison.Ordinal)
             : false;

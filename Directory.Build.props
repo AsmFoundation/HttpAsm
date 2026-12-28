@@ -87,7 +87,7 @@
     <AsmArchiverCommand>"$(HTTPASM_COVERAGE_AR)"</AsmArchiverCommand>
   </PropertyGroup>
   <ItemGroup Condition="'$(UsingAsmFoundationSdk)' == 'true' and '$(Configuration)' == 'Coverage' and '$(MSBuildProjectName)' == 'HttpAsm'">
-    <AsmSource Include="$(MSBuildThisFileDirectory)tests/coverage/coverage_rt.asm" />
+    <Compile Include="$(MSBuildThisFileDirectory)tests/coverage/coverage_rt.asm" />
   </ItemGroup>
 
   <!--

@@ -56,6 +56,7 @@ export HTTPASM_COVERAGE_AR="$(native_path "$toolchain/llvm-ar$exe")"
 for d in src/HttpAsm.Core src/HttpAsm; do rm -rf "${here:?}/$d/obj/Fuzz" "${here:?}/$d/bin/Fuzz"; done
 echo "run.sh: building the Fuzz configuration" >&2
 dotnet build "$here/src/HttpAsm/HttpAsm.asmproj" -c Fuzz -nologo -v q
+bash "$here/tests/coverage/marked.sh" Fuzz      # (a build without marks fuzzes blind, and nothing of the fuzzers' own would say so)
 bash "$here/tests/tools.sh" >/dev/null
 
 # lpath PATH: the path as the Linux side sees it (K:/source/... is /mnt/k/source/... in WSL).

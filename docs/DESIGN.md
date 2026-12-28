@@ -14957,6 +14957,10 @@ of HTTP as each of the five kinds of application that .NET publishes (on the mac
 benchmark besides. The AsmSdk projects of today refuse what AsmFoundation.Sdk 0.3.0 packs (ASM0109), so the library is built with 0.5.0: every section that a process maps is the same octet for octet. The names of NASM's labels, half a million of them, were seven eighths of the file, each source's path among them. A packed library is linked
 without: 3.3 MB for 27.7, one file for one commit wherever it is built, and a Release build serves as its symbols, for its code and data are the same octets at the same addresses.
 
+*What the new SDK nearly took away.* Since 0.4.0 it names a source from its project's folder, where it had given the whole path. `tests/coverage/instrument.cs`, which marks every block and edge for the coverage gate and for the fuzzers, tells our sources from the SDK's stubs by the folders in that name: it took all 163 for stubs and passed
+them on as they were. The coverage build failed at its link, for want of a single mark. The fuzzers' build did not, and they would have run blind from that day on without a word. `tests/coverage/marked.sh` counts the marked sources behind both builds now. Lesson: a tool that stands in for another one, and passes on what it does not know,
+has to be counted from outside.
+
 *What using them found,* where every test that builds against the source tree had passed:
 - **A trimmed application could not make a handler** (`TypeLoadException`). .NET 10.0.16's trimmer keeps `X509Certificate2Collection` of a program that never makes one, and drops the method by which LINQ enumerates it; a program without HttpAsm shows the same. The handler reads the collection by index.
 - **On Alpine a worker had musl's 128 KiB of stack.** The library itself went 62 KiB deep at the most where `tests/native/stack` measures it (63,096 octets, for a certificate that came in Brotli), but a worker calls the program: an ASP.NET Core application in the `Inlined` model that went 512 KiB deep ended the process. A worker has 1.5 MiB at
