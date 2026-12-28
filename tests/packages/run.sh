@@ -8,7 +8,8 @@
 #
 # Usage: tests/packages/run.sh [pack|check|use|all] [FOLDER]
 #   pack   the four packages, and the symbols of the three .NET ones, into FOLDER (artifacts/packages by default; the packages in it go)
-#   check  what each of them holds and says of itself (check.py), the library beside a Release build's, which the tests ran on
+#   check  what each of them holds and says of itself (check.py), the library beside a Release build's, which the tests ran on; and the page that
+#          their release would have at GitHub, out of docs/releases/RELEASE_<version>.md (release.py)
 #   use    programs in a folder and with a package cache of their own. HttpAsm's packages come from FOLDER, all others from nuget.org:
 #            the examples  every program of docs/examples, in C and in NASM, with the package's headers and library
 #            HttpAsm       its README's server in C, and its README's assembly project, which AsmFoundation.Sdk builds
@@ -80,6 +81,8 @@ check() {
     *) links=unlinked; echo "left out: whether the symbols lead to the sources at GitHub (this clone is not from there)" ;;
   esac
   python3 -I "$here/check.py" "$folder" "$version" "$commit" "$links" "$built" || fail "what the packages hold (above)"
+  # Composed on every push, though only a release shows it: what is wrong with a version's notes has to be known before the day they are needed.
+  python3 -I "$here/release.py" compose "$version" "$folder" /dev/null || fail "the release's page (above)"
   # A page that names a version in a command names this one: <Version> changes with a release, and the pages with it.
   others="$(grep -rnoE '[0-9]+\.[0-9]+\.[0-9]+-(prerelease|preview|alpha|beta|rc)[0-9.]*' "$root/README.md" "$root"/src/*/README.md "$root"/docs/guide "$root"/docs/examples | grep -vF ":$version")"
   if [ -z "$others" ]; then pass "every page that names a version names $version"; else fail "pages that name another version than $version:"$'\n'"$others"; fi
@@ -323,7 +326,7 @@ case "$what" in
   check) check ;;
   use) use ;;
   all) pack; [ "$failures" -eq 0 ] && check; [ "$failures" -eq 0 ] && use ;;
-  *) sed -n '2,31p' "$0"; exit 2 ;;
+  *) sed -n '2,27p' "$0"; exit 2 ;;
 esac
 if [ "$failures" -ne 0 ]; then
   echo "run.sh: $failures failed" >&2
