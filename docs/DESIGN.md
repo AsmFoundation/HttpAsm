@@ -10125,6 +10125,21 @@ wins"; built on the branch `wins`, beside M5's client):
   of what nobody looks at.
 - *What is left:* an app's `Connection: close`, which needs a word in the C ABI that an answer is its connection's last. Trailers, upgrades and the reason phrase are P1's and P2's.
 
+**Requests beside Kestrel: what an app is told that is not plain ASCII** (2026-12-28; built on the branch `wins-requests`):
+- *What was asked.* `RequestTarget` had said since P0 that a test beside Kestrel would hold its rules to Kestrel's before anybody relied on them, and there was none. So both servers got 467 requests that no client sends every day (116 targets and 45 hosts over HTTP/1.1 and HTTP/2, 65 field lines, 42 whole requests and the like), and one app said what it saw.
+- *What was wrong,* all of it since P0, 33 of the 467:
+  - A header's value was read as Latin-1, one letter for each octet, with the reason that nothing is lost so. An app that is told `ZoÃ«` for `Zoë` has lost the name. It is UTF-8 now, and a request with a value that is none gets 400, both as on Kestrel (`RequestHeaders.Load`: all lines in one pass, which stops at "all of it is ASCII" for nearly every request).
+  - One escape that is no UTF-8 had the whole path read as Latin-1, right ones beside it too. Such escapes stay as they were written now, each by itself (`RequestTarget.DecodePath`).
+  - `%00` gave the app a path with a zero in it. It gets 400.
+  The library lets these through, and it should: to HTTP they are octets. So the layer refuses them, where it binds the request and before any app runs (`Dispatcher.RespondMalformed`), and the connection goes on, where Kestrel ends it.
+- *What stays different,* 150 of the 467. 63 both servers refuse, with other words, or the stream in place of the connection. 59 HttpAsm alone refuses, each by a rule that `h1/request.asm` and `semantics/request.asm` give a reason for: characters in a target that RFC 3986 has no place for, broken escapes, control characters in a value, lines that end in LF alone, spaces around a value
+  over HTTP/2, `Transfer-Encoding` beside `Content-Length`, an `Expect` that nobody can meet. 24 Kestrel alone refuses, and the RFCs allow them: a host with sub-delims, escapes or an empty port, the same `Content-Length` twice, HTTP/1.2. Four are told in other words: Kestrel writes `Connection` anew, and drops a port 80 that the target names.
+- *Proof.* `AspNetCoreRequestsTests`, on Kestrel and on the three models: values with letters of every length by their names, out of a dictionary and several under one name, over both versions; twelve kinds of octets that are no text, a letter whose halves stand in two values, seven paths with a zero, of all of which no app hears and behind which the connection goes on; the place of a refused request where one may be
+  under way at a time; and 6,000 random paths of 38 pieces, whose path, query and raw target are Kestrel's. `AspNetCoreSideBySideTests` sends such a header and such a path among its others. On the layer before, each of these tests fails on every model.
+- *For the owner: the characters that browsers send.* The URL standard's own algorithm, which browsers follow, leaves `|`, `{`, `}`, `^`, `` ` ``, `\` and a bare `%` in a query as a script wrote them, and `|` and a bare `%` in a path. `fetch("/search?tags=a|b")` gets 400 here, as RFC 9112 3.2 would have it (SHOULD). Kestrel answers all of them, nginx 1.26.3 all but the bare `%` in a path. Tomcat went our way, and has let them through on
+  request since 2017 (`relaxedPathChars`, `relaxedQueryChars`), for "many user agents including all the major browsers" send them, as its documentation puts it. To take them is one more class of octets in the scan, for HTTP/1.1, HTTP/2 and HTTP/3; what is refused then is what two servers could read in two ways: control characters, spaces, `#`, octets beyond ASCII. The
+  guide and the troubleshooting page say what is refused today.
+
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built
   once for HTTP/2 and HTTP/3 with the stream logic they share (section 4): complete, above.

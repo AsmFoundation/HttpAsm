@@ -164,7 +164,9 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     /// </summary>
     /// <param name="exchange">The exchange the handler was given, or that the ring held.</param>
     /// <param name="lane">The calling thread's lane, which has counted the request in.</param>
-    public void Bind(nint exchange, Lane lane)
+    /// <returns>False for a request that no app may get, for what it says is no text: its path has a zero in it, or a header is neither ASCII nor UTF-8.
+    /// Then the caller answers it, and nothing but <see cref="Reset"/> may be called of this context.</returns>
+    public bool Bind(nint exchange, Lane lane)
     {
         _exchange = exchange;
         _lane = lane;
@@ -172,8 +174,8 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         _responseHeaders.IsReadOnly = false;
         Volatile.Write(ref _writable, true);    // (so that another thread that sees this sees an empty buffer too)
         HttpAsmRequest* request = Native.ExchangeRequest(exchange);
-        ReadRequestLine(request);
-        _requestHeaders.Load(request);
+        if (!ReadRequestLine(request) || !_requestHeaders.Load(request))
+            return false;
         nuint length;
         byte* octets = Native.ExchangeBody(exchange, &length);
         if (length != 0)
@@ -190,6 +192,7 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         }
         LocalIpAddress = _dispatcher.LocalAddress;
         LocalPort = _dispatcher.LocalPort;
+        return true;
     }
 
     /// <summary>
@@ -745,7 +748,8 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     /// strings (routing and hosting read them for every request).
     /// </summary>
     /// <param name="r">The request, in the worker's memory.</param>
-    private void ReadRequestLine(HttpAsmRequest* r)
+    /// <returns>False when no app may get its path (<see cref="RequestTarget.Split"/>).</returns>
+    private bool ReadRequestLine(HttpAsmRequest* r)
     {
         _head = r->MethodId == 2;
         _multiplexed = r->Version >= 20;
@@ -770,12 +774,17 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         {
             _lastForm = r->TargetForm;
             _lastTarget = Encoding.Latin1.GetString(target);
-            RequestTarget.Split(target, _lastForm, _lastTarget, out _lastPath, out _lastQuery);
+            if (!RequestTarget.Split(target, _lastForm, _lastTarget, out _lastPath, out _lastQuery))
+            {
+                _lastTarget = string.Empty;     // (no request has this one: so the same path is judged again, and refused again)
+                return false;
+            }
         }
         RawTarget = _lastTarget;
         Path = _lastPath;
         QueryString = _lastQuery;
         PathBase = string.Empty;
+        return true;
     }
 
     // ---- IFeatureCollection ------------------------------------------------------------------------
@@ -887,8 +896,7 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     public string RawTarget { get; set; } = "/";
 
     /// <summary>
-    /// The request's headers (<see cref="RequestHeaders"/>): names as ASCII, values as Latin-1 (one char per octet, nothing
-    /// lost); or the dictionary that the app put in their place.
+    /// The request's headers (<see cref="RequestHeaders"/>), or the dictionary that the app put in their place.
     /// </summary>
     IHeaderDictionary IHttpRequestFeature.Headers
     {

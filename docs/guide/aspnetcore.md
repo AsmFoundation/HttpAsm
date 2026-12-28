@@ -67,6 +67,8 @@ and what the app found behind its answer, over HTTP/1.1 and HTTP/2. These things
 - **`RequestAborted` never fires** yet, and `HttpContext.Abort` does nothing.
 - **Requests that an HTTP/1.1 client pipelines overlap** in the decoupled model, up to 32 of them, as long as all have a method that only reads (GET, HEAD, OPTIONS, TRACE) and none has a
   content; Kestrel runs them one after the other. Their answers leave in the requests' order either way.
+- **A target with a character that no URI may hold gets 400,** and the app never hears of it: `|`, `{`, `}`, `^`, `` ` ``, `\`, `"`, `<` or `>` as they are, and a `%` without two hexadecimal digits behind it. Kestrel lets them through, and browsers send some of them as a script wrote
+  them: `fetch("/search?tags=a|b")` is answered there and refused here. Encode what you put into a URL (`encodeURIComponent`, `Uri.EscapeDataString`), as the standard has it.
 - **Header names have the letters that the client sent** (`user-agent`), where Kestrel writes the names that it knows its own way (`User-Agent`). Asking for one goes without case on both.
 - **Where a target is a whole URI, the host is that URI's,** whatever the Host line says (RFC 9112 3.2.2). Kestrel answers 400 where the two differ, unless its `AllowHostHeaderOverride` is set.
 - **The connection is the server's.** What an app says of it is left out: `Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`, `TE`. So `Connection: close` closes nothing yet.

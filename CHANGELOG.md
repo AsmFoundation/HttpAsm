@@ -10,6 +10,12 @@ is recorded in docs/DESIGN.md, its decision log first.
 
 ## [Unreleased]
 
+### Fixed: an ASP.NET Core application reads headers and paths as it does on Kestrel (2026-12-28)
+
+- **A header's value is UTF-8.** Each of its octets was a letter of its own before, so that a name with an accent, as a proxy sends it that has logged somebody in, arrived as `ZoÃ«` for `Zoë`. A request with a value that is no UTF-8 gets 400, as on Kestrel, and never reaches the application.
+- **One bad escape no longer spoils a path.** Escapes that are no UTF-8 stay as the client wrote them (`/caf%E9`), and the rest of the path reads as it should. Before, all of a path with such a one was read as Latin-1.
+- **`%00` in a path gets 400.** The application got a zero there, and what stands behind a zero a file system does not see.
+
 ## [0.1.0-prerelease1] - 2026-12-28
 
 HttpAsm's first packages, on nuget.org:

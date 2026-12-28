@@ -31,9 +31,12 @@ public sealed class AspNetCoreHeadersTests
         "X-A", "x-a", "X-B", "X-Ab", "Authorization", "Date", "Server", "server", "TE", "Connection", "Keep-Alive", "Transfer-Encoding",
     ];
 
-    /// <summary>Values: none at all, numbers good and bad, a list, one with a tab in it, one with an octet above ASCII, a long one.</summary>
+    /// <summary>Values: none at all, numbers good and bad, a list, one with a tab in it, one with a letter beyond ASCII, a long one.</summary>
     private static readonly string[] s_values =
         ["", "a", "42", " 17 ", "-1", "9223372036854775807", "9223372036854775808", "text/html, */*", "a\tb", "caf\u00e9", new('v', 300), "localhost:5000", "example.org"];
+
+    /// <summary>Those that a request may have: the same, and one with letters of three and of four octets, which no answer's has.</summary>
+    private static readonly string[] s_sent = [.. s_values, "\u6771\u4eac \ud83d\ude00"];
 
     /// <summary>Names that no field can have: with a space, a colon, a letter beyond ASCII; and none.</summary>
     private static readonly string[] s_badNames = ["X A", "X:A", "X-\u00e9", ""];
@@ -60,7 +63,7 @@ public sealed class AspNetCoreHeadersTests
         {
             var lines = new List<(string Name, string Value)>();
             for (int i = random.Next(12); i > 0; i--)
-                lines.Add((Pick(random, s_names), Pick(random, s_values)));
+                lines.Add((Pick(random, s_names), Pick(random, s_sent)));
             if (random.Next(40) == 0)               // (more lines than it has room for at first, and more octets)
                 for (int i = 0; i < 60; i++)
                     lines.Add(($"X-Many-{i}", new string('m', random.Next(1, 200))));
@@ -632,17 +635,18 @@ public sealed class AspNetCoreHeadersTests
     /// <param name="authority">What the request names as its authority, or null.</param>
     private static unsafe void Load(RequestHeaders headers, List<(string Name, string Value)> lines, string? authority)
     {
-        int octets = lines.Sum(line => line.Name.Length + line.Value.Length) + (authority?.Length ?? 0);
+        int octets = lines.Sum(line => line.Name.Length + Encoding.UTF8.GetByteCount(line.Value)) + Encoding.UTF8.GetByteCount(authority ?? "");
         int size = lines.Count * sizeof(HttpAsmField) + octets + 1;
         byte* memory = (byte*)NativeMemory.Alloc((nuint)size);
         var fields = (HttpAsmField*)memory;
         byte* text = memory + lines.Count * sizeof(HttpAsmField);
-        byte* Put(string value)
+        byte* Put(string value, out uint length)
         {
-            if (value.Length == 0)
+            length = (uint)Encoding.UTF8.GetByteCount(value);
+            if (length == 0)
                 return null;
             byte* at = text;
-            text += Encoding.Latin1.GetBytes(value, new Span<byte>(text, value.Length));
+            text += Encoding.UTF8.GetBytes(value, new Span<byte>(text, (int)length));
             return at;
         }
         for (int i = 0; i < lines.Count; i++)
@@ -650,16 +654,20 @@ public sealed class AspNetCoreHeadersTests
             (string name, string value) = lines[i];
             fields[i] = new HttpAsmField
             {
-                Name = Put(name),
-                NameLength = (uint)name.Length,
-                Value = Put(value),
-                ValueLength = (uint)value.Length,
+                Name = Put(name, out uint nameLength),
+                NameLength = nameLength,
+                Value = Put(value, out uint valueLength),
+                ValueLength = valueLength,
                 Id = name.Equals("Host", StringComparison.OrdinalIgnoreCase) ? KestrelNative.FieldHost : (ushort)0,
             };
         }
-        var request = new HttpAsmRequest { Fields = fields, FieldCount = (uint)lines.Count, AuthorityLength = (uint)(authority?.Length ?? 0) };
-        request.Authority = authority is null ? null : Put(authority);
-        headers.Load(&request);
+        var request = new HttpAsmRequest { Fields = fields, FieldCount = (uint)lines.Count };
+        if (authority is not null)
+        {
+            request.Authority = Put(authority, out uint authorityLength);
+            request.AuthorityLength = authorityLength;
+        }
+        Assert.True(headers.Load(&request));
         new Span<byte>(memory, size).Fill(0xEE);
         NativeMemory.Free(memory);
     }
