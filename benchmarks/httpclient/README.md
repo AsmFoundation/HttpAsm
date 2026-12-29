@@ -114,7 +114,8 @@ TLS=on TIMES=4 WORKERS=4 SERVER_GC=on CLIENT_CPU=0-3 SERVER_CPUS=4-13 SERVER_WOR
 ```
 
 `QUIET`, `PATIENCE`, `QUIET_ASK` and `QUIET_HOST` (`../quiet.sh`) are for a machine that others use too: a measurement waits for a quiet moment, and is made again where somebody walked into it. Four
-processors of a virtual machine are four cores only while [`../host-pin.sh`](../host-pin.sh) holds them there. A client built with `-p:HttpAsmPackages=VERSION` has that version's package of nuget.org in
+processors of a virtual machine are four cores only while [`../host-pin.sh`](../host-pin.sh) holds them there. Under WSL2 a client on one core pays for waking its server's threads, more than a small request takes by
+itself, and not as much with one handler as with another: keep the server's processors awake there with [`../awake.c`](../awake.c), whose head says how and where not (2026-12-29). A client built with `-p:HttpAsmPackages=VERSION` has that version's package of nuget.org in
 the tree's place.
 
 `H3=on` (C4g, the client's HTTP/3) makes every request HTTP/3 alone, version 3.0 under `RequestVersionExact`, over

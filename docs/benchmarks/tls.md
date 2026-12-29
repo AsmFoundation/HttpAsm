@@ -31,8 +31,18 @@ shutdown flags that make them resumable), so the first published 5.0x was 2.9x.
 
 ## Whole servers
 
-**2026-12-01** (`tls.sh`): one worker each, 5 rounds of 10 s, TLS 1.3 with X25519, ECDSA P-256 and AES-128-GCM - what
-wrk's and h2load's OpenSSL 3.0 choose. The server's CPU time per request:
+`tls.sh`: one worker each, TLS 1.3 with X25519, ECDSA P-256 and AES-128-GCM - what wrk's and h2load's OpenSSL 3.0 choose.
+
+**2026-12-29**, HttpAsm 0.1.0-prerelease1 as nuget.org gives it, on a Core i9-13900K; the medians of 5 rounds of 4 s, the load's processors kept awake ([why](method.md#conditions)):
+
+| CPU time a request; requests a second of the one worker | HttpAsm | nginx 1.24 | h2o 2.2.5 | |
+|---|---:|---:|---:|---|
+| a full handshake a request | 63.1 µs; 15,700 | 228 µs; 4,370 | 256 µs; 3,890 | 3.61x less than nginx, 4.06x less than h2o |
+| HTTP/1.1, keep-alive, a small page | 3.59 µs; 278,000 | 8.09 µs; 123,000 | 6.53 µs; 152,000 | 2.25x less than nginx, 1.82x less than h2o |
+| HTTP/2 (h2load, 16 streams) | 0.810 µs; 1,230,000 | 4.45 µs; 225,000 | 1.09 µs; 920,000 | 5.49x less than nginx, 1.35x less than h2o |
+| 1 MiB answers | 250 µs; 4,000 | 539 µs; 1,850 | 428 µs; 2,330 | 2.16x less than nginx, 1.71x less than h2o |
+
+**2026-12-01**, the same machine when its processor ran slower (2.9 GHz, and 4.0 on 2026-12-29); 5 rounds of 10 s, the server's CPU time per request:
 
 | Scenario | HttpAsm | nginx 1.24 | h2o 2.2.5 | |
 |---|---:|---:|---:|---|

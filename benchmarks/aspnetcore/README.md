@@ -67,6 +67,8 @@ benchmarks/aspnetcore/starts.py before=/path/of/another/net10.0:inlined now=benc
   four cores beside assembly on four cores: requests a second of each, and how many of its processors each kept busy. One that left some idle was not the limit: something else was, the load generator or
   what cannot run side by side, and its requests a second are the least it can do.
 - **Four processors of a virtual machine are not four cores** until something holds them there: [`../host-pin.sh`](../host-pin.sh) does, for the time of a run.
+- **Under WSL2 a server on one core pays for waking the load:** its threads sleep between two answers, and each wake is a trip through the hypervisor. Kestrel took 15.2 µs a request over HTTP/1.1 on a Core i9 so, and 9.4 with the load's processors kept awake by
+  [`../awake.c`](../awake.c), whose head says how to use it and where it does harm (2026-12-29).
 - **Kestrel at its best:** `kestrel-tuned-minimal` has the settings of [.NET's own TechEmpower entry](https://github.com/TechEmpower/FrameworkBenchmarks/tree/master/frameworks/CSharp/aspnetcore), and
   `kestrel-inlined-minimal` runs the app on the thread that reads the socket, as `Inlined` does here. Neither runs unless `SERVERS` names it.
 - **`-p:HttpAsmPackages=VERSION`** builds the app on the packages of nuget.org. `HTTPASM_LIB` then names the folder of the package's library for `samples/Hello`, and `MEASURED` is what the report

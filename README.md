@@ -137,23 +137,29 @@ joins the suite, beside the fuzzers, the coverage gate and the conformance suite
 
 ## Performance
 
-Measured on an Intel Core i9-13900K under WSL2 (Linux 5.15), the servers and the load generators
-on separate CPUs of the same machine; the median of 5 rounds of 10 s, CPU time per request being
-the measure (requests a second follow the load generator as much as the server). Absolute
-numbers depend on the machine: compare within a row. [benchmarks/README.md](benchmarks/README.md)
-has every run, its method and the candidates it rejected.
+HttpAsm 0.1.0-prerelease1 on an Intel Core i9-13900K under WSL2 (Linux 5.15), 2026-12-29, the
+servers and the load generators on separate CPUs of the same machine: the medians of 12 starts of
+each server in cleartext and of 5 rounds over TLS, CPU time per request being the measure
+(requests a second follow the load generator as much as the server). Absolute numbers depend on
+the machine: compare within a row. [benchmarks/README.md](benchmarks/README.md) has every run,
+its method and the candidates it rejected.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/performance-dark.svg">
-    <img src="docs/images/performance.svg" alt="Server CPU per request relative to HttpAsm's (1x): nginx 1.24 from 1.62x to 10.6x, h2o 2.2.5 from 1.17x to 17.3x" width="800">
+    <img src="docs/images/performance.svg" alt="Server CPU per request relative to HttpAsm's (1x): nginx 1.24 from 1.81x to 9.98x, h2o 2.2.5 from 1.35x to 15.3x" width="800">
   </picture>
 </p>
 
-Cleartext: four workers each, 2026-11-27. HTTPS: one worker each, TLS 1.3 with X25519, ECDSA
-P-256 and AES-128-GCM, 2026-12-01. In one process, the TLS engine does 3.0x OpenSSL 3.5.9's
-handshakes, 2.9x its resumptions and 1.72x its AES-128-GCM records; over TLS 1.2, 2.5x its
-handshakes and 4.5x its resumptions (2026-12-04).
+Cleartext: four workers each. HTTPS: one worker each, TLS 1.3 with X25519, ECDSA P-256 and
+AES-128-GCM. In one process, the TLS engine does 3.0x OpenSSL 3.5.9's handshakes, 2.9x its
+resumptions and 1.72x its AES-128-GCM records (2026-12-01); over TLS 1.2, 2.5x its handshakes and
+4.5x its resumptions (2026-12-04).
+
+Under .NET, on four cores for either side of the same machine: an ASP.NET Core application answers
+1.5x to 2.8x as many requests a second on HttpAsm as on Kestrel, and an `HttpClient` gets
+1.0x to 1.5x as many small answers as with .NET's own handler, by the protocol
+([C# and assembly on four cores](https://asmfoundation.github.io/HttpAsm/benchmarks/four-cores.html)).
 
 ## Quick start
 

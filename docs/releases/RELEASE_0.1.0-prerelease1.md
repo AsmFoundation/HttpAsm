@@ -17,14 +17,15 @@ Console.WriteLine(await client.GetStringAsync("https://example.com/"));
   - **[HttpAsm.Extensions.Http](https://www.nuget.org/packages/HttpAsm.Extensions.Http/0.1.0-prerelease1)** - the same under `IHttpClientFactory`: `UseHttpAsm()` on a named or typed client.
   - **[HttpAsm.AspNetCore.Kestrel](https://www.nuget.org/packages/HttpAsm.AspNetCore.Kestrel/0.1.0-prerelease1)** - an ASP.NET Core server in Kestrel's place. A first phase to try out: HTTP/1.1 and HTTP/2 in the clear on one IPv4 endpoint, no HTTPS yet.
   - **[HttpAsm](https://www.nuget.org/packages/HttpAsm/0.1.0-prerelease1)** - the library under all three: `libhttpasm.so`, the C header and the NASM include, with servers and clients for all three versions.
-- **Four cores of C# beside four cores of assembly**, in requests a second on a Xeon of 2013 ([every figure](https://asmfoundation.github.io/HttpAsm/benchmarks/four-cores.html)):
-  - ASP.NET Core - the same application answers **1.9x to 2.4x** the requests that it does on Kestrel: 290,000 a second over HTTP/1.1 where Kestrel has 134,000, and 1,350,000 over HTTP/2 where it has 579,000.
-  - HTTP/3 servers - HttpAsm by itself answers 769,000 requests a second, Kestrel 68,800. HttpAsm's ASP.NET Core server does not speak HTTP/3 yet.
-  - `HttpClient` - **1.4x to 2.9x** the small answers that .NET 10's handler brings, by the protocol, and **1.4x to 2.7x** the uploads of 1 KiB. Over HTTP/3 one core with HttpAsm gets more of those done than four with .NET's: 53,000 a second beside 42,300.
-  - C# stays ahead in one of the twenty pairs: answers of 1 MiB over HTTP/1.1 without TLS, where HttpAsm brings 0.83x.
+- **Four cores of C# beside four cores of assembly**, in requests a second on a Core i9-13900K ([every figure](https://asmfoundation.github.io/HttpAsm/benchmarks/four-cores.html)):
+  - ASP.NET Core - the same application answers **1.5x to 2.8x** the requests that it does on Kestrel: 1,070,000 a second over HTTP/1.1 where Kestrel has 454,000, and 3,100,000 over HTTP/2 where it has 1,090,000.
+  - HTTP/3 servers - HttpAsm by itself answers 2,370,000 requests a second, Kestrel 189,000. HttpAsm's ASP.NET Core server does not speak HTTP/3 yet.
+  - `HttpClient` - **1.5x** the small answers that .NET 10's handler gets over HTTP/1.1 with TLS and over HTTP/3, and over HTTP/2 **2.2x** the answers of 1 MiB. Small requests without TLS are level on this PC, and so are small answers over HTTP/2. Over HTTP/3 one core with HttpAsm gets more done than four with .NET's: 170,000 uploads of 1 KiB a second beside 99,600.
+  - C# stays ahead in one of the twenty pairs, answers of 1 MiB over HTTP/3 (0.73x). Four others are level. With a connection for each worker (`Http2ConnectionPerWorker`) HttpAsm does 2.2x to 4.1x what .NET's handler does for 1 MiB over HTTP/2 and HTTP/3.
+  - A Xeon of 2013 does a fifth to two thirds of these rates, with HttpAsm ahead by 1.9x to 2.4x under ASP.NET Core and by 1.4x to 2.9x for small answers to `HttpClient`.
 - **Less processor time for the same requests**, on one core ([every run](https://asmfoundation.github.io/HttpAsm/benchmarks/)):
   - `HttpClient` - for small requests, 32 at a time, .NET 10's handler takes **3.1x to 3.7x** as much over HTTP/3, **1.5x to 2.0x** over HTTP/1.1 and **1.2x** over HTTP/2. One request at a time costs up to 1.6x as much with ours, except over HTTP/3.
-  - ASP.NET Core - for a small answer Kestrel takes **1.93x** as much over HTTP/1.1 and **2.38x** over HTTP/2.
+  - ASP.NET Core - for a small answer Kestrel takes **2.9x** as much over HTTP/1.1 and **3.5x** over HTTP/2 on the Core i9, **1.9x** and **2.4x** on the Xeon.
   - HTTP/3 servers - nginx takes **3.9x** as much for a small answer, h2o **2.9x**, ngtcp2 **1.9x**. For answers of 1 MiB nginx is level.
 - **Held to other people's tests** - all 146 of h2spec, about 1,080 of BoringSSL's TLS tests, the QUIC interop runner in both roles, 3,606 of the 4,313 tests that .NET's own handler passes, 441 of grpc-dotnet's 449. Each of the others has [its reason in writing](https://asmfoundation.github.io/HttpAsm/proof/dotnet-tests.html).
 - **Every MUST, SHOULD and MAY of 103 documents is a row of [a registry](https://asmfoundation.github.io/HttpAsm/proof/registry.html)** - 5,678 rows: 3,288 proven by a test that names them, 2,282 deferred with a reason, 108 open (HTTP caching).
@@ -62,32 +63,32 @@ The four share one version, and each takes the ones it needs at exactly that ver
 - **Content codings** - DEFLATE, zlib and gzip, Brotli, Zstandard.
 
 ### ⚡ Performance
-**Four cores of C#, four cores of assembly** (a Xeon E5-2690 v2, 2026-12-28 and 29)
+**Four cores of C#, four cores of assembly** (a Core i9-13900K, 2026-12-29; beside it the ratios of a Xeon E5-2690 v2, 2026-12-28 and 29)
 
-The program is the same C# on both sides. Below it is what .NET 10 brings, or HttpAsm. Each side had four whole cores to itself and its load on others; a ratio is the median of paired rounds (ten on four cores, three to ten on one), and above 1 HttpAsm is ahead. The rates are this machine's: HttpAsm by itself answers 300,000 HTTP/1.1 requests a second here, and answered 907,096 and 1,022,993 [on a Core i9-13900K](https://asmfoundation.github.io/HttpAsm/benchmarks/four-cores.html#a-rate-belongs-to-its-machine).
+The program is the same C# on both sides. Below it is what .NET 10 brings, or HttpAsm. Each side had four cores and its load others; a ratio is the median of paired rounds, and above 1 HttpAsm is ahead. The rates are the Core i9's, a PC with Linux under Windows (WSL2) and in use meanwhile. [A rate belongs to its machine](https://asmfoundation.github.io/HttpAsm/benchmarks/four-cores.html#a-rate-belongs-to-its-machine): HttpAsm by itself answers 1,470,000 HTTP/1.1 requests a second there, and 300,000 on the Xeon of 2013.
 
-| Requests a second, four cores each | C#: Kestrel | Assembly: HttpAsm, the same application | | on one core | HttpAsm by itself, no .NET |
+| Requests a second, four cores each | C#: Kestrel | Assembly: HttpAsm, the same application | | on one core | on a Xeon of 2013 | HttpAsm by itself, no .NET |
+|---|---:|---:|---:|---:|---:|---:|
+| HTTP/1.1 | 454,000 | 1,070,000 | **2.42x** | 2.94x | 2.03x | 1,470,000 |
+| HTTP/1.1, a JSON answer | 408,000 | 981,000 | **2.45x** | 2.71x | 2.10x |  |
+| HTTP/2 | 1,090,000 | 3,100,000 | **2.84x** | 3.50x | 2.38x | 6,950,000 |
+| HTTP/1.1, pipelined | 2,620,000 | 3,780,000 | **1.48x** | 1.35x | 1.87x | 11,000,000 |
+| HTTP/3, answers of 128 octets | 189,000 | not yet | | | | 2,370,000 |
+
+| Requests a second, four cores each | C#: `SocketsHttpHandler` | Assembly: `HttpAsmHandler` | | on one core | on a Xeon of 2013 |
 |---|---:|---:|---:|---:|---:|
-| HTTP/1.1 | 134,000 | 290,000 | **2.03x** | 1.91x | 300,000 |
-| HTTP/1.1, a JSON answer | 132,000 | 284,000 | **2.10x** | 1.95x |  |
-| HTTP/2 | 579,000 | 1,350,000 | **2.38x** | 2.39x | 2,020,000 (2.4 cores busy) |
-| HTTP/1.1, pipelined | 889,000 | 1,690,000 | **1.87x** | 1.56x | 3,130,000 |
-| HTTP/3, answers of 128 octets | 68,800 | not yet | | | 769,000 (2.2 cores busy) |
+| HTTP/1.1 | 301,000 | 305,000 | 1.02x | 1.24x | 1.78x |
+| HTTP/1.1 over TLS | 189,000 | 284,000 | **1.53x** | 1.61x | 2.93x |
+| HTTP/2 over TLS | 490,000 | 469,000 | 0.99x | 1.33x | 1.38x |
+| HTTP/3 | 198,000 | 283,000 | **1.46x** | 3.29x | 1.82x |
 
-| Requests a second, four cores each | C#: `SocketsHttpHandler` | Assembly: `HttpAsmHandler` | | on one core |
+| HttpAsm's requests a second over .NET's, on the Core i9 and on the Xeon | HTTP/1.1 | HTTP/1.1 over TLS | HTTP/2 over TLS | HTTP/3 |
 |---|---:|---:|---:|---:|
-| HTTP/1.1 | 92,300 | 164,000 | **1.78x** | 2.21x |
-| HTTP/1.1 over TLS | 50,000 | 147,000 | **2.93x** | 3.39x |
-| HTTP/2 over TLS | 210,000 | 295,000 | **1.38x** | 1.14x |
-| HTTP/3 | 87,200 | 158,000 | **1.82x** | 4.30x |
+| Uploads of 1 KiB | 0.97x, 1.61x | **1.46x**, 2.66x | **1.19x**, 1.39x | **2.24x**, 2.52x |
+| Answers of 1 MiB | **1.31x**, 0.83x | **1.14x**, 1.23x | **2.19x**, 1.74x | 0.73x, 1.05x |
+| Uploads of 1 MiB | 0.95x, 1.04x | **1.36x**, 1.39x | **2.16x**, 1.99x | **1.84x**, 1.42x |
 
-| HttpAsm's requests a second over .NET's | HTTP/1.1 | HTTP/1.1 over TLS | HTTP/2 over TLS | HTTP/3 |
-|---|---:|---:|---:|---:|
-| Uploads of 1 KiB | **1.61x** | **2.66x** | **1.39x** | **2.52x** |
-| Answers of 1 MiB | 0.83x | **1.23x** | **1.74x** | **1.05x** |
-| Uploads of 1 MiB | 1.04x | **1.39x** | **1.99x** | **1.42x** |
-
-C# is ahead in one of the twenty pairs, answers of 1 MiB over HTTP/1.1 without TLS: 2,540 a second against 2,080. Kestrel with the settings of .NET's own TechEmpower entry does 1.01x to 1.13x of what it does as it comes, and HttpAsm 1.68x to 2.32x of that. [Every setting, how it was measured, and the command to ask it again](https://asmfoundation.github.io/HttpAsm/benchmarks/four-cores.html).
+C# is ahead in one of the twenty pairs on the Core i9, answers of 1 MiB over HTTP/3 (0.73x), and in one on the Xeon, answers of 1 MiB over HTTP/1.1 without TLS (0.83x). With `Http2ConnectionPerWorker` the first is HttpAsm's, 2.23x. In four more the rounds on the Core i9 cannot tell the two handlers apart (0.95x to 1.02x). Kestrel with the settings of .NET's own TechEmpower entry does 1.06x to 1.11x of what it does as it comes, and HttpAsm 1.31x to 2.75x of that. [Every setting, how it was measured, and the command to ask it again](https://asmfoundation.github.io/HttpAsm/benchmarks/four-cores.html).
 
 *The other's processor time ÷ HttpAsm's, for the same requests on one core. Above 1, HttpAsm is the cheaper. Two figures are two machines.*
 
@@ -101,11 +102,12 @@ C# is ahead in one of the twenty pairs, answers of 1 MiB over HTTP/1.1 without T
 | Uploads of 1 MiB, 4 at a time | 0.99, 1.03 | 1.31, 1.39 | 2.85, 2.20 | 2.15, 1.76 |
 | One small request at a time | 0.93, 0.62 | 0.92, 1.06 | 1.16, 0.93 | 1.42, 1.79 |
 
-**ASP.NET Core against Kestrel** (the packages, a Xeon E5-2690 v2, 2026-12-28 and 29)
+**ASP.NET Core against Kestrel** (the packages, a small answer)
 
 | | HTTP/1.1 | HTTP/1.1, JSON | HTTP/2 | HTTP/1.1, pipelined |
 |---|---:|---:|---:|---:|
-| A small answer | 1.93 | 1.98 | 2.38 | 1.58 |
+| A Core i9-13900K, 2026-12-29 | 2.95 | 2.72 | 3.54 | 1.36 |
+| A Xeon E5-2690 v2, 2026-12-28 and 29 | 1.93 | 1.98 | 2.38 | 1.58 |
 
 **The library's server over HTTP/3** (a Core i9-13900K, 2026-12-11)
 

@@ -2,8 +2,26 @@
 
 ## Whole servers
 
-**2026-11-23** (build f75c380, `run.sh`): 4 workers per server, 5 rounds of 10 s, a "Hello, World!" answer, so the
-protocol's work dominates. Medians; the CPU per request's range over the rounds in brackets:
+A "Hello, World!" answer, so the protocol's work dominates; four workers for each server, on a Core i9-13900K.
+
+**2026-12-29.** The build of 2026-11-23, the released version and `main` of that morning (ea900187a) in turns with nginx and h2o, twelve starts of each and two seconds a measurement, with the loads of `run.sh`. Medians; in brackets the interval that is right
+95 times in a hundred:
+
+| Scenario | the build of 2026-11-23 | 0.1.0-prerelease1 | `main` on 2026-12-29 (not released yet) | nginx 1.24 | h2o 2.2.5 |
+|---|---:|---:|---:|---:|---:|
+| `h1`: requests/s | 1,490,000 | 1,480,000 | 1,520,000 | 839,000 | 487,000 |
+| `h1`: CPU µs/request | 2.64 | 2.64 | 2.55 | 4.78 | 7.94 |
+| `h1`: requests in the same CPU time, over the first column's | 1 | 1.00 (0.93-1.04) | 1.01 (0.98-1.07) | 0.55 (0.52-0.56) | 0.33 (0.32-0.35) |
+| `h1-pipelined`: requests/s | 11,400,000 | 12,300,000 | 12,400,000 | 1,250,000 | 817,000 |
+| `h1-pipelined`: CPU µs/request | 0.347 | 0.319 | 0.310 | 3.18 | 4.89 |
+| `h1-pipelined`: requests in the same CPU time, over the first column's | 1 | 1.09 (1.07-1.13) | 1.10 (1.08-1.14) | 0.11 (0.11-0.11) | 0.07 (0.07-0.07) |
+| `h2`: requests/s | 7,030,000 | 7,350,000 | 7,180,000 | 914,000 | 1,370,000 |
+| `h2`: CPU µs/request | 0.552 | 0.502 | 0.506 | 4.38 | 2.92 |
+| `h2`: requests in the same CPU time, over the first column's | 1 | 1.09 (1.07-1.10) | 1.09 (1.05-1.11) | 0.13 (0.12-0.13) | 0.19 (0.18-0.19) |
+
+For a request nginx takes 1.8 times the CPU time of the released version, 10 times pipelined and 8.7 times over HTTP/2; h2o 3.0, 15 and 5.8 times. The version itself does as much as November's build over HTTP/1.1 and 1.09 times as much pipelined and over HTTP/2. Each server's CPU time is read within the load's own window: behind it nginx and h2o still answer what stands in their sockets, which nobody counts, and with that in it they seemed up to 12% dearer.
+
+**2026-11-23** (build f75c380, `run.sh`): 5 rounds of 10 s. Medians; the CPU per request's range over the rounds in brackets:
 
 | Scenario | HttpAsm | same build (A/A) | HTTP/1.1-only build | nginx 1.24 | h2o 2.2.5 |
 |---|---:|---:|---:|---:|---:|
@@ -13,6 +31,9 @@ protocol's work dominates. Medians; the CPU per request's range over the rounds 
 | `h1-pipelined`: CPU µs/request | 0.55 (0.53-0.61) | 0.55 (0.54-0.59) | 0.55 (0.54-0.57) | 6.04 | 8.89 |
 | `h2` (h2load): requests/s | 4,573,014 | | | 574,250 | 939,066 |
 | `h2`: CPU µs/request | 0.90 (0.81-0.94) | | | 7.36 | 4.62 |
+
+The requests a second of this table are too high, for the load generators went by a clock that ran slow there ([Conditions](method.md#conditions)). At 4.13 µs a request four workers cannot answer more than 970,000 a second. The CPU times are right. The machine is the same as above, and its
+processor ran at 2.9 GHz then and at 4.0 GHz on 2026-12-29.
 
 Per request, HttpAsm used about half of nginx's CPU time without pipelining, about a tenth with it, and an eighth of
 nginx's (a fifth of h2o's) over HTTP/2. The HTTP/1.1-only build's 4.11 µs against the full build's 4.13, where the A/A
@@ -31,7 +52,7 @@ In `h1` the kernel's networking is most of the 3.8 µs and moves more than any p
 HTTP/2 scenarios, where user space is a larger part of each request, show the parsers' gain above the noise.
 
 Another machine gives other rates. On a Xeon of 2013 the build of 2026-11-23 answers 306,000 `h1` requests a second, and nginx 169,000:
-[A rate belongs to its machine](four-cores.md#a-rate-belongs-to-its-machine) has both machines beside each other, and what became of the server since.
+[A rate belongs to its machine](four-cores.md#a-rate-belongs-to-its-machine) has both machines beside each other.
 
 ## What a connection holds
 

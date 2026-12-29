@@ -32,6 +32,10 @@ in C takes 5% fewer over HTTP/1.1. See [What a turn's order is worth](https://as
 **What a program may notice:** an answer that was given may wait for the handlers of requests that came at the same time over other connections. How many these are follows from how long requests took lately, so that on the whole nobody waits longer than before: where
 handlers take their time, from some 50 µs on, each connection's answers leave before the next one's handler runs. A handler that blocks its worker holds up these answers as well now; it always held up every other connection.
 
+### Added: a program that keeps a virtual machine's processors awake while something is measured (2026-12-29)
+
+`benchmarks/awake.c`: with both ends of a benchmark on one virtual machine, whoever is measured pays for waking the other one, under WSL2 more than a small request takes by itself. Its head says how much that was, and where the program does harm.
+
 ### Added: two measurements (2026-12-29)
 
 `benchmarks/server/server.sh latency`: how long requests take that come at a rate of their own, to handlers that are quick, slow or both, at several builds of the library in turn. And `benchmarks/aspnetcore/starts.py`: what a request costs one build of the ASP.NET Core server beside

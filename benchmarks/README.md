@@ -2351,8 +2351,12 @@ What it shows:
   and all three ranges overlap; pipelined, all three measure 0.55. The design of
   [docs/DESIGN.md](../docs/DESIGN.md) section 4 stays.
 - **Throughput alone would mislead:** the same build ran at 1.02 and 0.91 million requests/s in
-  `h1`, 12% apart, because one request per connection at a time leaves the load generator and
-  the loopback as much in charge as the server. CPU time per request is the measure.
+  `h1`, 12% apart, for the same CPU time a request, which is the measure. (Until 2026-12-29 this page
+  gave the load generator and the loopback as the reason. It was the clock. The two that programs ask ran
+  slow in this Linux, and the one that wrk reads was put right by jumps, which made two of that process's
+  five rounds look a fifth longer than they were; without them its median would be about a million as well.
+  Where no jump fell in, four workers seem to have 4.2 to 4.3 processors busy: the rates of this run are
+  too high, by 5% or more. See the method's page, Conditions.)
 - **Against nginx and h2o:** per request, HttpAsm uses about half of nginx's CPU time without
   pipelining, about a tenth with it, and an eighth of nginx's (a fifth of h2o's) over HTTP/2.
 

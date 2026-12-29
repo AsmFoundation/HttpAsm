@@ -5,6 +5,28 @@ the CPU per request; the comparison is paired - the median of the round-by-round
 Above 1, HttpAsm's server is the cheaper. Two machines have run it: compare within one table, never across them. Each table is of one start of each server, and a start moves
 what a request costs a .NET server by up to a tenth either way for as long as it lives (twelve starts of two equal builds, 2026-12-29): what lies closer together than that is level.
 
+## A Core i9-13900K, 2026-12-29
+
+The packages of 0.1.0-prerelease1 as nuget.org gives them, under WSL2 (Linux 5.15, ASP.NET Core 10.0.16) on a PC in use, on one core; five interleaved rounds of 4 s, the load's processors kept awake ([why](method.md#conditions)):
+
+| Scenario | Kestrel | rings, the taker (`SinglethreadDecoupled`, the default) | rings, the thread pool (`OffloadToThreadPool`) | `Inlined` |
+|---|---:|---:|---:|---:|
+| HTTP/1.1 | 9.44 µs | 3.20 µs, **2.95x** | 5.09 µs, 1.91x | 3.91 µs, 2.38x |
+| HTTP/1.1, a JSON answer | 8.84 µs | 3.26 µs, **2.72x** | 6.46 µs, 1.58x | 4.66 µs, 1.85x |
+| HTTP/2 | 3.68 µs | 0.956 µs, 3.54x | 3.11 µs, 1.09x | 0.926 µs, **3.66x** |
+| HTTP/1.1, pipelined | 1.48 µs | 1.08 µs, 1.36x | 2.53 µs, 0.62x | 0.932 µs, **1.60x** |
+
+On four of its cores, with a worker on each, ten rounds (requests a second, and Kestrel's other settings: [C# and assembly on four cores](four-cores.md)):
+
+| Scenario | Kestrel | rings, the taker (`SinglethreadDecoupled`, the default) | rings, the thread pool (`OffloadToThreadPool`) | `Inlined` |
+|---|---:|---:|---:|---:|
+| HTTP/1.1 | 7.68 µs | 3.75 µs, **2.14x** | 7.39 µs, 1.07x | 4.32 µs, 1.86x |
+| HTTP/1.1, a JSON answer | 8.32 µs | 4.09 µs, **2.12x** | 7.75 µs, 1.09x | 5.12 µs, 1.69x |
+| HTTP/2 | 3.64 µs | 1.26 µs, **2.87x** | 2.37 µs, 1.54x | 1.28 µs, 2.85x |
+| HTTP/1.1, pipelined | 1.52 µs | 1.07 µs, **1.45x** | 2.47 µs, 0.64x | 1.17 µs, 1.37x |
+
+Pipelined requests with `OffloadToThreadPool` take 1.6 times Kestrel's CPU here, on one core and on four. On the Xeon the two are level there (1.05x on one core, 0.97x on four). Everywhere else each of the three models costs less than Kestrel, on both machines.
+
 ## A Xeon E5-2690 v2, 2026-12-29: the next version
 
 Linux 6.12 in a virtual machine, ASP.NET Core 10.0.16, HttpAsm 07239a78 (not released yet), six interleaved rounds of 3 s:

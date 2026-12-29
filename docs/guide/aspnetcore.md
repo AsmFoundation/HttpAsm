@@ -51,8 +51,9 @@ the cheaper; below 1, Kestrel is:
 | HTTP/2 | 2.38× | 1.66× | 2.28× |
 | HTTP/1.1, pipelined | 1.58× | 1.05× | 1.43× |
 
-So each model costs less than Kestrel in all of them. How much less depends on the machine: on an i9-13900K HTTP/1.1 cost
-3.07 times less than on Kestrel in the default model (2026-12-05). See [The ASP.NET Core server](../benchmarks/aspnetcore.md).
+So each model costs less than Kestrel in all of them. How much less depends on the machine: on one core of a Core i9-13900K the default model
+takes 2.95 times less than Kestrel over HTTP/1.1, 2.72 for a JSON answer, 3.54 over HTTP/2 and 1.36 pipelined (2026-12-29). Pipelined requests with
+`OffloadToThreadPool` take 1.6 times as much as Kestrel there. See [The ASP.NET Core server](../benchmarks/aspnetcore.md).
 
 In the next version (not released yet) `Inlined` costs little more than the default model, and 1.9 to 2.9 times less than Kestrel. What holds its worker up stays the same.
 

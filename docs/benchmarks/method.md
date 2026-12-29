@@ -51,8 +51,9 @@ AVX-512 is not timed on a machine without it; `tests/native/tiers` still proves 
 
 A whole server runs with its workers pinned, the load generator (wrk, h2load, or HttpAsm's own QUIC load) on other
 cores, in rounds of 10 seconds, and the measure is **the server's CPU time per request** (or per octet), from the
-kernel's accounting: throughput alone misleads where the load generator and the loopback are as much in charge as the
-server - the same build ran at 1.02 and 0.91 million requests a second in one run, 12% apart.
+kernel's accounting: throughput alone misleads, for the load generator, the loopback and the clock are as much in charge of
+it as the server. The same build ran at 1.02 and 0.91 million requests a second in one run, 12% apart, for the same CPU time a
+request: in two of its rounds that machine's clock had jumped ([Conditions](#conditions)).
 
 - **`run.sh`:** HttpAsm, an A/A twin, the HTTP/1.1-only build, nginx and h2o, cleartext.
 - **`ab.sh`:** two builds of HttpAsm interleaved, with an A/A twin.
@@ -82,6 +83,13 @@ For a change to what every connection has or every request takes: two builds of 
 
 - **The development machine is shared** with other work; each record notes the host's load when it mattered, and
   every A/A control's spread. A run whose controls drift is repeated.
+- **Its clock ran slow, and its rates had that in them until 2026-12-29.** In its Linux under WSL2 a time keeper bends the two clocks that programs ask. `CLOCK_MONOTONIC` and `CLOCK_REALTIME` counted 0.90 to 0.93 of the seconds that passed on that day, and now and
+  then the second one jumps ahead by a second or two to make up for it. `CLOCK_MONOTONIC_RAW`, which nobody bends, agrees with Windows' performance counter to the fourth digit. h2load reckons by the first of the two and wrk by the second. So the requests and the megabytes a second that these pages have from that machine
+  with an earlier date can be a tenth off: too high as a rule, and too low where a jump fell into one of wrk's rounds. The run of 2026-11-23 shows both, for by its clock four workers kept 4.0 to 4.4 processors busy in most rounds, and 3.5 to 3.7 in some of wrk's. Everything else is right as it stands. The kernel counts processor time by another clock
+  (1.000 of the raw one, for a thread that computes without a pause), and the microbenchmarks ask the raw clock. Since that day the load generators there are given the raw clock too.
+- **On one core of it the other end is kept awake,** since the same day. With both ends on one machine, whoever is measured wakes the other one's threads, and where these sleep on virtual processors each wake is a trip through the hypervisor: 7 to 13 µs of the waker's CPU time under WSL2, where a small request takes a client 7 to 10 by itself. A peer on
+  another machine costs nothing of the kind, and what is paid differs between the two sides of a comparison. `benchmarks/awake.c` keeps the other end's processors from sleeping. On four cores it makes no difference to a comparison. The Xeon's figures are without it: its hypervisor wakes a processor for next to nothing, and the program only takes threads there that the measured
+  cores need.
 - **Confine and pin:** microbenchmarks pin one thread to one performance core.
 - **Where others work too** (`quiet.sh`), a measurement waits until they leave the machine alone, and is made again where they did not while it lasted. A report says how often.
 - **Results from different runs are not compared:** each comparison is within one run.
