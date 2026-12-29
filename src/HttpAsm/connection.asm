@@ -1205,7 +1205,7 @@ send_continue:
 ; (the engine queued it) and closes after it, with a closing response's linger. So every caller
 ; - a read's completion, a send's, a deferred answer - moves the records too.
 ; At the end the input goes back to the worker unless a message is still in it (ha_conn_rest): this is the one
-; place that every octet read passes through before the worker turns to something else.
+; place that every octet read passes through before the worker's turn ends.
 ;   In: rdi = conn (open: neither closed nor a zombie). Clobbers every caller-saved register.
 ;   Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -1274,13 +1274,40 @@ ha_conn_drive:
 .end:
 
 ; -----------------------------------------------------------------------------
+; ha_conn_serve: a drive's first half, for a connection that a read has just brought something for: its records are opened (HTTPS), and
+; what the input holds is answered into the output. What it was read into goes back to the worker with that, for the next one's answer.
+; Nothing is sent, and nothing is concluded: a TLS failure, the peer's end, back-pressure and what more there may be to do are
+; ha_conn_drive's, which has to follow before the turn ends (serve_read).
+;   In: rdi = conn (open: neither closed nor a zombie). Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_conn_serve:function hidden (ha_conn_serve.end - ha_conn_serve)
+align 16
+ha_conn_serve:
+    push    rbx                             ; (aligned for the calls)
+    mov     rbx, rdi
+    cmp     qword [rbx + conn.tls], 0
+    je      .process
+    call    ha_tls_read
+    mov     rax, [rbx + conn.tls]
+    test    dword [rax + tlsc.flags], TC_FAILED
+    jnz     .rest                           ; nothing of a broken stream is answered (RFC 9846 6.2): the drive sends the alert
+.process:
+    mov     rdi, rbx
+    call    ha_conn_process
+.rest:
+    mov     rdi, rbx
+    pop     rbx
+    jmp     ha_read_rest                    ; (a tail call: it keeps to this contract)
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_conn_process: everything the input holds, until it needs more bytes, waits for a deferred
 ; exchange, must close, or has more output waiting than HA_OUTPUT_HIGH.
 ;   In: rdi = conn (not a zombie). Out: eax = 1 when it stopped for back-pressure (complete
 ;   requests may wait in the input: process again once the output drained), 0 otherwise.
 ;   Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15. May close the connection
 ;   only through a closing response (C_CLOSE_AFTER): the caller flushes, and the flush closes.
-;   Callers use ha_conn_drive, which handles both.
+;   Callers use ha_conn_drive, which handles both; ha_conn_serve leaves them to the drive behind it.
 ; -----------------------------------------------------------------------------
 ; The frame: [rsp] the chunked decoder's produced count, [rsp + 8] the trailer count, [rsp + 16]
 ; a limits record (16), then:

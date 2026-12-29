@@ -26,7 +26,11 @@ typedef struct httpasm_exchange httpasm_exchange;   /* one request and its respo
 /* Called on a worker thread for each complete request (head, body, trailers). The handler
  * answers with httpasm_exchange_respond before returning, or calls httpasm_exchange_defer and
  * answers later from any thread. It must not block the worker for long: every connection of
- * that worker waits meanwhile. A handler that returns without either answers 500, which ends an
+ * that worker waits meanwhile, and so may answers that are given already. For a worker on epoll reads from
+ * several connections, calls their handlers one after the other, and only then sends. How many it takes at a
+ * time follows from how long handlers took lately: where they take their time, each connection's answers are
+ * sent before the next one's handler runs.
+ * A handler that returns without either answers 500, which ends an
  * HTTP/1.1 connection, and over HTTP/2 and HTTP/3 its stream alone (over hq-interop, which has no
  * statuses, the stream is reset with 500).
  * A worker's stack is the C library's default - glibc's is 8 MiB unless ulimit -s says less -, and 1.5 MiB

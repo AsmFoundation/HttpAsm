@@ -23,6 +23,13 @@
 ; connection code (connection.asm): only the waiting, and who issues the receives and sends,
 ; differ.
 ;
+; A turn under epoll: the worker reads from the sockets that are ready first, then has what came served - the parser and the
+; handler, one connection after the other - and then sends (serve_read). Each of the three finds its code and its data in the
+; caches. Until 2026-12-28 it went through all three with each connection in its turn: the same instructions, and 1.1 to 1.35 times
+; the cycles where the handler is an ASP.NET Core application, for the kernel's and the application's memory put each other
+; out of the caches with every request. How many connections it takes at a time follows from how long requests took lately:
+; where they take long it is one, as before. (Under io_uring the kernel receives and sends for all of a turn as it is.)
+;
 ; Delivery: by default each complete request is one call of the options' handler, on its
 ; worker. With ring_slots instead (the ASP.NET Core server's SinglethreadDecoupled: its P0 measured
 ; it against .NET's queues and a batch call per turn, docs/DESIGN.md section 7), the worker defers
@@ -2296,11 +2303,12 @@ accept_all:
     ret
 
 ; -----------------------------------------------------------------------------
-; read_ready: a connection's socket is readable (or its peer half-closed). HTTPS (conn.tls): the
-; records land in tlsc.tin instead of the input, and ha_conn_drive takes them in (tls.asm). What it reads into is borrowed
-; first (ha_read_borrow), and goes back at once where the socket had nothing after all. Without memory for that the
-; connection closes: left open, its socket would stay readable, and the worker would come back to it for good.
-;   In: rdi = conn, esi = the epoll events. Keeps rbx, rbp, r12-r15 (r13 saved here). Clobbers
+; read_ready: a connection's socket is readable (or its peer half-closed). What came is served with that of the turn's other reads,
+; as far as these are worth waiting for: here is decided how many make a portion (serve_read). HTTPS (conn.tls): the records land
+; in tlsc.tin instead of the input, and ha_tls_read takes them in (tls.asm). What it reads into is borrowed first (ha_read_borrow),
+; and goes back at once where the socket had nothing after all. Without memory for that the connection closes: left open, its socket
+; would stay readable, and the worker would come back to it for good.
+;   In: rbx = worker, rdi = conn, esi = the epoll events. Keeps rbx, rbp, r12-r15 (r13 saved here). Clobbers
 ;   the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
@@ -2311,6 +2319,32 @@ read_ready:
     jnz     .drain
     test    dword [r13 + conn.flags], C_DEFERRED
     jnz     .deferred_event
+    mov     ecx, [rbx + worker.unserved_count]
+    test    ecx, ecx
+    jz      .first
+    ; Others were read before it in this turn. If it joins them, the answer to each comes later by its read and by what its requests take.
+    ; Once all these waits together would be more than they are worth (serve_read), the others are served first, and it begins the next portion.
+    mov     rax, [rbx + worker.serve_mean]
+    shr     rax, HA_SERVE_MEMORY
+    add     rax, HA_SERVE_READ
+    imul    rax, rcx
+    add     rax, [rbx + worker.unserved_waits]
+    cmp     rax, [rbx + worker.serve_worth]
+    jae     .others_first
+    mov     [rbx + worker.unserved_waits], rax
+    ; And each of them holds a buffer until it is served. One more for this one, and what the serving needs, or they are served first as
+    ; well: with few buffers a worker serves few at a time, and every one all the same.
+    mov     rdi, rbx
+    mov     esi, HA_SERVE_BUFFERS + 1
+    call    ha_buffers_ready
+    test    eax, eax
+    jz      .joined
+.others_first:
+    call    serve_read
+.first:
+    mov     qword [rbx + worker.unserved_waits], 0
+.joined:
+    mov     rdi, r13
     call    ha_read_borrow                  ; (rdi: the connection)
     test    eax, eax
     jnz     .close
@@ -2345,8 +2379,17 @@ read_ready:
     js      .close
     add     [r13 + conn.rlen], rax
     INPUT_PROGRESS r13, rax                 ; a body's octets keep it alive, a head's do not
-    mov     rdi, r13
-    call    ha_conn_drive
+.noted:                                     ; (rax: the octets that came)
+    ; Served with the others of its portion (serve_read), unless so much has come that the first of it would be out of the caches by then:
+    ; now. An event brings a connection here once at the most, so there is room for all.
+    mov     ecx, [rbx + worker.unserved_count]
+    mov     [rbx + worker.unserved + rcx * 8], r13
+    inc     dword [rbx + worker.unserved_count]
+    add     eax, [rbx + worker.unserved_octets]
+    mov     [rbx + worker.unserved_octets], eax
+    cmp     eax, HA_SERVE_OCTETS
+    jb      .out
+    call    serve_read
     jmp     .out
 .tls:
     ; HTTPS: into tin's room. A full tin waits for the records it holds to be taken in, which the
@@ -2372,9 +2415,7 @@ read_ready:
     mov     rcx, [r13 + conn.tls]
     add     [rcx + tlsc.tin_len], rax
     INPUT_PROGRESS r13, rax                 ; (a body's records count, as its octets do)
-    mov     rdi, r13
-    call    ha_conn_drive
-    jmp     .out
+    jmp     .noted
 .tls_again:
     mov     rax, [r13 + conn.tls]
     jmp     .tls
@@ -2445,6 +2486,103 @@ read_ready:
 .out:
     pop     r13
     ret
+
+; -----------------------------------------------------------------------------
+; serve_read: a portion: the connections that were read from since the last one are served, all of them, and then all of them send (this file's
+; header, "A turn under epoll"). The handler runs in the first part, so its code and data stay in the caches from one request to the next,
+; where a send and a receive in between had the kernel's in their place.
+;   How many make a portion (read_ready decides it, one by one): a portion less is a switch less between the two, some us (HA_SERVE_SWITCH) that all
+; win who are still to be served: those of the turn, and those that will come before the worker rests, for whom as many stand as came since it did
+; (worker_main, .events). But an answer that is there waits for the handlers of all that are behind it in its portion. So connections join as long as the
+; waits of a portion's answers, added up, stay below what one switch is worth. With quick handlers these are five of a dozen, and all that the turn has on
+; a worker that has been busy for a while. With handlers of 50 us, on one that has not, it is one: read, served and sent by itself, as it always was. What a
+; connection's requests will take nobody knows; the mean of what they took lately stands for it (worker.serve_mean).
+;   Three other rules were built and measured first (docs/DESIGN.md section 7, "a turn's three phases"). A millisecond for any portion: handlers
+; of 50 us then had a fifth more at the 99th percentile, at two thirds of a processor. So many us for each connection that is left: those of 20 us
+; had 8% more in the median, for all were read before the first was served. And one by one for a while behind a handler that took a millisecond:
+; where one of a hundred takes five, the others still waited 4% longer on the average. By the mean they do not.
+;   A mean can be wrong, so while a portion is served what is ready leaves once HA_SERVE_US are over. Nor do large answers wait for each other: once
+; HA_SERVE_OCTETS are ready they leave, while the caches have them still, and their buffers take the next ones. Each connection would need its
+; own otherwise, and none would be read from a cache.
+;   In: rbx = worker (.unserved_count may be 0). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+serve_read:
+    mov     ecx, [rbx + worker.unserved_count]
+    test    ecx, ecx
+    jz      .none
+    dec     ecx
+    or      rcx, [rbx + worker.serve_since]
+    jz      .lone
+    push    rbp                             ; since when the ones that send next are served, us
+    push    r13                             ; when the last one was served
+    push    r14                             ; how many were served
+    push    r15                             ; how many of these sent
+    sub     rsp, 8                          ; the octets that wait to be sent; four pushes + 8: aligned for the calls
+    xor     r14d, r14d
+    xor     r15d, r15d
+.begin:
+    mov     qword [rsp], 0
+    call    ha_up_clock
+    mov     rbp, rax
+    mov     r13, rax
+.serve:
+    mov     rdi, [rbx + worker.unserved + r14 * 8]
+    inc     r14d
+    test    dword [rdi + conn.flags], C_CLOSED | C_ZOMBIE
+    jnz     .served                         ; closed since: its memory is there until the reap
+    call    ha_conn_serve
+.served:
+    mov     rdi, [rbx + worker.unserved + r14 * 8 - 8]
+    mov     rcx, [rdi + conn.wlen]
+    sub     rcx, [rdi + conn.wsent]
+    add     [rsp], rcx
+    call    ha_up_clock
+    mov     rcx, rax
+    sub     rcx, r13                        ; so long its requests took, and the mean takes them in
+    mov     r13, rax
+    mov     rdx, [rbx + worker.serve_mean]
+    mov     rsi, rdx
+    shr     rsi, HA_SERVE_MEMORY
+    sub     rdx, rsi
+    add     rdx, rcx
+    mov     [rbx + worker.serve_mean], rdx
+    cmp     r14d, [rbx + worker.unserved_count]
+    je      .send
+    cmp     qword [rsp], HA_SERVE_OCTETS
+    jae     .send
+    sub     rax, rbp
+    cmp     rax, HA_SERVE_US
+    jb      .serve
+.send:
+    mov     rdi, [rbx + worker.unserved + r15 * 8]
+    inc     r15d
+    test    dword [rdi + conn.flags], C_CLOSED | C_ZOMBIE
+    jnz     .sent
+    call    ha_conn_drive
+.sent:
+    cmp     r15d, r14d
+    jb      .send
+    cmp     r14d, [rbx + worker.unserved_count]
+    jne     .begin
+    add     [rbx + worker.serve_since], r14
+    mov     qword [rbx + worker.unserved_count], 0  ; (.unserved_octets with it)
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     rbp
+.none:
+    ret
+.lone:
+    ; It is the only one of its turn, as most are on a worker that has little to do: nobody waits, and nobody looks at the clock. (The mean does
+    ; not hear of it. It is for those that come together, and hears of all of these.)
+    mov     rdi, [rbx + worker.unserved]
+    mov     [rbx + worker.unserved_count], rcx      ; 0, and .unserved_octets with it
+    inc     qword [rbx + worker.serve_since]
+    test    dword [rdi + conn.flags], C_CLOSED | C_ZOMBIE
+    jnz     .none
+    jmp     ha_conn_drive                   ; which serves it as well (a tail call: it keeps to this contract)
 
 ; -----------------------------------------------------------------------------
 ; handle_completions: takes every response other threads posted for deferred exchanges, in
@@ -2888,6 +3026,7 @@ worker_main:
     mov     r12, [rbx + worker.server]
     mov     dword [rbx + worker.up_closed], 0   ; a start again after a stop: upstream calls may start
     mov     dword [rbx + worker.no_pwait2], 0   ; (M5's client, C4a) epoll_pwait2 is tried again at each start
+    mov     qword [rbx + worker.serve_mean], 0  ; (serve_read) nobody knows yet how long requests take
     mov     rdi, rbx
     call    ha_pools_open                       ; (C5) no pool yet
     ; (C3e; C4g) A client engine's worker starts as any thread does and schedules itself by what it does (upstream.asm's up_schedule). A
@@ -3093,6 +3232,16 @@ worker_main:
     call    ha_up_awake                     ; (C4g) the wait was timed
 .events:
     xor     r15d, r15d
+    ; What a switch less is worth in this turn (serve_read): some us to each connection that it has, and to those that come while the worker is as busy
+    ; as it is: about as many as have come since it was not. One that finds a single event, or none, is not.
+    cmp     ebp, 1
+    ja      .busy
+    mov     [rbx + worker.serve_since], r15
+.busy:
+    mov     eax, ebp
+    add     rax, [rbx + worker.serve_since]
+    imul    rax, rax, HA_SERVE_SWITCH
+    mov     [rbx + worker.serve_worth], rax
 .event:
     cmp     r15d, ebp
     jae     .events_done
@@ -3189,6 +3338,7 @@ worker_main:
     je      .event
     cmp     dword [rbx + worker.stopping], 0
     jne     .event
+    call    serve_read                      ; (a request over TLS may wait among its records, where begin_stop does not look)
     call    begin_stop
     jmp     .event
 
@@ -3415,6 +3565,8 @@ worker_main:
     call    begin_stop
 
 .events_done:
+    ; What the turn read is served and sent, before ring delivery: a request either is in the batch that goes out below.
+    call    serve_read
     ; (M4 step 6b) QUIC's input half (quic_driver.asm): the datagrams other workers handed over,
     ; then the timers that came due - before ring delivery, so a request either completes is
     ; published with the turn's. (The loop back here after the answers runs it again: what was

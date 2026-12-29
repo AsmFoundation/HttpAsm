@@ -101,6 +101,14 @@ CLOCK_MONOTONIC_COARSE equ 6
 
 ; ---- Tunables ----
 HA_EVENTS           equ 64          ; epoll events per wait
+; A turn's portions under epoll (server.asm, serve_read):
+HA_SERVE_SWITCH     equ 3           ; us: so much sooner a connection is through that is served behind another one, and not behind a send: 2 with a handler in C, 8 and more with an ASP.NET Core application
+HA_SERVE_READ       equ 3           ; us: a read
+HA_SERVE_MEMORY     equ 6           ; how long a connection's requests take is a mean that forgets: each one served counts for a 2^6th of it
+HA_SERVE_US         equ 1000        ; us: once a portion's requests took so long, against all that this mean had said, the answers that are there leave;
+HA_SERVE_OCTETS     equ 131072      ; no more octets are read before they are served, nor made ready before they are sent, but for the last connection's: half of a small server's
+                                    ; second-level cache. (What it saves is memory: 64 answers of 64 KiB each took a buffer of their own without it)
+HA_SERVE_BUFFERS    equ 2           ; and so many buffers the serving needs beside those that hold what was read: one for an answer, and over TLS one for what the records held
 HA_BUFFER_INITIAL   equ 16384       ; a connection's input to start with; a worker's buffers are so large, four times as large and so
                                     ; on (buffers.asm), and an upstream connection's input starts with so many octets
 HA_STREAM_STACK     equ HA_BUFFER_CLASSES + 1
@@ -647,6 +655,14 @@ struc worker
     .h2_resting_count:  resd 1  ; how many there are
     .h2_look:           resd 1  ; how many of them the look that has begun still has to see
     .buffer_look:       resd 1  ; the stack at which the look at the buffers goes on, where a turn did not end it; else 0
+    ; epoll: the connections that the turn has read from and not served yet, its portion so far, in the order of their events (server.asm, serve_read)
+    .unserved_count:    resd 1
+    .unserved_octets:   resd 1  ; and how much that was (cleared with the count before it, in one store)
+    .unserved_waits:    resq 1  ; us: what their answers will have waited for one another, added up, if requests take as long as they did lately,
+    .serve_worth:       resq 1  ; and what that may be in this turn
+    .serve_mean:        resq 1  ; 2^HA_SERVE_MEMORY times the us that a connection's requests took lately
+    .serve_since:       resq 1  ; how many connections were served since a turn had one event or none: the busier the worker, the more
+    .unserved:          resq HA_EVENTS
     .events:            resb HA_EVENTS * EPOLL_EVENT_SIZE
     ; The Date, in a cache line that changes once a second: threads that answer the worker's requests read it as well (ha_date_now), and
     ; beside something that each turn writes they would wait for the line each time.
@@ -1606,6 +1622,9 @@ extern ha_date_format       ; (rdi = 32-octet buffer) -> the current IMF-fixdate
 extern ha_date_now          ; (rdi = 32-octet buffer, rsi = worker): the same on any thread, from the worker's where that is this second's
 extern ha_conn_process      ; (rdi = conn) -> eax 1 when back-pressure stopped it: parse, dispatch, answer
 extern ha_conn_drive        ; (rdi = conn): process and flush until no more can be done now
+extern ha_conn_serve        ; (rdi = conn): what its input holds is answered, and not sent: a drive comes later
+extern ha_read_rest         ; buffers.asm: (rdi = conn): what it borrowed to read goes back, as far as nothing is in it
+extern ha_buffers_ready     ; buffers.asm: (rdi = worker, esi = how many) -> eax 0, or -ENOMEM: the worker has not so many buffers to lend
 extern ha_conn_flush        ; (rdi = conn) -> eax 0 ok, 1 the connection was closed
 extern ha_conn_close        ; (rdi = conn): close (or turn into a zombie while deferred); freed by ha_conn_reap
 extern ha_conn_reap         ; (rdi = worker): frees the connections closed since the last reap

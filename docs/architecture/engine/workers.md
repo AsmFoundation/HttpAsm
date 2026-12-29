@@ -22,7 +22,7 @@ waits without a timeout at all. Nothing ticks. A turn:
 1. **Wait** - in `epoll_wait`, or in the worker's own `io_uring_enter` (see [Backends](backends.md)). With
    QUIC the wait is to the microsecond (`epoll_pwait2`, or io_uring's own timespec): a pacer's next send or
    an acknowledgment's delay is often under a millisecond away.
-2. **Events:** accept, read, parse, call handlers (or collect the requests for the ring), flush.
+2. **Events:** accept; [read, serve, send](#read-serve-send), each for several connections that are ready.
 3. **QUIC's input:** datagrams other workers handed over, the timers that came due.
 4. **Ring delivery,** when the server uses it: the turn's requests published together.
 5. **Answers posted from other threads:** the worker takes its lock-free stack whole and appends each answer
@@ -34,6 +34,33 @@ waits without a timeout at all. Nothing ticks. A turn:
 7. **Memory:** once a second, while there is any, buffers that no connection needed since go back to the allocator, and HTTP/2 connections that were quiet since are
    folded (see [A server's buffers](../memory-and-threads.md#a-servers-buffers)): a bounded number of each a turn.
 8. **Deadlines:** each TCP connection whose window ended is judged (see [Timers and timeouts](timers.md)).
+
+## Read, serve, send
+
+On epoll a worker reads from several connections that have something, then serves them - parses, and calls the handler or collects the
+request for the ring - and only then sends. Until 2026-12-28 it did the three for one connection after the other. The instructions are
+the same; what changed is where they find their memory. A read and a send are the kernel's, with its own code and data, and behind an
+ASP.NET Core application each had put the application's out of the caches, and the application the kernel's, once a request. Now one
+request finds there what the one before it has used. (On io_uring the kernel reads and sends for all of a turn as it is.)
+
+An answer waits for the handlers that run behind its own. So how many connections make such a portion follows from what that costs and what it saves:
+
+- **A portion less is a switch less** between the kernel and the program, and everybody who is still to be served is some 3 µs sooner through:
+  the others of the turn, and those who come before the worker rests. How many these will be nobody knows. As many as have come since a turn
+  had one event or none stand for them. So a worker that has been busy for a while saves work, and one that has little to do saves time.
+- **A connection more holds up every answer before it,** for a read and for as long as its requests take. That nobody knows either, and the mean of
+  how long requests took lately stands for it. A connection joins as long as all these waits, added up, stay below what a switch less is worth.
+
+With quick handlers that is five of a dozen that come at once, and all that is ready on a worker that has been busy for a while. With handlers of 50 µs it is one
+connection, read, served and sent as before, unless the worker has more to do than it can. A request that comes alone goes alone, without a look at the clock.
+
+Three bounds hold besides:
+
+- **A millisecond.** A mean can be wrong. Once a portion's handlers have taken so long, the answers that are there leave, and the serving goes on.
+- **128 KiB.** Once so much was read it is served, and once so much is ready it leaves, while the caches have it still. So large
+  answers do not pile up in the worker's memory.
+- **Buffers.** What is read lies in a [buffer of the worker's](../memory-and-threads.md#a-servers-buffers) until it is served. A worker that has few, and gets no more,
+  serves what it has read before it reads on.
 
 ## Handlers and rings
 

@@ -3,12 +3,12 @@
 ; connection while it holds something and back with the worker as soon as it does not.
 ;
 ; Why the worker's and not the connection's: a connection is idle nearly all of its life, and a worker is busy with one
-; connection at a time. Until 2026-12-27 each connection had an input, an output and its fields' records from its accept to its
-; close (over TLS two buffers for the records as well), and whatever had grown for one large message stayed so: a kept-alive
-; connection that had once carried 1 MiB held 1 MiB until it closed, beside every other one that had. Memory that belongs to
-; a connection is paid for once a connection; memory that belongs to the worker, once for each connection that has octets
-; waiting at the same moment. And the next connection gets the buffer that the last one used, whose lines are
-; still in the caches, where its own would have left them since its last request.
+; connection at a time, or with those that one turn has read from (server.asm's serve_read). Until 2026-12-27 each connection had
+; an input, an output and its fields' records from its accept to its close (over TLS two buffers for the records as well), and
+; whatever had grown for one large message stayed so: a kept-alive connection that had once carried 1 MiB held 1 MiB until it
+; closed, beside every other one that had. Memory that belongs to a connection is paid for once a connection; memory that
+; belongs to the worker, once for each connection that has octets waiting at the same moment. And the next connection gets the
+; buffer that the last one used, whose lines are still in the caches, where its own would have left them since its last request.
 ;
 ; Who borrows what, and until when:
 ;   - the input (conn.rbuf), with the records of a head's fields in front of it (conn.fields): from the read that brings octets
@@ -99,6 +99,48 @@ ha_buffer_take:
     mov     rdi, rdx
     call    malloc wrt ..plt
     pop     rdx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_buffers_ready: sees to it that so many buffers of the first class lie on their stack for whoever comes next, and makes what is missing.
+;   In: rdi = worker, esi = how many. Out: eax = 0; or -ENOMEM: there are fewer, and there is no memory for more. Clobbers every
+;   caller-saved register. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_buffers_ready:function hidden (ha_buffers_ready.end - ha_buffers_ready)
+align 16
+ha_buffers_ready:
+    cmp     [rdi + worker.buffer_count], esi
+    jb      .short
+    xor     eax, eax                        ; as nearly always
+    ret
+.short:
+    push    rbx
+    push    r12
+    sub     rsp, 8                          ; two pushes + 8: aligned for the calls
+    mov     rbx, rdi
+    mov     r12d, esi
+.make:
+    mov     rdi, [rbx + worker.buffer_extra]
+    add     rdi, HA_BUFFER_INITIAL
+    call    malloc wrt ..plt
+    test    rax, rax
+    jz      .no_memory
+    mov     rdi, rbx
+    mov     rsi, rax
+    mov     rdx, [rbx + worker.buffer_extra]
+    add     rdx, HA_BUFFER_INITIAL
+    call    ha_buffer_give
+    cmp     [rbx + worker.buffer_count], r12d
+    jb      .make
+    xor     eax, eax
+    jmp     .out
+.no_memory:
+    mov     eax, -ENOMEM
+.out:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
     ret
 .end:
 
@@ -423,9 +465,21 @@ ha_conn_rest:
     test    dword [rdi + conn.uflags], U_RECV
     jnz     .out
     cmp     qword [rdi + conn.h2], 0
-    je      .input
+    je      ha_read_rest
     call    ha_h2_rest                      ; (keeps rdi)
-.input:
+    jmp     ha_read_rest                    ; (a tail call: it keeps to this contract)
+.out:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_read_rest: ha_conn_rest's part for the buffers, for a connection whose turn is not over: what it borrowed to read goes back as far
+;   as nothing is in it, and takes the next connection's answer while its lines are still in the caches (ha_conn_serve).
+;   In: rdi = conn (not an upstream's, and no RECV of io_uring's out for it). Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_read_rest:function hidden (ha_read_rest.end - ha_read_rest)
+align 16
+ha_read_rest:
     cmp     qword [rdi + conn.rlen], 0
     jne     .records
     cmp     qword [rdi + conn.rcap], 0

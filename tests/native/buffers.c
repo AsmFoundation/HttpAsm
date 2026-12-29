@@ -15,6 +15,10 @@
  *   gathered   what another thread answered while the worker was busy with something else leaves in one segment a connection, however many answers it is and whether or not others are still owed, and those
  *              of a client that has gone meanwhile hurt nobody (src/HttpAsm/server.asm, handle_completions);
  *   rung       a worker that sleeps is woken twice at the most for all the answers that come until it runs again (ha_notify_worker), not once for each;
+ *   together   requests that come to a worker at once, each over a connection of its own: under epoll it takes them in portions, each of which is read, then served, and sent only then (src/HttpAsm/server.asm, serve_read).
+ *              How many make one follows from how long handlers took lately, by a clock of this program's, how many there are, and how long the worker has been busy: this program goes through the same rule beside it, and
+ *              each handler looks what was read before it and what was sent. With few buffers the requests are served a few at a time, and none is lost; nor is one that is read in the turn in which the server is told to
+ *              stop; and where a client is gone before the worker comes to it, or what it sent does not open, none of the others is hurt;
  *   lent       a short answer to a request that was held, over HTTP/1.1 or HTTP/2, takes nothing from the allocator: the request has the room for it. No case of its own, but asked of each such
  *              answer in all of them;
  *   crossed    clients over HTTP/2 whose requests are relayed to a third server: an answer of that one's may come between the moment in which a client's next octets reached the buffer and the one in which
@@ -330,6 +334,23 @@ void *realloc(void *p, size_t n)
     return __libc_realloc(p, n);                /* (a server's connection has no other memory of these sizes that grows) */
 }
 
+/* ---- The library's clock, likewise. The one that it times a worker's turn by (CLOCK_MONOTONIC) stands still as long as a test says so, and is as much later then as the handlers say that they took: so no busy machine
+ * has a say in what fits a turn. This program's own threads always get the true time. */
+
+static _Atomic long long stands_at;             /* ns: where it stands, or 0: it goes; */
+static _Atomic long long took;                  /* ns: and so much the handlers have taken since */
+
+int clock_gettime(clockid_t which, struct timespec *t)
+{
+    long long at = which == CLOCK_MONOTONIC && !ours ? atomic_load(&stands_at) : 0;
+    if (at == 0)
+        return (int)syscall(SYS_clock_gettime, which, t);
+    at += atomic_load(&took);
+    t->tv_sec = (time_t)(at / 1000000000);
+    t->tv_nsec = (long)(at % 1000000000);
+    return 0;
+}
+
 /* alive: how many buffers there are, held by a connection or kept by a worker. */
 static int alive(void)
 {
@@ -411,6 +432,7 @@ static long differs(const uint8_t *octets, size_t n, uint32_t whose, size_t from
  *   r  as e, but relayed: the handler asks a third server for it, whose answer is the answer
  *   s  as r, but over HTTP/2, one connection for all such requests, and the third server answers them as h's are answered: once the test lets it (may_answer). Behind the answer to one of them (stands_behind)
  *      the worker stands still, as it does in w's handler
+ *   v  as g, but the handler looks round before (looks_round): what has become of the requests that came with its own?
  *   m  over HTTP/2: the request's own fields as text, and other fields with them (choice, below)
  * A handler holds the whole request to that: its target, its field and its content lie in the connection's buffer. */
 
@@ -431,6 +453,8 @@ enum { OPEN, ENTERED, LET_GO };
 static _Atomic int gate;                        /* where a worker stands still (stands): one that does (ENTERED) goes on once the test says so (LET_GO) */
 static _Atomic uint32_t stands_behind;          /* a request of the kind s, or 0: the worker stands still behind its answer */
 static _Atomic uint32_t nobodys;                /* a request whose client has gone before its turn came: no handler may see it */
+static _Atomic uint32_t leaves_behind;          /* a request of the kind s, or 0: as its answer comes from the third server its client leaves, */
+static _Atomic int leaving;                     /* whose socket this is */
 static _Atomic int early_ones;                  /* so many came before their clients' handshakes were over (0-RTT) */
 static _Atomic uint32_t handled;                /* the last request that came to a handler */
 static _Atomic int short_ones[2];               /* so many held requests got a short answer, over HTTP/1.1 and over HTTP/2 */
@@ -438,7 +462,7 @@ static _Atomic int short_ones[2];               /* so many held requests got a s
 /* bare: whether requests of a kind have no content (m's, which ask_fields makes, are not among them). */
 static int bare(char kind)
 {
-    return kind == 'g' || kind == 'w' || kind == 'p';
+    return kind == 'g' || kind == 'w' || kind == 'p' || kind == 'v';
 }
 
 /* Requests of the kind m carry some of 40 fields and get some of 40 others back, each request its own choice: names and values that come again, so that HPACK's tables have them, and together too long
@@ -540,11 +564,100 @@ static void stands(void)
         pause_ms(1);
 }
 
+/* The requests of the kind v that come to a worker at once, each over a connection of its own, with numbers that follow one another: in waves, each of which is there as the worker comes to its sockets again. Under
+ * epoll it takes them in portions (server.asm, serve_read), and this program goes through the same rule beside it. */
+enum {
+    WAVES = 5, COMPANY = 48,                    /* So many waves at the most, and so many requests in all of them; */
+    SWITCH_US = 3, READ_US = 3, MEMORY = 6,     /* what the rule goes by (driver.inc: HA_SERVE_SWITCH, HA_SERVE_READ, HA_SERVE_MEMORY); */
+    PORTION_US = 1000,                          /* once a portion's handlers took so long, the answers that are there leave (HA_SERVE_US); */
+    PORTION_OCTETS = 131072                     /* once so many octets were read they are served, and once so many are ready they leave (HA_SERVE_OCTETS). */
+};
+static struct {
+    int looks;                                  /* 1: the handlers look at what has become of the others: under epoll. (With io_uring the kernel reads and sends when it is told to, for all of a turn.) */
+    uint32_t first;                             /* the first one's number, */
+    int many, waves[WAVES];                     /* how many they are, and how many come with each wave; */
+    int clients[COMPANY];                       /* their clients' sockets, where nothing waits to be read before; */
+    uint16_t ports[COMPANY];                    /* the ports from which these come; */
+    size_t asks[COMPANY], answers[COMPANY];     /* and the octets that each sends, and that the content of its answer has */
+    int takes[COMPANY];                         /* us: so long takes the handler that is called first, second, ... */
+    _Atomic int served;                         /* So many were called: nobody reads an answer before all of them were, for the handlers look whether it is there. */
+    int wave, end;                              /* The wave that the worker has at its sockets, and how many have come with it and those before; */
+    long worth;                                 /* us: what the answers of a portion may wait for one another, added up; */
+    int busy;                                   /* how many connections were served since a turn had one event only; */
+    long mean;                                  /* 2^MEMORY times the us that a connection's requests took lately; */
+    int read, lone;                             /* so many were read when the next one is called; and whether that one was the only one of its turn; */
+    int since, taken;                           /* and since the worker sent last: the first of them, how long they took together, us, */
+    size_t ready;                               /* and how much they answered */
+} company;
+
+static int unread(uint16_t port);
+
+/* looks_round: the handler of request `whose`, of the kind v, finds that all which are of its portion were read before the first of them was served, and none behind it; that the answers of those which were
+ * served since the worker sent last are not with their clients yet; and that all earlier ones are. Then it takes its time. The last one of a wave stays until the next one is there. */
+static void looks_round(uint32_t whose)
+{
+    int mine = (int)(whose - company.first), before = atomic_load(&company.served);
+    if (mine < 0 || mine >= company.many || before >= company.many || (company.looks && mine != before))
+        broken("request %u is served as number %d of the %d that came together, the first of which was %u", whose, before + 1, company.many, company.first);
+    if (before == company.end) {                /* the worker has come to its sockets again */
+        int come = company.waves[++company.wave];
+        company.end += come;
+        if (come == 1)                          /* (a worker that finds one is not busy) */
+            company.busy = 0;
+        company.worth = SWITCH_US * (long)(come + company.busy);
+    }
+    if (before == company.read) {               /* the next portion, and what was served before has left */
+        size_t octets = 0;
+        long waits = 0;
+        int joined = 0;
+        do {
+            octets += company.asks[company.read++];
+            waits += ++joined * ((company.mean >> MEMORY) + READ_US);       /* so much longer all of these would wait for one more */
+        } while (company.read < company.end && octets < PORTION_OCTETS && waits < company.worth);
+        company.lone = joined == 1 && company.busy == 0;
+        company.busy += joined;
+        company.since = before;
+        company.taken = 0;
+        company.ready = 0;
+        for (int i = 0; i < company.end && company.looks; i++)
+            if ((unread(company.ports[i]) == 0) != (i < company.read))
+                broken("handler %d of %d runs, and request %d is %s, though the worker reads up to number %d before", before + 1, company.many, i + 1, i < company.read ? "not read yet" : "read already", company.read);
+    }
+    for (int i = 0; i < before && company.looks; i++) {
+        struct pollfd p = { .fd = company.clients[i], .events = POLLIN };
+        if (i >= company.since && poll(&p, 1, 0) != 0)
+            broken("answer %d of %d left before handler %d ran, though the worker had no reason to send yet", i + 1, company.many, before + 1);
+        if (i < company.since && poll(&p, 1, PATIENCE * 1000) != 1)
+            broken("answer %d of %d waits for handler %d, though it had no reason to", i + 1, company.many, before + 1);
+    }
+    int takes = company.takes[before];
+    atomic_fetch_add(&took, 1000LL * takes);
+    if (!company.lone)                          /* (one that nobody waits for goes without a look at the clock) */
+        company.mean += takes - (company.mean >> MEMORY);
+    company.taken += takes;
+    company.ready += company.answers[before];
+    if (company.taken >= PORTION_US || company.ready >= PORTION_OCTETS) {
+        company.since = before + 1;
+        company.taken = 0;
+        company.ready = 0;
+    }
+    atomic_store(&company.served, before + 1);  /* (behind the last one the test looks at the rest) */
+    if (before + 1 == company.end && before + 1 != company.many) {
+        stands();
+        atomic_store(&gate, OPEN);
+    }
+}
+
 /* relayed: the third server's answer, which is the client's. context: the request's number. */
 static void relayed(void *context, httpasm_exchange *exchange, const httpasm_client_response *response, int error)
 {
     if (error != 0 || response->head.status != 200)
         broken("a relayed request was not answered: %d", error);
+    if ((uint32_t)(uintptr_t)context == atomic_load(&leaves_behind)) {
+        const struct sockaddr nobody = { .sa_family = AF_UNSPEC };      /* (its connection is reset, and the socket is still the test's to close) */
+        if (connect(atomic_load(&leaving), &nobody, sizeof nobody) != 0)
+            unready("a client that cannot leave");
+    }
     if (httpasm_exchange_respond(exchange, 200, NULL, 0, response->body, response->body_length) != 0)
         broken("a relayed answer was refused");
     if ((uint32_t)(uintptr_t)context == atomic_load(&stands_behind)) {
@@ -608,6 +721,8 @@ static void handler(void *context, httpasm_exchange *exchange)
             pause_ms(1);
         atomic_store(&gate, OPEN);
     }
+    if (kind == 'v')
+        looks_round(whose);
     if (kind == 'p') {
         const httpasm_request promised = { .method = (const uint8_t *)"GET", .method_length = 3, .target = (const uint8_t *)"/never", .target_length = 6 };
         httpasm_exchange_push(exchange, &promised);     /* (whether it was promised, its client sees) */
@@ -2124,19 +2239,17 @@ static void *destroying(void *server)
  *   Returns how many of the many lanes hold one now: each has an answer to come, once the rest is sent (driven). */
 static int taken_up(struct lane **lanes, int many)
 {
-    int before = made(), held = 0;
-    long until = now() + PATIENCE * 1000, next = 0;
-    /* One was made: so none was left at that moment. And there are as many as lanes that wait: so each of these has had its octets read. (By then the last ones may have been sent for nothing.) */
-    while (made() == before || alive() != held) {
-        if (held < many && now() >= next) {
-            ask(lanes[held], 'g', 100, "");
-            sent(lanes[held++], 10);
-            next = now() + 20;
-        }
-        if (now() > until)
-            broken("%d buffers are alive and %d were made, where %d connections in the middle of a request hold one each", alive(), made() - before, held);
-        sched_yield();
-    }
+    int held = 0;
+    /* Each has had its octets read before anybody counts, and its worker rests. (Until 2026-12-29 one that was made meant that none had been left; but a worker that reads from several connections in one turn makes some
+     * before it needs them, and then this went on while the last octets were still on their way.) */
+    do {
+        if (held == many)
+            broken("%d buffers are alive, where %d connections in the middle of a request hold one each", alive(), held);
+        ask(lanes[held], 'g', 100, "");
+        sent(lanes[held], 10);
+        taken(lanes[held]);
+        at_rest(tids[lanes[held++]->secure]);
+    } while (alive() != held);
     return held;
 }
 
@@ -2332,6 +2445,348 @@ static void cut_short(int uring)
         close(fds[i]);
     httpasm_server_stop(ringed);
     httpasm_server_destroy(ringed);
+}
+
+/* listened: all that a worker has to say to a client of its own accord was read: nothing waits in the client's socket. */
+static void listened(struct lane *l)
+{
+    at_rest(tids[l->secure]);
+    while (pull(l, 1 << 16) != 0) { }
+}
+
+/* met: a new connection that was served once. */
+static struct lane *met(int secure, int two)
+{
+    struct lane *l = opened(secure, two);
+    ask(l, 'g', 1, "");
+    driven(l);
+    return l;
+}
+
+/* still: the library's clock stands from here on, but for what the handlers say that they take; or it goes again. */
+static void still(int stands)
+{
+    struct timespec here;
+    clock_gettime(CLOCK_MONOTONIC, &here);
+    atomic_store(&took, 0);
+    atomic_store(&stands_at, stands ? here.tv_sec * 1000000000LL + here.tv_nsec : 0);
+}
+
+/* What makes a round of `together`. */
+struct round {
+    int waves[WAVES];           /* so many requests come with each wave; */
+    size_t head, answer;        /* so many octets more has each of them, and so many (and as many as came before it) its answer; */
+    int takes[COMPANY];         /* us: and so long takes the handler that is called first, second, ... */
+};
+
+/* at_once: one round, for a worker that has just begun: it stands still in a handler until the first wave's requests are there, and in the last handler of each wave until the next one's are. No answer is read before
+ * all handlers were called, for they look whether it is there. Nor does the client that keeps the worker leave before, for that would be one more event of some turn. */
+static void at_once(int secure, const struct round *round)
+{
+    static char more[16384];
+    struct lane *lanes[COMPANY];
+    int many = 0;
+    for (int w = 0; w < WAVES; w++)
+        many += round->waves[w];
+    if (many > COMPANY || round->head + 20 > sizeof more)
+        unready("no room for such a round");
+    restarted(secure);
+    for (int i = 0; i < many; i++)
+        lanes[i] = met(secure, i & 1);
+    for (int i = 0; i < many; i++)
+        listened(lanes[i]);
+    struct lane *busy = kept_in(secure, numbers);
+    memset(&company, 0, sizeof company);
+    company.looks = strcmp(backend, "epoll") == 0;
+    company.first = numbers + 1;
+    company.many = many;
+    company.wave = -1;
+    company.busy = 1;                           /* (the one that keeps the worker) */
+    memcpy(company.waves, round->waves, sizeof company.waves);
+    memcpy(company.takes, round->takes, sizeof company.takes);
+    for (int i = 0; i < many; i++) {
+        company.clients[i] = lanes[i]->fd;
+        company.ports[i] = port_of(lanes[i]);
+        company.answers[i] = round->answer + (size_t)i;
+    }
+    for (int w = 0, i = 0; i < many; w++) {
+        for (int end = i + round->waves[w]; i < end; i++) {
+            more[0] = 0;
+            if (round->head != 0 && lanes[i]->two)      /* (a frame of a type that nobody knows, which the server has to pass over: RFC 9113 4.1) */
+                frame(lanes[i], 0xee, 0, 0, memset(more, 0, sizeof more), round->head);
+            else if (round->head != 0) {
+                int k = snprintf(more, sizeof more, "x-more: ");
+                memset(more + k, 'a', round->head);
+                memcpy(more + k + round->head, "\r\n", 3);
+            }
+            ask(lanes[i], 'v', company.answers[i], more);
+            company.asks[i] = lanes[i]->out_n - lanes[i]->out_gone;
+            sent(lanes[i], 0);
+            come(company.ports[i], (int)company.asks[i] - 1);
+        }
+        atomic_store(&gate, LET_GO);
+        for (long until = now() + 2 * PATIENCE * 1000; i < many ? atomic_load(&gate) != ENTERED : atomic_load(&company.served) != many; pause_ms(1))
+            if (now() > until)
+                broken("%d handlers ran for %d requests", atomic_load(&company.served), i);
+    }
+    driven(busy);
+    closed(busy, 1);
+    for (int i = 0; i < many; i++) {
+        driven(lanes[i]);
+        closed(lanes[i], 1);
+    }
+}
+
+/* together: requests that are all there when the worker comes to them, each over a connection of its own, HTTP/1.1's and HTTP/2's by turns. What they find as they are served is looks_round's to say; and that each is
+ * answered, this one's. Behind each round: how many the worker reads, serves and sends at a time. */
+static void together(int secure)
+{
+    enum { LONG = 15800 /* octets: nine are more than PORTION_OCTETS */ };
+    static const struct round rounds[] = {
+        { { 12, 12, 12 }, 0, 100, { 0 } },                                                          /* quick ones. The longer the worker is busy, the larger its portions: 5, 5, 2; 7, 5; 9, 3 */
+        { { 12, 2, 12, 1, 9 }, 0, 100, { [26] = 700 } },                                            /* A turn with two changes nothing; one with a single request begins anew, and nobody looks how long that takes: 5, 5, 2; 2; 7, 5; 1; 4, 4, 1 */
+        { { 12, 12 }, 0, 100, { 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40 } },    /* handlers of 40 us, once the worker knows of them: 5, 4, 3; 4, 4, 3, 1 */
+        { { 12, 12 }, 0, 100, { [2] = 5000 } },                                                     /* One that is slow: the answers before it leave behind it, and then each goes by itself until that is half forgotten, which those that go alone help with: 3, 2, seven alone; two at a time */
+        { { 12, 12 }, 0, 100, { 400, 300, 300, [12] = 500, 499, 0, 1 } },                           /* three that take a millisecond together, and three that take a microsecond less: 3 of 5; 3 of 3 */
+        { { 12, 12 }, 0, 50000, { 0 } },                                                            /* large answers: three at a time at the most */
+        { { 1, 47 }, LONG, 100, { 0 } },                                                            /* long requests: one that is the only one of its turn, and then nine are read before they are served, where ten quick ones would be. The first one's octets do not count for those */
+        { { 12, 12, 12, 12 }, LONG, 50000, { [39] = 600, 500 } },                                   /* all of the bounds at once: of those nine 3, 2, 3 and 1 */
+        { { 12, 12 }, 0, 100, { [11] = 160 } },                                                     /* where one more would make the waits just what they are worth, it does not join: 5, 5 and 2 of the second wave, not 6 and 6 */
+    };
+    running = secure ? "requests that come at once, over TLS" : "requests that come at once";
+    still(1);
+    for (size_t what = 0; what < sizeof rounds / sizeof *rounds; what++)
+        at_once(secure, &rounds[what]);
+    still(0);
+    answers_up_to(UINT32_MAX);                  /* (which kept_in's handler had set to less) */
+}
+
+/* few_buffers: more requests at once than a worker has buffers for, or can get: it serves those that it could read, and then reads on. (Under epoll. With io_uring a read that finds no buffer ends its connection, as
+ * one does under epoll that is the only one of its turn: without_memory.) With one more from time to time, until a portion has all that it needs. */
+static void few_buffers(int secure)
+{
+    enum { MANY = 40 /* so that nine would make a portion */, LEAST = 4 /* what a connection over TLS needs by itself */ };
+    running = secure ? "requests at once for a worker with few buffers, over TLS" : "requests at once for a worker with few buffers";
+    still(1);                                   /* (or handshakes would count as requests that take long, and the portions be smaller than its buffers would allow) */
+    int left = LEAST;
+    for (int more = 1; more != 0 && strcmp(backend, "epoll") == 0; left++) {
+        restarted(secure);                      /* (a worker that has none from before) */
+        struct lane *lanes[MANY];
+        for (int i = 0; i < MANY; i++)
+            lanes[i] = met(secure, i & 1);
+        struct lane *busy = kept_in(secure, numbers);
+        for (int i = 0; i < MANY; i++) {
+            ask(lanes[i], "eg"[i / 2 % 2], 300 + (size_t)i, "");
+            sent(lanes[i], 0);
+            come(port_of(lanes[i]), 0);
+        }
+        refused = 0;
+        left_alone = left;
+        refusing = 1 << 20;
+        let_go(busy);
+        for (int i = 0; i < MANY; i++)
+            driven(lanes[i]);
+        refusing = 0;
+        left_alone = 0;
+        more = refused;
+        for (int i = 0; i < MANY; i++)
+            closed(lanes[i], 1);
+    }
+    if (left < LEAST + 3 && strcmp(backend, "epoll") == 0)
+        broken("%d more buffers are enough for %d requests at once: it shows nothing", left - 1, MANY);
+    still(0);
+    answers_up_to(UINT32_MAX);
+}
+
+/* newcomers: clients whose requests are there before the worker has accepted them. It has one buffer to spare then and no more: the rest are made for them, or some are served before others are read. */
+static void newcomers(void)
+{
+    enum { MANY = 24 };
+    running = "requests of new clients at once for a worker with few buffers";
+    still(1);
+    /* (The answer to the one that keeps the worker takes the first, and a connection by itself needs two: on a machine that stands still for a second the worker has none to spare any more.) */
+    for (int left = 3; left < 9 && strcmp(backend, "epoll") == 0; left++) {
+        restarted(0);
+        struct lane *lanes[MANY], *busy = kept_in(0, numbers);
+        put(busy, "GET /", 5);                  /* (a part of its next request, which keeps the buffer that it is read into) */
+        sent(busy, 0);
+        come(port_of(busy), 4);
+        for (int i = 0; i < MANY; i++) {
+            lanes[i] = opened(0, i & 1);
+            ask(lanes[i], "eg"[i / 2 % 2], 300 + (size_t)i, "");
+            sent(lanes[i], 0);
+            for (int going = 1; going != 0; )   /* (there, though no socket of the server's shows it yet) */
+                if (ioctl(lanes[i]->fd, TIOCOUTQ, &going) != 0)
+                    unready("a client's socket that does not say what is on its way");
+        }
+        refused = 0;
+        left_alone = left;
+        refusing = 1 << 20;
+        atomic_store(&gate, LET_GO);
+        driven(busy);
+        for (int i = 0; i < MANY; i++)
+            driven(lanes[i]);
+        refusing = 0;
+        left_alone = 0;
+        if (refused == 0)
+            broken("%d requests at once found buffers enough: it shows nothing", MANY);
+        for (int i = 0; i < MANY; i++)
+            closed(lanes[i], 1);
+        closed(busy, 0);
+    }
+    still(0);
+    answers_up_to(UINT32_MAX);
+}
+
+/* told_to_stop: a request comes, and then the server is told to stop: a worker that was busy hears of both at once, in this order, and answers what it has read. (Under epoll: with io_uring it reads a turn later.) */
+static void told_to_stop(int secure)
+{
+    running = secure ? "a stop in the turn that reads a request, over TLS" : "a stop in the turn that reads a request";
+    for (int two = 0; two < 2 && strcmp(backend, "epoll") == 0; two++) {
+        struct lane *l = met(secure, two), *busy = kept_in(secure, numbers);
+        l->told = 1;
+        ask(l, 'e', 300, "");
+        sent(l, 0);
+        come(port_of(l), 300);
+        long before = rings();
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, stopping, servers[secure]) != 0)
+            unready("no thread");
+        for (long until = now() + PATIENCE * 1000; rings() == before; pause_ms(1))
+            if (now() > until)
+                broken("a stop does not ring the worker");
+        let_go(busy);
+        driven(l);
+        seen_out(l, "a stop");
+        pthread_join(thread, NULL);
+        closed(l, 1);
+        if (httpasm_server_start(servers[secure]) != 0)
+            unready("the server again");
+        ports[secure] = httpasm_server_port(servers[secure]);
+    }
+    answers_up_to(UINT32_MAX);
+}
+
+/* spoiled: a client over TLS whose records break right behind a request: the server has both at once, and nothing of such a stream is answered (RFC 9846 6.2). The client hears an alert, no handler hears of the request,
+ * and another client that the worker serves in the same turn has its answer. */
+static void spoiled(void)
+{
+    static const uint8_t noise[5 + 40] = { 23, 3, 3, 0, 40 };   /* (a record of application data by its head; what is in it was never sealed) */
+    running = "a request with a broken record behind it";
+    for (int two = 0; two < 2; two++) {
+        struct lane *l = met(1, two), *beside[2] = { met(1, 0), met(1, 1) }, *busy = kept_in(1, numbers);
+        ask(l, 'e', 300, "");
+        atomic_store(&nobodys, numbers);
+        append(&l->out, &l->out_n, &l->out_room, noise, sizeof noise);
+        int octets = (int)(l->out_n - l->out_gone);
+        sent(l, 0);
+        come(port_of(l), octets - 1);
+        for (int i = 0; i < 2; i++) {
+            ask(beside[i], 'e', 300, "");
+            sent(beside[i], 0);
+            come(port_of(beside[i]), 300);
+        }
+        let_go(busy);
+        for (int i = 0; i < 2; i++) {
+            driven(beside[i]);
+            closed(beside[i], 1);
+        }
+        l->may_end = 1;
+        if (driven(l))
+            broken("HTTP/%s: it was answered", two ? "2" : "1.1");
+        closed(l, 0);
+        atomic_store(&nobodys, 0);
+    }
+    answers_up_to(UINT32_MAX);
+}
+
+/* gone_meanwhile: a client over HTTP/2 whose next request was read, and whose connection ends before the worker comes to it: in between there is an answer of the third server's for it, and nobody to give that to. The
+ * others that were read with it are served as ever. owed: 1 when it is owed one more answer, for which the server keeps what is left of the connection. */
+static void gone_meanwhile(int secure, int owed)
+{
+    enum { AROUND = 2, SMALL = 100 };           /* (as many as make one portion with it: the worker comes to all three behind the third server's answer) */
+    running = secure ? "a client that leaves before the worker comes to it, over TLS" : "a client that leaves before the worker comes to it";
+    still(1);
+    restarted(secure);
+    struct lane *l = met(secure, 1), *around[AROUND];
+    for (int i = 0; i < AROUND; i++)
+        around[i] = met(secure, i & 1);
+    ask(l, 's', SMALL, "");                     /* (the connection to the third server is there from here on, and has said all that it says at its beginning) */
+    driven(l);
+    answers_up_to(numbers);
+    ask(l, 's', SMALL, "");
+    uint32_t relays_it = numbers;
+    if (owed)
+        ask(l, 'h', SMALL, "");
+    sent(l, 0);
+    for (long until = now() + PATIENCE * 1000; held_up_to(UINT32_MAX) != 1 + owed; pause_ms(1))
+        if (now() > until)
+            broken("%d requests wait for their answers, and not %d", held_up_to(UINT32_MAX), 1 + owed);
+    struct lane *busy = kept_in(secure, relays_it - 1);
+    for (int i = 0; i < AROUND; i++) {
+        if (i == AROUND / 2) {                  /* (with others before it and behind it) */
+            ask(l, 'e', SMALL, "");
+            put(l, "\0\0\4", 3);               /* (and a part of a frame, which lies unread in its input as it closes) */
+            sent(l, 0);
+            come(port_of(l), SMALL);
+        }
+        ask(around[i], 'e', 300, "");
+        sent(around[i], 0);
+        come(port_of(around[i]), 300);
+    }
+    atomic_store(&leaving, l->fd);
+    atomic_store(&leaves_behind, relays_it);
+    answers_up_to(relays_it);
+    come(httpasm_server_port(origin), SMALL);
+    let_go(busy);
+    for (int i = 0; i < AROUND; i++) {
+        driven(around[i]);
+        ask(around[i], 'g', 200, "");
+        driven(around[i]);
+        closed(around[i], 1);
+    }
+    atomic_store(&leaves_behind, 0);
+    closed(l, 0);
+    still(0);
+    answers_up_to(UINT32_MAX);
+}
+
+/* gone_alone: as gone_meanwhile, but the request is the only one that its turn reads, and the turn before served nobody: what a worker that has little to do does without a portion (serve_read, .lone). For that it stands
+ * still behind an answer of the third server's, and not in a handler. That answer and the one behind which the client leaves come over a connection each, or the worker would read both in the same turn. */
+static void gone_alone(int secure)
+{
+    enum { SMALL = 100 };
+    running = secure ? "a client that leaves before the worker comes to it, and to nobody else, over TLS" : "a client that leaves before the worker comes to it, and to nobody else";
+    struct lane *l = met(secure, 1);
+    ask(l, 's', SMALL, "");                     /* (as there) */
+    driven(l);
+    answers_up_to(numbers);
+    ask(l, 's', SMALL, "");
+    uint32_t relays_it = numbers;
+    sent(l, 0);
+    for (long until = now() + PATIENCE * 1000; held_up_to(UINT32_MAX) != 1; pause_ms(1))
+        if (now() > until)
+            broken("%d relayed requests wait for their answers, and not one", held_up_to(UINT32_MAX));
+    atomic_store(&stands_behind, numbers + 1);
+    ask(l, 'r', SMALL, "");
+    sent(l, 0);
+    for (long until = now() + PATIENCE * 1000; atomic_load(&gate) != ENTERED; pause_ms(1))
+        if (now() > until)
+            broken("the worker did not come to the other relayed answer");
+    ask(l, 'e', SMALL, "");
+    put(l, "\0\0\4", 3);
+    sent(l, 0);
+    come(port_of(l), SMALL);
+    atomic_store(&leaving, l->fd);
+    atomic_store(&leaves_behind, relays_it);
+    answers_up_to(relays_it);
+    come(httpasm_server_port(origin), SMALL);
+    atomic_store(&stands_behind, 0);
+    atomic_store(&gate, LET_GO);
+    closed(met(secure, 0), 1);                  /* the worker is there still, and behind that turn */
+    atomic_store(&leaves_behind, 0);
+    closed(l, 0);
+    answers_up_to(UINT32_MAX);
 }
 
 /* folded: HTTP/2 connections that are quiet, whose states are packed away. Nothing of that may be seen by their clients but the memory that the server gives back. */
@@ -3474,6 +3929,16 @@ static void on(int uring, int over_quic, int rounds)
     gathered(0);
     gathered(1);
     rung();
+    for (int secure = 0; secure < 2; secure++) {
+        together(secure);
+        few_buffers(secure);
+        told_to_stop(secure);
+        gone_meanwhile(secure, 0);
+        gone_meanwhile(secure, 1);
+        gone_alone(secure);
+    }
+    spoiled();
+    newcomers();
     crossed();
     overtaken(0);
     overtaken(1);

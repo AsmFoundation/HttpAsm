@@ -52,11 +52,22 @@ public sealed class UpstreamPostTests
     /// Requests posted from the test's thread reach the upstream and come back whole in done(): on a worker thread,
     /// never the poster's, never before the post returned, with no exchange (NULL); spread over the workers in turn.
     /// </summary>
+    /// <remarks>
+    /// In turn, as long as no connection idles: a request goes where one does. So nothing is answered before all ten are
+    /// posted. Until 2026-12-29 each was answered at once, and on a machine whose processors were all busy each answer was
+    /// there before the next post, ten times in a row: one worker had them all (CI 52397469163, the coverage build at v4).
+    /// </remarks>
     [Fact]
     public void PostsRequestsAndAnswersThemOnTheWorkers()
     {
         Platform.RequireLinuxX64();
-        using var upstream = new ScriptedUpstream(r => UpstreamReply.Ok("hello " + r.Target));
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var posted = new ManualResetEventSlim();
+        using var upstream = new ScriptedUpstream(r =>
+        {
+            posted.Wait(ct);
+            return UpstreamReply.Ok("hello " + r.Target);
+        });
         using var engine = new PostEngine(workers: 2);
         nint up = TestProxy.Upstream(upstream.Port);
         try
@@ -66,6 +77,7 @@ public sealed class UpstreamPostTests
                 Assert.Equal(0, engine.Post(up, "GET", $"/{i}"));
             }
 
+            posted.Set();
             PostEngine.Done[] done = engine.Wait(10);
             Assert.All(done, d =>
             {
@@ -80,6 +92,7 @@ public sealed class UpstreamPostTests
         }
         finally
         {
+            posted.Set();       // (a post that failed: the scripted server's threads wait otherwise, each for good)
             Native.UpstreamDestroy(up);
         }
     }
