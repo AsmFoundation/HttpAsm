@@ -138,6 +138,10 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     private readonly Action _completeLater;
     /// <summary>The app's task while it runs asynchronously, and after the answer an OnCompleted callback's.</summary>
     private Task? _pending;
+    /// <summary>The flow that the request goes on in behind <see cref="_pending"/> (<see cref="Await"/>). Null: nothing is awaited, or the app lets nothing flow.</summary>
+    private ExecutionContext? _flow;
+    /// <summary>The request's flow as it was before its OnCompleted callbacks, for hosting's end of the request behind them (null: there were none, or the app lets nothing flow).</summary>
+    private ExecutionContext? _flowBefore;
     /// <summary>What the app failed with, for hosting's end of the request, while the OnCompleted callbacks run (null: nothing).</summary>
     private Exception? _error;
 
@@ -149,8 +153,8 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         _fields = new AnswerFields(dispatcher.Options.AddServerHeader);
         _writer = new BodyWriter(this);
         _stream = new BodyStream(this);
-        _finishLater = FinishPending;
-        _completeLater = CompletePending;
+        _finishLater = () => Resume(_dispatcher.Finishes);
+        _completeLater = () => Resume(_dispatcher.Completes);
         // A new context starts as Reset leaves a returned one: the options' switch, not the default, and at rest.
         AllowSynchronousIO = dispatcher.Options.AllowSynchronousIO;
         Rest();
@@ -233,16 +237,47 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         // Inlined only: the answer leaves later, from another thread, so the library must know now.
         if (_lane.OnWorker)
             Native.ExchangeDefer(_exchange);
-        _pending = processing;
-        processing.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(_finishLater);
+        Await(processing, _finishLater);
+    }
+
+    /// <summary>
+    /// Goes on once a task of the app's is over, on whichever thread that is, and in the request's own flow as it is now: hosting's logging scope, its activity, what IHttpContextAccessor finds and
+    /// the app's own AsyncLocals. Kestrel awaits such a task in an async method, which comes to the same.
+    /// </summary>
+    /// <remarks>
+    /// Whoever completes a task need not know of the request: a timer, a driver's own thread, or the thread pool for one that was over in the instant before this. (Until 2026-12-29 the request went on in
+    /// whatever flow it met there. An app whose own async method ends the task had its own, and so it was not seen; behind any other task hosting's line for the finished request had no
+    /// scope, its telemetry no activity and with it no status, and IHttpContextAccessor gave the callbacks null, and a task that outlived the request the HttpContext still.)
+    /// Footgun: the request may be over before this returns, and this object another one's. The caller returns behind it.
+    /// </remarks>
+    /// <param name="task">The task, which was not over a moment ago.</param>
+    /// <param name="goOn">What goes on: <see cref="_finishLater"/> or <see cref="_completeLater"/>.</param>
+    private void Await(Task task, Action goOn)
+    {
+        _pending = task;
+        _flow = ExecutionContext.Capture();
+        // (Unsafe is the word for a continuation without the flow: it is kept here, for a task that keeps it allocates an object for that.)
+        task.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(goOn);
+    }
+
+    /// <summary>Runs what goes on behind a task of the app's, in the flow that <see cref="Await"/> kept.</summary>
+    /// <param name="what">The dispatcher's callback for it.</param>
+    private void Resume(ContextCallback what)
+    {
+        ExecutionContext? flow = _flow;
+        _flow = null;                           // (before it runs: this object may be the next request's when it returns)
+        if (flow is null)
+            what(this);
+        else
+            ExecutionContext.Run(flow, what, this);
     }
 
     /// <summary>The thread pool's entry (SinglethreadDecoupled with
     /// <see cref="HttpAsmServerOptions.OffloadToThreadPool"/>): runs the request.</summary>
     void IThreadPoolWorkItem.Execute() => Start();
 
-    /// <summary>Resumes a request whose app task completed asynchronously (the cached continuation).</summary>
-    private void FinishPending()
+    /// <summary>Goes on with a request whose app task completed asynchronously, in the request's flow (<see cref="Await"/>).</summary>
+    internal void FinishPending()
     {
         Task processing = _pending!;
         _pending = null;
@@ -382,6 +417,8 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     /// </summary>
     private void Complete()
     {
+        if (_onCompleted.Count != 0)
+            _flowBefore ??= ExecutionContext.Capture();
         while (_onCompleted.Count != 0)
         {
             // (Taken off first: one that registers another has that run next, as on Kestrel, where RegisterForDispose is such a one.)
@@ -398,17 +435,19 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
             }
             if (!task.IsCompleted)
             {
-                _pending = task;
-                task.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(_completeLater);
+                Await(task, _completeLater);
                 return;
             }
             LogCompleted(task);
         }
+        // What the callbacks changed in the flow is theirs alone, as on Kestrel, which runs them in an async method of their own: hosting's end of the request finds the request's.
+        if (_flowBefore is not null)
+            ExecutionContext.Restore(_flowBefore);
         End();
     }
 
-    /// <summary>Goes on behind a callback that was awaited (the cached continuation).</summary>
-    private void CompletePending()
+    /// <summary>Goes on behind a callback that was awaited, in the flow that it left (<see cref="Await"/>).</summary>
+    internal void CompletePending()
     {
         Task task = _pending!;
         _pending = null;
@@ -492,6 +531,7 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         AllowSynchronousIO = _dispatcher.Options.AllowSynchronousIO;
         RequestAborted = default;
         _pending = null;
+        _flowBefore = null;
         Rest();
     }
 
@@ -538,6 +578,8 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     /// client gets an error whatever the app does next. What it failed with is inside, as on Kestrel.</exception>
     private void RunOnStarting()
     {
+        // (What they change in the flow is theirs alone, as with the callbacks behind the answer: <see cref="Complete"/>.)
+        ExecutionContext? before = _onStarting.Count != 0 ? ExecutionContext.Capture() : null;
         while (_onStarting.Count != 0)
         {
             (Func<object, Task> callback, object state) = _onStarting[^1];
@@ -553,6 +595,8 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
                 break;                          // (the others run if the app writes again, as on Kestrel)
             }
         }
+        if (before is not null)
+            ExecutionContext.Restore(before);
         if (_failure is not null)
             throw new ObjectDisposedException("The response has been aborted due to an unhandled application exception.", _failure);
     }

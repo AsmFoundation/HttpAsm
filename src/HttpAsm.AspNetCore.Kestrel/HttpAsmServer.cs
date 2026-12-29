@@ -160,16 +160,28 @@ public class HttpAsmServer : IServer
     }
 
     /// <summary>
-    /// Stops accepting and lets requests in flight finish (the library waits up to 5 seconds), on a
-    /// thread-pool thread: the native stop blocks until every worker has exited.
+    /// Stops accepting and waits until every request is over: until its answer has left, for which the library waits up to 5 seconds, and until what goes on behind that is done, the app's OnCompleted callbacks
+    /// and hosting's end of the request. Hosting takes the app's services down next, which those still use. Kestrel's stop is so, for its connections close behind their last request. (Until 2026-12-29 this
+    /// one was over with the last answer: an audit that an app wrote behind it met services that were gone, or the end of the process.)
     /// </summary>
-    /// <param name="cancellationToken">Not honoured yet: the library's drain is fixed at 5 seconds
-    /// (honouring the host's token is P4's).</param>
-    /// <returns>The stop.</returns>
-    public Task StopAsync(CancellationToken cancellationToken)
+    /// <param name="cancellationToken">Ends the waiting for what goes on behind the answers; hosting cancels it once its ShutdownTimeout is over, and a request that never ends holds the stop for so long. The
+    /// library's own 5 seconds do not heed it yet (P4).</param>
+    /// <returns>The stop. It never fails.</returns>
+    public async Task StopAsync(CancellationToken cancellationToken)
     {
         nint server = _server;
-        return server == 0 ? Task.CompletedTask : Task.Run(() => Native.ServerStop(server), CancellationToken.None);
+        if (server == 0)
+            return;
+        Dispatcher dispatcher = _dispatcher!;
+        await Task.Run(() =>
+        {
+            Native.ServerStop(server);          // (blocks until every worker has exited, so on a thread of the pool)
+            // A taker goes on until its ring is empty, and only behind that does the count below have every request.
+            while (!dispatcher.JoinTakers(TimeSpan.FromMilliseconds(20)) && !cancellationToken.IsCancellationRequested) { }
+        }, CancellationToken.None).ConfigureAwait(false);
+        // (Asked again and again: a request that told of its end would do so for all that ever ended, for this one moment in a server's life.)
+        while (dispatcher.InFlight > 0 && !cancellationToken.IsCancellationRequested)
+            await Task.Delay(2, CancellationToken.None).ConfigureAwait(false);
     }
 
     /// <summary>

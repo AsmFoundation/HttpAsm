@@ -10239,6 +10239,35 @@ wins"; built on the branch `wins`, beside M5's client):
   waits for each answer hides who waits, so there is one that does not now. And ten milliseconds in which the host gives the core's other thread to somebody else show in no counter of the guest, but as the 99th percentile: only the quietest quarter of the runs counts (`benchmarks/server/latency.py`).
 - *What is left:* answers of other threads are still sent one by one as the worker takes them (`handle_completions`). In C the worker's own part of that is a fourteenth of the cycles, so there is little to win.
 
+**Behind the pass: a request goes on in its own flow** (2026-12-29):
+- *What was wrong.* Since P0 the server registered what goes on behind an application's task without the request's `ExecutionContext` (`UnsafeOnCompleted`, for a task that keeps the flow allocates an object for it). An `async` method of the application's completes its task in its own flow, so nearly every test met what it should. A task that the application only passes on is completed by somebody who knows nothing
+  of the request, a timer or a driver's thread. So is, as it looks from here, one that was over in the instant between the server's look and its registering: .NET hands what goes on to the thread pool then. And by the flow goes everything that hosting and an application do behind the task: the logging scope, `Activity.Current`, `IHttpContextAccessor`, every `AsyncLocal`.
+- *Who noticed.* Nobody, by the answers. Tried on the released package with OpenTelemetry's own instrumentation (1.12.0), 2,000 requests for each handler, and the log levels of the project templates (`Microsoft.AspNetCore` at `Warning`):
+
+  | handler | spans with a status and a route | `OnStarting` callbacks for which `IHttpContextAccessor` found the request |
+  |---|---:|---:|
+  | `async () => await Task.Delay(2)` | 2,000 | 2,000 |
+  | `async () => await Task.Yield()` | 1,998 | 1,998 |
+  | `() => Task.Delay(2)` | 0 | 0 |
+  | `() => Task.Run(...)` | 0 | 0 |
+
+  On Kestrel it was 2,000 everywhere, and so it is now. At `Information` nothing was lost: ASP.NET Core's endpoint middleware awaits each handler in an `async` method then, to log its end.
+- *The mend* (`RequestContext.Await`, `Resume`). The flow is captured as the server begins to wait, for the application's task or for an `OnCompleted` callback's, and what goes on runs in it. What a callback changes in the flow stays with the callbacks of its kind (Kestrel runs them in an `async` method of their own, which comes to the same): behind them the request's own is put back, for hosting's end of the
+  request. A request whose application and callbacks do not wait goes through none of it but one look at whether there were callbacks.
+- *Proof.* `AspNetCoreFlowTests`, on Kestrel and on the three models. An application's task ends in six ways: at once, in an `async` method, by a timer, by another thread, by failing there, and in an `async` method that leaves its own flow changed. At eight points behind it - two `OnStarting` callbacks, three behind the answer of which the last runs behind a wait, hosting's line, its telemetry's last event, a task that outlives the
+  request - the test asks for the accessor's `HttpContext`, an `AsyncLocal` of the application's and `Activity.Current`. Another application lets nothing flow. On the layer before, all three models failed it. Of 8 mutants 6 were caught. The other 2 showed that the flow was forgotten in two places; there is one now, and without it the test fails.
+- *How it was found:* on the way to another fault, the next one.
+
+**Behind the pass: a stop waits for all of a request** (2026-12-29):
+- *What was wrong.* `StopAsync` returned when the library had stopped, that is with the last answer. What an application does behind it, the `OnCompleted` callbacks, and hosting's end of the request ran on, on threads of their own, while hosting stopped the other services and took all of them down; and where `Main` returned meanwhile, they ended with the process. The server's `Dispose` waits for them, up to five seconds, but it comes
+  in its turn among the services: whatever was made after the server is gone by then.
+- *The mend.* Behind the library's stop `StopAsync` waits for the takers, which empty their rings first, and then until the count of requests that are not over is zero, or hosting's token says that its time is up (`ShutdownTimeout`, 30 seconds by itself). That is Kestrel's rule, whose connections close behind their last request, and it has Kestrel's price as well: a request that never ends holds a stop for all of that time, where it had been the library's 5
+  seconds. The count is asked every 2 ms, for a request that told of its end would do so for each that ever ended.
+- *Proof.* `AspNetCoreFlowTests` again, on Kestrel and on the three models, with an application that waits for something and with one that does not: three answers, behind each a callback that takes 300 ms and then writes to a service, and a stop at once. All three are written, to a service that is there, and hosting has ended all three requests before the stop is over. On the layer before nothing of it was. And a callback that never ends,
+  with a stop that may take 200 ms: it takes that, and no more. 3 mutants, 2 of them caught. The third leaves out the waiting for the takers, which shows only in the instant between two requests that were still in a ring when the library had given up waiting, behind a handler that held its thread for more than 5 seconds.
+- *How it was found.* By mutants of another change, still to come. Two of them change nothing at all, and yet one test "caught" them: it stops the server and looks whether its last request is over. So it failed by itself now and then, and on a busy machine once in four runs. Reading the code for the cause gave the lost flow of above, which explained every word that the test had said, and was not it: with that mended, the test failed as often as before.
+  It fails no more since the stop waits (120 runs beside fourteen busy loops).
+
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built
   once for HTTP/2 and HTTP/3 with the stream logic they share (section 4): complete, above.

@@ -10,6 +10,19 @@ is recorded in docs/DESIGN.md, its decision log first.
 
 ## [Unreleased]
 
+### Fixed: traces, logs and callbacks of ASP.NET Core requests whose handler only passes a task on (2026-12-29)
+
+What goes on behind an application's task - the callbacks of its answer, hosting's telemetry, its line for the finished request - has to run in the request's own flow (its `ExecutionContext`): OpenTelemetry finds the request's activity by it, a log its scope, and `IHttpContextAccessor` the `HttpContext`. The server went on in whatever flow the
+task had been completed. That is the request's own where an `async` method of the application's completes it, and nobody's where the application passes somebody else's task on: `() => Task.Delay(2)`, `Task.Run`, a driver's. With the log levels that the project templates set, none of 2,000 such requests had a status or a route in its trace, and a callback that
+asked `IHttpContextAccessor` as the answer started got null each time; with an `async` handler that is over at once it was 2 of 2,000. (Where ASP.NET Core logs at `Information`, it awaits each handler by itself, and nothing was lost.) And a task that outlived such a request still found the `HttpContext` there, which is another client's by then.
+
+The request's flow is kept while a task is awaited now, as on Kestrel, and what a callback changes in it stays with the callbacks. It was so since the server exists (2026-12-05).
+
+### Fixed: a stop of the ASP.NET Core server waits for what applications do behind their answers (2026-12-29)
+
+`StopAsync` was over as soon as the last answer had left. An `OnCompleted` callback that still wrote an audit entry, and hosting's own end of the request, went on while hosting took the application's services down, and ended where the process did. A stop is over when every request is now, as on Kestrel, or when hosting's `ShutdownTimeout` is.
+So a request that never ends holds a stop for as long as that timeout says, 30 seconds unless it is set, where it had been 5.
+
 ### Changed: a worker reads from several connections, serves them, and then sends (2026-12-29)
 
 Under epoll a worker read one connection, called its handler and sent its answer before it turned to the next one, and the kernel's memory and the program's put each other out of the caches with every request. It takes several connections that are ready at a time

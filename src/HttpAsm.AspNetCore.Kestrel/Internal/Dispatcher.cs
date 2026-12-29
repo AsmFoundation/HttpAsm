@@ -108,6 +108,10 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     /// <summary>What <see cref="ExecutionContext.Run"/> calls for a request: its context's start. One object for all of them, in
     /// a field here, for a static one of a generic class is looked up at each use.</summary>
     internal readonly ContextCallback Starts = static state => Unsafe.As<RequestContext<TContext>>(state!).Start();
+    /// <summary>The same for what goes on behind the app's task.</summary>
+    internal readonly ContextCallback Finishes = static state => Unsafe.As<RequestContext<TContext>>(state!).FinishPending();
+    /// <summary>The same for what goes on behind an OnCompleted callback that was awaited.</summary>
+    internal readonly ContextCallback Completes = static state => Unsafe.As<RequestContext<TContext>>(state!).CompletePending();
     /// <summary>The admission limit, or int.MaxValue for none.</summary>
     private readonly int _limit;
     /// <summary>The lanes of the threads that run this server's requests, which count those whose end is not over: each may
