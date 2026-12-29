@@ -9,7 +9,9 @@ An Intel Core i9-13900K, under WSL2 (Ubuntu 24.04, Linux 5.15) on Windows 11, it
 with AES-NI, VAES, PCLMULQDQ, VPCLMULQDQ, the SHA extensions and GFNI, without AVX-512. Microbenchmarks run on one
 thread pinned to one core; whole servers on 4 workers (HTTPS: one), the load generators on other cores of the same
 host. C# and assembly on four cores, the HttpClient handler and the content codings are measured on others, which their pages name. Machines, kernels
-and loads move the numbers: compare figures within one run, never across runs.
+and loads move the numbers: compare figures within one run, never across runs. The same server answers about a million
+HTTP/1.1 requests a second on this machine and 306,000 on a Xeon of 2013:
+[A rate belongs to its machine](four-cores.md#a-rate-belongs-to-its-machine).
 
 ## In one table
 

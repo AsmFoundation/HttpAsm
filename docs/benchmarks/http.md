@@ -30,6 +30,9 @@ pair differs by more, is the measurement that kept the HTTP versions' shared sou
 In `h1` the kernel's networking is most of the 3.8 µs and moves more than any parser change: only the pipelined and
 HTTP/2 scenarios, where user space is a larger part of each request, show the parsers' gain above the noise.
 
+Another machine gives other rates. On a Xeon of 2013 the build of 2026-11-23 answers 306,000 `h1` requests a second, and nginx 169,000:
+[A rate belongs to its machine](four-cores.md#a-rate-belongs-to-its-machine) has both machines beside each other, and what became of the server since.
+
 ## What a connection holds
 
 **2026-12-28** (9ab490e6; `benchmarks/server/server.sh memory`): the server's resident memory for one connection, one worker, in KiB. The kernel's

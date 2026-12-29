@@ -17,7 +17,7 @@ Console.WriteLine(await client.GetStringAsync("https://example.com/"));
   - **[HttpAsm.Extensions.Http](https://www.nuget.org/packages/HttpAsm.Extensions.Http/0.1.0-prerelease1)** - the same under `IHttpClientFactory`: `UseHttpAsm()` on a named or typed client.
   - **[HttpAsm.AspNetCore.Kestrel](https://www.nuget.org/packages/HttpAsm.AspNetCore.Kestrel/0.1.0-prerelease1)** - an ASP.NET Core server in Kestrel's place. A first phase to try out: HTTP/1.1 and HTTP/2 in the clear on one IPv4 endpoint, no HTTPS yet.
   - **[HttpAsm](https://www.nuget.org/packages/HttpAsm/0.1.0-prerelease1)** - the library under all three: `libhttpasm.so`, the C header and the NASM include, with servers and clients for all three versions.
-- **Four cores of C# beside four cores of assembly**, in requests a second ([every figure](https://asmfoundation.github.io/HttpAsm/benchmarks/four-cores.html)):
+- **Four cores of C# beside four cores of assembly**, in requests a second on a Xeon of 2013 ([every figure](https://asmfoundation.github.io/HttpAsm/benchmarks/four-cores.html)):
   - ASP.NET Core - the same application answers **1.9x to 2.4x** the requests that it does on Kestrel: 290,000 a second over HTTP/1.1 where Kestrel has 134,000, and 1,350,000 over HTTP/2 where it has 579,000.
   - HTTP/3 servers - HttpAsm by itself answers 769,000 requests a second, Kestrel 68,800. HttpAsm's ASP.NET Core server does not speak HTTP/3 yet.
   - `HttpClient` - **1.4x to 2.9x** the small answers that .NET 10's handler brings, by the protocol, and **1.4x to 2.7x** the uploads of 1 KiB. Over HTTP/3 one core with HttpAsm gets more of those done than four with .NET's: 53,000 a second beside 42,300.
@@ -64,7 +64,7 @@ The four share one version, and each takes the ones it needs at exactly that ver
 ### ⚡ Performance
 **Four cores of C#, four cores of assembly** (a Xeon E5-2690 v2, 2026-12-28 and 29)
 
-The program is the same C# on both sides. Below it is what .NET 10 brings, or HttpAsm. Each side had four whole cores to itself and its load on others; a ratio is the median of paired rounds (ten on four cores, three to ten on one), and above 1 HttpAsm is ahead.
+The program is the same C# on both sides. Below it is what .NET 10 brings, or HttpAsm. Each side had four whole cores to itself and its load on others; a ratio is the median of paired rounds (ten on four cores, three to ten on one), and above 1 HttpAsm is ahead. The rates are this machine's: where HttpAsm by itself answers 300,000 requests a second over HTTP/1.1 here, it was 907,096 and 1,022,993 [on a Core i9-13900K](https://asmfoundation.github.io/HttpAsm/benchmarks/four-cores.html#a-rate-belongs-to-its-machine).
 
 | Requests a second, four cores each | C#: Kestrel | Assembly: HttpAsm, the same application | | on one core | HttpAsm by itself, no .NET |
 |---|---:|---:|---:|---:|---:|
