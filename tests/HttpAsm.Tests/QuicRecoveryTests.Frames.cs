@@ -352,6 +352,67 @@ public sealed unsafe partial class QuicRecoveryTests
             Assert.Equal([(sent[0].Offset, sent[0].End)], Spans(next.Take(firstNew)));
         }
     }
+
+    /// <summary>
+    /// Octets lost in the middle of a stream go again while nothing is left of it but its end: the frame that brings them does not tell the end, for they
+    /// do not reach it (RFC 9000 19.8), and the end follows at once, with no octet of its own. So it is where a program
+    /// ends its stream after the last octets went, and where the end had gone alone and was lost too. (The way there was taken for one that nothing can take until
+    /// 2026-12-29: the coverage gate had met it twice in a week, each time in one process of ten thousand.)
+    /// </summary>
+    /// <param name="wentToo">The end had gone by then, in a packet of its own that was lost as well.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TellsTheEndBehindOctetsThatGoAgain(bool wentToo)
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        (QuicLink link, QuicSide server, QuicSide client) = Connected(world);
+        using (server)
+        using (client)
+        using (link)
+        {
+            QuicEndpoint c = link.Client;
+            ulong stream = (ulong)c.OpenStream(), other = (ulong)c.OpenStream();
+            List<ulong> sent = [];
+            for (ulong i = 0; i < 4; i++)
+            {
+                Assert.Equal(0, c.Write(stream, new byte[300]));
+                (ulong pn, ulong offset, ulong end, bool fin) = Assert.Single(Carried(link, Drain(link), stream));
+                Assert.Equal((i * 300, i * 300 + 300, false), (offset, end, fin));
+                sent.Add(pn);
+            }
+
+            ulong? alone = null;
+            if (wentToo)
+            {
+                Assert.Equal(0, c.Write(stream, [], fin: true));
+                (ulong pn, ulong offset, ulong end, bool fin) = Assert.Single(Carried(link, Drain(link), stream));
+                Assert.Equal((1200UL, 1200UL, true), (offset, end, fin));
+                alone = pn;
+            }
+
+            // Three packets behind them, whose acknowledgment tells that those before are lost (RFC 9002 6.1.1).
+            for (int i = 0; i < 3; i++)
+            {
+                Assert.Equal(0, c.Write(other, new byte[10]));
+                sent.Add(Assert.Single(Carried(link, Drain(link), other)).Pn);
+            }
+
+            if (alone is null)
+            {
+                Assert.Equal(0, c.Write(stream, [], fin: true));                // (nothing is sent before the acknowledgment is there)
+            }
+
+            Forge(link, Ack([.. sent.Where(pn => pn != sent[1])]));
+            QuicCc.Unhold(c, link.Now);
+            List<(ulong Pn, ulong Offset, ulong End, bool Fin)> again = Carried(link, Drain(link), stream);
+            Assert.Equal([(300UL, 600UL, false), (1200UL, 1200UL, true)], again.Select(f => (f.Offset, f.End, f.Fin)));
+            Forge(link, Ack([.. again.Select(f => f.Pn).Distinct()]));
+            Assert.Equal((1200UL, true), Acked(link, stream));
+            QuicLoss.AssertCounts(c);
+        }
+    }
     /// <summary>
     /// An acknowledged range that the acknowledged prefix passes whole is dropped (4b's acknowledged ranges, quic_flow.asm's
     /// ha_quic_stream_acked; M4 step 5e: with CUBIC the default, no lossy test's timing led there any more): three packets
