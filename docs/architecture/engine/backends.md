@@ -13,7 +13,7 @@ the waiting, and who issues the receives and sends, differ.
 
 ## Why epoll is the default
 
-Measured on Linux 5.15, one core:
+Measured on one core, the first two on Linux 5.15:
 
 - **TCP (2026-11-23):** io_uring as built cost 5.10 to 5.46 µs of server CPU per HTTP/1.1 keep-alive
   request against epoll's 4.99, and was never cheaper in five interleaved rounds; pipelined and over HTTP/2
@@ -23,6 +23,9 @@ Measured on Linux 5.15, one core:
   io_uring). 1 MiB answers cost io_uring 7-12% less of the server's own work, and 21-25% less on loopback
   with a load that sleeps - most of that the load's wake-ups, which loopback charges to the sender's
   system time - while TCP stays 6-9% cheaper on epoll (4.30 µs against 4.67 and 4.58).
+- **Where a system call is dear (2026-12-29):** on a Xeon of 2013 under Linux 6.12, where one that does nothing takes twelve
+  times as long as on the machine of the other figures, io_uring as built does 0.95 times epoll's requests in the same
+  processor time over HTTP/1.1, 0.99 pipelined and 0.97 over HTTP/2. Fewer system calls alone do not make it cheaper.
 
 So epoll stays the default, and **a server serving mostly large answers over QUIC asks for io_uring**.
 

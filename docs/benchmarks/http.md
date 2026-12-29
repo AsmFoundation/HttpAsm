@@ -114,6 +114,10 @@ a client that waits for its answer costs two system calls and no longer four (se
 io_uring processes) against epoll's 4.99, and epoll was the cheapest of the four in every round; pipelined and over
 HTTP/2 the two were within the noise. epoll became the default. See [epoll and io_uring](../architecture/engine/backends.md).
 
+**2026-12-29** (b080b2aae, one core of a Xeon E5-2690 v2 under Linux 6.12, 24 starts of each), where a system call takes twelve times as long
+as on that machine: io_uring does 0.95 (0.92-0.98) times epoll's `h1` requests in the same processor time, 0.99 (0.97-1.00) pipelined
+and 0.97 (0.96-0.98) over HTTP/2.
+
 ## The parsers
 
 `bench.sh`'s rivals, one core, the fastest of 41 rounds; picohttpparser splits a head into lines and checks almost
