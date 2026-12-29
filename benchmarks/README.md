@@ -362,11 +362,25 @@ host's own load (2026-12-12: a first four-core run met another job's eight busy 
 server cost more a unit than on one core - HttpAsm's 128-octet request 2.16 µs against 0.86, nginx's 6.51 against
 3.57; it was thrown away).
 
+C# beside assembly: `RIVALS=kestrel` is what .NET brings for HTTP/3, Kestrel's C# over msquic
+(`aspnetcore-bench kestrel-h3`, in `aspnetcore/App`), and no application on either side. .NET compiles a method again
+once it was called often, so its server has `WARMUP` seconds (8) of the same load before each run, which nobody measures.
+It answers most small requests over a few connections, where HttpAsm's server still waits for the load:
+`RIVAL_CONNECTIONS` gives its side of `small` a number of its own.
+msquic's threads leave the processors that taskset gives them: the script puts Kestrel into a systemd scope with a CPU
+set of its own, which takes root and cgroup v2, asks the scope how many processors it has, and refuses the pair where
+that is not what `SERVER_CPU` says (WSL's scopes hold nothing: Kestrel had 21 processors there for the four it was
+given). `HTTPASM_LIB` and `MEASURED` are for a published package's library, `QUIET` and its like (`quiet.sh`) for a
+machine that others use too.
+
 ```bash
 benchmarks/h3/build.sh                     # the rivals and h2load (after tests/interop's OpenSSL and curl builds)
 benchmarks/h3.sh 5 8                       # 5 paired rounds of 8 s; RIVALS, SCENARIOS, MTU and more in its header
 SERVER_CPU=2,4,6,8 SERVER_WORKERS=4 CLIENT_CPUS=10-31 THREADS=20 CONNECTIONS=128 LARGE_CONNECTIONS=16 \
   CONNECT_COUNT=4000 CONNECT_RATE=100 RIVALS="nginx h2o msquic" benchmarks/h3.sh 5 8   # four workers a server
+sudo env HOME="$HOME" DOTNET="$(command -v dotnet)" MSQUIC=~/msquic RIVALS=kestrel SERVER_CPU=0-3 SERVER_WORKERS=4 \
+  CLIENT_CPUS=4-13 THREADS=10 CONNECTIONS=32 RIVAL_CONNECTIONS=4 LARGE_CONNECTIONS=16 \
+  benchmarks/h3.sh 5 5                                                                 # C# on four cores, assembly on four
 ```
 
 ### AF_XDP's copy mode: `xdp.sh`

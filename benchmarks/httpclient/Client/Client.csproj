@@ -21,6 +21,8 @@
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../../../src/HttpAsm.Net.Http/HttpAsm.Net.Http.csproj" />
+    <ProjectReference Include="../../../src/HttpAsm.Net.Http/HttpAsm.Net.Http.csproj" Condition="'$(HttpAsmPackages)' == ''" />
+    <!-- -p:HttpAsmPackages=VERSION: a published version, as its users get it, in the tree's place. -->
+    <PackageReference Include="HttpAsm.Net.Http" Version="[$(HttpAsmPackages)]" Condition="'$(HttpAsmPackages)' != ''" />
   </ItemGroup>
 </Project>

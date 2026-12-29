@@ -2,6 +2,8 @@
   href: index.md
 - name: Method
   href: method.md
+- name: C# and assembly on four cores
+  href: four-cores.md
 - name: HTTP
   href: http.md
 - name: TLS

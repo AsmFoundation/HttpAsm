@@ -20,6 +20,8 @@
   <ItemGroup>
     <!-- HttpAsm's server, the third way to serve the app (its internals are visible to this
          assembly, so the measurements can pick the hand-off rivals). -->
-    <ProjectReference Include="../../../src/HttpAsm.AspNetCore.Kestrel/HttpAsm.AspNetCore.Kestrel.csproj" />
+    <ProjectReference Include="../../../src/HttpAsm.AspNetCore.Kestrel/HttpAsm.AspNetCore.Kestrel.csproj" Condition="'$(HttpAsmPackages)' == ''" />
+    <!-- -p:HttpAsmPackages=VERSION: a published version, as its users get it, in the tree's place. -->
+    <PackageReference Include="HttpAsm.AspNetCore.Kestrel" Version="[$(HttpAsmPackages)]" Condition="'$(HttpAsmPackages)' != ''" />
   </ItemGroup>
 </Project>

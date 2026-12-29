@@ -34,8 +34,8 @@ Keep one handler for the application's life, as with .NET's: its connections and
 
 ## What it costs
 
-The processor time of a request on one core, against .NET 10's handler, 32 small requests at a time (2026-12-26): 1.4 to 1.8 times less over
-HTTP/1.1, level over HTTP/2, 2.8 to 3.2 times less over HTTP/3. One request at a time costs 1.3 to 1.4 times more over HTTP/1.1 in the
+The processor time of a request on one core, against .NET 10's handler, 32 small requests at a time (2026-12-28): 1.5 to 2.0 times less over
+HTTP/1.1, 1.1 to 1.2 over HTTP/2, 3.1 to 3.7 over HTTP/3. One request at a time costs 1.1 to 1.6 times as much over HTTP/1.1 in the
 clear. [Every scenario, and how it is measured](https://asmfoundation.github.io/HttpAsm/benchmarks/httpclient.html).
 
 ## Where it runs

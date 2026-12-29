@@ -18,33 +18,34 @@ ratios, `SocketsHttpHandler`'s CPU over the engine's. **Above 1, HttpAsm's handl
 | many streams | 32 answers of 1 MiB at once, read in 64 KiB pieces |
 | a slow reader | one 16 MiB answer read in 64 KiB pieces, 1 ms after each |
 
-## Every protocol, from one build
+## Every protocol, from the packages
 
-**2026-12-26.** Commit 26351c51, each question on two virtual machines of GitHub's with four CPUs, the client on one core and an HttpAsm server on the other. A cell has the figure of the first machine, then that of the second. `Workers`, the
-engine that a program gets by default:
+**2026-12-28.** The packages of 0.1.0-prerelease1 as nuget.org gives them, each question on two virtual machines of GitHub's with four CPUs, the client on one core and an HttpAsm server on the other. Every measurement is a process of its own, with twelve
+seconds of the same load before its window, in which .NET compiles what is called often once more. A cell has the figure of the first machine, then that of the second. `Workers`, the engine that a program gets by default:
 
 | Scenario | HTTP/1.1 | HTTP/1.1 over TLS | HTTP/2 | HTTP/2 over TLS | HTTP/3 |
 |---|---:|---:|---:|---:|---:|
-| small | **1.43**, **1.48** | **1.71**, **1.80** | 0.99, 0.92 | **1.02**, **1.05** | **2.75**, **3.23** |
-| large | 0.98, **2.26** | **1.45**, **1.32** | **1.61**, **1.58** | **2.03**, **1.55** | **1.34**, **1.42** |
-| serial | 0.72, 0.79 | 0.86, 0.92 | 0.85, 0.86 | **1.13**, 0.99 | **1.65**, **1.59** |
-| slow | **1.05**, **1.04** | **1.19**, **1.03** | 0.99, **1.20** | **1.07**, **1.06** | **1.68**, **1.92** |
-| upload | 0.98, **1.04** | **1.30**, **1.31** | **1.79**, **2.75** | **2.50**, **1.84** | **2.28**, **2.28** |
-| small upload | **1.35**, **1.41** | **1.56**, **1.73** | **1.36**, **1.15** | **1.31**, **1.46** | **6.84**, **6.71** |
-| connect |  | **3.45**, **3.31** |  |  |  |
-| *the processors* | Xeon 6975P-C, EPYC 9V45 | EPYC 9V45, EPYC 9V74 | Xeon 6975P-C, EPYC 9V45 | EPYC 7763, Xeon 6975P-C | Xeon 6973P-C, Xeon Platinum 8573C |
+| small | **1.80**, **1.47** | **1.99**, **1.93** | **1.11**, **1.10** | **1.24**, **1.21** | **3.11**, **3.66** |
+| large | **1.19**, **1.24** | **1.85**, **1.49** | **1.59**, **1.77** | **1.69**, **1.63** | **1.35**, **1.39** |
+| serial | 0.93, 0.62 | 0.92, **1.06** | 0.89, 0.99 | **1.16**, 0.93 | **1.42**, **1.79** |
+| slow | 0.96, **1.05** | **1.12**, **1.13** | 0.96, 0.96 | **1.03**, 0.84 | **1.57**, **1.43** |
+| upload | 0.99, **1.03** | **1.31**, **1.39** | **2.56**, **2.36** | **2.85**, **2.20** | **2.15**, **1.76** |
+| small upload | **1.68**, **1.40** | **1.89**, **1.78** | **1.34**, **1.41** | **1.45**, **1.47** | **6.94**, **8.39** |
+| connect |  | **3.41**, **3.74** |  |  |  |
+| *the processors* | Xeon Platinum 8573C, Xeon 6975P-C | EPYC 9V74, Xeon 6975P-C | EPYC 7763, Xeon Platinum 8573C | EPYC 7763, EPYC 9V45 | Xeon 6975P-C, EPYC 9V74 |
+| *connect's* |  | Xeon 6975P-C, Xeon Platinum 8573C |  |  |  |
 
 Answers that a program reads as streams:
 
 | Scenario | HTTP/1.1 | HTTP/1.1 over TLS | HTTP/2 | HTTP/2 over TLS | HTTP/3 |
 |---|---:|---:|---:|---:|---:|
-| one stream, 16 KiB reads | **2.05**, **1.20** | **1.65**, **1.17** | **1.23**, **1.10** | **1.09**, **1.35** | **1.21**, **1.06** |
-| one stream, 64 KiB reads | **1.32**, **1.16** | **1.67**, **1.06** | **1.11**, 0.92 | **1.06**, **1.42** | 0.89, 0.92 |
-| many streams | 0.96, 0.97 | **2.06**, **1.31** | **1.25**, **1.61** | **1.62**, **1.33** | 0.84, **1.07** |
-| a slow reader | 0.88, **1.02** | **3.39**, **3.29** | **1.66**, **1.04** | 0.85, **1.60** | **1.25**, **1.29** |
-| *the processors* | EPYC 9V74, Xeon Platinum 8573C | EPYC 7763, Xeon 6975P-C | Xeon 6975P-C, EPYC 7763 | EPYC 9V45, Xeon 6975P-C | EPYC 9V45, Xeon Platinum 8573C |
+| one stream, 16 KiB reads | **1.70**, **1.17** | **1.07**, **1.69** | **1.04**, 0.91 | **1.32**, **1.45** | **1.03**, **1.06** |
+| one stream, 64 KiB reads | **1.23**, **1.16** | **1.10**, **1.70** | **1.07**, **1.03** | **1.35**, **1.25** | 0.91, 0.90 |
+| many streams | **1.09**, **1.20** | **1.79**, **2.21** | **1.66**, **1.53** | **1.68**, **1.42** | **1.05**, **1.07** |
+| a slow reader | 0.85, 0.70 | **3.48**, **3.48** | **1.41**, **1.33** | **1.06**, **1.61** | **1.05**, **1.24** |
+| *the processors* | EPYC 7763, EPYC 9V45 | EPYC 9V74, EPYC 7763 | EPYC 7763, twice | EPYC 9V74, Xeon 6975P-C | Xeon 6975P-C, twice |
 
-`Blocking`, which speaks HTTP/1.1 alone, on the machines of the first table:
+**2026-12-26.** `Blocking`, which speaks HTTP/1.1 alone, at commit 26351c51, on two such machines for each column and with three seconds of load before a window:
 
 | Scenario | HTTP/1.1 | HTTP/1.1 over TLS |
 |---|---:|---:|
@@ -58,7 +59,7 @@ Answers that a program reads as streams:
 
 ## What lies above the connection
 
-**2026-12-26.** The same build, over HTTP/1.1 in the clear. Both handlers are set alike for each, whatever either does by default:
+**2026-12-26.** Commit 26351c51 again, `Workers` over HTTP/1.1 in the clear, each question on two of GitHub's machines. Both handlers are set alike for each, whatever either does by default:
 
 | Scenario | The load | `SocketsHttpHandler`'s CPU over `Workers`' |
 |---|---|---:|
@@ -83,16 +84,19 @@ it; over HTTP/2 18,797 and 19,249. `SocketsHttpHandler`, told to decode as well,
 
 ## What the figures say
 
-- **Over HTTP/1.1 with TLS,** where most programs are, `Workers` costs less with many requests on their way: 1.7 and 1.8 times for small answers, 1.3 to 1.7 for contents, 3.3 and 3.5 where each request opens a connection.
-  In the clear small requests cost 1.4 and 1.5 times less, and contents of 1 MiB come out even.
-- **Over HTTP/2** small answers come out even (0.92 to 1.05). Answers and contents of 1 MiB cost 1.5 to 2.8 times less.
-- **Over HTTP/3** a request costs 1.3 to 3.2 times less, a content 2.3 to 6.8. An answer read as a stream costs about what it costs with `SocketsHttpHandler`, 0.84 to 1.29.
-- **One request at a time is `SocketsHttpHandler`'s,** but over HTTP/3: `Workers` costs up to 1.4 times as much, for each request crosses to a worker and back, two thread switches against one. Over HTTP/1.1 `Blocking` is the cheapest
+- **Over HTTP/1.1 with TLS,** where most programs are, `Workers` costs less with many requests on their way: 1.9 and 2.0 times for small answers, 1.5 and 1.8 for answers of 1 MiB, 1.3 to 1.9 for contents, 3.4 and 3.7 where each request opens a connection.
+  In the clear small requests cost 1.4 to 1.8 times less and answers of 1 MiB 1.2 times, and contents of 1 MiB come out even.
+- **Over HTTP/2** small answers cost 1.1 to 1.2 times less and small contents 1.3 to 1.5, answers and contents of 1 MiB 1.6 to 2.8 times.
+- **Over HTTP/3** a request costs 1.4 to 3.7 times less, a content 1.8 to 8.4. An answer read as a stream costs about what it costs with `SocketsHttpHandler`, 0.90 to 1.24.
+- **One request at a time is `SocketsHttpHandler`'s more often than not,** but over HTTP/3: six of the other eight figures are below 1, and `Workers` costs up to 1.6 times as much (0.62 to 1.16). Each request crosses to a worker and back, two thread
+  switches against one. Over HTTP/1.1 `Blocking` is the cheapest
   there, 1.3 to 1.8 times cheaper than `SocketsHttpHandler`. But it cannot keep many requests waiting: each holds a thread-pool thread for its whole exchange.
+- **Where a request waits for its server** (*slow*) the two come out about even, 0.84 to 1.13, but over HTTP/3, 1.4 and 1.6. An answer that is read slowly costs `Workers` 1.2 and 1.4 times as much over HTTP/1.1 in the clear.
 - **What lies above the connection** costs less in every scenario: 1.2 to 2.6 times, and with Digest sent ahead 3.9 and 4.2.
 - **A content that flushes** behind each small message costs `Workers` a thirtieth to a sixtieth of what it costs `SocketsHttpHandler` ([Uploads that flush](#uploads-that-flush)).
 - **Far from the server** `Workers` brings large answers over HTTP/2 and HTTP/3 faster than `SocketsHttpHandler`, which over HTTP/1.1 is its equal ([On a long path](#on-a-long-path)).
 - **On four cores,** with its one connection an origin, `Workers` costs less in every scenario over HTTP/2 and over HTTP/3 ([HTTP/2](#http2), [HTTP/3](#http3)).
+  How many requests a second either handler brings there, over every protocol: [C# and assembly on four cores](four-cores.md).
 
 ## Beside these figures
 

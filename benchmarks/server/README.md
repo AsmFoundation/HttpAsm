@@ -28,6 +28,9 @@ without a word in any counter of the guest. On 2026-12-28 every server cost twic
 ran on the host. So `cycles` and `answers` take the command `QUIET_ASK` from the environment, which says how many of the host's processors others keep busy. A turn waits until they are fewer than
 `QUIET_HOST` (3), and one that they walked into is made again. [`../host-load.sh`](../host-load.sh) is such a command for a Proxmox host.
 
+[`../host-pin.sh`](../host-pin.sh) goes one step further, for a run that has to say "four cores": it holds the guest's processors to chosen ones of the host's while the run lasts, two of which would otherwise
+share a core whenever the host's scheduler finds it convenient.
+
 What it costs not to ask, from 170 measurements of `aspnetcore.sh` over the host's log (ten cores with two threads each; a measurement's own cheapest round of five is 1):
 
 | Processors that others kept busy on the host | 0 to 1 | 1 to 2 | 2 to 3 | 3 to 4 | 4 to 5 | 5 to 6 | 6 to 7 | 7 to 11 |

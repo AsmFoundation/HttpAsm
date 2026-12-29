@@ -8,13 +8,14 @@ and comes from a recorded run; the pages show where HttpAsm loses as well as whe
 An Intel Core i9-13900K, under WSL2 (Ubuntu 24.04, Linux 5.15) on Windows 11, its performance cores at 2.9 GHz: v3,
 with AES-NI, VAES, PCLMULQDQ, VPCLMULQDQ, the SHA extensions and GFNI, without AVX-512. Microbenchmarks run on one
 thread pinned to one core; whole servers on 4 workers (HTTPS: one), the load generators on other cores of the same
-host. The HttpClient handler and the content codings are measured on others, which their pages name. Machines, kernels
+host. C# and assembly on four cores, the HttpClient handler and the content codings are measured on others, which their pages name. Machines, kernels
 and loads move the numbers: compare figures within one run, never across runs.
 
 ## In one table
 
 | Area | Against | Result (on the date of its run) |
 |---|---|---|
+| [C# and assembly on four cores](four-cores.md) | Kestrel, .NET's `SocketsHttpHandler` | requests a second, four cores for either side: an ASP.NET Core application 1.9x to 2.4x; HttpAsm's own server 11.1x over HTTP/3, small answers; `HttpClient` 1.4x to 2.9x on small answers, 1.4x to 2.7x on uploads of 1 KiB, 1.0x to 2.0x on those of 1 MiB; answers of 1 MiB 0.83x over HTTP/1.1 without TLS, where C# is ahead, and 1.1x to 1.7x over the rest (2026-12-28 and 29) |
 | [HTTP whole servers](http.md) | nginx 1.24, h2o 2.2.5 | CPU per request: about half of nginx's over HTTP/1.1, a tenth pipelined, an eighth over HTTP/2 (2026-11-23) |
 | [HTTP parsers](http.md#the-parsers) | picohttpparser, llhttp, nghttp2 | request heads: picohttpparser 1.03-1.58x faster (it checks almost nothing); response heads: level with it, 2.16x llhttp; HPACK decoding 2.23x nghttp2 (2026-11-26/27) |
 | [HTTPS whole servers](tls.md#whole-servers) | nginx, h2o | full handshakes 3.56x less CPU than nginx; HTTP/2 3.80x nginx, 1.17x h2o (2026-12-01) |
@@ -22,11 +23,11 @@ and loads move the numbers: compare figures within one run, never across runs.
 | [QUIC](quic.md) | OpenSSL 3.5.9 | packet protection 1.23-8.2x; QUIC-mode handshakes 2.83-3.11x; HTTP/3's CPU per octet 1.70-2.06x HTTP/2's, the flagship goal not reached (2026-12-10); AF_XDP in copy mode 1.10x the kernel UDP's server CPU an octet, in a VM (2026-12-10) |
 | [Cryptography](crypto.md) | OpenSSL 3.0.13, mlkem-native | most primitives faster; RSA-3072/4096 signing at parity (2026-11-27) |
 | [Certificates](certificates.md) | OpenSSL 3.5.9 and 3.0.13 | path validation 2.1-3.5x, x509-limbo's whole suite 3.4x; a listed serial's CRL lookup 2.3x slower (2026-12-01/04) |
-| [The HttpClient handler](httpclient.md) | .NET's `SocketsHttpHandler` | on one core, each on two machines: over TLS, HTTP/1.1 1.7-1.8x less CPU on small answers, 1.3-1.7x on contents and 3.3-3.5x with a connection for each request; HTTP/2 level on small answers, 1.5-2.8x less on answers and contents of 1 MiB; HTTP/3 1.3-6.8x less, streamed answers about level; redirects, cookies, credentials, codings and proxies 1.2-4.2x less; one request at a time up to 1.4x more, but over HTTP/3 (2026-12-26); large answers from far away three times as fast over HTTP/2, and up to 2.0 times over HTTP/3 (2026-12-24); a content flushed every 100 octets 31x to 64x less over HTTP/1.1, by the machine, and 50x over HTTP/2 (2026-12-26) |
+| [The HttpClient handler](httpclient.md) | .NET's `SocketsHttpHandler` | on one core, each on two machines: over TLS, HTTP/1.1 1.9-2.0x less CPU on small answers, 1.3-1.9x on contents and 3.4-3.7x with a connection for each request; HTTP/2 1.1-1.2x less on small answers, 1.6-2.8x on answers and contents of 1 MiB; HTTP/3 1.4-8.4x less, streamed answers about level; one request at a time up to 1.6x more, but over HTTP/3 (2026-12-28); redirects, cookies, credentials, codings and proxies 1.2-4.2x less (2026-12-26); large answers from far away three times as fast over HTTP/2, and up to 2.0 times over HTTP/3 (2026-12-24); a content flushed every 100 octets 31x to 64x less over HTTP/1.1, by the machine, and 50x over HTTP/2 (2026-12-26) |
 | [Content codings](../architecture/codecs/content-codings.md#what-it-costs) | .NET's `GZipStream` and `BrotliStream`, libzstd | on one core of three processors with BMI2: gzip 1.4-1.8x less CPU on pages and 1.4-1.7x on small bodies; br 1.7-1.9x on both; zstd level with libzstd on pages (1.00-1.04x), 1.07-1.17x less on small bodies (2026-12-26); on one without BMI2 1.4x, 1.6x and 1.15x on pages (2026-12-25) |
 | [What a connection holds](http.md#what-a-connection-holds) | the library before 2026-12-27 | of the server's memory for an idle one, 0.5 KiB over HTTP/1.1 to 5.8 over HTTP/2 and TLS; 12.7 to 48.5 before. Over HTTP/3 48.9, and 197.0 before (2026-12-28) |
 | [What a turn's order is worth](http.md#what-a-turns-order-is-worth) | the library before 2026-12-29 | in the next version, on one core: an ASP.NET Core application in the `Inlined` model takes 1.11x to 1.45x fewer cycles per request, a short handler in C over HTTP/1.1 5% fewer, and requests wait no longer than before (2026-12-29) |
-| [The ASP.NET Core server](aspnetcore.md) | Kestrel | in the default model, on one core: HTTP/1.1 1.85x less CPU per request on one machine (2026-12-28), 3.07x on another (2026-12-05); HTTP/2 2.64x less, pipelined HTTP/1.1 1.92x less (2026-12-28) |
+| [The ASP.NET Core server](aspnetcore.md) | Kestrel | in the default model, on one core: HTTP/1.1 1.93x less CPU per request on one machine (2026-12-28), 3.07x on another (2026-12-05); HTTP/2 2.38x less, pipelined HTTP/1.1 1.58x less (2026-12-28) |
 
 ## What benchmarks are not
 

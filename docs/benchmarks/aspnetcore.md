@@ -21,7 +21,16 @@ put each other out of the caches with every request. Now it does each of the thr
 
 ## A Xeon E5-2690 v2, 2026-12-28
 
-Linux 6.12 in a virtual machine, ASP.NET Core 10.0.16, HttpAsm 9ab490e6, five interleaved rounds of 3 s:
+The packages of 0.1.0-prerelease1 as nuget.org gives them, on one whole core of a virtual machine (Linux 6.12, ASP.NET Core 10.0.16), ten interleaved rounds of 4 s for Kestrel and the default model, five for the other two (all of these, and half of the ten, in the night to the 29th):
+
+| Scenario | Kestrel | rings, the taker (`SinglethreadDecoupled`, the default) | rings, the thread pool (`OffloadToThreadPool`) | `Inlined` |
+|---|---:|---:|---:|---:|
+| HTTP/1.1 | 25.7 µs | 13.1 µs, **1.93x** | 14.8 µs, 1.73x | 19.8 µs, 1.27x |
+| HTTP/1.1, a JSON answer | 27.8 µs | 14.1 µs, **1.98x** | 16.0 µs, 1.77x | 24.9 µs, 1.15x |
+| HTTP/2 | 6.29 µs | 2.61 µs, **2.38x** | 3.63 µs, 1.66x | 2.76 µs, 2.28x |
+| HTTP/1.1, pipelined | 4.03 µs | 2.58 µs, **1.58x** | 3.79 µs, 1.05x | 2.77 µs, 1.43x |
+
+The same machine and .NET some hours before, HttpAsm 9ab490e6, which lacks that version's last mend, five interleaved rounds of 3 s:
 
 | Scenario | Kestrel | rings, the taker (`SinglethreadDecoupled`, the default) | rings, the thread pool (`OffloadToThreadPool`) | `Inlined` |
 |---|---:|---:|---:|---:|
@@ -46,7 +55,7 @@ Three things made that:
 - **Requests that a client pipelines go to the app together,** as far as HTTP lets a server work on them side by side ([Pipelining](../architecture/http/http1.md#the-connection)). One at a time each had been a trip between two threads, and pipelining the rings' weak side.
 - **A short answer lies in the memory that its request has left** ([Answering later](../architecture/engine/workers.md#answering-later)). A block that one thread allocates and another frees had cost a ninth of a request.
 
-On four processors, with a worker on each (four rounds):
+On four processors, with a worker on each (four rounds; with these held to four whole cores of the machine, and beside Kestrel's other settings: [C# and assembly on four cores](four-cores.md)):
 
 | Scenario | Kestrel | rings, the taker | rings, the thread pool | `Inlined` | requests/s, Kestrel | with the taker |
 |---|---:|---:|---:|---:|---:|---:|

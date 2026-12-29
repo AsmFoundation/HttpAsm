@@ -66,7 +66,8 @@ kernel's share, and per request the minor page faults and the context switches.
 that others use too: there a request's CPU time swings from round to round, and its instructions hardly do. They say who does less, not who is faster by how much,
 and may be wrong about who is faster at all: a switch between threads costs far more than its instructions, and one `rep movsb` counts as one, whatever it moves and however long it takes. On 2026-12-25 .NET's handler took twice our instructions for a long
 answer in chunks, and half our time.
-`WARMUP=10` with it: under load .NET's compiler needs longer than the usual two seconds to settle. `PERF="sudo -n perf"` where the machine lets root alone count.
+`WARMUP=10` with it: under load .NET's compiler needs longer to settle than the usual eight seconds. (Two were usual until 2026-12-29. On one core of a Xeon E5-2690 v2 they were not enough even on a quiet one: .NET's handler over TLS made
+8,099 requests a second behind them, and 12,408 behind five.) `PERF="sudo -n perf"` where the machine lets root alone count.
 
 ## Running it
 
@@ -103,6 +104,18 @@ H2=on WORKERS=4 CLIENT_CPU=0-3 SERVER_CPUS=4-7 benchmarks/httpclient/httpclient.
 H2=on WORKERS=4 CLIENT_CPU=0-3 SERVER_CPUS=4-7 KINDS="sockets sockets-multi workers workers-multi" SCENARIOS=slow \
   benchmarks/httpclient/httpclient.sh 8                                       # past the server's stream limit
 ```
+
+`TIMES=4` is for a client of four cores: four times each scenario's requests in flight, for 32 keep one core busy, and four cores would wait for eight each. With it `SERVER_GC=on`, the collector that
+ASP.NET Core applications have. The report says requests a second beside `SocketsHttpHandler`'s as well as the cost, and how many processors each kept busy: where one connection carries everything, over
+HTTP/2 and HTTP/3, neither handler fills four cores:
+
+```sh
+TLS=on TIMES=4 WORKERS=4 SERVER_GC=on CLIENT_CPU=0-3 SERVER_CPUS=4-13 SERVER_WORKERS=10 KINDS="sockets workers" benchmarks/httpclient/httpclient.sh 5
+```
+
+`QUIET`, `PATIENCE`, `QUIET_ASK` and `QUIET_HOST` (`../quiet.sh`) are for a machine that others use too: a measurement waits for a quiet moment, and is made again where somebody walked into it. Four
+processors of a virtual machine are four cores only while [`../host-pin.sh`](../host-pin.sh) holds them there. A client built with `-p:HttpAsmPackages=VERSION` has that version's package of nuget.org in
+the tree's place.
 
 `H3=on` (C4g, the client's HTTP/3) makes every request HTTP/3 alone, version 3.0 under `RequestVersionExact`, over
 `TLS=on`'s certificates: httpasm-serve takes QUIC on the same port. Its kinds default to `sockets workers`. .NET speaks

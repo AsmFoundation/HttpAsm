@@ -46,10 +46,10 @@ the cheaper; below 1, Kestrel is:
 
 | Scenario | `SinglethreadDecoupled` | with `OffloadToThreadPool` | `Inlined` |
 |---|---:|---:|---:|
-| HTTP/1.1 | 1.85× | 1.61× | 1.24× |
-| HTTP/1.1, a JSON answer | 1.98× | 1.69× | 1.11× |
-| HTTP/2 | 2.64× | 1.89× | 2.28× |
-| HTTP/1.1, pipelined | 1.92× | 1.26× | 1.54× |
+| HTTP/1.1 | 1.93× | 1.73× | 1.27× |
+| HTTP/1.1, a JSON answer | 1.98× | 1.77× | 1.15× |
+| HTTP/2 | 2.38× | 1.66× | 2.28× |
+| HTTP/1.1, pipelined | 1.58× | 1.05× | 1.43× |
 
 So each model costs less than Kestrel in all of them. How much less depends on the machine: on an i9-13900K HTTP/1.1 cost
 3.07 times less than on Kestrel in the default model (2026-12-05). See [The ASP.NET Core server](../benchmarks/aspnetcore.md).
