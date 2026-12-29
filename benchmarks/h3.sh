@@ -26,7 +26,10 @@
 #   small    GET of a 128-octet body, CONNECTIONS connections x STREAMS streams kept full: CPU us a request (and
 #            requests/s). Measured 2026-12-11: 4 load threads (16 x 16) drove httpasm-serve to 208,000 requests/s at a
 #            third of its CPU and ngtcp2's osslserver to 455,000 at all of it - the load, not the server, was the limit -
-#            so the default load is 8 threads, 32 x 32 (618,000 and 470,000 then)
+#            so the default load is 8 threads, 32 x 32 (618,000 and 470,000 then). RIVAL_CONNECTIONS gives the rival's
+#            side a number of its own, where another load suits it better. Kestrel answers most over few connections
+#            (tried on 2026-12-29 on four cores of a Xeon E5-2690 v2: 54,756 a second over 4 and 46,819 over 32), over
+#            which HttpAsm's server waits for the load (147,765 over 4, at a ninth of its CPU, and 705,992 over 32)
 #   large    GET of a 1 MiB body, LARGE_CONNECTIONS x LARGE_STREAMS: CPU ns an octet of the answers' bodies (and MB/s)
 #   connect  CONNECT_COUNT connections of one request each, created at CONNECT_RATE a tenth of a second (h2load -r):
 #            CPU us a connection - a handshake and its one request. All at once (h2load -c N -n N alone) 200 took a
@@ -69,8 +72,8 @@
 #   benchmarks/h3.sh [rounds] [seconds]   (default 5 rounds of 8 s; seconds are small's and large's)
 # Environment: RIVALS (default "nginx h2o quiche ngtcp2 openssl msquic"), SCENARIOS, SERVER_CPU (default 2; a list for
 # several workers), SERVER_WORKERS (default 1), CLIENT_CPUS (default 8-15), THREADS (load threads, default 8), CONNECTIONS
-# (32), STREAMS (32), LARGE_CONNECTIONS (4), LARGE_STREAMS (2), CONNECT_COUNT (2000), CONNECT_RATE (50 a tenth of a second:
-# 500 connections/s), CONNECT_SERIAL (500), MTU (1500).
+# (32), RIVAL_CONNECTIONS (default CONNECTIONS), STREAMS (32), LARGE_CONNECTIONS (4), LARGE_STREAMS (2), CONNECT_COUNT
+# (2000), CONNECT_RATE (50 a tenth of a second: 500 connections/s), CONNECT_SERIAL (500), MTU (1500).
 # HTTPASM_LIB is the folder of another libhttpasm.so than the tree's (a published package's), MEASURED what the report calls
 # the version. For Kestrel: DOTNET, the dotnet command (default $HOME/.dotnet/dotnet); BENCH, aspnetcore-bench.dll (default
 # the tree's Release build); MSQUIC, the folder of libmsquic.so.2 where the system has none; WARMUP (default 8), the seconds
@@ -91,7 +94,8 @@ if [ "$mtu" != 0 ] && [ -z "${H3_INSIDE:-}" ]; then
   exec sudo ip netns exec httpasm-h3 sudo -u "$(id -un)" env H3_INSIDE=1 PATH="$PATH" HOME="$HOME" \
     RIVALS="${RIVALS:-}" SCENARIOS="${SCENARIOS:-}" SERVER_CPU="${SERVER_CPU:-}" SERVER_WORKERS="${SERVER_WORKERS:-}" \
     CLIENT_CPUS="${CLIENT_CPUS:-}" \
-    THREADS="${THREADS:-}" CONNECTIONS="${CONNECTIONS:-}" STREAMS="${STREAMS:-}" LARGE_CONNECTIONS="${LARGE_CONNECTIONS:-}" \
+    THREADS="${THREADS:-}" CONNECTIONS="${CONNECTIONS:-}" RIVAL_CONNECTIONS="${RIVAL_CONNECTIONS:-}" \
+    STREAMS="${STREAMS:-}" LARGE_CONNECTIONS="${LARGE_CONNECTIONS:-}" \
     LARGE_STREAMS="${LARGE_STREAMS:-}" CONNECT_COUNT="${CONNECT_COUNT:-}" CONNECT_RATE="${CONNECT_RATE:-}" \
     CONNECT_SERIAL="${CONNECT_SERIAL:-}" MTU="$mtu" HTTPASM_LIB="${HTTPASM_LIB:-}" MEASURED="${MEASURED:-}" \
     DOTNET="${DOTNET:-}" DOTNET_ROOT="${DOTNET_ROOT:-}" BENCH="${BENCH:-}" MSQUIC="${MSQUIC:-}" WARMUP="${WARMUP:-}" \
@@ -113,6 +117,7 @@ workers="${SERVER_WORKERS:-1}"
 client_cpus="${CLIENT_CPUS:-8-15}"
 threads="${THREADS:-8}"
 connections="${CONNECTIONS:-32}"
+rival_connections="${RIVAL_CONNECTIONS:-$connections}"
 streams="${STREAMS:-32}"
 large_connections="${LARGE_CONNECTIONS:-4}"
 large_streams="${LARGE_STREAMS:-2}"
@@ -425,6 +430,13 @@ measure() {
     }'
 }
 
+# theirs RIVAL SCENARIO: measure for the rival's side, with small's connections of its own (load and measure read the
+# variable, which bash hands down to what a function calls)
+theirs() {
+  local connections="$rival_connections"
+  measure "$1" "$2"
+}
+
 # middle NUMBER...: the one in the middle, the lower of two (by sort: asort is GNU awk's alone, and Debian's is another)
 middle() { printf '%s\n' "$@" | sort -g | awk '{ v[NR] = $1 } END { print v[int((NR + 1) / 2)] }'; }
 
@@ -441,7 +453,7 @@ if [[ " $rivals " == *" kestrel "* ]]; then
     "$(basename "$(readlink -f "${MSQUIC:-/usr/lib/x86_64-linux-gnu}/libmsquic.so.2")"), held to its processors by a" \
     "scope's CPU set, ${WARMUP:-8} s of the same load before each of its runs"
 fi
-echo "- small: $connections x $streams streams; large: $large_connections x $large_streams; connect: $connect_count connections, $connect_rate a tenth of a second; serial: $connect_serial connections"
+echo "- small: $connections x $streams streams$([ "$rival_connections" = "$connections" ] || echo ", the rival's $rival_connections x $streams"); large: $large_connections x $large_streams; connect: $connect_count connections, $connect_rate a tenth of a second; serial: $connect_serial connections"
 echo
 for rival in $rivals; do
   ours=httpasm
@@ -463,9 +475,9 @@ for rival in $rivals; do
       # command substitution as set -e stops the script.)
       if [ $((r % 2)) -eq 1 ]; then
         a="$(measure "$ours" "$scenario")" || { echo "$a" >&2; exit 1; }
-        b="$(measure "$rival" "$scenario")" || { echo "$b" >&2; exit 1; }
+        b="$(theirs "$rival" "$scenario")" || { echo "$b" >&2; exit 1; }
       else
-        b="$(measure "$rival" "$scenario")" || { echo "$b" >&2; exit 1; }
+        b="$(theirs "$rival" "$scenario")" || { echo "$b" >&2; exit 1; }
         a="$(measure "$ours" "$scenario")" || { echo "$a" >&2; exit 1; }
       fi
       read -r a_rate a_cost a_cpu <<< "$a"
