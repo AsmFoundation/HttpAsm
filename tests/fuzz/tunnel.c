@@ -15,6 +15,8 @@
  *   - on_tunnel hears each refusal's status as this file reads it, is asked once a CONNECT, 16 times a dial at most, and first with none; each
  *     call after that names the question before it, and each CONNECT has the value that its own question was answered with; and once it hears how the way
  *     ended: with a 2xx only when one was said. When it refuses the tunnel that opened, no request comes, and the error says so;
+ *   - on_tunnel hears of one dial, and of one more for each of two things: an HTTP/2 origin's word that it did not process the request (disowned), and a tunnel that the
+ *     proxy reset behind its grant, with nothing of the request heard (broken): the client's first write may meet that reset, and a request that never left goes again;
  *   - done() comes once, and never because a window of the client's passed (WINDOW_MS): the proxy ends its side of every connection, and the client has
  *     to see that; and every connection is closed by the client then;
  *   - an answer's status is the one the proxy sent (HTTP/1.1's), and a request that the proxy reads has its credentials once.
@@ -103,7 +105,8 @@ static _Atomic uint64_t question;               /* the number on_tunnel waits fo
 /* Written by the worker (on_tunnel) before the CONNECT that it is about leaves, read by the proxy's thread after that CONNECT came: the socket
  * between them orders it. */
 static _Atomic int asked;                       /* on_tunnel's questions for this input */
-static _Atomic int dials;                       /* the dials they were for: one, and one more each time an HTTP/2 origin did not process the request (disowned) */
+static _Atomic int dials;                       /* the dials they were for: one, and one more each time an HTTP/2 origin did not process the request (disowned) or a
+                                                 * tunnel broke before the request had left (broken) */
 static int asked_in_dial;                       /* those of the dial that is on its way: the worker's alone */
 static uint64_t last_question;                  /* the last one's number, the worker's alone; 0: none, or the way was told to be over */
 static _Atomic int told;                        /* how often it was */
@@ -123,6 +126,9 @@ static _Atomic int unsure;                      /* the proxy talked on behind a 
                                                  * compared */
 static int unclosed;                            /* connections the client left open: the proxy's thread's, read once it ended */
 static int deaf;                                /* whether the proxy reset a connection: a request may have been on its way to it then, which nobody heard. The same thread's */
+static int broken;                              /* connections that the proxy reset behind a grant, and heard nothing of a request on. The client reads the grant and writes its
+                                                 * request, and which comes first there, that write or the reset, is a matter of microseconds: what never left goes again. The
+                                                 * same thread's */
 static int question_heard;                      /* the question whose value the last CONNECT had that the proxy heard whole, on any connection; 0: none. The same thread's */
 
 /* ---- This file's own reading of what the proxy said. */
@@ -637,6 +643,7 @@ static void serve(int fd)
             } else if (cut == 2) {
                 heard_out(fd);
                 deaf = 1;                       /* (what is on its way still is lost with the connection) */
+                broken += !c.stands && granted_within(c.said, c.said_length);
                 struct linger now = { 1, 0 };
                 setsockopt(fd, SOL_SOCKET, SO_LINGER, &now, sizeof now);
                 return;
@@ -833,7 +840,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     atomic_store(&several, 0);
     for (int i = 0; i < 16; i++)
         atomic_store(&heads[i], 0);
-    unclosed = question_heard = deaf = 0;
+    unclosed = question_heard = deaf = broken = 0;
     pthread_t thread;
     FUZZ_CHECK(pthread_create(&thread, NULL, proxy_main, NULL) == 0, "the proxy's thread");
 
@@ -872,7 +879,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     for (int i = 0; i < WINDOW_MS && atomic_load(&told) < atomic_load(&dials); i++)
         usleep(1000);
     FUZZ_CHECK(atomic_load(&told) == atomic_load(&dials), "asked %d times in %d dials, and told %d times that a way was over", atomic_load(&asked), atomic_load(&dials), atomic_load(&told));
-    FUZZ_CHECK(atomic_load(&dials) <= 1 || atomic_load(&unprocessed), "%d dials for one request, and no origin said that it had not processed it", atomic_load(&dials));
+    FUZZ_CHECK(atomic_load(&dials) <= 1 + broken || atomic_load(&unprocessed), "%d dials for one request, no origin said that it had not processed it, and %d tunnels were reset"
+               " before it could go in", atomic_load(&dials), broken);
     FUZZ_CHECK(!atomic_load(&turned_away) || cancelled || done_error == -(HTTPASM_ERROR_PROXY + EACCES), "a tunnel was refused here, and the request heard %d", done_error);
 
     FUZZ_CHECK(done_error != -ETIMEDOUT && done_error != -(HTTPASM_ERROR_PROXY + ETIMEDOUT), "the client waited for its window's end (%d), and the proxy had ended every connection",
