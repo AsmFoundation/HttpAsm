@@ -60,9 +60,16 @@ server - the same build ran at 1.02 and 0.91 million requests a second in one ru
 - **`quic.sh`:** QUIC's backends, small and large answers, the load sleeping or spinning.
 - **`flagship.sh`, `flagship-ab.sh`:** HTTP/3's CPU per octet against HTTP/2 over TLS's, with large answers.
 
+## Under a .NET program: `aspnetcore.sh`, `httpclient.sh`
+
+- **The same program on both sides,** an ASP.NET Core application or an `HttpClient`, on Kestrel or `SocketsHttpHandler` and on HttpAsm's server or `HttpAsmHandler`, built from the source tree or from the published packages (`HttpAsmPackages`).
+- **What is measured has its cores to itself,** one or several, and the other end others. On a virtual machine `host-pin.sh` holds its processors to whole cores of the host.
+- **.NET is warm first.** It compiles a method again once it was called often, beside the requests. The servers run through all rounds; each of the client's measurements is a process of its own, which has the same load before its window, for eight seconds unless `WARMUP` says otherwise.
+
 ## Conditions
 
 - **The development machine is shared** with other work; each record notes the host's load when it mattered, and
   every A/A control's spread. A run whose controls drift is repeated.
 - **Confine and pin:** microbenchmarks pin one thread to one performance core.
+- **Where others work too** (`quiet.sh`), a measurement waits until they leave the machine alone, and is made again where they did not while it lasted. A report says how often.
 - **Results from different runs are not compared:** each comparison is within one run.

@@ -122,7 +122,9 @@
 # TIMES=N (2026-12-28; default 1): every scenario has N times its requests in flight, serial excepted. For a client of N cores (CLIENT_CPU, WORKERS): 32 requests keep one core busy, and four
 # cores would wait for eight each. With several cores requests a second tell more than the cost does, for a handler may leave cores idle where one connection carries everything: each
 # scenario has both, and how many processors each kind kept busy.
-# SERVER_GC=on (2026-12-28): the collector that ASP.NET Core applications have, a heap for each core, for every kind. The bench's own is the workstation's, which stops all cores for one heap.
+# SERVER_GC=on (2026-12-28): the collector that ASP.NET Core applications have, for every kind. The bench's own is the workstation's, which stops all cores for one heap. The server's has up to one for each core, but only one at
+# first: since .NET 9 it adds others as it sees fit, by what the program makes it do. So two kinds may run with different numbers of heaps (four with .NET's handler and one with ours, answers of 1 MiB on four cores, 2026-12-29),
+# and DOTNET_GCDynamicAdaptationMode=0 gives both all of them from the start.
 # Nothing else may load the machine meanwhile. On one that others use too QUIET, PATIENCE, QUIET_ASK and QUIET_HOST have every measurement wait for a quiet moment, and made again where
 # others walked into it (../quiet.sh); a run takes its warm-up and its window. SLICE names the systemd slice into which H3's scopes go, for a QUIET_ASK that tells this script's own work from
 # others' by it. On Windows' WSL the machine includes Windows itself, which no
@@ -498,7 +500,7 @@ done
   elif [ -n "${PROXY:-}" ]; then echo "- every request through a proxy, ${PROXY%%:*}://${PROXY_NAME:+ ($PROXY_NAME)}"; fi
   echo "- tree: $repo ($measured); $(lscpu | awk -F: '/^ *Model name/ {gsub(/^ +/, "", $2); print $2}'), kernel $(uname -r)"
   [ "$times" = 1 ] || echo "- $times times each scenario's requests in flight (TIMES), serial excepted: a client of several cores"
-  [ "$server_gc" = off ] || echo "- every kind with the server's garbage collector (SERVER_GC), a heap for each core"
+  [ "$server_gc" = off ] || echo "- every kind with the server's garbage collector (SERVER_GC), $([ "${DOTNET_GCDynamicAdaptationMode:-1}" = 0 ] && echo "a heap for each core from the start (DOTNET_GCDynamicAdaptationMode=0)" || echo "as it comes: one heap at first, up to one for each core")"
   quiet_report
   echo "- the client on CPU $client_cpu ($kept), $server on $server_cpus; $rounds rounds of $seconds s after a $warmup s warm-up; $("$dotnet" --list-runtimes | grep -m1 'Microsoft.NETCore.App 10\.' | cut -d' ' -f1-2) (the bench's net10.0)"
   echo

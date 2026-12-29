@@ -40,8 +40,8 @@ Give such a task the values that it needs, never the context.
 
 ## What it costs
 
-The processor time of a request on one core of a Xeon E5-2690 v2, against Kestrel (2026-12-28): 1.85 times less over HTTP/1.1, 2.64 times
-less over HTTP/2, 1.92 times less where a client pipelines.
+The processor time of a request on one core of a Xeon E5-2690 v2, against Kestrel (2026-12-28): 1.93 times less over HTTP/1.1, 2.38 times
+less over HTTP/2, 1.58 times less where a client pipelines.
 [The figures, and how they are measured](https://asmfoundation.github.io/HttpAsm/benchmarks/aspnetcore.html).
 
 ## Where it runs
