@@ -64,7 +64,7 @@ The four share one version, and each takes the ones it needs at exactly that ver
 ### ⚡ Performance
 **Four cores of C#, four cores of assembly** (a Xeon E5-2690 v2, 2026-12-28 and 29)
 
-The program is the same C# on both sides. Below it is what .NET 10 brings, or HttpAsm. Each side had four whole cores to itself and its load on others; a ratio is the median of paired rounds (ten on four cores, three to ten on one), and above 1 HttpAsm is ahead. The rates are this machine's: where HttpAsm by itself answers 300,000 requests a second over HTTP/1.1 here, it was 907,096 and 1,022,993 [on a Core i9-13900K](https://asmfoundation.github.io/HttpAsm/benchmarks/four-cores.html#a-rate-belongs-to-its-machine).
+The program is the same C# on both sides. Below it is what .NET 10 brings, or HttpAsm. Each side had four whole cores to itself and its load on others; a ratio is the median of paired rounds (ten on four cores, three to ten on one), and above 1 HttpAsm is ahead. The rates are this machine's: HttpAsm by itself answers 300,000 HTTP/1.1 requests a second here, and answered 907,096 and 1,022,993 [on a Core i9-13900K](https://asmfoundation.github.io/HttpAsm/benchmarks/four-cores.html#a-rate-belongs-to-its-machine).
 
 | Requests a second, four cores each | C#: Kestrel | Assembly: HttpAsm, the same application | | on one core | HttpAsm by itself, no .NET |
 |---|---:|---:|---:|---:|---:|

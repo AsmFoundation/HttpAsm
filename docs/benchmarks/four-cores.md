@@ -79,8 +79,8 @@ The same in every way that either server can run, and HttpAsm by itself, with a 
 
 ## A rate belongs to its machine
 
-[HTTP](http.md#whole-servers) has HttpAsm's own server at 907,096 and at 1,022,993 HTTP/1.1 requests a second with four workers, and the second table above has it at 300,000. It did not become slower in between. Those are figures of a Core i9-13900K of 2022, these of a
-Xeon of 2013. On 2026-12-29 the build of that day in November ran on the Xeon as well, in turns with the version, with `main` as it was that morning, and with nginx, which is the same program on both machines:
+On the [HTTP page](http.md#whole-servers) HttpAsm's own server answers 907,096 and 1,022,993 HTTP/1.1 requests a second with four workers, and in the second table above 300,000. It did not become slower. The first two were measured on a Core i9-13900K of 2022, the third on a Xeon of 2013.
+On 2026-12-29 the build of the first two ran on that Xeon as well, in turns with this version, with `main` as it was that morning, and with the same nginx that had run beside it in November:
 
 | HTTP/1.1, requests a second with four workers | Core i9-13900K, 2026-11-23 | Xeon E5-2690 v2, 2026-12-29 |
 |---|---:|---:|
@@ -89,17 +89,17 @@ Xeon of 2013. On 2026-12-29 the build of that day in November ran on the Xeon as
 | HttpAsm, `main` on 2026-12-29 (not released yet) | | 313,000 |
 | nginx 1.24 | 529,168 | 169,000 |
 
-The load was near its limit beside HttpAsm there, so what became of the server since November shows better on one core, over many starts of every build. As many times the requests of November's build in the same processor time, with the interval that is right 95 times in a hundred:
+Beside HttpAsm the load was near its limit there. On one core it is not, and so the next table is from one core, over many starts of each build. It says how many requests a build answers in the processor time in which November's answers one, with the interval that is right 95 times in a hundred:
 
 | One core of the Xeon | HTTP/1.1 | HTTP/1.1, pipelined | HTTP/2 |
 |---|---:|---:|---:|
 | HttpAsm 0.1.0-prerelease1 | 1.00 (0.98-1.02) | 1.20 (1.16-1.26) | 1.16 (1.12-1.21) |
 | HttpAsm, `main` on 2026-12-29 (not released yet) | 1.17 (1.15-1.19) | 1.33 (1.29-1.37) | 1.25 (1.18-1.35) |
 
-What lies between the two machines is mostly below HTTP. 91 to 94% of the processor time of such a request is the Linux kernel's, which receives it and sends its answer. A system call that does nothing takes 37 ns on the Core i9 and 440 to 460 ns on the Xeon, whose kernel works
-around faults of that processor (Meltdown, MDS) at each of them, which the newer one does not have.
+Most of what lies between the two machines is below HTTP. On the Xeon 91 to 94% of the processor time of such a request is the Linux kernel's, which receives the request and sends the answer. A system call that does nothing takes 440 to 460 ns there, and 37 ns on the Core i9: the Xeon's kernel has to work around faults of
+that processor (Meltdown, MDS) in every one of them, and the newer processor does not have those faults.
 
-So a rate says what one machine does, and a ratio how two programs compare on it. Even that moves with the machine: for an HTTP/1.1 request of the same application on one core Kestrel took 3.07 times HttpAsm's processor time [on the Core i9](aspnetcore.md) (2026-12-05, an earlier build), and on this Xeon it takes 1.93 times as much.
+So a rate says what one machine does, and a ratio how two programs compare on it. Ratios move with the machine too, but less. For an HTTP/1.1 request of the same application on one core Kestrel took 3.07 times HttpAsm's processor time [on the Core i9](aspnetcore.md) (2026-12-05, an earlier build), and on this Xeon it takes 1.93 times as much.
 
 ## How it was measured
 
