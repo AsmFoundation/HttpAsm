@@ -12,6 +12,7 @@ time per request read from `/proc`.
 |---|---|
 | `App/` | One ASP.NET Core app, served three ways: by Kestrel, by HttpAsm's server (`src/HttpAsm.AspNetCore.Kestrel`), or driven in-process with no server and no network (`AloneServer`: the app's own cost). Two apps: `minimal` (minimal APIs with routing: `GET /`, `GET /json`) and `raw` (one middleware). |
 | `aspnetcore.sh` | Every measurement, interleaved round by round: Kestrel's share of a request (Kestrel's CPU per request minus the same app alone), HttpAsm's network side (`samples/Hello`, no app), and HttpAsm's server under each execution model and hand-off rival. |
+| `starts.py` | One build of the server beside another, both started anew twelve times and more, by the cycles of their own threads: for a change that is worth some hundredths, which one start cannot tell from chance (below). |
 
 ## The models
 
@@ -46,8 +47,12 @@ SERVERS="kestrel-minimal aspnet-ring-minimal" benchmarks/aspnetcore/aspnetcore.s
 HTTPASM_BASE_LIB=/path/of/a/folder benchmarks/aspnetcore/aspnetcore.sh   # beside another libhttpasm.so, which lies in that folder
 HTTPASM_BASE_APP=/path/of/a/folder benchmarks/aspnetcore/aspnetcore.sh   # beside another commit's server: App/bin/Release/net10.0 as it built it
 QUIET=4 benchmarks/aspnetcore/aspnetcore.sh              # on a machine that others use: wait until they keep fewer than 4 processors busy
+benchmarks/aspnetcore/starts.py before=/path/of/another/net10.0:inlined now=benchmarks/aspnetcore/App/bin/Release/net10.0:inlined h1 h2    # two builds, twelve starts of each
 ```
 
+- **One start of a .NET server is one draw.** Where the process has its code and its objects moves what a request costs by up to a tenth either way, for as long as it lives, and every round of that start agrees with it. In one
+  report of `aspnetcore.sh` the rings had become 6% dearer, in all six rounds; an hour earlier the same two builds had said 8% cheaper; over twelve starts of each they cost the same (2026-12-29). So `aspnetcore.sh`, whose servers start
+  once, is for what lies further apart than that, as Kestrel and this server do, and `starts.py` for one build beside another.
 - **`HTTPASM_BASE_LIB`** runs `samples/Hello` and HttpAsm's three models on that library as well, and the report gets a table of what the library's
   change is worth behind ASP.NET Core, paired round by round. The .NET side is this tree's on both.
 - **`HTTPASM_BASE_APP`** runs the three models of another commit's server, .NET side and library, for the same table: what a change of

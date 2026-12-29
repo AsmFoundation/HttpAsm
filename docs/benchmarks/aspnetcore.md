@@ -2,7 +2,22 @@
 
 HttpAsm's ASP.NET Core server against Kestrel, on one core, the same minimal app on both. The measure is
 the CPU per request; the comparison is paired - the median of the round-by-round ratios, Kestrel's CPU over HttpAsm's.
-Above 1, HttpAsm's server is the cheaper. Two machines have run it: compare within one table, never across them.
+Above 1, HttpAsm's server is the cheaper. Two machines have run it: compare within one table, never across them. Each table is of one start of each server, and a start moves
+what a request costs a .NET server by up to a tenth either way for as long as it lives (twelve starts of two equal builds, 2026-12-29): what lies closer together than that is level.
+
+## A Xeon E5-2690 v2, 2026-12-29: the next version
+
+Linux 6.12 in a virtual machine, ASP.NET Core 10.0.16, HttpAsm 07239a78 (not released yet), six interleaved rounds of 3 s:
+
+| Scenario | Kestrel | rings, the taker (`SinglethreadDecoupled`, the default) | rings, the thread pool (`OffloadToThreadPool`) | `Inlined` |
+|---|---:|---:|---:|---:|
+| HTTP/1.1 | 25.5 µs | 13.8 µs, 1.85x | 15.6 µs, 1.62x | 13.6 µs, **1.86x** |
+| HTTP/1.1, a JSON answer | 27.7 µs | 13.7 µs, 2.01x | 16.3 µs, 1.71x | 13.6 µs, **2.05x** |
+| HTTP/2 | 7.27 µs | 2.62 µs, 2.75x | 4.32 µs, 1.66x | 2.56 µs, **2.85x** |
+| HTTP/1.1, pipelined | 4.66 µs | 2.55 µs, 1.81x | 4.37 µs, 1.06x | 2.23 µs, **2.08x** |
+
+`Inlined` hands nothing over to another thread, and cost more than the rings all the same until then: 1.52 times the cycles over HTTP/1.1, 1.66 times for a JSON answer, over twelve starts of each. It had read, served and sent for one connection after the other, so the kernel's memory and the application's
+put each other out of the caches with every request. Now it does each of the three for several connections in a row, as the rings had done by their nature, and takes 1.02 to 1.19 times their cycles ([what a turn's order is worth](http.md#what-a-turns-order-is-worth)). The rings cost what they did: over twelve starts 1.00 (1.00 to 1.01) of the cycles over HTTP/1.1, 1.00 (1.00 to 1.01) for a JSON answer, 1.00 (0.97 to 1.04) pipelined and 1.01 (0.99 to 1.03) over HTTP/2.
 
 ## A Xeon E5-2690 v2, 2026-12-28
 

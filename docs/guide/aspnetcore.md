@@ -54,6 +54,8 @@ the cheaper; below 1, Kestrel is:
 So each model costs less than Kestrel in all of them. How much less depends on the machine: on an i9-13900K HTTP/1.1 cost
 3.07 times less than on Kestrel in the default model (2026-12-05). See [The ASP.NET Core server](../benchmarks/aspnetcore.md).
 
+In the next version (not released yet) `Inlined` costs little more than the default model, and 1.9 to 2.9 times less than Kestrel. What holds its worker up stays the same.
+
 ## What an app finds
 
 The app runs unchanged. The tests run the same apps on this server and on Kestrel, send both the same octets, and compare what the app saw, what its client got

@@ -39,7 +39,7 @@ waits without a timeout at all. Nothing ticks. A turn:
 
 On epoll a worker reads from several connections that have something, then serves them - parses, and calls the handler or collects the
 request for the ring - and only then sends. Until 2026-12-28 it did the three for one connection after the other. The instructions are
-the same; what changed is where they find their memory. A read and a send are the kernel's, with its own code and data, and behind an
+nearly the same; what changed is where they find their memory. A read and a send are the kernel's, with its own code and data, and behind an
 ASP.NET Core application each had put the application's out of the caches, and the application the kernel's, once a request. Now one
 request finds there what the one before it has used. (On io_uring the kernel reads and sends for all of a turn as it is.)
 

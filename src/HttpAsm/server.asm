@@ -25,7 +25,7 @@
 ;
 ; A turn under epoll: the worker reads from the sockets that are ready first, then has what came served - the parser and the
 ; handler, one connection after the other - and then sends (serve_read). Each of the three finds its code and its data in the
-; caches. Until 2026-12-28 it went through all three with each connection in its turn: the same instructions, and 1.1 to 1.35 times
+; caches. Until 2026-12-28 it went through all three with each connection in its turn: the same instructions, and 1.1 to 1.45 times
 ; the cycles where the handler is an ASP.NET Core application, for the kernel's and the application's memory put each other
 ; out of the caches with every request. How many connections it takes at a time follows from how long requests took lately:
 ; where they take long it is one, as before. (Under io_uring the kernel receives and sends for all of a turn as it is.)

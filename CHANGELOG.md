@@ -10,6 +10,20 @@ is recorded in docs/DESIGN.md, its decision log first.
 
 ## [Unreleased]
 
+### Changed: a worker reads from several connections, serves them, and then sends (2026-12-29)
+
+Under epoll a worker read one connection, called its handler and sent its answer before it turned to the next one, and the kernel's memory and the program's put each other out of the caches with every request. It takes several connections that are ready at a time
+now: their requests are read, then served, then answered. On one core an ASP.NET Core application in the `Inlined` model takes 1.28 times fewer cycles over HTTP/1.1, 1.45 times for a JSON answer, 1.27 pipelined and 1.11 over HTTP/2, and comes close to the default model with that. A short handler
+in C takes 5% fewer over HTTP/1.1. See [What a turn's order is worth](https://asmfoundation.github.io/HttpAsm/benchmarks/http.html#what-a-turns-order-is-worth).
+
+**What a program may notice:** an answer that was given may wait for the handlers of requests that came at the same time over other connections. How many these are follows from how long requests took lately, so that on the whole nobody waits longer than before: where
+handlers take their time, from some 50 µs on, each connection's answers leave before the next one's handler runs. A handler that blocks its worker holds up these answers as well now; it always held up every other connection.
+
+### Added: two measurements (2026-12-29)
+
+`benchmarks/server/server.sh latency`: how long requests take that come at a rate of their own, to handlers that are quick, slow or both, at several builds of the library in turn. And `benchmarks/aspnetcore/starts.py`: what a request costs one build of the ASP.NET Core server beside
+another, over many starts of both, for one start of a .NET server lies up to a tenth off either way.
+
 ### Fixed: an ASP.NET Core application reads headers and paths as it does on Kestrel (2026-12-28)
 
 - **A header's value is UTF-8.** Each of its octets was a letter of its own before, so that a name with an accent, as a proxy sends it that has logged somebody in, arrived as `ZoÃ«` for `Zoë`. A request with a value that is no UTF-8 gets 400, as on Kestrel, and never reaches the application.

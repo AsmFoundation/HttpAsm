@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""starts.py - what a request costs one build of the ASP.NET Core server beside another, both started anew again and again.
+
+Usage: starts.py [OPTIONS] NAME=FOLDER:MODEL NAME=FOLDER:MODEL SCENARIO...      the first is the one that the second is compared with
+
+A FOLDER is what App was built into (App/bin/Release/net10.0; another commit's; or a copy with another libhttpasm.so in its runtimes/linux-x64/native), and MODEL is inlined, ring, ringpool or kestrel (README.md, "The models").
+A SCENARIO is one of
+  h1      HTTP/1.1, 256 connections, one request at a time on each;
+  h1json  the same, for an answer in JSON;
+  h1p     HTTP/1.1, 256 connections, 16 requests in flight on each;
+  h2      HTTP/2, 64 connections, 32 streams on each.
+
+Why again and again: where a .NET process has its code and its objects is another draw at every start, and it moves what a request costs by up to a tenth either way for as long as the process lives. Of twelve starts of two builds that
+cost the same, single ones said anything from 0.91 to 1.09, and all rounds within a start agreed with it (2026-12-29). So rounds tell how sure the figure of a start is, and only starts tell how sure the build's is: some hundredths in a
+report of aspnetcore.sh, whose servers start once, may be neither build's.
+
+In each start both servers are on the same processor and take the load in turn, the order turned round every other time; the one that is not asked sleeps. Which of them starts first changes from start to start, and the place does where
+--places has several. The cost is that of ../server/cycles.py: the cycles of the server's own threads, counted by the hardware, and the mean of the cheapest quarter of a server's turns, for whoever else works on the machine makes a turn
+dearer and never cheaper. QUIET_ASK and QUIET_HOST in the environment are the same as there.
+
+Prints a table: the geometric mean of the starts' ratios, the interval around it that is right 95 times in a hundred (twice its standard error either way), and the least and the most that a single start said; behind it, each start's own.
+Needs Linux, .NET's runtime, h2load, and perf with the right to count the kernel's cycles (sudo is used unless this runs as root).
+Exit status: 0; 1 for a scenario or a model that is none, or when a server or h2load did not do its work, with what it said; 2 for wrong options.
+"""
+import argparse
+import math
+import os
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server"))
+from cycles import Quiet, cheapest, turn  # noqa: E402 (the path comes first)
+
+LOADS = {
+    "h1": (["--h1", "-t6", "-c256", "-m1"], "/"),
+    "h1json": (["--h1", "-t6", "-c256", "-m1"], "/json"),
+    "h1p": (["--h1", "-t6", "-c256", "-m16"], "/"),
+    "h2": (["-t6", "-c64", "-m32"], "/"),
+}
+MODELS = {                      # App's arguments: its one port, or Kestrel's two, of which the second speaks HTTP/2
+    "inlined": "httpasm minimal {0} inlined",
+    "ring": "httpasm minimal {0} decoupled ring",
+    "ringpool": "httpasm minimal {0} decoupled ringpool",
+    "kestrel": "kestrel minimal {0} {1}",
+}
+
+
+def free():
+    """A port that nobody listens at. HttpAsm's servers share a port with others of the same user, so one that is guessed may be somebody else's, who then takes half of the connections without a sign.
+
+    Returns:
+        A number of 127.0.0.1's. The kernel gives it to a socket that does not share it, and it is free again as this returns: whoever takes it next should be quick.
+    """
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def started(way, cpu, said):
+    """Starts one server and waits until it answers.
+
+    Args:
+        way: FOLDER:MODEL.
+        cpu: the processor that all its threads run on.
+        said: an open file for what it says.
+
+    Returns:
+        Its process, and its address over HTTP/1.1 and over HTTP/2.
+
+    Raises:
+        SystemExit: when there is no such model, or the server ended or did not answer within ten seconds.
+    """
+    folder, _, model = way.rpartition(":")
+    if model not in MODELS:
+        raise SystemExit(f"starts.py: {way}: a FOLDER:MODEL, with a model out of {', '.join(MODELS)}")
+    one, two = free(), free()
+    # (As in aspnetcore.sh: calls are counted from the start, so that the JIT's second tier is there before the first turn; on one processor it would come seconds later.)
+    process = subprocess.Popen(["taskset", "-c", cpu, "dotnet", os.path.join(folder, "aspnetcore-bench.dll"), *MODELS[model].format(one, two).split()], stdout=said, stderr=subprocess.STDOUT,
+                               env={**os.environ, "DOTNET_TC_CallCountingDelayMs": "0", "DOTNET_NOLOGO": "1"})
+    for _ in range(100):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{one}/", timeout=5) as answer:
+                if answer.status == 200:
+                    return process, f"http://127.0.0.1:{one}", f"http://127.0.0.1:{two if model == 'kestrel' else one}"
+        except (urllib.error.URLError, OSError):
+            if process.poll() is not None:
+                break
+            time.sleep(0.1)
+    process.kill()
+    said.flush()
+    raise SystemExit(f"starts.py: {way} does not answer: {open(said.name).read()[-600:]}")
+
+
+def start(ways, scenarios, place, options, quiet, work):
+    """One start of both servers, all scenarios, and their end.
+
+    Args:
+        ways: the two, as main has them: (name, FOLDER:MODEL), in the order in which they are to be started.
+        scenarios: names out of LOADS.
+        place: the servers' processor and h2load's, as "3:5,10".
+        options: main's.
+        quiet: cycles.py's Quiet, which every turn waits for.
+        work: a folder for what perf writes.
+
+    Returns:
+        For each scenario, for each name, its turns: cycles.turn's figures.
+
+    Raises:
+        SystemExit: when a server or h2load did not do its work; the servers are ended then, too.
+    """
+    cpu, _, load_cpus = place.partition(":")
+    servers, found = {}, {}
+    with open(os.path.join(work, "said"), "a+") as said:
+        try:
+            for name, way in ways:
+                servers[name] = started(way, cpu, said)
+
+            def asked(name, scenario):
+                """h2load's arguments and the address, for one server and one scenario."""
+                arguments, path = LOADS[scenario]
+                return arguments, servers[name][1 if "--h1" in arguments else 2] + path
+
+            for scenario in scenarios:                      # (both at once: what the JIT and the collector do at first is over behind this)
+                warm = [subprocess.Popen(["taskset", "-c", load_cpus, "h2load", *asked(name, scenario)[0], "-D", str(options.warm), asked(name, scenario)[1]], stdout=subprocess.DEVNULL) for name in servers]
+                for each in warm:
+                    each.wait()
+            for scenario in scenarios:
+                rows = {name: [] for name in servers}
+                for number in range(options.rounds):
+                    for name in list(servers) if number % 2 == 0 else list(servers)[::-1]:
+                        while True:
+                            quiet.wait()
+                            row = turn(servers[name][0].pid, *asked(name, scenario), options.turn, load_cpus, work, None)
+                            if not quiet.disturbed(options.turn):
+                                break
+                        rows[name].append(row)
+                found[scenario] = rows
+        finally:
+            for process, _, _ in servers.values():
+                process.terminate()
+                process.wait()
+    return found
+
+
+def together(ratios):
+    """Several starts' ratios as one.
+
+    Args:
+        ratios: one a start, above 0; two at the least for an interval.
+
+    Returns:
+        Their geometric mean, and the interval that is right 95 times in a hundred: twice the standard error either way.
+    """
+    logs = [math.log(ratio) for ratio in ratios]
+    middle, error = statistics.mean(logs), statistics.stdev(logs) / math.sqrt(len(logs)) if len(logs) > 1 else 0.0
+    return math.exp(middle), math.exp(middle - 2 * error), math.exp(middle + 2 * error)
+
+
+def main():
+    """Makes the starts one after the other, and then prints the table, for a figure of fewer starts is none.
+
+    Raises:
+        SystemExit: when the options are wrong (2), a scenario or a model is none, or a server or h2load did not do its work (1); no server is left running then.
+    """
+    options = argparse.ArgumentParser(description="One build of the ASP.NET Core server beside another, over many starts", usage=__doc__.split("\n")[2][7:])
+    options.add_argument("--starts", type=int, default=12)
+    options.add_argument("--rounds", type=int, default=4, help="in each start, of a turn for each server")
+    options.add_argument("--turn", type=float, default=0.8, help="seconds")
+    options.add_argument("--warm", type=int, default=5, help="seconds for each scenario at the beginning of a start")
+    options.add_argument("--places", default="3:8-15", metavar="CPU:CPUS", help="the servers' processor and h2load's; several with spaces between them, in one word for the shell, are taken by turns")
+    options.add_argument("--quiet", type=float, default=3)
+    options.add_argument("--patience", type=float, default=1200)
+    options.add_argument("words", nargs="+", metavar="NAME=FOLDER:MODEL or SCENARIO")
+    options = options.parse_args()
+    ways = [each.split("=", 1) for each in options.words if "=" in each]
+    scenarios = [each for each in options.words if "=" not in each]
+    if len(ways) != 2 or not scenarios or not set(scenarios) <= set(LOADS):
+        raise SystemExit(f"starts.py: two NAME=FOLDER:MODEL, and scenarios out of {', '.join(LOADS)}")
+    places = options.places.split()
+    quiet = Quiet(options.quiet, options.patience, os.environ.get("QUIET_ASK", ""), float(os.environ.get("QUIET_HOST", 3)))
+    (one, _), (two, _) = ways
+    each = {scenario: [] for scenario in scenarios}         # for each start: the two's own cycles, and the second over the first by the cheapest quarter, by the pairs, and in instructions
+    with tempfile.TemporaryDirectory() as work:
+        for number in range(options.starts):
+            # (Whoever starts first gets the lower port and its memory first. The order changes when all places had their turn, so each place sees both.)
+            turned = number // len(places) % 2 == 1
+            found = start(ways[::-1] if turned else ways, scenarios, places[number % len(places)], options, quiet, work)
+            for scenario, rows in found.items():
+                a, b = (cheapest(rows[name]) for name in (one, two))
+                paired = statistics.median((y[0] + y[1]) / (x[0] + x[1]) for x, y in zip(rows[one], rows[two]))
+                each[scenario].append((a[0] + a[1], b[0] + b[1], (b[0] + b[1]) / (a[0] + a[1]), paired, b[2] / a[2]))
+            print(f"({number + 1} of {options.starts} starts)", file=sys.stderr, flush=True)
+    print(f"| scenario | {one}: cycles | {two}: cycles | {two} over {one} | 95% of the time within | a single start: least and most | by the pairs | instructions |")
+    print("|---|" + "---:|" * 7)
+    for scenario, rows in each.items():
+        costs = [together([row[at] for row in rows])[0] for at in (0, 1)]
+        ratio, least, most = together([row[2] for row in rows])
+        print(f"| {scenario} | {costs[0]:,.0f} | {costs[1]:,.0f} | {ratio:.3f} | {least:.3f} to {most:.3f} | {min(row[2] for row in rows):.3f}, {max(row[2] for row in rows):.3f} | {together([row[3] for row in rows])[0]:.3f} | {together([row[4] for row in rows])[0]:.3f} |")
+    print(f"\n{options.starts} starts of both servers, {options.rounds} rounds of two turns of {options.turn:g} s in each; the servers' processor and h2load's by turns {' and '.join(places)}. {quiet.said()}\n")
+    for scenario, rows in each.items():
+        print(f"- {scenario}, each start: " + " ".join(f"{row[2]:.3f}" for row in rows))
+
+
+if __name__ == "__main__":
+    main()

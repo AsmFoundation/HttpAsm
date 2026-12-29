@@ -60,6 +60,16 @@ server - the same build ran at 1.02 and 0.91 million requests a second in one ru
 - **`quic.sh`:** QUIC's backends, small and large answers, the load sleeping or spinning.
 - **`flagship.sh`, `flagship-ab.sh`:** HTTP/3's CPU per octet against HTTP/2 over TLS's, with large answers.
 
+## Two builds of the server: `server/server.sh`
+
+For a change to what every connection has or every request takes: two builds of the library serve the same program, in turns that alternate.
+
+- **`server.sh memory`:** the server's resident memory for one connection: idle, after a large answer, and with a client that does not read.
+- **`server.sh cycles`, `answers`:** the processor's own counters, of the server's threads alone, for one request: cycles in user mode and in the kernel, instructions, system calls. In `answers` another thread than the worker gives every answer.
+  What else runs on the machine makes a turn dearer and never cheaper, so a build's figure is the mean of the cheapest quarter of its turns; the median of the paired ratios stands beside it, and the two should say the same.
+- **`server.sh latency`:** how long requests take while the server is not full. They come at a rate of their own, as from many people, and each is timed from the moment it was due. A client that waits for every answer before it asks again, as wrk and h2load do, asks a
+  slow server less often, and hides the waiting so. It is the other half of the truth about a change that puts work together to save cycles.
+
 ## Conditions
 
 - **The development machine is shared** with other work; each record notes the host's load when it mattered, and

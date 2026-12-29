@@ -54,6 +54,42 @@ Xeon E5-2690 v2 (`server.sh cycles`, 2026-12-28; the same library on both sides 
 |---:|---:|---:|---:|---:|---:|
 | 1.00 | 0.97 | 0.97 | 0.99 | 0.99 | 0.95 |
 
+## What a turn's order is worth
+
+**2026-12-29** (07239a78 against ce4224ba, for the next version; one core of a Xeon E5-2690 v2): on epoll a worker reads from several connections that are ready, serves them, and only then sends, where it had done the three
+for one connection after the other ([Read, serve, send](../architecture/engine/workers.md#read-serve-send)). The instructions are nearly the same. What changes is how often the kernel's code and data and the program's put each other out of the caches, so
+the gain goes by how much of its own the handler needs. An ASP.NET Core application in the `Inlined` model needs much ([beside Kestrel](aspnetcore.md#a-xeon-e5-2690-v2-2026-12-29-the-next-version)). Cycles of the server's threads for one request, both libraries on the same
+core in turn, each started twelve times:
+
+| | before | now | now over before | right 95 times in a hundred |
+|---|---:|---:|---:|---:|
+| HTTP/1.1 | 66,610 | 52,167 | **0.78** | 0.76 to 0.81 |
+| HTTP/1.1, a JSON answer | 76,008 | 52,570 | **0.69** | 0.67 to 0.72 |
+| HTTP/1.1, pipelined | 10,137 | 7,975 | **0.79** | 0.75 to 0.83 |
+| HTTP/2 | 9,789 | 8,837 | **0.90** | 0.85 to 0.96 |
+
+A handler in C that answers 128 octets at once needs next to nothing. Cycles of the worker, now over before (`server.sh cycles`, the geometric mean of two cores; the same library on both sides differs from itself by up to 0.01 here):
+
+| HTTP/1.1 | pipelined | HTTP/2, 32 streams | HTTP/1.1 over TLS | HTTP/2 over TLS | 64 KiB over HTTP/1.1 | 64 KiB over HTTP/2 | 1 MiB over HTTP/1.1 |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0.95 | 0.98 | 1.00 | 0.96 | 0.99 | 0.98 | 1.01 | 0.99 |
+
+**Nobody waits longer for it.** An answer waits for the handlers of the connections that are served behind its own, so how many these are follows from how long requests took lately. Requests at a rate of their own, as from many people, each timed from the moment it was
+due (`server.sh latency`; µs, before → now):
+
+| What the handler does | requests a second | median | 99th percentile | mean |
+|---|---:|---:|---:|---:|
+| answers at once | 20,000 | 45.5 → 46.0 | 127 → 127 | 49.1 → 49.3 |
+| works for 10 µs | 28,000 | 68.3 → 68.3 | 219 → 207 | 78.2 → 77.8 |
+| works for 20 µs | 20,000 | 86.8 → 87.8 | 358 → 278 | 110 → 102 |
+| works for 50 µs | 7,500 | 110 → 110 | 323 → 318 | 130 → 130 |
+| works for 1 ms once in a hundred times: the others | 20,000 | 50.0 → 51.0 | 1,668 → 1,706 | 217 → 217 |
+| works for 5 ms once in a hundred times: the others | 6,000 | 54.9 → 56.0 | 9,466 → 8,917 | 1,129 → 1,096 |
+| works for 2 ms once in ten times: the others | 2,500 | 318 → 310 | 7,324 → 7,444 | 1,212 → 1,203 |
+
+(The quietest quarter of 16 runs of each library; the last row is of 40 pairs of runs with the same requests, for its median lies where half of the requests find the server idle and jumps from run to run. Two loads closer to a full
+processor, 50,000 and 65,000 quick requests a second, are left out: others kept the host too busy for them that night.)
+
 ## Answers from another thread
 
 **2026-12-28** (`server.sh answers`): every answer given by another thread than the connection's worker, as a program does that defers its exchanges or takes them from
