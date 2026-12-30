@@ -21,6 +21,11 @@ The parser is strict where leniency is what request smuggling feeds on:
   one whose final coding is not chunked. Codings other than chunked answer 501.
 - **Limits:** a head of 65,536 octets at most (431 past it), a target of 8,192 (414), 128 field lines
   (431) - each the caller's to change (`httpasm_h1_limits`).
+- **A target holds a URI's characters,** each `%` with its two digits. Browsers send others too, as a script wrote
+  them (`/search?tags=a|b`), and a server that is told to takes them as they are (`HTTPASM_H1_RAW_TARGETS`, which
+  the ASP.NET Core server sets by itself; not released yet): every visible ASCII character but `#`. Control
+  characters, spaces and octets beyond ASCII are refused in any case, for one server may take them for a target's
+  end and the next for a part of it. See [Targets that are no URIs](../../guide/server.md#targets-that-are-no-uris).
 
 The head is scanned sixteen octets at a time: the baseline uses SSE2, which every x86-64 processor has,
 and a v2 version SSE4.2 (see [CPU tiers](../cpu-tiers.md)).

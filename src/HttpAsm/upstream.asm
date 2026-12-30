@@ -755,7 +755,7 @@ httpasm_exchange_send:
     mov     rsi, r13
     mov     rdx, r14
     xor     ecx, ecx                        ; the body copied: the caller's may go on return
-    mov     r8d, HTTPASM_REQUEST_CLOSE      ; (C2) no expectation: an exchange's body is whole in hand
+    mov     r8d, HTTPASM_REQUEST_CLOSE | HTTPASM_REQUEST_RAW_TARGET ; (C2) no expectation: an exchange's body is whole in hand
     mov     r9, [rbp + upstream.forward]    ; (C5)
     call    up_prepare
     test    rax, rax
@@ -825,7 +825,7 @@ httpasm_exchange_send:
 ;   (ha_request_secret), and no copy of that head is freed here as it is.
 ;   In: rdi = request, rsi = body (the caller checked it: not NULL when length is not 0),
 ;       rdx = length, ecx = 1 to borrow the body, 0 to copy it, (C2) 2 for an upload's head alone;
-;       r8d = the caller's flags kept: HTTPASM_REQUEST_CLOSE (an exchange's), and
+;       r8d = the caller's flags kept: HTTPASM_REQUEST_CLOSE and _RAW_TARGET (an exchange's), and
 ;       HTTPASM_REQUEST_EXPECT_CONTINUE and _CONTENT_LENGTH too (a post's: UP_POST_FLAGS; an upload's without the
 ;       second, whose length is an argument); (C5) r9 = upstream.forward.
 ;   Out: rax = the record - .bytes, .length, .head, .method, .close, .hold, .body and .body_length set; .next,
@@ -1116,7 +1116,7 @@ up_prepare:
 ;   Footgun: the server must outlive the call - httpasm_server_destroy frees the workers this
 ;   reads and pushes onto (httpasm.h: stop, let every poster return, then destroy).
 ; -----------------------------------------------------------------------------
-UP_POST_FLAGS equ HTTPASM_REQUEST_CLOSE | HTTPASM_REQUEST_EXPECT_CONTINUE | HTTPASM_REQUEST_CONTENT_LENGTH  ; a post's own flags that up_prepare keeps
+UP_POST_FLAGS equ HTTPASM_REQUEST_CLOSE | HTTPASM_REQUEST_EXPECT_CONTINUE | HTTPASM_REQUEST_CONTENT_LENGTH | HTTPASM_REQUEST_RAW_TARGET  ; a post's own flags that up_prepare keeps
 PST_FRAME   equ 8       ; six pushes + 8: aligned for the calls
 PST_MODE    equ 0       ; (C1's write side) the frame's one slot: 1 the body borrowed, 0 copied
 PST_CONTEXT equ PST_FRAME + 56      ; the 7th argument, past the pushes and the return address
@@ -1727,7 +1727,7 @@ httpasm_upstream_post_upload:
     xor     esi, esi                        ; no body now: it follows in pieces
     mov     rdx, r14
     mov     ecx, 2                          ; up_prepare's mode 2: the head alone, framed for the pieces
-    mov     r8d, HTTPASM_REQUEST_CLOSE | HTTPASM_REQUEST_EXPECT_CONTINUE  ; (C2) a post's expectation kept
+    mov     r8d, HTTPASM_REQUEST_CLOSE | HTTPASM_REQUEST_EXPECT_CONTINUE | HTTPASM_REQUEST_RAW_TARGET  ; (C2) a post's expectation kept
     mov     r9, [rbp + upstream.forward]    ; (C5)
     call    up_prepare
     test    rax, rax

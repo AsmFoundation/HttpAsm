@@ -197,7 +197,9 @@ static void hpack_encode_answer(const bench_build *b, const bench_case *c, long 
 
 /* h2_request: httpasm_h2_request on the browser fields, `calls` times. It may write into the
  * field records (their ids and flags), so each call starts from a copy of the pristine list
- * (18 records: the copy is part of every contender's sample alike). */
+ * (18 records: the copy is part of every contender's sample alike). A build from before the
+ * fourth argument (2026-12-30) is called with it all the same: it goes in a register that such
+ * a build does not read. */
 static void h2_request(const bench_build *b, const bench_case *c, long calls)
 {
     (void)c;
@@ -207,7 +209,7 @@ static void h2_request(const bench_build *b, const bench_case *c, long calls)
         memcpy(work, browser_fields, sizeof work);
         httpasm_request q;
         memset(&q, 0, sizeof q);
-        total += (size_t)b->api.httpasm_h2_request(work, (uint32_t)BROWSER_FIELDS, &q) + q.field_count;
+        total += (size_t)b->api.httpasm_h2_request(work, (uint32_t)BROWSER_FIELDS, &q, 0) + q.field_count;
     }
     bench_sink = total;
 }

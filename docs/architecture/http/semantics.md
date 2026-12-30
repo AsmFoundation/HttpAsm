@@ -41,6 +41,10 @@ load find the only candidate, and a compare that ignores the case of ASCII lette
   token is a method with id 0.
 - **Request targets** come in RFC 9112 3.2's four forms: origin (`/path?query`), absolute
   (`http://host/path`), authority (`host:port`, CONNECT only) and asterisk (`*`, OPTIONS only).
+- **What a target may hold is one text too:** a URI's characters, or, where the server was told to, every visible
+  ASCII character but `#` ([HTTP/1.1](http1.md)). HTTP/1.1's parser, HTTP/2's and HTTP/3's request view and the
+  writer of a request that goes on to another server expand it, so what one of them takes the next does not refuse.
+  An authority holds a URI's characters alone, whatever the server was told.
 - **The authority grammar is one text:** `uri-host [ ":" port ]` by RFC 3986, with no userinfo. The Host
   field, CONNECT's target, HTTP/2's and HTTP/3's `:authority` and the URL reader all expand it, so no two
   parts of HttpAsm read one authority two ways.

@@ -167,7 +167,7 @@ public sealed unsafe class H2RequestTests
     {
         using var native = new NativeFields(fields);
         HttpRequest request = default;
-        int result = Native.H2Request(native.Pointer, native.Count, &request);
+        int result = Native.H2Request(native.Pointer, native.Count, &request, 0);
         return (result, request);
     }
 }

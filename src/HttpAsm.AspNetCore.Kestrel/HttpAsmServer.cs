@@ -129,6 +129,9 @@ public class HttpAsmServer : IServer
         // endpoint is IPv4 (P1 adds IPv6): IPv4 alone listens, 0.0.0.0 included, as Kestrel's IPAddress.Any.
         settings.Address4 = BitConverter.ToUInt32(endpoint.Address.GetAddressBytes());
         settings.Flags = Native.ServerIpv4;
+        // Browsers send characters that no URI may hold (fetch("/search?tags=a|b")), and Kestrel answers such a request: an application that moves over
+        // from it finds the same. (The library's own default is 400, for its other callers put a target into a URI or a page as it is.)
+        settings.Limits.Flags = Native.H1RawTargets;
         settings.Port = (ushort)endpoint.Port;
 
         int error = 0;

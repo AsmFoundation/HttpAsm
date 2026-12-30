@@ -25,6 +25,9 @@
  *   - both refused, or one refused while the other still waits for the head's end (llhttp
  *     refuses at the first wrong octet; HttpAsm checks a head only once it is whole): no
  *     verdict to compare.
+ * (2026-12-30) Twice for every input: with HttpAsm's own rule on targets, and with
+ * HTTPASM_H1_RAW_TARGETS, by which it takes what browsers send and both references take. The
+ * classes are the same ones: a head that HttpAsm reads by either rule, both read as it does.
  * HttpAsm runs at the best tier the CPU has; h1_request proves every tier equal to it.
  */
 #include "fuzz.h"
@@ -247,23 +250,20 @@ static int same_field(const httpasm_field *f, const char *name, size_t nlen, con
         && (vlen == 0 || memcmp(f->value, value, vlen) == 0);
 }
 
-/* LLVMFuzzerTestOneInput: libFuzzer's entry, once per input. Always returns 0. */
-int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+/* compare: one parse of HttpAsm's held to both references (this file's header).
+ *   data, size  the input, for a survey's examples; buf: the same octets at the guard page.
+ *   limits      HttpAsm's rule on targets, or NULL for its default. */
+static void compare(const uint8_t *data, const uint8_t *buf, size_t size, const httpasm_h1_limits *limits)
 {
     static httpasm_field fields[MAX_FIELDS];
     static struct phr_header pico_fields[MAX_FIELDS];
-    if (size > FUZZ_MAX)
-        return 0;
-    const uint8_t *buf = fuzz_place(data, size);
-
     httpasm_request q;
     memset(&q, 0, sizeof q);
     size_t scan = 0;
-    int64_t r = httpasm_h1_parse_request(buf, size, &scan, NULL, &q, fields);
+    int64_t r = httpasm_h1_parse_request(buf, size, &scan, limits, &q, fields);
     const char *ours = r > 0 ? "accepted" : r == 0 ? "incomplete" : q.error < sizeof ERRORS / sizeof ERRORS[0] ? ERRORS[q.error] : "unknown";
 
     /* llhttp. */
-    run_llhttp(buf, size);
     const char *theirs = ll.verdict > 0 ? "accepted" : ll.verdict == 0 ? "incomplete" : llhttp_errno_name(ll.error);
     if (r > 0 && ll.verdict > 0 && !ll.overflow) {
         FUZZ_CHECK((size_t)r == ll.head, "llhttp: the head ends at %zu, HttpAsm says %lld", ll.head, (long long)r);
@@ -321,5 +321,17 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         }
         difference("picohttpparser", ours, pico, data, size);
     }
+}
+
+/* LLVMFuzzerTestOneInput: libFuzzer's entry, once per input. Always returns 0. */
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    static const httpasm_h1_limits raw = { .flags = HTTPASM_H1_RAW_TARGETS };
+    if (size > FUZZ_MAX)
+        return 0;
+    const uint8_t *buf = fuzz_place(data, size);
+    run_llhttp(buf, size);
+    compare(data, buf, size, NULL);
+    compare(data, buf, size, &raw);
     return 0;
 }

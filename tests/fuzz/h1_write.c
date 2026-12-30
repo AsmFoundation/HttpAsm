@@ -25,6 +25,9 @@
  *     (M5's client, C5) asked for whole (HTTPASM_REQUEST_ABSOLUTE), the target "http://", the authority and
  *     the caller's origin-form, "*" the authority alone; and one with a TE holds "trailers" in it, whatever its
  *     letters' case, and a Connection field that names TE, which no other request has;
+ *     (2026-12-30) its target, where the caller says that it may (HTTPASM_REQUEST_RAW_TARGET), with
+ *     characters that no URI holds, as a parser reads it that was told to take them, which says so; and
+ *     a target is refused for its octets only where fuzz_target (fuzz.h) finds one that does not belong;
  *   - chunks and the last chunk with trailers decode back (httpasm_h1_chunked_decode,
  *     httpasm_h1_parse_trailers) to the same data and trailers, consuming exactly the output.
  */
@@ -289,6 +292,16 @@ static void fuzz_response(reader *r)
                    "close 0x%x written, keep-alive read 0x%x", resp.flags, h.flags);
 }
 
+/* is_http: whether a target begins with http: or https:, letters in either case. */
+static int is_http(const uint8_t *p, size_t n)
+{
+    static const char word[] = "https";
+    size_t i = 0;
+    while (i < n && i < 5 && (p[i] | 0x20) == word[i])
+        i++;
+    return i >= 4 && i < n && p[i] == ':';
+}
+
 /* fuzz_request: the request writer, then the head read back. */
 static void fuzz_request(reader *r)
 {
@@ -305,7 +318,7 @@ static void fuzz_request(reader *r)
     uint8_t flags = byte(r);
     q.flags = (flags & 1 ? HTTPASM_REQUEST_CONTENT_LENGTH : 0) | (flags & 2 ? HTTPASM_REQUEST_CHUNKED : 0)
             | (flags & 4 ? HTTPASM_REQUEST_CLOSE : 0) | (flags & 8 ? HTTPASM_REQUEST_EXPECT_CONTINUE : 0)
-            | (flags & 16 ? HTTPASM_REQUEST_ABSOLUTE : 0);
+            | (flags & 16 ? HTTPASM_REQUEST_ABSOLUTE : 0) | (flags & 32 ? HTTPASM_REQUEST_RAW_TARGET : 0);
     q.content_length = byte(r);
     size_t small = 16 + (size_t)byte(r) * 4;
     q.field_count = fields(r, given, MAX_FIELDS);
@@ -313,14 +326,21 @@ static void fuzz_request(reader *r)
 
     uint8_t *out;
     int64_t n = write_twice(call_request, &q, small, request_refusal, &out);
+    int raw = (q.flags & HTTPASM_REQUEST_RAW_TARGET) != 0, kind = fuzz_target(q.target, q.target_length);
+    if (n == -HTTPASM_ERROR_TARGET)
+        FUZZ_CHECK(q.target_length == 0 || kind < 0 || (kind == 1 && (!raw || (q.target[0] != '/' && !is_http(q.target, q.target_length)))),
+                   "raw %d refused the target %.*s", raw, (int)q.target_length, (const char *)q.target);
     if (n < 0)
         return;
+    FUZZ_CHECK(kind == 0 || (kind == 1 && raw), "raw %d wrote the target %.*s", raw, (int)q.target_length, (const char *)q.target);
     httpasm_request back;
     memset(&back, 0, sizeof back);
     size_t scan = 0;
-    httpasm_h1_limits limits = { .max_fields = 128 };
+    httpasm_h1_limits limits = { .max_fields = 128, .flags = raw ? HTTPASM_H1_RAW_TARGETS : 0 };
     int64_t got = httpasm_h1_parse_request(out, (size_t)n, &scan, &limits, &back, read);
     FUZZ_CHECK(got == n, "the head (%lld octets) reads back as %lld (error %u)", (long long)n, (long long)got, back.error);
+    FUZZ_CHECK(((back.flags & HTTPASM_REQUEST_RAW_TARGET) != 0) == kind, "the target %.*s reads back with flags 0x%x", (int)q.target_length,
+               (const char *)q.target, back.flags);
     FUZZ_CHECK(back.method_length == q.method_length && memcmp(back.method, q.method, q.method_length) == 0, "another method");
     const uint8_t *target = back.target;
     size_t target_length = back.target_length;

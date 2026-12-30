@@ -76,4 +76,5 @@ frame unpacks it. A graceful stop's GOAWAY and PING need no block: they read and
 
 `httpasm_h2_request` checks a decoded header list by HTTP/2's rules and fills the request view, for programs
 that run HPACK themselves; `httpasm_h2_trailers` and `httpasm_h2_response` check trailers and a response's
-head.
+head. Its fourth argument (not in 0.1.0-prerelease1) says whether `:path` may hold what no URI may
+([Targets that are no URIs](../../guide/server.md#targets-that-are-no-uris)); `httpasm_h3_request` has the same one.

@@ -25,6 +25,8 @@
 - **`httpasm_exchange_refuse` is only for a request nothing acted on:** HTTP/2's REFUSED_STREAM tells the client it may
   send it again. Once the program touched it, answer 503.
 - **A 2xx answer to CONNECT is refused:** the server carries no tunnels.
+- **With `HTTPASM_H1_RAW_TARGETS` a target is no URI any more** (not released yet): it may hold `<`, `"` and `\`. Escape it before
+  it goes into a URI or a page ([Targets that are no URIs](server.md#targets-that-are-no-uris)).
 - **Push before answering the exchange,** or the client may already have asked for the resource.
 
 ## TLS

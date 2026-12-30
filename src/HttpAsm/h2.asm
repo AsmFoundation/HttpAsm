@@ -2128,6 +2128,9 @@ h2_block_done:
     mov     rdi, [rsp + B_OUTPUT + httpasm_hpack_output.fields]
     mov     esi, [rsp + B_OUTPUT + httpasm_hpack_output.count]
     lea     rdx, [r13 + h2stream.request]
+    mov     rax, [rbx + conn.worker]
+    mov     rax, [rax + worker.server]
+    mov     ecx, [rax + server.limits + httpasm_h1_limits.flags]
     call    httpasm_h2_request
     cmp     eax, -HTTPASM_ERROR_EXPECT
     je      .expectation_failed
@@ -3556,10 +3559,14 @@ h2_push_stream:
     mov     r14, rax
     ; The rules: the copied records held to a client's request's (httpasm_h2_request writes the
     ; view into the stream: method, target, authority and scheme pointing into the block, the
-    ; regular fields after the pseudo-fields in the same array).
+    ; regular fields after the pseudo-fields in the same array), a target's octets by this server's own word on them.
     mov     rdi, r12
     mov     esi, r13d
     lea     rdx, [r14 + h2stream.request]
+    mov     rax, [rbx + exchange.conn]
+    mov     rax, [rax + conn.worker]
+    mov     rax, [rax + worker.server]
+    mov     ecx, [rax + server.limits + httpasm_h1_limits.flags]
     call    httpasm_h2_request
     test    eax, eax
     jnz     .not_a_request

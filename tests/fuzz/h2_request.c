@@ -26,6 +26,11 @@
  *         HTTP/1.1 head, parse (httpasm_h1_parse_request), so a request could not be played
  *         against an HTTP/1.1 hop by passing here and failing there;
  *   - the same result and the same request at every tier;
+ *   - (2026-12-30) all of it by both rules on targets, a URI's characters alone and
+ *     HTTPASM_H1_RAW_TARGETS (which then goes for the HTTP/1.1 head as well): the second takes
+ *     what the first takes, with the same view, and refuses for the same reason whatever the
+ *     first refuses for anything but its :path; and either refuses a :path that begins with "/"
+ *     only for an octet that fuzz_target (fuzz.h) says it may not hold;
  * and of httpasm_h2_trailers: 0 or -H2_PSEUDO / -FIELD_NAME / -FIELD_VALUE / -H2_CONNECTION_FIELD;
  * when 0, no pseudo-field, lower-case token names, valid values, no connection-specific field, TE
  * only "trailers", every record flagged TRAILER.
@@ -149,8 +154,9 @@ static uint32_t parse_fields(const uint8_t *data, size_t size, httpasm_field *fi
 }
 
 /* h1_accepts: whether HTTP/1.1's request parser accepts "<method> <target> HTTP/1.1", with Host
- * <host> - the same target and authority as an HTTP/1.1 hop would receive them. */
-static int h1_accepts(const char *method, const uint8_t *target, size_t tlen, const uint8_t *host, size_t hlen)
+ * <host> - the same target and authority as an HTTP/1.1 hop would receive them. flags: the rule on
+ * targets that the request view was asked with; what HTTP/1.1 says of the target has to be the same. */
+static int h1_accepts(const char *method, const uint8_t *target, size_t tlen, const uint8_t *host, size_t hlen, uint32_t flags)
 {
     static uint8_t head[3 * FUZZ_MAX];
     static httpasm_field fields[MAX_FIELDS];
@@ -162,13 +168,27 @@ static int h1_accepts(const char *method, const uint8_t *target, size_t tlen, co
     memcpy(head + n, host, hlen), n += hlen;
     memcpy(head + n, "\r\n\r\n", 4), n += 4;
     httpasm_request request;
+    httpasm_h1_limits limits = { .flags = flags };
     size_t scan = 0;
     memset(&request, 0, sizeof request);
-    return httpasm_h1_parse_request(head, n, &scan, NULL, &request, fields) > 0;
+    if (httpasm_h1_parse_request(head, n, &scan, &limits, &request, fields) <= 0)
+        return 0;
+    FUZZ_CHECK(((request.flags & HTTPASM_REQUEST_RAW_TARGET) != 0) == (fuzz_target(target, tlen) == 1), "HTTP/1.1's flags 0x%x", request.flags);
+    return 1;
 }
 
-/* check_request: the soundness of an accepted request (this file's header). */
-static void check_request(const httpasm_field *fields, uint32_t count, const httpasm_request *q)
+/* path_of: the value of the first :path among fields[0..count), or NULL. */
+static const httpasm_field *path_of(const httpasm_field *fields, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; i++)
+        if (is(fields[i].name, fields[i].name_length, ":path"))
+            return &fields[i];
+    return NULL;
+}
+
+/* check_request: the soundness of an accepted request (this file's header). limits: the flags it was
+ * asked with. */
+static void check_request(const httpasm_field *fields, uint32_t count, const httpasm_request *q, uint32_t limits)
 {
     const httpasm_field *method = NULL, *scheme = NULL, *authority = NULL, *path = NULL, *host = NULL;
     uint32_t pseudos = 0, flags = HTTPASM_REQUEST_KEEP_ALIVE;
@@ -225,6 +245,12 @@ static void check_request(const httpasm_field *fields, uint32_t count, const htt
             flags |= HTTPASM_REQUEST_CONTENT_LENGTH;
         }
     }
+    if (mid != HTTPASM_METHOD_CONNECT && path != NULL) {
+        int kind = fuzz_target(path->value, path->value_length);
+        FUZZ_CHECK(kind == 0 || (kind == 1 && limits == HTTPASM_H1_RAW_TARGETS), "flags %u took the :path %.*s", limits, (int)path->value_length,
+                   (const char *)path->value);
+        flags |= kind == 1 ? HTTPASM_REQUEST_RAW_TARGET : 0;
+    }
     FUZZ_CHECK(q->fields == fields + pseudos && q->field_count == count - pseudos, "fields %p+%u, expected %p+%u",
                (const void *)q->fields, q->field_count, (const void *)(fields + pseudos), count - pseudos);
     FUZZ_CHECK(q->flags == flags, "flags 0x%x, the list says 0x%x", q->flags, flags);
@@ -243,7 +269,7 @@ static void check_request(const httpasm_field *fields, uint32_t count, const htt
         FUZZ_CHECK(authority != NULL && authority->value_length > 0 && scheme == NULL && path == NULL, "accepted a CONNECT's pseudo-fields");
         FUZZ_CHECK(q->target == authority->value && q->target_length == authority->value_length && q->target_form == HTTPASM_TARGET_AUTHORITY,
                    "a CONNECT's target is not :authority");
-        FUZZ_CHECK(h1_accepts("CONNECT", authority->value, authority->value_length, authority->value, authority->value_length),
+        FUZZ_CHECK(h1_accepts("CONNECT", authority->value, authority->value_length, authority->value, authority->value_length, limits),
                    "HTTP/1.1 refuses CONNECT %.*s", (int)authority->value_length, (const char *)authority->value);
         return;
     }
@@ -256,7 +282,7 @@ static void check_request(const httpasm_field *fields, uint32_t count, const htt
     FUZZ_CHECK(q->target_form == (asterisk ? HTTPASM_TARGET_ASTERISK : HTTPASM_TARGET_ORIGIN), "target_form %u", q->target_form);
     const uint8_t *h = named != NULL ? named->value : (const uint8_t *)"x";
     size_t hlen = named != NULL ? named->value_length : 1;
-    FUZZ_CHECK(h1_accepts(asterisk ? "OPTIONS" : "GET", path->value, path->value_length, h, hlen),
+    FUZZ_CHECK(h1_accepts(asterisk ? "OPTIONS" : "GET", path->value, path->value_length, h, hlen, limits),
                "HTTP/1.1 refuses :path %.*s with Host %.*s", (int)path->value_length, (const char *)path->value, (int)hlen, (const char *)h);
 }
 
@@ -289,37 +315,52 @@ static void check_trailers(int r, const httpasm_field *fields, uint32_t count)
 /* LLVMFuzzerTestOneInput: libFuzzer's entry, once per input. Always returns 0. */
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
-    static httpasm_field fields[MAX_FIELDS], first_fields[MAX_FIELDS];
-    static httpasm_request first;
-    static int first_result, first_trailers;
+    static httpasm_field fields[MAX_FIELDS], first_fields[2][MAX_FIELDS];
+    static httpasm_request first[2];
+    static int first_result[2], first_trailers;
+    static const uint32_t limits[2] = { 0, HTTPASM_H1_RAW_TARGETS };
     if (size > FUZZ_MAX)
         return 0;
     const uint8_t *input = fuzz_place(data, size);
     for (size_t t = 0; t < FUZZ_TIERS; t++) {
         httpasm_cpu_limit(fuzz_caps[t]);
-        uint32_t count = parse_fields(input, size, fields);
-        httpasm_request q;
-        memset(&q, 0xA5, sizeof q);              /* every byte must be written, garbage or not */
-        int r = httpasm_h2_request(fields, count, &q);
-        if (r == 0) {
-            check_request(fields, count, &q);
-        } else {
-            FUZZ_CHECK(r == -HTTPASM_ERROR_H2_PSEUDO || r == -HTTPASM_ERROR_H2_MISSING || r == -HTTPASM_ERROR_H2_CONNECTION_FIELD
-                           || r == -HTTPASM_ERROR_H2_AUTHORITY || r == -HTTPASM_ERROR_FIELD_NAME || r == -HTTPASM_ERROR_FIELD_VALUE
-                           || r == -HTTPASM_ERROR_METHOD || r == -HTTPASM_ERROR_TARGET || r == -HTTPASM_ERROR_CONTENT_LENGTH
-                           || r == -HTTPASM_ERROR_HOST_DUPLICATE || r == -HTTPASM_ERROR_HOST_INVALID || r == -HTTPASM_ERROR_EXPECT,
-                       "result %d", r);
-            FUZZ_CHECK(q.error == (uint16_t)-r, "request.error %u for result %d", q.error, r);
+        uint32_t count = 0;
+        for (int raw = 0; raw < 2; raw++) {
+            count = parse_fields(input, size, fields);
+            httpasm_request q;
+            memset(&q, 0xA5, sizeof q);          /* every byte must be written, garbage or not */
+            int r = httpasm_h2_request(fields, count, &q, limits[raw]);
+            if (r == 0) {
+                check_request(fields, count, &q, limits[raw]);
+            } else {
+                FUZZ_CHECK(r == -HTTPASM_ERROR_H2_PSEUDO || r == -HTTPASM_ERROR_H2_MISSING || r == -HTTPASM_ERROR_H2_CONNECTION_FIELD
+                               || r == -HTTPASM_ERROR_H2_AUTHORITY || r == -HTTPASM_ERROR_FIELD_NAME || r == -HTTPASM_ERROR_FIELD_VALUE
+                               || r == -HTTPASM_ERROR_METHOD || r == -HTTPASM_ERROR_TARGET || r == -HTTPASM_ERROR_CONTENT_LENGTH
+                               || r == -HTTPASM_ERROR_HOST_DUPLICATE || r == -HTTPASM_ERROR_HOST_INVALID || r == -HTTPASM_ERROR_EXPECT,
+                           "result %d", r);
+                FUZZ_CHECK(q.error == (uint16_t)-r, "request.error %u for result %d", q.error, r);
+                const httpasm_field *path = r == -HTTPASM_ERROR_TARGET ? path_of(fields, count) : NULL;
+                if (path != NULL && path->value_length > 0 && path->value[0] == '/') {
+                    int kind = fuzz_target(path->value, path->value_length);
+                    FUZZ_CHECK(kind < 0 || (kind == 1 && !raw), "flags %u refused the :path %.*s", limits[raw], (int)path->value_length,
+                               (const char *)path->value);
+                }
+            }
+            if (t == 0) {
+                first[raw] = q;
+                first_result[raw] = r;
+                memcpy(first_fields[raw], fields, sizeof fields);
+            } else {
+                FUZZ_CHECK(r == first_result[raw], "flags %u, tier %zu: %d, v1: %d", limits[raw], t + 1, r, first_result[raw]);
+                FUZZ_CHECK(memcmp(&q, &first[raw], sizeof q) == 0 && memcmp(fields, first_fields[raw], count * sizeof fields[0]) == 0,
+                           "flags %u, tier %zu's request differs from v1's", limits[raw], t + 1);
+            }
         }
-        if (t == 0) {
-            first = q;
-            first_result = r;
-            memcpy(first_fields, fields, sizeof fields);
-        } else {
-            FUZZ_CHECK(r == first_result, "tier %zu: %d, v1: %d", t + 1, r, first_result);
-            FUZZ_CHECK(memcmp(&q, &first, sizeof q) == 0 && memcmp(fields, first_fields, count * sizeof fields[0]) == 0,
-                       "tier %zu's request differs from v1's", t + 1);
-        }
+        /* (v1's two answers; the other tiers were held to them.) */
+        if (t == 0 && first_result[0] != -HTTPASM_ERROR_TARGET)
+            FUZZ_CHECK(first_result[0] == first_result[1] && memcmp(&first[0], &first[1], sizeof first[0]) == 0
+                           && memcmp(first_fields[0], first_fields[1], count * sizeof fields[0]) == 0,
+                       "%d, with raw targets %d", first_result[0], first_result[1]);
 
         /* The same list as a trailer section (fresh records: the request check set ids). */
         count = parse_fields(input, size, fields);

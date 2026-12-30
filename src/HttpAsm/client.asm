@@ -1070,7 +1070,7 @@ httpasm_client_send:
     mov     esi, [rsp + S_REQUEST + httpasm_request.method_length]
     call    ha_method_lookup
     mov     [rsp + S_REQUEST + httpasm_request.method_id], ax
-    and     dword [rsp + S_REQUEST + httpasm_request.flags], HTTPASM_REQUEST_CLOSE | HTTPASM_REQUEST_EXPECT_CONTINUE | HTTPASM_REQUEST_CONTENT_LENGTH
+    and     dword [rsp + S_REQUEST + httpasm_request.flags], HTTPASM_REQUEST_CLOSE | HTTPASM_REQUEST_EXPECT_CONTINUE | HTTPASM_REQUEST_CONTENT_LENGTH | HTTPASM_REQUEST_RAW_TARGET
     test    r14, r14
     jnz     .with_length
     test    dword [rsp + S_REQUEST + httpasm_request.flags], HTTPASM_REQUEST_CONTENT_LENGTH

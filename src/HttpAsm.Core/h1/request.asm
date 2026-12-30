@@ -27,8 +27,10 @@
 ;   - The request-line is method SP request-target SP HTTP-version, one SP each. The leniency
 ;     RFC 9112 section 3 allows (any whitespace) is not taken.
 ;   - The method is a token. The request-target holds only URI octets, with well-formed
-;     percent-encodings. Its form must suit the method: authority-form only and always for
-;     CONNECT, asterisk-form only for OPTIONS. Over the limit, 414.
+;     percent-encodings, or, with HTTPASM_H1_RAW_TARGETS, what browsers send besides
+;     (semantics/target.inc; HTTPASM_REQUEST_RAW_TARGET then says so). Its form must suit the
+;     method: authority-form only and always for CONNECT, asterisk-form only for OPTIONS. Over the
+;     limit, 414.
 ;   - HTTP/1.x: 1.0 is 10, 1.1 and higher minors are 11 (RFC 9110 2.5). Another major: 505.
 ;   - Field lines: a token name directly followed by ":" (whitespace before the colon: 400,
 ;     RFC 9112 5.1). OWS is trimmed around the value. The value holds no CTL but HTAB. A line
@@ -1146,6 +1148,7 @@ H1_FRAME_MAX_HEAD   equ h1ctx_size + 8      ; uint32_t
 H1_FRAME_MAX_TARGET equ h1ctx_size + 12     ; uint32_t
 H1_FRAME_LINE       equ h1ctx_size + 16     ; size_t: the request-line's offset, for a restart
 H1_FRAME_ONE_PASS   equ h1ctx_size + 24     ; uint32_t: 1 while the one-pass flow runs
+H1_FRAME_FLAGS      equ h1ctx_size + 28     ; uint32_t: limits->flags
 H1_FRAME_SIZE       equ h1ctx_size + 32     ; keeps rsp 16-byte aligned after the 6 pushes
 
 global httpasm_h1_parse_request:function (httpasm_h1_parse_request.end - httpasm_h1_parse_request)
@@ -1169,8 +1172,10 @@ httpasm_h1_parse_request:
     mov     eax, HA_H1_DEFAULT_MAX_HEAD
     mov     r10d, HA_H1_DEFAULT_MAX_TARGET
     mov     r11d, HA_H1_DEFAULT_MAX_FIELDS
+    xor     esi, esi                        ; (len is in r12)
     test    rcx, rcx
     jz      .limits_set
+    mov     esi, [rcx + httpasm_h1_limits.flags]
     mov     edx, [rcx + httpasm_h1_limits.max_head]
     test    edx, edx
     cmovnz  eax, edx
@@ -1181,6 +1186,7 @@ httpasm_h1_parse_request:
     test    edx, edx
     cmovnz  r11d, edx
 .limits_set:
+    mov     [rsp + H1_FRAME_FLAGS], esi
     mov     [rsp + H1_FRAME_MAX_HEAD], eax
     mov     [rsp + H1_FRAME_MAX_TARGET], r10d
     mov     [r13 + h1ctx.max_fields], r11d
@@ -1315,10 +1321,10 @@ httpasm_h1_parse_request:
     ; Two HEXDIG follow, inside the head: the head ends in CRLF CRLF, which no HEXDIG matches.
     movzx   ecx, byte [rbx + rdx + 1]
     cmp     byte [r9 + rcx], 0xFF
-    je      .bad_target
+    je      .target_raw
     movzx   ecx, byte [rbx + rdx + 2]
     cmp     byte [r9 + rcx], 0xFF
-    je      .bad_target
+    je      .target_raw
     add     rdx, 2
 .target_next:
     inc     rdx
@@ -1328,7 +1334,13 @@ httpasm_h1_parse_request:
     je      .bad_line                       ; the line ended: no SP before HTTP-version
     cmp     al, 9
     je      .bad_line
-    jmp     .bad_target
+    ; What no URI may hold (the one-pass flow leaves every such target to this one: no other pays for the look).
+    HA_RAW_TARGET_OCTET eax, .bad_target
+.target_raw:                                ; (or a "%" that begins no escape: what follows it is looked at as what it is)
+    test    dword [rsp + H1_FRAME_FLAGS], HTTPASM_H1_RAW_TARGETS
+    jz      .bad_target
+    or      dword [r14 + httpasm_request.flags], HTTPASM_REQUEST_RAW_TARGET
+    jmp     .target_next
 .target_end:
     mov     rax, rdx
     sub     rax, r15
@@ -1446,16 +1458,16 @@ httpasm_h1_parse_request:
     cmp     edx, 4
     je      .scheme_http
     cmp     edx, 5
-    jne     .absolute_done
+    jne     .other_scheme
     movzx   eax, byte [rsi + 4]
     or      eax, 0x20
     cmp     eax, 's'
-    jne     .absolute_done
+    jne     .other_scheme
 .scheme_http:
     mov     eax, [rsi]
     or      eax, 0x20202020
     cmp     eax, 'http'
-    jne     .absolute_done
+    jne     .other_scheme
     mov     eax, [r14 + httpasm_request.authority_length]
     test    eax, eax
     jz      .bad_form
@@ -1481,6 +1493,12 @@ httpasm_h1_parse_request:
 .absolute_done:
     mov     byte [r14 + httpasm_request.target_form], HTTPASM_TARGET_ABSOLUTE
     jmp     .fields
+.other_scheme:
+    ; Another scheme's authority is held to no grammar here, and an application reads it as the request's host: with raw targets
+    ; "x://<script>/" would name one. No browser sends such a URI to a server, so nothing raw is taken in it.
+    test    dword [r14 + httpasm_request.flags], HTTPASM_REQUEST_RAW_TARGET
+    jz      .absolute_done
+    jmp     .bad_target
 
 .form_authority:
     ; CONNECT's target is uri-host ":" port and nothing else (RFC 9112 3.2.3): the host by the

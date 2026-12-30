@@ -1716,15 +1716,16 @@ internal sealed unsafe partial class StreamEngine : IDisposable
     /// <param name="pull">The answer's body pulled, or pushed.</param>
     /// <param name="method">The method (POST by default).</param>
     /// <param name="expect">(C2) The request expects 100 (Continue): HTTPASM_REQUEST_EXPECT_CONTINUE in its flags.</param>
+    /// <param name="requestFlags">Other HTTPASM_REQUEST_* of it (<see cref="Abi.RequestRawTarget"/>, say).</param>
     /// <returns>The call, its <see cref="StreamCall.Upload"/> the handle the sends take.</returns>
     /// <exception cref="InvalidOperationException">The post was refused.</exception>
     public StreamCall PostUpload(nint upstream, string target, long? length, bool pull = true, string method = "POST",
-        bool expect = false)
+        bool expect = false, uint requestFlags = 0)
     {
         var call = new StreamCall(this, pull);
         nint stream = 0;
         int result = SubmitUpload(Server, upstream, method, target, length is { } l ? (nuint)l : UploadAbi.LengthUnknown,
-            pull ? StreamAbi.Pull : 0, UploadParts.All, call, &stream, expect ? Abi.RequestExpectContinue : 0);
+            pull ? StreamAbi.Pull : 0, UploadParts.All, call, &stream, requestFlags | (expect ? Abi.RequestExpectContinue : 0));
         if (result != 0)
         {
             Forget(call);

@@ -94,6 +94,43 @@ static inline int fuzz_within(const uint8_t *p, size_t n, const uint8_t *base, s
     return p >= base && n <= size && (size_t)(p - base) <= size - n;
 }
 
+/* fuzz_hexdig: whether an octet is a hexadecimal digit, in either case. */
+static inline int fuzz_hexdig(uint8_t c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f');
+}
+
+/* fuzz_raw_octet: whether an octet has no place in a URI (RFC 3986) and one in a raw target
+ * (HTTPASM_H1_RAW_TARGETS): visible ASCII, and none of the unreserved characters, the reserved
+ * ones and '%'. ('#' is reserved, and no target holds it.) */
+static inline int fuzz_raw_octet(uint8_t c)
+{
+    return c != 0 && strchr("\"<>\\^`{|}", c) != NULL;
+}
+
+/* fuzz_target: what a request-target is made of, read here apart from the library, whose tables
+ * the parsers, the writers and both request views share:
+ *   0   a URI's characters alone, each '%' with its two digits;
+ *   1   also some that only a raw target holds, or a '%' that begins no escape;
+ *  -1   an octet that no target may hold: a control, SP, '#', DEL, or one beyond ASCII. */
+static inline int fuzz_target(const uint8_t *p, size_t n)
+{
+    int kind = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] <= ' ' || p[i] >= 0x7F || p[i] == '#')
+            return -1;
+        if (fuzz_raw_octet(p[i]))
+            kind = 1;
+        if (p[i] == '%') {
+            if (n - i > 2 && fuzz_hexdig(p[i + 1]) && fuzz_hexdig(p[i + 2]))
+                i += 2;
+            else
+                kind = 1;
+        }
+    }
+    return kind;
+}
+
 /* fuzz_hash: FNV-1a (64-bit) over an input. It stands in for the choices an input does not
  * spell out, such as where its reads are cut: taking them from the input's first octet instead
  * pinned them to a few places (a request's first octet is nearly always a method's capital

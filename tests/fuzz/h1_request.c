@@ -13,6 +13,15 @@
  *     each parse resuming from the scan_from the last left, gives exactly the one-shot result,
  *     as a connection's partial reads would;
  *   - the same result, octet for octet and pointer for pointer, at every tier.
+ * (2026-12-30) All of it holds for both rules on targets, a URI's characters alone (the default)
+ * and HTTPASM_H1_RAW_TARGETS, and between the two:
+ *   - what the first takes, or waits for, or refuses for anything but its target, the second does
+ *     in the same way;
+ *   - a target is what fuzz_target (fuzz.h) finds in it: neither rule refuses one that it should
+ *     take, HTTPASM_REQUEST_RAW_TARGET stands on a head whose target holds what no URI may and on
+ *     no other, and an authority holds nothing of that kind;
+ *   - a raw target changes nothing else: with an 'x' in the place of each such character, the
+ *     first rule reads the same head, every other octet of the request and its fields alike.
  * A broken requirement aborts with its reason (FUZZ_CHECK), which libFuzzer reports as a crash.
  */
 #include "fuzz.h"
@@ -28,17 +37,47 @@ typedef struct parse {
 } parse;
 
 /* parse_once: parses buf[0..len) from a fresh scan_from (or the one in p->scan when resume is
- * nonzero), into a zeroed outcome, so unwritten parts compare equal between parses. */
-static void parse_once(parse *p, const uint8_t *buf, size_t len, int resume)
+ * nonzero), into a zeroed outcome, so unwritten parts compare equal between parses. raw: 1 for
+ * raw targets; without them no limits are given at all, which is a caller's shortest way. */
+static void parse_once(parse *p, const uint8_t *buf, size_t len, int resume, int raw)
 {
+    static const httpasm_h1_limits limits = { .flags = HTTPASM_H1_RAW_TARGETS };
     size_t scan = resume ? p->scan : 0;
     memset(p, 0, sizeof *p);
     p->scan = scan;
-    p->result = httpasm_h1_parse_request(buf, len, &p->scan, NULL, &p->request, p->fields);
+    p->result = httpasm_h1_parse_request(buf, len, &p->scan, raw ? &limits : NULL, &p->request, p->fields);
 }
 
-/* check_parse: the invariants of one outcome (this file's header). buf, size: the whole input. */
-static void check_parse(const parse *p, const uint8_t *buf, size_t size)
+/* refused_target: the target of a head that was refused for it, found here apart from the library:
+ * behind the empty lines that may lead a head (RFC 9112 2.2) and the method, up to the next space
+ * or the line's end. *n gets its length. */
+static const uint8_t *refused_target(const uint8_t *buf, size_t size, size_t *n)
+{
+    size_t at = 0, end;
+    while (size - at >= 2 && buf[at] == '\r' && buf[at + 1] == '\n')
+        at += 2;
+    while (at < size && buf[at] != ' ')
+        at++;
+    at += at < size;
+    for (end = at; end < size && buf[end] != ' ' && buf[end] != '\t' && buf[end] != '\r'; end++)
+        ;
+    *n = end - at;
+    return buf + at;
+}
+
+/* is_http: whether a target begins with http: or https:, letters in either case. */
+static int is_http(const uint8_t *p, size_t n)
+{
+    static const char word[] = "https";
+    size_t i = 0;
+    while (i < n && i < 5 && (p[i] | 0x20) == word[i])
+        i++;
+    return i >= 4 && i < n && p[i] == ':';
+}
+
+/* check_parse: the invariants of one outcome (this file's header). buf, size: the whole input;
+ * raw: the rule it was parsed by. */
+static void check_parse(const parse *p, const uint8_t *buf, size_t size, int raw)
 {
     int64_t r = p->result;
     const httpasm_request *q = &p->request;
@@ -46,6 +85,13 @@ static void check_parse(const parse *p, const uint8_t *buf, size_t size)
         FUZZ_CHECK(r == -400 || r == -414 || r == -417 || r == -431 || r == -501 || r == -505, "result %lld", (long long)r);
         FUZZ_CHECK(q->error != 0, "a refusal (%lld) without request.error", (long long)r);
         FUZZ_CHECK(p->scan == 0, "scan_from %zu after a refusal", p->scan);
+        if (q->error == HTTPASM_ERROR_TARGET) {
+            size_t n;
+            const uint8_t *target = refused_target(buf, size, &n);
+            int kind = fuzz_target(target, n);
+            FUZZ_CHECK(kind < 0 || (kind == 1 && (!raw || (n > 0 && target[0] != '/' && !is_http(target, n)))),
+                       "raw %d refused the target %.*s", raw, (int)n, (const char *)target);
+        }
         return;
     }
     if (r == 0) {
@@ -61,6 +107,11 @@ static void check_parse(const parse *p, const uint8_t *buf, size_t size)
     FUZZ_CHECK(q->method_length > 0 && fuzz_within(q->method, q->method_length, buf, head), "method outside the head");
     FUZZ_CHECK(httpasm_token_length(q->method, q->method_length) == q->method_length, "method is no token");
     FUZZ_CHECK(q->target_length > 0 && fuzz_within(q->target, q->target_length, buf, head), "target outside the head");
+    int kind = fuzz_target(q->target, q->target_length);
+    FUZZ_CHECK(kind == 0 || (kind == 1 && raw), "raw %d took the target %.*s", raw, (int)q->target_length, (const char *)q->target);
+    FUZZ_CHECK(((q->flags & HTTPASM_REQUEST_RAW_TARGET) != 0) == kind, "flags 0x%x for the target %.*s", q->flags, (int)q->target_length,
+               (const char *)q->target);
+    FUZZ_CHECK(fuzz_target(q->authority, q->authority_length) == 0, "the authority %.*s", (int)q->authority_length, (const char *)q->authority);
     FUZZ_CHECK(fuzz_within(q->authority, q->authority_length, buf, head), "authority outside the head");
     FUZZ_CHECK(fuzz_within(q->scheme, q->scheme_length, buf, head), "scheme outside the head");
     FUZZ_CHECK(q->field_count <= MAX_FIELDS, "%u fields", q->field_count);
@@ -97,36 +148,61 @@ static int same_parse(const parse *a, const parse *b)
 /* LLVMFuzzerTestOneInput: libFuzzer's entry, once per input. Always returns 0. */
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
-    static parse first, now, split;
+    static parse first[2], now[2], split, plain;
     if (size > FUZZ_MAX)
         return 0;
     uint64_t hash = fuzz_hash(data, size);
     for (size_t t = 0; t < FUZZ_TIERS; t++) {
         httpasm_cpu_limit(fuzz_caps[t]);
         uint8_t *buf = fuzz_place(data, size);
-        parse_once(&now, buf, size, 0);
-        check_parse(&now, buf, size);
+        for (int raw = 0; raw < 2; raw++) {
+            parse_once(&now[raw], buf, size, 0, raw);
+            check_parse(&now[raw], buf, size, raw);
 
-        /* Resumption: the input arrives in up to four reads (cut where the input's hash says),
-         * each parse resuming from the scan_from the last one left, as a connection's partial
-         * reads would; the first complete answer, or the whole input's, must be the one-shot
-         * result. */
-        size_t cuts[4], count = fuzz_cuts(hash, size, cuts, 4), k = 0;
-        if (count != 0) {
-            parse_once(&split, buf, cuts[0], 0);
-            for (k = 1; split.result == 0 && k < count; k++)
-                parse_once(&split, buf, cuts[k], 1);
-            if (split.result == 0)
-                parse_once(&split, buf, size, 1);
-            check_parse(&split, buf, size);
-            FUZZ_CHECK(same_parse(&now, &split), "in %zu reads (first cut at %zu): %lld, whole: %lld", count + 1, cuts[0],
-                       (long long)split.result, (long long)now.result);
+            /* Resumption: the input arrives in up to four reads (cut where the input's hash says),
+             * each parse resuming from the scan_from the last one left, as a connection's partial
+             * reads would; the first complete answer, or the whole input's, must be the one-shot
+             * result. */
+            size_t cuts[4], count = fuzz_cuts(hash, size, cuts, 4), k = 0;
+            if (count != 0) {
+                parse_once(&split, buf, cuts[0], 0, raw);
+                for (k = 1; split.result == 0 && k < count; k++)
+                    parse_once(&split, buf, cuts[k], 1, raw);
+                if (split.result == 0)
+                    parse_once(&split, buf, size, 1, raw);
+                check_parse(&split, buf, size, raw);
+                FUZZ_CHECK(same_parse(&now[raw], &split), "raw %d in %zu reads (first cut at %zu): %lld, whole: %lld", raw, count + 1,
+                           cuts[0], (long long)split.result, (long long)now[raw].result);
+            }
+
+            if (t == 0)
+                first[raw] = now[raw];
+            else
+                FUZZ_CHECK(same_parse(&first[raw], &now[raw]), "raw %d, tier %zu: %lld, tier v1: %lld", raw, t + 1,
+                           (long long)now[raw].result, (long long)first[raw].result);
         }
 
-        if (t == 0)
-            first = now;
-        else
-            FUZZ_CHECK(same_parse(&first, &now), "tier %zu: %lld, tier v1: %lld", t + 1, (long long)now.result, (long long)first.result);
+        /* The two rules differ on nothing but a target that is no URI's. */
+        if (now[0].result >= 0 || now[0].request.error != HTTPASM_ERROR_TARGET)
+            FUZZ_CHECK(same_parse(&now[0], &now[1]) && now[0].scan == now[1].scan, "%lld (error %u), with raw targets %lld (error %u)",
+                       (long long)now[0].result, now[0].request.error, (long long)now[1].result, now[1].request.error);
+
+        /* A raw target stands for itself: an 'x' in the place of each character that makes it one,
+         * where it lies, leaves a head that the first rule reads in the same way. */
+        if (now[1].result > 0 && (now[1].request.flags & HTTPASM_REQUEST_RAW_TARGET)) {
+            uint8_t *target = buf + (now[1].request.target - buf);
+            size_t n = now[1].request.target_length;
+            for (size_t i = 0; i < n; i++) {
+                if (target[i] == '%' && n - i > 2 && fuzz_hexdig(target[i + 1]) && fuzz_hexdig(target[i + 2]))
+                    i += 2;
+                else if (target[i] == '%' || fuzz_raw_octet(target[i]))
+                    target[i] = 'x';
+            }
+            parse_once(&plain, buf, size, 0, 0);
+            plain.request.flags |= HTTPASM_REQUEST_RAW_TARGET;
+            FUZZ_CHECK(same_parse(&now[1], &plain), "a raw target: %lld; with letters in its place: %lld (error %u)",
+                       (long long)now[1].result, (long long)plain.result, plain.request.error);
+        }
     }
     return 0;
 }

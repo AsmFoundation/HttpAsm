@@ -15,7 +15,8 @@
  *     refusal, HOST_INVALID, comes from the same field;
  *   - a request HTTP/2 takes with no authority at all (neither :authority nor Host) and a :scheme of http or https,
  *     in any case, is missing it (RFC9114-4.3.1-4#1): H2_MISSING, the view otherwise HTTP/2's;
- * and of httpasm_h3_trailers httpasm_h2_trailers' result and records, flags included.
+ * by both rules on targets (2026-12-30: a URI's characters alone, and HTTPASM_H1_RAW_TARGETS); and
+ * of httpasm_h3_trailers httpasm_h2_trailers' result and records, flags included.
  */
 #include "fuzz.h"
 
@@ -88,47 +89,51 @@ static int same_view(const httpasm_request *a, const httpasm_field *afields, con
 /* LLVMFuzzerTestOneInput: libFuzzer's entry, once per input. Always returns 0. */
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
-    static httpasm_field h3[MAX_FIELDS], h2[MAX_FIELDS], first_fields[MAX_FIELDS];
+    static httpasm_field h3[MAX_FIELDS], h2[MAX_FIELDS], first_fields[2][MAX_FIELDS];
     static const uint8_t at_sign[1] = { '@' };
-    static httpasm_request first;
-    static int first_result;
+    static httpasm_request first[2];
+    static int first_result[2];
+    static const uint32_t limits[2] = { 0, HTTPASM_H1_RAW_TARGETS };
     if (size > FUZZ_MAX)
         return 0;
     const uint8_t *input = fuzz_place(data, size);
     for (size_t t = 0; t < FUZZ_TIERS; t++) {
         httpasm_cpu_limit(fuzz_caps[t]);
-        uint32_t count = parse_fields(input, size, h3);
-        parse_fields(input, size, h2);
-        for (uint32_t i = 0; i < count; i++) {
-            if (is_host(&h2[i])) {
-                if (h2[i].value_length == 0)
-                    h2[i].value = at_sign, h2[i].value_length = 1;
-                break;
+        uint32_t count = 0;
+        for (int raw = 0; raw < 2; raw++) {
+            count = parse_fields(input, size, h3);
+            parse_fields(input, size, h2);
+            for (uint32_t i = 0; i < count; i++) {
+                if (is_host(&h2[i])) {
+                    if (h2[i].value_length == 0)
+                        h2[i].value = at_sign, h2[i].value_length = 1;
+                    break;
+                }
             }
-        }
-        httpasm_request q3, q2;
-        memset(&q3, 0xA5, sizeof q3);               /* every byte must be written, garbage or not */
-        memset(&q2, 0xA5, sizeof q2);
-        int r3 = httpasm_h3_request(h3, count, &q3);
-        int r2 = httpasm_h2_request(h2, count, &q2);
-        q2.version = 30;
-        if (r2 == 0 && q2.authority == NULL && mandatory_authority(q2.scheme, q2.scheme_length)) {
-            r2 = -HTTPASM_ERROR_H2_MISSING;
-            q2.error = HTTPASM_ERROR_H2_MISSING;
-        }
-        FUZZ_CHECK(r3 == r2, "HTTP/3 answers %d where HTTP/2's derived answer is %d", r3, r2);
-        FUZZ_CHECK(same_view(&q3, h3, &q2, h2), "HTTP/3's request view differs from HTTP/2's derived one");
-        for (uint32_t i = 0; i < count; i++)
-            FUZZ_CHECK(h3[i].id == h2[i].id && h3[i].flags == h2[i].flags, "record %u: id %u flags %u, HTTP/2's %u %u", i,
-                       h3[i].id, h3[i].flags, h2[i].id, h2[i].flags);
-        if (t == 0) {
-            first = q3;
-            first_result = r3;
-            memcpy(first_fields, h3, count * sizeof h3[0]);
-        } else {
-            FUZZ_CHECK(r3 == first_result, "tier %zu: %d, v1: %d", t + 1, r3, first_result);
-            FUZZ_CHECK(memcmp(&q3, &first, sizeof q3) == 0 && memcmp(h3, first_fields, count * sizeof h3[0]) == 0,
-                       "tier %zu's request differs from v1's", t + 1);
+            httpasm_request q3, q2;
+            memset(&q3, 0xA5, sizeof q3);           /* every byte must be written, garbage or not */
+            memset(&q2, 0xA5, sizeof q2);
+            int r3 = httpasm_h3_request(h3, count, &q3, limits[raw]);
+            int r2 = httpasm_h2_request(h2, count, &q2, limits[raw]);
+            q2.version = 30;
+            if (r2 == 0 && q2.authority == NULL && mandatory_authority(q2.scheme, q2.scheme_length)) {
+                r2 = -HTTPASM_ERROR_H2_MISSING;
+                q2.error = HTTPASM_ERROR_H2_MISSING;
+            }
+            FUZZ_CHECK(r3 == r2, "flags %u: HTTP/3 answers %d where HTTP/2's derived answer is %d", limits[raw], r3, r2);
+            FUZZ_CHECK(same_view(&q3, h3, &q2, h2), "flags %u: HTTP/3's request view differs from HTTP/2's derived one", limits[raw]);
+            for (uint32_t i = 0; i < count; i++)
+                FUZZ_CHECK(h3[i].id == h2[i].id && h3[i].flags == h2[i].flags, "record %u: id %u flags %u, HTTP/2's %u %u", i,
+                           h3[i].id, h3[i].flags, h2[i].id, h2[i].flags);
+            if (t == 0) {
+                first[raw] = q3;
+                first_result[raw] = r3;
+                memcpy(first_fields[raw], h3, count * sizeof h3[0]);
+            } else {
+                FUZZ_CHECK(r3 == first_result[raw], "flags %u, tier %zu: %d, v1: %d", limits[raw], t + 1, r3, first_result[raw]);
+                FUZZ_CHECK(memcmp(&q3, &first[raw], sizeof q3) == 0 && memcmp(h3, first_fields[raw], count * sizeof h3[0]) == 0,
+                           "flags %u, tier %zu's request differs from v1's", limits[raw], t + 1);
+            }
         }
 
         /* The same list as a trailer section (fresh records), both versions. */

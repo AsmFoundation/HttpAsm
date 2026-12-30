@@ -18,7 +18,8 @@
 ;   9113 8.3.1, 9114 4.3.1 :method, :scheme and :path are present and not empty; :path is "*" only for OPTIONS and
 ;                          otherwise starts with "/", with the URI octets and percent-encodings HTTP/1.1's
 ;                          request-target allows (a :path HTTP/1.1 would refuse must not pass here, or the two could
-;                          be played against each other); :authority is uri-host [ ":" port ] by HTTP/1.1's Host grammar
+;                          be played against each other) - with HTTPASM_H1_RAW_TARGETS what it allows then, by the same
+;                          text (semantics/target.inc) -; :authority is uri-host [ ":" port ] by HTTP/1.1's Host grammar
 ;                          (semantics/authority.inc, the same text), so it has no userinfo; a Host field follows that
 ;                          grammar too, and must name the same authority;
 ;   9113 8.5, 9114 4.4     CONNECT carries :authority and neither :scheme nor :path; its :authority is the
@@ -43,6 +44,7 @@ RQ_REGULAR      equ 0x10
 ; HA_REQUEST_VIEW's stack frame
 RQ_PSEUDOS      equ 0       ; how many pseudo-fields lead the array
 RQ_HOST         equ 8       ; the Host record, or 0
+RQ_FLAGS        equ 16      ; the caller's flags (a dword)
 RQ_FRAME        equ 24      ; six pushes + 24: aligned for the calls
 
 ; -----------------------------------------------------------------------------
@@ -193,12 +195,13 @@ rq_value_is:
 
 ; -----------------------------------------------------------------------------
 ; HA_REQUEST_VIEW name, version
-;   Assembles int name(httpasm_field *fields, uint32_t count, httpasm_request *request): checks a request's decoded
-;   field list (this file's header says which rules, version's alone included) and fills request: method (and
-;   method_id), target (:path, or :authority for CONNECT) and target_form, authority (:authority, else Host), scheme,
-;   version, flags (KEEP_ALIVE always: the connection persists; HOST, CONTENT_LENGTH with content_length,
-;   EXPECT_CONTINUE, TE_TRAILERS), and fields/field_count: the regular fields, which follow the pseudo-fields in the
-;   same array. Each record's id is set again from its name (the caller's is not trusted).
+;   Assembles int name(httpasm_field *fields, uint32_t count, httpasm_request *request, uint32_t flags): checks a
+;   request's decoded field list (this file's header says which rules, version's alone included) and fills request:
+;   method (and method_id), target (:path, or :authority for CONNECT) and target_form, authority (:authority, else
+;   Host), scheme, version, flags (KEEP_ALIVE always: the connection persists; HOST, CONTENT_LENGTH with
+;   content_length, EXPECT_CONTINUE, TE_TRAILERS, RAW_TARGET), and fields/field_count: the regular fields, which follow
+;   the pseudo-fields in the same array. Each record's id is set again from its name (the caller's is not trusted).
+;   flags: HTTPASM_H1_RAW_TARGETS, or 0 (no other bit is read: a server passes its limits' flags as they are).
 ;   Returns 0; or -HTTPASM_ERROR_* with request->error set: H2_PSEUDO, H2_MISSING, H2_CONNECTION_FIELD, H2_AUTHORITY,
 ;   FIELD_NAME, FIELD_VALUE, METHOD, TARGET, CONTENT_LENGTH, HOST_DUPLICATE, HOST_INVALID (all malformed), or EXPECT
 ;   (answer 417).
@@ -226,6 +229,7 @@ align 16
     xor     eax, eax
     mov     [rsp + RQ_PSEUDOS], rax
     mov     [rsp + RQ_HOST], rax
+    mov     [rsp + RQ_FLAGS], ecx
     pxor    xmm0, xmm0                      ; a clean request: every field starts at 0 or NULL
     movdqu  [rbx], xmm0
     movdqu  [rbx + 16], xmm0
@@ -479,18 +483,18 @@ align 32
 .path_octet:
     movzx   eax, byte [rdi + rdx]
     test    byte [r8 + rax], HA_CC_TARGET
-    jz      .bad_target
+    jz      .path_refused
     cmp     al, '%'
     jne     .path_next
     lea     ecx, [rdx + 2]
     cmp     ecx, esi
-    jae     .bad_target                     ; two HEXDIG must follow, inside the value
+    jae     .path_raw                       ; two HEXDIG must follow, inside the value
     movzx   ecx, byte [rdi + rdx + 1]
     cmp     byte [r9 + rcx], 0xFF
-    je      .bad_target
+    je      .path_raw
     movzx   ecx, byte [rdi + rdx + 2]
     cmp     byte [r9 + rcx], 0xFF
-    je      .bad_target
+    je      .path_raw
     add     edx, 2
 .path_next:
     inc     edx
@@ -499,11 +503,18 @@ align 32
 .origin_done:
     mov     byte [rbx + httpasm_request.target_form], HTTPASM_TARGET_ORIGIN
     jmp     .authority_check
+.path_refused:                              ; what no URI may hold
+    HA_RAW_TARGET_OCTET eax, .bad_target
+.path_raw:                                  ; (or a "%" that begins no escape)
+    test    dword [rsp + RQ_FLAGS], HTTPASM_H1_RAW_TARGETS
+    jz      .bad_target
+    or      dword [rbx + httpasm_request.flags], HTTPASM_REQUEST_RAW_TARGET
+    jmp     .path_next
 
 .origin_v2:
     ; v2: runs of target octets but "%" (ha_span_v2 with ha_target_lo, 16 octets a step), each
-    ; run's stop a "%" whose two HEXDIG lie inside the value, or a refusal; then the next run
-    ; from past the HEXDIG. v1's answer exactly: it takes every HA_CC_TARGET octet (the run
+    ; run's stop a "%" whose two HEXDIG lie inside the value, an octet of a raw target, or a
+    ; refusal; then the next run from past it. v1's answer exactly: it takes every HA_CC_TARGET octet (the run
     ; class and "%": tables.asm computes both from HA_IS_TARGET) and checks each "%" the same
     ; way. rdi and rsi walk the value (the request keeps its own copy of both); r9 and xmm3
     ; survive ha_span_v2. A :path of 63 octets cost 512 instructions octet by octet.
@@ -514,21 +525,33 @@ align 32
     cmp     rax, rsi
     je      .origin_done                    ; target octets to the end
     cmp     byte [rdi + rax], '%'
-    jne     .bad_target                     ; an octet a target may not hold
+    jne     .run_refused                    ; an octet no URI may hold
     lea     rcx, [rax + 2]
     cmp     rcx, rsi
-    jae     .bad_target                     ; two HEXDIG must follow, inside the value
+    jae     .run_raw                        ; two HEXDIG must follow, inside the value
     movzx   ecx, byte [rdi + rax + 1]
     cmp     byte [r9 + rcx], 0xFF
-    je      .bad_target
+    je      .run_raw
     movzx   ecx, byte [rdi + rax + 2]
     cmp     byte [r9 + rcx], 0xFF
-    je      .bad_target
+    je      .run_raw
     lea     rdi, [rdi + rax + 3]            ; past the percent-encoding
     sub     rsi, rax
     sub     rsi, 3
     jnz     .path_run
     jmp     .origin_done                    ; it ended the value
+.run_refused:
+    movzx   ecx, byte [rdi + rax]
+    HA_RAW_TARGET_OCTET ecx, .bad_target
+.run_raw:                                   ; the same as .path_raw: the next run begins behind this one octet
+    test    dword [rsp + RQ_FLAGS], HTTPASM_H1_RAW_TARGETS
+    jz      .bad_target
+    or      dword [rbx + httpasm_request.flags], HTTPASM_REQUEST_RAW_TARGET
+    lea     rdi, [rdi + rax + 1]
+    sub     rsi, rax
+    dec     rsi
+    jnz     .path_run
+    jmp     .origin_done
 
 .connect:
     ; CONNECT names only the authority to connect to (RFC 9113 8.5, RFC 9114 4.4).

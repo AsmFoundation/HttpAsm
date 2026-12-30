@@ -37,7 +37,8 @@ HA_CC_UPPER     equ 0x40    ; A-Z: forbidden in HTTP/2 and HTTP/3 field names (R
 HA_CC_TARGET    equ 0x80    ; an octet a request-target may hold as is (RFC 3986): unreserved,
                             ; sub-delims, ":", "@", "/", "?", "%" (checked as pct-encoded by the
                             ; parser), and "[" "]" for IP literals. Everything else must be
-                            ; percent-encoded: SP, CTLs, DQUOTE, "#<>\^`{|}", DEL, 0x80-0xFF.
+                            ; percent-encoded: SP, CTLs, DQUOTE, "#<>\^`{|}", DEL, 0x80-0xFF. (Which of
+                            ; these a reader takes that was told to: semantics/target.inc.)
 
 ; The octets a field value may hold, as HttpAsm reads RFC 9110 section 5.5: field-vchar
 ; (VCHAR / obs-text), SP and HTAB. Every other octet is a CTL (0x00-0x08, 0x0A-0x1F, 0x7F).
@@ -152,6 +153,7 @@ extern ha_ipv6_literal      ; [rsp] = past an IP-literal's IPv6address and "]", 
 %include "cpu.inc"
 %include "semantics/fields.inc"
 %include "semantics/authority.inc"
+%include "semantics/target.inc"
 
 ; -----------------------------------------------------------------------------
 ; HA_STACK_DOWN size, counter: rsp -= size, touching the stack every 4032 octets on the way down.

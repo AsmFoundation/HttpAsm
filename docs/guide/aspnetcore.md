@@ -69,8 +69,8 @@ and what the app found behind its answer, over HTTP/1.1 and HTTP/2. These things
 - **`RequestAborted` never fires** yet, and `HttpContext.Abort` does nothing.
 - **Requests that an HTTP/1.1 client pipelines overlap** in the decoupled model, up to 32 of them, as long as all have a method that only reads (GET, HEAD, OPTIONS, TRACE) and none has a
   content; Kestrel runs them one after the other. Their answers leave in the requests' order either way.
-- **A target with a character that no URI may hold gets 400,** and the app never hears of it: `|`, `{`, `}`, `^`, `` ` ``, `\`, `"`, `<` or `>` as they are, and a `%` without two hexadecimal digits behind it. Kestrel lets them through, and browsers send some of them as a script wrote
-  them: `fetch("/search?tags=a|b")` is answered there and refused here. Encode what you put into a URL (`encodeURIComponent`, `Uri.EscapeDataString`), as the standard has it.
+- **A target with a character that no URI may hold gets 400** in 0.1.0-prerelease1, and the app never hears of it: `|`, `{`, `}`, `^`, `` ` ``, `\`, `"`, `<` or `>` as they are, and a `%` without two hexadecimal digits behind it. Kestrel lets them through, and browsers send some of them as a script wrote
+  them: `fetch("/search?tags=a|b")` is answered there and refused here. The next version does as Kestrel (not released yet). Until then encode what you put into a URL (`encodeURIComponent`, `Uri.EscapeDataString`), as the standard has it. A tab or another control character stays refused, though Kestrel lets a tab through.
 - **Header names have the letters that the client sent** (`user-agent`), where Kestrel writes the names that it knows its own way (`User-Agent`). Asking for one goes without case on both.
 - **A request header's value has a character for each octet** (Latin-1) in 0.1.0-prerelease1. Kestrel reads it as UTF-8, and answers 400 where it is none. The next version does as Kestrel (not released yet). Until then, for a client that sends letters beyond ASCII in
   UTF-8, `Encoding.UTF8.GetString(Encoding.Latin1.GetBytes(value))` has the text; take that line out with the next version, for it spoils a text that is right.

@@ -39,11 +39,11 @@ public sealed unsafe class H3RequestTests(ITestOutputHelper output)
     /// <param name="function">httpasm_h2_request or httpasm_h3_request.</param>
     /// <param name="fields">The fields, in order.</param>
     /// <returns>The view.</returns>
-    private static View Call(delegate*<HttpField*, uint, HttpRequest*, int> function, (string, string)[] fields)
+    private static View Call(delegate*<HttpField*, uint, HttpRequest*, uint, int> function, (string, string)[] fields)
     {
         using NativeFields native = new(fields);
         HttpRequest request = default;
-        int result = function(native.Pointer, native.Count, &request);
+        int result = function(native.Pointer, native.Count, &request, 0);
         string Text(byte* p, uint n) => p == null ? "(null)" : Encoding.Latin1.GetString(p, (int)n);
         string ids = string.Join(",", Enumerable.Range(0, (int)native.Count).Select(i => native.Pointer[i].Id));
         long at = request.Fields == null ? -1 : request.Fields - native.Pointer;

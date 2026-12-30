@@ -27,7 +27,8 @@ HTTP/1.1 (RFC 9112), sans-I/O
  * limits may be NULL (every default); fields must hold limits->max_fields records (default 128).
  * Lines must end in CRLF (a bare LF is refused). A Transfer-Encoding with Content-Length, in an
  * HTTP/1.0 message, or whose final coding is not chunked is refused. Codings other than chunked
- * answer 501 for now. */
+ * answer 501 for now. A target holds a URI's characters, unless limits->flags says
+ * HTTPASM_H1_RAW_TARGETS. */
 int64_t httpasm_h1_parse_request(const uint8_t *buf, size_t len, size_t *scan_from,
                                  const httpasm_h1_limits *limits, httpasm_request *request,
                                  httpasm_field *fields);

@@ -659,8 +659,12 @@ static void request_line(uint8_t *h, size_t *n)
                 h[(*n)++] = target_octet();
             }
         }
-        if (rng() % 40 == 0)                            /* an octet a target may not hold */
+        if (rng() % 40 == 0)                            /* an octet a target may not hold, whatever the rule or by one of the two */
             h[*n - (length > 0 ? 1 + rng() % (length < 8 ? length : 8) : 0)] = (uint8_t)"\"<>\\^`{|}#\x7f\x80\x01"[rng() % 13];
+        if (rng() % 8 == 0) {                           /* what a raw target holds, a few of them anywhere, a bare "%" among them */
+            for (size_t k = 1 + (size_t)(rng() % 5); k > 0 && length > 0; k--)
+                h[*n - 1 - rng() % length] = (uint8_t)"\"<>\\^`{|}%"[rng() % 10];
+        }
     }
     put(h, n, " ");
     put(h, n, versions[rng() % (sizeof versions / sizeof versions[0])]);
@@ -696,8 +700,10 @@ static void framing_line(uint8_t *h, size_t *n)
 
 /* parse_variety: `randoms` request heads drawn from every part of the grammar (request_line,
  * framing_line, field_line; sometimes a bare LF or no end at all), each checked complete at a
- * random distance from the guard page, with random limits now and then (a max_head at or near
- * the head's length, a short max_target, few max_fields), resumed after a random cut, and, for
+ * random distance from the guard page, by either rule on targets (2026-12-30: a raw one goes from
+ * the one-pass flow to the classic one, which must begin it anew), with random limits now and then
+ * (a max_head at or near the head's length, a short max_target, few max_fields), resumed after a
+ * random cut, and, for
  * one in 16, cut after every octet (each prefix against the guard page: the incomplete heads and
  * the refusals the one-pass flow must hand to the classic flow). Returns 0 when every one agreed
  * at every tier, 1 at the first that did not. */
@@ -721,6 +727,7 @@ static int parse_variety(long randoms)
         put(h, &n, end < 96 ? "\r\n" : end < 98 ? "\n" : "");
 
         parse_limits = default_limits;
+        parse_limits.flags = rng() % 2 ? HTTPASM_H1_RAW_TARGETS : 0;
         if (rng() % 5 == 0) {
             static const uint32_t targets[] = { 0, 1, 3, 15, 16, 17, 64 };
             static const uint32_t fields[] = { PARSE_FIELDS, 1, 2, 3, 5 };
@@ -1084,9 +1091,10 @@ static long h2_accepted;
 /* h2_check: one header list at every tier, as a request's (trailers 0) or as a trailer
  * section's (trailers 1).
  *   list, count  the records (count <= H2_FIELDS), their strings placed by the caller.
+ *   flags        the request view's: HTTPASM_H1_RAW_TARGETS, or 0.
  * Returns 0 when every tier agrees with v1; 1, after reporting, otherwise. Leaves the last tier
  * set. */
-static int h2_check(const httpasm_field *list, uint32_t count, int trailers)
+static int h2_check(const httpasm_field *list, uint32_t count, int trailers, uint32_t flags)
 {
     static h2_result expected, actual;
     for (size_t t = 0; t < TIERS; t++) {
@@ -1094,7 +1102,7 @@ static int h2_check(const httpasm_field *list, uint32_t count, int trailers)
         h2_result *r = t == 0 ? &expected : &actual;
         memset(r, 0, sizeof *r);
         memcpy(h2_records, list, count * sizeof list[0]);
-        r->ret = trailers ? httpasm_h2_trailers(h2_records, count) : httpasm_h2_request(h2_records, count, &r->request);
+        r->ret = trailers ? httpasm_h2_trailers(h2_records, count) : httpasm_h2_request(h2_records, count, &r->request, flags);
         memcpy(r->fields, h2_records, count * sizeof list[0]);
         if (t == 0) {
             h2_accepted += r->ret == 0;
@@ -1102,8 +1110,8 @@ static int h2_check(const httpasm_field *list, uint32_t count, int trailers)
         }
         if (actual.ret != expected.ret || memcmp(&actual.request, &expected.request, sizeof actual.request) != 0
             || memcmp(actual.fields, expected.fields, count * sizeof actual.fields[0]) != 0) {
-            fprintf(stderr, "httpasm_h2_%s at %s (features %#llx) differs from v1: returned %d (error %u), v1 %d (error %u); %u records:\n",
-                    trailers ? "trailers" : "request", cap_names[t], (unsigned long long)features, actual.ret, actual.request.error,
+            fprintf(stderr, "httpasm_h2_%s with flags %u at %s (features %#llx) differs from v1: returned %d (error %u), v1 %d (error %u); %u records:\n",
+                    trailers ? "trailers" : "request", flags, cap_names[t], (unsigned long long)features, actual.ret, actual.request.error,
                     expected.ret, expected.request.error, count);
             for (uint32_t i = 0; i < count; i++) {
                 dump("  name", list[i].name, list[i].name_length);
@@ -1139,9 +1147,11 @@ static uint8_t h2_flaw(void)
 }
 
 /* h2_path_text: writes a :path of n octets (n >= 1) to p: "/" then target octets, a
- * percent-encoding now and then (valid, with a non-HEXDIG, or cut by the value's end), and, when
- * flawed is nonzero, one octet a target may not hold at a random place past the "/". */
-static void h2_path_text(uint8_t *p, size_t n, int flawed)
+ * percent-encoding now and then (valid, with a non-HEXDIG, or cut by the value's end), when
+ * raw is nonzero up to eight octets that a raw target alone holds (a bare "%" among them, before
+ * whatever stands there), and, when flawed is nonzero, one octet a target may not hold at a random
+ * place past the "/". */
+static void h2_path_text(uint8_t *p, size_t n, int raw, int flawed)
 {
     static const char hex[] = "0123456789abcdefABCDEF";
     p[0] = '/';
@@ -1157,6 +1167,8 @@ static void h2_path_text(uint8_t *p, size_t n, int flawed)
             p[i] = target_octet();
         }
     }
+    for (size_t k = raw && n > 1 ? 1 + (size_t)(rng() % 8) : 0; k > 0; k--)
+        p[1 + rng() % (n - 1)] = (uint8_t)"\"<>\\^`{|}%"[rng() % 10];
     if (flawed && n > 1) {
         static const uint8_t bad[] = { ' ', '"', '<', '>', '\\', '^', '`', '{', '|', '}', '#', 0x00, 0x09, 0x7F, 0x80, 0xFF };
         p[1 + rng() % (n - 1)] = bad[rng() % sizeof bad];
@@ -1207,7 +1219,7 @@ static int h2_tiers(long randoms)
             list[c++] = h2_put((const uint8_t *)":authority", 10, a, 11);
             list[c++] = h2_put((const uint8_t *)":path", 5, (const uint8_t *)"/", 1);
             list[c++] = h2_put(name, n, (const uint8_t *)"v", 1);
-            if (h2_check(list, c, 0) || h2_check(list + 4, 1, 1))
+            if (h2_check(list, c, 0, 0) || h2_check(list + 4, 1, 1, 0))
                 return 1;
             checked += 2;
         }
@@ -1221,7 +1233,7 @@ static int h2_tiers(long randoms)
                 path[i] = target_octet();
             if (at > 0 && at < n) {
                 if (rng() % 3 == 0) {
-                    path[at] = h2_flaw();               /* an octet a target may not hold, or a letter */
+                    path[at] = h2_flaw();               /* an octet a target may not hold, by one rule or by both, or a letter */
                 } else {
                     path[at] = '%';                     /* its HEXDIG inside the value, or cut by its end */
                     if (at + 1 < n)
@@ -1235,9 +1247,9 @@ static int h2_tiers(long randoms)
             list[c++] = h2_put((const uint8_t *)":scheme", 7, s, 5);
             list[c++] = h2_put((const uint8_t *)":authority", 10, a, 11);
             list[c++] = h2_put((const uint8_t *)":path", 5, path, n);
-            if (h2_check(list, c, 0))
+            if (h2_check(list, c, 0, 0) || h2_check(list, c, 0, HTTPASM_H1_RAW_TARGETS))
                 return 1;
-            checked++;
+            checked += 2;
         }
     }
     /* Varied requests and trailer sections. */
@@ -1252,7 +1264,7 @@ static int h2_tiers(long randoms)
             path[0] = '*';
             path_length = 1;
         } else {
-            h2_path_text(path, path_length, rng() % 15 == 0);
+            h2_path_text(path, path_length, rng() % 4 == 0, rng() % 15 == 0);
         }
         used += path_length;
         int pseudo_late = rng() % 30 == 0;              /* a pseudo-field after a regular one */
@@ -1313,14 +1325,14 @@ static int h2_tiers(long randoms)
                     list[victim].name = moved;
             }
         }
-        if (h2_check(list, c, 0))
+        if (h2_check(list, c, 0, rng() % 2 ? HTTPASM_H1_RAW_TARGETS : 0))
             return 1;
         checked++;
         if (k % 4 == 0) {                               /* the regular fields as a trailer section */
             uint32_t first = 0;
             while (first < c && list[first].name_length > 0 && list[first].name[0] == ':')
                 first++;
-            if (h2_check(list + first, c - first, 1))
+            if (h2_check(list + first, c - first, 1, 0))
                 return 1;
             checked++;
         }

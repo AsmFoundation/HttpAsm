@@ -2885,13 +2885,14 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_hpack_init")]
     internal static partial int HpackInit(byte* memory, nuint size, uint limit, uint flags);
 
-    /// <summary>int httpasm_h2_request(fields, count, request): HTTP/2's rules for a decoded request head.</summary>
+    /// <summary>int httpasm_h2_request(fields, count, request, flags): HTTP/2's rules for a decoded request head.</summary>
     /// <param name="fields">The decoded fields, pseudo-fields first; ids are set by the call.</param>
     /// <param name="count">How many.</param>
     /// <param name="request">Filled: method, target, authority, scheme, flags, regular fields.</param>
+    /// <param name="flags">HTTPASM_H1_RAW_TARGETS, or 0.</param>
     /// <returns>0, or -HTTPASM_ERROR_* (malformed: a stream error PROTOCOL_ERROR).</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_h2_request")]
-    internal static partial int H2Request(HttpField* fields, uint count, HttpRequest* request);
+    internal static partial int H2Request(HttpField* fields, uint count, HttpRequest* request, uint flags);
 
     /// <summary>int httpasm_h2_trailers(fields, count): HTTP/2's rules for a request's trailer section (M4 step 7b's
     /// tests hold HTTP/3's copy to it).</summary>

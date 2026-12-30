@@ -8,13 +8,14 @@ namespace HttpAsm.Tests;
 /// </summary>
 internal static unsafe partial class Native
 {
-    /// <summary>int httpasm_h3_request(fields, count, request): HTTP/3's rules for a decoded request head.</summary>
+    /// <summary>int httpasm_h3_request(fields, count, request, flags): HTTP/3's rules for a decoded request head.</summary>
     /// <param name="fields">The decoded fields, pseudo-fields first; ids are set by the call.</param>
     /// <param name="count">How many.</param>
     /// <param name="request">Filled: method, target, authority, scheme, version 30, flags, regular fields.</param>
+    /// <param name="flags">HTTPASM_H1_RAW_TARGETS, or 0.</param>
     /// <returns>0, or -HTTPASM_ERROR_* (httpasm_h2_request's codes; malformed: H3_MESSAGE_ERROR).</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_h3_request")]
-    internal static partial int H3Request(HttpField* fields, uint count, HttpRequest* request);
+    internal static partial int H3Request(HttpField* fields, uint count, HttpRequest* request, uint flags);
 
     /// <summary>(M4 step 9) int httpasm_h2_response(fields, count, head): HTTP/2's rules for a decoded response head
     /// (semantics/response.inc, version 20).</summary>

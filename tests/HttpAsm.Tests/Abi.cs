@@ -106,7 +106,7 @@ internal struct H1Limits
     /// <summary>Field lines.</summary>
     public uint MaxFields;
 
-    /// <summary>A trailer section's: <see cref="Abi.JoinFolds"/>, or 0.</summary>
+    /// <summary>A trailer section's: <see cref="Abi.JoinFolds"/>; a request's and a server's: <see cref="Abi.RawTargets"/>; or 0.</summary>
     public uint Flags;
 }
 
@@ -1127,6 +1127,9 @@ internal static class Abi
     /// <summary>HTTPASM_H1_JOIN_FOLDS: a trailer section is an answer's, whose folded lines are joined.</summary>
     public const uint JoinFolds = 1;
 
+    /// <summary>HTTPASM_H1_RAW_TARGETS: a request's target may hold what no URI may and browsers send.</summary>
+    public const uint RawTargets = 2;
+
     /// <summary>HTTPASM_CHUNKED_ERROR.</summary>
     public const uint ChunkedError = 7;
 
@@ -1203,6 +1206,9 @@ internal static class Abi
 
     /// <summary>HTTPASM_REQUEST_ABSOLUTE (M5's client, C5): the request writer names the target whole, for an HTTP proxy.</summary>
     public const uint RequestAbsolute = 0x0800;
+
+    /// <summary>HTTPASM_REQUEST_RAW_TARGET: the target holds what no URI may: a parser says so, and a writer sends such a target for this alone.</summary>
+    public const uint RequestRawTarget = 0x1000;
 
     /// <summary>The HTTPASM_METHOD_* ids, by method.</summary>
     public static readonly IReadOnlyDictionary<string, int> Methods = new Dictionary<string, int>

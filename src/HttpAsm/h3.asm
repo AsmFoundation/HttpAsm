@@ -1170,6 +1170,9 @@ h3_section_done:
     mov     rdi, [rsp + SD_OUTPUT + httpasm_hpack_output.fields]
     mov     esi, [rsp + SD_OUTPUT + httpasm_hpack_output.count]
     lea     rdx, [r14 + h3stream.request]
+    mov     rax, [r13 + qconn.worker]
+    mov     rax, [rax + worker.server]
+    mov     ecx, [rax + server.limits + httpasm_h1_limits.flags]
     call    httpasm_h3_request
     cmp     eax, -HTTPASM_ERROR_EXPECT
     je      .expectation_failed
@@ -2344,10 +2347,15 @@ h3_push_stream:
     jz      .no_stream
     mov     r14, rax
     ; The rules: the copied records held to a client's request's (httpasm_h3_request writes the view into the stream:
-    ; method, target, authority and scheme pointing into the block, the regular fields after the pseudo-fields).
+    ; method, target, authority and scheme pointing into the block, the regular fields after the pseudo-fields), a
+    ; target's octets by this server's own word on them.
     mov     rdi, r12
     mov     esi, r13d
     lea     rdx, [r14 + h3stream.request]
+    mov     rax, [rbx + exchange.conn]      ; (a qconn's)
+    mov     rax, [rax + qconn.worker]
+    mov     rax, [rax + worker.server]
+    mov     ecx, [rax + server.limits + httpasm_h1_limits.flags]
     call    httpasm_h3_request
     test    eax, eax
     jnz     .not_a_request

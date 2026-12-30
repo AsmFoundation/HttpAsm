@@ -1,0 +1,3 @@
+GET /search?tags=a|b&q=x^2&path=C:\temp&off=100% HTTP/1.1
+Host: example.com
+

@@ -30,7 +30,7 @@ httpasm_server_destroy(server);
 | `max_body` | 1 MiB | a request body past it is answered 413 |
 | `idle_timeout_ms` | 60,000 | an HTTP/1.1 or HTTP/2 connection idle, or a head not complete, this long is closed (HTTP/3: `params.max_idle_timeout`, see [HTTP/3](http3.md)) |
 | `min_data_rate` | 240 octets a second | an HTTP/1.1 or HTTP/2 transfer slower than this is closed at its window's end |
-| `limits` | 65,536-octet heads, 8,192-octet targets, 128 fields | HTTP's head limits (431, 414) |
+| `limits` | 65,536-octet heads, 8,192-octet targets, 128 fields | HTTP's head limits (431, 414); and by `limits.flags` whether a target may hold what no URI may ([below](#targets-that-are-no-uris)) |
 | `refusal_status`, `refusal_retry_after` | 503, none | a full ring's answer over HTTP/1.1 |
 | `tls` | cleartext | HTTPS (see [HTTPS](https.md)) |
 | `quic`, `quic_connections`, `quic_retry_above` | no QUIC | HTTP/3 (see [HTTP/3](http3.md)) |
@@ -71,6 +71,27 @@ tunnels; answer CONNECT with 501 or 405.
 **An answer to HEAD** sends no body, so `body` may be NULL, but its `length` is sent: give the one that GET's answer would have, or
 `HTTPASM_LENGTH_UNKNOWN`, and nothing is said of it. **Footgun:** 0 is a length too, and tells a client that asks for a file's size that the file is
 empty. A 204 and a 304 send neither body nor length.
+
+## Targets that are no URIs
+
+A script writes `fetch("/search?tags=a|b")`, and the browser sends it so, though no URI may hold a `|`. Browsers
+leave `|`, `{`, `}`, `^`, `` ` ``, `\` and a `%` without its two digits in a query, and some of them in a path. The
+server answers such a request with 400, as RFC 9112 3.2 advises (over HTTP/3 it resets the stream), unless it is told
+to take them (not in 0.1.0-prerelease1, which refuses them always):
+
+```c
+options.limits.flags = HTTPASM_H1_RAW_TARGETS;
+```
+
+Then a target may hold every visible ASCII character but `#`, over HTTP/1.1, HTTP/2 and HTTP/3. The handler gets it as
+it came, and the request says that it has one: `HTTPASM_REQUEST_RAW_TARGET` in its flags. Control characters,
+spaces, `#`, octets beyond ASCII and any of these characters in a host are refused all the same.
+
+**Footgun:** such a target is no URI. Escape it before it becomes a part of one, or of a page: `<` and `"` are among
+the characters. And `\` is no `/` here, but may be one to whatever opens a file by that path.
+
+**Passing one on:** `httpasm_proxy_handler` sends it to the upstream as it came. A request that you send or post
+yourself needs `HTTPASM_REQUEST_RAW_TARGET` in its own flags; without, it is refused, and nothing is sent.
 
 ## Rings
 

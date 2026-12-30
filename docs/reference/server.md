@@ -99,7 +99,8 @@ typedef struct httpasm_server_options {
                                    and the kernel spreads its new connections over the two: a
                                    program started twice by mistake hears of nothing */
     uint16_t flags;             /* HTTPASM_SERVER_* */
-    httpasm_h1_limits limits;   /* the heads' limits */
+    httpasm_h1_limits limits;   /* the heads' limits; and by their flags, for every version, whether a target may hold
+                                   what no URI may (HTTPASM_H1_RAW_TARGETS). Any other flag there: -EINVAL */
     uint32_t min_data_rate;     /* octets a second a transfer must keep to outlive the idle
                                    timeout; default 240 (ASP.NET Core Kestrel's); HTTP/1.1's and
                                    HTTP/2's (see Timeouts, below) */

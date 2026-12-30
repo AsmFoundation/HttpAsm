@@ -112,6 +112,11 @@ typedef struct httpasm_request {
  * "http://" and the authority, "*" as the authority alone (3.2.4); one in absolute-form already stays as it is.
  * The authority must name a host. */
 #define HTTPASM_REQUEST_ABSOLUTE        0x0800
+/* (2026-12-30) The target holds characters that no URI may, as its client sent them: set by a parser, or a server, that
+ * was told to take them (HTTPASM_H1_RAW_TARGETS). In a request that is written, sent or posted it lets such a target
+ * through as it is, where a writer refuses it otherwise (-HTTPASM_ERROR_TARGET): for whoever passes on what a client
+ * sent, as httpasm_proxy_handler does by itself. */
+#define HTTPASM_REQUEST_RAW_TARGET      0x1000
 
 /* Methods of RFC 9110 section 9.3, and PATCH (RFC 5789). Methods are case-sensitive. */
 #define HTTPASM_METHOD_GET      1
@@ -416,14 +421,25 @@ typedef struct httpasm_h1_limits {
     uint32_t max_head;          /* the head's octets; default 65536 (431 beyond) */
     uint32_t max_target;        /* the request-target's octets; default 8192 (414 beyond) */
     uint32_t max_fields;        /* field lines; the fields array holds this many; default 128 */
-    uint32_t flags;             /* httpasm_h1_parse_trailers': HTTPASM_H1_JOIN_FOLDS, or 0 (M5's client, C5: was
-                                   reserved); nothing else reads it */
+    uint32_t flags;             /* HTTPASM_H1_RAW_TARGETS for a request (httpasm_h1_parse_request, a server's options),
+                                   HTTPASM_H1_JOIN_FOLDS for a trailer section (httpasm_h1_parse_trailers), or 0. Each
+                                   reads its own alone; httpasm_server_create refuses any but the first (-EINVAL) */
 } httpasm_h1_limits;
 
 #define HTTPASM_H1_JOIN_FOLDS   1   /* the trailer section is an answer's: a field over several lines is joined
                                        in buf, two spaces for each line's end, as RFC 9112 5.2 has a client do.
                                        Without it one is refused, as it has to be from a client: servers and the
                                        proxies before them have read such lines differently */
+#define HTTPASM_H1_RAW_TARGETS  2   /* (2026-12-30) a request's target may hold what no URI may and browsers send all
+                                       the same, as it is: every visible ASCII character but '#' (so " < > \ ^ ` { | }
+                                       too), and a '%' that begins no escape. Browsers leave most of them in a query as a
+                                       script wrote them: fetch("/search?tags=a|b"). In a server's options it goes for
+                                       HTTP/2 and HTTP/3 as well. The request then says so (HTTPASM_REQUEST_RAW_TARGET).
+                                       Without it such a request gets 400, as RFC 9112 3.2 advises (HTTP/3: its stream
+                                       reset); control characters, spaces, '#' and octets beyond ASCII get it in any
+                                       case, and so does any of them in an authority, or in a URI of a scheme other than
+                                       http and https. Footgun: such a target is no URI. Escape it before it becomes a
+                                       part of one, or of a page, and expect readers of paths that take '\' for '/' */
 
 /* Where httpasm_hpack_decode puts a header block's fields (48 octets). Names and values from
  * HPACK's static table point at the library's constant text; all others are copied into space,
@@ -6793,7 +6809,8 @@ int httpasm_digest_covers(const httpasm_digest *digest, const uint8_t *origin, s
  * limits may be NULL (every default); fields must hold limits->max_fields records (default 128).
  * Lines must end in CRLF (a bare LF is refused). A Transfer-Encoding with Content-Length, in an
  * HTTP/1.0 message, or whose final coding is not chunked is refused. Codings other than chunked
- * answer 501 for now. */
+ * answer 501 for now. A target holds a URI's characters, unless limits->flags says
+ * HTTPASM_H1_RAW_TARGETS. */
 int64_t httpasm_h1_parse_request(const uint8_t *buf, size_t len, size_t *scan_from,
                                  const httpasm_h1_limits *limits, httpasm_request *request,
                                  httpasm_field *fields);
@@ -7218,9 +7235,12 @@ size_t httpasm_h3_write_settings(uint8_t *out, size_t cap, const httpasm_h3_sett
  * :path with HTTP/1.1's target octets, :authority without userinfo and matching any Host) and
  * fills request: method, target (:path; :authority for CONNECT), authority (else Host), scheme,
  * version 20, flags, content_length, and fields/field_count (the regular fields, after the
- * pseudo-fields in the same array). 0, or -HTTPASM_ERROR_* with request->error set: malformed
- * (a stream error PROTOCOL_ERROR), except -HTTPASM_ERROR_EXPECT (answer 417). */
-int httpasm_h2_request(httpasm_field *fields, uint32_t count, httpasm_request *request);
+ * pseudo-fields in the same array). flags (2026-12-30): HTTPASM_H1_RAW_TARGETS takes a :path that
+ * holds what no URI may, as HTTP/1.1's parser does with it; else 0. Returns 0, or -HTTPASM_ERROR_*
+ * with request->error set: malformed (a stream error PROTOCOL_ERROR), except -HTTPASM_ERROR_EXPECT
+ * (answer 417). */
+int httpasm_h2_request(httpasm_field *fields, uint32_t count, httpasm_request *request,
+                       uint32_t flags);
 
 /* Checks a trailer section, a request's or a response's: no pseudo-field, valid names and values, and (M5's client, C5) no
  * connection-specific field, TE only "trailers", as in the head (RFC 9113 8.2.2: "any message containing" one). Flags each
@@ -7232,9 +7252,11 @@ int httpasm_h2_trailers(httpasm_field *fields, uint32_t count);
  * so neither version takes a request the other refuses for a rule they share - with version 30
  * and RFC 9114 4.3.1's two of its own: a request whose :scheme is "http" or "https" (any case)
  * names its authority, by :authority or Host (else -HTTPASM_ERROR_H2_MISSING), and a Host present
- * is not empty (else -HTTPASM_ERROR_HOST_INVALID). The same codes as httpasm_h2_request; each but
- * -HTTPASM_ERROR_EXPECT makes the request malformed: H3_MESSAGE_ERROR on its stream (4.1.2). */
-int httpasm_h3_request(httpasm_field *fields, uint32_t count, httpasm_request *request);
+ * is not empty (else -HTTPASM_ERROR_HOST_INVALID). The same flags and codes as httpasm_h2_request's;
+ * each code but -HTTPASM_ERROR_EXPECT makes the request malformed: H3_MESSAGE_ERROR on its stream
+ * (4.1.2). */
+int httpasm_h3_request(httpasm_field *fields, uint32_t count, httpasm_request *request,
+                       uint32_t flags);
 
 /* HTTP/3's trailer section (RFC 9114 4.2, 4.3), as httpasm_h2_trailers checks it. */
 int httpasm_h3_trailers(httpasm_field *fields, uint32_t count);
@@ -8752,7 +8774,8 @@ typedef struct httpasm_server_options {
                                    and the kernel spreads its new connections over the two: a
                                    program started twice by mistake hears of nothing */
     uint16_t flags;             /* HTTPASM_SERVER_* */
-    httpasm_h1_limits limits;   /* the heads' limits */
+    httpasm_h1_limits limits;   /* the heads' limits; and by their flags, for every version, whether a target may hold
+                                   what no URI may (HTTPASM_H1_RAW_TARGETS). Any other flag there: -EINVAL */
     uint32_t min_data_rate;     /* octets a second a transfer must keep to outlive the idle
                                    timeout; default 240 (ASP.NET Core Kestrel's); HTTP/1.1's and
                                    HTTP/2's (see Timeouts, below) */

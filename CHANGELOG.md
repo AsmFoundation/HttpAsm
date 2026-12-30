@@ -10,6 +10,25 @@ is recorded in docs/DESIGN.md, its decision log first.
 
 ## [Unreleased]
 
+### Fixed: an ASP.NET Core application gets the requests that browsers send with characters no URI may hold (2026-12-30)
+
+`fetch("/search?tags=a|b")` got 400, and the application never heard of it. Browsers leave `|`, `{`, `}`, `^`, `` ` ``, `\` and a bare `%` in a query as a script wrote them, and a bare `%` in a path, Firefox a `|` there too. Kestrel answers such requests, and this server does now, over HTTP/1.1 and HTTP/2: path, query and raw target read as on
+Kestrel. Control characters, spaces, `#` and octets beyond ASCII get 400 as before.
+
+### Added: `HTTPASM_H1_RAW_TARGETS`, for a server that is to take what browsers send (2026-12-30)
+
+With `options.limits.flags = HTTPASM_H1_RAW_TARGETS` a server gives its handler a target with any visible ASCII character but `#`, and with a `%` that begins no escape, as it came, over every version; `httpasm_h1_parse_request` takes the same flag in its limits. Without it such a request gets 400, as before and as RFC 9112 3.2 advises. The request says that it
+has such a target (`HTTPASM_REQUEST_RAW_TARGET`). An authority holds none of these characters in any case, nor does a URI of a scheme other than http and https.
+
+Whoever passes a request on: the proxy module sends the target on as it came. A request that a program writes, sends or posts itself needs `HTTPASM_REQUEST_RAW_TARGET` in its own flags, or it is refused, as before (`-HTTPASM_ERROR_TARGET`).
+
+**What a program has to change:**
+
+| | Before | Now |
+|---|---|---|
+| `httpasm_h2_request`, `httpasm_h3_request` | `(fields, count, request)` | `(fields, count, request, flags)`: `HTTPASM_H1_RAW_TARGETS`, or 0 |
+| `limits.flags` in a server's options | read by nobody | `HTTPASM_H1_RAW_TARGETS`, or 0; anything else is `-EINVAL` |
+
 ### Changed: an HTTP/3 server asks new clients to prove their address by itself, once a worker is half full (2026-12-30)
 
 A client's first QUIC packet needs no secret, so whoever sent 1,024 of them from invented addresses, 1.2 MB, held every place of a worker until `max_idle_timeout`, and the server refused everybody else. With a `token_key` in its configuration it answers with a Retry now once the handshakes in progress hold half of the places that its established

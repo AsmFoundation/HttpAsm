@@ -18,9 +18,12 @@ HTTP/2 (RFC 9113): the request view of a decoded header list. The server speaks 
  * :path with HTTP/1.1's target octets, :authority without userinfo and matching any Host) and
  * fills request: method, target (:path; :authority for CONNECT), authority (else Host), scheme,
  * version 20, flags, content_length, and fields/field_count (the regular fields, after the
- * pseudo-fields in the same array). 0, or -HTTPASM_ERROR_* with request->error set: malformed
- * (a stream error PROTOCOL_ERROR), except -HTTPASM_ERROR_EXPECT (answer 417). */
-int httpasm_h2_request(httpasm_field *fields, uint32_t count, httpasm_request *request);
+ * pseudo-fields in the same array). flags (2026-12-30): HTTPASM_H1_RAW_TARGETS takes a :path that
+ * holds what no URI may, as HTTP/1.1's parser does with it; else 0. Returns 0, or -HTTPASM_ERROR_*
+ * with request->error set: malformed (a stream error PROTOCOL_ERROR), except -HTTPASM_ERROR_EXPECT
+ * (answer 417). */
+int httpasm_h2_request(httpasm_field *fields, uint32_t count, httpasm_request *request,
+                       uint32_t flags);
 ```
 
 <a id="httpasm_h2_trailers"></a>
@@ -44,9 +47,11 @@ int httpasm_h2_trailers(httpasm_field *fields, uint32_t count);
  * so neither version takes a request the other refuses for a rule they share - with version 30
  * and RFC 9114 4.3.1's two of its own: a request whose :scheme is "http" or "https" (any case)
  * names its authority, by :authority or Host (else -HTTPASM_ERROR_H2_MISSING), and a Host present
- * is not empty (else -HTTPASM_ERROR_HOST_INVALID). The same codes as httpasm_h2_request; each but
- * -HTTPASM_ERROR_EXPECT makes the request malformed: H3_MESSAGE_ERROR on its stream (4.1.2). */
-int httpasm_h3_request(httpasm_field *fields, uint32_t count, httpasm_request *request);
+ * is not empty (else -HTTPASM_ERROR_HOST_INVALID). The same flags and codes as httpasm_h2_request's;
+ * each code but -HTTPASM_ERROR_EXPECT makes the request malformed: H3_MESSAGE_ERROR on its stream
+ * (4.1.2). */
+int httpasm_h3_request(httpasm_field *fields, uint32_t count, httpasm_request *request,
+                       uint32_t flags);
 ```
 
 <a id="httpasm_h3_trailers"></a>

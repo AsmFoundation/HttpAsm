@@ -451,9 +451,9 @@ extern httpasm_qpack_encoder_feed   ; int64_t (encoder, in, length): octets take
 extern httpasm_qpack_encoder_drain  ; size_t (encoder, out, cap): whole instructions
 extern httpasm_qpack_encoder_table  ; uint32_t (encoder, *capacity, *inserted, *first, *known)
 extern httpasm_qpack_encoder_entry  ; int (encoder, uint64_t index, field)
-extern httpasm_h2_request           ; int (fields, count, request)
+extern httpasm_h2_request           ; int (fields, count, request, flags): flags HTTPASM_H1_RAW_TARGETS, or 0
 extern httpasm_h2_trailers          ; int (fields, count)
-extern httpasm_h3_request           ; int (fields, count, request): HTTP/2's rules, version 30, and RFC 9114 4.3.1's
+extern httpasm_h3_request           ; int (fields, count, request, flags): HTTP/2's rules, version 30, and RFC 9114 4.3.1's
 extern httpasm_h3_trailers          ; int (fields, count)
 extern httpasm_h2_response          ; int (fields, count, head): a response's rules, version 20 (M4 step 9)
 extern httpasm_h3_response          ; int (fields, count, head): the same rules, version 30 (M4 step 9)

@@ -777,7 +777,7 @@ static int64_t h_check_request(struct hostile *s, unsigned k, struct expected *a
         return -1;                                         /* its head never came whole (cut off): nothing to judge */
     httpasm_request view;
     memset(&view, 0, sizeof view);
-    H_CHECK(s, k, httpasm_h3_request(fields, (uint32_t)count, &view) == 0,
+    H_CHECK(s, k, httpasm_h3_request(fields, (uint32_t)count, &view, 0) == 0,
                "request stream %u: the client sent a request HTTP/3's rules refuse (%u)", k, (unsigned)view.error);
     /* Which of the harness's: its :path (fields keep the pseudo-fields first: read them from the list itself). */
     int which = -1;

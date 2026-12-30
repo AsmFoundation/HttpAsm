@@ -412,7 +412,10 @@ public sealed class AspNetCoreSideBySideTests
 
     /// <summary>Targets, some of them often: what one request leaves over of its own is used by the next that has the same.</summary>
     private static readonly string[] s_targets =
-        ["/", "/", "/", "/plain", "/plain", "/plain/path", "/a%20b", "/a%2Fb", "/x/./y/../z", "/caf%C3%A9", "/caf%E9/%C3%A9", "/plain?x=1", "/?q=%20&r", "/?token=secret", "/" + new string('l', 400)];
+        [
+            "/", "/", "/", "/plain", "/plain", "/plain/path", "/a%20b", "/a%2Fb", "/x/./y/../z", "/caf%C3%A9", "/caf%E9/%C3%A9", "/plain?x=1", "/?q=%20&r", "/?token=secret", "/" + new string('l', 400),
+            "/a|b/100%?tags=c|d", "/?q=x^2&p=C:\\temp",       // (what browsers send, though no URI may hold it)
+        ];
 
     /// <summary>The names of the fields that the app sets.</summary>
     private static readonly string[] s_answers = ["X-One", "x-one", "X-Two", "Cache-Control", "ETag", "Vary", "X-Three"];

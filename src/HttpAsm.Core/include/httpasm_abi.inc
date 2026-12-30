@@ -72,6 +72,8 @@ HTTPASM_REQUEST_PUSHED          equ 0x0200  ; (M4 step 8) a request the server p
                                             ; httpasm_exchange_push) - its exchange answers a PUSH_PROMISE
 HTTPASM_REQUEST_PIN             equ 0x0400  ; (M5's client, C5) an upstream's request: a session challenge that answers it, or the
                                             ; server's last word, pins its connection to the caller
+HTTPASM_REQUEST_RAW_TARGET      equ 0x1000  ; the target holds octets that no URI may: out of a parser that was told to take them (HTTPASM_H1_RAW_TARGETS); into a writer,
+                                            ; which refuses such a target without it
 HTTPASM_REQUEST_ABSOLUTE        equ 0x0800  ; (M5's client, C5) httpasm_h1_write_request: the target as an http URI, for an HTTP
                                             ; proxy (RFC 9112 3.2.2)
 
@@ -281,10 +283,12 @@ struc httpasm_h1_limits
     .max_head:      resd 1      ; octets of the whole head; default 65536 (431 beyond)
     .max_target:    resd 1      ; octets of the request-target; default 8192 (414 beyond)
     .max_fields:    resd 1      ; field lines; the fields array must hold this many; default 128
-    .flags:         resd 1      ; httpasm_h1_parse_trailers': HTTPASM_H1_JOIN_FOLDS, or 0 (M5's client, C5); nothing else reads it
+    .flags:         resd 1      ; HTTPASM_H1_*, or 0: each says who reads it
 endstruc
 
-HTTPASM_H1_JOIN_FOLDS           equ 1       ; .flags: a trailer section is an answer's: its folded lines are joined (httpasm.h says why)
+HTTPASM_H1_JOIN_FOLDS           equ 1       ; .flags, httpasm_h1_parse_trailers': a trailer section is an answer's: its folded lines are joined (httpasm.h says why)
+HTTPASM_H1_RAW_TARGETS          equ 2       ; .flags, a request's and a server's: a target may hold every visible ASCII octet but "#" as it is, and a "%" that begins no
+                                            ; escape (semantics/target.inc); for HTTP/2 and HTTP/3 too, whose request views take it by itself
 
 HA_H1_DEFAULT_MAX_HEAD          equ 65536
 HA_H1_DEFAULT_MAX_TARGET        equ 8192

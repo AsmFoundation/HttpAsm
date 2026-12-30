@@ -266,7 +266,7 @@ public sealed unsafe class AuthorityTests
     {
         using var native = new NativeFields(fields);
         HttpRequest request = default;
-        return Native.H2Request(native.Pointer, native.Count, &request) == 0;
+        return Native.H2Request(native.Pointer, native.Count, &request, 0) == 0;
     }
 
     /// <summary>Whether httpasm_h3_request takes a decoded request head (M4 step 7b).</summary>
@@ -276,6 +276,6 @@ public sealed unsafe class AuthorityTests
     {
         using var native = new NativeFields(fields);
         HttpRequest request = default;
-        return Native.H3Request(native.Pointer, native.Count, &request) == 0;
+        return Native.H3Request(native.Pointer, native.Count, &request, 0) == 0;
     }
 }

@@ -15,7 +15,9 @@ namespace HttpAsm.AspNetCore.Kestrel.Internal;
 /// 3986 5.2.4) behind the decoding, or "%2e%2e" would lead up where nobody looks for it.</para>
 /// <para>(Until 2026-12-28 one escape that is no UTF-8 had the whole path read as Latin-1, "caf%C3%A9" beside it too, and "%00" reached the app
 /// as a zero.)</para>
-/// <para>The target's octets are a URI's, and each '%' has its two digits: any other target the library answered with 400.</para>
+/// <para>The target's octets are visible ASCII but '#': any other target the library answered with 400. Among them may be characters that no URI holds,
+/// for browsers send them, and a '%' that begins no escape: both stay what they are, as on Kestrel, and so does '\', which is no separator here. (Until
+/// 2026-12-30 a target with one of them was answered with 400.)</para>
 /// </remarks>
 internal static class RequestTarget
 {

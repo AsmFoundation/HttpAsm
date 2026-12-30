@@ -662,7 +662,8 @@ httpasm_h1_write_response:
 ;   but only to a request with content (chunked, or a Content-Length above 0): without content
 ;   the flag is ignored (RFC9110-10.1.1-11.1). (M5's client, C5) HTTPASM_REQUEST_ABSOLUTE writes a
 ;   target in origin-form or "*" as an http URI, the authority in it, which must then name a host;
-;   a target in any other form stays as it is (an absolute one, CONNECT's).
+;   a target in any other form stays as it is (an absolute one, CONNECT's). HTTPASM_REQUEST_RAW_TARGET lets a
+;   target through that holds what no URI may (semantics/target.inc), as it is.
 ;   Always HTTP/1.1. Returns the head's length, 0 if cap is too small, or -HTTPASM_ERROR_METHOD
 ;   / _TARGET / _TARGET_FORM (a form the method does not take, as the parser refuses it) /
 ;   _AUTHORITY / _FIELD_NAME / _FIELD_VALUE / _FRAMING_FIELD / _CONTENT_LENGTH (a length past
@@ -692,29 +693,31 @@ httpasm_h1_write_request:
     HA_TOKEN_SCAN rdi, rsi, rax, rcx, rdx
     cmp     rax, rsi
     jne     .bad_method
-    ; The target: URI octets, whole percent-encodings, not empty.
+    ; The target: URI octets, whole percent-encodings, not empty; or what a parser took that was told to take more, where the
+    ; caller says that it knows (HTTPASM_REQUEST_RAW_TARGET).
     mov     rdi, [r14 + httpasm_request.target]
     mov     esi, [r14 + httpasm_request.target_length]
     test    esi, esi
     jz      .bad_target
     lea     r8, [rel ha_char_class]
     lea     r9, [rel ha_hex_value]
+    xor     r15d, r15d                      ; 1 once the target holds what no URI may
     xor     ecx, ecx
 .target_octet:
     movzx   eax, byte [rdi + rcx]
     test    byte [r8 + rax], HA_CC_TARGET
-    jz      .bad_target
+    jz      .target_refused
     cmp     al, '%'
     jne     .target_next
     lea     edx, [ecx + 2]
     cmp     edx, esi
-    jae     .bad_target                     ; the escape runs past the end
+    jae     .target_raw                     ; the escape runs past the end
     movzx   eax, byte [rdi + rcx + 1]
     cmp     byte [r9 + rax], 0xFF
-    je      .bad_target
+    je      .target_raw
     movzx   eax, byte [rdi + rcx + 2]
     cmp     byte [r9 + rax], 0xFF
-    je      .bad_target
+    je      .target_raw
     add     ecx, 2
 .target_next:
     inc     ecx
@@ -768,16 +771,16 @@ httpasm_h1_write_request:
     cmp     edx, 4
     je      .form_http
     cmp     edx, 5
-    jne     .form_ok
+    jne     .form_other
     movzx   eax, byte [rsi + 4]
     or      eax, 0x20
     cmp     eax, 's'
-    jne     .form_ok
+    jne     .form_other
 .form_http:
     mov     eax, [rsi]
     or      eax, 0x20202020
     cmp     eax, 'http'
-    jne     .form_ok
+    jne     .form_other
     ; "//" authority: present, not empty, not starting with ":", no "@", Host's grammar.
     lea     eax, [edx + 3]
     cmp     eax, ecx
@@ -989,6 +992,16 @@ httpasm_h1_write_request:
 .bad_method:
     mov     eax, HTTPASM_ERROR_METHOD
     jmp     .refused
+.target_refused:                            ; what no URI may hold
+    HA_RAW_TARGET_OCTET eax, .bad_target
+.target_raw:                                ; (or a "%" that begins no escape)
+    mov     r15d, 1
+    test    dword [r14 + httpasm_request.flags], HTTPASM_REQUEST_RAW_TARGET
+    jnz     .target_next
+    jmp     .bad_target
+.form_other:                                ; a URI of another scheme: nothing raw in it, as the parser has it (h1/request.asm's .other_scheme)
+    test    r15d, r15d
+    jz      .form_ok
 .bad_target:
     mov     eax, HTTPASM_ERROR_TARGET
     jmp     .refused

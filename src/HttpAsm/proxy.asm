@@ -666,7 +666,9 @@ httpasm_proxy_handler:
     shr     rcx, 5
     mov     [rsp + PH_REQUEST + httpasm_request.field_count], ecx
     mov     byte [rsp + PH_REQUEST + httpasm_request.version], 11
-    mov     eax, [rsp + PH_CLOSE]
+    mov     eax, [r13 + httpasm_request.flags]
+    and     eax, HTTPASM_REQUEST_RAW_TARGET ; a target that this server was told to take goes on as it came: what it means is the upstream's to say
+    or      eax, [rsp + PH_CLOSE]
     mov     [rsp + PH_REQUEST + httpasm_request.flags], eax
 
     ; Sent: from here the exchange is the worker's, answered in proxy_done.

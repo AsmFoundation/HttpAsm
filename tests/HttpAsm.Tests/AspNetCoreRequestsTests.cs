@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Extensions;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection;
@@ -23,6 +24,7 @@ namespace HttpAsm.Tests;
 /// <para>Until 2026-12-28 a header's value was read as Latin-1, so that a name with an accent came out as two other letters for each such one; one escape that is
 /// no UTF-8 had the whole path read so; and "%00" reached the app as a zero. The file that decodes paths had said since the server exists that a
 /// test beside Kestrel would hold it to Kestrel's rules, and there was none.</para>
+/// <para>Until 2026-12-30 a target with a character that no URI may hold got 400, though browsers send some of them (fetch("/search?tags=a|b")) and Kestrel answers.</para>
 /// <para>What can run on Kestrel does, with the same expectations. Run alone, as <see cref="AspNetCoreServerTests"/> is, and for its reason.</para>
 /// </remarks>
 [Collection(nameof(SerialCollection))]
@@ -155,7 +157,45 @@ public sealed class AspNetCoreRequestsTests
     }
 
     /// <summary>
-    /// A path reads as on Kestrel, whatever escapes, dots and slashes it is made of, and so do the query and the raw target beside it. A target that names the
+    /// What browsers send though no URI may hold it, an app finds here as on Kestrel, on every model, over HTTP/1.1 and HTTP/2: the path, the query and what it holds by name, the target as it came, and the URLs that the
+    /// framework makes of them. A '#' gets 400 on both: what stands behind one goes to no server.
+    /// </summary>
+    /// <param name="model">The model.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Models))]
+    public async Task WhatBrowsersSendReadsAsOnKestrel(string model)
+    {
+        Platform.RequireLinuxX64();
+        static string Told(HttpContext context)
+        {
+            var request = context.Request;
+            return string.Join('\n', request.Path.Value, request.QueryString.Value, context.Features.Get<IHttpRequestFeature>()!.RawTarget,
+                string.Join('&', request.Query.Select(pair => $"{pair.Key}={pair.Value}")), request.GetDisplayUrl(), request.GetEncodedUrl());
+        }
+        string[] targets =
+        [
+            "/search?tags=a|b", "/list?filter={%22size%22:%22L%22}", "/calc?q=x^2", "/open?path=C:\\temp", "/sale?discount=100%", "/a|b/50%/c", "/quoted?q=\"a\"&r=<b>&s=`c`", "/%", "/%%", "/%%41", "/100%/..%2f/x",
+            "/a%4/%zz/%41%", "/a\\..\\b", "/a\\../b", "/..\\a", "/{id}/../^", "/%7Ba|b%7D", "/caf%C3%A9|%C3%", "/|%C3%A9|", "/%5c|\\", "/a|b?", "/?|", "/a?b=%zz&c=%41|", "/a%2|%2F", "/<script>?<script>",
+        ];
+        await using Host kestrel = await StartAsync("kestrel", Told), ours = await StartAsync(model, Told);
+        using RawConnection one = new(kestrel.Port), other = new(ours.Port);
+        using H2Connection oneOfHttp2 = new(kestrel.PortOfHttp2), otherOfHttp2 = new(ours.PortOfHttp2);
+        int stream = 1;
+        foreach (string target in targets)
+        {
+            (int Status, string Text) expected = Ask(one, target, []), expectedOfHttp2 = Ask(oneOfHttp2, stream, target, []);
+            Assert.Equal((target, 200, 200), (target, expected.Status, expectedOfHttp2.Status));
+            // (The connections' ports differ, and with them the HTTP/2 client's authority, which the two URLs name.)
+            Assert.Equal(expected, Ask(other, target, []));
+            Assert.Equal((expectedOfHttp2.Status, expectedOfHttp2.Text), Ask(otherOfHttp2, stream, target, []));
+            stream += 2;
+        }
+        Assert.Equal((400, 400), (Ask(one, "/a#b", []).Status, Ask(other, "/a#b", []).Status));
+    }
+
+    /// <summary>
+    /// A path reads as on Kestrel, whatever escapes, dots and slashes it is made of, and what no URI may hold among them, and so do the query and the raw target beside it. A target that names the
     /// server as well ("http://localhost/...") reads as the same one without.
     /// </summary>
     /// <returns>The test.</returns>
@@ -163,18 +203,20 @@ public sealed class AspNetCoreRequestsTests
     public async Task APathReadsAsOnKestrel()
     {
         Platform.RequireLinuxX64();
+        const char Between = '\u0001';          // (which no target of these holds, written or escaped)
         static string Told(HttpContext context) =>
-            $"{context.Request.PathBase.Value}|{context.Request.Path.Value}|{context.Request.QueryString.Value}|{context.Features.Get<IHttpRequestFeature>()!.RawTarget}";
+            string.Join(Between, context.Request.PathBase.Value, context.Request.Path.Value, context.Request.QueryString.Value, context.Features.Get<IHttpRequestFeature>()!.RawTarget);
         await using Host kestrel = await StartAsync("kestrel", Told), ours = await StartAsync("ring", Told);
         string[] pieces =
         [
             "/", "/", "/", "/", ".", ".", "..", "a", "caf", "%2e", "%2E", "%2f", "%2F", "%5c", "%25", "%20", "%41", "%7f", "%0a", "%C3%A9", "%c3%a9", "%C3", "%A9", "%C3%28", "%E2%82%AC", "%E2%82", "%F0%9F%98%80",
             "%F0%9F%98", "%ED%A0%80", "%C0%AF", "%F4%90%80%80", "%F4%8F%BF%BF", "%E0%80%AF", "%80", "%FF", "+", ";", "=", "@", ":", "~",
+            "%", "%", "%4", "%zz", "%C", "4", "1", "|", "{", "}", "^", "`", "\\", "\"", "<", ">",
         ];
         var random = new Random(1);
         RawConnection one = new(kestrel.Port), other = new(ours.Port);
-        int refused = 0, unread = 0, climbed = 0;
-        for (int i = 0; i < 6000; i++)
+        int refused = 0, unread = 0, climbed = 0, raw = 0;
+        for (int i = 0; i < 9000; i++)
         {
             string path = "/" + string.Concat(Enumerable.Range(0, random.Next(1, 9)).Select(_ => random.Next(200) == 0 ? "%00" : pieces[random.Next(pieces.Length)]));
             string target = path + (random.Next(4) == 0 ? "?" + pieces[random.Next(pieces.Length)] : "");
@@ -189,16 +231,18 @@ public sealed class AspNetCoreRequestsTests
                 continue;
             }
             Assert.Equal(told, said.Text);
-            Assert.Equal(said.Text[..said.Text.LastIndexOf('|')], Ask(other, "http://localhost" + target, []) is (200, string whole) ? whole[..whole.LastIndexOf('|')] : "not answered");
-            unread += told.Split('|')[1].Contains('%') ? 1 : 0;
+            Assert.Equal(said.Text[..said.Text.LastIndexOf(Between)], Ask(other, "http://localhost" + target, []) is (200, string whole) ? whole[..whole.LastIndexOf(Between)] : "not answered");
+            unread += told.Split(Between)[1].Contains('%') ? 1 : 0;
             climbed += path.Contains("/..", StringComparison.Ordinal) || path.Contains("/%2e%2e", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+            raw += path.AsSpan().ContainsAny("|{}^`\\\"<>") ? 1 : 0;
         }
         // (And the ones that name the server alone, whose path is "/" all the same.)
         foreach (string target in new[] { "http://localhost", "http://localhost?x=1", "http://localhost/", "http://localhost/?x", "http://localhost/%2e%2e?x" })
             Assert.Equal((target, Ask(one, target, [])), (target, Ask(other, target, [])));
         one.Dispose();
         other.Dispose();
-        Assert.True(refused > 50 && unread > 1000 && climbed > 200, $"{refused} paths had a zero in them, {unread} an escape that stays, {climbed} led up");
+        Assert.True(refused > 50 && unread > 1000 && climbed > 200 && raw > 2000,
+            $"{refused} paths had a zero in them, {unread} an escape that stays, {climbed} led up, {raw} held what no URI may");
     }
 
     // ---- the clients ---------------------------------------------------------------------------------------

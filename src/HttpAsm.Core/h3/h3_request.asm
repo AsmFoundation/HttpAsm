@@ -18,7 +18,7 @@ default rel
 
 HA_REQUEST_RULES                            ; the strings and helpers, this object's own
 
-; int httpasm_h3_request(httpasm_field *fields, uint32_t count, httpasm_request *request): semantics/request.inc's
+; int httpasm_h3_request(httpasm_field *fields, uint32_t count, httpasm_request *request, uint32_t flags): semantics/request.inc's
 ; HA_REQUEST_VIEW says what it checks and fills (version 30, with HTTP/3's two authority rules).
 HA_REQUEST_VIEW httpasm_h3_request, 30
 

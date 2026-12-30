@@ -116,7 +116,7 @@ internal struct HttpAsmH1Limits
     public uint MaxTarget;
     /// <summary>Field lines; default 128 (431 beyond).</summary>
     public uint MaxFields;
-    /// <summary>HTTPASM_H1_JOIN_FOLDS, for whoever reads an answer's trailer section by itself; 0 in a server's options.</summary>
+    /// <summary><see cref="Native.H1RawTargets"/> in a server's options, or 0; the library refuses to make a server with any other.</summary>
     public uint Flags;
 }
 
@@ -208,6 +208,10 @@ internal static unsafe partial class Native
     /// <summary>(M4 step 6a) HTTPASM_SERVER_IPV4: listen on <see cref="NativeServerOptions.Address4"/> alone (without
     /// it, an all-zero address with no IPv6 address listens on both families).</summary>
     internal const ushort ServerIpv4 = 0x0002;
+
+    /// <summary>HTTPASM_H1_RAW_TARGETS, of <see cref="HttpAsmH1Limits.Flags"/>: a target may hold every visible ASCII character but '#', and a '%' that
+    /// begins no escape, whatever the version. Without it the library answers such a request with 400, before any app sees it.</summary>
+    internal const uint H1RawTargets = 2;
 
     /// <summary>HTTPASM_REQUEST_* flags the server reads.</summary>
     internal const uint RequestKeepAlive = 0x0001, RequestContentLength = 0x0002, RequestChunked = 0x0004,

@@ -2598,6 +2598,10 @@ qc_open:
     mov     rdi, [rbx + client.wbuf]
     mov     esi, [rsp + OP_ITEMS]
     lea     rdx, [rsp + OP_VIEW]
+    xor     ecx, ecx
+    test    dword [r13 + httpasm_request.flags], HTTPASM_REQUEST_RAW_TARGET
+    setnz   cl                              ; (a target that no URI may be: where the caller says that it knows)
+    imul    ecx, ecx, HTTPASM_H1_RAW_TARGETS
     call    httpasm_h3_request
     test    eax, eax
     jnz     .request_rule

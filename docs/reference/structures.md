@@ -100,6 +100,11 @@ typedef struct httpasm_request {
  * "http://" and the authority, "*" as the authority alone (3.2.4); one in absolute-form already stays as it is.
  * The authority must name a host. */
 #define HTTPASM_REQUEST_ABSOLUTE        0x0800
+/* (2026-12-30) The target holds characters that no URI may, as its client sent them: set by a parser, or a server, that
+ * was told to take them (HTTPASM_H1_RAW_TARGETS). In a request that is written, sent or posted it lets such a target
+ * through as it is, where a writer refuses it otherwise (-HTTPASM_ERROR_TARGET): for whoever passes on what a client
+ * sent, as httpasm_proxy_handler does by itself. */
+#define HTTPASM_REQUEST_RAW_TARGET      0x1000
 ```
 
 ```c
@@ -454,8 +459,9 @@ typedef struct httpasm_h1_limits {
     uint32_t max_head;          /* the head's octets; default 65536 (431 beyond) */
     uint32_t max_target;        /* the request-target's octets; default 8192 (414 beyond) */
     uint32_t max_fields;        /* field lines; the fields array holds this many; default 128 */
-    uint32_t flags;             /* httpasm_h1_parse_trailers': HTTPASM_H1_JOIN_FOLDS, or 0 (M5's client, C5: was
-                                   reserved); nothing else reads it */
+    uint32_t flags;             /* HTTPASM_H1_RAW_TARGETS for a request (httpasm_h1_parse_request, a server's options),
+                                   HTTPASM_H1_JOIN_FOLDS for a trailer section (httpasm_h1_parse_trailers), or 0. Each
+                                   reads its own alone; httpasm_server_create refuses any but the first (-EINVAL) */
 } httpasm_h1_limits;
 ```
 
@@ -464,6 +470,16 @@ typedef struct httpasm_h1_limits {
                                        in buf, two spaces for each line's end, as RFC 9112 5.2 has a client do.
                                        Without it one is refused, as it has to be from a client: servers and the
                                        proxies before them have read such lines differently */
+#define HTTPASM_H1_RAW_TARGETS  2   /* (2026-12-30) a request's target may hold what no URI may and browsers send all
+                                       the same, as it is: every visible ASCII character but '#' (so " < > \ ^ ` { | }
+                                       too), and a '%' that begins no escape. Browsers leave most of them in a query as a
+                                       script wrote them: fetch("/search?tags=a|b"). In a server's options it goes for
+                                       HTTP/2 and HTTP/3 as well. The request then says so (HTTPASM_REQUEST_RAW_TARGET).
+                                       Without it such a request gets 400, as RFC 9112 3.2 advises (HTTP/3: its stream
+                                       reset); control characters, spaces, '#' and octets beyond ASCII get it in any
+                                       case, and so does any of them in an authority, or in a URI of a scheme other than
+                                       http and https. Footgun: such a target is no URI. Escape it before it becomes a
+                                       part of one, or of a page, and expect readers of paths that take '\' for '/' */
 ```
 
 <a id="httpasm_hpack_output"></a>
