@@ -41,6 +41,9 @@ Linux 6.12 in a virtual machine, ASP.NET Core 10.0.16, HttpAsm 07239a78 (not rel
 `Inlined` hands nothing over to another thread, and cost more than the rings all the same until then: 1.52 times the cycles over HTTP/1.1, 1.66 times for a JSON answer, over twelve starts of each. It had read, served and sent for one connection after the other, so the kernel's memory and the application's
 put each other out of the caches with every request. Now it does each of the three for several connections in a row, as the rings had done by their nature, and takes 1.02 to 1.19 times their cycles ([what a turn's order is worth](http.md#what-a-turns-order-is-worth)). The rings cost what they did: over twelve starts 1.00 (1.00 to 1.01) of the cycles over HTTP/1.1, 1.00 (1.00 to 1.01) for a JSON answer, 1.00 (0.97 to 1.04) pipelined and 1.01 (0.99 to 1.03) over HTTP/2.
 
+The table is from before each request got an `HttpContext` of its own ([what an app finds](../guide/aspnetcore.md#what-an-app-finds)). That takes 1.03 (1.01 to 1.04) times the cycles over HTTP/2 and 1.04 (1.02 to 1.07) pipelined in the default model, over 36 starts of both servers, and nothing that shows over HTTP/1.1 (1.01, 1.00 to 1.02) or for a JSON answer
+(0.99, 0.99 to 1.00), over twelve; in `Inlined` between 0.96 and 1.01.
+
 ## A Xeon E5-2690 v2, 2026-12-28
 
 The packages of 0.1.0-prerelease1 as nuget.org gives them, on one whole core of a virtual machine (Linux 6.12, ASP.NET Core 10.0.16), ten interleaved rounds of 4 s for Kestrel and the default model, five for the other two (all of these, and half of the ten, in the night to the 29th):

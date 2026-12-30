@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.InteropServices;
 using System.Text;
 using HttpAsm.AspNetCore.Kestrel;
@@ -361,35 +362,33 @@ public sealed class AspNetCoreHeadersTests
     }
 
     /// <summary>
-    /// The context finds every feature that it has, by its type and by its type argument, says the same of one that the app
-    /// replaced or took away as a collection of the framework's with those ten for defaults, and enumerates what it finds.
+    /// A request's HttpContext finds every feature that the server has, by its type and by its type argument, says the same of one that the app
+    /// replaced, added or took away as a collection of the framework's with those nine for defaults, and enumerates what it finds.
     /// </summary>
     [Fact]
     public void TheContextFindsItsFeatures()
     {
         var context = new RequestContext<object>(new Dispatcher<object>(new Nothing(), new HttpAsmServerOptions { ExecutionModel = HttpAsmExecutionModel.Inlined }, NullLogger.Instance));
-        var own = new FeatureCollection();
-        foreach ((Type type, object feature) in context.ToList())
-        {
-            Assert.Same(context, feature);
-            Assert.True(type.IsInstanceOfType(context), $"the context is no {type}");
-            own[type] = feature;
-        }
-        // Every interface of the features that the class implements is one that it says it has.
-        Assert.Equal(typeof(RequestContext<object>).GetInterfaces().Where(type => type.Name.EndsWith("Feature", StringComparison.Ordinal) || type.Name.StartsWith("IHostContextContainer", StringComparison.Ordinal))
-            .Select(type => type.ToString()).Order(), own.Select(pair => pair.Key.ToString()).Order());
+        IFeatureCollection collection = new AppHttpContext<object>(context);
+        FeatureCollection own = Own();
+        // Every interface of the features that the three classes implement is one that is found.
+        Assert.Equal(new[] { typeof(AppHttpContext<object>), typeof(AppHttpRequest<object>), typeof(AppHttpResponse<object>) }.SelectMany(type => type.GetInterfaces())
+            .Where(type => type.Name.EndsWith("Feature", StringComparison.Ordinal)).Select(type => type.ToString()).Order(), own.Select(pair => pair.Key.ToString()).Order());
 
-        Type[] types = [.. own.Select(pair => pair.Key), typeof(IHttpUpgradeFeature), typeof(IItemsFeature), typeof(IFeatureCollection)];
+        // (Beside two that nobody has and one that the framework has, seventeen that are the app's own, whatever they are: so the list of them has to grow, twice.)
+        Type[] types = [.. own.Select(pair => pair.Key), typeof(IHttpUpgradeFeature), typeof(IItemsFeature), typeof(IFeatureCollection),
+            typeof(int[]), typeof(uint[]), typeof(long[]), typeof(ulong[]), typeof(short[]), typeof(ushort[]), typeof(byte[]), typeof(sbyte[]), typeof(char[]), typeof(bool[]), typeof(float[]),
+            typeof(double[]), typeof(decimal[]), typeof(string[]), typeof(object[]), typeof(Type[]), typeof(Uri[])];
         var framework = new FeatureCollection(own);
         var get = typeof(IFeatureCollection).GetMethod(nameof(IFeatureCollection.Get))!;
-        IFeatureCollection collection = context;
         var random = new Random(11);
-        for (int i = 0; i < 3000; i++)
+        int most = 0;
+        for (int i = 0; i < 30_000; i++)
         {
             Type type = Pick(random, types);
             if (random.Next(5) == 0)
             {
-                object? feature = random.Next(2) == 0 ? null : Pick<object>(random, [context, framework, new ItemsFeature()]);
+                object? feature = random.Next(3) == 0 ? null : Fits(random, type, own, framework);
                 if (feature is not null && !type.IsInstanceOfType(feature))
                     continue;
                 int revision = collection.Revision;
@@ -403,12 +402,116 @@ public sealed class AspNetCoreHeadersTests
                 Assert.Equal(framework.Select(pair => pair.Key.ToString()).Distinct().Order(), collection.Select(pair => pair.Key.ToString()).Order());
                 Assert.All(collection, pair => Assert.Same(framework[pair.Key], pair.Value));
             }
-            if (random.Next(100) == 0)
+            most = Math.Max(most, collection.Count());
+            if (random.Next(300) == 0)
             {
+                // The request is over: its HttpContext finds nothing any more, and the next one's nothing of it.
                 context.Reset(stays: random.Next(2) == 0);
+                ((AppHttpContext<object>)collection).End();
+                Assert.False(context.OwnReplaced, "every later request would have to look for the server's own features");
+                Assert.Throws<ObjectDisposedException>(() => collection[type]);
+                Assert.Throws<ObjectDisposedException>(() => collection.Get<IItemsFeature>());
+                Assert.Throws<ObjectDisposedException>(() => collection.Get<IHttpRequestFeature>());
+                Assert.Throws<ObjectDisposedException>(() => collection[type] = null);
+                Assert.Throws<ObjectDisposedException>(() => collection.Revision);
+                Assert.Throws<ObjectDisposedException>(() => collection.Count());
+                collection = new AppHttpContext<object>(context);
+                own = Own();
                 framework = new FeatureCollection(own);
             }
         }
+        Assert.InRange(most, 9 + 17, types.Length);
+
+        // The server's own features of a request that nobody has touched, in a collection of the framework's.
+        FeatureCollection Own()
+        {
+            var found = new FeatureCollection();
+            foreach ((Type type, object feature) in collection)
+            {
+                Assert.True(type.IsInstanceOfType(feature), $"{feature} is no {type}");
+                found[type] = feature;
+            }
+            return found;
+        }
+    }
+
+    /// <summary>A feature that somebody may put under a type: one of the server's own back in its place, or one of .NET's or the test's own.</summary>
+    /// <param name="random">Chooses.</param>
+    /// <param name="type">The type.</param>
+    /// <param name="own">The server's own.</param>
+    /// <param name="framework">A collection, which is a feature as well as anything.</param>
+    /// <returns>The feature, which may not fit after all.</returns>
+    private static object Fits(Random random, Type type, IFeatureCollection own, IFeatureCollection framework) =>
+        type.IsArray ? Array.CreateInstance(type.GetElementType()!, 1)
+        : random.Next(2) == 0 && own[type] is { } feature ? feature : Pick<object>(random, [new HttpRequestFeature(), new HttpResponseFeature(), new StreamResponseBodyFeature(Stream.Null),
+            new HttpRequestLifetimeFeature(), new RouteValuesFeature(), new HttpConnectionFeature(), framework, new ItemsFeature()]);
+
+    /// <summary>A context that rests holds nothing of the request that it served last, whose features may be large: none that was there at the end, and none that had been taken away before.</summary>
+    [Fact]
+    public void NothingThatWasAddedIsHeldBehindTheRequest()
+    {
+        var context = new RequestContext<object>(new Dispatcher<object>(new Nothing(), new HttpAsmServerOptions { ExecutionModel = HttpAsmExecutionModel.Inlined }, NullLogger.Instance));
+        List<WeakReference> added = Added(context);
+        context.Reset(stays: true);
+        // (An assembly that can be unloaded goes in several steps.)
+        for (int i = 0; i < 20 && added.Exists(each => each.IsAlive); i++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+        Assert.Equal(13, added.Count);
+        Assert.All(added, feature => Assert.False(feature.IsAlive, "a feature is held, or the type that it was added by"));
+        GC.KeepAlive(context);
+    }
+
+    /// <summary>Adds features to a request and takes some of them away again. A method of its own, never inlined: so none of its locals holds one behind it.</summary>
+    /// <param name="context">What serves the request.</param>
+    /// <returns>The features, held by nobody else, and last a type out of an assembly that can be unloaded, as a plugin's is.</returns>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static List<WeakReference> Added(RequestContext<object> context)
+    {
+        IFeatureCollection features = new AppHttpContext<object>(context);
+        var added = new List<WeakReference>();
+        Type[] types = [typeof(int[]), typeof(uint[]), typeof(long[]), typeof(ulong[]), typeof(short[]), typeof(ushort[]), typeof(byte[]), typeof(sbyte[]), typeof(char[]), typeof(float[])];
+        foreach (Type type in types)
+        {
+            object feature = Array.CreateInstance(type.GetElementType()!, 1);
+            features[type] = feature;
+            added.Add(new WeakReference(feature));
+        }
+        // (The last one, one from the middle, and two that take the place of the server's own.)
+        features[typeof(float[])] = null;
+        features[typeof(long[])] = null;
+        var own = new HttpRequestFeature();
+        features.Set<IHttpRequestFeature>(own);
+        added.Add(new WeakReference(own));
+        var content = new StreamResponseBodyFeature(new MemoryStream());
+        features.Set<IHttpResponseBodyFeature>(content);
+        added.Add(new WeakReference(content));
+        Type plugins = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("Plugin"), AssemblyBuilderAccess.RunAndCollect).DefineDynamicModule("Plugin").DefineType("Feature").CreateType();
+        features[plugins] = new object();
+        added.Add(new WeakReference(plugins));
+        return added;
+    }
+
+    /// <summary>A feature that is a struct is found where there is one; where there is none, that is an exception and not a zero, in the framework's words.</summary>
+    [Fact]
+    public void AStructThatIsMissingIsNoZero()
+    {
+        var context = new RequestContext<object>(new Dispatcher<object>(new Nothing(), new HttpAsmServerOptions { ExecutionModel = HttpAsmExecutionModel.Inlined }, NullLogger.Instance));
+        IFeatureCollection ours = new AppHttpContext<object>(context), framework = new FeatureCollection();
+        foreach (IFeatureCollection each in new[] { ours, framework })
+        {
+            Assert.Null(each.Get<int?>());
+            each.Set(5);
+            Assert.Equal(5, each.Get<int>());
+        }
+        Assert.Equal(Assert.Throws<InvalidOperationException>(() => framework.Get<long>()).Message, Assert.Throws<InvalidOperationException>(() => ours.Get<long>()).Message);
+        Assert.Throws<ArgumentNullException>(() => ours[null!]);
+        Assert.Throws<ArgumentNullException>(() => ours[null!] = "text");
+        // (One of the three that the server goes by itself cannot be replaced by something that is none.)
+        Assert.Throws<InvalidCastException>(() => ours[typeof(IHttpRequestFeature)] = "text");
+        Assert.IsType<AppHttpRequest<object>>(ours.Get<IHttpRequestFeature>());
     }
 
     /// <summary>A lane counts every request that began on it until it ended, on its own thread or on others.</summary>

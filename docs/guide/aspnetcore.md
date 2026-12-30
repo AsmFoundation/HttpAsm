@@ -93,8 +93,9 @@ And these are as on Kestrel, and easily got wrong on either:
 
 - **A request's content is read once, forwards, and ends with the answer.** `EnableBuffering` keeps a copy that can be read again until the request is over, also by an `OnCompleted` callback that is
   registered behind it. A task that nobody awaited and that goes on reading gets an `ObjectDisposedException`, and so does one that goes on writing.
-- **`HttpContext` ends with its request:** the server uses it again for a later one, which here may be any client's, and on Kestrel is one of the same connection. What a task that nobody awaited writes
-  then goes into that one's answer. Take along the values that you need, never the context.
+- **`HttpContext` ends with its request,** and with it all that hangs on it: the request, the response, the features, the connection, the answer's stream and writer, the headers of both sides. A task that nobody awaited, and that goes on with one of them, gets an `ObjectDisposedException` or finds nothing in it; on Kestrel it reaches the
+  same connection's next requests. Take along the values that you need, never the context. (It is a class of the server's own, not `DefaultHttpContext`: a cast to that one fails.) **Not so in 0.1.0-prerelease1** (the next version is not released yet): there the server uses all of it again for the thread's next request, which may be any client's, and such a task
+  writes into that one's answer and reads its headers. In a container with one processor that is nearly every time: in a shop with one forgotten `await`, 350 of 400 answers to another client began with the task's line; on sixteen processors 13 of 400.
 - **An answer to HEAD** says how long GET's would be, where the app says so in `ContentLength` or writes the content all the same. What it writes is not sent.
 - **Behind a proxy `Connection.RemoteIpAddress` is the proxy's,** until `UseForwardedHeaders` puts the client's in its place. Say in `KnownProxies` or `KnownIPNetworks` who your proxies are: it takes the word of those, by itself of this machine alone, and from
   anybody else an `X-Forwarded-For` is what somebody claims.

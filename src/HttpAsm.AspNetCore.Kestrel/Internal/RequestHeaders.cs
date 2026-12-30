@@ -24,8 +24,8 @@ namespace HttpAsm.AspNetCore.Kestrel.Internal;
 /// logs the finished request.</para>
 /// <para>A value is UTF-8, as on Kestrel, and a request with one that is not never reaches the app. (Until 2026-12-28 each octet was a letter
 /// of its own, Latin-1's: a name with an accent, as a proxy sends it that has logged somebody in, read "Zo\u00c3\u00ab" for "Zo\u00eb".)</para>
-/// <para>There is one for each <see cref="RequestContext{TContext}"/>, used again for its next request. Footgun, as on
-/// Kestrel: an app that keeps the collection beyond its request reads a later request's headers.</para>
+/// <para>There is one for each request, and it ends with it (<see cref="Next"/>): an app that keeps the collection finds nothing in it then.
+/// Only its arrays are used again. (On Kestrel it is used again itself, and has a later request's headers.)</para>
 /// </remarks>
 internal sealed unsafe class RequestHeaders : IHeaderDictionary
 {
@@ -50,12 +50,12 @@ internal sealed unsafe class RequestHeaders : IHeaderDictionary
     private const int KeptHost = 260;
 
     /// <summary>The names and values of this request's lines, one behind the other.</summary>
-    private byte[] _octets = new byte[1024];
+    private byte[] _octets;
     /// <summary>The lines, <see cref="_count"/> of them.</summary>
-    private Line[] _lines = new Line[16];
+    private Line[] _lines;
     /// <summary>The values that were asked for, as strings, by line (null: not asked for yet), so that asking twice gives the
     /// same string.</summary>
-    private string?[] _texts = new string?[16];
+    private string?[] _texts;
     /// <summary>How many lines the request has, the one that is made of :authority among them.</summary>
     private int _count;
     /// <summary>The line of Host, or -1.</summary>
@@ -68,6 +68,24 @@ internal sealed unsafe class RequestHeaders : IHeaderDictionary
     /// <summary>All the lines in a dictionary of the framework's, from the first call on that needs more than names looked up
     /// (null: none yet).</summary>
     private HeaderDictionary? _all;
+
+    /// <summary>The headers of a context's first request, none yet, with the room that most heads need.</summary>
+    internal RequestHeaders() : this(new byte[1024], new Line[16], new string?[16], null)
+    {
+    }
+
+    /// <summary>A request's headers, none yet, in arrays that are there already.</summary>
+    /// <param name="octets">Room for the lines' octets.</param>
+    /// <param name="lines">Room for the lines.</param>
+    /// <param name="texts">Room for as many strings, with none in it.</param>
+    /// <param name="host">What Host was last (<see cref="_host"/>).</param>
+    private RequestHeaders(byte[] octets, Line[] lines, string?[] texts, string? host)
+    {
+        _octets = octets;
+        _lines = lines;
+        _texts = texts;
+        _host = host;
+    }
 
     /// <summary>
     /// Takes over a new request's field lines, by copying them. Host is made of :authority where no line has it, which is how
@@ -152,6 +170,22 @@ internal sealed unsafe class RequestHeaders : IHeaderDictionary
         _all = null;
         if (_octets.Length > Kept)
             _octets = new byte[Kept];
+    }
+
+    /// <summary>
+    /// Ends these headers with their request. A task that nobody awaited may hold them still: it finds none from here on, and never the next
+    /// request's, which has the arrays and is an object of its own.
+    /// </summary>
+    /// <returns>The next request's headers: none until <see cref="Load"/>.</returns>
+    internal RequestHeaders Next()
+    {
+        Reset();
+        var next = new RequestHeaders(_octets, _lines, _texts, _host);
+        _octets = [];
+        _lines = [];
+        _texts = [];
+        _host = null;
+        return next;
     }
 
     /// <summary>A line's name.</summary>

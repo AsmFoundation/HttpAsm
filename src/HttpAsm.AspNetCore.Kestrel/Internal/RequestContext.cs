@@ -15,25 +15,25 @@ using Microsoft.Extensions.Primitives;
 namespace HttpAsm.AspNetCore.Kestrel.Internal;
 
 /// <summary>
-/// One request on its way through the app: the features ASP.NET Core reads it and writes its answer
+/// One request on its way through the app: the work behind the features that ASP.NET Core reads it and writes its answer
 /// through, over the worker's memory, and the work item that runs it. Pooled: the dispatcher rents
 /// one per request and takes it back once the answer is handed over.
 /// </summary>
-/// <typeparam name="TContext">Hosting's per-request context type, kept across requests (hosting
-/// reuses its context through <see cref="IHostContextContainer{TContext}"/>, as with Kestrel).</typeparam>
+/// <typeparam name="TContext">Hosting's context type.</typeparam>
 /// <remarks>
 /// <para>Ownership: the request's octets live in the worker's connection memory and stay valid until the exchange is
 /// answered. The request line, the headers and the client's address are copied before the app runs, for they are asked for behind the answer
 /// too (an OnCompleted callback, hosting's log of the finished request). The body is not: its stream reads the worker's memory,
-/// and is closed as the answer leaves. Footgun: an app that keeps HttpContext past its request reads the next request's
-/// state. That is an error on Kestrel too, but there the next request is the same connection's, for its contexts are the
-/// connection's; here it may be anyone's.</para>
+/// and is closed as the answer leaves.</para>
+/// <para>What an app is given is one request's alone: the HttpContext with its request, its response and its features (<see cref="AppHttpContext{TContext}"/>), the answer's
+/// stream and writer, the headers of both sides. Each is a small object that is cut off as the request ends (<see cref="Reset"/>), so a task that nobody
+/// awaited, and that goes on with one, is refused or finds it empty for good. No app ever holds this object, which serves the thread's next request, and that may be
+/// anyone's. (Until 2026-12-28 all of it was used again, and such a task wrote into other clients' answers. On Kestrel all of it is the connection's, so there it
+/// writes into those of its next requests.)</para>
 /// <para>The answer is whole for now (P1): the body is buffered here and copied once into the
 /// worker's output by <c>httpasm_exchange_respond</c>. Streaming answers come with P2.</para>
 /// </remarks>
-internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHttpRequestFeature, IHttpResponseFeature,
-    IHttpResponseBodyFeature, IHttpRequestBodyDetectionFeature, IHttpBodyControlFeature, IHttpRequestLifetimeFeature,
-    IHttpConnectionFeature, IEndpointFeature, IRouteValuesFeature, IHostContextContainer<TContext>, IThreadPoolWorkItem
+internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature, IThreadPoolWorkItem
     where TContext : notnull
 {
     /// <summary>The longest target that is remembered for the next request.</summary>
@@ -49,7 +49,9 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     private nint _exchange;
     /// <summary>The lane that the request began on, which counts it.</summary>
     private Lane _lane = null!;
-    /// <summary>Hosting's context for the current request, created over these features.</summary>
+    /// <summary>What the app was given of the current request, its HttpContext above all: cut off as the request ends (null between requests).</summary>
+    private AppHttpContext<TContext>? _app;
+    /// <summary>Hosting's context for the current request, created over the app's features.</summary>
     private TContext? _application;
     /// <summary>Whether hosting's context exists for the current request (TContext may be a struct).</summary>
     private bool _hasApplication;
@@ -82,16 +84,20 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     /// <summary>What an OnStarting callback failed with (null: nothing). The answer is an error then, even where the app went on as if
     /// nothing had been.</summary>
     private Exception? _failure;
-    /// <summary>The body writer, made once.</summary>
-    private readonly BodyWriter _writer;
-    /// <summary>The body stream, made once.</summary>
-    private readonly BodyStream _stream;
+    /// <summary>The answer's body as a writer: made as the app asks for it, and ended with the request (null: not asked for).</summary>
+    private BodyWriter? _writer;
+    /// <summary>The same as a stream.</summary>
+    private BodyStream? _stream;
     /// <summary>The request's headers.</summary>
-    private readonly RequestHeaders _requestHeaders = new();
+    private RequestHeaders _requestHeaders = new();
+    /// <summary>Whether the app has them, and may hold them beyond its request.</summary>
+    private bool _requestHeadersGiven;
     /// <summary>The dictionary that the app put in their place (null: none).</summary>
     private IHeaderDictionary? _replacedHeaders;
-    /// <summary>The answer's headers, cleared for each request.</summary>
-    private readonly ResponseHeaders _responseHeaders = new();
+    /// <summary>The answer's headers.</summary>
+    private ResponseHeaders _responseHeaders = new();
+    /// <summary>Whether the app has these.</summary>
+    private bool _responseHeadersGiven;
     /// <summary>The same as the library takes them, the last answer's until the next one's differ.</summary>
     private readonly AnswerFields _fields;
     /// <summary>The request's body as the app reads it: <see cref="_received"/>, or what the app put in its place (null: not
@@ -101,8 +107,18 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     /// wrapped around it. Made with the request where there is content, and not as the app first asks: so there is no
     /// moment at which one could be made over memory that is just being given back. Null: no content, and nobody asked.</summary>
     private RequestBody? _received;
-    /// <summary>Features set by the app or middleware that this object does not implement (null: none).</summary>
-    private Dictionary<Type, object>? _extra;
+    /// <summary>The types of the features that the app or its middleware set, or that were made as somebody asked: <see cref="_addedCount"/> of them. A list, for a request has none to
+    /// six, and to compare so few pointers takes less than to hash one type.</summary>
+    private Type?[] _addedTypes = new Type?[8];
+    /// <summary>The features under each of them.</summary>
+    private object?[] _added = new object?[8];
+    /// <summary>How many there are.</summary>
+    private int _addedCount;
+    /// <summary>Whether the app had a part of hosting's own object, which nobody else's request may have then (<see cref="HostContext"/>).</summary>
+    private bool _hostingLent;
+    /// <summary>Whether hosting took its own object down whole, so that nothing of this request is left in it. False until it has: wherever a listener or a logger of the app's throws in
+    /// between, the next request gets another one (<see cref="HostContext"/>).</summary>
+    private bool _hostingIsDone;
     /// <summary>The answer's status.</summary>
     private int _statusCode = 200;
     /// <summary>The answer's reason phrase (null: the status' own).</summary>
@@ -111,9 +127,7 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     private readonly List<(Func<object, Task> Callback, object State)> _onStarting = new();
     /// <summary>OnCompleted callbacks, run last first after the answer, each taken off before it runs.</summary>
     private readonly List<(Func<object, Task> Callback, object State)> _onCompleted = new();
-    /// <summary>Bumped on every Set, so DefaultHttpContext's cached lookups notice a change.</summary>
-    private int _revision;
-    /// <summary>The route values, made once and cleared per request.</summary>
+    /// <summary>The route values: routing's own, or made as somebody asks for them (null: neither).</summary>
     private RouteValueDictionary? _routeValues;
     /// <summary>The client's end of the request's connection, as the kernel said it.</summary>
     private HttpAsmAddress _peer;
@@ -151,8 +165,6 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     {
         _dispatcher = dispatcher;
         _fields = new AnswerFields(dispatcher.Options.AddServerHeader);
-        _writer = new BodyWriter(this);
-        _stream = new BodyStream(this);
         _finishLater = () => Resume(_dispatcher.Finishes);
         _completeLater = () => Resume(_dispatcher.Completes);
         // A new context starts as Reset leaves a returned one: the options' switch, not the default, and at rest.
@@ -285,7 +297,7 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     }
 
     /// <summary>
-    /// Hosting's context over these features, then the app. An exception the app throws synchronously
+    /// The app's HttpContext, hosting's context over its features, then the app. An exception the app throws synchronously
     /// becomes a faulted task, as an async app's would.
     /// </summary>
     /// <returns>The app's task.</returns>
@@ -293,7 +305,8 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     {
         try
         {
-            _application = _dispatcher.Application.CreateContext(this);
+            _app = new AppHttpContext<TContext>(this);
+            _application = _dispatcher.Application.CreateContext(_app);
             _hasApplication = true;
             return _dispatcher.Application.ProcessRequestAsync(_application);
         }
@@ -472,7 +485,10 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         try
         {
             if (_hasApplication)
+            {
                 _dispatcher.Application.DisposeContext(_application!, error);
+                _hostingIsDone = true;
+            }
         }
         catch (Exception e)
         {
@@ -481,15 +497,23 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         _dispatcher.Release(this, _lane);
     }
 
-    /// <summary>Prepares the context for the next request: everything of the last one dropped.</summary>
+    /// <summary>Prepares the context for the next request: everything of the last one dropped, and what its app may hold still cut off.</summary>
     /// <param name="stays">Whether it stays with its thread, which has its next request at once: a small buffer of the body's
     /// stays with it then. False for one that goes to the pool, where thousands may rest for long.</param>
     internal void Reset(bool stays)
     {
         _exchange = 0;
         _lane = null!;
+        _app?.End();                            // (from here on whoever kept a part of it is refused)
+        _app = null;
+        DotNets = null;
+        Connection = null;
         _application = default;
         _hasApplication = false;
+        if (!_hostingIsDone || _hostingLent || Factory is null)
+            HostContext = default;
+        _hostingIsDone = _hostingLent = false;
+        Factory = null;
         if (_lent)
             // The app never counted what it was given last, and may still write there: neither the next request nor the pool gets it.
             _body = Array.Empty<byte>();
@@ -499,7 +523,20 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
             _body = Array.Empty<byte>();
         }
         _bodyLength = 0;
-        _requestHeaders.Reset();
+        // (Each ends here, or goes on as it is where nobody ever had it.)
+        _writer?.End();
+        _writer = null;
+        _stream?.End();
+        _stream = null;
+        if (_requestHeadersGiven)
+            _requestHeaders = _requestHeaders.Next();
+        else
+            _requestHeaders.Reset();
+        if (_responseHeadersGiven)
+            _responseHeaders = _responseHeaders.Next();
+        else
+            _responseHeaders.Reset();
+        _requestHeadersGiven = _responseHeadersGiven = false;
         _replacedHeaders = null;
         // A query is mostly one request's own, and may have a token in it: it does not rest here, nor does what is long.
         if (_lastQuery.Length != 0 || _lastTarget.Length > KeptTarget)
@@ -508,18 +545,22 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
             _lastQuery = string.Empty;
             _lastForm = RequestTarget.Origin;
         }
-        _responseHeaders.Reset();
         _fields.Reset();
         _requestBody = null;
         _received = null;
-        if (_extra is { Count: > 0 })
+        if (_addedCount != 0)
         {
-            _extra.Clear();
-            _revision++;
+            _addedTypes.AsSpan(0, _addedCount).Clear();
+            _added.AsSpan(0, _addedCount).Clear();
+            _addedCount = 0;
         }
+        OtherRequest = null;
+        OtherResponse = null;
+        OtherBody = null;
+        OwnReplaced = false;
         _onStarting.Clear();
         _onCompleted.Clear();
-        _routeValues?.Clear();
+        _routeValues = null;
         _peer = default;
         _remoteIpAddress = LocalIpAddress = null;
         _remoteIsSet = false;
@@ -538,8 +579,8 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     /// <summary>
     /// Leaves the answer's side as it is between two requests: as one that has started, and that nobody may write to. So an app that
     /// goes on behind its answer, from a task that nobody awaited, is refused like one that comes too late, with a status, a header or
-    /// content, and the next request finds nothing of it. (Behind the next <see cref="Bind"/> it cannot be told from that one's
-    /// app: whoever keeps HttpContext has the next request's.)
+    /// content, and the next request finds nothing of it. (Behind the next <see cref="Bind"/> this object cannot tell it from that one's
+    /// app. What the app was given can: all of it was cut off in <see cref="Reset"/>.)
     /// </summary>
     private void Rest()
     {
@@ -666,16 +707,17 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     }
 
     /// <summary>Gives the app memory of the body buffer to write into: room for <paramref name="sizeHint"/> more octets at the least.</summary>
+    /// <param name="caller">The writer that was asked (<see cref="ThrowUnlessWritable"/>).</param>
     /// <param name="sizeHint">The least the writer needs; 0 means any.</param>
     /// <returns>The free part of the buffer.</returns>
     /// <exception cref="ObjectDisposedException">The answer has left.</exception>
     /// <exception cref="InvalidOperationException">The app has completed its answer.</exception>
     /// <exception cref="OverflowException">The answer would have more than 2 GiB.</exception>
-    internal Memory<byte> BodyMemory(int sizeHint)
+    private Memory<byte> BodyMemory(BodyWriter caller, int sizeHint)
     {
         lock (_writing)
         {
-            ThrowUnlessWritable();
+            ThrowUnlessWritable(caller);
             return Room(sizeHint);
         }
     }
@@ -709,15 +751,19 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     }
 
     /// <summary>Counts octets the app wrote into <see cref="BodyMemory"/>.</summary>
+    /// <param name="caller">The writer that was told so.</param>
     /// <param name="count">How many.</param>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="count"/> is negative, or more than the memory that was given: what lies
     /// behind it is this process' own. (Until 2026-12-28 it was sent.)</exception>
     /// <exception cref="InvalidOperationException">With them there are more than the app announced in Content-Length, or the answer has
     /// started with a status that has no content.</exception>
-    internal void BodyAdvance(int count)
+    /// <exception cref="ObjectDisposedException">The writer's request is over, and this is another one.</exception>
+    private void BodyAdvance(BodyWriter caller, int count)
     {
         lock (_writing)
         {
+            if (!ReferenceEquals(caller, _writer))
+                throw HasLeft();                // (or it would count what this request's app was given and has not written yet)
             if ((uint)count > (uint)_given)     // (a negative one is a large one here; behind the answer nothing is given)
                 throw new ArgumentOutOfRangeException(nameof(count), count, "More than the memory that was given.");
             ThrowIfTooMany(count);
@@ -733,18 +779,19 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     /// Takes octets that the app writes, and starts the answer with the first of them. In Kestrel's order: the OnStarting callbacks before the octets,
     /// for one of them may write too, and the length held against what was announced before the answer has started.
     /// </summary>
+    /// <param name="caller">The stream or the writer that they were written to.</param>
     /// <param name="octets">The octets.</param>
     /// <exception cref="ObjectDisposedException">The answer has left, or an OnStarting callback failed.</exception>
     /// <exception cref="InvalidOperationException">The app has completed its answer; or these are more than it announced in Content-Length; or
     /// the answer's status has no content.</exception>
-    private void BodyWrite(ReadOnlySpan<byte> octets)
+    private void BodyWrite(object caller, ReadOnlySpan<byte> octets)
     {
-        ThrowUnlessWritable();
+        ThrowUnlessWritable(caller);
         if (!HasStarted)
             RunOnStarting();
         lock (_writing)
         {
-            ThrowUnlessWritable();              // (again: a callback may have completed the answer, or the app have ended meanwhile)
+            ThrowUnlessWritable(caller);        // (again: a callback may have completed the answer, or the app have ended meanwhile)
             ThrowIfTooMany(octets.Length);
             MarkStarted();
             ThrowIfWithoutContent();
@@ -757,13 +804,17 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         }
     }
 
-    /// <summary>Refuses a write that comes too late.</summary>
-    /// <exception cref="ObjectDisposedException">The answer has left.</exception>
+    /// <summary>Refuses a write that comes too late: behind its own answer, or in the middle of another request, where a call of a task that nobody
+    /// awaited may arrive that began in this one's stream or writer before that was cut off. Exact for who holds <see cref="_writing"/>.</summary>
+    /// <param name="caller">The stream or the writer that was called.</param>
+    /// <exception cref="ObjectDisposedException">The answer has left, or it was another request's.</exception>
     /// <exception cref="InvalidOperationException">The app has completed its answer.</exception>
-    private void ThrowUnlessWritable()
+    private void ThrowUnlessWritable(object caller)
     {
-        if (!_writable)
-            throw new ObjectDisposedException("HttpResponse", "The answer has left: nothing can be written behind it.");
+        // (In this order. A request's stream and writer are let go of before another request can be written to, so whoever finds here that something may be
+        // written finds that one's behind it, or none.)
+        if (!Volatile.Read(ref _writable) || (!ReferenceEquals(caller, _writer) && !ReferenceEquals(caller, _stream)))
+            throw HasLeft();
         if (_completed)
             throw new InvalidOperationException("Writing is not allowed after writer was completed.");
     }
@@ -831,120 +882,154 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         return true;
     }
 
-    // ---- IFeatureCollection ------------------------------------------------------------------------
+    // ---- what the app's HttpContext finds here -------------------------------------------------------
 
-    /// <inheritdoc/>
-    public bool IsReadOnly => false;
-
-    /// <inheritdoc/>
-    public int Revision => _revision;
+    /// <summary>The server's own factory, where hosting asked that for the request's HttpContext. Null: the app has a factory of its own, whose HttpContext goes
+    /// by the features alone.</summary>
+    internal ServerHttpContextFactory? Factory { get; set; }
 
     /// <summary>
-    /// The feature registered for <paramref name="key"/>: one the app or middleware set first (it
-    /// replaces this object's own, as response compression replaces the body feature), then this
-    /// object for the features it implements, else null. Setting null removes an added one.
+    /// Hosting's own object for a request, which hosting finds again with the next one. Kept only where hosting has taken it down whole, and no app can have a part of it: .NET's own
+    /// HttpContext, which an app's own factory may make, would hang on it and be used again; and so would the activity and the metrics' tags that hosting lends an app as
+    /// features. Otherwise the next request has one of its own.
     /// </summary>
-    /// <param name="key">The feature's interface type.</param>
-    public object? this[Type key]
+    internal TContext? HostContext { get; set; }
+
+    /// <summary>.NET's own HttpContext over the request's features, for what the server's leaves to it (null: nobody asked). Here and not in the app's, which each request pays for.</summary>
+    internal DefaultHttpContext? DotNets { get; set; }
+
+    /// <summary>What the app is told of its connection (null: it did not ask).</summary>
+    internal AppConnection<TContext>? Connection { get; set; }
+
+    /// <summary>The app's own feature for the request (null: it is the server's).</summary>
+    internal IHttpRequestFeature? OtherRequest { get; private set; }
+
+    /// <summary>The app's own feature for the answer (null: it is the server's).</summary>
+    internal IHttpResponseFeature? OtherResponse { get; private set; }
+
+    /// <summary>The app's own feature for the answer's content, a compressing one say (null: it is the server's).</summary>
+    internal IHttpResponseBodyFeature? OtherBody { get; private set; }
+
+    /// <summary>Whether any of the server's own features was ever replaced during this request. Until then nobody has to look among the added ones for them.</summary>
+    internal bool OwnReplaced { get; private set; }
+
+    /// <summary>Bumped with every feature that is set, so that .NET's own objects, which remember what they found, notice a change. (It goes on from request to
+    /// request: only that it differs matters.)</summary>
+    internal int Revision { get; private set; }
+
+    /// <summary>A feature that was added, in the place of the server's own or beside them.</summary>
+    /// <param name="key">Its type.</param>
+    /// <returns>The feature; null where there is none.</returns>
+    internal object? Added(Type key)
     {
-        get
-        {
-            if (_extra is { Count: > 0 } && _extra.TryGetValue(key, out object? added))
-                return added;
-            return IsOwn(key) ? this : null;
-        }
-        set
-        {
-            _revision++;
-            if (value is null)
-                _extra?.Remove(key);
-            else
-                (_extra ??= new Dictionary<Type, object>())[key] = value;
-        }
+        Type?[] types = _addedTypes;
+        for (int i = 0; i < _addedCount; i++)
+            if (ReferenceEquals(types[i], key))
+                return _added[i];
+        return null;
     }
 
-    /// <summary>The features this object implements itself, for who goes through all of them.</summary>
-    /// <returns>Their types.</returns>
-    private static Type[] Own() =>
-    [
-        typeof(IHttpRequestFeature), typeof(IHttpResponseFeature), typeof(IHttpResponseBodyFeature),
-        typeof(IHttpRequestBodyDetectionFeature), typeof(IHttpBodyControlFeature), typeof(IHttpRequestLifetimeFeature),
-        typeof(IHttpConnectionFeature), typeof(IEndpointFeature), typeof(IRouteValuesFeature), typeof(IHostContextContainer<TContext>),
-    ];
-
-    /// <summary>Whether this object implements the feature <paramref name="key"/>. Asked some ten times a request, so it is
-    /// ten comparisons of a pointer and not a search through a list. Footgun: a feature that joins the class joins this, <see
-    /// cref="Own"/> and <see cref="Get{TFeature}"/>, or the app never finds it.</summary>
-    /// <param name="key">A feature's interface type.</param>
-    /// <returns>True for the ten features of this class.</returns>
-    private static bool IsOwn(Type key) =>
-        key == typeof(IHttpRequestFeature) || key == typeof(IHttpResponseFeature) || key == typeof(IHttpResponseBodyFeature)
-        || key == typeof(IHttpRequestBodyDetectionFeature) || key == typeof(IHttpBodyControlFeature) || key == typeof(IHttpRequestLifetimeFeature)
-        || key == typeof(IEndpointFeature) || key == typeof(IRouteValuesFeature) || key == typeof(IHostContextContainer<TContext>)
-        || key == typeof(IHttpConnectionFeature);
-
-    /// <summary>The feature <typeparamref name="TFeature"/>, as the indexer finds it.</summary>
-    /// <typeparam name="TFeature">The feature's interface.</typeparam>
-    /// <returns>The feature, or null.</returns>
-    public TFeature? Get<TFeature>()
+    /// <summary>Every feature that was added.</summary>
+    /// <returns>A new list of them, by type.</returns>
+    internal List<KeyValuePair<Type, object>> AllAdded()
     {
-        if (_extra is { Count: > 0 })
-            return (TFeature?)this[typeof(TFeature)];
-        // Nothing was replaced or added, as for most requests: the same comparisons, of type handles, which the JIT makes
-        // without a Type object. And no cast: in code that all reference types share it is a call that looks the interface
-        // up, and the comparison has said what this object is.
-        if (typeof(TFeature) == typeof(IHttpRequestFeature) || typeof(TFeature) == typeof(IHttpResponseFeature) || typeof(TFeature) == typeof(IHttpResponseBodyFeature)
-            || typeof(TFeature) == typeof(IHttpRequestBodyDetectionFeature) || typeof(TFeature) == typeof(IHttpBodyControlFeature) || typeof(TFeature) == typeof(IHttpRequestLifetimeFeature)
-            || typeof(TFeature) == typeof(IEndpointFeature) || typeof(TFeature) == typeof(IRouteValuesFeature) || typeof(TFeature) == typeof(IHostContextContainer<TContext>)
-            || typeof(TFeature) == typeof(IHttpConnectionFeature))
+        var all = new List<KeyValuePair<Type, object>>(_addedCount + 9);
+        for (int i = 0; i < _addedCount; i++)
+            all.Add(new KeyValuePair<Type, object>(_addedTypes[i]!, _added[i]!));
+        return all;
+    }
+
+    /// <summary>Adds a feature, puts it in the place of the one that is there, or takes an added one away.</summary>
+    /// <param name="key">Its type.</param>
+    /// <param name="feature">The feature; null takes the added one away, and the server's own, if there is one, is in force again.</param>
+    /// <param name="isOwn">Whether the server has one of this type itself.</param>
+    /// <exception cref="InvalidCastException">It takes the place of the request's or the answer's feature, and is none.</exception>
+    internal void Add(Type key, object? feature, bool isOwn)
+    {
+        if (isOwn)
         {
-            RequestContext<TContext> self = this;
-            return Unsafe.As<RequestContext<TContext>, TFeature>(ref self);
+            // (These three each property of the app's request and response goes by: so they need not be looked for.)
+            if (key == typeof(IHttpRequestFeature))
+                OtherRequest = (IHttpRequestFeature?)feature;
+            else if (key == typeof(IHttpResponseFeature))
+                OtherResponse = (IHttpResponseFeature?)feature;
+            else if (key == typeof(IHttpResponseBodyFeature))
+                OtherBody = (IHttpResponseBodyFeature?)feature;
+            OwnReplaced = true;
         }
-        return default;
+        else if (key == typeof(IHttpActivityFeature) || key == typeof(IHttpMetricsTagsFeature))
+            _hostingLent = true;
+        Revision++;
+        int at = 0;
+        while (at < _addedCount && !ReferenceEquals(_addedTypes[at], key))
+            at++;
+        if (feature is null)
+        {
+            if (at == _addedCount)
+                return;
+            // (The last one takes its place: nobody is promised an order.)
+            _addedCount--;
+            (_addedTypes[at], _added[at]) = (_addedTypes[_addedCount], _added[_addedCount]);
+            (_addedTypes[_addedCount], _added[_addedCount]) = (null, null);
+            return;
+        }
+        if (at == _addedCount)
+        {
+            if (at == _added.Length)
+            {
+                Array.Resize(ref _addedTypes, at * 2);
+                Array.Resize(ref _added, at * 2);
+            }
+            _addedTypes[at] = key;
+            _addedCount++;
+        }
+        _added[at] = feature;
     }
 
-    /// <inheritdoc/>
-    public void Set<TFeature>(TFeature? instance) => this[typeof(TFeature)] = instance;
+    /// <summary>A header of the request's, by the feature that is in force. Nobody is given the collection for it (<see cref="GivenRequestHeaders"/>).</summary>
+    /// <param name="name">Its name.</param>
+    /// <returns>Its values.</returns>
+    internal StringValues RequestField(string name) =>
+        OtherRequest is { } other ? other.Headers[name] : _replacedHeaders is { } replaced ? replaced[name] : _requestHeaders[name];
 
-    /// <summary>Every feature present: the added ones, then this object's own that were not replaced.</summary>
-    /// <returns>The features as (type, instance) pairs.</returns>
-    public IEnumerator<KeyValuePair<Type, object>> GetEnumerator()
-    {
-        if (_extra is not null)
-            foreach (KeyValuePair<Type, object> pair in _extra)
-                yield return pair;
-        foreach (Type own in Own())
-            if (_extra is null || !_extra.ContainsKey(own))
-                yield return new KeyValuePair<Type, object>(own, this);
-    }
+    /// <summary>The request's Content-Length, likewise.</summary>
+    internal long? RequestContentLength =>
+        OtherRequest is { } other ? other.Headers.ContentLength : _replacedHeaders is { } replaced ? replaced.ContentLength : _requestHeaders.ContentLength;
 
-    /// <inheritdoc/>
-    System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    /// <summary>The answer's headers, by the feature that is in force, for a look or a change of the server's own objects. Footgun: never hand them to an app, which gets <see
+    /// cref="GivenResponseHeaders"/>, for these are the next answer's as well where nobody was given them.</summary>
+    internal IHeaderDictionary ResponseFields => OtherResponse is { } other ? other.Headers : _responseHeaders;
 
     // ---- IHttpRequestFeature -------------------------------------------------------------------------
 
-    /// <inheritdoc/>
+    /// <summary>The request's version ("HTTP/2"), or what the app made of it, as with each of these.</summary>
     public string Protocol { get; set; } = "HTTP/1.1";
-    /// <inheritdoc/>
+    /// <summary>"https" or "http".</summary>
     public string Scheme { get; set; } = "http";
-    /// <inheritdoc/>
+    /// <summary>The request's method.</summary>
     public string Method { get; set; } = HttpMethods.Get;
-    /// <inheritdoc/>
+    /// <summary>What a middleware took off the path's front; none at first.</summary>
     public string PathBase { get; set; } = string.Empty;
-    /// <inheritdoc/>
+    /// <summary>The target's path, decoded.</summary>
     public string Path { get; set; } = "/";
-    /// <inheritdoc/>
+    /// <summary>The target's query, raw, with its question mark.</summary>
     public string QueryString { get; set; } = string.Empty;
-    /// <inheritdoc/>
+    /// <summary>The target as it came.</summary>
     public string RawTarget { get; set; } = "/";
 
     /// <summary>
-    /// The request's headers (<see cref="RequestHeaders"/>), or the dictionary that the app put in their place.
+    /// The request's headers (<see cref="RequestHeaders"/>), or the dictionary that the app put in their place. Whoever asks for them may keep them: the next request
+    /// has others then.
     /// </summary>
-    IHeaderDictionary IHttpRequestFeature.Headers
+    public IHeaderDictionary GivenRequestHeaders
     {
-        get => _replacedHeaders ?? _requestHeaders;
+        get
+        {
+            if (_replacedHeaders is not null)
+                return _replacedHeaders;
+            _requestHeadersGiven = true;
+            return _requestHeaders;
+        }
         set => _replacedHeaders = value;
     }
 
@@ -952,7 +1037,7 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     /// The request's body: a stream over the octets the worker read (<see cref="RequestBody"/>), readable until the answer
     /// leaves, which is once the app has finished. Asked for behind the answer for the first time, it is one that has ended.
     /// </summary>
-    Stream IHttpRequestFeature.Body
+    public Stream RequestContent
     {
         get => _requestBody ??= _received ??= new RequestBody(null, 0, this);
         set => _requestBody = value;
@@ -968,7 +1053,7 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
 
     // ---- IHttpBodyControlFeature, IHttpRequestLifetimeFeature --------------------------------------------
 
-    /// <inheritdoc/>
+    /// <summary>Whether the app may read and write the contents synchronously: the option's word, unless the app changes it for its request.</summary>
     public bool AllowSynchronousIO { get; set; }
 
     /// <summary>The client's disconnect is not reported yet (P2): the token never fires.</summary>
@@ -1045,11 +1130,16 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
             _reasonPhrase = value;
         }
     }
-    /// <inheritdoc/>
-    IHeaderDictionary IHttpResponseFeature.Headers { get => _responseHeaders; set => throw new NotSupportedException("the answer's headers cannot be replaced"); }
-    /// <inheritdoc/>
-    Stream IHttpResponseFeature.Body { get => _stream; set => throw new NotSupportedException("replace IHttpResponseBodyFeature instead"); }
-    /// <inheritdoc/>
+    /// <summary>The answer's headers. Whoever asks for them may keep them: the next answer has others then.</summary>
+    public IHeaderDictionary GivenResponseHeaders
+    {
+        get
+        {
+            _responseHeadersGiven = true;
+            return _responseHeaders;
+        }
+    }
+    /// <summary>Whether the answer has started: its status and headers stand. True between two requests.</summary>
     public bool HasStarted { get; private set; }
 
     /// <summary>Registers a callback run just before the answer starts (last registered, first run).</summary>
@@ -1078,13 +1168,12 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
 
     // ---- IHttpResponseBodyFeature -----------------------------------------------------------------------
 
-    /// <inheritdoc/>
-    public Stream Stream => _stream;
-    /// <inheritdoc/>
-    public PipeWriter Writer => _writer;
+    /// <summary>The answer's body as a stream: the same one until the request ends, and it with that. Asked for the first time behind the answer, it is
+    /// one that has ended, and is not kept: between two requests it would be the next one's.</summary>
+    public Stream Stream => _writable ? _stream ??= new BodyStream(this) : _stream ?? new BodyStream(null);
 
-    /// <summary>The whole answer is buffered until streaming comes (P2): nothing to turn off yet.</summary>
-    public void DisableBuffering() { }
+    /// <summary>The answer's body as a writer, by the same rules.</summary>
+    public PipeWriter Writer => _writable ? _writer ??= new BodyWriter(this) : _writer ?? new BodyWriter(null);
 
     /// <summary>Starts the answer (its OnStarting callbacks).</summary>
     /// <param name="cancellationToken">Unused.</param>
@@ -1109,7 +1198,7 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     /// <param name="cancellationToken">Cancels the copy.</param>
     /// <returns>The copy.</returns>
     public Task SendFileAsync(string path, long offset, long? count, CancellationToken cancellationToken = default) =>
-        SendFileFallback.SendFileAsync(_stream, path, offset, count, cancellationToken);
+        SendFileFallback.SendFileAsync(Stream, path, offset, count, cancellationToken);
 
     /// <summary>
     /// The app says that its answer is whole: it starts, if it had not, and nothing can be written to it any more. What the app fails
@@ -1134,57 +1223,70 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         return Task.CompletedTask;
     }
 
-    // ---- IEndpointFeature, IRouteValuesFeature, IHostContextContainer --------------------------------------
+    // ---- IEndpointFeature, IRouteValuesFeature -------------------------------------------------------------
 
-    /// <inheritdoc/>
+    /// <summary>What routing chose to answer the request (null: nothing yet, or nothing fits).</summary>
     public Endpoint? Endpoint { get; set; }
 
-    /// <inheritdoc/>
+    /// <summary>What routing took out of the path.</summary>
     public RouteValueDictionary RouteValues
     {
         get => _routeValues ??= new RouteValueDictionary();
         set => _routeValues = value;
     }
 
-    /// <inheritdoc/>
-    public TContext? HostContext { get; set; }
-
     // ---- the body's writer and stream ---------------------------------------------------------------------
+
+    /// <summary>What a write gets that comes behind the answer.</summary>
+    /// <returns>The exception, to be thrown.</returns>
+    private static ObjectDisposedException HasLeft() => new("HttpResponse", "The answer has left: nothing can be written behind it.");
 
     /// <summary>
     /// The answer's body as a <see cref="PipeWriter"/> over the context's buffer: a flush starts the
     /// answer (OnStarting) and sends nothing until the app's task completes (the answer is whole).
     /// </summary>
-    private sealed class BodyWriter(RequestContext<TContext> owner) : PipeWriter
+    /// <param name="owner">The request's context; null makes a writer whose request is over.</param>
+    private sealed class BodyWriter(RequestContext<TContext>? owner) : PipeWriter
     {
+        /// <summary>The request's context, until the request ends: what the context does then is no business of who holds this.</summary>
+        private RequestContext<TContext>? _owner = owner;
+
+        /// <summary>The same for a call that needs it.</summary>
+        /// <exception cref="ObjectDisposedException">The request is over.</exception>
+        private RequestContext<TContext> Owner => _owner ?? throw HasLeft();
+
+        /// <summary>Ends the writer with its request.</summary>
+        internal void End() => _owner = null;
+
         /// <summary>Counts octets written into the memory handed out.</summary>
         /// <param name="bytes">How many.</param>
         /// <exception cref="ArgumentOutOfRangeException">Negative, or more than that memory.</exception>
         /// <exception cref="InvalidOperationException">More than was announced, or the status has no content.</exception>
-        public override void Advance(int bytes) => owner.BodyAdvance(bytes);
+        /// <exception cref="ObjectDisposedException">The request is over.</exception>
+        public override void Advance(int bytes) => Owner.BodyAdvance(this, bytes);
 
         /// <summary>Room for at least <paramref name="sizeHint"/> octets.</summary>
         /// <param name="sizeHint">The least needed; 0 means any.</param>
         /// <returns>Memory to write into, until the next call of this writer's.</returns>
         /// <exception cref="ObjectDisposedException">The answer has left.</exception>
         /// <exception cref="InvalidOperationException">The answer was completed.</exception>
-        public override Memory<byte> GetMemory(int sizeHint = 0) => owner.BodyMemory(sizeHint);
+        public override Memory<byte> GetMemory(int sizeHint = 0) => Owner.BodyMemory(this, sizeHint);
 
         /// <summary>As <see cref="GetMemory"/>.</summary>
         /// <param name="sizeHint">The least needed.</param>
         /// <returns>Memory to write into.</returns>
         /// <exception cref="ObjectDisposedException">The answer has left.</exception>
         /// <exception cref="InvalidOperationException">The answer was completed.</exception>
-        public override Span<byte> GetSpan(int sizeHint = 0) => owner.BodyMemory(sizeHint).Span;
+        public override Span<byte> GetSpan(int sizeHint = 0) => Owner.BodyMemory(this, sizeHint).Span;
 
         /// <summary>Starts the answer; the octets stay buffered.</summary>
         /// <param name="cancellationToken">Unused.</param>
-        /// <returns>A completed flush, or a faulted one if an OnStarting callback failed.</returns>
+        /// <returns>A completed flush, or a faulted one if an OnStarting callback failed or the request is over.</returns>
         public override ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
         {
             try
             {
-                owner.StartIfNeeded();
+                Owner.StartIfNeeded();
                 return Flushed;
             }
             catch (Exception e)
@@ -1202,7 +1304,7 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         {
             try
             {
-                owner.BodyWrite(source.Span);
+                Owner.BodyWrite(this, source.Span);
                 return Flushed;
             }
             catch (Exception e)
@@ -1217,13 +1319,13 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         /// <summary>No flush ever waits, so there is none to cancel.</summary>
         public override void CancelPendingFlush() { }
 
-        /// <summary>The app is done writing; the answer leaves with the app's task.</summary>
+        /// <summary>The app is done writing; the answer leaves with the app's task. Behind the request there is nothing left to be done with.</summary>
         /// <param name="exception">Not looked at, as on Kestrel: what was written is the answer, whatever ended it. An app that wants its client
         /// to know throws.</param>
         /// <exception cref="InvalidOperationException">There is less than the app announced.</exception>
         /// <exception cref="ObjectDisposedException">An OnStarting callback failed.</exception>
         public override void Complete(Exception? exception = null) =>
-            owner.CompleteAsync().GetAwaiter().GetResult();         // (which is over when it returns)
+            _owner?.CompleteAsync().GetAwaiter().GetResult();       // (which is over when it returns)
 
         /// <inheritdoc/>
         public override bool CanGetUnflushedBytes => true;
@@ -1236,8 +1338,19 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
     /// The answer's body as a write-only <see cref="Stream"/> over the same buffer. A write starts the
     /// answer, as a Kestrel stream write does.
     /// </summary>
-    private sealed class BodyStream(RequestContext<TContext> owner) : Stream
+    /// <param name="owner">The request's context; null makes a stream whose request is over.</param>
+    private sealed class BodyStream(RequestContext<TContext>? owner) : Stream
     {
+        /// <summary>The request's context, until the request ends (as the writer's).</summary>
+        private RequestContext<TContext>? _owner = owner;
+
+        /// <summary>The same for a call that needs it.</summary>
+        /// <exception cref="ObjectDisposedException">The request is over.</exception>
+        private RequestContext<TContext> Owner => _owner ?? throw HasLeft();
+
+        /// <summary>Ends the stream with its request.</summary>
+        internal void End() => _owner = null;
+
         /// <inheritdoc/>
         public override bool CanRead => false;
         /// <inheritdoc/>
@@ -1253,16 +1366,18 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
 
         /// <summary>Starts the answer (synchronously: refused unless AllowSynchronousIO).</summary>
         /// <exception cref="InvalidOperationException">Synchronous I/O is not allowed.</exception>
+        /// <exception cref="ObjectDisposedException">The request is over, or an OnStarting callback failed.</exception>
         public override void Flush()
         {
             RequireSynchronous();
-            owner.StartIfNeeded();
+            Owner.StartIfNeeded();
         }
 
         /// <summary>Starts the answer.</summary>
         /// <param name="cancellationToken">Unused.</param>
-        /// <returns>A completed task, or a faulted one if a callback threw.</returns>
-        public override Task FlushAsync(CancellationToken cancellationToken) => owner.StartAsync(cancellationToken);
+        /// <returns>A completed task, or a faulted one if a callback threw or the request is over.</returns>
+        public override Task FlushAsync(CancellationToken cancellationToken) =>
+            _owner is { } context ? context.StartAsync(cancellationToken) : Task.FromException(HasLeft());
 
         /// <summary>Appends octets (synchronously: refused unless AllowSynchronousIO).</summary>
         /// <param name="buffer">The octets.</param>
@@ -1273,7 +1388,7 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         public override void Write(byte[] buffer, int offset, int count)
         {
             RequireSynchronous();
-            owner.BodyWrite(buffer.AsSpan(offset, count));
+            Owner.BodyWrite(this, buffer.AsSpan(offset, count));
         }
 
         /// <summary>Appends octets and starts the answer.</summary>
@@ -1286,7 +1401,7 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         {
             try
             {
-                owner.BodyWrite(buffer.AsSpan(offset, count));
+                Owner.BodyWrite(this, buffer.AsSpan(offset, count));
                 return Task.CompletedTask;
             }
             catch (Exception e)
@@ -1303,7 +1418,7 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
         {
             try
             {
-                owner.BodyWrite(buffer.Span);
+                Owner.BodyWrite(this, buffer.Span);
                 return ValueTask.CompletedTask;
             }
             catch (Exception e)
@@ -1314,9 +1429,10 @@ internal sealed unsafe class RequestContext<TContext> : IFeatureCollection, IHtt
 
         /// <summary>Refuses synchronous I/O unless the app allowed it, with Kestrel's message.</summary>
         /// <exception cref="InvalidOperationException">Synchronous I/O is not allowed.</exception>
+        /// <exception cref="ObjectDisposedException">The request is over.</exception>
         private void RequireSynchronous()
         {
-            if (!owner.AllowSynchronousIO)
+            if (!Owner.AllowSynchronousIO)
                 throw new InvalidOperationException("Synchronous operations are disallowed. Call WriteAsync or set AllowSynchronousIO to true instead.");
         }
 

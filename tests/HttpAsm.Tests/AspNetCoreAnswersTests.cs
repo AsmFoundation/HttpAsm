@@ -13,12 +13,14 @@ using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Primitives;
 using BadHttpRequestException = Microsoft.AspNetCore.Http.BadHttpRequestException;
+using IServedRequest = HttpAsm.AspNetCore.Kestrel.Internal.IServedRequest;
 
 namespace HttpAsm.Tests;
 
@@ -298,10 +300,221 @@ public sealed class AspNetCoreAnswersTests
     }
 
     /// <summary>
+    /// What an app was given of one request never reaches another: all of it is kept here beyond its request, and used while the next one, another
+    /// client's, is under way with the very same context of the server's. Whatever a task that nobody awaited may hold - the HttpContext, the
+    /// answer's stream or writer, the headers of either side, the route's values - refuses what it is asked, or has nothing in it. Until 2026-12-28 the server and hosting
+    /// used most of these again with the context, so such a task wrote into the other client's answer, and read its headers.
+    /// </summary>
+    /// <param name="model">The model: "inlined", "ring" (the taker runs it) or "ringpool" (the thread pool does).</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Models))]
+    public async Task WhatAnAppKeepsNeverReachesAnotherRequest(string model)
+    {
+        Platform.RequireLinuxX64();
+        HttpContext kept = null!;
+        object behind = null!;                          // (what serves the request, by which the test knows that the other's is served by the same)
+        IFeatureCollection features = null!;
+        KeyValuePair<Type, object>[] each = [];
+        IHttpResponseBodyFeature content = null!;
+        Stream body = Stream.Null;
+        PipeWriter writer = null!;
+        IHeaderDictionary sent = null!, asked = null!;
+        RouteValueDictionary values = null!;
+        int again = 0;
+        using SemaphoreSlim underWay = new(0), goOn = new(0);
+        await using var host = await StartAsync(model, app => app.Run(async context =>
+        {
+            if (context.Request.Path == "/kept")
+            {
+                (kept, behind, features, body, writer) = (context, Behind(context), context.Features, context.Response.Body, context.Response.BodyWriter);
+                (sent, asked, values) = (context.Response.Headers, context.Request.Headers, context.Request.RouteValues);
+                (each, content) = ([.. features], features.GetRequiredFeature<IHttpResponseBodyFeature>());
+                sent["X-Kept"] = "1";
+                await context.Response.WriteAsync("first");
+                return;
+            }
+            again += ReferenceEquals(behind, Behind(context)) ? 1 : 0;
+            context.Request.RouteValues["secret"] = context.Request.Headers["X-Secret"];
+            context.Response.Headers["X-Own"] = "yes";
+            underWay.Release();
+            await goOn.WaitAsync(Ct);
+            context.Response.Headers["X-After"] = "yes";            // (which it could not, had somebody else started its answer)
+            await context.Response.WriteAsync("second");
+        }));
+        using RawConnection first = new(host.Port), other = new(host.Port, local: IPAddress.Parse("127.0.0.7"));
+        for (int round = 0; again < 5; round++)
+        {
+            // (Which context the next request gets hangs on who is faster: see AsksUntil.)
+            Assert.True(round < 200, "too few requests had the context of the one before them, so this proved nothing");
+            first.Send("GET /kept HTTP/1.1\r\nHost: t\r\n\r\n");
+            Assert.Equal("first", first.ReadResponse().Text);
+            Assert.True(SpinWait.SpinUntil(() => Outcome(() => Task.FromResult(kept.Response.StatusCode)) != "taken", 5000));
+            // (Asked for between the two requests as well, when nothing of any request is there.)
+            string[] between = [Outcome(() => content.Stream.WriteAsync("STRAY"u8.ToArray()).AsTask()), Outcome(() => content.Writer.WriteAsync("STRAY"u8.ToArray()).AsTask()),
+                Outcome(() => { _ = kept.Features; return Task.CompletedTask; }), Outcome(() => { _ = features.Count(); return Task.CompletedTask; })];
+            Assert.All(between, outcome => Assert.Equal("ObjectDisposedException", outcome));
+            other.Send("GET /other HTTP/1.1\r\nHost: t\r\nX-Secret: the other's\r\n\r\n");
+            Assert.True(await underWay.WaitAsync(10_000, Ct), "the other request did not come");
+            (string What, string Outcome)[] outcomes =
+            [
+                ("the response", Outcome(() => kept.Response.WriteAsync("STRAY", Ct))),
+                ("its status", Outcome(() => { kept.Response.StatusCode = 418; return Task.CompletedTask; })),
+                ("its headers", Outcome(() => { kept.Response.Headers["X-Stray"] = "1"; return Task.CompletedTask; })),
+                ("its body", Outcome(() => kept.Response.Body.WriteAsync("STRAY"u8.ToArray()).AsTask())),
+                ("the request", Outcome(() => { _ = kept.Request.Headers["X-Secret"]; return Task.CompletedTask; })),
+                ("the client", Outcome(() => { _ = kept.Connection.RemoteIpAddress; return Task.CompletedTask; })),
+                ("the stream", Outcome(() => body.WriteAsync("STRAY"u8.ToArray()).AsTask())),
+                ("the stream, an array", Outcome(() => body.WriteAsync("STRAY"u8.ToArray(), 0, 5))),
+                ("the stream, at once", Outcome(() => { body.Write("STRAY"u8.ToArray(), 0, 5); return Task.CompletedTask; })),
+                ("the stream's flush", Outcome(() => body.FlushAsync(Ct))),
+                ("the stream's flush, at once", Outcome(() => { body.Flush(); return Task.CompletedTask; })),
+                ("the writer", Outcome(() => writer.WriteAsync("STRAY"u8.ToArray()).AsTask())),
+                ("the writer's memory", Outcome(() => { writer.GetMemory(5); return Task.CompletedTask; })),
+                ("the writer's span", Outcome(() => { writer.GetSpan(5); return Task.CompletedTask; })),
+                ("the writer's count", Outcome(() => { writer.Advance(0); return Task.CompletedTask; })),
+                ("the writer's flush", Outcome(() => writer.FlushAsync(Ct).AsTask())),
+                ("a stream that the feature gives now", Outcome(() => content.Stream.WriteAsync("STRAY"u8.ToArray()).AsTask())),
+                ("a writer that it gives now", Outcome(() => content.Writer.WriteAsync("STRAY"u8.ToArray()).AsTask())),
+                ("the answer's start by the feature", Outcome(() => content.StartAsync(Ct))),
+                ("its end by the feature", Outcome(() => content.CompleteAsync())),
+                ("the features", Outcome(() => { _ = kept.Features; return Task.CompletedTask; })),
+                ("the features that it kept", Outcome(() => { _ = features.Revision; return Task.CompletedTask; })),
+                ("one of them", Outcome(() => { features.Get<IHttpResponseFeature>()!.StatusCode = 418; return Task.CompletedTask; })),
+                ("one of its own", Outcome(() => { features.Set(this); return Task.CompletedTask; })),
+                ("all of them", Outcome(() => { _ = features.Count(); return Task.CompletedTask; })),
+                ("the app's own things", Outcome(() => { kept.Items["stray"] = 1; return Task.CompletedTask; })),
+                ("the services", Outcome(() => { _ = kept.RequestServices; return Task.CompletedTask; })),
+                ("the endpoint", Outcome(() => { kept.SetEndpoint(null); return Task.CompletedTask; })),
+                ("the writer's end", Outcome(() => { writer.Complete(); return Task.CompletedTask; })),
+                ("a header", Outcome(() => { sent["X-Stray"] = "1"; return Task.CompletedTask; })),
+                ("a length", Outcome(() => { sent.ContentLength = 5; return Task.CompletedTask; })),
+                ("no headers", Outcome(() => { sent.Clear(); return Task.CompletedTask; })),
+            ];
+            string?[] read = [.. sent["X-Own"], .. asked["X-Secret"], .. asked.Keys, .. sent.Keys, .. values.Keys];
+            // (And each feature that it took from there, with everything that it has to be read and to be set.)
+            string[] properties = [.. each.SelectMany(pair => pair.Key.GetProperties().SelectMany(property => new[] { property.GetMethod, property.SetMethod })
+                .OfType<System.Reflection.MethodInfo>().Select(method => $"{pair.Key.Name}.{method.Name} " + Outcome(() =>
+                {
+                    object?[] arguments = [.. method.GetParameters().Select(parameter => parameter.ParameterType.IsValueType ? Activator.CreateInstance(parameter.ParameterType) : null)];
+                    method.Invoke(pair.Value, System.Reflection.BindingFlags.DoNotWrapExceptions, null, arguments, null);
+                    return Task.CompletedTask;
+                })))];
+            // (Refusals are in the tasks, for whoever looks there and not at the call.)
+            bool inTheTask = body.FlushAsync(Ct).IsFaulted && writer.FlushAsync(Ct).IsFaulted;
+            goOn.Release();
+            RawResponse got = other.ReadResponse();
+            Assert.Equal((200, "second", "yes", "yes", null), (got.Status, got.Text, got.Field("X-Own"), got.Field("X-After"), got.Field("X-Stray")));
+            Assert.All(outcomes[..^4], each => Assert.Equal((each.What, "ObjectDisposedException"), each));
+            Assert.Equal([("the writer's end", "taken"), ("a header", "InvalidOperationException"), ("a length", "InvalidOperationException"), ("no headers", "InvalidOperationException")], outcomes[^4..]);
+            Assert.Empty(read);
+            Assert.True(inTheTask);
+            // (An answer's headers and its old Body cannot be replaced, whenever somebody tries.)
+            Assert.Equal(["IHttpResponseFeature.set_Body NotSupportedException", "IHttpResponseFeature.set_Headers NotSupportedException"],
+                properties.Where(outcome => !outcome.EndsWith(" ObjectDisposedException", StringComparison.Ordinal)).Order());
+            Assert.InRange(properties.Length, 40, 60);
+        }
+    }
+
+    /// <summary>
+    /// A write that began before its request ended, and that comes to its octets while another client's request has the same context, is refused: here
+    /// it stands still for that long in the memory that it is to write, which is the app's own code (<see cref="Held"/>). By then the stream has said
+    /// whose it is, so nothing but the look that the server takes again under its lock can tell.
+    /// </summary>
+    /// <param name="model">The model: "inlined", "ring" (the taker runs it) or "ringpool" (the thread pool does).</param>
+    /// <param name="writer">Whether it goes to the answer's writer, and not to its stream.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("inlined", false), InlineData("inlined", true), InlineData("ring", false), InlineData("ring", true), InlineData("ringpool", false), InlineData("ringpool", true)]
+    public async Task AWriteThatOutlivesItsRequestEndsInNone(string model, bool writer)
+    {
+        Platform.RequireLinuxX64();
+        object behind = null!;
+        Held held = null!;
+        Task stray = Task.CompletedTask;
+        int again = 0;
+        using SemaphoreSlim underWay = new(0), goOn = new(0);
+        await using var host = await StartAsync(model, app => app.Run(async context =>
+        {
+            if (context.Request.Path == "/kept")
+            {
+                behind = Behind(context);
+                (Stream body, PipeWriter pipe) = (context.Response.Body, context.Response.BodyWriter);
+                stray = Task.Run(() => writer ? pipe.WriteAsync(held.Content).AsTask() : body.WriteAsync(held.Content).AsTask());
+                held.Asked.Wait(10_000);                // (the stray's call has begun, and stands still)
+                await context.Response.WriteAsync("first");
+                return;
+            }
+            again += ReferenceEquals(behind, Behind(context)) ? 1 : 0;
+            _ = (context.Response.Body, context.Response.BodyWriter);
+            underWay.Release();
+            await goOn.WaitAsync(Ct);
+            await context.Response.WriteAsync("second");
+        }));
+        using RawConnection first = new(host.Port), other = new(host.Port, local: IPAddress.Parse("127.0.0.7"));
+        for (int round = 0; again < 3; round++)
+        {
+            // (Which context the next request gets hangs on who is faster: see AsksUntil.)
+            Assert.True(round < 200, "too few requests had the context of the one before them, so this proved nothing");
+            held = new Held("STRAY"u8.ToArray());
+            first.Send("GET /kept HTTP/1.1\r\nHost: t\r\n\r\n");
+            Assert.Equal("first", first.ReadResponse().Text);
+            other.Send("GET /other HTTP/1.1\r\nHost: t\r\n\r\n");
+            Assert.True(await underWay.WaitAsync(10_000, Ct), "the other request did not come");
+            Assert.False(stray.IsCompleted, "the stray did not stand still, so this proves nothing");
+            held.GoOn.Set();
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => stray.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+            goOn.Release();
+            Assert.Equal("second", other.ReadResponse().Text);
+        }
+    }
+
+    /// <summary>What serves a request behind the HttpContext that its app has, and serves others' later: by it a test knows that two requests had the same.</summary>
+    /// <param name="context">The request, while it is under way.</param>
+    /// <returns>The server's object, for its identity alone.</returns>
+    private static object Behind(HttpContext context) => ((IServedRequest)context).Behind;
+
+    /// <summary>Memory that lets whoever reads it wait: what a slow page of a mapped file does by chance, for as long as a test wants.</summary>
+    /// <param name="octets">What is in it.</param>
+    private sealed class Held(byte[] octets) : MemoryManager<byte>
+    {
+        /// <summary>Set as somebody asks for the octets.</summary>
+        public readonly ManualResetEventSlim Asked = new();
+
+        /// <summary>To be set for them to get the octets; ten seconds later they get them anyway.</summary>
+        public readonly ManualResetEventSlim GoOn = new();
+
+        /// <summary>The memory, whose length is known without asking.</summary>
+        public ReadOnlyMemory<byte> Content => CreateMemory(octets.Length);
+
+        /// <summary>The octets, once the test allows it.</summary>
+        /// <returns>All of them.</returns>
+        public override Span<byte> GetSpan()
+        {
+            Asked.Set();
+            GoOn.Wait(10_000);
+            return octets;
+        }
+
+        /// <summary>Nobody pins it here.</summary>
+        /// <param name="elementIndex">Not looked at.</param>
+        /// <returns>Never returns.</returns>
+        /// <exception cref="NotSupportedException">Always.</exception>
+        public override MemoryHandle Pin(int elementIndex = 0) => throw new NotSupportedException();
+
+        /// <summary>Nothing was pinned.</summary>
+        public override void Unpin() { }
+
+        /// <summary>Nothing to let go of.</summary>
+        /// <param name="disposing">Not looked at.</param>
+        protected override void Dispose(bool disposing) { }
+    }
+
+    /// <summary>
     /// What an app does behind its answer reaches nobody: a task that nobody awaited goes on with the response's stream, its writer or its
     /// feature while the context rests, and is refused with content, a status, a header or a callback, or finds that nothing happens. The next
     /// request, which gets that very context, finds a new one. Until 2026-12-28 the octets stood at the front of the next answer, whoever's that
-    /// was. (HttpContext itself is the framework's, and refuses everything once its request is over.)
+    /// was.
     /// </summary>
     /// <param name="model">The model: "inlined", "ring" (the taker runs it) or "ringpool" (the thread pool does).</param>
     /// <returns>The test.</returns>
@@ -311,6 +524,7 @@ public sealed class AspNetCoreAnswersTests
     {
         Platform.RequireLinuxX64();
         HttpContext? kept = null;
+        object behind = null!;
         Stream body = Stream.Null;
         PipeWriter writer = null!;
         IHttpResponseFeature response = null!;
@@ -320,13 +534,13 @@ public sealed class AspNetCoreAnswersTests
         {
             if (context.Request.Path == "/kept")
             {
-                (kept, body, writer) = (context, context.Response.Body, context.Response.BodyWriter);
+                (kept, behind, body, writer) = (context, Behind(context), context.Response.Body, context.Response.BodyWriter);
                 (response, content) = (context.Features.GetRequiredFeature<IHttpResponseFeature>(), context.Features.GetRequiredFeature<IHttpResponseBodyFeature>());
                 await context.Response.WriteAsync("first");
                 writer.GetSpan(4);
                 return;
             }
-            again += ReferenceEquals(kept, context) ? 1 : 0;
+            again += ReferenceEquals(behind, Behind(context)) ? 1 : 0;
             await context.Response.WriteAsync($"{context.Response.StatusCode} {context.Response.Headers.Count} plain");
         }));
         using var connection = new RawConnection(host.Port);
@@ -345,14 +559,16 @@ public sealed class AspNetCoreAnswersTests
                 Outcome(() => { response.StatusCode = 418; return Task.CompletedTask; }),
                 Outcome(() => { response.Headers["X-Late"] = "yes"; return Task.CompletedTask; }),
                 Outcome(() => { response.OnStarting(_ => Task.FromException(new InvalidOperationException("late")), this); return Task.CompletedTask; }),
+                Outcome(() => content.Stream.WriteAsync("LATE"u8.ToArray()).AsTask()),
+                Outcome(() => content.Writer.WriteAsync("LATE"u8.ToArray()).AsTask()),
                 Outcome(() => content.StartAsync()),
                 Outcome(() => content.CompleteAsync()),
                 Outcome(() => { writer.Complete(new InvalidOperationException("late")); return Task.CompletedTask; }),
             ];
             // (A refusal is in the task, for whoever looks there and not at the call.)
             Assert.True(body.WriteAsync("LATE"u8.ToArray(), Ct).IsFaulted && writer.WriteAsync("LATE"u8.ToArray(), Ct).IsFaulted);
-            Assert.Equal(["ObjectDisposedException", "ObjectDisposedException", "ObjectDisposedException", "ArgumentOutOfRangeException", "InvalidOperationException",
-                "InvalidOperationException", "InvalidOperationException", "taken", "taken", "taken"], outcomes);
+            Assert.All(outcomes[..^1], outcome => Assert.Equal("ObjectDisposedException", outcome));
+            Assert.Equal("taken", outcomes[^1]);
             AsksUntil(() => again > round, () =>
             {
                 connection.Send("GET /plain HTTP/1.1\r\nHost: t\r\n\r\n");
@@ -373,19 +589,20 @@ public sealed class AspNetCoreAnswersTests
     public async Task MemoryThatWasNotCountedIsNobodysAfterwards(string model)
     {
         Platform.RequireLinuxX64();
-        HttpContext? kept = null;
+        HttpContext? request = null;            // (its own alone: it says when its request is over)
+        object? kept = null;                    // (what serves it, which a later request has too)
         Memory<byte> lent = default;
         int again = 0;
         await using var host = await StartAsync(model, app => app.Run(async context =>
         {
             if (context.Request.Path == "/lent")
             {
-                kept = context;
+                (request, kept) = (context, Behind(context));
                 await context.Response.WriteAsync("ok");
                 lent = context.Response.BodyWriter.GetMemory(64);
                 return;
             }
-            again += ReferenceEquals(kept, context) ? 1 : 0;
+            again += ReferenceEquals(kept, Behind(context)) ? 1 : 0;
             await context.Response.WriteAsync(new string('a', 200));
             lent.Span.Fill((byte)'X');
         }));
@@ -396,7 +613,7 @@ public sealed class AspNetCoreAnswersTests
             Assert.Equal("ok", connection.ReadResponse().Text);
             // (Its context is there for the next request once this one is over, a moment behind its answer. Under coverage's build that moment was longer than the next request took to come, twenty times
             // of twenty, and the test had proved nothing.)
-            Assert.True(SpinWait.SpinUntil(() => Outcome(() => Task.FromResult(kept!.Response.StatusCode)) != "taken", 5000));
+            Assert.True(SpinWait.SpinUntil(() => Outcome(() => Task.FromResult(request!.Response.StatusCode)) != "taken", 5000));
             AsksUntil(() => again > round, () =>
             {
                 connection.Send("GET /plain HTTP/1.1\r\nHost: t\r\n\r\n");

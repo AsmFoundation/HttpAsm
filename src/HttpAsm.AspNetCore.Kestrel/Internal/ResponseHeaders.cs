@@ -17,7 +17,7 @@ namespace HttpAsm.AspNetCore.Kestrel.Internal;
 /// cref="Most"/> names are the framework's dictionary's, which takes the list over on the first such call.</para>
 /// <para>What nobody could send is refused where the app sets it, as on Kestrel and in its words (<see cref="ThrowIfUnsendable"/>).
 /// The framework's dictionary takes everything.</para>
-/// <para>There is one for each <see cref="RequestContext{TContext}"/>, used again for its next request, as on Kestrel.</para>
+/// <para>There is one for each request, and it ends with it (<see cref="Next"/>): only its arrays are used again.</para>
 /// </remarks>
 internal sealed class ResponseHeaders : IHeaderDictionary
 {
@@ -32,15 +32,29 @@ internal sealed class ResponseHeaders : IHeaderDictionary
     private static readonly SearchValues<char> s_ofValues = SearchValues.Create("\t !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~");
 
     /// <summary>The names, <see cref="_count"/> of them, in the order in which they were set.</summary>
-    private string[] _names = new string[Most];
+    private string[] _names;
     /// <summary>The values under each of them, one at the least.</summary>
-    private StringValues[] _values = new StringValues[Most];
+    private StringValues[] _values;
     /// <summary>How many names there are.</summary>
     private int _count;
     /// <summary>The framework's dictionary, once it has taken over (null: it has not).</summary>
     private HeaderDictionary? _all;
     /// <summary>Whether the answer has started.</summary>
     private bool _isReadOnly;
+
+    /// <summary>The headers of a context's first answer: none yet.</summary>
+    internal ResponseHeaders() : this(new string[Most], new StringValues[Most])
+    {
+    }
+
+    /// <summary>An answer's headers, none yet, in arrays that are there already.</summary>
+    /// <param name="names">The names' array, with nothing in it.</param>
+    /// <param name="values">The values', as long and as empty.</param>
+    private ResponseHeaders(string[] names, StringValues[] values)
+    {
+        _names = names;
+        _values = values;
+    }
 
     /// <summary>Whether the answer has started: from then on every change throws, with the framework's own words.</summary>
     public bool IsReadOnly
@@ -71,6 +85,21 @@ internal sealed class ResponseHeaders : IHeaderDictionary
         _count = 0;
         _all = null;
         _isReadOnly = false;
+    }
+
+    /// <summary>
+    /// Ends these headers with their request. A task that nobody awaited may hold them still: it finds them empty from here on, and closed as they are
+    /// behind an answer, whatever the server does next. The arrays go on to the next request's headers.
+    /// </summary>
+    /// <returns>The next request's: none yet, and its answer has not started.</returns>
+    internal ResponseHeaders Next()
+    {
+        Reset();
+        var next = new ResponseHeaders(_names, _values);
+        _names = [];
+        _values = [];
+        _isReadOnly = true;
+        return next;
     }
 
     /// <summary>

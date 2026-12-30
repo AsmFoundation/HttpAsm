@@ -1,5 +1,7 @@
 using HttpAsm.AspNetCore.Kestrel;
+using HttpAsm.AspNetCore.Kestrel.Internal;
 using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Microsoft.AspNetCore.Hosting;
@@ -33,6 +35,9 @@ public static class WebHostBuilderHttpAsmExtensions
         return hostBuilder.ConfigureServices(services =>
         {
             services.AddSingleton<IServer, HttpAsmServer>();
+            // The server's requests come with an HttpContext of their own (AppHttpContext). An app's own factory stays, whichever of the two calls comes first.
+            if (services.All(service => service.ServiceType != typeof(IHttpContextFactory) || service.ImplementationType == typeof(DefaultHttpContextFactory)))
+                services.AddSingleton<IHttpContextFactory, ServerHttpContextFactory>();
             services.Configure(configure);
         });
     }

@@ -10,6 +10,16 @@ is recorded in docs/DESIGN.md, its decision log first.
 
 ## [Unreleased]
 
+### Security: what an ASP.NET Core application keeps of a request never reaches another one (2026-12-30)
+
+The server used a request's `HttpContext` again for the next one of the same thread, whosever that was, and with it its features, the answer's stream and writer and the headers of both sides. So a task that an application had not awaited, and that went on with them behind its answer, wrote into another client's answer and read its headers; on
+Kestrel it reaches the same connection's next requests. 0.1.0-prerelease1 says so on its page. How often it happens depends on the processors: in a shop with one forgotten `await`, 350 of 400 answers to another client began with the task's line on one processor, and 13 of 400 on sixteen.
+
+All of it is one request's alone now, and ends with it: whoever goes on with any of it behind the request gets an `ObjectDisposedException`, or finds nothing there, whatever request comes next. With the smallest answers that there are, a request costs 3% more processor time for it over HTTP/2 in the default model and 4% more pipelined, and no more that shows over HTTP/1.1 or in `Inlined`: the `HttpContext` is the server's own, 128 octets with its request,
+its response and the answer's writer, where one of .NET's made anew would take 520, and up to 18% more time. An application that wants the values of a request behind its answer takes them along, as before.
+
+**What an application may notice:** `HttpContext` is no `DefaultHttpContext` on this server, so a cast to that class fails. An application that registers an `IHttpContextFactory` of its own gets what that one makes, as before.
+
 ### Fixed: traces, logs and callbacks of ASP.NET Core requests whose handler only passes a task on (2026-12-29)
 
 What goes on behind an application's task - the callbacks of its answer, hosting's telemetry, its line for the finished request - has to run in the request's own flow (its `ExecutionContext`): OpenTelemetry finds the request's activity by it, a log its scope, and `IHttpContextAccessor` the `HttpContext`. The server went on in whatever flow the
