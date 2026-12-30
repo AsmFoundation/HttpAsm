@@ -21,6 +21,10 @@ internal static class QuicApi
     /// register.</summary>
     public const uint CfResume = 0x0008;
 
+    /// <summary>HTTPASM_QUIC_CF_RETRY (2026-12-30): a server's; a connection only for a client whose address a token has proven, any other's
+    /// first datagram being answered with -3, for a Retry; needs a token key.</summary>
+    public const uint CfRetry = 0x0010;
+
     /// <summary>HTTPASM_QUIC_CONNECTION_SIZE: a connection's octets (9,024 since M5's client, C4g, added the reassembly pool that
     /// grows at its end; every offset before it as it was).</summary>
     public const int ConnectionSize = 9024;
@@ -610,7 +614,7 @@ internal sealed unsafe class QuicEndpoint : IDisposable
             NativeMemory.Free(d);
         }
 
-        started = StartAnswer != -1;
+        started = StartAnswer is 0 or -2;
     }
 
     /// <summary>(4c) The events' room a receive or expire gives when its caller names none (at most
@@ -1129,7 +1133,8 @@ internal sealed unsafe class QuicEndpoint : IDisposable
 /// <summary>
 /// A client and a server of the library joined by a simulated network (M4 step 4a-2): datagrams cross after a one-way
 /// delay, in order, unless <see cref="Tamper"/> changes or drops them; the server's first datagram from the client goes
-/// to <see cref="Gate"/> (a stateless answer: Version Negotiation, a Retry) or starts the server's connection. Every
+/// to <see cref="Gate"/> (a stateless answer: Version Negotiation, a Retry) or starts the server's connection, or, where the
+/// server has every address proven (<see cref="QuicApi.CfRetry"/>) and this one is not, is answered with a Retry. Every
 /// datagram is kept as sent (<see cref="Wire"/>), and each side's TLS secrets as they appear (<see cref="Secrets"/>), so a
 /// test opens every packet itself (<see cref="QuicWire"/>). Time is simulated: when nothing moves, the clock jumps to the
 /// earliest deadline and the timers run.
@@ -1325,23 +1330,50 @@ internal sealed class QuicLink : IDisposable
         byte[]? answer = Gate?.Invoke(d);
         if (answer is not null)
         {
-            Wire.Add((false, answer));
-            WirePaths.Add(ServerPath);
-            byte[]? a = Tamper is null ? answer : Tamper(false, answer);
-            if (a is not null)
-            {
-                Client.Receive(a, Now + 2 * Delay);
-            }
-
+            Answer(answer);
             return;
         }
 
         QuicEndpoint server = QuicEndpoint.Accept(ServerSide, d, Now + Delay, arrived, ecn: mark);
         server.AutoConsume = ServerConsumes;
         Accepted.Add(server);
-        if (server.StartAnswer != -1)
+        if (server.StartAnswer is 0 or -2)
         {
             Server = server;
+        }
+        else if (server.StartAnswer == -3)
+        {
+            Answer(Retry(d, arrived));              // its address is to be proven first: what httpasm.h has a server's loop do
+        }
+    }
+
+    /// <summary>A stateless answer of the server's crosses to the client: kept as sent, and tampered with, as a connection's datagrams are.</summary>
+    /// <param name="answer">The datagram.</param>
+    private void Answer(byte[] answer)
+    {
+        Wire.Add((false, answer));
+        WirePaths.Add(ServerPath);
+        byte[]? a = Tamper is null ? answer : Tamper(false, answer);
+        if (a is not null)
+        {
+            Client.Receive(a, Now + 2 * Delay);
+        }
+    }
+
+    /// <summary>The server's Retry (httpasm_quic_send_retry) for a client's first datagram.</summary>
+    /// <param name="datagram">The client's datagram, as it came.</param>
+    /// <param name="path">The path it came on, whose address the Retry's token is good for.</param>
+    /// <returns>The Retry. The test fails where the server makes none.</returns>
+    private unsafe byte[] Retry(byte[] datagram, QuicPath path)
+    {
+        byte[] answer = new byte[256];
+        fixed (byte* d = datagram, a = answer)
+        {
+            QuicHeaderView view;
+            Assert.Equal(0, Native.QuicHeader(d, (nuint)datagram.Length, 8, &view));
+            long length = Native.QuicSendRetry(ServerSide.Config, &view, &path, Now + Delay, a, 256);
+            Assert.True(length > 0, "the server made no Retry");
+            return answer[..(int)length];
         }
     }
 

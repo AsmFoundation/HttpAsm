@@ -162,7 +162,7 @@ cpu_count:
 ;   refusal_status neither 0 nor 400-599, or a TLS configuration init has not filled - its memory
 ;   0; (phase G) a tls_select on a cleartext server; (M4 step 6b) or a QUIC configuration the
 ;   server cannot run - not a server's, no TLS configuration, IDs other than 8 octets, steering
-;   already set, a Retry asked for (the flag or quic_retry_above) without a token key, or one
+;   already set, a Retry asked for (the flag, or a number in quic_retry_above) without a token key, or one
 ;   httpasm_quic_config_init refuses -, or QUIC's options (HTTPASM_SERVER_QUIC_RETRY,
 ;   quic_connections, quic_retry_above) without one; (M4 step 11b) xdp_ifindex without a QUIC
 ;   configuration or with a family listening on its unspecified address (0.0.0.0, ::), or

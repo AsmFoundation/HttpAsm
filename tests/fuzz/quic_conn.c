@@ -116,6 +116,9 @@
  *   - the same answers, events, states and output octets at every tier;
  *   - no read past a datagram (each placed against an inaccessible page, copied afresh: packets are opened in place)
  *     and no write past the connection's memory or the output (each ends against an inaccessible page);
+ *   - (2026-12-30) of a server that has every address proven first (HTTPASM_QUIC_CF_RETRY), given each server input's first datagram before the one under
+ *     test is: never a connection, for no input holds a token sealed under its key - accept answers -1 or -3, the same at every tier, and leaves the
+ *     datagram as it came;
  *   - (C4g) of the room's memory: no write past what was asked for (it ends against an inaccessible page), no touch of it once it
  *     was given back (inaccessible from then on), two blocks out at most (the pool's and the one it left, told from until
  *     the next call), and none once the connection was wiped.
@@ -185,6 +188,8 @@ static httpasm_quic_config server_config, client_config;
  * memory again). test_config: the current input's, for the role under test. */
 static httpasm_quic_config server_variants[32], client_variants[32];
 static const httpasm_quic_config *test_config;
+/* (2026-12-30) The recording's server, but that it has every address proven first (HTTPASM_QUIC_CF_RETRY): what a first datagram gets of it, deliver asks. */
+static httpasm_quic_config proof_config;
 static const uint32_t variant_cc[4] = { HTTPASM_QUIC_CC_NEWRENO, HTTPASM_QUIC_CC_CUBIC, HTTPASM_QUIC_CC_CUBIC,
                                         HTTPASM_QUIC_CC_NEWRENO };
 static const uint32_t variant_slow_start[4] = { HTTPASM_QUIC_SLOW_START_STANDARD, HTTPASM_QUIC_SLOW_START_HYSTART,
@@ -731,6 +736,10 @@ static void setup(void)
     server_config.slow_start = client_config.slow_start = HTTPASM_QUIC_SLOW_START_STANDARD;
     if (httpasm_quic_config_init(&server_config) != 0)
         abort();
+    proof_config = server_config;
+    proof_config.flags |= HTTPASM_QUIC_CF_RETRY;
+    if (httpasm_quic_config_init(&proof_config) != 0 || proof_config.memory != server_config.memory)
+        abort();
     client_config.tls_client = &tls_client;
     client_config.params = params();
     client_config.versions[0] = HTTPASM_QUIC_V1;
@@ -1161,6 +1170,14 @@ static int deliver(struct life *l, int server, const uint8_t *octets, size_t n, 
     uint8_t *placed = fuzz_place(octets, n);
     httpasm_quic_event events[EVENTS_MAX];
     if (server && !l->started) {
+        /* (2026-12-30) A server that has every address proven first: no input's token was sealed under its key, so none proves anything and there is no
+         * connection, whatever the datagram is: no first one (-1), or one for a Retry (-3). It judges before it opens: not an octet has changed. */
+        server_counter = 0;
+        int asked = httpasm_quic_accept(&under_test, &proof_config, memory_room + room_size - proof_config.memory, proof_config.memory, placed, n,
+                                        path, ecn, time);
+        FUZZ_CHECK(asked == -1 || asked == -3, "accept answered %d where the address has to be proven", asked);
+        FUZZ_CHECK(memcmp(placed, octets, n) == 0, "accept changed a datagram that it answered %d", asked);
+        l->hash = mix(l->hash, &asked, 4);
         server_counter = 0;
         int answer = httpasm_quic_accept(&under_test, test_config, memory_room + room_size - test_config->memory,
                                          test_config->memory, placed, n, path, ecn, time);

@@ -170,10 +170,16 @@ typedef struct httpasm_server_options {
                                    refused (CONNECTION_REFUSED), and what else comes of its hello
                                    within half a second with it, room or not */
     uint32_t quic_retry_above;  /* (6b) handshakes in progress on a worker past which a new
-                                   connection whose first Initial carries no token is asked to
-                                   prove its address with a Retry first (RFC 9000 8.1.2: a flood of
-                                   spoofed Initials then costs the server no state); 0: never -
-                                   HTTPASM_SERVER_QUIC_RETRY asks every one. Needs quic->token_key */
+                                   connection whose first Initial carries no token that holds is
+                                   asked to prove its address with a Retry first (RFC 9000 8.1.2: a flood
+                                   of spoofed Initials then costs the server no state). 0, nothing
+                                   said: where quic has a token_key, once they hold half of the
+                                   places that established connections leave of quic_connections -
+                                   invented addresses never get the last places so, and on an
+                                   ordinary day no client pays the round trip -, and never where it
+                                   has none. HTTPASM_QUIC_RETRY_NEVER: never. Any other number needs
+                                   quic->token_key. HTTPASM_SERVER_QUIC_RETRY asks every client,
+                                   whatever stands here */
     /* (M4 step 11b) AF_XDP: the interface index whose NIC's own rings carry QUIC's datagrams, past the kernel's
      * IP and UDP layers (0: none - the kernel's UDP sockets alone). Needs quic set; the server's own addresses -
      * every family it listens on with its address (address4, address6) set, never 0.0.0.0 or ::, which create
@@ -321,7 +327,7 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * in one sendmmsg; the IP layer's own path-MTU discovery is off (IP_PMTUDISC_PROBE): the
  * transport's DPLPMTUD sizes datagrams. A client's first datagram starts a connection (a Version
  * Negotiation answers a version the configuration does not accept; a Retry comes first under
- * HTTPASM_SERVER_QUIC_RETRY or past quic_retry_above), a short header for no connection a stateless
+ * HTTPASM_SERVER_QUIC_RETRY or once quic_retry_above says so), a short header for no connection a stateless
  * reset (both rate-limited), each connection's timers in the worker's microsecond timer heap.
  * The application is chosen by ALPN. "hq-interop" (HTTP/0.9 over QUIC, the QUIC interop runner's):
  * each request a client's bidirectional stream carrying "GET /path\r\n", which reaches the handler
@@ -350,7 +356,13 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * pass over ports that are held so. One that sets the option once it is bound gets a port of its own. */
 #define HTTPASM_SERVER_QUIC_RETRY   0x0008  /* every new QUIC connection proves its address with a
                                               * Retry first (RFC 9000 8.1.2): a round trip more for
-                                              * every client; needs quic->token_key */
+                                              * every client but one that brings a token of an earlier
+                                              * connection's (8.1.3); needs quic->token_key */
+/* options.quic_retry_above's word for never (2026-12-30; until then 0 said it). For a server whose clients are known - behind a
+ * proxy, say - and that would rather spare them the round trip in a rush. Footgun: anybody who can send it 1,200 octets from an
+ * invented address takes one of a worker's places then, and keeps it until quic->params.max_idle_timeout; quic_connections of
+ * them keep every other client out. Needs no token key. */
+#define HTTPASM_QUIC_RETRY_NEVER    0xFFFFFFFFu
 ```
 
 ```c

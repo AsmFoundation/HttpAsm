@@ -261,7 +261,7 @@ RFC9000-7.5-4#1			option	not taken: CRYPTO data past the room after the handshak
 RFC9000-7.5-4#3			design	no CRYPTO frame is discarded after the handshake: one past the room closes the connection (7.5-4#2), one within it is taken
 RFC9000-8.1-2			option	not taken: a server validates a client's address by a Handshake packet (8.1-5), a Retry's token or a NEW_TOKEN's (8.1.3), never by the ID it addresses
 RFC9000-8.1.3-2#2			design	a client keeps a Retry's token for that connection attempt alone (its Initials carry it: quic_recv.asm's ha_quic_retry_in); only NEW_TOKEN frames' tokens are told (the NEW_TOKEN event) for later connections
-RFC9000-8.1.3-2#3			option	not taken: an Initial without the token the server wants is answered with a Retry (HTTPASM_SERVER_QUIC_RETRY, quic_retry_above), and one whose NEW_TOKEN token does not hold is served unvalidated (8.1.3-10#2)
+RFC9000-8.1.3-2#3			option	not taken: an Initial without a token that holds is answered with a Retry where the server asks for one (HTTPASM_SERVER_QUIC_RETRY, quic_retry_above), and is served unvalidated where it does not (8.1.3-10#2)
 RFC9000-8.1.3-4#1			design	a NEW_TOKEN token is the server's sealed box (httpasm_quic_token_seal: AES-GCM under the token key, a nonce of 12 random octets, the client's address as associated data): nothing in it an observer can read or link to the connection that got it
 RFC9000-8.1.3-4#2			design	each NEW_TOKEN frame carries a token sealed fresh under a nonce of 12 random octets (quic_conn.asm's token): no two alike, and a lost one is replaced by a new one (RFC 9000 13.3)
 RFC9000-8.1.3-4#3			option	not taken: whether a token is a Retry's or a NEW_TOKEN's is in its sealed content (its kind), which the server alone reads

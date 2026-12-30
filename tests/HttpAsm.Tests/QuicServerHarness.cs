@@ -79,7 +79,7 @@ internal sealed unsafe class QuicServerConfig : IDisposable
 
     /// <summary>The option edit that hands the configuration to a <see cref="TestServer"/> (with its limits).</summary>
     /// <param name="connections">options.quic_connections (0: 1024).</param>
-    /// <param name="retryAbove">options.quic_retry_above (0: never).</param>
+    /// <param name="retryAbove">options.quic_retry_above (0: by itself, once half full, with a token key; <see cref="ServerIo.QuicRetryNever"/>: never).</param>
     /// <returns>The edit.</returns>
     public TestServer.OptionsEdit Options(uint connections = 0, uint retryAbove = 0)
     {

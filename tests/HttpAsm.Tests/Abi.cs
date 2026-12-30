@@ -867,6 +867,12 @@ internal static class ServerIo
     public const ushort QuicRetry = 0x0008;
 
     /// <summary>
+    /// HTTPASM_QUIC_RETRY_NEVER, a value of <see cref="ServerOptions.QuicRetryAbove"/> and no flag: no client is ever asked for a Retry.
+    /// For a test that fills a worker with handshakes and wants none of them to cost a round trip.
+    /// </summary>
+    public const uint QuicRetryNever = 0xFFFFFFFF;
+
+    /// <summary>
     /// (M4 step 11b) HTTPASM_SERVER_XDP_COPY: AF_XDP in copy mode where the NIC refuses zero-copy (veth, virtio-net) -
     /// for tests only; create refuses it without <see cref="ServerOptions.XdpIfindex"/>.
     /// </summary>
@@ -952,8 +958,9 @@ internal unsafe struct ServerOptions
     public uint QuicConnections;
 
     /// <summary>(M4 step 6b) Handshakes in progress per worker past which a new connection whose first
-    /// Initial has no token is sent a Retry first (0: never; <see cref="ServerIo.QuicRetry"/> asks every
-    /// one). Needs the configuration's token key.</summary>
+    /// Initial has no token is sent a Retry first (0: once they hold half of the places that established connections
+    /// leave, where the configuration has a token key; <see cref="ServerIo.QuicRetryNever"/>: never; <see cref="ServerIo.QuicRetry"/>
+    /// asks every one). A number needs that key.</summary>
     public uint QuicRetryAbove;
 
     /// <summary>(M4 step 11b) The interface whose NIC's rings carry QUIC's datagrams through AF_XDP (0: none). Needs

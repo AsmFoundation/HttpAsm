@@ -10,6 +10,26 @@ is recorded in docs/DESIGN.md, its decision log first.
 
 ## [Unreleased]
 
+### Changed: an HTTP/3 server asks new clients to prove their address by itself, once a worker is half full (2026-12-30)
+
+A client's first QUIC packet needs no secret, so whoever sent 1,024 of them from invented addresses, 1.2 MB, held every place of a worker until `max_idle_timeout`, and the server refused everybody else. With a `token_key` in its configuration it answers with a Retry now once the handshakes in progress hold half of the places that its established
+connections leave of `quic_connections`: a real client repeats the token, a round trip later, and gets in; an invented one never hears of it.
+
+**What a program has to know:** `quic_retry_above` 0 had meant never. It is this rule now, and never has a name:
+
+| To have | Before | Now |
+|---|---|---|
+| a Retry past a number of handshakes | `quic_retry_above = 512` | the same |
+| a Retry for every client | `HTTPASM_SERVER_QUIC_RETRY` | the same |
+| no Retry | `quic_retry_above = 0` | `quic_retry_above = HTTPASM_QUIC_RETRY_NEVER`, or no `token_key` |
+
+### Security: a token that proves nothing no longer goes past an HTTP/3 server's Retry (2026-12-30)
+
+A server that asks new clients to prove their address - all of them with `HTTPASM_SERVER_QUIC_RETRY`, or past `quic_retry_above` handshakes - let in whoever had put anything into the token field of the first packet, the address unproven; one octet was enough. So a flood from invented addresses took every place of a worker all the same. (It was no way to
+have the server flood somebody else: three times what came is all that an unproven address is sent.) It is so in 0.1.0-prerelease1. The token has to hold now, be it a Retry's or that of an earlier connection from the same address; whoever brings another one is asked for a Retry, as a client without any.
+
+**For a program that runs QUIC connections in a loop of its own:** it had the same hole and no way to see it, for `httpasm_quic_accept` serves such a client and says nothing. With the configuration's new flag `HTTPASM_QUIC_CF_RETRY` it answers -3 to every client whose address nothing has proven, and `httpasm_quic_send_retry` makes the datagram to send back.
+
 ### Security: what an ASP.NET Core application keeps of a request never reaches another one (2026-12-30)
 
 The server used a request's `HttpContext` again for the next one of the same thread, whosever that was, and with it its features, the answer's stream and writer and the headers of both sides. So a task that an application had not awaited, and that went on with them behind its answer, wrote into another client's answer and read its headers; on

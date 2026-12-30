@@ -2245,7 +2245,10 @@ HTTPASM_QUIC_CF_RESUME          equ 0x0008  ; (5d) a server's Careful Resume (RF
                                             ; tokens carry what it observed of the client's path, and a
                                             ; connection whose token carries it starts near that rate;
                                             ; needs .token_key and .resume_claims
-HTTPASM_QUIC_CF_KNOWN           equ 0x000F
+HTTPASM_QUIC_CF_RETRY           equ 0x0010  ; a server's: a connection only for an address that a token has
+                                            ; proven (httpasm_quic_accept answers -3 to every other client's
+                                            ; first datagram, for a Retry); needs .token_key
+HTTPASM_QUIC_CF_KNOWN           equ 0x001F
 HTTPASM_QUIC_CC_DEFAULT         equ 0       ; (5b) config.cc: the default controller - (5e) CUBIC, the
                                             ; best across the simulator's grid
 HTTPASM_QUIC_CC_NEWRENO         equ 1       ; (5b) RFC 9002 7's NewReno

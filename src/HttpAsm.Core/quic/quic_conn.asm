@@ -85,7 +85,9 @@ QC_RESUME_LIFE      equ 300000000   ; (5d) config.resume_lifetime's default, us:
                                     ; 4.3.1-3 quotes RFC 7661's bound on an unvalidated window's life)
 QC_DAY              equ 86400000000 ; microseconds
 QC_RETRY_LIFE       equ 10000000
-QA_LENT             equ httpasm_quic_header_view_size + 8   ; in accept's frame: the handshake's part of the memory, or 0
+QA_TOKEN            equ httpasm_quic_header_view_size       ; in accept's frame: what ha_quic_token_in answered (a dword)
+QA_PROVEN           equ httpasm_quic_header_view_size + 4   ; whether its caller has the address proven first (a dword: not 0)
+QA_LENT             equ httpasm_quic_header_view_size + 8   ; the handshake's part of the memory, or 0
 QA_FRAME            equ httpasm_quic_header_view_size + 16  ; accept's frame: with six pushes, 16-aligned
 
 section .bss
@@ -467,15 +469,18 @@ httpasm_quic_config_init:
     jne     .resume_life
     mov     qword [r12 + httpasm_quic_config.resume_lifetime], QC_RESUME_LIFE
 .resume_life:
-    test    eax, HTTPASM_QUIC_CF_RESUME
-    jz      .resume_checked
+    ; An address that has to be proven (HTTPASM_QUIC_CF_RETRY) is a client's, and what proves it a token under the key.
+    test    eax, HTTPASM_QUIC_CF_RESUME | HTTPASM_QUIC_CF_RETRY
+    jz      .tokens_checked
     test    eax, HTTPASM_QUIC_CF_SERVER
     jz      .refused
     cmp     qword [r12 + httpasm_quic_config.token_key], 0
     je      .refused
+    test    eax, HTTPASM_QUIC_CF_RESUME
+    jz      .tokens_checked
     cmp     qword [r12 + httpasm_quic_config.resume_claims], 0
     je      .refused
-.resume_checked:
+.tokens_checked:
     ; The role's TLS configuration, with HTTPASM_TLS_QUIC, and not the other's.
     test    eax, HTTPASM_QUIC_CF_SERVER
     jz      .client
@@ -1196,17 +1201,20 @@ ha_quic_session_split:
 ;   Initial in a version the configuration accepts, in a datagram of 1,200 octets or more
 ;   (RFC9000-14.1-4#1: smaller ones are discarded), its Destination Connection ID of 8 octets or
 ;   more (7.2-3) - or a shorter one our Retry gave, which its valid Retry token names; else -1,
-;   nothing kept. Its token, when there is one, is opened (ha_quic_token_in).
+;   nothing kept. Its token, when there is one, is opened (ha_quic_token_in). (2026-12-30) Where the
+;   address has to be proven first - the configuration's HTTPASM_QUIC_CF_RETRY, or the driver's word
+;   (ha_quic_accept_lent) - and no token has proven it: -3, nothing kept, before a key is made.
 ;   Then our ID drawn and its reset token made, the Initial keys from the packet's Destination
 ;   Connection ID, our parameters encoded, TLS started (the early-data context: the configuration's
 ;   own parameters and version list, stable across its connections), and the datagram taken as
-;   httpasm_quic_receive takes it. Returns 0, -1 - also when no Initial in it opened, and what was made for it is undone then -, or
-;   -2 (closing already).
+;   httpasm_quic_receive takes it. Returns 0, -1 - also when no Initial in it opened, and what was made for it is undone then -,
+;   -2 (closing already), or -3.
 ; -----------------------------------------------------------------------------
 global httpasm_quic_accept:function (httpasm_quic_accept.end - httpasm_quic_accept)
 align 16
 httpasm_quic_accept:
-    xor     r10d, r10d                      ; the memory is one block
+    xor     r10d, r10d                      ; the memory is one block,
+    xor     r11d, r11d                      ; and whether the address must be proven the configuration's word alone
 .given:                                     ; (ha_quic_accept_lent comes in here)
     push    rbx
     push    r12
@@ -1214,8 +1222,9 @@ httpasm_quic_accept:
     push    r14
     push    r15
     push    rbp
-    sub     rsp, QA_FRAME                        ; the header view, then the token's answer, then r10
+    sub     rsp, QA_FRAME                        ; the header view, then the token's answer, r11d and r10
     mov     [rsp + QA_LENT], r10
+    mov     [rsp + QA_PROVEN], r11d
     mov     rbx, rdi
     mov     r12, rsi                        ; the configuration
     mov     r13, rdx                        ; memory
@@ -1295,15 +1304,25 @@ httpasm_quic_accept:
     ; the address; an invalid Retry token closes the connection (INVALID_TOKEN, RFC9000-8.1.2-5).
     mov     rdi, rsp
     call    ha_quic_token_in
-    mov     [rsp + httpasm_quic_header_view_size], eax  ; (its answer: 0, or -INVALID_TOKEN)
+    mov     [rsp + QA_TOKEN], eax           ; (its answer: 0, or -INVALID_TOKEN)
     ; A Destination ID under 8 octets stands only as our Retry's own, named by its token; an invalid
     ; Retry token is answered below (INVALID_TOKEN), anything else is no connection.
     test    eax, eax
     jnz     .id_checked
     cmp     byte [rsp + httpasm_quic_header_view.dcid_length], 8
-    jae     .id_checked
+    jae     .id_stands
     test    dword [rbx + ha_quic_conn.flags], QF_RETRIED
     jz      .refused
+.id_stands:
+    ; (2026-12-30) An address that has to be proven, and nothing here has proven it: as a client without a token, for its caller to ask
+    ; for one (RFC 9000 8.1.3-10#2). Until then such a client was served unvalidated, so any octet in the token field went past a server
+    ; that asked every client for a Retry. Before the draws, the keys and TLS: whoever invents addresses is to cost no more than this look.
+    mov     ecx, [r12 + httpasm_quic_config.flags]
+    and     ecx, HTTPASM_QUIC_CF_RETRY
+    or      ecx, [rsp + QA_PROVEN]
+    jz      .id_checked
+    test    dword [rbx + ha_quic_conn.paths + ha_quic_pth.flags], PF_VALIDATED  ; (slot 0: the path it came on)
+    jz      .unproven
 .id_checked:
     ; Our ID (4c: steered to this configuration's worker when it asks) and its stateless reset token,
     ; with a preferred address's ID and token when we offer one: the table's sequences 0 and 1.
@@ -1375,7 +1394,7 @@ httpasm_quic_accept:
     test    eax, eax
     jnz     .refused
     ; An invalid Retry token: close at once with INVALID_TOKEN (its CONNECTION_CLOSE answers).
-    mov     eax, [rsp + httpasm_quic_header_view_size]
+    mov     eax, [rsp + QA_TOKEN]
     test    eax, eax
     jz      .take
     neg     eax
@@ -1409,6 +1428,10 @@ httpasm_quic_accept:
     pop     r12
     pop     rbx
     ret
+.unproven:
+    call    ha_quic_scrub
+    mov     eax, -3
+    jmp     .done
 .refused:
     call    ha_quic_scrub
 .refused_early:
@@ -1420,9 +1443,10 @@ httpasm_quic_accept:
 ; ha_quic_accept_lent - httpasm_quic_accept with the memory in two blocks: the connection's own part, and its handshake's, which
 ; comes back when the handshake is over (ha_quic_handshake_over) or the connection is (httpasm_quic_wipe). For our server's driver, whose workers
 ; lend one such block to one handshake after another: a connection then has the 100 KiB for a round trip and not for its life.
-;   In: httpasm_quic_accept's arguments, but rdx the first part's memory (ha_quic_layout's rdx octets; rcx is not looked at), and r10
-;   the handshake's (the rest of ha_quic_layout's rax), 16-aligned, whatever is in it. Out: as httpasm_quic_accept. After -1 both
-;   blocks are the caller's again, wiped where anything secret was written.
+;   In: httpasm_quic_accept's arguments, but rdx the first part's memory (ha_quic_layout's rdx octets; rcx is not looked at), r10
+;   the handshake's (the rest of ha_quic_layout's rax), 16-aligned, whatever is in it, and r11d not 0 where this client's address has to be
+;   proven first, as HTTPASM_QUIC_CF_RETRY has every client's: the driver goes by the handshakes that it holds. Out: as httpasm_quic_accept.
+;   After -1 and -3 both blocks are the caller's again, wiped where anything secret was written.
 ; -----------------------------------------------------------------------------
 global ha_quic_accept_lent:function hidden (ha_quic_accept_lent.end - ha_quic_accept_lent)
 align 16

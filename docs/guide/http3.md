@@ -27,8 +27,8 @@ behind a balancer, say. See [Alt-Svc](../architecture/http/alt-svc.md).
 | Option | Default | When to change it |
 |---|---|---|
 | `quic_connections` | 1,024 per worker | more concurrent QUIC clients per worker; each takes some 50 KiB while it is idle, and 190 KiB at the most with the usual limits ([Memory and threads](../architecture/memory-and-threads.md#a-servers-buffers)) |
-| `quic_retry_above` | never | a number of handshakes in progress past which new clients prove their address first: cheap insurance against spoofed floods |
-| `HTTPASM_SERVER_QUIC_RETRY` | off | every new client proves its address: a round trip more for each |
+| `quic_retry_above` | by itself, with a token key | new clients prove their address first, by a Retry, once the handshakes in progress on a worker hold half of the places that its established connections leave of `quic_connections`; so whoever invents addresses never gets the last places, and on an ordinary day nobody pays the round trip. A number of yours: past so many handshakes. `HTTPASM_QUIC_RETRY_NEVER`: never. (In 0.1.0-prerelease1 nothing set is never; the next version is not released yet) |
+| `HTTPASM_SERVER_QUIC_RETRY` | off | every new client proves its address: a round trip more for each that has no token of an earlier connection. (In 0.1.0-prerelease1 any octets in place of a token went past it, and past `quic_retry_above`) |
 | `HTTPASM_SERVER_URING` | epoll | servers whose traffic is mostly large answers over QUIC: io_uring measured 7-12% less of the server's work for 1 MiB answers |
 | `config.cc`, `config.slow_start` | CUBIC with HyStart++ | the default measured best across 216 simulated networks |
 | `config.flight` | 256 packets | paths whose bandwidth times round trip passes what 256 datagrams carry (about 30 Mbit/s at 80 ms) |
@@ -56,6 +56,8 @@ the static table alone, so its answers never block a stream.
   on many systems as installed. What finds no room is dropped, and its sender slows down. That is enough for a client uploading alone. With
   eight at once a busy server took 474 uploads of 1 MiB a second with all it asks for, and 328 with 208 KiB:
   `sysctl -w net.core.rmem_max=4194304` where clients upload over HTTP/3.
+- **Without a `token_key` the server cannot ask for proof of an address.** A first packet needs no secret: 1,024 of them from invented addresses, 1.2 MB in all, fill a worker, and it refuses every client until `params.max_idle_timeout` has
+  ended theirs. Give the configuration the key, and draw a new one with each start if you have nowhere to keep it: only clients that come back with an older token pay a round trip then.
 - **A slow client is not cut yet.** `idle_timeout_ms` and `min_data_rate` are for HTTP/1.1 and HTTP/2: over HTTP/3 a client
   that sends a PING now and then keeps its connection and its streams for as long as it likes, whatever it has sent or
   read of them. `quic_connections`, `initial_max_streams_bidi`, `max_body` and the size of your answers bound what it

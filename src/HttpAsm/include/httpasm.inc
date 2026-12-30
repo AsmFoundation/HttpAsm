@@ -36,7 +36,8 @@ struc httpasm_server_options
     ; (6b) QUIC on UDP beside TCP (httpasm.h): the configuration (0: TCP alone) and its limits.
     .quic:              resq 1  ; const httpasm_quic_config *: a server's, TLS with HTTPASM_TLS_QUIC
     .quic_connections:  resd 1  ; per worker at most (0: 1024)
-    .quic_retry_above:  resd 1  ; handshakes in progress per worker past which a Retry comes first (0: never)
+    .quic_retry_above:  resd 1  ; handshakes in progress per worker past which a Retry comes first (0: half of the places that
+                                ; established connections leave, with a token key; HTTPASM_QUIC_RETRY_NEVER: never)
     ; (M4 step 11b) AF_XDP's datapath (httpasm.h): the interface whose NIC's rings QUIC's datagrams use (0: none).
     .xdp_ifindex:       resd 1
     .pad_xdp:           resd 1  ; (C's padding to the struct's 8-octet alignment, named here)
@@ -56,6 +57,7 @@ HTTPASM_SERVER_URING        equ 0x0001  ; io_uring per worker, epoll where refus
 HTTPASM_SERVER_IPV4         equ 0x0002  ; listen on address4
 HTTPASM_SERVER_IPV6         equ 0x0004  ; listen on address6 (IPV6_V6ONLY)
 HTTPASM_SERVER_QUIC_RETRY   equ 0x0008  ; (6b) every new QUIC connection proves its address with a Retry first
+HTTPASM_QUIC_RETRY_NEVER    equ 0xFFFFFFFF  ; in .quic_retry_above, no flag: never (httpasm.h says what that leaves open)
 HTTPASM_SERVER_NO_ALT_SVC   equ 0x0010  ; (7d) no Alt-Svc advertisement of HTTP/3 on HTTPS answers (httpasm.h)
 HTTPASM_SERVER_XDP_COPY     equ 0x0020  ; (11b) AF_XDP in copy mode where zero-copy is refused: for tests (httpasm.h)
 HTTPASM_SERVER_NO_LISTEN    equ 0x0040  ; (M5's client, C0) no listener: the workers carry posted upstream requests alone
@@ -499,7 +501,7 @@ extern httpasm_xdp_program          ; int (port, address4, address6, map_fd, out
 extern httpasm_quic_config_init     ; int (config): 0, -1 (fills config->memory)
 extern httpasm_quic_config_h3_client ; int (config, tls): 0, -1: an HTTP/3 client's, the library's choices (M5 C4a)
 extern httpasm_quic_connect         ; int (c, config, memory, length, path, tls, now): 0, -1
-extern httpasm_quic_accept          ; int (c, config, memory, length, datagram, size, path, now): 0, -1, -2
+extern httpasm_quic_accept          ; int (c, config, memory, length, datagram, size, path, ecn, now): 0, -1, -2, -3
 extern httpasm_quic_receive         ; int64_t (c, datagram, size, path, ecn, now, events, capacity): events, -1
 extern httpasm_quic_send            ; int64_t (c, out, capacity, now, burst): octets, -1
 extern httpasm_quic_deadline        ; uint64_t (c): the next timer, UINT64_MAX none

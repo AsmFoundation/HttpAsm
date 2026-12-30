@@ -743,7 +743,8 @@ public sealed class QuicServerTests
     /// server's first datagram), then connects with its token and is served. An Initial whose Destination ID is under 8
     /// octets - no client's first (RFC 9000 7.2) - gets no Retry (httpasm_quic_send_retry refuses it) and nothing else.
     /// (M4 step 12a) RFC 9001 4.3-1's MAY, taken: such a server makes no connection - holds no partial ClientHello - for an
-    /// address a Retry has not validated.</summary>
+    /// address that no token has validated (true of clients that bring a token since 2026-12-30:
+    /// <see cref="ATokenThatProvesNothingIsAskedForARetry"/>).</summary>
     [Fact]
     [Requirement("RFC9001-4.3-1")]
     public void AsksEveryClientForARetryWhenTold()
@@ -821,6 +822,170 @@ public sealed class QuicServerTests
         using var third = new QuicUdpClient(world, server.Port);
         Assert.True(third.Connect());
         Assert.False(IsRetry(third.Received[0]));
+    }
+
+    /// <summary>(2026-12-30) With nothing said of Retries a server that has a token key asks for them by itself, once the handshakes in
+    /// progress hold half of the places that established connections leave: so many clients, rounded up, begin without one, the next is asked,
+    /// and gets in and is served while the others hold theirs. Of the places that are left, not of the cap: beside 600 established connections of
+    /// 1,024 whoever invents addresses would have the other 424 before 512 handshakes came together.</summary>
+    /// <param name="connections">options.quic_connections.</param>
+    /// <param name="established">How many clients connect first, and stay.</param>
+    /// <param name="unasked">How many handshakes the server then lets begin without a Retry.</param>
+    [Theory]
+    [InlineData(2, 0, 1)]
+    [InlineData(4, 0, 2)]
+    [InlineData(5, 0, 3)]
+    [InlineData(6, 3, 2)]
+    [InlineData(6, 4, 1)]
+    public void AsksForARetryByItselfOnceHalfFull(int connections, int established, int unasked)
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, "ok"), workers: 1, edit: quic.Options(connections: (uint)connections));
+        using var world = HqWorld();
+        List<QuicUdpClient> clients = [];
+        try
+        {
+            for (int i = 0; i < established; i++)
+            {
+                clients.Add(new QuicUdpClient(world, server.Port));
+                Assert.True(clients[^1].Connect());
+                Assert.False(IsRetry(clients[^1].Received[0]), $"the connection {i + 1} was asked for a Retry");
+                // (answered: so its handshake is over for the server too, which counts it among the established from here on)
+                Assert.Equal("ok", Encoding.ASCII.GetString(clients[^1].Get("/").Body));
+            }
+
+            for (int i = 0; i < unasked; i++)
+            {
+                clients.Add(new QuicUdpClient(world, server.Port));
+                Assert.False(IsRetry(FirstAnswer(clients[^1])), $"the handshake {i + 1} was asked for a Retry");
+            }
+
+            var next = new QuicUdpClient(world, server.Port);
+            clients.Add(next);
+            Assert.True(IsRetry(FirstAnswer(next)), $"beside {unasked} handshakes the next one was not asked for a Retry");
+            Assert.True(next.Connect());
+            Assert.Equal("ok", Encoding.ASCII.GetString(next.Get("/").Body));
+        }
+        finally
+        {
+            clients.ForEach(c => c.Dispose());
+        }
+    }
+
+    /// <summary>(2026-12-30) A token is worth what it proves. Whichever way a server comes to ask - every client, by its flag or by its configuration's;
+    /// past a number of handshakes; by itself, half full -, a client with one octet in the token field is asked for a Retry as one without a token is,
+    /// and gets in by it; and one that brings the token of an earlier connection from its address gets in without. Until then any octet in that field
+    /// went past every one of them: a server that asked every client held what an invented address had sent it, until its idle timeout. A server that
+    /// has no reason to ask yet asks for no token's sake: it serves the client at once, its address unproven.</summary>
+    /// <param name="asks">The way the server comes to ask.</param>
+    /// <param name="asked">Whether it asks the client whose token proves nothing.</param>
+    [Theory]
+    [InlineData("every client", true)]
+    [InlineData("every client, by the configuration", true)]
+    [InlineData("past a number", true)]
+    [InlineData("by itself", true)]
+    [InlineData("nobody yet", false)]
+    [Requirement("RFC9000-8.1.3-10#2", "RFC9000-8.1.3-10#3")]
+    public unsafe void ATokenThatProvesNothingIsAskedForARetry(string asks, bool asked)
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig(configure: c => c->Flags |= asks == "every client, by the configuration" ? QuicApi.CfRetry : 0);
+        using var server = new TestServer(x => x.Respond(200, "ok"), workers: 1, flags: asks == "every client" ? ServerIo.QuicRetry : (ushort)0,
+            edit: quic.Options(connections: asked ? 6u : 12u, retryAbove: asks == "past a number" ? 3u : 0));
+        using var world = HqWorld();
+        using var earlier = new QuicUdpClient(world, server.Port);
+        Assert.True(earlier.Connect());
+        earlier.Pump(() => earlier.Connection.Events.Any(e => e.Kind == QuicApi.EventNewToken), what: "the server's NEW_TOKEN");
+        byte[] token = earlier.Connection.Events.First(e => e.Kind == QuicApi.EventNewToken).Data!;
+        Assert.Equal("ok", Encoding.ASCII.GetString(earlier.Get("/").Body));    // (its handshake is over for the server too)
+        List<QuicUdpClient> strangers = [];
+        try
+        {
+            // three handshakes under way, for the servers that count: one connection of six stands, so three fill half of what it leaves
+            for (int i = 0; i < 3; i++)
+            {
+                strangers.Add(new QuicUdpClient(world, server.Port));
+                _ = FirstAnswer(strangers[^1]);
+            }
+
+            using var garbage = new QuicUdpClient(world, server.Port);
+            Assert.Equal(0, garbage.Connection.SetToken([0x5a]));
+            Assert.True(garbage.Connect());
+            Assert.True(IsRetry(garbage.Received[0]) == asked, asked ? "an octet in the token field went past the Retry" : "a Retry without a reason");
+            Assert.Equal("ok", Encoding.ASCII.GetString(garbage.Get("/").Body));
+
+            using var known = new QuicUdpClient(world, server.Port);
+            Assert.Equal(0, known.Connection.SetToken(token));
+            Assert.True(known.Connect());
+            Assert.False(IsRetry(known.Received[0]), "a token that proves its address was asked for another");
+            Assert.Equal("ok", Encoding.ASCII.GetString(known.Get("/").Body));
+        }
+        finally
+        {
+            strangers.ForEach(c => c.Dispose());
+        }
+    }
+
+    /// <summary>(2026-12-30) Three times as many first packets as a worker has places, each well formed and from an address that never answers again.
+    /// Where nothing was said of Retries a real client gets in all the same, by way of one, also when each of the others has an octet in its token field.
+    /// Told never to ask (HTTPASM_QUIC_RETRY_NEVER, which needs no token key), or with no key to ask by, the server has no place left and refuses it, as every
+    /// server did until then: that shows that the flood is one.</summary>
+    /// <param name="retryAbove">options.quic_retry_above.</param>
+    /// <param name="tokenKey">Whether the configuration has a token key.</param>
+    /// <param name="tokens">Whether the flood's packets carry a token, which proves nothing.</param>
+    /// <param name="served">Whether the real client gets in.</param>
+    [Theory]
+    [InlineData(0u, true, false, true)]
+    [InlineData(0u, true, true, true)]
+    [InlineData(0u, false, false, false)]
+    [InlineData(ServerIo.QuicRetryNever, true, false, false)]
+    [InlineData(ServerIo.QuicRetryNever, false, false, false)]
+    public void AFloodOfFirstPacketsLeavesRoomForWhoProvesAnAddress(uint retryAbove, bool tokenKey, bool tokens, bool served)
+    {
+        Platform.RequireLinuxX64();
+        const int places = 6;
+        using var quic = new QuicServerConfig(tokenKey: tokenKey);
+        using var server = new TestServer(x => x.Respond(200, "ok"), workers: 1, edit: quic.Options(connections: places, retryAbove: retryAbove));
+        using var world = HqWorld();
+        List<QuicUdpClient> strangers = [];
+        try
+        {
+            for (int i = 0; i < 3 * places; i++)
+            {
+                strangers.Add(new QuicUdpClient(world, server.Port));
+                Assert.Equal(0, tokens ? strangers[^1].Connection.SetToken([0x5a]) : 0);
+                _ = FirstAnswer(strangers[^1]);     // (a handshake's flight, a Retry or a refusal: each is judged before the next comes)
+            }
+
+            using var client = new QuicUdpClient(world, server.Port);
+            Assert.Equal(served, client.Connect());
+            if (served)
+            {
+                Assert.True(IsRetry(client.Received[0]));
+                Assert.Equal("ok", Encoding.ASCII.GetString(client.Get("/").Body));
+            }
+            else
+            {
+                Assert.Equal((0x02UL, QuicApi.EfPeer), (client.Closed!.A, client.Closed.Flags & QuicApi.EfPeer));   // CONNECTION_REFUSED
+            }
+        }
+        finally
+        {
+            strangers.ForEach(c => c.Dispose());
+        }
+    }
+
+    /// <summary>Sends a client's first datagrams and looks at the first one that the server answers with, which stays in the socket: the
+    /// client has not read it, so its handshake goes no further until it is pumped.</summary>
+    /// <param name="client">The client, just made.</param>
+    /// <returns>The datagram.</returns>
+    private static byte[] FirstAnswer(QuicUdpClient client)
+    {
+        client.Flush();
+        Assert.True(client.Socket.Poll(5_000_000, SelectMode.SelectRead), "the server answered no Initial");
+        byte[] datagram = new byte[65536];
+        return datagram[..client.Socket.Receive(datagram, SocketFlags.Peek)];
     }
 
     /// <summary>Whether a datagram is a version 1 Retry: a long header (0x80), the fixed bit, type 3.</summary>

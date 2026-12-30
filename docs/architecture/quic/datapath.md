@@ -71,7 +71,11 @@ slot - with linear probing and no tombstones, sized to twice the IDs the connect
 A datagram for no connection:
 
 - **a client's Initial** (1,200 octets at least) starts one - or gets a Retry first when the server asks every
-  client for one, or past the handshakes in progress the caller set; past the worker's connection cap, while it
+  client for one, or once the worker is half full: the handshakes in progress hold half of the places that its
+  established connections leave, or as many as the caller set. That is one comparison, for with C places and c
+  connections, h of them in their handshakes, it is where h reaches C - c. Who brings a token that holds, a Retry's or
+  one of an earlier connection from the same address, is not asked; any other token counts as none (in
+  0.1.0-prerelease1 it went past the Retry). Past the worker's connection cap, while it
   stops, or with no memory for one, it gets CONNECTION_REFUSED in an Initial (RFC 9000 5.2.2). So does the rest
   of that client's hello for half a second, though there be room again by then: a hello with a post-quantum key
   share takes two datagrams, and the second alone would open a connection for a client that is gone;

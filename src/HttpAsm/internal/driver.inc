@@ -220,7 +220,8 @@ struc server
     ; this start's worker steering (one secret odd multiplier for every worker's IDs).
     .quic:              resq 1  ; const httpasm_quic_config *, or 0
     .quic_connections:  resd 1  ; per worker at most (options.quic_connections, or QD_CONNECTIONS)
-    .quic_retry_above:  resd 1  ; handshakes in progress past which a Retry comes first (0: never)
+    .quic_retry_above:  resd 1  ; handshakes in progress past which a Retry comes first; 0: once they hold half of the places
+                                ; that established connections leave; HTTPASM_QUIC_RETRY_NEVER: never (asked for, or for want of a token key)
     .steer:             resd 1  ; this start's M (odd; 0 with one worker: no steering)
     .steer_shift:       resd 1  ; S = 32 - the bits that name the workers
     .port_asked:        resd 1  ; (6b) the options' port: 0 (any) lets a start whose socket finds the

@@ -681,6 +681,38 @@ public sealed unsafe class QuicConnEdgeTests
         return [.. c];
     }
 
+    /// <summary>A client's tokens, each with what it does for the client's address: "validated"; "unvalidated", as none would leave it; or "invalid", a
+    /// Retry's that does not hold. One list for a server that serves an unproven address and for one that has every address proven first.</summary>
+    public static TheoryData<string, string> Tokens => new()
+    {
+        { "none", "unvalidated" },
+        { "new token", "validated" },
+        { "new token, short life set", "validated" },
+        { "new token, other version", "unvalidated" },
+        { "new token, future", "unvalidated" },
+        { "new token, future, any life", "unvalidated" },
+        { "new token, too old", "unvalidated" },
+        { "kind 3", "unvalidated" },
+        { "kind 3 with port", "unvalidated" },
+        { "too short", "unvalidated" },
+        { "new token, other length", "unvalidated" },
+        { "new token, an observation", "validated" },
+        { "not ours", "unvalidated" },
+        { "too long", "unvalidated" },
+        { "retry kind without port", "unvalidated" },
+        { "retry, other port", "unvalidated" },
+        { "retry", "validated" },
+        { "retry, life set", "validated" },
+        { "retry, other version", "invalid" },
+        { "retry, future", "invalid" },
+        { "retry, too old", "invalid" },
+        { "retry, odcid 21", "invalid" },
+        { "retry, rscid 21", "invalid" },
+        { "retry, extra octet", "invalid" },
+        { "retry, other length", "invalid" },
+        { "retry, other id", "invalid" },
+    };
+
     /// <summary>
     /// Every rule a server judges a client's token by (ha_quic_token_in; RFC 9000 8.1.2-8.1.4), each met by a token sealed
     /// under the server's own key or another's: a NEW_TOKEN token that holds validates the address (the server's first
@@ -698,45 +730,41 @@ public sealed unsafe class QuicConnEdgeTests
     /// (M4 step 12a) The kind tells the server how it gave each token (RFC 9000 8.1.1-1); lifetimes - a day, a Retry's
     /// 10 seconds - bound each (8.1.3-3) and so its replay (8.1.4-5#1, 21.3-2). A Retry token bound to another port of the
     /// client's address opens to nothing - the port is bound in (8.1.4-3: the source port held constant) - and leaves the
-    /// client unvalidated, as any token not ours.
+    /// client unvalidated, as any token not ours, or none at all.
     /// </summary>
     /// <param name="what">The token's case.</param>
     /// <param name="expected">"validated", "unvalidated" or "invalid".</param>
     [Theory]
-    [InlineData("new token", "validated")]
-    [InlineData("new token, short life set", "validated")]
-    [InlineData("new token, other version", "unvalidated")]
-    [InlineData("new token, future", "unvalidated")]
-    [InlineData("new token, future, any life", "unvalidated")]
-    [InlineData("new token, too old", "unvalidated")]
-    [InlineData("kind 3", "unvalidated")]
-    [InlineData("kind 3 with port", "unvalidated")]
-    [InlineData("too short", "unvalidated")]
-    [InlineData("new token, other length", "unvalidated")]
-    [InlineData("new token, an observation", "validated")]
-    [InlineData("not ours", "unvalidated")]
-    [InlineData("too long", "unvalidated")]
-    [InlineData("retry kind without port", "unvalidated")]
-    [InlineData("retry, other port", "unvalidated")]
-    [InlineData("retry", "validated")]
-    [InlineData("retry, life set", "validated")]
-    [InlineData("retry, other version", "invalid")]
-    [InlineData("retry, future", "invalid")]
-    [InlineData("retry, too old", "invalid")]
-    [InlineData("retry, odcid 21", "invalid")]
-    [InlineData("retry, rscid 21", "invalid")]
-    [InlineData("retry, extra octet", "invalid")]
-    [InlineData("retry, other length", "invalid")]
-    [InlineData("retry, other id", "invalid")]
+    [MemberData(nameof(Tokens))]
     [Requirement("RFC9000-8.1.3-10#1", "RFC9000-8.1.3-10#2", "RFC9000-8.1.2-5", "RFC9000-8.1.4-4#2", "RFC9369-5-2", "RFC9369-4.1-2#3")]
     [Requirement("RFC9000-8.1.1-1", "RFC9000-8.1.3-3", "RFC9000-8.1.4-5#1", "RFC9000-21.3-2", "RFC9000-8.1.4-3")]
-    public void JudgesAClientsTokenByEveryRule(string what, string expected)
+    public void JudgesAClientsTokenByEveryRule(string what, string expected) => JudgeToken(what, expected, proven: false);
+
+    /// <summary>
+    /// (2026-12-30) The same tokens at a server that gives a connection only to an address that is proven (HTTPASM_QUIC_CF_RETRY). One that holds
+    /// gets its connection at once, and a Retry token that does not hold its INVALID_TOKEN, as from any server. Every other token does what none
+    /// would: httpasm_quic_accept answers -3 and keeps nothing - all of the memory that a connection would have had holds numbers alone -, and the
+    /// client that is then sent a Retry comes back with the Retry's token and connects (RFC 9000 8.1.3-10#2). Until then such a server had no way to
+    /// learn that a token had proven nothing, and served its client.
+    /// </summary>
+    /// <param name="what">The token's case.</param>
+    /// <param name="expected">"validated", "unvalidated" or "invalid".</param>
+    [Theory]
+    [MemberData(nameof(Tokens))]
+    [Requirement("RFC9000-8.1.3-10#2", "RFC9000-8.1.3-10#3", "RFC9000-8.1.2-5")]
+    public void GivesAConnectionToAProvenAddressAloneWhenAsked(string what, string expected) => JudgeToken(what, expected, proven: true);
+
+    /// <summary>One client with one token at one server, for the two theories above.</summary>
+    /// <param name="what">The token's case.</param>
+    /// <param name="expected">What the token does for the client's address: "validated", "unvalidated" or "invalid".</param>
+    /// <param name="proven">Whether the server gives a connection to a proven address alone (HTTPASM_QUIC_CF_RETRY).</param>
+    private static void JudgeToken(string what, string expected, bool proven)
     {
         Platform.RequireLinuxX64();
         using var world = new QuicWorld();
         byte[] leaf = QuicWorld.P256.Certificate;
-        using var server = new QuicSide(world, true, chain: Enumerable.Repeat(leaf, (9000 / leaf.Length) + 1).ToArray(),
-            configure: c =>
+        using var server = new QuicSide(world, true, flags: proven ? QuicApi.CfRetry : 0,
+            chain: Enumerable.Repeat(leaf, (9000 / leaf.Length) + 1).ToArray(), configure: c =>
             {
                 if (what.Contains("life set", StringComparison.Ordinal))
                 {
@@ -759,6 +787,7 @@ public sealed unsafe class QuicConnEdgeTests
         using var other = new QuicSide(world, true);
         byte[] token = what switch
         {
+            "none" => [],
             "new token" or "new token, short life set" => Seal(server, Content(2, QuicApi.V1, now - 30_000_000), false),
             "new token, other version" => Seal(server, Content(2, QuicApi.V2, now - 1000), false),
             "new token, future" or "new token, future, any life" => Seal(server, Content(2, QuicApi.V1, now + 60_000_000), false),
@@ -783,12 +812,32 @@ public sealed unsafe class QuicConnEdgeTests
             _ => Seal(server, Content(1, QuicApi.V1, now - 1000, odcid, [.. dcid[..7], 0xff]), true),
         };
         using var link = new QuicLink(client, server, now: now);
-        Assert.Equal(0, link.Client.SetToken(token));
+        if (token.Length != 0)
+        {
+            Assert.Equal(0, link.Client.SetToken(token));
+        }
+
         List<byte[]> flight = link.Client.Send(link.Now);
         Assert.Equal(dcid, QuicModel.ReadHeader(flight[0], 8)!.Dcid);
         foreach (byte[] d in flight)
         {
             link.Cross(true, d);
+        }
+
+        if (proven && expected == "unvalidated")
+        {
+            Assert.Null(link.Server);
+            Assert.All(link.Accepted, e =>
+            {
+                Assert.Equal((-3, QuicApi.StateClosed), (e.StartAnswer, e.State));
+                Assert.Empty(QuicWipeTests.Octets(e.Memory));
+            });
+            int asked = link.Accepted.Count;
+            link.Run();                             // (the link has answered each with a Retry; the client takes the first)
+            Assert.Equal(asked + 1, link.Accepted.Count);
+            Assert.Equal((0, QuicApi.StateConnected), (link.Accepted[^1].StartAnswer, link.Server!.State));
+            Assert.Equal(QuicApi.StateConnected, link.Client.State);
+            return;
         }
 
         QuicEndpoint accepted = Assert.Single(link.Accepted);
@@ -879,7 +928,8 @@ public sealed unsafe class QuicConnEdgeTests
     /// tokens SHOULD NOT be accepted multiple times): a token of the server's, made an hour ago, validates its client's
     /// address - the server's first flight, past three times what came, goes out whole - and the same token on a second
     /// connection leaves that client unvalidated (exactly three times). Without a register the same token validates both
-    /// connections (bound to its client's address and its lifetime alone).
+    /// connections (bound to its client's address and its lifetime alone). (2026-12-30) So a server that has every address proven
+    /// gives the second no connection, but asks for another proof.
     /// </summary>
     /// <param name="register">The server keeps a claims register.</param>
     [Theory]
@@ -920,6 +970,12 @@ public sealed unsafe class QuicConnEdgeTests
 
         Assert.True(Validated());
         Assert.Equal(!register, Validated());
+        server.Config->Flags |= QuicApi.CfRetry;
+        using var third = new QuicSide(world, false);
+        using var again = new QuicLink(third, server, now: now);
+        Assert.Equal(0, again.Client.SetToken(token));
+        again.Cross(true, again.Client.Send(again.Now)[0]);
+        Assert.Equal(register ? -3 : 0, again.Accepted[0].StartAnswer);
     }
 
     /// <summary>
@@ -993,7 +1049,8 @@ public sealed unsafe class QuicConnEdgeTests
     /// datagram of 1,200 octets whose header does not parse (a Destination ID of 21 octets in version 1, RFC 9000 17.2);
     /// a client Initial whose Destination ID is under 8 octets (7.2-3#1) and whose token is nobody's - only our own
     /// Retry's token can make such an ID stand. The same Initial with an 8-octet ID and the same token is a connection,
-    /// its token ignored (8.1.3-10#2).
+    /// its token ignored (8.1.3-10#2). (2026-12-30) A server that has every address proven refuses the short one no less, for a Retry names a
+    /// client's first ID and this is none's (-1, not -3); and asks the other for its proof.
     /// </summary>
     [Fact]
     [Requirement("RFC9000-7.2-3#1")]
@@ -1002,6 +1059,7 @@ public sealed unsafe class QuicConnEdgeTests
         Platform.RequireLinuxX64();
         using var world = new QuicWorld();
         using var server = new QuicSide(world, true);
+        using var asks = new QuicSide(world, true, flags: QuicApi.CfRetry);
         using var client = new QuicSide(world, false);
         using var link = new QuicLink(client, server);
         List<byte[]> flight = link.Client.Send(link.Now);
@@ -1030,8 +1088,31 @@ public sealed unsafe class QuicConnEdgeTests
             Assert.Equal(-1, shortId.StartAnswer);
         }
 
+        using (QuicEndpoint shortId = QuicEndpoint.Accept(asks, Initial([1, 2, 3, 4]), link.Now))
+        {
+            Assert.Equal(-1, shortId.StartAnswer);
+        }
+
         using QuicEndpoint taken = QuicEndpoint.Accept(server, Initial([1, 2, 3, 4, 5, 6, 7, 8]), link.Now);
         Assert.Equal(0, taken.StartAnswer);
+        using QuicEndpoint asked = QuicEndpoint.Accept(asks, Initial([1, 2, 3, 4, 5, 6, 7, 8]), link.Now);
+        Assert.Equal(-3, asked.StartAnswer);
+    }
+
+    /// <summary>(2026-12-30) httpasm_quic_config_init takes HTTPASM_QUIC_CF_RETRY where a proof can be judged: from a server with a token key. A
+    /// client's, or a server's without the key, would have been ignored, or would have left every client outside: -1.</summary>
+    [Fact]
+    public void RefusesToAskForAProofItCannotJudge()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var asks = new QuicSide(world, true, flags: QuicApi.CfRetry);
+        Assert.Equal(0, asks.Answer);
+        using var keyless = new QuicSide(world, true, flags: QuicApi.CfRetry, tokenKey: false);
+        Assert.Equal(-1, keyless.Answer);
+        AesGcmKey* key = asks.TokenKey;                     // (a key of its own, so that the role alone refuses it)
+        using var client = new QuicSide(world, false, flags: QuicApi.CfRetry, configure: c => c->TokenKey = key);
+        Assert.Equal(-1, client.Answer);
     }
 
     /// <summary>

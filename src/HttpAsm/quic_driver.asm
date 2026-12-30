@@ -20,7 +20,8 @@
 ; the flow on that socket's queue, and only a peer that moves is handed over after; a long header of a version the
 ; configuration does not accept gets a Version Negotiation (from a datagram of 1,200 octets or more); a client's
 ; Initial (1,200 octets at least) starts a connection - or, under HTTPASM_SERVER_QUIC_RETRY or past quic_retry_above
-; handshakes, without a token, gets a Retry first (RFC 9000 8.1.2); a short header whose ID could be ours gets a
+; handshakes (nothing said: once they hold half of the places that established connections leave), without a token that
+; proves its address, gets a Retry first (RFC 9000 8.1.2); a short header whose ID could be ours gets a
 ; stateless reset (RFC 9000 10.3: the token from the ID under the configuration's static key, the reset smaller than
 ; what it answers). (M4 step 12a) A client's Initial the worker will not take - past its connection cap, while it stops,
 ; with no memory for one - gets CONNECTION_REFUSED in an Initial (RFC 9000 5.2.2-5: httpasm_quic_send_refusal), (M5's
@@ -499,7 +500,8 @@ section .text
 ; application context of the caller's (the server sets it), and a trial httpasm_quic_config_init of a copy (steered,
 ; when there are workers to steer to, and with that context) that must accept it - and each
 ; worker gets its state: the quicw, its receive and send areas, the ID table and the heap's array, sized to the
-; connection cap. A Retry asked for needs the token key. Without a configuration, QUIC's own options (the Retry flag,
+; connection cap. A Retry asked for needs the token key; where nothing is said of it the server sends them by itself
+; under load, if it has that key (server.quic_retry_above). Without a configuration, QUIC's own options (the Retry flag,
 ; quic_connections, quic_retry_above) are refused: they would be ignored.
 ;   In: rdi = the server (workers allocated, its flags copied), rsi = the options. Out: eax 0, or -EINVAL / -ENOMEM
 ;   (what was made stays for free_server, which ha_qd_free each worker). Keeps rbx, rbp, r12-r15.
@@ -549,11 +551,19 @@ ha_qd_create:
 .cid_ok:
     cmp     dword [r13 + httpasm_quic_config.steer], 0
     jne     .out                            ; the server steers: the caller leaves it
-    ; A Retry, always or under load, seals its token with the token key.
+    ; The configuration's word for a Retry to every client is the flag's: one switch from here on, looked at before a connection is made.
+    test    dword [r13 + httpasm_quic_config.flags], HTTPASM_QUIC_CF_RETRY
+    jz      .retry_told
+    or      dword [rbx + server.flags], HTTPASM_SERVER_QUIC_RETRY
+.retry_told:
+    ; A Retry seals its token with the token key, so who asks for one, always or past a number of handshakes, has to give
+    ; it. Nothing said and HTTPASM_QUIC_RETRY_NEVER ask for none: 0 and the largest number, which less 1 are the two largest.
     test    dword [rbx + server.flags], HTTPASM_SERVER_QUIC_RETRY
     jnz     .needs_key
-    cmp     dword [r12 + httpasm_server_options.quic_retry_above], 0
-    je      .key_ok
+    mov     ecx, [r12 + httpasm_server_options.quic_retry_above]
+    dec     ecx
+    cmp     ecx, HTTPASM_QUIC_RETRY_NEVER - 1
+    jae     .key_ok
 .needs_key:
     cmp     qword [r13 + httpasm_quic_config.token_key], 0
     je      .out
@@ -640,7 +650,13 @@ ha_qd_create:
     test    eax, eax
     cmovz   eax, ecx
     mov     [rbx + server.quic_connections], eax
+    ; (With a key 0 stays 0, by which qd_start_connection asks for a Retry by itself. Without one nothing was said, or never:
+    ; a number was refused above.)
     mov     eax, [r12 + httpasm_server_options.quic_retry_above]
+    cmp     qword [r13 + httpasm_quic_config.token_key], 0
+    jne     .retry_above
+    mov     eax, HTTPASM_QUIC_RETRY_NEVER
+.retry_above:
     mov     [rbx + server.quic_retry_above], eax
     ; Each worker's state.
     xor     r14d, r14d
@@ -1401,8 +1417,15 @@ qd_lent_back:
 ; 64,000 rounds in which clients came to a server of one connection until its slot was free); answered with a Retry when
 ; the server asks
 ; every client for one (HTTPASM_SERVER_QUIC_RETRY) or holds quic_retry_above handshakes, and the Initial carries no
-; token (a token is a Retry's or a NEW_TOKEN's: httpasm_quic_accept validates it); else a connection
-; (httpasm_quic_accept), routed by its handshake ID and the client's original Destination ID.
+; token that proves its address (a Retry's or a NEW_TOKEN's, which the core judges: ha_quic_accept_lent's -3; until 2026-12-30 any
+; octets in the token field passed for one); else a connection (httpasm_quic_accept), routed by its handshake ID and the client's
+; original Destination ID.
+;   (2026-12-30) Where nothing was said of Retries (server.quic_retry_above 0) they begin once the handshakes in progress
+; hold half of the places that established connections leave: a well-formed first packet takes no secret, only 1,200
+; octets, so quic_connections of them from invented addresses had filled a worker until the configuration's idle timeout,
+; and the next client was refused. Of the places, not of the cap: beside 600 established connections of 1,024 invented
+; ones would have the other 424 before they were 512. With C places, c connections and h handshakes among them
+; that is h >= (C - (c - h)) / 2, or h >= C - c.
 ;   In: rbx = the worker, r12 = its quicw, rdi = the header view, rsi = the datagram, edx = its octets, rcx = its path,
 ;   r8d = its ECN mark. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -1411,6 +1434,7 @@ SC_DATA     equ 8
 SC_SIZE     equ 16
 SC_PATH     equ 24
 SC_ECN      equ 32
+SC_PROVE    equ 36      ; not 0: its address has to be proven first
 SC_BURST    equ 40      ; an httpasm_quic_burst for a Retry (48)
 SC_SCID     equ 88      ; httpasm_quic_scid's pointer
 SC_FRAME    equ 96      ; one push and 96: rsp aligned for the calls
@@ -1424,6 +1448,7 @@ qd_start_connection:
     mov     [rsp + SC_SIZE], edx
     mov     [rsp + SC_PATH], rcx
     mov     [rsp + SC_ECN], r8d
+    mov     dword [rsp + SC_PROVE], 0
     cmp     dword [rbx + worker.stopping], 0
     jne     .refuse                         ; a stopping worker starts nothing
     mov     rax, [rbx + worker.server]
@@ -1439,13 +1464,18 @@ qd_start_connection:
     jnz     .retry_asked
     mov     ecx, [rax + server.quic_retry_above]
     test    ecx, ecx
-    jz      .accept
+    jnz     .retry_judged
+    mov     ecx, [rax + server.quic_connections]
+    sub     ecx, [r12 + quicw.conns]        ; (1 at the least: the cap is looked at above, so the first client is never asked)
+.retry_judged:
     cmp     [r12 + quicw.handshakes], ecx
     jb      .accept
 .retry_asked:
+    mov     dword [rsp + SC_PROVE], 1
     mov     rdi, [rsp + SC_VIEW]
     cmp     qword [rdi + httpasm_quic_header_view.token_length], 0
-    jne     .accept                         ; a token came: accept validates it
+    jne     .accept                         ; a token came: the core says whether it proves anything (.unproven)
+.ask:
     call    ha_udp_slot
     lea     rdi, [r12 + quicw.config]
     mov     rsi, [rsp + SC_VIEW]
@@ -1489,10 +1519,13 @@ qd_start_connection:
     mov     r8, [rsp + 32 + SC_DATA]
     mov     r9d, [rsp + 32 + SC_SIZE]
     mov     r10, [r13 + qconn.lent]         ; and its handshake's
+    mov     r11d, [rsp + 32 + SC_PROVE]
     call    ha_quic_accept_lent
     add     rsp, 32
     cmp     eax, -1
     je      .not_started
+    cmp     eax, -3
+    je      .unproven
     ; Started: counted, listed, routed. (-2: started and closing already - its close goes out with the send pass,
     ; which then ends it.) The list's head goes through rcx: eax still holds accept's answer for the test below - until
     ; 2026-12-08 the head went through rax, the test compared the old head's low half with -2, and a connection the
@@ -1570,6 +1603,13 @@ qd_start_connection:
     mov     rdi, r13
     call    free wrt ..plt
     jmp     .out
+.unproven:
+    ; -3: its token is none of ours, too old, another address's or taken before, and this client's address has to be proven. No connection, and
+    ; nothing to wipe, as above: asked for a Retry as if it had brought none (RFC 9000 8.1.3-10#2), which an honest client answers.
+    call    qd_lent_back
+    mov     rdi, r13
+    call    free wrt ..plt
+    jmp     .ask
 .refused_lately:
     mov     rdi, [rsp + SC_VIEW]
     mov     rdi, [rdi + httpasm_quic_header_view.dcid]

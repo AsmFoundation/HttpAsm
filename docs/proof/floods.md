@@ -66,6 +66,12 @@ not have caught it: only the runs without Content-Length did.
 PortSwigger's 12 HTTP/2 permutations (CR LF in values, names with spaces, stuffed pseudo-fields, `h2CL`)
 are each refused before any handler sees them.
 
+## A flood of first packets
+
+Over QUIC a client's first packet needs no secret and asks for a connection. `QuicServerTests` sends a worker three times as many as it has places, each well formed and each from an address that never answers
+again, and then a real client. It gets in and is served, by way of a Retry: the server asks for one once such handshakes hold half of what established connections leave. It does so too when each packet of the flood
+carries a token, for none of them holds. The same flood on a server that is told never to ask, or has no key to ask by, shuts the real client out.
+
 ## Also held
 
 The HTTP/1.1 parser's differential fuzzer compares every input with llhttp and picohttpparser (see

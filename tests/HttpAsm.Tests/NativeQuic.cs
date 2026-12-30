@@ -442,7 +442,8 @@ internal static unsafe partial class Native
     /// <param name="ecn">(5b) The datagram's ECN mark (HTTPASM_QUIC_ECN_*): its packets count it as a receive's do.</param>
     /// <param name="now">Now, microseconds.</param>
     /// <returns>0 (under way), -1 (no connection: drop it, or answer with Version Negotiation or a Retry), -2 (started
-    /// and already closing).</returns>
+    /// and already closing), -3 (no connection until the client proves its address: answer with a Retry; with
+    /// <see cref="QuicApi.CfRetry"/> alone).</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_quic_accept")]
     internal static partial int QuicAccept(byte* connection, QuicConfig* config, byte* memory, nuint length, byte* datagram,
         nuint size, QuicPath* path, uint ecn, ulong now);

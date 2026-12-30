@@ -7888,6 +7888,17 @@ int httpasm_quic_steer_program(uint32_t multiplier, uint32_t shift, void *out);
                                               * names that address, from the same local one */
 #define HTTPASM_QUIC_CF_RESUME       0x0008  /* (5d) a server's Careful Resume (RFC 9959; see above):
                                               * needs token_key and resume_claims */
+#define HTTPASM_QUIC_CF_RETRY        0x0010  /* (2026-12-30) a server's: a connection only for a client whose
+                                              * address a token of ours has proven. httpasm_quic_accept
+                                              * answers -3 to every other one's first datagram, for
+                                              * httpasm_quic_send_retry to answer. Footgun: a loop that
+                                              * asks by the look of the token field, without this flag,
+                                              * is passed by any octet in it: accept serves a client
+                                              * whose token does not hold, its address unproven. Two
+                                              * configurations, one with the flag, ask some clients and
+                                              * not others. Needs token_key. In a server's options
+                                              * (httpasm_server_options.quic) it is
+                                              * HTTPASM_SERVER_QUIC_RETRY */
 #define HTTPASM_QUIC_CC_DEFAULT      0       /* (5b) config.cc: the default congestion controller -
                                               * (5e) CUBIC, measured the best across the network
                                               * simulator's grid of rates, round trips, losses,
@@ -8327,8 +8338,9 @@ typedef struct httpasm_quic_connection {
  * HTTPASM_QUIC_IDS_MAX, an mtu outside HTTPASM_QUIC_MTU_MIN-65,535, an even steer, a steer_shift
  * outside 1-31, a worker of 2^(32 - steer_shift) or more, or steering with IDs under 4 octets, or
  * (5b) a cc that names no controller, or (5c) a slow_start that names no slow start, or (5d)
- * HTTPASM_QUIC_CF_RESUME for a client, or without a token_key or resume_claims, or (5e) a flight
- * outside HTTPASM_QUIC_FLIGHT_MIN-_MAX. */
+ * HTTPASM_QUIC_CF_RESUME for a client, or without a token_key or resume_claims, or
+ * HTTPASM_QUIC_CF_RETRY for a client or without a token_key, or (5e) a flight outside
+ * HTTPASM_QUIC_FLIGHT_MIN-_MAX. */
 int httpasm_quic_config_init(httpasm_quic_config *config);
 
 /* (M5's client, C4a) Fills config whole with the library's own choices for an HTTP/3 client over tls (a client's,
@@ -8366,11 +8378,15 @@ int httpasm_quic_connect(httpasm_quic_connection *c, const httpasm_quic_config *
  * names the original connection IDs (an invalid one closes with INVALID_TOKEN, 8.1.2); a
  * NEW_TOKEN's validates the address - and (5d) with HTTPASM_QUIC_CF_RESUME, one that carries an
  * observation within resume_lifetime, made for this server address, whose claim is free, starts
- * Careful Resume. Returns 0 (the handshake under way: httpasm_quic_send next),
+ * Careful Resume. A NEW_TOKEN's that does not hold - none of ours, too old, another address's or
+ * version's - is as none: the client's address stays unproven, and three times what it sends is all
+ * it gets until it answers (8.1). Returns 0 (the handshake under way: httpasm_quic_send next),
  * -1 (no connection, and nothing kept: not such a first datagram, or one in which no Initial
  * opened - drop it, or answer it with
- * httpasm_quic_version_negotiation / httpasm_quic_send_retry), or -2 (started and already
- * closing: send what httpasm_quic_send gives, then wipe it). */
+ * httpasm_quic_version_negotiation / httpasm_quic_send_retry), -2 (started and already
+ * closing: send what httpasm_quic_send gives, then wipe it), or -3 (with HTTPASM_QUIC_CF_RETRY alone:
+ * nothing in it proves the client's address; no connection, and nothing kept: answer it with
+ * httpasm_quic_send_retry). */
 int httpasm_quic_accept(httpasm_quic_connection *c, const httpasm_quic_config *config,
                         uint8_t *memory, size_t length, const uint8_t *datagram, size_t size,
                         const httpasm_quic_path *path, uint32_t ecn, uint64_t now);
@@ -8807,10 +8823,16 @@ typedef struct httpasm_server_options {
                                    refused (CONNECTION_REFUSED), and what else comes of its hello
                                    within half a second with it, room or not */
     uint32_t quic_retry_above;  /* (6b) handshakes in progress on a worker past which a new
-                                   connection whose first Initial carries no token is asked to
-                                   prove its address with a Retry first (RFC 9000 8.1.2: a flood of
-                                   spoofed Initials then costs the server no state); 0: never -
-                                   HTTPASM_SERVER_QUIC_RETRY asks every one. Needs quic->token_key */
+                                   connection whose first Initial carries no token that holds is
+                                   asked to prove its address with a Retry first (RFC 9000 8.1.2: a flood
+                                   of spoofed Initials then costs the server no state). 0, nothing
+                                   said: where quic has a token_key, once they hold half of the
+                                   places that established connections leave of quic_connections -
+                                   invented addresses never get the last places so, and on an
+                                   ordinary day no client pays the round trip -, and never where it
+                                   has none. HTTPASM_QUIC_RETRY_NEVER: never. Any other number needs
+                                   quic->token_key. HTTPASM_SERVER_QUIC_RETRY asks every client,
+                                   whatever stands here */
     /* (M4 step 11b) AF_XDP: the interface index whose NIC's own rings carry QUIC's datagrams, past the kernel's
      * IP and UDP layers (0: none - the kernel's UDP sockets alone). Needs quic set; the server's own addresses -
      * every family it listens on with its address (address4, address6) set, never 0.0.0.0 or ::, which create
@@ -8938,7 +8960,7 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * in one sendmmsg; the IP layer's own path-MTU discovery is off (IP_PMTUDISC_PROBE): the
  * transport's DPLPMTUD sizes datagrams. A client's first datagram starts a connection (a Version
  * Negotiation answers a version the configuration does not accept; a Retry comes first under
- * HTTPASM_SERVER_QUIC_RETRY or past quic_retry_above), a short header for no connection a stateless
+ * HTTPASM_SERVER_QUIC_RETRY or once quic_retry_above says so), a short header for no connection a stateless
  * reset (both rate-limited), each connection's timers in the worker's microsecond timer heap.
  * The application is chosen by ALPN. "hq-interop" (HTTP/0.9 over QUIC, the QUIC interop runner's):
  * each request a client's bidirectional stream carrying "GET /path\r\n", which reaches the handler
@@ -8967,7 +8989,13 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * pass over ports that are held so. One that sets the option once it is bound gets a port of its own. */
 #define HTTPASM_SERVER_QUIC_RETRY   0x0008  /* every new QUIC connection proves its address with a
                                               * Retry first (RFC 9000 8.1.2): a round trip more for
-                                              * every client; needs quic->token_key */
+                                              * every client but one that brings a token of an earlier
+                                              * connection's (8.1.3); needs quic->token_key */
+/* options.quic_retry_above's word for never (2026-12-30; until then 0 said it). For a server whose clients are known - behind a
+ * proxy, say - and that would rather spare them the round trip in a rush. Footgun: anybody who can send it 1,200 octets from an
+ * invented address takes one of a worker's places then, and keeps it until quic->params.max_idle_timeout; quic_connections of
+ * them keep every other client out. Needs no token key. */
+#define HTTPASM_QUIC_RETRY_NEVER    0xFFFFFFFFu
 
 /* (M4 step 7d) How clients learn of HTTP/3 (RFC 9114 3.1.1, RFC 7838): a server that serves it - quic
  * set, "h3" among quic->tls_server's ALPN names - and speaks TLS on TCP (tls set) advertises it on the

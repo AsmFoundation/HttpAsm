@@ -25,7 +25,7 @@ The body is read whole before the handler runs, on every version: streaming bodi
 | Output waiting to be sent | 1 MiB | the connection is not read until it drains |
 | A stop's grace for exchanges in flight | 5 s | whatever remains closes |
 | QUIC connections a worker holds | 1,024 (`quic_connections`) | the next client is refused (CONNECTION_REFUSED), and what else comes of its hello within half a second |
-| Handshakes in progress on a worker before new clients must prove their address | never (`quic_retry_above`: 0) | above the number set, a new client whose first Initial carries no token gets a Retry first |
+| Handshakes in progress on a worker before new clients must prove their address | half of the places that established connections leave, where the configuration has a token key, else never (`quic_retry_above`; in 0.1.0-prerelease1 never unless it is set) | a new client whose first Initial carries no token that holds gets a Retry first |
 
 See [Timers and timeouts](../engine/timers.md) for how the windows are judged.
 

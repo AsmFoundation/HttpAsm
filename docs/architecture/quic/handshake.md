@@ -41,8 +41,12 @@ shorter one. And an Initial packet in it has to open: noise in the shape of one 
   and `httpasm_quic_send` answers 0 when that limit holds.
 - **A Retry** asks the client to prove its address first (RFC 9000 8.1.2): sealed tokens bound to the
   client's address, with the original IDs inside. HttpAsm's server sends Retries to every new client on
-  request, or once a worker's handshakes in progress pass a number the caller sets - so a flood of spoofed
-  Initials costs no state.
+  request, and by itself once a worker's handshakes in progress hold half of the places that its established connections
+  leave (or pass a number the caller sets) - so a flood of spoofed Initials never takes a worker's last places.
+  A loop of your own asks by `HTTPASM_QUIC_CF_RETRY`: `httpasm_quic_accept` then answers -3 to a client whose
+  address nothing has proven, and `httpasm_quic_send_retry` makes the datagram to send back. Do not go by whether
+  there is a token: without the flag a client whose token does not hold is served, its address unproven (RFC
+  9000 8.1.3). The flag is not in 0.1.0-prerelease1.
 - **NEW_TOKEN tokens** let a returning client skip the Retry, and carry Careful Resume's observation (see
   [Congestion control](congestion-control.md)). Each is bound to its client's address and valid for a day by
   default; with a claims register (`token_claims`, a replay filter of the caller's) each validates once (RFC
