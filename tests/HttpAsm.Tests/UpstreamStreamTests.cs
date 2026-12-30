@@ -188,10 +188,11 @@ public sealed unsafe class UpstreamStreamTests
     {
         Platform.RequireLinuxX64();
         byte[] data = Data(200 * 1024, 18);
+        var rest = new Gate();
         using var origin = new StreamOrigin((socket, _) =>
         {
             Send(socket, Head(data.Length), data.AsSpan(0, 1000));
-            Pause.AtLeast(50);
+            rest.Pass();                                                    // (no pause: a busy worker had 4,096 octets to give after 50 ms)
             socket.Send(data.AsSpan(1000));
             return StreamOrigin.Next.Serve;
         });
@@ -202,6 +203,7 @@ public sealed unsafe class UpstreamStreamTests
             int lent = 1;
             var call = engine.Post(up, "/", pull: true, onStream: c => lent = c.StartRead(4096));
             (int length, int status) = call.WaitRead();
+            rest.Open();
             Assert.Equal(0, lent);
             Assert.Equal((1000, 0), (length, status));
             while (status == 0)

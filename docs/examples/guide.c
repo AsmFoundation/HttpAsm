@@ -85,6 +85,14 @@ int server_1(httpasm_handler handler)
     return error;
 }
 
+/* The server, "Targets that are no URIs": the options of the page's first block. */
+uint32_t server_2(httpasm_server_options options);
+uint32_t server_2(httpasm_server_options options)
+{
+#include "server-2.inc"
+    return options.limits.flags;
+}
+
 /* CPU tiers, of the architecture's pages: whole by itself. */
 int cpu_tiers_1(void);
 int cpu_tiers_1(void)
