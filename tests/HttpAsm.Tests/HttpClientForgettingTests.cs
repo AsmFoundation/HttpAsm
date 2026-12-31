@@ -529,8 +529,9 @@ public sealed class HttpClientForgettingTests
     }
 
     /// <summary>
-    /// A place that was forgotten costs nothing: each of many left nothing behind of the library's memory (<see cref="OwnHeap"/>), and of .NET's (<see cref="ManagedHeap"/>) a small part of the 500 octets and more that one of them takes as long as it is known. Judged by the middle one of all the
-    /// differences between a round and the one before, for what leaks is in each of them, and what else moves .NET's heap in a few. (Until 2026-12-27 the least of the last three rounds was held against the least of the first three, and the shared pool's arrays counted: eight of them failed a run of CI's.)
+    /// A place that was forgotten costs nothing: each of many left nothing behind of the library's memory (<see cref="OwnHeap"/>), and of .NET's (<see cref="ManagedHeap"/>) a small part of the 500 octets and more that one of them takes as long as it is known. Judged by the middle one of the
+    /// differences between a round and the one before, in the last ten rounds, for what leaks is in each of them, and what else moves .NET's heap in a few. (Until 2026-12-27 the least of the last three rounds was held against the least of the first three, and the shared pool's arrays counted: eight of them failed a run of CI's. Until 2026-12-30 all the
+    /// rounds were judged together: on a slow machine the heap had grown by 70 octets a place through the first half of the forty, and hardly at all from there on, and the middle one of them all still said 71 at the end.)
     /// </summary>
     /// <param name="way">The way.</param>
     /// <param name="engine">The engine.</param>
@@ -573,7 +574,12 @@ public sealed class HttpClientForgettingTests
             }
         }
 
-        double LeftOfEach(List<long> rounds) => rounds.Skip(1).Zip(rounds, (now, before) => now - before).Order().ElementAt((rounds.Count - 1) / 2) / (double)many;
+        double LeftOfEach(List<long> rounds)
+        {
+            long[] last = [.. rounds.TakeLast(10)];
+            return last.Skip(1).Zip(last, (now, before) => now - before).Order().ElementAt((last.Length - 1) / 2) / (double)many;
+        }
+
         Assert.Fail(string.Create(CultureInfo.InvariantCulture, $"left of each place: {LeftOfEach(native):0} octets of the library's and {LeftOfEach(managed):0} of .NET's. In use behind each round of {many}: {string.Join(' ', native.Zip(managed, (c, net) => $"{c}+{net}"))}"));
     }
 
