@@ -64,8 +64,11 @@ static int judge(void *context, httpasm_tls_question *question, const httpasm_tl
     (void)config;
     return hand_over(context, question, tls) ? HTTPASM_TLS_LATER : HTTPASM_TLS_ALERT_INTERNAL_ERROR;
 }
+```
 
-/* On that thread: */
+On that thread:
+
+```c
 const uint8_t *list;
 size_t length;
 httpasm_tls13_peer_certificates(tls, &list, &length);           /* what the client sent, its own first */

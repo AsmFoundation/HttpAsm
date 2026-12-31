@@ -227,8 +227,8 @@ public sealed unsafe class Tls12ResumptionTests
     /// under one when the hello names none (RFC 6066 3); one past its lifetime; one whose chain authenticated over
     /// seven days ago (RFC 9846 4.7.1-15's bound, kept for TLS 1.2); one without a client certificate behind it when
     /// the configuration requires one; one whose client certificate nobody validated, to a validating configuration;
-    /// and an empty session_ticket (a request, resuming nothing). A server with no ticket source and no clock judges
-    /// no ticket: a full handshake, no ticket announced.
+    /// and an empty session_ticket (a request, resuming nothing). A server with no ticket source judges
+    /// no ticket, whether it has a clock or not: a full handshake, no ticket announced.
     /// </summary>
     [Fact]
     [Requirement("RFC6066-3-p14#3", "RFC9325-3.4-3")]
@@ -292,6 +292,16 @@ public sealed unsafe class Tls12ResumptionTests
         using (var client = new Tls12TestClient { Suites = [0xC02B], SessionTicket = ticket, ResumeMaster = master })
         {
             Full(server, client, "a server without tickets or a clock");
+            Assert.Empty(client.Tickets);
+            Assert.DoesNotContain(client.ServerExtensions, x => x.Type == 35);
+        }
+
+        // with a clock (it validates certificates, say) and nothing to open a ticket with, neither keys nor a store: likewise. A client brings
+        // it the ticket of another server behind the same name
+        using (TlsServerHarness server = Server(world, keys: false))
+        using (var client = new Tls12TestClient { Suites = [0xC02B], SessionTicket = ticket, ResumeMaster = master })
+        {
+            Full(server, client, "a server with a clock and without tickets");
             Assert.Empty(client.Tickets);
             Assert.DoesNotContain(client.ServerExtensions, x => x.Type == 35);
         }

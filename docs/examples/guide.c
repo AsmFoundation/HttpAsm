@@ -77,6 +77,24 @@ int https_1(const uint8_t *key_pem, size_t key_length, const uint8_t *const *cha
     return made;
 }
 
+/* HTTPS, "Judging clients' certificates": the function that the server asks, whole, and how a program hands a question to a thread of its own. */
+int hand_over(void *context, httpasm_tls_question *question, const httpasm_tls13_connection *tls);
+#include "https-2.inc"
+httpasm_tls_judge_fn https_2(void);
+httpasm_tls_judge_fn https_2(void)
+{
+    return judge;
+}
+
+/* HTTPS, what that thread does with the question: what it knows of a client, and how it finds that by the certificates, are the program's own. */
+struct client;
+struct client *client_by_certificates(const uint8_t *list, size_t length);
+void https_3(httpasm_tls_question *question, const httpasm_tls13_connection *tls);
+void https_3(httpasm_tls_question *question, const httpasm_tls13_connection *tls)
+{
+#include "https-3.inc"
+}
+
 /* The server: a handler of the program's own. */
 int server_1(httpasm_handler handler);
 int server_1(httpasm_handler handler)
@@ -85,23 +103,33 @@ int server_1(httpasm_handler handler)
     return error;
 }
 
+/* The server, what a program keeps of a connection: what it holds of a client is its own, and so is how that is made and given back. */
+struct client *client_new(httpasm_exchange *exchange);
+void client_free(struct client *client);
+struct client *server_2(httpasm_exchange *exchange);
+struct client *server_2(httpasm_exchange *exchange)
+{
+#include "server-2.inc"
+    return client;
+}
+
 /* The server, "Large answers": a file that the program has in memory, and what it does once nobody reads it any more. */
 struct file {
     const uint8_t *octets;
     size_t length;
 };
-int server_2(httpasm_exchange *exchange, const httpasm_field *fields, struct file *file, void (*file_released)(void *));
-int server_2(httpasm_exchange *exchange, const httpasm_field *fields, struct file *file, void (*file_released)(void *))
+int server_3(httpasm_exchange *exchange, const httpasm_field *fields, struct file *file, void (*file_released)(void *));
+int server_3(httpasm_exchange *exchange, const httpasm_field *fields, struct file *file, void (*file_released)(void *))
 {
-#include "server-2.inc"
+#include "server-3.inc"
     return rc;
 }
 
 /* The server, "Targets that are no URIs": the options of the page's first block. */
-uint32_t server_3(httpasm_server_options options);
-uint32_t server_3(httpasm_server_options options)
+uint32_t server_4(httpasm_server_options options);
+uint32_t server_4(httpasm_server_options options)
 {
-#include "server-3.inc"
+#include "server-4.inc"
     return options.limits.flags;
 }
 

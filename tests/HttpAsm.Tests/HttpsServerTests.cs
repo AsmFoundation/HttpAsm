@@ -564,6 +564,35 @@ public sealed class HttpsServerTests
         }
     }
 
+    /// <summary>
+    /// A request whose answer the program gives later than the idle timeout is answered over TLS as it is in the clear: while the program has it, its client waits for the server and is not idle, however many windows end meanwhile.
+    /// </summary>
+    /// <param name="version">The HTTP version.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("1.1")]
+    [InlineData("2.0")]
+    public async Task KeepsAConnectionWhoseAnswerTakesLongerThanTheIdleTimeout(string version)
+    {
+        Platform.RequireLinuxX64();
+        const int Timeout = 300;
+        int asked = 0;
+        using HttpsConfig config = Config();
+        using var server = new TestServer(x =>
+        {
+            Interlocked.Increment(ref asked);
+            x.Defer();
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(4 * Timeout);
+                x.Respond(200, "late");
+            });
+        }, idleMs: Timeout, tls: config);
+        using HttpClient client = Client(Version.Parse(version));
+        Assert.Equal("late", await client.GetStringAsync(server.Address, TestContext.Current.CancellationToken));
+        Assert.Equal(1, asked);             // (over the connection that asked, and not over another that asked again)
+    }
+
     /// <summary>A TLS 1.3 connection to the server through SslStream, offering one protocol.</summary>
     /// <param name="port">The server's port.</param>
     /// <param name="protocol">The protocol offered over ALPN.</param>

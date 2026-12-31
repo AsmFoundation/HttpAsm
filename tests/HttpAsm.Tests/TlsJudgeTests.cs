@@ -871,7 +871,8 @@ public sealed class TlsJudgeTests
     }
 
     /// <summary>
-    /// A server is not made with a judge that nobody would ask: without TLS, or beside a QUIC configuration that asks its clients for certificates, about which nobody is asked yet. Beside one that asks for none it is.
+    /// A server is not made with a judge that nobody would ask: without TLS, or beside a QUIC configuration that asks its clients for certificates, about which nobody is asked yet. Beside one that asks for none it is; and one that has no TLS configuration
+    /// is refused for that, judge or not.
     /// </summary>
     [Fact]
     public unsafe void CreateRefusesAJudgeThatNobodyAsks()
@@ -889,6 +890,8 @@ public sealed class TlsJudgeTests
         using var quic = new QuicServerConfig();
         Assert.Equal(0, Create(tls.Pointer, (nint)quic.Config));
         Assert.Equal(0, Create(tls.Pointer, 0));
+        quic.Config->TlsServer = null;
+        Assert.Equal(Einval, Create(tls.Pointer, (nint)quic.Config));
 
         int Create(nint tls, nint quic)
         {
