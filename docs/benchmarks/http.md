@@ -68,7 +68,7 @@ socket buffers are not the process's and not in it. In brackets the most that it
 | HTTP/3 (of 1,000) | 197.0 | **48.9** (48.9) | - | - |
 
 Before is 05e6653b, in which each connection had its buffers from its accept to its close; how a worker lends them now is said in
-[Memory and threads](../architecture/memory-and-threads.md#a-servers-buffers). An answer that its client does not read is held whole, as before: 16 MiB of it take 16 MiB. A connection over HTTP/3 holds more
+[Memory and threads](../architecture/memory-and-threads.md#a-servers-buffers). An answer that its client does not read is held whole, as before: 16 MiB of it take 16 MiB, unless the program [lends it](#answers-from-the-programs-memory). A connection over HTTP/3 holds more
 because it does itself what the kernel does for the others; what a visit costs there is in [QUIC and HTTP/3](quic.md#a-connection-and-a-visit).
 
 **What it costs in speed: nothing that could be measured.** CPU cycles of the worker for one small answer that its handler gives at once, after over before, in turns that alternate on one core of a
@@ -128,6 +128,44 @@ the rings, as here. CPU cycles of both threads for one small answer, before (05e
 
 A connection's answers leave in one send now, where many are under way at once: HTTP/2's streams, and the requests of a pipeline, which go to the program together. One write wakes the worker for all of them. A short answer needs no memory of its own, and
 a client that waits for its answer costs two system calls and no longer four (see [Answering later](../architecture/engine/workers.md#answering-later)).
+
+**2026-12-30** (not released yet; the same machine): an answer of 1 to 4 KiB over HTTP/2 finds room beside its request as well, once there has been one that did not ([why not always](../architecture/engine/workers.md#answering-later)). CPU cycles of both threads, now over before:
+
+| 1.5 KiB | 2 KiB | 3 KiB | 4,000 octets | 128 octets | 128 octets over HTTP/1.1 | the same, pipelined |
+|---:|---:|---:|---:|---:|---:|---:|
+| **0.89** | **0.83** | **0.80** | **0.73** | 1.00 | 1.01 | 0.99 |
+
+(For the last three the library of before gave 1.00, 1.00 and 1.00 beside itself. The first four are of a program that gives no longer answers; [when a longer one takes some of it back](aspnetcore.md#larger-answers-the-next-version).)
+
+## Answers from the program's memory
+
+**2026-12-30** (not released yet; one core of a Xeon E5-2690 v2, Linux 6.12 in a virtual machine): an answer whose body the program [lends](../guide/server.md#large-answers), beside the same one copied, by one and the same library.
+CPU cycles of the server's threads for one answer, lent over copied, in turns that alternate; below 1 the lent one is the cheaper:
+
+| Who answers | | 4 KiB | 8 KiB | 16 KiB | 64 KiB | 256 KiB | 1 MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| the handler | HTTP/1.1 | - | 0.98 | 0.94 | 0.86 | 0.80 | **0.74** |
+| | HTTP/2 | 0.84 | | 0.73 | 0.78 | 0.70 | **0.71** |
+| | HTTP/1.1 over TLS 1.3 | - | | | 0.94 | | 0.94 |
+| | HTTP/2 over TLS 1.3 | | | | 0.93 | | 0.98 |
+| | HTTP/3 | | | 0.98 | 0.96 | 0.93 | 0.90 |
+| another thread | HTTP/1.1 | 0.94 | | 0.77 | 0.61 | 0.56 | **0.55** |
+| | HTTP/2 | 0.54 | | 0.44 | 0.49 | 0.45 | **0.44** |
+
+The body of another thread's answer is copied twice, into what that thread posts to the worker and out of it, and takes a block of the allocator's that one thread asks for and the other gives back. So there the most is saved. Over TLS and HTTP/3 the encryption reads every octet
+anyway, and the copy was a small part of what an answer costs.
+
+**When a copy is cheaper, the server copies.** A loan costs a note of 128 octets, a `sendmsg` with two parts where a `send` would do, and that nothing may follow the body before it has left. For 4 KiB over HTTP/1.1 that was 1.04 times the copy's cycles in a handler, and 1.02 to 1.14 for 1.5 to 3 KiB of another thread's whose
+copy finds room beside its request. Where a client's next request waits already it was 1.4 times for 32 KiB and 1.2 for 64, for each answer is a send of its own then, and one send takes all that are copied. A dash in the table is such a place; [the call's page](../guide/server.md#large-answers) has the rule.
+
+**What clients that do not read make the server hold.** A hundred that asked for 16 MiB and read nothing yet, in KiB of the server's resident memory for each (`benchmarks/server/memory.py --states slow`; what the kernel holds for them is not in it, nor is the one body that they share):
+
+| | copied | lent |
+|---|---:|---:|
+| HTTP/1.1 | 16,388 | **0.7** |
+| HTTP/2 | 16,338 | **15** |
+| HTTP/1.1 over TLS 1.3 | 16,460 | **77** |
+| HTTP/2 over TLS 1.3 | 16,341 | **18** |
 
 ## The backends
 

@@ -44,6 +44,43 @@ put each other out of the caches with every request. Now it does each of the thr
 The table is from before each request got an `HttpContext` of its own ([what an app finds](../guide/aspnetcore.md#what-an-app-finds)). That takes 1.03 (1.01 to 1.04) times the cycles over HTTP/2 and 1.04 (1.02 to 1.07) pipelined in the default model, over 36 starts of both servers, and nothing that shows over HTTP/1.1 (1.01, 1.00 to 1.02) or for a JSON answer
 (0.99, 0.99 to 1.00), over twelve; in `Inlined` between 0.96 and 1.01.
 
+## Larger answers: the next version
+
+**2026-12-30** (not released yet; the Xeon of the two sections around this one, ASP.NET Core 10.0.16; `benchmarks/aspnetcore/starts.py`): the server gathers an application's answer until it is complete. It then copied it twice, on the thread that answered and on the connection's worker; from 1 KiB on it sends it
+[from where it lies](../architecture/engine/workers.md#lent-answers) now. CPU cycles of the server's threads for one answer, now over before, with the interval that is right 95 times in a hundred (8 starts of both servers for the default model, 3 for the others):
+
+| | 16 KiB | 64 KiB | 1 MiB |
+|---|---:|---:|---:|
+| HTTP/2, the default model | 0.38 (0.37 to 0.39) | 0.70 (0.69 to 0.70) | 0.45 (0.44 to 0.46) |
+| HTTP/1.1, the default model | 0.91 (0.90 to 0.92) | 0.87 (0.86 to 0.88) | 0.40 (0.39 to 0.41) |
+| HTTP/2, `Inlined` | | 0.86 (0.86 to 0.87) | 0.99 (0.89 to 1.09) |
+| HTTP/1.1, `Inlined` | | 0.85 (0.82 to 0.88) | 0.82 (0.81 to 0.84) |
+| HTTP/2, `OffloadToThreadPool` | | 0.76 (0.65 to 0.89) | 0.41 (0.35 to 0.47) |
+| HTTP/1.1, `OffloadToThreadPool` | | 0.83 (0.75 to 0.93) | 0.36 (0.35 to 0.37) |
+
+**Answers of 2 to 4 KB over HTTP/2 cost less for another reason.** Such an answer had been a block of the allocator's, which one thread takes and another frees. glibc gives the free end of a heap back to the kernel as soon as it is longer than 128 KiB, and gets it again a page fault at a time. Once the process has freed a longer block, as that of an answer of 1 MiB
+was, it waits until twice that block's length is free ([`mallopt(3)`](https://man7.org/linux/man-pages/man3/mallopt.3.html), `M_MMAP_THRESHOLD`). So what is saved goes by how many of these answers are under way at once, and by whether there was a large one before. In the default model, over six starts of both servers:
+
+| Under way at once | | Page faults an answer, before | 2 KB | 4,000 octets |
+|---:|---|---:|---:|---:|
+| 512 | from the server's start | 0.31 and 0.74 | 0.61 (0.50 to 0.74) | 0.47 (0.40 to 0.57) |
+| 512 | behind one answer of 1 MiB | none | 0.94 (0.87 to 1.01) | 0.94 (0.89 to 1.00) |
+| 2,048 | from the server's start | 0.41 and 0.79 | 0.59 (0.53 to 0.67) | 0.52 (0.46 to 0.58) |
+| 2,048 | behind one answer of 1 MiB | 0.33 and 0.62 | 0.65 (0.57 to 0.73) | 0.62 (0.56 to 0.69) |
+
+Now no more than one answer in a hundred meets a page fault.
+
+A list as JSON, which the serializer writes piece by piece, in the default model, with 512 under way at once and behind answers of 1 MiB: 75 messages, 2 KB, 1.03 (0.99 to 1.07) over HTTP/2; 200, 5.6 KB, 1.01 (1.00 to 1.03), and 0.99 (0.98 to 1.00) over HTTP/1.1; 600, 17 KB, 0.97 (0.95 to 0.99). Answers too short for it cost what they did, over 24 starts:
+1.02 (1.01 to 1.04) over HTTP/2, 1.01 (1.00 to 1.03) over HTTP/1.1, 0.99 (0.98 to 1.01) for a JSON answer and 1.00 (0.98 to 1.03) pipelined. (The first is a draw of another kind: where a build's functions happen to lie decides how many of them the processor's instruction cache can keep. Ten builds of either version, with gaps of random length
+between their files, cost 1.01 (0.99 to 1.03) over HTTP/2, and builds of one and the same version lay 3 to 4% apart.)
+
+Beside Kestrel, the default model, Kestrel's cycles over this server's (3 starts of both):
+
+| | 2 KB | 16 KiB | 64 KiB | 1 MiB | a list of 200 as JSON |
+|---|---:|---:|---:|---:|---:|
+| HTTP/2 | 2.05 | 3.34 | 3.23 | 2.16 | 1.45 |
+| HTTP/1.1 | | 1.80 | 1.85 | 1.52 | 1.52 |
+
 ## A Xeon E5-2690 v2, 2026-12-28
 
 The packages of 0.1.0-prerelease1 as nuget.org gives them, on one whole core of a virtual machine (Linux 6.12, ASP.NET Core 10.0.16), ten interleaved rounds of 4 s for Kestrel and the default model, five for the other two (all of these, and half of the ten, in the night to the 29th):

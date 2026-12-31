@@ -10,6 +10,37 @@ is recorded in docs/DESIGN.md, its decision log first.
 
 ## [Unreleased]
 
+### Added: `httpasm_exchange_respond_borrowed`, for an answer that is sent from the program's own memory (2026-12-30)
+
+`httpasm_exchange_respond` copies the body before it returns, and every client that reads slowly keeps a copy of its own until it has read it: a hundred of them that fetch one file of 16 MiB had the server hold 1.6 GiB. With the new call the server sends the body from where it lies, and tells the program when it has it back:
+
+```c
+int rc = httpasm_exchange_respond_borrowed(exchange, 200, fields, count, file, length, done, context);
+```
+
+Where that returns 0, `done(context)` is called once, as soon as nothing reads the body any more: it has left, its client is gone, or the server ends. Where it returns anything else, `done` is never called. With `NULL` for `done` the `uint32_t` at `context` becomes 1 instead. It serves a handler and any other thread, over every version, and is right for every length: a short body
+is copied all the same, for that is cheaper, and is given back before the call returns.
+
+On one core of a Xeon E5-2690 v2, in processor time beside the same answer copied: 64 KiB 0.61 over HTTP/1.1 and 0.49 over HTTP/2 where another thread answers, 0.86 and 0.78 where the handler does; 1 MiB 0.55 and 0.44, 0.74 and 0.71.
+
+### Changed: the ASP.NET Core server sends larger answers from where the application wrote them (2026-12-30)
+
+An application's answer is gathered until it is complete. It was then copied twice, by the thread that answered and by the connection's worker. From 1 KiB on it is sent from where it lies now. In the default model, on one core, that takes 0.38 of the processor time over HTTP/2 for 16 KiB, 0.70 for 64 KiB and 0.45 for 1 MiB; over HTTP/1.1 0.87 for 64 KiB
+and 0.40 for 1 MiB. Over HTTP/2 answers of 2 and 4 KB take 0.59 and 0.52 of it with 2,048 of them under way at once ([when, and why](docs/benchmarks/aspnetcore.md#larger-answers-the-next-version)). Small answers cost what they did.
+
+What a client that reads slowly keeps of the server's memory is the application's own piece now, up to twice as large as the answer, where it had been a copy of just its length.
+
+### Changed: answers of 1 to 4 KiB that another thread gives over HTTP/2 need no memory of their own (2026-12-30)
+
+They had found no room beside their request, so each took a block that one thread allocated and another one freed. Once there is such an answer, the streams that begin have a larger block, until 32 answers in a row did not need it. A program that gives no longer ones takes 0.89 of the processor time for 1.5 KiB, 0.83 for 2 and 0.80 for 3.
+
+### Fixed: HTTP/2 clients that were left waiting, or were not told (2026-12-30)
+
+- A client that asks for much in one piece and reads slowly could be left without the rest of its answers. Where the end of a timeout, or a stop's first word, happened to send the last of the output, nobody went on with the requests that had waited behind it, and the connection stood still until it was cut. It is so in 0.1.0-prerelease1.
+- Over HTTPS a client that had ended its side of the connection got no GOAWAY behind its last answer, as it does in the clear.
+- `httpasm_exchange_respond` from another thread took a 205 with a body and returned 0, and the client got a reset stream. It refuses it now (`-(HTTPASM_ERROR_RULE + HTTPASM_ERROR_STATUS)`), as a handler's always was.
+- On io_uring (`HTTPASM_SERVER_URING`) an output of which just 4 GiB were left was taken for an empty one.
+
 ### Fixed: an ASP.NET Core application gets the requests that browsers send with characters no URI may hold (2026-12-30)
 
 `fetch("/search?tags=a|b")` got 400, and the application never heard of it. Browsers leave `|`, `{`, `}`, `^`, `` ` ``, `\` and a bare `%` in a query as a script wrote them, and a bare `%` in a path, Firefox a `|` there too. Kestrel answers such requests, and this server does now, over HTTP/1.1 and HTTP/2: path, query and raw target read as on
