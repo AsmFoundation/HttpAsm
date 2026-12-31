@@ -63,6 +63,7 @@ extern ha_tls_client_message
 extern httpasm_tls12_record_length          ; (M3 step 9: TLS 1.2's records, tls/record12.asm)
 extern httpasm_tls12_open
 extern httpasm_tls12_seal
+extern ha_tls12_suite                      ; (tls/record12.asm: ha_tls_place's)
 extern ha_tls12_server_message              ; (tls/server12.asm)
 extern ha_tls12_client_message              ; (tls/client12.asm)
 
@@ -2014,6 +2015,31 @@ align 16
 httpasm_tls13_send_to:
     mov     qword [r9], 0                   ; nothing written yet, whatever the answer
     jmp     ha_tls_send_data
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_tls_place: where httpasm_tls13_send_to puts a record's content, for whoever has that content in several pieces and would copy it together first: put
+;   together at that place it is sealed there, and no copy is made of the copy (httpasm_tls13_seal, httpasm_tls12_seal: "in place").
+;   In: rdi = a connection that send_to takes data on. Out: eax = the content's distance from the record's start, which is out where nothing was written yet; edx =
+;   the most octets of it that one record has. Data at out + eax, of so many octets at the most and with room for all of it, is one record. A
+;   longer one would be sealed over: its second record's content lies where the first one's tag goes.
+;   Clobbers rcx, rsi.
+; -----------------------------------------------------------------------------
+global ha_tls_place:function hidden (ha_tls_place.end - ha_tls_place)
+align 16
+ha_tls_place:
+    test    byte [rdi + httpasm_tls13_connection.tls12], T2_ON
+    jnz     .tls12
+    mov     eax, HTTPASM_TLS_RECORD_HEADER
+    mov     edx, [rdi + httpasm_tls13_connection.write + httpasm_tls13_record_key.limit]
+    dec     edx                             ; (the limit counts the type octet behind the content: RFC 8449 4)
+    ret
+.tls12:
+    mov     esi, [rdi + httpasm_tls13_connection.write + httpasm_tls13_record_key.suite]
+    call    ha_tls12_suite                  ; ecx = the explicit nonce's octets, which AES-GCM alone has
+    lea     eax, [rcx + HTTPASM_TLS_RECORD_HEADER]
+    mov     edx, [rdi + httpasm_tls13_connection.write + httpasm_tls13_record_key.limit]
+    ret
 .end:
 
 ; -----------------------------------------------------------------------------

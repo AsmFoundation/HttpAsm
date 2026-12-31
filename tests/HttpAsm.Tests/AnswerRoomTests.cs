@@ -6,7 +6,7 @@ namespace HttpAsm.Tests;
 /// <summary>
 /// Answers that come from another thread are written into memory that their exchange has for them already (driver.inc's <c>exchange.room</c>): what the
 /// request's records leave of their area over HTTP/1.1, a share of the buffer for each of several pipelined requests, what the stream and its request's head leave of
-/// their block over HTTP/2; and into a block of the allocator's where they do not fit. Which of the two it was may
+/// their block over HTTP/2, a larger one once an answer has needed it; and into a block of the allocator's where they do not fit. Which of them it was may
 /// make no difference to anybody: the client gets the answer whole, the requests that lie beside the room stay as they came, and nothing is
 /// freed that was not allocated, whoever is gone by then.
 /// </summary>
@@ -138,7 +138,7 @@ public sealed class AnswerRoomTests
     /// <summary>
     /// An answer of every length from nothing to well past the largest room arrives whole, over one connection: with a request of one field, whose room is the
     /// largest, with one of 100, whose room is the smallest that a server's defaults leave over HTTP/1.1, and over HTTP/2 with heads that take most of their
-    /// stream's block, or are too large for it.
+    /// stream's block, or are too large for it. There the first answer that has no room lets the next streams have a larger block, so the lengths go past the end of that one's too.
     /// </summary>
     /// <param name="http2">The version.</param>
     /// <param name="fields">The request's fields beside its first ones.</param>
@@ -146,9 +146,9 @@ public sealed class AnswerRoomTests
     [Theory]
     [InlineData(false, 0, 4_300)]
     [InlineData(false, 99, 1_200)]
-    [InlineData(true, 0, 1_800)]
-    [InlineData(true, 35, 800)]
-    [InlineData(true, 60, 1_800)]
+    [InlineData(true, 0, 4_700)]
+    [InlineData(true, 35, 3_700)]
+    [InlineData(true, 60, 2_900)]
     public void SendsAnAnswerOfEveryLength(bool http2, int fields, int most)
     {
         Platform.RequireLinuxX64();

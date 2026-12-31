@@ -302,6 +302,8 @@ h2_fold:
 
     mov     [rbx + conn.h2_folded], r15
     mov     qword [rbx + conn.h2], 0
+    and     dword [rbx + conn.flags], ~C_H2_LOANS   ; no stream, no lent content: whoever sees the flag finds a state. (The flush behind the last such stream's end takes it off, unless it had to
+                                            ; leave before it looked. So it does where the records that the socket did not take fill tlsc.tout to its last octet: a client that takes nothing chooses how long the last of them is, by what it has the server answer.)
     mov     rdi, [r12 + h2.block]           ; an assembled field block's room, kept for the next one
     call    free wrt ..plt
     mov     rdi, [rbx + conn.worker]

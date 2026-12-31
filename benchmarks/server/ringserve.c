@@ -3,10 +3,12 @@
  * requests out of the worker's ring and answers them (httpasm_ring_take, httpasm_exchange_respond). It answers GET /bytes/N with N octets, as httpasm-serve does, so that cycles.py measures both; whoever wants to
  * know what the way from thread to thread costs compares the two.
  *
- * Usage: ringserve [--port N] [--workers N] [--taker CPU]
+ * Usage: ringserve [--port N] [--workers N] [--taker CPU] [--lend 1]
  *   --port N       where it listens, on 127.0.0.1 (default 8080)
  *   --workers N    how many workers, and as many takers (default 1)
  *   --taker CPU    the processor that the takers run on (default: wherever the process may)
+ *   --lend 1       the answers' octets lent, not copied (2026-12-30: httpasm_exchange_respond_borrowed; exit status 1 with a library that has no such function). As httpasm-serve's --lend on: a program of
+ *                  its own for cycles.py, by a script that adds the option
  * It prints "taker TID" as each starts, for whoever counts a thread by itself, and runs until SIGINT or SIGTERM.
  * Exit status: 0; 1 when the server cannot be made or started, with the library's own number for it.
  */
@@ -22,11 +24,16 @@
 
 #include "httpasm.h"
 
+/* Here as well as in the header, and weak: server.sh builds this program against the libraries of older commits, too, whose header and library do not have it. NULL there (main refuses --lend then). */
+__attribute__((weak)) int httpasm_exchange_respond_borrowed(httpasm_exchange *exchange, uint16_t status, const httpasm_field *fields, uint32_t count, const uint8_t *body, size_t length,
+                                                            void (*done)(void *context), void *context);
+
 enum { BATCH = 64, CONTENT = 1 << 20 };                     /* requests taken at once, and the largest answer */
 
 static httpasm_server *server;                              /* the one server; every taker takes from it */
 static uint8_t content[CONTENT];                            /* what is answered: x's, never written after main has filled it */
 static int taker_cpu = -1;                                  /* --taker, or -1 */
+static int lends;                                           /* --lend */
 
 /*
  * take: a taker's life: every request of its worker's ring is answered, until the server has stopped and the ring is empty. It never sleeps with requests in its hands, so an answer waits for the others of its
@@ -61,14 +68,17 @@ static void *take(void *argument)
                     length = length * 10 + (size_t)(request->target[k] - '0');
             if (length > CONTENT)
                 length = CONTENT;
-            httpasm_exchange_respond(taken[i], 200, &type, 1, content, length);
+            if (lends)
+                httpasm_exchange_respond_borrowed(taken[i], 200, &type, 1, content, length, NULL, NULL);    /* (nobody to tell: the content is there for good) */
+            else
+                httpasm_exchange_respond(taken[i], 200, &type, 1, content, length);
         }
     }
 }
 
 /*
  * main: the options, the server and its takers, then the wait for a signal and an orderly end: the server stops first, which is what lets the takers return, and is destroyed last, for they use it.
- *   returns 0, or 1 when there is no server.
+ *   returns 0, or 1 when there is no server, or the library cannot do what --lend asks for.
  */
 int main(int count, char **arguments)
 {
@@ -81,6 +91,12 @@ int main(int count, char **arguments)
             options.workers = (uint32_t)value;
         else if (strcmp(arguments[i], "--taker") == 0)
             taker_cpu = value;
+        else if (strcmp(arguments[i], "--lend") == 0)
+            lends = value;
+    }
+    if (lends && httpasm_exchange_respond_borrowed == NULL) {
+        fprintf(stderr, "ringserve: this library copies every answer\n");
+        return 1;
     }
     memset(content, 'x', sizeof content);
     sigset_t ends;

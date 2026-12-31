@@ -46,6 +46,9 @@
 #             instruction of theirs in turn: every answer one state of the store, no octet touched behind its memory
 #   edges     tests/native/edges.c (M5's client, C5): answers that find no memory where the output must grow, at each of their
 #             octets, over HTTP/1.1 and HTTP/2: each goes whole or not at all, and the connection's next answers are their own
+#   cuts      tests/native/cuts.c: a socket that takes a part of what it is offered, cut wherever a message of lent content has a seam (seccomp's user notification takes the kernel's
+#             place): the client reads the very octets that it reads uncut, a stream that is reset in the middle of a frame ends with that frame, and no memory for a frame's rest ends the connection there;
+#             and a client that is always ready for more gets a mebibyte in a turn of the worker's, and no more
 #   buffers   tests/native/buffers.c: a server's connection holds a buffer of its worker's only while something is in it, and none ever has another's octets: connections that idle, that stand in the
 #             middle of something while hundreds of others are served, that are cut anywhere and mixed, without memory, and answers of another thread that come at once; and over HTTP/3 the
 #             memory of a handshake, which a worker lends for a round trip or two and of which nothing may be left for the next connection
@@ -77,7 +80,7 @@ lib="$here/src/HttpAsm/bin/$config/libc/linux-x64"
 [ -f "$lib/libhttpasm.so" ] || { echo "build.sh: $lib/libhttpasm.so is missing: build $config first" >&2; exit 2; }
 mkdir -p "$out"
 
-for source in tests/native/tiers.c tests/native/fallback.c tests/native/signals.c tests/native/cpu.c tests/native/faults.c tests/native/floods.c tests/native/dates.c tests/native/random.c tests/native/stack.c tests/native/forks.c tests/native/keylog.c tests/native/resolve.c tests/native/deadline.c tests/native/cancel.c tests/native/registers.c tests/native/residue.c tests/native/leftovers.c tests/native/cookies.c tests/native/claims.c tests/native/edges.c tests/native/buffers.c tests/native/relay.c tests/native/untold.c tests/interop/serve.c tests/interop/h3get.c; do
+for source in tests/native/tiers.c tests/native/fallback.c tests/native/signals.c tests/native/cpu.c tests/native/faults.c tests/native/floods.c tests/native/dates.c tests/native/random.c tests/native/stack.c tests/native/forks.c tests/native/keylog.c tests/native/resolve.c tests/native/deadline.c tests/native/cancel.c tests/native/registers.c tests/native/residue.c tests/native/leftovers.c tests/native/cookies.c tests/native/claims.c tests/native/edges.c tests/native/cuts.c tests/native/buffers.c tests/native/relay.c tests/native/untold.c tests/interop/serve.c tests/interop/h3get.c; do
   program="$(basename "$source" .c)"
   # leftovers binds its functions when it is loaded, as libhttpasm.so does: the dynamic linker's resolver, which runs at a
   # function's first call else, saves every vector register on the stack - with what the program's own proxy had just opened

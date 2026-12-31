@@ -545,6 +545,7 @@ extern httpasm_exchange_body        ; const uint8_t * (exchange, size_t *length)
 extern httpasm_exchange_trailers    ; const httpasm_field * (exchange, uint32_t *count)
 extern httpasm_exchange_defer       ; int (exchange)
 extern httpasm_exchange_respond     ; int (exchange, status, fields, count, body, length)
+extern httpasm_exchange_respond_borrowed    ; int (exchange, status, fields, count, body, length, done, context): the body lent until done(context)
 extern httpasm_exchange_refuse      ; int (exchange, status, retry_after): 4xx/5xx (HTTP/1.1), REFUSED_STREAM (HTTP/2)
 extern httpasm_exchange_push        ; httpasm_exchange * (exchange, promised): server push (M4 step 8), or 0
 extern httpasm_exchange_tls         ; const httpasm_tls13_connection * (exchange): HTTPS's state, or 0

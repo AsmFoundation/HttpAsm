@@ -2,7 +2,7 @@
 
 The server (Linux): one worker thread per core, each with its own listening socket (SO\_REUSEPORT), io\_uring ring (or epoll, where io\_uring is refused or not wanted), and connections. Handlers run on the worker that read the request.
 
-**In this section:** [`httpasm_server`](#httpasm_server) · [`httpasm_exchange`](#httpasm_exchange) · [`httpasm_handler`](#httpasm_handler) · [`httpasm_tls_select_fn`](#httpasm_tls_select_fn) · [`httpasm_server_options`](#httpasm_server_options) · [`httpasm_ring_take`](#httpasm_ring_take) · [`httpasm_server_workers`](#httpasm_server_workers) · [`httpasm_server_create`](#httpasm_server_create) · [`httpasm_server_start`](#httpasm_server_start) · [`httpasm_server_port`](#httpasm_server_port) · [`httpasm_server_io`](#httpasm_server_io) · [`httpasm_server_listening`](#httpasm_server_listening) · [`httpasm_xdp_stats`](#httpasm_xdp_stats) · [`httpasm_server_xdp_stats`](#httpasm_server_xdp_stats) · [`httpasm_server_stop`](#httpasm_server_stop) · [`httpasm_server_destroy`](#httpasm_server_destroy) · [`httpasm_exchange_request`](#httpasm_exchange_request) · [`httpasm_exchange_body`](#httpasm_exchange_body) · [`httpasm_exchange_trailers`](#httpasm_exchange_trailers) · [`httpasm_exchange_defer`](#httpasm_exchange_defer) · [`httpasm_exchange_respond`](#httpasm_exchange_respond) · [`httpasm_exchange_refuse`](#httpasm_exchange_refuse) · [`httpasm_exchange_push`](#httpasm_exchange_push) · [`httpasm_exchange_tls`](#httpasm_exchange_tls) · [`httpasm_exchange_peer`](#httpasm_exchange_peer)
+**In this section:** [`httpasm_server`](#httpasm_server) · [`httpasm_exchange`](#httpasm_exchange) · [`httpasm_handler`](#httpasm_handler) · [`httpasm_tls_select_fn`](#httpasm_tls_select_fn) · [`httpasm_server_options`](#httpasm_server_options) · [`httpasm_ring_take`](#httpasm_ring_take) · [`httpasm_server_workers`](#httpasm_server_workers) · [`httpasm_server_create`](#httpasm_server_create) · [`httpasm_server_start`](#httpasm_server_start) · [`httpasm_server_port`](#httpasm_server_port) · [`httpasm_server_io`](#httpasm_server_io) · [`httpasm_server_listening`](#httpasm_server_listening) · [`httpasm_xdp_stats`](#httpasm_xdp_stats) · [`httpasm_server_xdp_stats`](#httpasm_server_xdp_stats) · [`httpasm_server_stop`](#httpasm_server_stop) · [`httpasm_server_destroy`](#httpasm_server_destroy) · [`httpasm_exchange_request`](#httpasm_exchange_request) · [`httpasm_exchange_body`](#httpasm_exchange_body) · [`httpasm_exchange_trailers`](#httpasm_exchange_trailers) · [`httpasm_exchange_defer`](#httpasm_exchange_defer) · [`httpasm_exchange_respond`](#httpasm_exchange_respond) · [`httpasm_exchange_respond_borrowed`](#httpasm_exchange_respond_borrowed) · [`httpasm_exchange_refuse`](#httpasm_exchange_refuse) · [`httpasm_exchange_push`](#httpasm_exchange_push) · [`httpasm_exchange_tls`](#httpasm_exchange_tls) · [`httpasm_exchange_peer`](#httpasm_exchange_peer)
 
 > [!NOTE]
 > The declarations and their comments below are `httpasm.h`'s own. A label such as `(M4 step 6a)` names the
@@ -610,6 +610,37 @@ int httpasm_exchange_defer(httpasm_exchange *exchange);
 int httpasm_exchange_respond(httpasm_exchange *exchange, uint16_t status,
                              const httpasm_field *fields, uint32_t count, const uint8_t *body,
                              size_t length);
+```
+
+<a id="httpasm_exchange_respond_borrowed"></a>
+
+### `httpasm_exchange_respond_borrowed`
+
+```c
+/* httpasm_exchange_respond with the body lent rather than copied (2026-12-30): the server sends it from the caller's memory,
+ * and done(context) says that it is the caller's again. For large answers - a file mapped into memory, a cached page - in the
+ * handler or from any thread: nothing copies the body but the kernel, or TLS's records as they are sealed (and over HTTP/2 the
+ * rest of a frame that a full socket cut, 16 KiB at the most), so a client that reads slowly holds no copy of it, however many
+ * such clients there are. What is cheaper copied is copied all the same, and done() comes at once: a body shorter than 4 KiB as
+ * a rule, or than 1 KiB where another thread answers and the copy would need memory of its own; and over HTTP/1.1, where the
+ * handler itself answers, one shorter than 8 KiB, or than 128 KiB while the client's next request waits already.
+ * The same arguments, results and refusals as httpasm_exchange_respond, and:
+ * - 0: done(context) is called, exactly once, when nothing reads the body any more: it left whole (over HTTP/3: the client has
+ *   it whole), or its client is gone, or the server ends. That may be before this function returns, on this thread - a body that
+ *   is copied, or not sent at all (HEAD, 1xx, 204, 304) - and else is on the connection's worker, between two of its turns, or
+ *   on the thread that calls httpasm_server_destroy.
+ * - Any other result: done() is never called, and the body is the caller's still, as nothing was sent: answer again.
+ * - done NULL: the uint32_t that context points to becomes 1 instead (whoever reads the 1 may free or change the body), for a
+ *   runtime whose code no worker should wait for. context NULL as well: nobody wants to know, the body being there for good.
+ * Until then the body must stay allocated and unchanged. Footgun: what is changed before leaves changed, in part, and over HTTP/3
+ * what is sent again may differ from what was sent. Footgun: the exchange's own memory is not the caller's to lend: the
+ * request's body and fields are gone once it is answered, so an echo is httpasm_exchange_respond's. Footgun: done() runs on a
+ * worker, whose connections all wait for it: it must not block, nor call httpasm_server_stop or httpasm_server_destroy; it may
+ * answer other exchanges, lending again. Footgun: a slow client keeps the body for as long as it reads, which min_data_rate and
+ * idle_timeout_ms bound as they do every answer. */
+int httpasm_exchange_respond_borrowed(httpasm_exchange *exchange, uint16_t status,
+                                      const httpasm_field *fields, uint32_t count, const uint8_t *body,
+                                      size_t length, void (*done)(void *context), void *context);
 ```
 
 <a id="httpasm_exchange_refuse"></a>

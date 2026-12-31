@@ -10,7 +10,8 @@ turn, at every point a whole server's life reaches, and requires the server to s
 One run of the scenario is a whole life, through the public API as any caller drives it:
 
 - **The cleartext server:** created and started on 127.0.0.1 and ::1; an HTTP/1.1 request; a deferred one
-  answered from another thread; requests that a client pipelined, taken together from a ring and answered in any order, with short answers and long ones; a chunked 40 KB upload with a trailer, echoed; over QUIC, hq-interop
+  answered from another thread; requests that a client pipelined, taken together from a ring and answered in any order, with short answers and long ones; answers of 256 KiB sent from the program's own
+  memory, over HTTP/1.1, HTTP/2 and HTTP/3; a chunked 40 KB upload with a trailer, echoed; over QUIC, hq-interop
   requests over IPv4 and IPv6 and the same over HTTP/3 (a GET whose QPACK instruction comes cut, a POST
   with a body and trailers deferred and answered with 256 KiB), HTTP/3 pushes; HTTP/2 requests whose
   heads span CONTINUATION frames, uploads with trailers, a 256 KiB answer past its stream's window,
@@ -119,7 +120,12 @@ the requests must still be served.
 
 **And it must leave nothing behind.** The program defines `free` too, follows every block the library asks for, and at the scenario's
 end, when every server, client and store is destroyed, none may be left, whatever failed on the way. The first run found a leak in the
-HTTP/2 server: the copy of an answer's rest that waited for a window, when the output then found no memory to grow (2026-12-23).
+HTTP/2 server: the copy of an answer's rest that waited for a window, when the output then found no memory to grow (2026-12-23). A body that a program lent to an answer has to be its own again
+by then, and to have been given back once.
+
+**Nor may anything be written behind a block.** 32 octets behind each one that the library asks for are the program's, and are looked at when the block is freed or moved. An answer that goes into
+a buffer which found no memory to grow writes over whatever lies there, and mostly nothing comes of it, not even for the client: a library broken on purpose in just that way passed this program until it had
+these guards (2026-12-30).
 
 **Nor may a client keep what it no longer needs.** The buffer for a large content over TLS is 64 KiB a connection
 ([The upstream client](../architecture/engine/upstream.md#what-goes-out-over-tls)). At each moment when a client has said all it had to - a request waits for
@@ -144,10 +150,13 @@ allocations failed behind each other; the sweeps here fail one.
   too.
 - **Fail every call one at a time, not only lastingly.** A filter that fails every call of a system call
   reaches only the first place that makes it; transient errors failed lastingly can only become a spin.
+- **Give a scene a server of its own, where another one came before it.** A worker keeps the buffers that nobody needs for a second. A pipeline whose answers were lent ran behind one whose
+  answers were copied, on the same server, found all the buffers it wanted there, and asked for none that could have been refused: two faults made on purpose went past every one of its
+  children (2026-12-30).
 - **Give every step a row of its own.** The worker threads' allocations are named by step, in tables with
   room for a fixed number of steps; past the last, steps share its row and their sites are named alike.
   The scenario had grown to 29 steps against room for 24 - found on 2026-12-12, when the upstream client's
-  steps listed their sites under "the trust stores' loads". The tables hold 80 now, for the scenario's 65.
+  steps listed their sites under "the trust stores' loads". The tables hold 80 now, for the scenario's 74.
 - **End a step where nothing allocates after it.** A step ends when its request is answered, and the upstream client gives a
   large input back after it told the answer: the small block that replaces it was named by whichever thread was quicker, and
   a sweep whose counting runs and child disagreed never failed it. On 2026-12-23 the coverage gate showed the branch

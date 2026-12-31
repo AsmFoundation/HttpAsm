@@ -112,6 +112,66 @@ public sealed class RestingWorkerTests
     }
 
     /// <summary>
+    /// An HTTP/2 connection whose socket is full of a lent content is read all the same (ha_interest_mask), but for what would be there at every wait: the end of a client that has half-closed, which was read and stays raised, and
+    /// frames that are left in the socket because the output holds more than a mebibyte already, of a copied answer behind the lent one. Either way the worker rests while the client reads nothing, and then
+    /// all of the answers come.
+    /// </summary>
+    /// <param name="leaves">Whether the client half-closes; else it asks for a copied answer, and sends a request whose content is more than the server's input holds.</param>
+    /// <exception cref="IOException">The server ended the connection: the test fails.</exception>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RestsWhileAnHttp2ClientTakesNothingOfALentAnswer(bool leaves)
+    {
+        Platform.RequireLinuxX64();
+        using var lent = new Lent(32 << 20);
+        byte[] copied = Lent.Octets(3 << 20, 5);
+        HashSet<int> earlier = [.. ThreadTimes().Keys];
+        using (var server = new TestServer(x => Assert.Equal(0, x.Target == "/lent" ? lent.Answer(x.Pointer) : x.Target == "/copied" ? x.Respond(200, copied) : x.Respond(200, $"{x.Body.Length}")), workers: 1))
+        {
+            HashSet<int> serverThreads = [.. ThreadTimes().Keys.Where(t => !earlier.Contains(t))];
+            using var c = new H2Connection(server.Port, 1 << 16, (4, 1 << 30));
+            c.SendU32(H2Connection.WindowUpdate, 0, 1 << 30);
+            c.SendRequest(1, true, "GET", "/lent");
+            Pause.AtLeast(100);                                             // (the socket is full by now)
+            if (leaves)
+            {
+                c.ShutdownSend();
+            }
+            else
+            {
+                c.SendRequest(3, true, "GET", "/copied");
+                Pause.AtLeast(50);
+                c.SendRequest(5, false, "POST", "/posted");
+                for (int i = 0; i < 4; i++)
+                {
+                    c.SendFrame(H2Connection.Data, i == 3 ? H2Connection.EndStream : 0, 5, new byte[10_000]);
+                }
+            }
+
+            Pause.AtLeast(100);
+            AssertRests(earlier, serverThreads);
+
+            var came = new Dictionary<int, MemoryStream> { [1] = new(), [3] = new(), [5] = new() };
+            for (int ended = 0; ended < (leaves ? 1 : 3);)
+            {
+                H2Frame frame = c.ReadFrame() ?? throw new IOException("the connection ended");
+                if (frame.Type == H2Connection.Data)
+                {
+                    came[frame.Stream].Write(frame.Payload);
+                    ended += frame.Flags & H2Connection.EndStream;
+                }
+            }
+
+            lent.AssertCame(came[1].ToArray(), "the lent answer");
+            Assert.True(leaves || came[3].ToArray().AsSpan().SequenceEqual(copied), $"the copied one came as {came[3].Length} other octets");
+            Assert.True(leaves || came[5].ToArray().AsSpan().SequenceEqual("40000"u8), "the last one is another");
+        }
+
+        lent.AssertOver();
+    }
+
+    /// <summary>
     /// Holds the server's threads to <see cref="QuietCpu"/> over the second that follows: nothing may happen in it that a worker could act on.
     /// </summary>
     /// <param name="earlier">The threads that were there before the server was made: not its.</param>

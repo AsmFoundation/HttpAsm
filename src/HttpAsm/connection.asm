@@ -41,7 +41,8 @@ section .text
 ; ha_interest_mask: the events a connection should wait for, from its flags; the one rule set
 ; for both backends (epoll's ha_set_interest, io_uring's poll in uring.asm; EPOLL* and POLL*
 ; share their values). Closed connections and zombies wait for nothing (their descriptor is
-; gone). While output waits for the socket: OUT, and nothing else. Once the end of the peer's
+; gone). While output waits for the socket: OUT, and nothing else but for an HTTP/2 connection with lent
+; content under way (.writing). Once the end of the peer's
 ; stream was read (C_PEER_DONE): nothing at all (0: only errors and hang-ups, which are always
 ; reported), since IN and RDHUP both stay raised at the end and nothing more can come; the
 ; connection still waits for its deferred answers then (an HTTP/2 one does: its deferred
@@ -85,6 +86,19 @@ ha_interest_mask:
     jmp     .out
 .writing:
     mov     esi, EPOLLOUT                   ; the socket's room alone (see above)
+    ; But what is lent keeps an HTTP/2 connection's socket full for as long as its client takes it, and the client has more to say meanwhile: a
+    ; request, that it wants no more of an answer, that a window is open. So it is read as well, while the output has room for what comes of that: the
+    ; processing takes every whole frame then, so nothing is left lying that would wake the worker in a loop. (What is copied is in the output at once, as far
+    ; as the windows go, and comes to an end by itself.)
+    test    ecx, C_H2_LOANS
+    jz      .out
+    test    ecx, C_PEER_DONE
+    jnz     .out                            ; (its end was read, and stays raised)
+    mov     rcx, [rdi + conn.wlen]
+    sub     rcx, [rdi + conn.wsent]
+    cmp     rcx, HA_OUTPUT_HIGH
+    ja      .out                            ; (ha_h2_process takes no frame then)
+    or      esi, EPOLLIN
     jmp     .out
 .upstream:
     ; (M5's client, C2) A streamed body paused - a push the caller paused, a pull between reads - waits for
@@ -267,6 +281,8 @@ ha_conn_expire:
     mov     rax, [rbx + conn.wlen]
     cmp     rax, [rbx + conn.wsent]
     jne     .transfer                       ; output waiting: its pace decides
+    test    dword [rbx + conn.flags], C_LOAN
+    jnz     .transfer                       ; (and so with lent content behind it)
     mov     rax, [rbx + conn.h2]
     test    rax, rax
     jz      .http1                          ; (or a folded state: no stream, and conn.state says between requests)
@@ -314,10 +330,10 @@ ha_conn_expire:
     ; never counted as the progress that would have kept the connection (Http2FrameTests.
     ; DecodesTheRestOfAHeadWhoseStreamTheSweepEnded, 2026-11-26). Under io_uring the flush
     ; queues a SEND for the next submission. A send that fails closes the connection
-    ; (ha_conn_flush returns 1): it has left the deadline list then, all the caller needs, so
+    ; (ha_conn_go_on returns 1): it has left the deadline list then, all the caller needs, so
     ; the answer is 1 either way.
     mov     rdi, rbx
-    call    ha_conn_flush
+    call    ha_conn_go_on
     jmp     .kept
 .new_window:
 %endif
@@ -469,6 +485,8 @@ ha_conn_close:
     mov     rdi, rbx
     call    ha_uring_pending
 .no_ring:
+    mov     rdi, rbx                        ; what was lent to its last answer is its program's again, read by nobody now (io_uring's SENDs
+    call    ha_loan_drop                    ; carry MSG_DONTWAIT: each is over when its submission returns)
     mov     rax, [rbx + conn.h2]
     or      rax, [rbx + conn.h2_folded]
     jz      .state_freed
@@ -633,6 +651,8 @@ ha_conn_free:
 ;   it closes at once instead.
 ;   HTTPS (conn.tls): ha_tls_flush does all of it instead (its tail call): the output's
 ;   plaintext sealed into records, close_notify before the FIN (tls.asm).
+;   Lent content leaves behind the output, from where it lies: over HTTP/1.1 (C_LOAN) by loan_flush, over HTTP/2 (C_H2_LOANS) by
+;   h2.asm's ha_h2_loans_send, which makes DATA frames of it.
 ;   Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_conn_flush:function hidden (ha_conn_flush.end - ha_conn_flush)
@@ -643,6 +663,8 @@ ha_conn_flush:
     push    rbx
     mov     rbx, rdi
 .send:
+    test    dword [rbx + conn.flags], C_LOAN | C_H2_LOANS
+    jnz     .lent
     mov     rdx, [rbx + conn.wlen]
     mov     rsi, [rbx + conn.wsent]
     sub     rdx, rsi
@@ -667,6 +689,7 @@ ha_conn_flush:
     je      .send
     cmp     rax, -EAGAIN
     jne     .failed
+.full:
     or      dword [rbx + conn.flags], C_WANT_WRITE
     mov     rdi, rbx
     call    ha_set_interest
@@ -697,6 +720,27 @@ ha_conn_flush:
     call    ha_set_interest
     xor     eax, eax
     jmp     .out
+.lent:
+    test    dword [rbx + conn.flags], C_H2_LOANS
+    jz      .loan
+    test    dword [rbx + conn.flags], C_SEND_QUEUED
+    jnz     .queued                         ; the ring has the output, which goes first: its completion flushes again
+    call    ha_h2_loans_send
+    cmp     eax, 2
+    jne     .lent_sent
+    ; Its share of the turn went. The socket may well have room, which epoll reports at the next wait. io_uring's poll may not (uring_conn_work, who alone reads this).
+    or      dword [rbx + conn.uflags], U_GO_ON
+    jmp     .full
+.loan:
+    mov     rax, [rbx + conn.worker]
+    cmp     dword [rax + worker.uring], 0
+    jne     .queue
+    call    loan_flush
+.lent_sent:
+    test    eax, eax
+    jz      .send                           ; as much as may go now has left: what waited behind it, if anything, and the flush's end
+    js      .failed
+    jmp     .full
 .queue:
     ; io_uring: the output goes with the next submission, one SEND for all of it then; its
     ; completion (uring.asm, ha_uring_conn) does the rest of this function's work, calling it
@@ -704,6 +748,7 @@ ha_conn_flush:
     or      dword [rbx + conn.flags], C_SEND_QUEUED
     mov     rdi, rbx
     call    ha_uring_pending
+.queued:
     xor     eax, eax
     jmp     .out
 .failed:
@@ -714,6 +759,75 @@ ha_conn_flush:
     pop     rbx
     ret
 .end:
+
+; -----------------------------------------------------------------------------
+; ha_conn_go_on: a connection's output is sent, as far as the socket has room, and where all of it left what had waited behind it goes on: requests
+;   that back-pressure held up, or lent content. For an event that says that there is room, and for whoever flushes between a connection's events (the end of
+;   its window, a stop's notice). Such a flush may well empty the output, for a socket takes octets long before it counts as writable, which is with a third of its
+;   buffer free; and then no event comes for what waited: the socket has room, and the client may have nothing to say before it has the rest. (Until 2026-12-30 those
+;   two only flushed, and pipelined HTTP/2 requests of a client that read slowly could stay unanswered until their connection was cut.)
+;   In: rdi = conn. Out: eax = 0, or 1 where the flush closed it. Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_conn_go_on:function hidden (ha_conn_go_on.end - ha_conn_go_on)
+align 16
+ha_conn_go_on:
+    push    rbx                             ; (aligned for the calls)
+    mov     rbx, rdi
+    call    ha_conn_flush
+    test    eax, eax
+    jnz     .out                            ; closed
+    test    dword [rbx + conn.flags], C_WANT_WRITE | C_SEND_QUEUED
+    jnz     .waits                          ; the socket is full, or the output is with io_uring: what comes of that goes on with the rest
+    mov     rdi, rbx
+    call    ha_conn_drive
+.waits:
+    xor     eax, eax
+.out:
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; loan_flush: (epoll) sends what is left of a connection's output and, behind it, of the content that was lent to its last answer, in one sendmsg
+;   as far as the kernel takes them, again and again until both have left or the socket is full. A client on a fast network may take them as fast as
+;   they come, and content that lies in the program's memory may be large (a mapped file): after HA_LOAN_TURN octets this connection waits as if its
+;   socket were full, and the next wait finds it writable at once, beside what the others have.
+;   In: rbx = conn (C_LOAN, no TLS). Out: eax = 0: the loan is over; 1: the rest waits for the socket; negative: the send failed. Clobbers every
+;   caller-saved register. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+loan_flush:
+    push    r12                             ; (aligned for the calls)
+    mov     r12d, HA_LOAN_TURN
+.send:
+    call    ha_loan_message                 ; rsi = the message
+    mov     edi, [rbx + conn.fd]
+    mov     edx, MSG_NOSIGNAL               ; as ha_conn_flush's
+    mov     eax, SYS_sendmsg
+    syscall
+    test    rax, rax
+    js      .refused
+    add     [rbx + conn.progress], rax
+    sub     r12, rax
+    call    ha_loan_sent
+    test    eax, eax
+    jnz     .over
+    test    r12, r12
+    jg      .send
+.waits:
+    mov     eax, 1
+.out:
+    pop     r12
+    ret
+.over:
+    xor     eax, eax
+    jmp     .out
+.refused:
+    cmp     rax, -EINTR
+    je      .send
+    cmp     rax, -EAGAIN
+    je      .waits
+    jmp     .out                            ; (eax: -errno)
 
 ; -----------------------------------------------------------------------------
 ; output_reserve: makes room for rsi more octets after the output's end; a server's connection without an output
@@ -920,7 +1034,8 @@ conn_rebase:
 ; -----------------------------------------------------------------------------
 ; ha_conn_respond: appends a response to the connection's output.
 ;   In: rdi = conn, esi = status, rdx = fields, ecx = count, r8 = body, r9 = its length,
-;   [rsp + 8] = 1 to close the connection after this response, 0 otherwise.
+;   [rsp + 8] = 1 to close the connection after this response, 0 otherwise; or the body's loan (struc loan): it is not copied then but goes behind the
+;   output from where it lies, and the connection answers nothing more before it has left (C_LOAN).
 ;   The request's version and method (the current one, or HTTP/1.1 GET when the head could not
 ;   be parsed) decide the framing. Date is the worker's cached value. A connection that does not
 ;   persist (RFC 9112 9.3) is closed after the response, which says so.
@@ -946,7 +1061,7 @@ ha_conn_respond:
     mov     rbx, rdi
     mov     r12, r8                         ; body
     mov     r13, r9                         ; its length
-    mov     r14d, [rsp + httpasm_response_size + 8 + 6 * 8 + 8]   ; the close argument
+    mov     r14, [rsp + httpasm_response_size + 8 + 6 * 8 + 8]    ; the close argument, or the loan
     mov     [rsp + httpasm_response.fields], rdx
     mov     [rsp + httpasm_response.field_count], ecx
     mov     [rsp + httpasm_response.status], si
@@ -983,8 +1098,8 @@ ha_conn_respond:
     xor     eax, eax
     cmp     r13, HTTPASM_LENGTH_UNKNOWN     ; (a HEAD's alone: httpasm_exchange_respond refuses it for others)
     setne   al                              ; HTTPASM_RESPONSE_LENGTH
-    test    r14d, r14d
-    jnz     .closing
+    cmp     r14, 1
+    je      .closing
     test    dword [rbx + conn.request + httpasm_request.flags], HTTPASM_REQUEST_KEEP_ALIVE
     jnz     .flags_set
 .closing:
@@ -1018,6 +1133,8 @@ ha_conn_respond:
     jnz     .whole
     test    r13, r13
     jz      .whole
+    cmp     r14, 1
+    ja      .lent
     mov     r15, rax                        ; the head's octets, for .take_back
     mov     rdi, rbx
     mov     rsi, r13
@@ -1047,6 +1164,10 @@ ha_conn_respond:
     jz      .out
     or      dword [rbx + conn.flags], C_CLOSE_AFTER
     jmp     .out
+.lent:
+    mov     [rbx + conn.loan], r14          ; (there is none before it: nothing is answered while there is)
+    or      dword [rbx + conn.flags], C_LOAN
+    jmp     .whole
 .take_back:
     ; No memory for the content: its head leaves the output, whose last octets it still is (output_reserve may have
     ; dropped what was sent before it). Left there, it would take the next answer's octets for its content.
@@ -1066,9 +1187,11 @@ ha_conn_respond:
 .end:
 
 ; -----------------------------------------------------------------------------
-; ha_conn_append: appends rsi[0..rdx) to the connection's output (a response another thread
-; serialized for a deferred exchange).
-;   In: rdi = conn, rsi = octets, rdx = their count. Out: eax = 0, or -ENOMEM.
+; ha_conn_append: a response that another thread serialized for a deferred exchange goes behind the connection's output, and
+; its content behind that where it was lent (C_LOAN, as ha_conn_respond has it). One of several that were handed over together is copied now where it is shorter than HA_LOAN_PIPED_FAR, so that
+; it leaves with the others (driver.inc says what that saves, and loan.asm has the same for a handler's own answers); or lent all the same where there is no memory for that. (Any other deferred
+; answer leaves by itself, whatever the client has sent behind its request.) The loan is the connection's from here on, or over, as it is where there is no memory for the answer.
+;   In: rdi = conn (no loan of an earlier answer's on it), rsi = the completion, which stays the caller's. Out: eax = 0, or -ENOMEM.
 ;   Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_conn_append:function hidden (ha_conn_append.end - ha_conn_append)
@@ -1079,23 +1202,59 @@ ha_conn_append:
     push    r13
     mov     rbx, rdi
     mov     r12, rsi
-    mov     r13, rdx
-    mov     rsi, rdx
+    mov     r13, [r12 + completion.length]
+    mov     rsi, r13
     call    output_reserve
     test    eax, eax
-    jnz     .out
+    jnz     .no_memory
     mov     rdi, [rbx + conn.wbuf]
     add     rdi, [rbx + conn.wlen]
-    mov     rsi, r12
+    lea     rsi, [r12 + completion_size]
     mov     rcx, r13
     rep     movsb
     add     [rbx + conn.wlen], r13
-    xor     eax, eax
+    mov     rcx, [r12 + completion.loan]
+    test    rcx, rcx
+    jnz     .lent                           ; (eax: 0)
 .out:
     pop     r13
     pop     r12
     pop     rbx
     ret
+.lent:
+    cmp     qword [rbx + conn.ahead], 0
+    je      .lend
+    mov     r13, [rcx + loan.left]
+    cmp     r13, HA_LOAN_PIPED_FAR
+    jae     .lend
+    mov     rdi, rbx
+    mov     rsi, r13
+    call    output_reserve
+    mov     rcx, [r12 + completion.loan]
+    test    eax, eax
+    jnz     .lend
+    mov     rdi, [rbx + conn.wbuf]
+    add     rdi, [rbx + conn.wlen]
+    mov     rsi, [rcx + loan.body]
+    mov     rcx, r13
+    rep     movsb
+    add     [rbx + conn.wlen], r13
+    mov     rdi, [r12 + completion.loan]
+    mov     rsi, [rbx + conn.worker]
+    call    ha_loan_over
+    xor     eax, eax
+    jmp     .out
+.lend:
+    mov     [rbx + conn.loan], rcx
+    or      dword [rbx + conn.flags], C_LOAN
+    xor     eax, eax
+    jmp     .out
+.no_memory:
+    mov     rdi, [r12 + completion.loan]
+    mov     rsi, [rbx + conn.worker]
+    call    ha_loan_over
+    mov     eax, -ENOMEM
+    jmp     .out
 .end:
 
 ; -----------------------------------------------------------------------------
@@ -1334,8 +1493,8 @@ ha_conn_process:
     mov     r13, [r12 + worker.server]
 
 .loop:
-    test    dword [rbx + conn.flags], C_DEFERRED | C_CLOSE_AFTER | C_DRAINING | C_ZOMBIE
-    jnz     .out
+    test    dword [rbx + conn.flags], C_DEFERRED | C_CLOSE_AFTER | C_DRAINING | C_ZOMBIE | C_LOAN
+    jnz     .stopped
     mov     rax, [rbx + conn.wlen]
     sub     rax, [rbx + conn.wsent]
     cmp     rax, HA_OUTPUT_HIGH
@@ -1870,6 +2029,10 @@ ha_conn_process:
     mov     rdi, rbx
     mov     esi, 503
     call    error_response
+    jmp     .out
+.stopped:
+    test    dword [rbx + conn.flags], C_LOAN
+    jnz     .pressure                       ; lent content is to leave before anything is answered behind it
 .out:
     xor     eax, eax
     jmp     .return
@@ -1893,6 +2056,7 @@ ha_conn_process:
 ;   An answer that closes the connection, or that there is no memory for, is the last one that leaves: nothing may follow it, so
 ; those behind it are let go of as they come. The connection ends at once, as behind any such answer (RFC 9112 9.6), and keeps its
 ; input until they all came: their requests lie in it, and are the program's until then.
+;   Behind one whose content was lent none follows before that has left: the turn stays its own until then, and goes on in ha_ahead_goes_on.
 ;   In: rdi = conn (open: no zombie; conn.deferred counted down), rsi = the completion (never in the worker's spare room: a ring's exchange is
 ;   never an upstream's). Out: eax = 0: the completion is the caller's, as every other; 1: it waits, and is the connection's
 ;   (ha_ahead_free). Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
@@ -1910,7 +2074,7 @@ ha_ahead_answered:
     mov     r13, rsi
     xor     r14d, r14d                      ; 1: r13 is one that had waited, a block of malloc's, and ours to free
     test    dword [rbx + conn.flags], C_CLOSE_AFTER | C_DRAINING
-    jnz     .dropped                        ; behind the last one that leaves. (Without this look it would wait for its turn, which does
+    jnz     .unwanted                       ; behind the last one that leaves. (Without this look it would wait for its turn, which does
                                             ; not come any more, and be freed with the connection, two seconds later at the most.)
     mov     rax, [r13 + completion.exchange]
     cmp     rax, [r12 + ahead.turn]
@@ -1920,8 +2084,7 @@ ha_ahead_answered:
     jmp     .out
 .write:
     mov     rdi, rbx
-    lea     rsi, [r13 + completion_size]
-    mov     rdx, [r13 + completion.length]
+    mov     rsi, r13
     call    ha_conn_append
     or      eax, [r13 + completion.close]
     mov     [rsp], eax                      ; not 0: no answer leaves behind this one
@@ -1932,6 +2095,9 @@ ha_ahead_answered:
 .written:
     cmp     dword [rsp], 0
     jne     .last
+    test    dword [rbx + conn.flags], C_LOAN
+    jnz     .taken                          ; its content is still to leave
+.turn:
     ; Whose turn is it now? The first of the others' behind the connection's own.
     mov     rax, [r12 + ahead.turn]
     mov     rdx, [r12 + ahead.first]
@@ -1950,6 +2116,11 @@ ha_ahead_answered:
     mov     r14d, [r13 + completion.lent]
     xor     r14d, 1
     jmp     .write
+.unwanted:
+    mov     rdi, [r13 + completion.loan]
+    mov     rsi, [rbx + conn.worker]
+    call    ha_loan_over
+    jmp     .dropped
 .last:
     or      dword [rbx + conn.flags], C_CLOSE_AFTER
 .dropped:
@@ -1978,8 +2149,26 @@ ha_ahead_answered:
 .end:
 
 ; -----------------------------------------------------------------------------
+; ha_ahead_goes_on: the content that was lent to one of those answers has left (ha_loan_left): the next one's turn has come, and it follows if it
+; is there, as far as any do.
+;   In: rdi = conn (conn.ahead; no C_CLOSE_AFTER, C_LOAN taken off). Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_ahead_goes_on:function hidden (ha_ahead_goes_on.end - ha_ahead_goes_on)
+align 16
+ha_ahead_goes_on:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, 8                          ; ha_ahead_answered's frame, whose end this has
+    mov     rbx, rdi
+    mov     r12, [rbx + conn.ahead]
+    jmp     ha_ahead_answered.turn
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_ahead_free: the buffer of the requests that were handed over together goes back to the worker, and the answers that waited in it for
-; a turn that never came with it, or to the allocator where they had no room there.
+; a turn that never came with it, or to the allocator where they had no room there. What was lent to them is over.
 ;   In: rdi = conn (the program has none of those requests any more). Nothing without such a buffer. Clobbers every caller-saved
 ;   register. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -1998,10 +2187,14 @@ ha_ahead_free:
 .request:
     test    rbx, rbx
     jz      .give
-    mov     rdi, [rbx + aheadreq.answer]
+    mov     rdx, [rbx + aheadreq.answer]
     mov     rbx, [rbx + aheadreq.next]
-    test    rdi, rdi
+    test    rdx, rdx
     jz      .request                        ; as nearly always
+    mov     rdi, [rdx + completion.loan]
+    mov     rsi, r13
+    call    ha_loan_over                    ; (keeps rdx)
+    mov     rdi, rdx
     cmp     dword [rdi + completion.lent], 0
     jne     .request
     call    free wrt ..plt

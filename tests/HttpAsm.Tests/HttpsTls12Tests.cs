@@ -551,6 +551,43 @@ public sealed class HttpsTls12Tests
     }
 
     /// <summary>
+    /// Content lent to an HTTP/2 answer goes in records of whole DATA frames under TLS 1.2 as under 1.3 (HttpsWireTests.SealsWholeFramesOfLentContent), with AES-GCM, whose records have a nonce before their content, and with
+    /// ChaCha20-Poly1305, whose have none; and in records as small as the client says (record_size_limit, which counts the content alone here: RFC 8449 4).
+    /// </summary>
+    /// <param name="suite">The suite.</param>
+    /// <param name="limit">The client's record_size_limit; 0: it says none.</param>
+    /// <param name="length">The content's octets.</param>
+    [Theory]
+    [InlineData(0xC02B, 0, (1 << 20) + 1)]
+    [InlineData(0xC02C, 0, 40_000)]
+    [InlineData(0xCCA9, 0, 300_000)]
+    [InlineData(0xC02B, 64, 70_000)]
+    [InlineData(0xCCA9, 500, 90_000)]
+    public void SealsWholeFramesOfLentContent(int suite, int limit, int length)
+    {
+        Platform.RequireLinuxX64();
+        using HttpsConfig config = HttpsServerTests.Config();
+        using var lent = new Lent(length);
+        using (var server = new TestServer(x => Assert.Equal(0, lent.Answer(x.Pointer)), tls: config))
+        using (var model = new Tls12TestClient { Alpn = Http2, Suites = [(ushort)suite], RecordSizeLimit = limit == 0 ? null : (ushort)limit })
+        using (var wire = new ModelWire(server.Port, model))
+        {
+            Handshake(wire);
+            using var encoder = new HpackTable(4096);
+            byte[] wide = [0x40, 0, 0, 0];
+            wire.Send(model.SealData([
+                .. HttpsPlain.Get(encoder, 1, "/"), .. HttpsPlain.Frame9(H2Connection.WindowUpdate, 0, 0, wide), .. HttpsPlain.Frame9(H2Connection.WindowUpdate, 0, 1, wide)]));
+            Assert.True(wire.Pump(_ => model.Data.Count > 0 && model.Data[^1].Length < 20_000 && HttpsPlain.Frames(model.Data[^1]) is [.., { Type: H2Connection.Data, Flags: H2Connection.EndStream }]), "the answer did not come");
+            Assert.Equal(suite, model.Suite);
+            Assert.Empty(model.Alerts);
+            int most = limit == 0 ? 16_384 : limit;
+            Assert.InRange(lent.AssertCameInRecords(model.Data, most), length / most, (length / (most - 9)) + 2);
+        }
+
+        lent.AssertOver();
+    }
+
+    /// <summary>
     /// The C client over TLS 1.2 (httpasm_client_connect_tls to a server of TLS 1.2 alone: its hello offers 1.2 beside
     /// 1.3, M3 step 9c): TLS 1.2 negotiated (httpasm_tls13_version on httpasm_client_tls), answers of 0 octets to 3 MiB -
     /// records of 2^14 octets with TLS 1.2's overhead, each read whole - and uploads of up to 1 MiB echoed, on one

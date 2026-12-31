@@ -9,7 +9,7 @@
  *                     "over TLS 1.3" (M3 step 10c) -, suite, group, scheme, whether it resumed or
  *                     came in 0-RTT): what a person in a browser checks;
  *   GET /bytes/N      N octets of 'x' (64 MiB at most - 16 until M5's C2, whose stream scenarios read 64 MiB
- *                     answers): throughput;
+ *                     answers): throughput; copied, or (2026-12-30: --lend on) sent from where they lie;
  *   POST /echo        the body back;
  *   POST /sink        (M5's C1, 2026-12-14) the body's length in decimal: an upload's octets all counted, a few
  *                     octets back - what benchmarks/httpclient's upload scenario sends to, so its cost is the
@@ -65,6 +65,8 @@
  *   --keylog FILE      the key log (SSLKEYLOGFILE lines, RFC 9850) appended to FILE: for
  *                      reading a capture in Wireshark. NEVER in production
  *   --uring on         every worker on its own io_uring (default epoll)
+ *   --lend on          (2026-12-30) /bytes/N by httpasm_exchange_respond_borrowed: what its content costs lent, beside the
+ *                      same server without the option (benchmarks/server/cycles.py takes the two as its two programs)
  *   --workers N        worker threads (default: the CPUs)
  *   --max-message N    the largest handshake message taken (default the engine's 16,384: a
  *                      bound against memory exhaustion; tlsfuzzer's large-hello scripts send
@@ -143,6 +145,11 @@
 
 #include "httpasm.h"
 
+/* (2026-12-30) Here as well as in the header, and weak: benchmarks/server/server.sh builds this program against the libraries of older commits, too, whose
+ * header and library do not have it. NULL there (main refuses --lend then). */
+__attribute__((weak)) int httpasm_exchange_respond_borrowed(httpasm_exchange *exchange, uint16_t status, const httpasm_field *fields, uint32_t count,
+                                                            const uint8_t *body, size_t length, void (*done)(void *context), void *context);
+
 /* ---- Options. */
 
 /* The options as parsed (main's). */
@@ -163,6 +170,7 @@ static struct {
     int legacy_pkcs1;
     const char *keylog;
     int uring;
+    int lend;                           /* (2026-12-30) --lend: /bytes/N's content is lent */
     unsigned workers;
     uint32_t max_message;
     int echo;
@@ -557,7 +565,10 @@ static void handler(void *context, httpasm_exchange *exchange)
             size = size * 10 + (unsigned long)(r->target[i] - '0');
         if (size > sizeof x64m)
             size = sizeof x64m;
-        httpasm_exchange_respond(exchange, 200, NULL, 0, x64m, size);
+        if (opt.lend)
+            httpasm_exchange_respond_borrowed(exchange, 200, NULL, 0, x64m, size, NULL, NULL);  /* (nobody to tell: x64m is there for good) */
+        else
+            httpasm_exchange_respond(exchange, 200, NULL, 0, x64m, size);
         return;
     }
     if (target_starts(r, "/echo", &n) && r->target_length == n) {
@@ -886,7 +897,11 @@ int main(int argc, char **argv)
             opt.keylog = value;
         else if (strcmp(name, "--uring") == 0)
             opt.uring = strcmp(value, "on") == 0;
-        else if (strcmp(name, "--workers") == 0)
+        else if (strcmp(name, "--lend") == 0) {
+            opt.lend = strcmp(value, "on") == 0;
+            if (opt.lend && httpasm_exchange_respond_borrowed == NULL)
+                usage("--lend: this library copies every body");
+        } else if (strcmp(name, "--workers") == 0)
             opt.workers = (unsigned)strtoul(value, NULL, 10);
         else if (strcmp(name, "--max-message") == 0)
             opt.max_message = (uint32_t)strtoul(value, NULL, 10);

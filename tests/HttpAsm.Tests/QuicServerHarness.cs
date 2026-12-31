@@ -389,7 +389,9 @@ internal sealed unsafe class QuicUdpClient : IDisposable
     /// Drives the connection until <paramref name="done"/> holds: its bursts sent, the server's datagrams taken as they come,
     /// its timers expired when due (<see cref="QuicEndpoint.TimerDeadline"/>: the idle timeout is no timer to wait for).
     /// </summary>
-    /// <param name="done">The condition, judged after each step.</param>
+    /// <param name="done">The condition, judged after each step - and at least every 5 ms, so a condition on what another
+    /// thread does (the server has read an acknowledgment, say) is seen though no datagram comes with it. (Until
+    /// 2026-12-30 such a wait took its whole time now and then, and passed.)</param>
     /// <param name="timeoutMs">How long it may take.</param>
     /// <param name="what">What is waited for, for the timeout's message.</param>
     /// <exception cref="TimeoutException">The condition did not hold in time.</exception>
@@ -426,10 +428,10 @@ internal sealed unsafe class QuicUdpClient : IDisposable
             }
 
             ulong deadline = Connection.TimerDeadline();
-            ulong wait = Math.Min(end, deadline) - Math.Min(now, Math.Min(end, deadline));
+            int wait = (int)Math.Min(Math.Min(end, deadline) - Math.Min(now, Math.Min(end, deadline)), 5_000);
             if (left is null)
             {
-                if (socket.Poll((int)Math.Min(wait, int.MaxValue), SelectMode.SelectRead))
+                if (socket.Poll(wait, SelectMode.SelectRead))
                 {
                     while (socket.Available > 0)
                     {
@@ -444,7 +446,7 @@ internal sealed unsafe class QuicUdpClient : IDisposable
             {
                 // Moved: what comes to either socket is the connection's, each on its own path.
                 var readable = new List<Socket> { socket, left };
-                Socket.Select(readable, null, null, (int)Math.Min(wait, int.MaxValue));
+                Socket.Select(readable, null, null, wait);
                 foreach (Socket s in readable)
                 {
                     while (s.Available > 0)

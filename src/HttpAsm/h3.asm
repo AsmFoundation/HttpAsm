@@ -682,7 +682,7 @@ ha_h3_event:
     mov     qword [r14 + h3stream.answer], 0
     call    free wrt ..plt
     mov     rdi, r14
-    call    h3_settle
+    call    h3_settle                       ; (the stream goes, and what was lent to its answer with it: such an answer is given once its request was read whole)
 .out:
     pop     r15
     pop     r14
@@ -766,6 +766,10 @@ h3_free:
     call    free wrt ..plt
     mov     rdi, [rbx + h3stream.promise_out]
     call    free wrt ..plt
+    mov     rdi, [rbx + h3stream.loan]
+    mov     rsi, [rbx + h3stream.conn]
+    mov     rsi, [rsi + qconn.worker]
+    call    ha_loan_over                    ; what was lent to its answer (0: nothing), which the core reads no more: the FIN is acknowledged, our side reset, or the connection gone
     mov     rdi, rbx
     call    free wrt ..plt
     pop     rbx
@@ -1399,8 +1403,9 @@ h3_refusal:
 ;   the caller-saved registers.
 ; -----------------------------------------------------------------------------
 HE_LENGTH   equ 0       ; the body's length: h3_answer's 7th argument, at [rsp] when called
-HE_FIELD    equ 8       ; httpasm_field: content-type: text/plain (32)
-HE_STATUS   equ 40
+HE_LOAN     equ 8       ; its loan, the 8th: none
+HE_FIELD    equ 16      ; httpasm_field: content-type: text/plain (32)
+HE_STATUS   equ 48
 HE_FRAME    equ 56      ; no push and 56: rsp aligned for the calls
 
 h3_error_response:
@@ -1410,6 +1415,7 @@ h3_error_response:
     call    ha_status_reason                ; rax = the phrase, edx = its length
     mov     r9, rax                         ; the body
     mov     [rsp + HE_LENGTH], rdx          ; (edx's write zero-extended rdx)
+    mov     qword [rsp + HE_LOAN], 0
     lea     rax, [rel h3_content_type]
     mov     [rsp + HE_FIELD + httpasm_field.name], rax
     lea     rax, [rel h3_text_plain]
@@ -1554,7 +1560,8 @@ h3_request_reset:
 ; when it comes, the stream freed then). (M4 step 8b) PUSH_PROMISE frames not written yet go with the side: their
 ; pushes are cancelled (h3_promises_dropped). A push stream's side ends here too - the client's STOP_SENDING, or our own
 ; reset of it (h3_push_end) - its request read from the start. (M4 step 8c) An answer waiting for a segment goes with
-; the block, never written (H3Q_ANSWER_WAITING cleared: no acknowledgment comes after the core's reset to write it).
+; the block, never written (H3Q_ANSWER_WAITING cleared: no acknowledgment comes after the core's reset to write it), and
+; what was lent to it with the stream (h3_free).
 ; (Left set, nothing differs: an answer is only given once the request was read whole, so such a stream settles
 ; here at once and no later event finds it - mutation testing's W6 of step 8c, equivalent; cleared for the flags'
 ; truth.)
@@ -1565,7 +1572,7 @@ align 16
 h3_request_stopped:
     sub     rsp, 8
     or      dword [r14 + h3stream.flags], H3Q_DONE_SENDING
-    and     dword [r14 + h3stream.flags], ~H3Q_ANSWER_WAITING
+    and     dword [r14 + h3stream.flags], ~(H3Q_ANSWER_WAITING | H3Q_LOAN_BEHIND)
     mov     rdi, [r14 + h3stream.answer]
     mov     qword [r14 + h3stream.answer], 0
     call    free wrt ..plt
@@ -1609,9 +1616,11 @@ h3_request_stopped:
 ; and push ID on a push stream (RFC 9114 6.2.2: the stream's first octets), or with the request stream's PUSH_PROMISE
 ; frames not written yet (.promising: each before the HEADERS that may name its resource, RFC9114-4.6-12) - their
 ; pushes no longer wait once it is written, and are cancelled when it is refused.
+;   Lent content (loan.asm) is no part of the block, which ends with DATA's head and has no FIN: it is a write of its own behind that, with the FIN, for the core
+; to read where it lies (.loan).
 ;   In: r12 = the state, r13 = the connection, r14 = the stream, edx = the status, rcx = the fields, r8d = their count,
-;   r9 = the body, [rsp + 8] = its length. On the worker's thread (its date, its scratch h2_out).
-;   Out: eax = 0; or nothing sent and the stream untouched: -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_STATUS) for a status
+;   r9 = the body, [rsp + 8] = its length, [rsp + 16] = its loan, or 0. On the worker's thread (its date, its scratch h2_out).
+;   Out: eax = 0, and the loan is this function's; or nothing sent and the stream untouched: -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_STATUS) for a status
 ;   outside 200-599 or a 205 with a body (RFC9110-15.3.6-3), -(RULE + a field's rule) (ha_check_fields, as HTTP/1.1's
 ;   writer refuses it), -(RULE + HTTPASM_ERROR_HEAD_TOO_LARGE) for a field section past the peer's
 ;   SETTINGS_MAX_FIELD_SECTION_SIZE (RFC9114-4.2.2-2: the peer would refuse it), -ENOMEM.
@@ -1635,6 +1644,7 @@ A_LEFT      equ 116     ; the caller's fields not listed yet
 A_PENDING   equ 120     ; (M4 step 8b) the request stream's PUSH_PROMISE octets not written yet, which the block
                         ; carries first (0: none, and always 0 on a push stream)
 A_FRAME     equ 136     ; two pushes and 136: rsp aligned for the calls
+A_LOAN      equ A_FRAME + 2 * 8 + 16    ; the caller's 8th argument, past the pushes and the return address
 
 align 16
 h3_answer:
@@ -1828,6 +1838,8 @@ h3_answer:
     add     rdi, [rsp + A_PENDING]
     cmp     dword [rsp + A_NOBODY], 0
     jne     .sized
+    cmp     qword [rsp + A_LOAN], 0
+    jne     .sized
     add     rdi, [rsp + A_LENGTH]
 .sized:
     call    malloc wrt ..plt
@@ -1895,6 +1907,8 @@ h3_answer:
     mov     rcx, [rsp + A_LENGTH]
     call    httpasm_h3_write_head
     add     rbp, rax
+    cmp     qword [rsp + A_LOAN], 0
+    jne     .write
     lea     rdi, [r15 + rbp]
     mov     rsi, [rsp + A_BODY]
     mov     rcx, [rsp + A_LENGTH]
@@ -1905,10 +1919,16 @@ h3_answer:
     mov     rsi, [r14 + h3stream.id]
     mov     rdx, r15
     mov     rcx, rbp
-    mov     r8d, 1                          ; the FIN
+    xor     r8d, r8d
+    cmp     qword [rsp + A_LOAN], 0         ; (a loan has content: such an answer always has DATA)
+    sete    r8b                             ; the FIN
     call    httpasm_quic_stream_write
     test    eax, eax
     jnz     .refused
+    mov     rax, [rsp + A_LOAN]
+    test    rax, rax
+    jnz     .lent
+.block_written:
     mov     rax, [rsp + A_BLOCK]
     mov     [r14 + h3stream.answer], rax
     ; (M4 step 8b) The PUSH_PROMISE frames it carried are in the block now: their chunk goes (the pushes stay tied to
@@ -1917,10 +1937,16 @@ h3_answer:
     mov     qword [r14 + h3stream.promising], 0
     call    free wrt ..plt                  ; (free(NULL) does nothing)
     jmp     .written
+.lent:
+    ; The content behind it, from where it lies.
+    mov     [r14 + h3stream.loan], rax
+    call    h3_loan_write
+    jmp     .block_written
 .refused:
     ; (M4 step 8c) The core refuses a write on a connection closing or closed - and, the connection open, when every
     ; segment of the stream is in use (config.segments: writes not acknowledged yet, the 100 Continue's or a
-    ; PUSH_PROMISE chunk's; a request stream makes three writes at most, so only under three segments). Until 8c both
+    ; PUSH_PROMISE chunk's; a request stream makes three writes at most, so only under three segments. A lent answer's
+    ; content is one more, which h3_loan_write has wait in the same way). Until 8c both
     ; were read as the closing connection's: the answer was lost, its side marked done, the client never answered.
     ; Now an open connection's answer waits whole for the stream's next acknowledgment, which writes it
     ; (h3_answer_flush) - as the PUSH_PROMISE and CANCEL_PUSH chunks wait - the PUSH_PROMISE frames it carries with it.
@@ -1933,6 +1959,12 @@ h3_answer:
     mov     [r14 + h3stream.answer_start], r15
     mov     [r14 + h3stream.answer_length], rbp
     or      dword [r14 + h3stream.flags], H3Q_ANSWER_WAITING
+    mov     rax, [rsp + A_LOAN]
+    test    rax, rax
+    jz      .waits_whole
+    mov     [r14 + h3stream.loan], rax
+    or      dword [r14 + h3stream.flags], H3Q_LOAN_BEHIND
+.waits_whole:
     mov     rdi, [r14 + h3stream.promising]
     mov     qword [r14 + h3stream.promising], 0
     call    free wrt ..plt                  ; (its frames are in the block now; free(NULL) does nothing)
@@ -1945,6 +1977,9 @@ h3_answer:
     ; frees the stream and the block - mutation testing's W2 of step 8c, equivalent.)
     mov     rdi, [rsp + A_BLOCK]
     call    free wrt ..plt
+    mov     rdi, [rsp + A_LOAN]
+    mov     rsi, [r13 + qconn.worker]
+    call    ha_loan_over                    ; what was lent is read by nobody (0: nothing was)
     or      dword [r14 + h3stream.flags], H3Q_DONE_SENDING
     ; (M4 step 8b) The pushes promised on it go with it, cancelled (each push stream's .parent cleared too, so none names
     ; this stream once it is freed).
@@ -2000,6 +2035,7 @@ h3_answer:
 ; .answer, freed when its FIN is acknowledged as any answer's. Refused again, it waits for the next acknowledgment: a
 ; closing connection sends nothing more and none comes - its end frees the stream and the block (as h3_answer leaves
 ; a closing connection's answer to it: mutation testing's AN20 of step 7c).
+;   Lent content is a write behind the block's (H3Q_LOAN_BEHIND), which has no FIN then, and waits for a segment in the same way (h3_loan_write).
 ;   In: r12 = the state, r13 = the connection, r14 = the stream (H3Q_ANSWER_WAITING). Keeps rbx, rbp, r12-r15. Clobbers
 ;   the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -2010,22 +2046,43 @@ h3_answer_flush:
     mov     rsi, [r14 + h3stream.id]
     mov     rdx, [r14 + h3stream.answer_start]
     mov     rcx, [r14 + h3stream.answer_length]
-    mov     r8d, 1                          ; the FIN
+    xor     r8d, r8d
+    test    dword [r14 + h3stream.flags], H3Q_LOAN_BEHIND
+    setz    r8b                             ; the FIN
     call    httpasm_quic_stream_write
     test    eax, eax
     jnz     .out                            ; still no segment free: the next acknowledgment tries again
     and     dword [r14 + h3stream.flags], ~H3Q_ANSWER_WAITING
     mov     rdi, r13
     call    ha_qd_pend
+    test    dword [r14 + h3stream.flags], H3Q_LOAN_BEHIND
+    jz      .out
+    call    h3_loan_write
 .out:
     add     rsp, 8
     ret
 
 ; -----------------------------------------------------------------------------
+; h3_loan_write: an answer's block is written, and its lent content goes behind it, with the FIN: now, or once an acknowledgment frees a segment for it
+; (h3_answer_flush).
+;   In: r12 = the state, r13 = the connection, r14 = the stream (.loan set). Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+h3_loan_write:
+    mov     rax, [r14 + h3stream.loan]
+    mov     rcx, [rax + loan.body]
+    mov     rdx, [rax + loan.left]
+    mov     [r14 + h3stream.answer_start], rcx
+    mov     [r14 + h3stream.answer_length], rdx
+    and     dword [r14 + h3stream.flags], ~H3Q_LOAN_BEHIND
+    or      dword [r14 + h3stream.flags], H3Q_ANSWER_WAITING
+    jmp     h3_answer_flush                 ; (a tail call)
+
+; -----------------------------------------------------------------------------
 ; ha_h3_respond: an HTTP/3 exchange answered on the worker's thread (inside its handler: httpasm_exchange_respond's
 ; EK_H3, which refused a 2xx to CONNECT before) - h3_answer on the exchange's stream.
 ;   In: rdi = the exchange (EK_H3), esi = the status, rdx = the fields, ecx = their count, r8 = the body, r9 = its
-;   length. Out: eax as h3_answer's (nothing sent unless 0: the caller may answer again). Keeps rbx, rbp, r12-r15.
+;   length, r10 = its loan, or 0. Out: eax as h3_answer's (nothing sent unless 0: the caller may answer again). Keeps rbx, rbp, r12-r15.
 ;   Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global ha_h3_respond:function hidden (ha_h3_respond.end - ha_h3_respond)
@@ -2039,6 +2096,7 @@ ha_h3_respond:
     mov     r13, [rdi + exchange.conn]
     mov     r12, [r13 + qconn.app]
     mov     [rsp], r9                       ; the body's length: h3_answer's 7th argument
+    mov     [rsp + 8], r10                  ; its loan: the 8th
     mov     r9, r8
     mov     r8d, ecx
     mov     rcx, rdx
@@ -2058,8 +2116,8 @@ ha_h3_respond:
 ; instead when it is passed); then the status and copies of the fields and body are posted to the connection's worker
 ; as a completion (kind EK_H3), the worker woken when it sleeps; it writes the answer (ha_h3_completion) - the QPACK
 ; encoder is the connection's, the worker's alone.
-;   In: rdi = the exchange, esi = the status, rdx = the fields, ecx = their count, r8 = the body, r9 = its length.
-;   Out: eax = 0, or -(HTTPASM_ERROR_RULE + ...) or -ENOMEM (nothing posted). Clobbers the caller-saved registers.
+;   In: rdi = the exchange, esi = the status, rdx = the fields, ecx = their count, r8 = the body, r9 = its length, r10 = its loan, or 0: then it
+;   is copied. Out: eax = 0, or -(HTTPASM_ERROR_RULE + ...) or -ENOMEM (nothing posted). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 PO_EXCHANGE equ 0
 PO_STATUS   equ 8
@@ -2067,7 +2125,8 @@ PO_FIELDS   equ 16
 PO_COUNT    equ 24
 PO_BODY     equ 32
 PO_LENGTH   equ 40
-PO_COPIED   equ 48      ; how much of the body is copied: all of it, or nothing where it is not sent
+PO_COPIED   equ 48      ; how much of the body is copied: all of it, or nothing where it is not sent, or lent
+PO_LOAN     equ 56      ; its loan, or 0
 PO_FRAME    equ 64      ; one push and 64: rsp aligned for the calls
 
 global ha_h3_post:function hidden (ha_h3_post.end - ha_h3_post)
@@ -2081,6 +2140,7 @@ ha_h3_post:
     mov     [rsp + PO_COUNT], ecx
     mov     [rsp + PO_BODY], r8
     mov     [rsp + PO_LENGTH], r9
+    mov     [rsp + PO_LOAN], r10
     mov     eax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_STATUS)
     lea     ecx, [rsi - 200]
     cmp     ecx, 400
@@ -2113,6 +2173,8 @@ ha_h3_post:
     cmove   rdi, rcx
     cmp     dword [rsp + PO_STATUS], 304
     cmove   rdi, rcx
+    cmp     [rsp + PO_LOAN], rcx
+    cmovne  rdi, rcx
     mov     [rsp + PO_COPIED], rdi
     ; One block: the completion, the records, their strings, the body (when it is sent).
     mov     eax, [rsp + PO_COUNT]
@@ -2145,6 +2207,8 @@ ha_h3_post:
     mov     [rbx + completion.length], rax
     mov     [rbx + completion.close], eax
     mov     [rbx + completion.lent], eax
+    mov     rax, [rsp + PO_LOAN]
+    mov     [rbx + completion.loan], rax
     mov     eax, [rsp + PO_STATUS]
     mov     [rbx + completion.status], eax
     mov     eax, [rsp + PO_COUNT]
@@ -2215,7 +2279,7 @@ ha_h3_post:
 ; step 8b) or a promised exchange's push cancelled (h3_push_cancel) - unless the stream was detached meanwhile (reset,
 ; stopped, the push cancelled, the connection gone): then the answer is dropped and the stream freed. An answer that
 ; cannot go (no memory, a field section past the peer's limit) is replaced by 500, and that, failing too, by the
-; stream's reset (h3_error_response). A zombie connection whose last owed answer this was is freed.
+; stream's reset (h3_error_response). What was lent to an answer that does not go is over. A zombie connection whose last owed answer this was is freed.
 ;   In: rbx = the worker, rdi = the completion (EK_H3; the caller frees it). Keeps rbx, rbp, r12-r15. Clobbers the
 ;   caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -2226,7 +2290,7 @@ ha_h3_completion:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 8
+    sub     rsp, 24
     mov     r15, rdi
     mov     r13, [r15 + completion.conn]
     mov     r14, [r15 + completion.stream]
@@ -2247,6 +2311,8 @@ ha_h3_completion:
     je      .refuse
     mov     rax, [r15 + completion.body_length]
     mov     [rsp], rax                      ; h3_answer's 7th argument
+    mov     rax, [r15 + completion.loan]
+    mov     [rsp + 8], rax                  ; the 8th
     mov     edx, [r15 + completion.status]
     mov     rcx, [r15 + completion.fields]
     mov     r8d, [r15 + completion.field_count]
@@ -2254,6 +2320,7 @@ ha_h3_completion:
     call    h3_answer
     test    eax, eax
     jz      .settle
+    call    .loan_over
     mov     esi, 500
     call    h3_error_response
     jmp     .settle
@@ -2288,6 +2355,7 @@ ha_h3_completion:
     mov     rdi, r14                        ; detached: on no list
     call    h3_free
 .zombie:
+    call    .loan_over
     test    dword [r13 + qconn.flags], QF_ZOMBIE
     jz      .out
     cmp     dword [r13 + qconn.deferred], 0
@@ -2295,12 +2363,16 @@ ha_h3_completion:
     mov     rdi, r13
     call    ha_qd_release
 .out:
-    add     rsp, 8
+    add     rsp, 24
     pop     r15
     pop     r14
     pop     r13
     pop     r12
     ret
+.loan_over:                                 ; (a local routine: what was lent to the answer, which does not go)
+    mov     rdi, [r15 + completion.loan]
+    mov     rsi, rbx
+    jmp     ha_loan_over                    ; (a tail call; 0: nothing)
 .end:
 
 ; =============================================================================
@@ -3816,6 +3888,9 @@ ha_h3_drop:
     mov     r13, [rdi + completion.conn]
     mov     r14, [rdi + completion.stream]
     dec     dword [r13 + qconn.deferred]
+    mov     rdi, [rdi + completion.loan]
+    mov     rsi, [r13 + qconn.worker]
+    call    ha_loan_over                    ; (told by drain_queues)
     mov     rdi, r14
     call    h3_free
     test    dword [r13 + qconn.flags], QF_ZOMBIE

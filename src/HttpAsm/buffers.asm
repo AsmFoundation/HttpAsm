@@ -28,8 +28,8 @@
 ; allocates nothing, a burst's buffers are gone two looks later, and a worker that has none sleeps without a timer.
 ;
 ; HTTP/2's states (h2.asm, fold.asm) are lent in the same way, from a stack of their own: 21 KiB, from the preface until the connection was quiet
-; for a second, and again from its next octets on. So are its streams' blocks, 2 KiB each, from a request's HEADERS until its stream has closed and nobody
-; owes it an answer.
+; for a second, and again from its next octets on. So are its streams' blocks, 2 KiB each, or 5 while the answers need that (HA_H2_STREAM_LARGE), from a request's HEADERS until its
+; stream has closed and nobody owes it an answer.
 ;
 ; Footguns:
 ;   - A buffer comes as its last holder left it: another connection's octets are in it. Read nothing that was not written first, as with
@@ -202,25 +202,29 @@ ha_h2_state_give:
 .end:
 
 ; -----------------------------------------------------------------------------
-; ha_h2_stream_take: a block for a client's HTTP/2 stream (HA_H2_STREAM_OCTETS), from a stack of its own, or a new one.
-;   In: rdi = worker. Out: rax = the block, whatever is in it (h2.asm's h2_new_stream), or 0 without memory. Clobbers every caller-saved register.
+; ha_h2_stream_take: a block for a client's HTTP/2 stream, from its size's own stack, or a new one: a small one, or a large one where one of the last answers needed it (HA_H2_LARGE_FOR).
+;   In: rdi = worker. Out: rax = the block, whatever is in it (h2.asm's h2_new_stream), or 0 without memory; rdx = its octets. Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 global ha_h2_stream_take:function hidden (ha_h2_stream_take.end - ha_h2_stream_take)
 align 16
 ha_h2_stream_take:
     mov     ecx, HA_STREAM_STACK
     mov     edx, HA_H2_STREAM_OCTETS
-    jmp     ha_buffer_take.class            ; (a tail call into it)
+    cmp     dword [rdi + worker.large_streams], 0
+    je      ha_buffer_take.class            ; (a tail call into it)
+    inc     ecx
+    mov     edx, HA_H2_STREAM_LARGE
+    jmp     ha_buffer_take.class            ; (as above)
 .end:
 
 ; -----------------------------------------------------------------------------
-; ha_h2_stream_give: such a block back onto its stack: whoever still has the exchange in it has another request's soon. In: rdi = worker, rsi = the block.
+; ha_h2_stream_give: such a block back onto its stack: whoever still has the exchange in it has another request's soon. In: rdi = worker, rsi = the block, edx = 1 for a large one, else 0.
 ;   Clobbers rax, rcx (kept: rdi).
 ; -----------------------------------------------------------------------------
 global ha_h2_stream_give:function hidden (ha_h2_stream_give.end - ha_h2_stream_give)
 align 16
 ha_h2_stream_give:
-    mov     ecx, HA_STREAM_STACK
+    lea     ecx, [rdx + HA_STREAM_STACK]
     jmp     ha_buffer_give.stack            ; (a tail call into it)
 .end:
 
@@ -265,8 +269,12 @@ ha_buffers_trim:
     call    buffer_freed
     jmp     .class
 .stream:
-    sub     r13d, HA_H2_STREAM_OCTETS
-    call    free wrt ..plt                  ; (less than a page: there is none of its own for the kernel)
+    mov     eax, HA_H2_STREAM_OCTETS
+    mov     ecx, HA_H2_STREAM_LARGE
+    cmp     r12d, HA_STREAM_STACK
+    cmova   eax, ecx
+    sub     r13d, eax
+    call    free wrt ..plt                  ; (a page of its own is in one of four large ones, and in no small one: nothing that is worth a call of the kernel's)
     jmp     .class
 .looked:
     mov     eax, [rbx + worker.buffer_count + r12*4]

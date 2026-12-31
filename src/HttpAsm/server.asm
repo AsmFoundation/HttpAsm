@@ -1053,6 +1053,7 @@ free_server:
 ; promised exchange's answer, posted after it - newest first, the answer would find its stream
 ; neither counted nor detached, and be written to a zombie whose HTTP/2 state is gone (HTTP/3's
 ; would count a zombie's owed answers down past its last and free it early).
+;   What was lent to these answers is over, and their programs hear of it here, on this thread: each worker's when its answers are gone.
 ;   In: rdi = server (stopped). Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 align 16
@@ -1130,9 +1131,16 @@ drain_queues:
     mov     [rsp], rdi                      ; (the connection, across the stream's call)
     dec     dword [rdi + conn.deferred]     ; one answer fewer owed on it
     cmp     qword [r15 + completion.stream], 0
-    je      .owed
+    je      .http1
     mov     rsi, r15                        ; HTTP/2: the stream detached at the close is freed,
     call    ha_h2_completion                ; its answer dropped (rdi = the connection)
+    mov     rdi, [rsp]
+    jmp     .owed
+.http1:
+    mov     rdi, [r15 + completion.loan]
+    imul    rsi, r13, worker_size
+    add     rsi, r12
+    call    ha_loan_over
     mov     rdi, [rsp]
 .owed:
     test    dword [rdi + conn.flags], C_ZOMBIE
@@ -1147,6 +1155,9 @@ drain_queues:
     call    free wrt ..plt
     jmp     .completion
 .next_worker:
+    imul    rdi, r13, worker_size
+    add     rdi, r12
+    call    ha_loans_tell
     inc     r13d
     jmp     .worker
 .out:
@@ -2733,11 +2744,11 @@ handle_completions:
 ; worker. Posted by another thread (handle_completions), or built on the worker itself by
 ; httpasm_exchange_respond inside an upstream done() (upstream.asm), which needs no post: the
 ; steps are the same.
-;   - Its client gone (a zombie): the answer is dropped, and the connection released once no
+;   - Its client gone (a zombie): the answer is dropped, what was lent to it is over, and the connection released once no
 ;     answer is outstanding on it any more.
 ;   - HTTP/2: the worker encodes and frames it on its stream (ha_h2_completion; a stream detached
 ;     meanwhile is freed and the answer dropped).
-;   - HTTP/1.1: the serialized response goes after the output, the message leaves the input, and
+;   - HTTP/1.1: the serialized response goes after the output (behind that its content, where it was lent), the message leaves the input, and
 ;     reading resumes. No memory for it: the connection closes, since its client could never get
 ;     the answer - once what its output holds is sent: answers before this one, which their
 ;     handlers were told had gone. (Until 2026-12-26 it closed outright, and an answer that the
@@ -2768,6 +2779,9 @@ ha_completion_apply:
     test    dword [r13 + conn.flags], C_ZOMBIE
     jz      .live                           ; else its client is gone: the response is dropped, and the
                                             ; connection after this batch
+    mov     rdi, [r15 + completion.loan]
+    mov     rsi, rbx
+    call    ha_loan_over
 .zombie_answered:
     cmp     dword [r13 + conn.deferred], 0
     jne     .out                            ; HTTP/2: other streams' answers still to come
@@ -2790,8 +2804,7 @@ ha_completion_apply:
     and     dword [r13 + conn.flags], ~(C_DEFERRED | C_HELD)
     mov     dword [r13 + conn.exchange + exchange.state], X_RESPONDED
     mov     rdi, r13
-    lea     rsi, [r15 + completion_size]
-    mov     rdx, [r15 + completion.length]
+    mov     rsi, r15
     call    ha_conn_append
     test    eax, eax
     jnz     .append_failed
@@ -3085,6 +3098,13 @@ worker_main:
     call    arm_listener
 
 .wait:
+    ; The turn is over, and nothing half done: programs hear of the content that they lent and that nothing reads any more (loan.asm). (Whatever they
+    ; answer in done() is posted, and .announce finds it.)
+    cmp     qword [rbx + worker.loans_over], 0
+    je      .loans_told
+    mov     rdi, rbx
+    call    ha_loans_tell
+.loans_told:
     ; The timeout: the earliest deadline - of the list, or of the upstream timers and ticks
     ; (upstream.asm: they keep their own heap, their timeouts not being the server's idle one) -
     ; or none at all; a resting listener's return (pause_accept); while stopping, the grace's
@@ -3269,14 +3289,10 @@ worker_main:
     jnz     .error_event
     test    eax, EPOLLOUT
     jz      .readable
-    mov     r14, rdi                        ; the connection (every helper keeps r14)
-    call    ha_conn_flush                   ; the socket drained: send the rest
-    test    eax, eax
-    jnz     .event                          ; closed
-    test    dword [r14 + conn.flags], C_WANT_WRITE
-    jnz     .event                          ; still full
-    mov     rdi, r14
-    call    ha_conn_drive                   ; answer what waited behind the back-pressure
+    test    eax, EPOLLIN
+    jnz     .readable                       ; both, which only lent content over HTTP/2 asks for: what came is served first, and what waits is sent with
+                                            ; what that makes (a socket that always has room would hide what came otherwise)
+    call    ha_conn_go_on                   ; the socket drained: the rest, and what waited behind the back-pressure
     jmp     .event
 .readable:
     mov     esi, eax                        ; the events
@@ -3724,6 +3740,8 @@ worker_main:
     call    ha_conn_reap
     mov     rdi, rbx
     call    ha_buffers_free                 ; the last connections' among them
+    mov     rdi, rbx
+    call    ha_loans_tell                   ; and what was lent to them
     xor     eax, eax
     add     rsp, 8
     pop     r15

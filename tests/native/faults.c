@@ -83,6 +83,10 @@
  * And last (2026-12-28) a server that delivers into a ring, whose clients send several requests without waiting for the
  * answers (pipeline_steps): the buffer in which the worker hands them over together, the answers that wait for their turn in it, one for which
  * there is no room and which ends the connection while the others are out, and a client that leaves then.
+ * And answers whose 256 KiB the servers send from this program's memory (2026-12-30: lend, httpasm_exchange_respond_borrowed), from a handler
+ * and from another thread: in a pipeline over HTTP/1.1, over HTTP/2 past their windows, over HTTP/3, the first two over TLS as well, and from the ring, out of their order and
+ * to a client that leaves. Whatever fails, each body that a server took is this program's again when that server is gone, told once (SCENARIO_LENT).
+ * And nothing is ever written behind a block that the library asked for, one that could not grow least of all (GUARD).
  *
  *   1. Allocation failures. This program defines malloc, calloc and realloc (they interpose on
  *      the C library's for the whole process, libhttpasm.so included) and counts the calls; the
@@ -298,7 +302,7 @@ enum { ROLE_OTHERS, ROLE_SCENARIO, ROLES };
  * the race's two make it 56, and 55 since /vast and the request after it are one step (2026-12-23); (C4d) 57 with one
  * connection more beside a full one, over HTTP/2 and over HTTP/3; (C4e) 58 with sessions resumed; (C5) 64 with the five
  * through proxies and the one with a pinned connection, and 80 since; 65 with the cookie store; (2026-12-28) 68 with
- * the server that has a ring. */
+ * the server that has a ring; (2026-12-30) 74 with the five whose answers are lent and the ring's server for two of them. */
 #define STEPS 80
 
 /* step: the scenario's step, moved on by its own thread alone (step_enter) and only once the
@@ -568,11 +572,17 @@ static void failed_from(const void *caller)
 #define BLOCKS 65536
 #define BLOCK_GONE ((uintptr_t)1)
 
+/* GUARD: (2026-12-30) so many octets behind each block are this program's, though whoever asked for the block is not told of them: GUARDED in each from its making to its end, when they are looked at
+ * (block_gone). An answer written into a buffer that did not grow shows there, and nowhere else: what lies behind a block is another's or nobody's, and mostly nothing comes of it. */
+#define GUARD 32
+#define GUARDED 0xA5
+
 /* blocks: open addressing by the block's address, lock-free: the scenario's thread, the workers and the answering threads ask and free at
  * once. A block has one owner, so nothing else touches its slot between its making and its freeing. */
 static struct block {
     _Atomic uintptr_t address;          /* 0: never used; BLOCK_GONE: freed; else the block */
     _Atomic uintptr_t site;             /* the return address into the library */
+    _Atomic size_t octets;              /* what was asked for: the guard lies behind so many */
 } blocks[BLOCKS];
 static _Atomic int blocks_full;         /* non-zero: a block found no slot: raise BLOCKS */
 
@@ -612,11 +622,12 @@ static size_t block_slot(uintptr_t address)
     return (size_t)((uint64_t)address * 0x9E3779B97F4A7C15u >> 48) & (BLOCKS - 1);
 }
 
-/* block_made: follows a block the library asked for: p, from caller; nothing for a NULL or another's. */
-static void block_made(void *p, const void *caller)
+/* block_made: follows a block the library asked for: p, of n octets with room for a guard behind them, from caller; nothing for a NULL or another's. */
+static void block_made(void *p, size_t n, const void *caller)
 {
     if (p == NULL || (uintptr_t)caller < library_start || (uintptr_t)caller >= library_end)
         return;
+    memset((uint8_t *)p + n, GUARDED, GUARD);
     size_t at = block_slot((uintptr_t)p);
     for (size_t tried = 0; tried < BLOCKS; tried++, at = (at + 1) & (BLOCKS - 1)) {
         uintptr_t held = atomic_load(&blocks[at].address);
@@ -624,15 +635,31 @@ static void block_made(void *p, const void *caller)
             continue;
         if (atomic_compare_exchange_strong(&blocks[at].address, &held, (uintptr_t)p)) {
             atomic_store(&blocks[at].site, (uintptr_t)caller);
+            atomic_store(&blocks[at].octets, n);
             return;
         }
     }
     atomic_store(&blocks_full, 1);
 }
 
-/* block_gone: p is about to be freed, or moved by realloc: no longer followed. Returns the site it was asked for from, or 0: a block
- * nobody follows. Before the free, not after: the address may be another thread's new block the moment it is free. */
-static uintptr_t block_gone(void *p)
+/* guard_look: a followed block of n octets, asked for from site, is about to go: says how far something was written behind it and ends the process by a signal, which every part of this program
+ * judges as a failure (abort), wherever that was found; nothing where the guard is whole. */
+static void guard_look(const uint8_t *p, size_t n, uintptr_t site)
+{
+    size_t last = GUARD;
+    while (last > 0 && p[n + last - 1] == GUARDED)
+        last--;
+    if (last == 0)
+        return;
+    char where[160];
+    site_name(site, where, sizeof where);
+    fprintf(stderr, "faults: %zu%s octets were written behind a block of %zu, asked for at %s\n", last, last == GUARD ? " or more" : "", n, where);
+    abort();
+}
+
+/* block_gone: p is about to be freed, or moved by realloc: no longer followed, and nothing was written behind it (guard_look). Returns the site it was asked for from, and its octets in *n where n is
+ * not NULL, or 0: a block nobody follows. Before the free, not after: the address may be another thread's new block the moment it is free. */
+static uintptr_t block_gone(void *p, size_t *n)
 {
     size_t at = block_slot((uintptr_t)p);
     for (size_t tried = 0; p != NULL && tried < BLOCKS; tried++, at = (at + 1) & (BLOCKS - 1)) {
@@ -641,7 +668,11 @@ static uintptr_t block_gone(void *p)
             break;
         if (held == (uintptr_t)p) {
             uintptr_t site = atomic_load(&blocks[at].site);
+            size_t octets = atomic_load(&blocks[at].octets);
             atomic_store(&blocks[at].address, BLOCK_GONE);
+            guard_look(p, octets, site);
+            if (n != NULL)
+                *n = octets;
             return site;
         }
     }
@@ -676,10 +707,16 @@ static long blocks_left(void)
     return left;
 }
 
+/* guarded: what to ask the C library for so that a guard fits behind n octets: n itself where that is past what a size can say, which no allocator has either. */
+static size_t guarded(size_t n)
+{
+    return n > SIZE_MAX - GUARD ? n : n + GUARD;
+}
+
 /* The allocator's entry points, interposed on the C library's for the whole process (the
  * executable's definitions come first in symbol lookup, libhttpasm.so's calls included). Each
  * passes its caller's return address to fails(): the call site that keys an allocation; and what it gives
- * the library is followed until it is freed (blocks). */
+ * the library is followed until it is freed (blocks), with a guard behind it. */
 void *malloc(size_t n)
 {
     if (n == SEAL_BUFFER && seal_counts != NULL) {
@@ -690,8 +727,8 @@ void *malloc(size_t n)
         }
     }
     if (!fails(__builtin_return_address(0))) {
-        void *p = __libc_malloc(n);
-        block_made(p, __builtin_return_address(0));
+        void *p = __libc_malloc(guarded(n));
+        block_made(p, n, __builtin_return_address(0));
         if (n == SEAL_BUFFER && p != NULL)
             seal_made(p);
         return p;
@@ -703,8 +740,11 @@ void *malloc(size_t n)
 void *calloc(size_t count, size_t n)
 {
     if (!fails(__builtin_return_address(0))) {
-        void *p = __libc_calloc(count, n);
-        block_made(p, __builtin_return_address(0));
+        size_t octets;
+        if (__builtin_mul_overflow(count, n, &octets))
+            octets = SIZE_MAX;                  /* (none has so many: NULL, as the C library's own look at the product says) */
+        void *p = __libc_calloc(1, guarded(octets));
+        block_made(p, octets, __builtin_return_address(0));
         return p;
     }
     failed_from(__builtin_return_address(0));
@@ -714,12 +754,13 @@ void *calloc(size_t count, size_t n)
 void *realloc(void *p, size_t n)
 {
     if (!fails(__builtin_return_address(0))) {
-        uintptr_t site = block_gone(p);
-        void *q = __libc_realloc(p, n);
+        size_t before = 0;
+        uintptr_t site = block_gone(p, &before);
+        void *q = __libc_realloc(p, n == 0 ? 0 : guarded(n));   /* (0 octets: it is freed) */
         if (q != NULL)
-            block_made(q, __builtin_return_address(0));
+            block_made(q, n, __builtin_return_address(0));
         else if (site != 0 && n != 0)
-            block_made(p, (const void *)site);      /* (it stayed as it was) */
+            block_made(p, before, (const void *)site);  /* (it stayed as it was) */
         return q;
     }
     failed_from(__builtin_return_address(0));
@@ -728,7 +769,7 @@ void *realloc(void *p, size_t n)
 
 void free(void *p)
 {
-    block_gone(p);
+    block_gone(p, NULL);
     seal_freed(p);
     __libc_free(p);
 }
@@ -743,10 +784,10 @@ int posix_memalign(void **p, size_t alignment, size_t n)
         failed_from(__builtin_return_address(0));
         return ENOMEM;
     }
-    void *q = __libc_memalign(alignment, n);
+    void *q = __libc_memalign(alignment, guarded(n));
     if (q == NULL)
         return ENOMEM;
-    block_made(q, __builtin_return_address(0));
+    block_made(q, n, __builtin_return_address(0));
     *p = q;
     return 0;
 }
@@ -828,6 +869,53 @@ static void respond_later(httpasm_exchange *exchange, const httpasm_field *field
         atomic_fetch_add(&defer_counts[0], 1);
     if (httpasm_exchange_respond(exchange, 200, fields, count, body, length) == 0 && defer_nomem)
         atomic_fetch_add(&defer_counts[1], 1);
+}
+
+/* lent_taken, lent_over: (2026-12-30) how many bodies this scenario's servers took by httpasm_exchange_respond_borrowed, and how often one of them said that
+ * such a body is this program's again (lent_done): the same number once the servers are gone, whatever failed (scenario). */
+static _Atomic long lent_taken, lent_over;
+
+/* LENT_LEAST: so many a run lends in which nothing fails, those aside whose client leaves: two over each of HTTP/1.1, HTTP/2 and HTTP/3, two over TLS, four
+ * from the ring. A run that lends fewer would try nothing (main). */
+#define LENT_LEAST 12
+
+/* lent_done: done(): counts into its context, lent_over. */
+static void lent_done(void *context)
+{
+    atomic_fetch_add((_Atomic long *)context, 1);
+}
+
+/* lend: answers an exchange with big_body's first length octets, which the library is to send from where they lie. Counted before the call - the scenario may be over
+ * before a thread that answered does anything more - and taken back where the call took nothing. Returns what the call did. */
+static int lend(httpasm_exchange *exchange, size_t length)
+{
+    atomic_fetch_add(&lent_taken, 1);
+    int r = httpasm_exchange_respond_borrowed(exchange, 200, NULL, 0, big_body, length, lent_done, &lent_over);
+    if (r != 0)
+        atomic_fetch_sub(&lent_taken, 1);
+    return r;
+}
+
+/* lend_from_here: as respond_later, the body lent: given again where the first call was refused for memory, which took nothing and sent nothing (under
+ * defer_nomem that is the loan's own block; the sweeps refuse the posted answer's as well). */
+static void lend_from_here(httpasm_exchange *exchange, size_t length)
+{
+    fail_next_here = defer_nomem;
+    int r = lend(exchange, length);
+    fail_next_here = 0;
+    if (r != -ENOMEM)
+        return;
+    if (defer_nomem)
+        atomic_fetch_add(&defer_counts[0], 1);
+    if (lend(exchange, length) == 0 && defer_nomem)
+        atomic_fetch_add(&defer_counts[1], 1);
+}
+
+/* lend_later: as answer_big_later, the body lent (lend_from_here). Returns NULL. */
+static void *lend_later(void *exchange)
+{
+    lend_from_here(exchange, sizeof big_body);
+    return NULL;
 }
 
 /* answer_later: answers a deferred exchange from this thread, with a field, as a handler's
@@ -954,13 +1042,15 @@ static on_pki online_pki;
 /* handler: "/echo" answers the body it got, "/big" big_body, "/large-head" "ok" under a 64 KB
  * field, "/defer" and "/defer-big" defer and answer from a thread of their own, small or
  * big_body (inline when no thread can be made: under injection pthread_create fails, and a
- * deferred exchange nobody answers would hold its connection until the stop); the online PKI's
+ * deferred exchange nobody answers would hold its connection until the stop); (2026-12-30) "/lent" and
+ * "/lent-later" big_body as well, lent (without memory for that "/lent" is a 503); the online PKI's
  * routes (online_pki.h: its certificates, CRLs and responses); anything else "ok". */
 static void handler(void *context, httpasm_exchange *exchange)
 {
     (void)context;
     const httpasm_request *r = httpasm_exchange_request(exchange);
-    void *(*later)(void *) = target_is(r, "/defer") ? answer_later : target_is(r, "/defer-big") ? answer_big_later : NULL;
+    void *(*later)(void *) = target_is(r, "/defer") ? answer_later : target_is(r, "/defer-big") ? answer_big_later
+                           : target_is(r, "/lent-later") ? lend_later : NULL;
     size_t online_length = 0;
     const uint8_t *online_body = online_pki.port != 0 ? on_pki_route(&online_pki, r->target, r->target_length, &online_length) : NULL;
     if (online_body != NULL) {
@@ -973,6 +1063,9 @@ static void handler(void *context, httpasm_exchange *exchange)
         httpasm_exchange_respond(exchange, 200, NULL, 0, body, length);
     } else if (target_is(r, "/big")) {
         httpasm_exchange_respond(exchange, 200, NULL, 0, big_body, sizeof big_body);
+    } else if (target_is(r, "/lent")) {
+        if (lend(exchange, sizeof big_body) == -ENOMEM)
+            httpasm_exchange_respond(exchange, 503, NULL, 0, NULL, 0);
     } else if (target_is(r, "/huge")) {
         httpasm_exchange_respond(exchange, 200, NULL, 0, huge_body, sizeof huge_body);
     } else if (target_is(r, "/vast")) {
@@ -1068,6 +1161,8 @@ static unsigned char h2_window[256];
 static size_t h2_window_length;
 static unsigned char h2_push[256];          /* (M4 step 8) the HTTP/2 connection that asks for pushes */
 static size_t h2_push_length;
+static unsigned char h2_lent[256];          /* (2026-12-30) the one whose two answers are lent */
+static size_t h2_lent_length;
 
 /* put_frame_into: appends an HTTP/2 frame (RFC 9113 4.1) to a message being built.
  *   message, length  the message and its length so far (advanced past the frame);
@@ -1198,6 +1293,19 @@ static void build_messages(void)
     put_frame_into(h2_push, &h2_push_length, 1, 0x05, 1, push, sizeof push);        /* HEADERS, END_STREAM */
     static const unsigned char push_later_head[] = { 0x82, 0x86, 0x04, 11, '/', 'p', 'u', 's', 'h', '-', 'l', 'a', 't', 'e', 'r', 0xbe };
     put_frame_into(h2_push, &h2_push_length, 1, 0x05, 3, push_later_head, sizeof push_later_head); /* HEADERS */
+
+    /* (2026-12-30) The HTTP/2 connection whose answers are lent: stream 1 GET /lent, from the handler, stream 3 GET /lent-later, from a thread. Each goes as far as
+     * its stream's first window at once, and on with the window that comes behind both requests; the connection's is large from the start. */
+    memcpy(h2_lent, preface, sizeof preface - 1);
+    h2_lent_length = sizeof preface - 1;
+    put_frame_into(h2_lent, &h2_lent_length, 4, 0, 0, "", 0);                       /* SETTINGS */
+    put_frame_into(h2_lent, &h2_lent_length, 8, 0, 0, raise, sizeof raise);         /* WINDOW_UPDATE, the connection */
+    static const unsigned char lent[] = { 0x82, 0x86, 0x04, 5, '/', 'l', 'e', 'n', 't', 0x41, 1, 'a' };
+    put_frame_into(h2_lent, &h2_lent_length, 1, 0x05, 1, lent, sizeof lent);        /* HEADERS, END_STREAM */
+    static const unsigned char lent_later[] = { 0x82, 0x86, 0x04, 11, '/', 'l', 'e', 'n', 't', '-', 'l', 'a', 't', 'e', 'r', 0xbe };
+    put_frame_into(h2_lent, &h2_lent_length, 1, 0x05, 3, lent_later, sizeof lent_later); /* HEADERS, END_STREAM */
+    put_frame_into(h2_lent, &h2_lent_length, 8, 0, 1, raise, sizeof raise);         /* WINDOW_UPDATE, stream 1 */
+    put_frame_into(h2_lent, &h2_lent_length, 8, 0, 3, raise, sizeof raise);         /* WINDOW_UPDATE, stream 3 */
 }
 
 /* ---- HTTPS (M2 step 5): the TLS layers under the same failures. */
@@ -3858,6 +3966,8 @@ static int cleartext_steps(void)
     /* Two answers of 256 KiB asked for at once: the second is written while the first still
      * fills the output. */
     static const char h1_pipelined[] = "GET /big HTTP/1.1\r\nHost: a\r\n\r\nGET /big HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
+    /* And two that are lent: the second request waits until the first's content has left. */
+    static const char h1_lent[] = "GET /lent HTTP/1.1\r\nHost: a\r\n\r\nGET /lent-later HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
     static const unsigned char h2[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
                                       "\x00\x00\x00\x04\x00\x00\x00\x00\x00"                              /* SETTINGS */
                                       "\x00\x00\x06\x01\x05\x00\x00\x00\x01\x82\x86\x84\x41\x01\x61";    /* HEADERS: GET / a */
@@ -3905,7 +4015,12 @@ static int cleartext_steps(void)
     step_enter("HTTP/1.1 GET /defer-big");
     exchange_raw(port, h1_defer_big, sizeof h1_defer_big - 1);
     step_enter("HTTP/1.1 two pipelined GET /big");
-    exchange_raw(port, h1_pipelined, sizeof h1_pipelined - 1);
+    ssize_t pipelined = exchange_raw(port, h1_pipelined, sizeof h1_pipelined - 1);
+    /* (2026-12-30) Content that is lent, from the handler and from a thread: one sendmsg for the head and it, or several (its failures are sendmsg's in the
+     * sweeps). Not asked for where nothing came before: a connection more that waits its whole second in a child that has none to spare. */
+    step_enter("HTTP/1.1 pipelined GET /lent and /lent-later: content sent from the program's memory");
+    if (pipelined > 0)
+        exchange_raw(port, h1_lent, sizeof h1_lent - 1);
     step_enter("HTTP/1.1 a Content-Length upload");
     exchange_raw(port, length_upload, length_upload_length);
     step_enter("HTTP/1.1 a body past max_body");
@@ -3966,6 +4081,12 @@ static int cleartext_steps(void)
         (void)qp_h3(0, port, "/push-later", NULL, 0, quic_answer, sizeof quic_answer, QUIC_STEP_MS, NULL, 0);
         qp_h3_push = 0;
     }
+    /* (2026-12-30) Lent content over HTTP/3, a write of its own behind its head's: from the handler, then from a thread. Judged as the POST above is. */
+    step_enter("HTTP/3 GET /lent and /lent-later: content sent from the program's memory");
+    if (h3 == (long)sizeof big_body)
+        h3 = qp_h3(0, port, "/lent", NULL, 0, quic_answer, sizeof quic_answer, QUIC_STEP_MS, NULL, 0);
+    if (h3 == (long)sizeof big_body)
+        h3 = qp_h3(0, port, "/lent-later", NULL, 0, quic_answer, sizeof quic_answer, QUIC_STEP_MS, NULL, 0);
     /* (reported after the steps below, which run whatever QUIC did: their outcomes stay the TCP side's) */
     int quic_result = quic == (long)sizeof big_body && h3 == (long)sizeof big_body ? 0 : 14;
     step_enter("HTTP/2 GET /");
@@ -3981,6 +4102,9 @@ static int cleartext_steps(void)
     step_enter("HTTP/2 /push and /push-later: promises in the handler and from a thread");
     if (windowed > 0)
         exchange_raw(port, h2_push, h2_push_length);
+    step_enter("HTTP/2 /lent and /lent-later past their windows: content sent from the program's memory");
+    if (windowed > 0)
+        exchange_raw(port, h2_lent, h2_lent_length);
     step_enter("the client's requests");
     int result = 0;
     httpasm_address at = loopback_address(port);
@@ -4158,8 +4282,8 @@ static httpasm_upstream *tls_h2_client(uint16_t port, uint32_t flags, const http
 /* tls_h2_member_steps: (C3d step 4) the upstream client's HTTP/2 over TLS: a member of TLS | H2C (HTTP/2 alone, under
  * tls_h2_config offering h2) at the HTTPS server's port, options its server name: its block made at the dial
  * (ha_uh2_take), the handshake, the connection opened as HTTP/2 (ha_uh2_tls_open: the preface, then the records that
- * came behind the server's Finished read), / and then /big (256 KiB: many records, many DATA frames) posted on it, (C5) and a content of its
- * own (post_sealed).
+ * came behind the server's Finished read), / and then /big (256 KiB: many records, many DATA frames) posted on it, (2026-12-30) /lent, the same
+ * from where it lies, (C5) and a content of its own (post_sealed).
  * Every allocation and system call on the way fails in turn under the sweeps. Returns 0, or 17 when an API refused or
  * a request failed. */
 static int tls_h2_member_steps(uint16_t port, const httpasm_tls13_client_options *options)
@@ -4170,7 +4294,7 @@ static int tls_h2_member_steps(uint16_t port, const httpasm_tls13_client_options
     if (upstream == NULL)
         return 17;
     int result = post_wait(client, upstream, "/", 2) == 0 && post_wait(client, upstream, "/big", sizeof big_body) == 0
-                 && post_sealed(client, upstream) == 0 ? 0 : 17;
+                 && post_wait(client, upstream, "/lent", sizeof big_body) == 0 && post_sealed(client, upstream) == 0 ? 0 : 17;
     seal_gone("an HTTP/2 connection without a stream");
     httpasm_server_stop(client);
     httpasm_server_destroy(client);
@@ -4325,9 +4449,10 @@ static int https_steps(void)
         result = 7;
     } else {
         /* the same four as in the clear: the records carry a 64 KB head, a 256 KiB body and a
-         * 5 KB request head; the tickets that came are saved as sessions on the way; (C5) and a large content */
+         * 5 KB request head; the tickets that came are saved as sessions on the way; (C5) and a large content; (2026-12-30) and
+         * one that is lent, which the records are made of where it lies */
         if (client_get(c, "/") != 0 || client_get(c, "/large-head") != 0 || client_get(c, "/big") != 0 || client_get_padded(c) != 0
-            || client_echo(c) != 0)
+            || client_echo(c) != 0 || client_get(c, "/lent") != 0)
             result = 8;
         uint8_t session[1024];
         (void)httpasm_client_session(c, session, sizeof session);
@@ -4339,7 +4464,7 @@ static int https_steps(void)
     if (result == 0 && tls_member_steps(port, &options) != 0)
         result = 17;
     /* (C3d step 4) the client's HTTP/2 over TLS: entered, and run, as the TLS member's step above */
-    step_enter("HTTPS: the upstream client's TLS member speaking h2 alone (posted GETs of / and /big over HTTP/2, a large content)");
+    step_enter("HTTPS: the upstream client's TLS member speaking h2 alone (posted GETs of /, /big and /lent over HTTP/2, a large content)");
     if (result == 0 && tls_h2_member_steps(port, &options) != 0)
         result = 17;
     step_enter("HTTPS: a TLS member offering h2 and http/1.1, downgraded (http/1.1 chosen), then a connection adopted (h2)");
@@ -4399,6 +4524,10 @@ static int syscalls_fail;
 
 /* SCENARIO_KEPT: (M5's client, C5) scenario's answer when a client kept a buffer for whole records while it waited (seal_gone): a failure (judge). */
 #define SCENARIO_KEPT 97
+
+/* SCENARIO_LENT: (2026-12-30) scenario's answer when the servers took another number of lent bodies than they gave back (lent_taken, lent_over): a failure
+ * (judge). A program would keep such a body for ever, or free it twice. */
+#define SCENARIO_LENT 96
 
 /* trust_pem: der as one PEM block labelled label (RFC 7468: base64, 64 characters a line) into
  * out. Returns its length. */
@@ -4640,10 +4769,20 @@ static void pipeline_read(int fd, size_t octets)
     }
 }
 
-/* pipeline_answers: takes and answers the next count requests of the client fd, and reads what comes: of each turn's the first by itself, so that its answer
- * is in the output, or found no room there, while the others are out; then the last ones first, so that they wait for the second. It ends early where
- * none comes any more. */
-static void pipeline_answers(httpasm_server *server, int fd, int count)
+/* pipeline_answer: answers one request of a pipeline with so many octets of big_body, copied or lent. Of the lent ones the worker copies those that are as short as
+ * PIPELINE_BODY into its output, or lends them all the same where that finds no memory to grow. */
+static void pipeline_answer(httpasm_exchange *exchange, int lent, size_t length)
+{
+    if (lent)
+        lend_from_here(exchange, length);
+    else
+        respond_later(exchange, NULL, 0, big_body, length);
+}
+
+/* pipeline_answers: takes and answers the next count requests of the client fd (pipeline_answer), and reads what comes: of each turn's the first by itself, so that its answer
+ * is in the output, or found no room there, while the others are out (lent: all of big_body, which leaves by itself); then the last ones first, so that they wait for
+ * the second. It ends early where none comes any more. */
+static void pipeline_answers(httpasm_server *server, int fd, int count, int lent)
 {
     httpasm_exchange *taken[4];
     while (count > 0) {
@@ -4651,20 +4790,24 @@ static void pipeline_answers(httpasm_server *server, int fd, int count)
         if (n == 0)
             return;
         count -= n;
-        respond_later(taken[0], NULL, 0, big_body, PIPELINE_BODY);
-        pipeline_read(fd, PIPELINE_BODY);
+        size_t first = lent ? sizeof big_body : PIPELINE_BODY;
+        pipeline_answer(taken[0], lent, first);
+        pipeline_read(fd, first);
         while (n > 1)
-            respond_later(taken[--n], NULL, 0, big_body, PIPELINE_BODY);
+            pipeline_answer(taken[--n], lent, PIPELINE_BODY);
     }
 }
 
 /* pipeline_steps: (2026-12-28) a server with a ring, whose taker is this thread, and two clients that send all their requests at once
  * (connection.asm's struc ahead): one whose four are answered, the first by itself and the last two before the second, which they follow into an output
- * that grows (pipeline_answers); and one that resets the connection when the last two of its four were answered. Whatever fails, every exchange
- * that came out of the ring is answered, and nothing may be left behind (blocks_left). answered: whether the servers before this one answered; else its
+ * that grows (pipeline_answers); and one that resets the connection when the last two of its four were answered. lent: (2026-12-30) whether the
+ * answers are lent: then the first client's others wait until the first one's content has left, and are in one output then, which may not grow for them, or there is none for the first one's head,
+ * which ends the connection while the others are still to come; those of the client
+ * that went, long ones, are this program's again. (Each has a server of its own: a worker keeps the buffers that nobody needs for a second, and behind the first pass it would ask for none that could be refused.)
+ * Whatever fails, every exchange that came out of the ring is answered, and nothing may be left behind (blocks_left). answered: whether the servers before this one answered; else its
  * steps are entered, and nobody asks: a failure that keeps a server from answering keeps this one too, and each client would wait its whole time in a child
  * that needs 19 of its 20 seconds already (accept4's EMFILE, lasting). Returns 0, or 19 when the server could not be created or started. */
-static int pipeline_steps(int answered)
+static int pipeline_steps(int answered, int lent)
 {
     httpasm_exchange *taken[4];
     httpasm_server_options o;
@@ -4673,7 +4816,7 @@ static int pipeline_steps(int answered)
     o.workers = 1;                                  /* (one ring, whatever the pass asks of the scenario's other servers) */
     o.flags = scenario_flags;
     o.address4 = htonl(INADDR_LOOPBACK);
-    step_enter("a server with a ring: its create and start");
+    step_enter(lent ? "a server with a ring, whose answers are lent: its create and start" : "a server with a ring: its create and start");
     int error = 0;
     httpasm_server *s = httpasm_server_create(&o, &error);
     if (s == NULL)
@@ -4684,29 +4827,33 @@ static int pipeline_steps(int answered)
     }
     uint16_t port = httpasm_server_port(s);
 
-    step_enter("four pipelined GETs, answered out of their order");
+    step_enter(lent ? "four pipelined GETs, answered with lent content out of their order" : "four pipelined GETs, answered out of their order");
     int fd = answered ? pipeline_ask(port, 4) : -1;
     if (fd >= 0) {
-        shutdown(fd, SHUT_WR);                      /* (so that the server ends the connection behind the answers) */
-        pipeline_answers(s, fd, 4);
+        if (!lent)
+            shutdown(fd, SHUT_WR);              /* (so that the server ends the connection behind the answers) */
+        pipeline_answers(s, fd, 4, lent);
+        if (lent)
+            shutdown(fd, SHUT_WR);              /* (not before: a connection that found no memory for its first answer waits for this then, open, while the others' come and go nowhere) */
         pipeline_read(fd, SIZE_MAX);
         close(fd);
     }
 
-    step_enter("four pipelined GETs, whose client leaves behind two answers");
+    step_enter(lent ? "four pipelined GETs, whose client leaves behind two lent answers" : "four pipelined GETs, whose client leaves behind two answers");
     fd = answered ? pipeline_ask(port, 4) : -1;
     if (fd >= 0) {
         int n = pipeline_take(s, taken), kept = n < 2 ? n : 2;
+        size_t length = lent ? sizeof big_body : PIPELINE_BODY;
         for (int i = n - 1; i >= kept; i--)
-            respond_later(taken[i], NULL, 0, big_body, PIPELINE_BODY);
+            pipeline_answer(taken[i], lent, length);
         struct linger at_once = { .l_onoff = 1, .l_linger = 0 };
         setsockopt(fd, SOL_SOCKET, SO_LINGER, &at_once, sizeof at_once);
-        close(fd);                                  /* a reset */
-        usleep(2000);                               /* (the worker hears of it first, mostly) */
+        close(fd);                              /* a reset */
+        usleep(2000);                           /* (the worker hears of it first, mostly) */
         for (int i = kept - 1; i >= 0; i--)
-            respond_later(taken[i], NULL, 0, big_body, PIPELINE_BODY);
+            pipeline_answer(taken[i], lent, length);
         while (n < 4 && pipeline_take(s, taken) > 0) {
-            respond_later(taken[0], NULL, 0, big_body, PIPELINE_BODY);  /* one at a time: the next one came before the worker met the reset */
+            pipeline_answer(taken[0], lent, length);    /* one at a time: the next one came before the worker met the reset */
             n++;
         }
     }
@@ -4720,28 +4867,35 @@ static int pipeline_steps(int answered)
  * then the trust stores' step (first when scenario_trust_first is set), (C5) the cookie store's and (2026-12-28) the ring's, from step 0. Returns 0
  * when all went whole, else the first failure code (1-4, 12 and 13 the cleartext steps' - 12 the
  * fetches', 13 the online verification's -, 5-8 and 17 the HTTPS steps', 9-11 the trust and CRL
- * stores', 18 the cookie store's, 19 the server's with a ring), as cleartext_steps, https_steps, trust_steps, cookie_steps and pipeline_steps report them - but
+ * stores', 18 the cookie store's, 19 a server's with a ring), as cleartext_steps, https_steps, trust_steps, cookie_steps and pipeline_steps report them - but
  * SCENARIO_PARTIAL from the last goes before what came before it, and (M5's client, C4e) SCENARIO_LEAK before all of them
- * when a block the library asked for is left (blocks_left prints which), and (C5) SCENARIO_KEPT behind that one. */
+ * when a block the library asked for is left (blocks_left prints which), and (C5) SCENARIO_KEPT and (2026-12-30) SCENARIO_LENT behind that one. */
 static int scenario(void)
 {
     step_reset();
     blocks_reset();
     atomic_store(&seal_kept, 0);
+    atomic_store(&lent_taken, 0);
+    atomic_store(&lent_over, 0);
     int trusted = scenario_trust_first ? trust_steps() : 0;
     int first = scenario_https_first ? https_steps() : cleartext_steps();
     int second = scenario_https_first ? cleartext_steps() : https_steps();
     if (!scenario_trust_first)
         trusted = trust_steps();
     int cookies = cookie_steps();
-    int pipelines = pipeline_steps(first == 0 && second == 0);
+    int answered = first == 0 && second == 0;
+    int pipelines = pipeline_steps(answered, 0), lent_too = pipeline_steps(answered && pipelines == 0, 1);
     if (blocks_left() != 0)
         return SCENARIO_LEAK;
     if (atomic_load(&seal_kept) != 0)
         return SCENARIO_KEPT;
+    if (atomic_load(&lent_taken) != atomic_load(&lent_over)) {
+        fprintf(stderr, "faults: %ld bodies lent, given back %ld times\n", atomic_load(&lent_taken), atomic_load(&lent_over));
+        return SCENARIO_LENT;
+    }
     if (cookies == SCENARIO_PARTIAL)
         return SCENARIO_PARTIAL;
-    return first != 0 ? first : second != 0 ? second : trusted != 0 ? trusted : cookies != 0 ? cookies : pipelines;
+    return first != 0 ? first : second != 0 ? second : trusted != 0 ? trusted : cookies != 0 ? cookies : pipelines != 0 ? pipelines : lent_too;
 }
 
 /* ---- 2. System calls: a seccomp filter failing one, with an errno. */
@@ -4793,7 +4947,7 @@ static double child_cpu_most;
 static int quic_must_serve;
 
 /* judge: a child's end, from wait4. Returns 0 when it ended by itself (any exit status but
- * SCENARIO_PARTIAL, counted in outcomes; outcome 14 only while quic_must_serve is clear) within
+ * SCENARIO_PARTIAL and the other failures of its kind, counted in outcomes; outcome 14 only while quic_must_serve is clear) within
  * the CPU limit, else -1 with *how describing it. */
 static int judge(int status, const struct rusage *usage, char *how, size_t how_size)
 {
@@ -4811,6 +4965,10 @@ static int judge(int status, const struct rusage *usage, char *how, size_t how_s
     }
     if (WEXITSTATUS(status) == SCENARIO_KEPT) {
         snprintf(how, how_size, "a client that waited kept its buffer for whole records (its own lines say which)");
+        return -1;
+    }
+    if (WEXITSTATUS(status) == SCENARIO_LENT) {
+        snprintf(how, how_size, "a lent body was not given back, or more than once (its own line says how many)");
         return -1;
     }
     double cpu = (double)(usage->ru_utime.tv_sec + usage->ru_stime.tv_sec) + (usage->ru_utime.tv_usec + usage->ru_stime.tv_usec) / 1e6;
@@ -6761,6 +6919,10 @@ int main(int argc, char **argv)
         if (r == -1 || r == 0)
             fprintf(stderr, "faults: the site tables overflowed (SITES %d, SEEN %d, PLANNED %d): sites would go unfailed\n", SITES,
                     SEEN, PLANNED);
+        return 1;
+    }
+    if (atomic_load(&lent_taken) < LENT_LEAST) {        /* (the last of those runs') */
+        fprintf(stderr, "faults: a run in which nothing fails lent %ld answers, not %d at least: some step of theirs does not lend\n", atomic_load(&lent_taken), LENT_LEAST);
         return 1;
     }
     failures += run_parallel(planned, configure_nothing, set_fail_call, report_allocation);

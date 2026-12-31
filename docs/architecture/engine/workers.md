@@ -91,9 +91,29 @@ state - posted on the worker's lock-free stack (a compare-and-swap), and the wor
 the worker sleeps; a busy worker takes its stack at the end of its turn. Of all who post while it sleeps the first two write, and the
 others leave it to them: one thread that stands still before its write holds up nobody. An answer of some hundred octets is written into the memory that its request
 has left over, which is the exchange's own until then: over HTTP/1.1 the rest of the records' area, 4 KiB less 32 octets a field, over HTTP/2 the rest of the stream's block of
-2 KiB. So no memory is taken for it and none given back. A longer one has a block of its own, which one thread allocates and another frees: an allocator's dearest case. Each worker's eventfd and stack
-live as long as the server, not only while it runs: an answer may come at any time, after a stop too, and
+2 KiB. So no memory is taken for it and none given back. A longer one has a block of its own, which one thread allocates and another frees: an allocator's dearest case. So over HTTP/2, once such
+an answer of less than 4 KiB found too little room, the streams that begin get a block of 5 KiB, until 32 answers in a row did not need it. And a longer one is best [lent](#lent-answers). Each worker's
+eventfd and stack live as long as the server, not only while it runs: an answer may come at any time, after a stop too, and
 then waits for the next start or for `httpasm_server_destroy`, which frees it.
+
+## Lent answers
+
+An answer's body is copied before `httpasm_exchange_respond` returns: in the handler once, into the connection's output, and from another
+thread twice, into the posted answer and out of it. With `httpasm_exchange_respond_borrowed` the answer carries a note of 128 octets instead, that says
+where the body lies, how much of it is left, and whom to tell. Who reads the body, and until when:
+
+- **HTTP/1.1 in the clear:** the kernel, in the one `sendmsg` that takes the answer's head as well. Nothing is answered behind the body before it has left, so the
+  requests behind it wait as they do behind a full output.
+- **HTTP/1.1 over TLS:** the records' encryption, a record at a time as the socket takes them. The body is given back with its last record sealed.
+- **HTTP/2:** the kernel, in a `sendmsg` of up to 64 DATA frames whose heads lie between pieces of the body; over TLS the encryption, in records of whole frames. A frame is made when the socket has
+  room for it, not when the answer is given. So the streams of a connection take turns, frame by frame, and one that a client resets has nothing left in an output.
+- **HTTP/3:** the QUIC core, as it sends, and again for what was lost, so it keeps the body until the client has acknowledged all of it.
+
+The program hears of it when the worker's turn ends, with nothing half done: it may answer other requests then, and lend again. A client that takes a body as fast as it is sent has
+a mebibyte of it, and then the worker's other connections come first.
+
+Which bodies are copied all the same is a matter of measurements, not of taste ([when a copy is cheaper](../../benchmarks/http.md#answers-from-the-programs-memory)). A loan costs a `sendmsg` with two parts instead of one,
+and a body that nothing may follow before it has left. Where a client pipelines, or a ring's program answers several of its requests at once, one send takes all of the answers if they are copied.
 
 ## Stopping
 

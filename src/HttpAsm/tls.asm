@@ -474,7 +474,8 @@ ha_tls_read:
 ;   record cut to tout's last octets would be a small one: tout goes to the socket first and the
 ;   next fill seals it whole) - until tout is full, both are empty, or the engine takes no more
 ;   plaintext (before our Finished, after our close_notify, after a failure: then the plaintext
-;   waits, or is dropped by ha_tls_flush). Without a tout, which means that nothing waits (tls_out), it does nothing.
+;   waits, or is dropped by ha_tls_flush). Content that was lent goes behind it, sealed from where it lies: HTTP/1.1's a record at a
+;   time, HTTP/2's in records of whole DATA frames. Without a tout, which means that nothing waits (tls_out), it does nothing.
 ;   (M3 step 9) A connected
 ;   connection whose engine takes no more for good - TLS 1.2's write key at AES-GCM's record
 ;   bound - is closed here: its close_notify queued, TC_CLOSING and C_CLOSE_AFTER set, so the
@@ -512,7 +513,15 @@ tls_fill:
 .seal:
     mov     rdx, [rbx + conn.wlen]
     sub     rdx, [rbx + conn.wsent]         ; the plaintext waiting
-    jz      .done
+    test    dword [rbx + conn.flags], C_H2_LOANS
+    jnz     .frames
+.output:
+    mov     rsi, [rbx + conn.wsent]
+    mov     rdx, [rbx + conn.wlen]
+    sub     rdx, rsi
+    jz      .lent                           ; (none of the output's)
+    add     rsi, [rbx + conn.wbuf]
+.plaintext:                                 ; rsi[0..rdx)
     test    dword [r12 + tlsc.flags], TC_FAILED | TC_CLOSING
     jnz     .done
     ; one whole record (2^14 octets of data at most), sealed only when it fits whole - measured
@@ -531,16 +540,87 @@ tls_fill:
                                             ; makes it several, as many as fit)
     mov     rcx, [r12 + tlsc.tout]
     add     rcx, [r12 + tlsc.tout_len]      ; out: after what tout holds
-    mov     rsi, [rbx + conn.wsent]
-    add     rsi, [rbx + conn.wbuf]          ; the plaintext
     mov     rdi, r12
     mov     r9, rsp                         ; written
     call    httpasm_tls13_send_to           ; rax = the plaintext it took, [rsp] the records' octets
     test    rax, rax
     jle     .sealed_none
+    mov     rcx, [rsp]
+    add     [r12 + tlsc.tout_len], rcx
+    mov     rcx, [rbx + conn.wlen]
+    cmp     rcx, [rbx + conn.wsent]
+    je      .lent_sealed
     add     [rbx + conn.wsent], rax
-    mov     rax, [rsp]
-    add     [r12 + tlsc.tout_len], rax
+    jmp     .move
+.frames:
+    ; HTTP/2's lent content, behind what is left of the output (rdx octets): as many whole frames as a record has room for, put together at the place that the record has
+    ; for them and sealed there (ha_tls_place): so that content is copied once, as HTTP/1.1's is, and a client can use whatever it opens. An output that
+    ; leaves a record no room worth having goes by itself.
+    test    dword [r12 + tlsc.flags], TC_FAILED | TC_CLOSING
+    jnz     .done
+    mov     r13, rdx
+    mov     rdi, r12
+    call    ha_tls_place                    ; eax = the place, edx = the most that it has
+    test    r13, r13
+    jz      .together
+    lea     rcx, [r13 + HA_GATHER_LEAST]
+    cmp     rcx, rdx
+    ja      .output
+.together:
+    mov     r13, [r12 + tlsc.tout]
+    add     r13, [r12 + tlsc.tout_len]      ; the record
+    lea     rdi, [r13 + rax]
+    mov     [rsp + 8], rdi
+    mov     esi, edx
+    mov     rdx, [r12 + tlsc.tout_capacity]
+    sub     rdx, [r12 + tlsc.tout_len]
+    sub     rdx, TLS_RECORD_MAX - 16384     ; the room that a record leaves its content
+    call    ha_h2_loans_record              ; rax = the octets
+    test    rax, rax
+    jz      .frames_none
+    mov     rdi, r12
+    mov     rsi, [rsp + 8]
+    mov     rdx, rax
+    mov     rcx, r13
+    mov     r8, [r12 + tlsc.tout_capacity]
+    sub     r8, [r12 + tlsc.tout_len]
+    mov     r9, rsp                         ; written
+    call    httpasm_tls13_send_to           ; rax = all of it, or none
+    test    rax, rax
+    jle     .not_sealed
+    mov     rcx, [rsp]
+    add     [r12 + tlsc.tout_len], rcx
+    mov     rcx, [rbx + conn.wlen]
+    mov     [rbx + conn.wsent], rcx         ; (what the output held is in that record. Before the answers that end with it write more)
+    mov     edi, 1
+    call    ha_h2_loans_sealed
+    jmp     .move
+.not_sealed:
+    mov     r13, rax
+    xor     edi, edi
+    call    ha_h2_loans_sealed
+    mov     rax, r13
+    jmp     .sealed_none
+.frames_none:
+    test    dword [rbx + conn.flags], C_H2_LOANS
+    jnz     .done                           ; they go into the next fill
+    jmp     .seal                           ; none may go: the output by itself
+.lent:
+    ; Behind all of the output the content that was lent to the last answer over HTTP/1.1, if one was (conn.loan), sealed where it lies. (The answer's head goes in a
+    ; record of its own then: nothing of the content is copied to fill that one up.)
+    test    dword [rbx + conn.flags], C_LOAN
+    jz      .done
+    mov     rcx, [rbx + conn.loan]
+    mov     rsi, [rcx + loan.body]
+    mov     rdx, [rcx + loan.left]
+    jmp     .plaintext
+.lent_sealed:
+    mov     rcx, [rbx + conn.loan]
+    add     [rcx + loan.body], rax
+    sub     [rcx + loan.left], rax
+    jnz     .move
+    mov     rdi, rbx
+    call    ha_loan_left                    ; its last record is made. (What waited behind it may be in the output now, and go into this very fill)
     jmp     .move
 .sealed_none:
     ; nothing sealed. (M3 step 9) -1 from a connected connection is for good: TLS 1.2's write key
@@ -596,6 +676,18 @@ tls_out:
     sub     rsp, 16                         ; one push + 16: aligned; [rsp] the output's address (unread here)
     mov     r13, [rbx + conn.wlen]
     sub     r13, [rbx + conn.wsent]         ; the plaintext waiting
+    test    dword [rbx + conn.flags], C_LOAN | C_H2_LOANS
+    jz      .waiting
+    test    dword [rbx + conn.flags], C_H2_LOANS
+    jnz     .frames
+    mov     rax, [rbx + conn.loan]
+    add     r13, [rax + loan.left]          ; and the lent content behind it
+    jmp     .waiting
+.frames:
+    mov     edi, TLS_OUT_SIZE               ; (more than that asks for the larger one)
+    call    ha_h2_loans_ready               ; HTTP/2's, as far as the windows let it go
+    add     r13, rax
+.waiting:
     xor     eax, eax
     test    dword [r12 + tlsc.flags], TC_FAILED | TC_CLOSING
     cmovnz  r13, rax
@@ -647,9 +739,11 @@ tls_out:
 ;   ha_conn_flush's end, for TLS - plaintext the engine will never take (after a failure or our
 ;   close_notify) dropped; the output given back; a closing
 ;   response's (C_CLOSE_AFTER) close_notify queued and sent
-;   first (RFC 9846 6.1), then FIN and the linger, or the close at once when the peer's end was
+;   first (RFC 9846 6.1), HTTP/2's GOAWAY before it, then FIN and the linger, or the close at once when the peer's end was
 ;   read; a failed connection's alert counts as that close_notify. Plaintext the engine does
 ;   not take yet (before our Finished) waits for the next flush.
+;   A client that takes lent content as fast as it is sealed holds up the worker's other connections no longer than for HA_LOAN_TURN octets of it: then this
+;   one waits as if its socket were full (connection.asm's loan_flush has the same).
 ;   In: rdi = conn. Out: eax = 0 (still open), 1 (closed). Clobbers every caller-saved register.
 ;   Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -661,6 +755,7 @@ ha_tls_flush:
     push    r13                             ; three pushes: aligned for the calls
     mov     rbx, rdi
     mov     r12, [rbx + conn.tls]
+    xor     r13d, r13d                      ; the octets that this call sent
 .send:
     cmp     qword [r12 + tlsc.tout_len], 0
     jne     .fill                           ; records wait in it: more go behind them
@@ -687,18 +782,24 @@ ha_tls_flush:
     js      .send_error
     add     [r12 + tlsc.tout_sent], rax
     add     [rbx + conn.progress], rax      ; octets that left: a transfer's progress
+    add     r13, rax
     mov     rax, [r12 + tlsc.tout_sent]
     cmp     rax, [r12 + tlsc.tout_len]
     jne     .send
     xor     eax, eax                        ; all of tout went: it starts over
     mov     [r12 + tlsc.tout_sent], rax
     mov     [r12 + tlsc.tout_len], rax
-    jmp     .send
+    cmp     r13, HA_LOAN_TURN
+    jb      .send
+    test    dword [rbx + conn.flags], C_LOAN | C_H2_LOANS
+    jz      .send
+    jmp     .full                           ; its share of the turn went
 .send_error:
     cmp     rax, -EINTR
     je      .send
     cmp     rax, -EAGAIN
     jne     .failed
+.full:
     or      dword [rbx + conn.flags], C_WANT_WRITE
     mov     rdi, rbx
     call    ha_set_interest
@@ -707,9 +808,15 @@ ha_tls_flush:
 .sent:
     mov     rax, [rbx + conn.wlen]
     cmp     rax, [rbx + conn.wsent]
-    je      .plain_done
+    jne     .left
+    test    dword [rbx + conn.flags], C_LOAN | C_H2_LOANS
+    jz      .plain_done
+.left:
     test    dword [r12 + tlsc.flags], TC_FAILED | TC_CLOSING
     jz      .waiting                        ; plaintext the engine does not take yet
+    and     dword [rbx + conn.flags], ~C_H2_LOANS   ; it never will: what was lent is its program's again (HTTP/2's with its streams)
+    mov     rdi, rbx
+    call    ha_loan_drop
 .plain_done:
     mov     rdi, rbx
     call    ha_output_give                  ; sent (or never to be: dropped)
@@ -718,6 +825,13 @@ ha_tls_flush:
     jz      .interest
     test    dword [r12 + tlsc.flags], TC_FAILED | TC_CLOSING
     jnz     .closing_sent
+    ; HTTP/2's own last word comes before TLS's (RFC 9113 6.8): a GOAWAY, where nothing has said it yet. That is so where the peer's end closes the connection, behind the last answer (ha_conn_drive); the close
+    ; itself, which has a GOAWAY for the others, comes too late for it here. (Until 2026-12-30 such a client got none over HTTPS.)
+    mov     rdi, rbx
+    call    ha_h2_goodbye
+    mov     rax, [rbx + conn.wlen]
+    cmp     rax, [rbx + conn.wsent]
+    jne     .send
     mov     rdi, r12
     call    httpasm_tls13_close             ; close_notify into the output (-1 only when it
     or      dword [r12 + tlsc.flags], TC_CLOSING    ; cannot: nothing more goes either way)
@@ -801,6 +915,8 @@ ha_tls_goodbye:
     mov     rax, [rbx + conn.wlen]
     cmp     rax, [rbx + conn.wsent]
     jne     .send                           ; an answer is cut
+    test    dword [rbx + conn.flags], C_LOAN
+    jnz     .send                           ; and so where lent content is left
     mov     rdi, r12
     call    httpasm_tls13_close
     or      dword [r12 + tlsc.flags], TC_CLOSING

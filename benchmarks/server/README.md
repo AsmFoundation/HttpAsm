@@ -50,7 +50,8 @@ What it costs not to ask, from 170 measurements of `aspnetcore.sh` over the host
 - **`h3client.c`** is the clients over HTTP/3, on the library's own QUIC client: some that ask once and wait, and visitors that connect, ask
   once and leave.
 - **`ringserve.c`** is a server whose answers all come from another thread: ring delivery, and one thread for each worker that takes the
-  requests and answers them. `memory` and `cycles` run `tests/interop/serve.c` (httpasm-serve).
+  requests and answers them. `memory` and `cycles` run `tests/interop/serve.c` (httpasm-serve). Both lend their answers' bodies instead of having them copied when they are told to (`--lend 1`,
+  `--lend on`), which `server.sh` never does: to hold one way against the other, give `cycles.py` a program for each side that starts one of them so.
 - **`latency.py`** is the other half of the truth about a change that saves cycles by putting work together: whom does it keep waiting? It
   starts a server for each run, sends it requests at a rate of their own, and gives every build of a round the same requests at the same
   moments. A rate says little by itself: what counts is how busy it keeps the processor, so look at the load that `cycles` calls a full one first.

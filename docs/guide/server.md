@@ -50,11 +50,12 @@ authority, the scheme, the version (10 or 11, 20, 30; 9 for hq-interop), the fie
 and flags - keep-alive,
 `Expect: 100-continue`, a request that came in 0-RTT, a pushed one.
 
-It then does one of three things:
+It then does one of four things:
 
 | Call | When |
 |---|---|
 | `httpasm_exchange_respond(exchange, status, fields, count, body, length)` | the answer is ready: it is written into the connection's output at once |
+| `httpasm_exchange_respond_borrowed(exchange, status, fields, count, body, length, done, context)` | the same for a large answer, which is sent from your own memory ([below](#large-answers); not in 0.1.0-prerelease1) |
 | `httpasm_exchange_defer(exchange)` | the answer will come later, from any thread (see [Answering later](../examples/defer.md)) |
 | `httpasm_exchange_refuse(exchange, status, retry_after)` | overload: refused unprocessed - HTTP/1.1 503 or 429, HTTP/2 REFUSED_STREAM, HTTP/3 H3_REQUEST_REJECTED |
 
@@ -71,6 +72,37 @@ tunnels; answer CONNECT with 501 or 405.
 **An answer to HEAD** sends no body, so `body` may be NULL, but its `length` is sent: give the one that GET's answer would have, or
 `HTTPASM_LENGTH_UNKNOWN`, and nothing is said of it. **Footgun:** 0 is a length too, and tells a client that asks for a file's size that the file is
 empty. A 204 and a 304 send neither body nor length.
+
+## Large answers
+
+`httpasm_exchange_respond` copies the body: your memory is yours again when it returns, and every client that reads slowly keeps a
+copy of its own until it has read it. A hundred of them hold 1.6 GiB of one file of 16 MiB. `httpasm_exchange_respond_borrowed` sends
+the body from where it lies, and tells you when you have it back (not in 0.1.0-prerelease1, which always copies):
+
+```c
+int rc = httpasm_exchange_respond_borrowed(exchange, 200, fields, 1, file->octets, file->length,
+                                           file_released, file);
+if (rc != 0)
+    file_released(file);        /* nothing was sent, so nobody else calls it */
+```
+
+The hundred clients share the one file then. For each call that returned 0 the server calls `file_released(file)` once, as soon as nothing
+reads the body any more: it has left, or its client is gone, or the server ends. Over HTTP/3 it has left when the client has all of it.
+A program that would rather look than be called gives `NULL` for the function, and for its argument the address of a `uint32_t`, which becomes 1.
+
+**The call is right for every length.** A copy costs less than a loan where a body is short, so the server copies those by itself and calls the
+function before the call returns: below 4 KiB as a rule; from another thread below 1 KiB, and up to 4 where the copy finds room beside its
+request; and over HTTP/1.1, where the handler itself answers, below 8 KiB, or below 128 while the client's next request waits already.
+[What lending saves](../benchmarks/http.md#answers-from-the-programs-memory) grows from there.
+
+**Footguns:**
+
+- **Until the function was called the body has to stay as it is.** What you change earlier may leave changed, in part.
+- **The function runs on a worker,** whose connections all wait for it: like a handler it must not block, and it must not stop or destroy the server.
+  It may answer other requests.
+- **The request's own memory is not yours to lend.** Its body and its fields are gone once it is answered, so echo them with
+  `httpasm_exchange_respond`.
+- **A slow client keeps the body for as long as it reads.** `min_data_rate` and `idle_timeout_ms` bound that, as they do for every answer.
 
 ## Targets that are no URIs
 

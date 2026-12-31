@@ -19,6 +19,7 @@
  * And since 2026-12-28 an answer lies in the memory that its request has left over, where that is enough, and asks for none (exchange.room). So some of the requests here have as many fields as it takes to leave nothing, and the
  * rest none but their own: what a worker's own room is for shows with the first kind alone. How many that is this program finds out by itself, with an answer from another thread. Such a one never gets the worker's room, for any
  * number of them may wait for one worker at once, which frees each: a status alone, given without memory, is taken beside a request of few fields and refused, for that reason, beside one of many. Then it is given with memory.
+ * (Over HTTP/2 the first that is refused has the worker give larger blocks to the streams behind it, for a while. So before each request that is to leave no room come as many as it takes to have small ones again.)
  *
  * And nothing is wrong with the origin where no connection to it can be made: a client is told 503 for that too, once the upstream has tried for as long as it may (TRY). So the proxy's worker gets no socket, for each of the three
  * reasons there are (EMFILE, ENFILE, ENOBUFS). And it loses its allocations in the same way over connections that are still to be made, from the first one of a request's handler on. A connection's own must be among them, or nothing was
@@ -62,6 +63,7 @@ enum {
     MOST = 60,                  /* more allocations than one request makes on its way: a sweep that has not ended by then never does */
     FIELDS = 128,               /* so many fields a server takes of a request unless it is told otherwise (max_fields), Host among them */
     ALL = 999,                  /* so many failures: every allocation from there on */
+    LARGE_FOR = 32,             /* HA_H2_LARGE_FOR of the library's internal/driver.inc (small_blocks) */
     TRY = 200,                  /* ms: a request whose connection to the origin broke waits for another, and where none can be made for so long it is told so (httpasm_upstream_options.try_duration_ms). That it waits is no fault.
                                    (The upstream looks every 250 ms: one look, and it is over) */
     WAIT = 5,                   /* s: a client that hears nothing for so long was forgotten */
@@ -578,9 +580,33 @@ static void outlived(void)
         usleep(500);
 }
 
+/* by_another_thread: a request over a version, with as many fields as are set, that another thread answers. Returns once that thread is done. */
+static void by_another_thread(int version)
+{
+    later_over = 0;
+    int outcome = version == 1 ? over_1(&askings[0]) : over_2(&askings[0]);
+    if (outcome != OWN)
+        broken("it had %s, not its 503", outcome_names[outcome]);
+    while (!later_over)
+        usleep(20);
+}
+
+/* small_blocks: the streams that begin at the proxy's worker from here on have blocks of 2 KiB. Behind an answer that found no room beside its request they get larger ones, until so many answers in a row did without, and in a larger one
+ * there is room beside every request of this program's: one that is to leave none must not meet it. (Since 2026-12-30.) */
+static void small_blocks(void)
+{
+    snprintf(running, sizeof running, "one of %d requests over HTTP/2 that another thread answers, for small blocks", LARGE_FOR);
+    through = LATER;
+    fields = 0;
+    for (int i = 0; i < LARGE_FOR; i++)
+        by_another_thread(2);
+}
+
 /* asked: one request, the plan its worker follows, and then one more with memory there again. */
 static int asked(int version, int which, const asking *what, int first, int fail)
 {
+    if (what->full && version == 2)
+        small_blocks();
     fields = what->full ? full_of[version] : 0;
     snprintf(running, sizeof running, "%s /%zu over HTTP/%s with %d fields more, the origin over %s; %d allocations left alone, then %d fail", what->method, what->n, version == 1 ? "1.1" : "2", fields, way_names[which], first, fail);
     through = which;
@@ -637,7 +663,7 @@ static void over_new_connections(int version, int which)
 }
 
 /* answered_later: requests that another thread answers, over each version, with ever more fields. It finds out with how many of them a request has left room for not even a status (full_of): the least number, by which there is
- * room for nothing else either. (Over HTTP/2 more than those leave some again, for a head that is too long for its stream's block gets one of its own.) */
+ * room for nothing else either. (Over HTTP/2 more than those leave some again, for a head that is too long for its stream's block gets one of its own, and the streams behind the first of them have larger blocks: small_blocks.) */
 static void answered_later(void)
 {
     through = LATER;
@@ -645,12 +671,7 @@ static void answered_later(void)
         full_of[version] = 0;
         for (fields = 0; fields + (version == 1 ? 1 : 4) <= FIELDS; fields++) {        /* (besides its own: Host, or the four that begin with a colon) */
             snprintf(running, sizeof running, "a request over HTTP/%s with %d fields more that another thread answers", version == 1 ? "1.1" : "2", fields);
-            later_over = 0;
-            int outcome = version == 1 ? over_1(&askings[0]) : over_2(&askings[0]);
-            if (outcome != OWN)
-                broken("it had %s, not its 503", outcome_names[outcome]);
-            while (!later_over)
-                usleep(20);
+            by_another_thread(version);
             if (later_refused && fields == 0)
                 broken("a status alone was refused for want of memory, beside a request that has hardly a field");
             if (later_refused && full_of[version] == 0)

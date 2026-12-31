@@ -27,6 +27,9 @@
 - **A 2xx answer to CONNECT is refused:** the server carries no tunnels.
 - **With `HTTPASM_H1_RAW_TARGETS` a target is no URI any more** (not released yet): it may hold `<`, `"` and `\`. Escape it before
   it goes into a URI or a page ([Targets that are no URIs](server.md#targets-that-are-no-uris)).
+- **A body that you lent is not yours again before the server says so** (`httpasm_exchange_respond_borrowed`, not released yet): freed or changed
+  earlier, another answer's octets leave in its place. And what the server calls then runs on a worker, where nothing may block
+  ([Large answers](server.md#large-answers)).
 - **Push before answering the exchange,** or the client may already have asked for the resource.
 
 ## TLS

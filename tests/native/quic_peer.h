@@ -91,6 +91,7 @@ static httpasm_quic_params qp_params(void)
 /* qp_setup: the key loaded and both ends' TLS and QUIC configurations initialized (once: a second call does nothing).
  * Returns 0, or -1 when the library refused one (the program cannot test QUIC then). Its allocations and system calls
  * (none but getrandom's) come before any scenario a sweep counts. */
+__attribute__((unused))     /* (cuts.c takes the certificate alone) */
 static int qp_setup(void)
 {
     static int ready;
@@ -141,6 +142,7 @@ static int qp_setup(void)
 }
 
 /* qp_server_config: the server's configuration, for httpasm_server_options.quic (after qp_setup). */
+__attribute__((unused))     /* (nor does it take this) */
 static const httpasm_quic_config *qp_server_config(void)
 {
     return &qp_server;

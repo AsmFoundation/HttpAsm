@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
@@ -640,6 +641,114 @@ public sealed class HttpsWireTests
     }
 
     /// <summary>
+    /// Content lent to an HTTP/2 answer goes in records of whole DATA frames, heads and contents put together where the record has them (tls_fill, ha_tls_place): so whatever record the client opens, it can
+    /// use all of it. A client that takes only smaller records (record_size_limit, RFC 8449) gets smaller frames, down to the 54 octets that 64 leave. The client's windows end in the middle, twice:
+    /// there it asks for the server's next key as well, which comes between two records. And a key of the server's own may have sealed all that it may (AES-GCM's 2^24.5 records, RFC 9846 5.5) when the next frames are
+    /// made already: they are taken back then, and sealed with the key that follows.
+    /// </summary>
+    /// <param name="limit">The client's record_size_limit; 0: it says none.</param>
+    /// <param name="length">The content's octets.</param>
+    /// <param name="left">How many records the server's key may still seal when the answer begins, but for the two that it keeps; 0: as many as anybody needs.</param>
+    [Theory]
+    [InlineData(0, (1 << 20) + 1, 0)]
+    [InlineData(64, 90_000, 0)]
+    [InlineData(1_001, 200_000, 0)]
+    [InlineData(0, (1 << 20) + 1, 3)]
+    [InlineData(64, 90_000, 500)]
+    public unsafe void SealsWholeFramesOfLentContent(int limit, int length, int left)
+    {
+        Platform.RequireLinuxX64();
+        using HttpsConfig config = HttpsServerTests.Config(protocols: Http2);
+        using var lent = new Lent(length);
+        ulong at = 0;
+        using (var server = new TestServer(x =>
+        {
+            // The handler runs on the worker that seals its answer, before it does: nothing races these.
+            ulong* sequence = (ulong*)((byte*)Native.ExchangeTls(x.Pointer) + TlsServerHarness.WriteSequenceOffset);
+            *sequence = left > 0 ? (ulong)(Abi.TlsGcmRecords - 2 - left) : *sequence;
+            Volatile.Write(ref at, *sequence);
+            Assert.Equal(0, lent.Answer(x.Pointer));
+        }, tls: config))
+        using (var wire = new Model13Wire(server.Port))
+        {
+            wire.Model.Extra.Add((16, [0, 3, 2, .. "h2"u8]));
+            if (limit > 0)
+            {
+                wire.Model.Extra.Add((28, TlsTestClient.U16((ushort)limit)));
+            }
+
+            wire.Send(wire.Model.Hello());
+            Assert.True(wire.Take(() => wire.Model.ServerFinished), "the handshake did not end");
+            wire.Send(wire.Model.Finished());
+            using var encoder = new HpackTable(4096);
+            wire.Send(wire.Model.SealData([.. H2Connection.Preface, .. HttpsPlain.Frame9(H2Connection.Settings, 0, 0, [])]));
+            int Content() => HttpsPlain.Frames([.. wire.Model.Data.SelectMany(d => d)]).Where(f => f.Type == H2Connection.Data).Sum(f => f.Payload.Length);
+            Assert.True(wire.Take(() => HttpsPlain.Frames([.. wire.Model.Data.SelectMany(d => d)]).Count(f => f.Type == H2Connection.Settings) == 2), "the server's SETTINGS and its answer to ours did not come");
+            wire.Send(wire.Model.SealData(HttpsPlain.Get(encoder, 1, "/", preface: false)));
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref at) != 0, 10_000), "the handler never ran");
+            wire.Model.SetReadSequence(Volatile.Read(ref at));              // (the answer's first record is the next to come)
+            Assert.True(wire.Take(() => Content() == 65_535), "the first window's content did not come");
+            foreach (byte[] more in (byte[][])[[0, 0, 0x10, 0], [0x40, 0, 0, 0]])   // 4,096 octets, then more than there are
+            {
+                int before = Content();
+                wire.Send([
+                    .. wire.Model.KeyUpdate(request: true),
+                    .. wire.Model.SealData([.. HttpsPlain.Frame9(H2Connection.WindowUpdate, 0, 0, more), .. HttpsPlain.Frame9(H2Connection.WindowUpdate, 0, 1, more)])]);
+                Assert.True(wire.Take(() => Content() == Math.Min(length, before + (int)BinaryPrimitives.ReadUInt32BigEndian(more))), "a window's content did not come");
+            }
+
+            Assert.Equal(left > 0 ? 3 : 2, wire.Model.KeyUpdates.Count);
+            Assert.Empty(wire.Model.Alerts);
+            int most = limit == 0 ? 16_384 : limit - 1;                     // (the limit counts the content's type)
+            int records = lent.AssertCameInRecords(wire.Model.Data, most);
+            Assert.InRange(records, length / most, (length / (most - 9)) + 4);      // (a shorter one where a window ends, and the last)
+        }
+
+        lent.AssertOver();
+    }
+
+    /// <summary>
+    /// A record that does not open comes while lent content goes over HTTP/2: the alert leaves behind what was sealed by then and nothing of the content behind that, however much is left of it and however wide the client's
+    /// windows are, the connection ends, and the content is the program's again.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9846-6.2-2#2")]
+    public void SealsNoMoreOfALentContentOnceTheLayerFailed()
+    {
+        Platform.RequireLinuxX64();
+        using HttpsConfig config = HttpsServerTests.Config(protocols: Http2);
+        using var lent = new Lent(64 << 20);
+        using (var server = new TestServer(x => Assert.Equal(0, lent.Answer(x.Pointer)), tls: config))
+        {
+            using (var wire = new Model13Wire(server.Port))
+            {
+                wire.Model.Extra.Add((16, [0, 3, 2, .. "h2"u8]));
+                wire.Send(wire.Model.Hello());
+                Assert.True(wire.Take(() => wire.Model.ServerFinished), "the handshake did not end");
+                wire.Send(wire.Model.Finished());
+                using var encoder = new HpackTable(4096);
+                byte[] wide = [0x40, 0, 0, 0];
+                wire.Send(wire.Model.SealData([
+                    .. HttpsPlain.Get(encoder, 1, "/"), .. HttpsPlain.Frame9(H2Connection.WindowUpdate, 0, 0, wide), .. HttpsPlain.Frame9(H2Connection.WindowUpdate, 0, 1, wide)]));
+                Assert.True(wire.Take(() => wire.Model.Data.Sum(d => d.Length) > 2 << 20), "the content did not begin");
+                byte[] broken = wire.Model.SealData(HttpsPlain.Frame9(H2Connection.Ping, 0, 0, new byte[8]));
+                broken[^1] ^= 1;
+                wire.Send(broken);
+                Assert.True(wire.Take(() => wire.Model.Alerts.Count > 0), "no alert came");
+                Assert.Equal([((byte)2, (byte)20)], wire.Model.Alerts);     // fatal, bad_record_mac
+                int came = wire.Model.Data.Sum(d => d.Length);
+                Assert.False(wire.Take(() => false));                       // (to the end)
+                Assert.Equal(came, wire.Model.Data.Sum(d => d.Length));
+                Assert.True(came < lent.Length, "all of it came");
+            }
+
+            Assert.True(lent.IsOver(), "a content that nobody reads any more is the server's still");
+        }
+
+        lent.AssertOver();
+    }
+
+    /// <summary>
     /// What TLS refuses ends the connection with the alert the engine chose, sent before the
     /// close, and nothing of it reaches the handler: no protocol in common over ALPN
     /// (no_application_protocol, RFC 7301 3.2); a record whose ciphertext was changed after the
@@ -846,15 +955,28 @@ public sealed class HttpsWireTests
     /// tls_fill finds plaintext with the layer failed and seals none of it, and ha_tls_flush drops
     /// it (the path coverage marks in src/HttpAsm/tls.asm, once taken only when such an answer
     /// raced a failure): the alert is the last record the client reads, no HEADERS of stream 1
-    /// before it, and the server ends the connection when its linger does.
+    /// before it, and the server ends the connection when its linger does. An answer whose content is lent goes the same way, and its
+    /// content is the program's again with the connection's end.
     /// </summary>
+    /// <param name="lends">Whether the answer's content is lent.</param>
     /// <remarks>HTTP/1.1 cannot show it: its connection reads nothing while an exchange is deferred
     /// (read_ready's C_DEFERRED), so the corrupted record would wait behind the answer.</remarks>
-    [Fact]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     [Requirement("RFC9846-6.2-2#2")]
-    public void DropsAnAnswerThatComesAfterTheFailure()
+    public void DropsAnAnswerThatComesAfterTheFailure(bool lends)
     {
         Platform.RequireLinuxX64();
+        using var lent = new Lent(100_000);
+        DropsIt(lends ? lent : null);
+        lent.AssertOver(lends ? 1 : 0);
+    }
+
+    /// <summary>The test itself (<see cref="DropsAnAnswerThatComesAfterTheFailure"/>), its server gone when it returns.</summary>
+    /// <param name="lent">What the answer lends; null: a few octets, copied.</param>
+    private static void DropsIt(Lent? lent)
+    {
         using HttpsConfig config = HttpsServerTests.Config(protocols: Http2);
         using var deferred = new ManualResetEventSlim();
         Exchange? held = null;
@@ -884,7 +1006,7 @@ public sealed class HttpsWireTests
 
         // the answer, now: the connection lingers (the client keeps its end open), so the worker
         // frames it into the output, and the failed layer drops it
-        Assert.Equal(0, Volatile.Read(ref held)!.Respond(200, "late"));
+        Assert.Equal(0, lent?.Answer(Volatile.Read(ref held)!.Pointer) ?? Volatile.Read(ref held)!.Respond(200, "late"));
         // our end held open a while: the worker takes the answer (woken at once) well inside the
         // server's 2 s linger, before our close would end it - a close first would detach the
         // stream and drop the answer before it was framed, a path other tests take

@@ -34,6 +34,8 @@
  * that idles before they take their turn; and what lets go of an upstream there: whether it is in use, and its retirement. The blocking client in two steps
  * (client_calls): made, opened in vain, cancelled, closed; and opened to a server whose answer to its TLS hello is no TLS.
  * (M5's client, C5) The fields behind a streamed body (trailer_calls), asked for where they may be: inside on_body's last call, on the worker's own stack.
+ * (2026-12-30) An answer whose body is lent (loan_calls): refused, copied all the same with done() called inside the call, lent with a flag in done()'s place,
+ * and lent by another thread than the connection's.
  *
  * Usage: registers
  * Exit status: 0 when every call kept every register; 1 with the failing calls listed.
@@ -1082,6 +1084,128 @@ static int trailer_calls(void)
     return 1;
 }
 
+/* LENT: the octets of a body that is long enough to be lent (4 KiB at least; httpasm.h), and longer than a socket's first room for what is sent. */
+#define LENT 100000
+
+/* lending: what loan_calls' calls came to, as the handler, the worker that calls done() and loan_calls itself share it. */
+struct lending {
+    uint8_t body[LENT];
+    int64_t refused, copied, flagged;           /* what the handler's three calls answered: a status that there is not, a short body, one with a flag */
+    int refused_told, copied_told;              /* how often done() had been called when the first and the second of them returned */
+    uint64_t changed;                           /* the registers that those calls did not keep, all of them together */
+    _Atomic int told;                           /* how often done() was called */
+    uint32_t flag;                              /* for a body that is lent without a function: becomes 1 (read once the server is gone) */
+    httpasm_exchange *later;                    /* the exchange that loan_calls answers itself */
+    sem_t deferred;                             /* it is there */
+};
+
+/* lend_told: done(): a body is the program's again. Counts, on whatever thread that is. */
+static void lend_told(void *context)
+{
+    ((struct lending *)context)->told++;
+}
+
+/* lend: the server's handler, on its worker, for loan_calls' three requests: /short is refused first, with a status that there is not, and then answered with a
+ * body that is copied all the same, so that done() is called before the call returns; /flag with one that is lent, a flag in done()'s place; /later is left to
+ * loan_calls. The registers are judged there: a check here would print from the worker. */
+static void lend(void *context, httpasm_exchange *exchange)
+{
+    struct lending *l = context;
+    const httpasm_request *request = httpasm_exchange_request(exchange);
+    uint64_t changed = 0;
+    if (request->target_length == 6 && request->target[1] == 's') {
+        const uint64_t none[KEPT_ARGS] = { (uint64_t)exchange, 600, 0, 0, (uint64_t)l->body, LENT, (uint64_t)lend_told, (uint64_t)l },
+                       few[KEPT_ARGS] = { (uint64_t)exchange, 200, 0, 0, (uint64_t)l->body, 5, (uint64_t)lend_told, (uint64_t)l };
+        l->refused = kept_call((const void *)httpasm_exchange_respond_borrowed, none, &changed);
+        l->changed |= changed;
+        l->refused_told = l->told;
+        l->copied = kept_call((const void *)httpasm_exchange_respond_borrowed, few, &changed);
+        l->changed |= changed;
+        l->copied_told = l->told;
+    } else if (request->target_length == 5) {
+        const uint64_t flagged[KEPT_ARGS] = { (uint64_t)exchange, 200, 0, 0, (uint64_t)l->body, LENT, 0, (uint64_t)&l->flag };
+        l->flagged = kept_call((const void *)httpasm_exchange_respond_borrowed, flagged, &changed);
+        l->changed |= changed;
+    } else if (httpasm_exchange_defer(exchange) == 0) {
+        l->later = exchange;
+        sem_post(&l->deferred);
+    }
+}
+
+/* lend_asked: a GET of loan_calls' on a connection of its own, which the server closes behind the answer. A read of it waits ten seconds at the most: an answer
+ * that does not come is a failure here, not a program that hangs. Returns the socket, or -1. */
+static int lend_asked(uint16_t port, const char *target)
+{
+    char request[128];
+    int length = snprintf(request, sizeof request, "GET %s HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", target);
+    struct sockaddr_in at = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    struct timeval most = { .tv_sec = 10 };
+    int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (s >= 0 && setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &most, sizeof most) == 0 && connect(s, (struct sockaddr *)&at, sizeof at) == 0
+        && send(s, request, (size_t)length, MSG_NOSIGNAL) == length)
+        return s;
+    if (s >= 0)
+        close(s);
+    return -1;
+}
+
+/* lend_came: reads the answer on a socket of lend_asked's (-1: none) to the connection's end, and closes it. Returns 1 when it is a 200 that ends with the
+ * body's first `length` octets, else 0. */
+static int lend_came(int s, const uint8_t *body, size_t length)
+{
+    static uint8_t in[LENT + 1024];
+    size_t have = 0;
+    if (s < 0)
+        return 0;
+    for (ssize_t n; have < sizeof in && ((n = recv(s, in + have, sizeof in - have, 0)) > 0 || (n < 0 && errno == EINTR));)
+        have += n > 0 ? (size_t)n : 0;
+    close(s);
+    return have > length + 12 && memcmp(in, "HTTP/1.1 200", 12) == 0 && memcmp(in + have - length, body, length) == 0;
+}
+
+/* loan_calls: (2026-12-30) httpasm_exchange_respond_borrowed under kept_call, in a handler (lend) and here, for an exchange that the handler deferred: each
+ * answer comes whole, and done() was called once for each body that the server took and for none that it refused. Returns the failures (a check's own go
+ * into `failures`). */
+static int loan_calls(void)
+{
+    static struct lending l;
+    httpasm_server_options options;
+    int error = 0, came = 0;
+    for (size_t i = 0; i < LENT; i++)
+        l.body[i] = (uint8_t)(i * 31 + (i >> 8));
+    memset(&options, 0, sizeof options);
+    options.handler = lend;
+    options.context = &l;
+    options.workers = 1;
+    options.address4 = htonl(INADDR_LOOPBACK);
+    sem_init(&l.deferred, 0, 0);
+    httpasm_server *server = httpasm_server_create(&options, &error);
+    if (server == NULL || httpasm_server_start(server) != 0) {
+        printf("registers: FAILED: the server that lends did not start (%d)\n", error);
+        return 1;
+    }
+    uint16_t port = httpasm_server_port(server);
+    came += lend_came(lend_asked(port, "/short"), l.body, 5);
+    came += lend_came(lend_asked(port, "/flag"), l.body, LENT);
+    int s = lend_asked(port, "/later");
+    while (s >= 0 && sem_wait(&l.deferred) != 0)
+        ;
+    if (s >= 0) {
+        const uint64_t args[KEPT_ARGS] = { (uint64_t)l.later, 200, 0, 0, (uint64_t)l.body, LENT, (uint64_t)lend_told, (uint64_t)&l };
+        check("httpasm_exchange_respond_borrowed, from another thread", (const void *)httpasm_exchange_respond_borrowed, args, 0);
+    }
+    came += lend_came(s, l.body, LENT);
+    httpasm_server_stop(server);
+    httpasm_server_destroy(server);             /* (every body is this program's again now) */
+    const int64_t refused = (int64_t)(uint32_t)-(HTTPASM_ERROR_RULE + HTTPASM_ERROR_STATUS);
+    if (came == 3 && l.refused == refused && l.refused_told == 0 && l.copied == 0 && l.copied_told == 1 && l.flagged == 0 && l.flag == 1 && l.told == 2 && l.changed == 0)
+        return 0;
+    printf("registers: FAILED: httpasm_exchange_respond_borrowed: %d of 3 answers whole; a wrong status answered %lld (told %d), a short body %lld (told %d), a flag %lld (it is %u); "
+           "told %d times, not 2; changed bits 0x%llx\n", came, (long long)l.refused, l.refused_told, (long long)l.copied, l.copied_told, (long long)l.flagged, l.flag, l.told,
+           (unsigned long long)l.changed);
+    return 1;
+}
+
 int main(void)
 {
     static char uri[1024];
@@ -1141,6 +1265,7 @@ int main(void)
     failures += idle_calls();
     failures += client_calls();
     failures += trailer_calls();
+    failures += loan_calls();
 
     printf("registers: %s\n", failures == 0 ? "every call kept rbx, rbp, r12-r15, rsp and DF" : "FAILED");
     return failures == 0 ? 0 : 1;

@@ -180,16 +180,23 @@ httpasm_exchange_defer:
 ; neither copy the body nor make room for it.
 RESPOND_APPLY       equ httpasm_response_size + 32
 RESPOND_BODY        equ httpasm_response_size + 36
-global httpasm_exchange_respond:function (httpasm_exchange_respond.end - httpasm_exchange_respond)
+RESPOND_LOAN        equ httpasm_response_size + 40      ; the body's loan, or 0: it is neither copied then nor given room, RESPOND_BODY 0
+RESPOND_FRAME       equ httpasm_response_size + 56      ; response (48) + date (32) + the slots above + 8: rsp aligned
+; ha_respond_loan: the same function for a body that stays where it is (httpasm_exchange_respond_borrowed, loan.asm, which says which bodies): r10 = its
+;   loan. An answer that returns 0 has taken it, and ends it (ha_loan_over); after any other result it is the caller's still.
+global httpasm_exchange_respond:function (ha_respond_loan.end - httpasm_exchange_respond)
+global ha_respond_loan:function hidden (ha_respond_loan.end - ha_respond_loan)
 align 16
 httpasm_exchange_respond:
+    xor     r10d, r10d                      ; copied
+ha_respond_loan:
     push    rbx
     push    rbp
     push    r12
     push    r13
     push    r14
     push    r15
-    sub     rsp, httpasm_response_size + 40 ; response (48) + date (32) + 8: rsp aligned
+    sub     rsp, RESPOND_FRAME
     mov     rbx, rdi                        ; the exchange
     mov     r12d, esi                       ; status
     mov     r13, rdx                        ; fields
@@ -241,7 +248,7 @@ httpasm_exchange_respond:
     mov     r8, r15
     mov     r9, rbp
     sub     rsp, 16
-    mov     qword [rsp], 0                  ; close: only as the request decides
+    mov     [rsp], r10                      ; the loan, or 0: close only as the request decides
     call    ha_conn_respond
     add     rsp, 16
     test    eax, eax
@@ -258,6 +265,7 @@ httpasm_exchange_respond:
     mov     r9, r15
     sub     rsp, 16
     mov     [rsp], rbp                      ; the body's length
+    mov     [rsp + 8], r10                  ; its loan, or 0
     call    ha_h2_respond
     add     rsp, 16
     test    eax, eax
@@ -289,7 +297,11 @@ httpasm_exchange_respond:
     ; nor given room below, so it may be NULL, or shorter than length: a proxy answers an
     ; upstream's HEAD with its declared length and no octets. (The writers leave the body out in
     ; these cases and more - a 2xx to CONNECT, refused above - so nothing they send is missing.)
+    ;   Nor is a lent one, which goes from where it lies: the answer carries its loan.
+    mov     [rsp + RESPOND_LOAN], r10
     mov     dword [rsp + RESPOND_BODY], 0
+    test    r10, r10
+    jnz     .body_decided
     mov     rax, [rbx + exchange.request]
     cmp     word [rax + httpasm_request.method_id], HTTPASM_METHOD_HEAD
     je      .body_decided
@@ -406,14 +418,16 @@ httpasm_exchange_respond:
     mov     rax, [rbx + exchange.conn]
     mov     dword [rax + conn.advertised], 1
 .marked:
-    test    dword [rsp + httpasm_response.flags], HTTPASM_RESPONSE_NO_BODY
-    jnz     .no_body
+    cmp     dword [rsp + RESPOND_BODY], 0
+    je      .no_body
     lea     rdi, [r13 + completion_size + r14]
     mov     rsi, r15
     mov     rcx, rbp
     COPY_OCTETS
     add     r14, rbp
 .no_body:
+    mov     rax, [rsp + RESPOND_LOAN]
+    mov     [r13 + completion.loan], rax
     mov     [r13 + completion.length], r14
     mov     dword [r13 + completion.kind], EK_TCP   ; (6b: its kind, beside .stream)
     mov     qword [r13 + completion.stream], 0  ; HTTP/1.1 (malloc'd: every field the worker
@@ -470,6 +484,12 @@ httpasm_exchange_respond:
     jb      .h2_refused
     cmp     r12d, 599
     ja      .h2_refused
+    cmp     r12d, 205
+    jne     .h2_status_ok
+    test    rbp, rbp
+    jnz     .h2_refused                     ; no 205 has content (RFC9110-15.3.6-3). (Until 2026-12-30 the worker alone said so, to nobody: the call
+                                            ; returned 0, and the client got its stream's reset.)
+.h2_status_ok:
     mov     rdi, r13
     mov     esi, r14d
     mov     edx, HA_CHECK_H2_RESPONSE
@@ -523,6 +543,8 @@ httpasm_exchange_respond:
     mov     rax, [rbx + exchange.stream]
     mov     [rdx + completion.stream], rax
     mov     dword [rdx + completion.kind], EK_TCP   ; (6b: its kind, beside .stream)
+    mov     rax, [rsp + RESPOND_LOAN]
+    mov     [rdx + completion.loan], rax
     mov     qword [rdx + completion.length], 0
     mov     dword [rdx + completion.close], 0
     mov     [rdx + completion.status], r12d
@@ -704,7 +726,7 @@ httpasm_exchange_respond:
     test    r14d, r14d
     jnz     .no_spare
     cmp     dword [rsp + 8 + RESPOND_BODY], 0
-    je      .spared                         ; (what a HEAD's answer declares is no content)
+    je      .spared                         ; (what a HEAD's answer declares is no content, and lent content needs no room)
     test    rbp, rbp
     jnz     .no_spare
 .spared:
@@ -725,7 +747,7 @@ httpasm_exchange_respond:
     mov     [rbx + exchange.state], ecx
     ret
 .out:
-    add     rsp, httpasm_response_size + 40
+    add     rsp, RESPOND_FRAME
     pop     r15
     pop     r14
     pop     r13
@@ -882,6 +904,7 @@ httpasm_exchange_refuse:
     mov     [rax + completion.status], ecx
     mov     [rax + completion.field_count], ecx
     mov     [rax + completion.lent], ecx
+    mov     [rax + completion.loan], rcx
     mov     rdx, rax
     mov     rdi, [rsp + XR_WORKER]
 .push:

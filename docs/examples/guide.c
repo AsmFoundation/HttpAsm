@@ -85,11 +85,23 @@ int server_1(httpasm_handler handler)
     return error;
 }
 
-/* The server, "Targets that are no URIs": the options of the page's first block. */
-uint32_t server_2(httpasm_server_options options);
-uint32_t server_2(httpasm_server_options options)
+/* The server, "Large answers": a file that the program has in memory, and what it does once nobody reads it any more. */
+struct file {
+    const uint8_t *octets;
+    size_t length;
+};
+int server_2(httpasm_exchange *exchange, const httpasm_field *fields, struct file *file, void (*file_released)(void *));
+int server_2(httpasm_exchange *exchange, const httpasm_field *fields, struct file *file, void (*file_released)(void *))
 {
 #include "server-2.inc"
+    return rc;
+}
+
+/* The server, "Targets that are no URIs": the options of the page's first block. */
+uint32_t server_3(httpasm_server_options options);
+uint32_t server_3(httpasm_server_options options)
+{
+#include "server-3.inc"
     return options.limits.flags;
 }
 

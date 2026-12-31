@@ -61,9 +61,10 @@ times a baseline's CPU per octet (see [Floods and smuggling](../../proof/floods.
 
 ## Memory
 
-A connection's state, with both HPACK tables, is one block of 21 KiB. Each stream that a client opens is one of 2 KiB: what the engine
+A connection's state, with both HPACK tables, is one block of 21 KiB. Each stream that a client opens is one of 2 KiB, or of 5 while other threads give answers that
+need the room ([Answering later](../engine/workers.md#answering-later)): what the engine
 knows of it, its request's fields, and in what they leave the answer, where another thread gives a short one. Fields that do not fit, trailers,
-the body and pending output have memory of their own. Field blocks decode into the worker's scratch first and are
+the body and pending output have memory of their own, but for an answer that is [lent](../engine/workers.md#lent-answers), which stays the program's. Field blocks decode into the worker's scratch first and are
 copied to the stream before any handler runs, because the decoder's output must outlive the input buffer.
 
 Both blocks are the worker's. A stream gives its own back once it has closed and nobody owes it an answer, and the next stream gets it. A connection

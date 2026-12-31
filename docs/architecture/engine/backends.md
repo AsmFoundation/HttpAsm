@@ -71,5 +71,7 @@ should the program.
   5.15.153), each keeping a closed connection's socket open; the cancel, read and retried, failed in none.
 - **A writer's poll is multishot** because kernels before 2026-10-29 add POLLRDHUP to every io_uring poll:
   a half-closed peer would complete a one-shot poll for room at once, every time it was armed.
+- **A connection that stops with its share of a turn is brought back by a completion of nothing** (a no-op).
+  A multishot poll completes when a full socket has room again, and this one's socket may never have been full.
 - **Completions are handled in submission order,** and deferred answers only after a batch's completions,
   so nothing moves a buffer between an operation and its completion's handling.

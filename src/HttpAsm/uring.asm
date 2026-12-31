@@ -30,7 +30,9 @@
 ; it is removed and armed anew on its completion. One exception: a writer's poll (OUT alone) is
 ; multishot, because kernels before 2026-10-29 add POLLRDHUP to every io_uring poll, and a
 ; half-closed peer would complete a one-shot poll for room at once, every time it was armed
-; (uring_conn_work's .poll has the measurement). The I/O is batched: the RECVs and SENDs of
+; (uring_conn_work's .poll has the measurement). It tells of a full socket that has room again, and
+; not of one that has had room all along, so a connection that stops for another reason is brought
+; back by a completion of nothing (UT_GO_ON). The I/O is batched: the RECVs and SENDs of
 ; every connection that became ready, and every poll to arm or remove, reach the kernel in the
 ; one io_uring_enter that then waits for the next events, instead of one system call each.
 ;
@@ -77,10 +79,13 @@ IORING_FEAT_RSRC_TAGS   equ 0x400       ; 5.13: the oldest release accepted (tes
 URING_FEATURES          equ IORING_FEAT_SINGLE_MMAP | IORING_FEAT_NODROP | IORING_FEAT_EXT_ARG | IORING_FEAT_RSRC_TAGS
 IORING_ENTER_GETEVENTS  equ 1
 IORING_ENTER_EXT_ARG    equ 8
+IORING_OP_NOP           equ 0
 IORING_OP_POLL_ADD      equ 6
 IORING_OP_POLL_REMOVE   equ 7       ; the listeners' one-shot polls only (ha_uring_unpoll)
 IORING_OP_ASYNC_CANCEL  equ 14      ; a connection's poll removal (uring_conn_work's .remove says why)
 IORING_OP_SEND          equ 26
+IORING_OP_SENDMSG       equ 9       ; (Linux 5.3)
+SEND_MOST               equ 0x7ffff000  ; what the kernel takes in one call at the most (MAX_RW_COUNT)
 IORING_OP_RECV          equ 27
 ENOSYS                  equ 38
 EALREADY                equ 114     ; a removal that found its poll but could not disarm it (.unpoll)
@@ -505,11 +510,14 @@ ha_uring_pending:
 ; uring_conn_work: what one pending connection needs from the kernel now, as SQEs, from its
 ; state at this moment (see this file's header for why only now):
 ;   - closed (or a zombie): its armed poll is removed, nothing else;
-;   - its waiting output (C_SEND_QUEUED): one SEND for all of it, MSG_DONTWAIT;
+;   - its waiting output (C_SEND_QUEUED): one SEND for all of it, MSG_DONTWAIT; with lent content behind it (C_LOAN) one SENDMSG for both, which the
+;     kernel reads where they lie, and no longer than the submission takes;
 ;   - readable (U_WANT_RECV): one RECV into the input's free room (a draining connection's into none:
 ;     the kernel throws the octets away, MSG_TRUNC), MSG_DONTWAIT; its completion then decides the poll;
 ;   - otherwise its poll, to the events ha_interest_mask gives: armed when none is; removed
-;     when they changed or nothing is wanted (its completion then arms it anew from the state).
+;     when they changed or nothing is wanted (its completion then arms it anew from the state);
+;   - and a completion of nothing where it stopped with its share of the turn (U_GO_ON) and its
+;     poll would not bring it back.
 ; A SEND goes before a RECV, so their completions come in that order.
 ;   In: rdi = conn (just taken off the pending list). Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
@@ -548,10 +556,22 @@ uring_conn_work:
     mov     rdx, [rbx + conn.tls]
     test    rdx, rdx
     jnz     .tls_output
+    test    dword [rbx + conn.flags], C_LOAN
+    jnz     .loan
     mov     rsi, [rbx + conn.wbuf]
     mov     rcx, [rbx + conn.wsent]
     mov     r8, [rbx + conn.wlen]
     jmp     .output_known
+.loan:
+    mov     rdi, r12
+    call    ha_uring_sqe
+    mov     r8, rax
+    call    ha_loan_message                 ; rsi = the message (clobbers rax and rcx alone)
+    mov     byte [r8 + SQE_OPCODE], IORING_OP_SENDMSG
+    mov     [r8 + SQE_ADDR], rsi
+    mov     dword [r8 + SQE_LEN], 1         ; one message
+    mov     rax, r8
+    jmp     .submitted
 .tls_output:
     mov     rsi, [rdx + tlsc.tout]
     mov     rcx, [rdx + tlsc.tout_sent]
@@ -571,10 +591,14 @@ uring_conn_work:
     pop     r8
     pop     rsi
     mov     byte [rax + SQE_OPCODE], IORING_OP_SEND
+    mov     [rax + SQE_ADDR], rsi
+    mov     ecx, SEND_MOST                  ; (the field has 32 bits: a rest of just 4 GiB, a copied answer's, would read as nothing to send, again
+    cmp     r8, rcx                         ; and again)
+    cmova   r8, rcx
+    mov     [rax + SQE_LEN], r8d
+.submitted:
     mov     ecx, [rbx + conn.fd]
     mov     [rax + SQE_FD], ecx
-    mov     [rax + SQE_ADDR], rsi
-    mov     [rax + SQE_LEN], r8d            ; far below 4 GiB: reading stops at HA_OUTPUT_HIGH
     mov     dword [rax + SQE_OPFLAGS], MSG_DONTWAIT | MSG_NOSIGNAL
     lea     rcx, [rbx + UT_SEND]
     mov     [rax + SQE_USER_DATA], rcx
@@ -635,6 +659,9 @@ uring_conn_work:
     mov     rdi, rbx
     call    ha_interest_mask                ; esi = the events wanted
     mov     [rsp + W_EVENTS], esi
+    test    dword [rbx + conn.uflags], U_GO_ON
+    jnz     .go_on
+.wanted:                                    ; (esi)
     test    dword [rbx + conn.uflags], U_POLL
     jnz     .armed
     test    esi, esi
@@ -667,6 +694,21 @@ uring_conn_work:
     or      dword [rbx + conn.uflags], U_POLL
     inc     dword [rbx + conn.uops]
     jmp     .out
+.go_on:
+    ; It stopped because it had had its share of the turn, not because its socket was full (ha_h2_loans_send). A one-shot poll for room is armed again now, and completes at once if there is some. A
+    ; writer's stays armed instead, and completes only when a socket that was full has room again, which this one may never be. (Until this was here, 2026-12-30, a client that half-closed
+    ; and took a large lent answer as fast as it came got some MiB of it, and then nothing until the idle timeout.)
+    and     dword [rbx + conn.uflags], ~U_GO_ON
+    cmp     esi, EPOLLOUT
+    jne     .wanted
+    mov     rdi, r12
+    call    ha_uring_sqe                    ; (zeroed: IORING_OP_NOP)
+    mov     dword [rax + SQE_FD], -1
+    lea     rcx, [rbx + UT_GO_ON]
+    mov     [rax + SQE_USER_DATA], rcx
+    inc     dword [rbx + conn.uops]
+    mov     esi, [rsp + W_EVENTS]
+    jmp     .wanted
 .armed:
     ; Armed with other events: removed, and armed anew from the state then, when the removal's
     ; poll completes (-ECANCELED, or ready, if it fired first: ha_uring_conn arms again either
@@ -815,6 +857,7 @@ uring_enter:
 ;   RECV: what read_ready does under epoll with its recvfrom's result: the octets are added and
 ;     processed, the peer's end noted (0), EAGAIN waits for readability again; a draining
 ;     connection discards and reads on until EAGAIN, closing at the peer's end.
+;   GO_ON: nothing happened, but another turn has come: what stopped with its share of the last one goes on.
 ;   SEND: what ha_conn_flush does under epoll with its sendto's result: part of the output
 ;     went (the socket is full): wait until writable; all of it: ha_conn_flush, finding nothing
 ;     left, closes after a closing response or sets the interest, and the processing resumes
@@ -841,6 +884,8 @@ ha_uring_conn:
     je      .recv
     cmp     r12d, UT_UNPOLL
     je      .unpoll
+    cmp     r12d, UT_GO_ON
+    je      .go_on
 
     ; ---- SEND
     and     dword [rbx + conn.uflags], ~U_SEND
@@ -853,10 +898,19 @@ ha_uring_conn:
     mov     rax, [rbx + conn.tls]
     test    rax, rax
     jnz     .send_tls
+    test    dword [rbx + conn.flags], C_LOAN
+    jnz     .send_loan
     add     [rbx + conn.wsent], r13
     mov     rax, [rbx + conn.wlen]
     cmp     [rbx + conn.wsent], rax
     jb      .send_full                      ; the socket took part: wait until writable
+    jmp     .sent
+.send_loan:
+    mov     rax, r13
+    call    ha_loan_sent                    ; (Where the loan came while a SEND of the output alone was out - an upstream's answer in the middle of a batch
+                                            ; does that -, what it took is the output's all the same: the new answer's head is behind it.)
+    test    eax, eax
+    jz      .send_full
     jmp     .sent
 .send_tls:
     ; HTTPS: the records in tlsc.tout; once all of it went it starts over (ha_conn_flush fills
@@ -963,6 +1017,12 @@ ha_uring_conn:
     call    ha_uring_pending                ; the walk sends another (.remove: RETRY is not REMOVING)
     jmp     .out
 
+    ; ---- GO_ON
+.go_on:
+    test    dword [rbx + conn.flags], C_CLOSED | C_ZOMBIE
+    jnz     .out
+    jmp     .writable                       ; (a socket that is full after all says so)
+
     ; ---- POLL
 .poll:
     and     dword [rbx + conn.uflags], ~U_POLL
@@ -977,9 +1037,13 @@ ha_uring_conn:
     jnz     .error
     test    r13d, EPOLLOUT
     jz      .readable
+    test    r13d, EPOLLIN
+    jnz     .readable                       ; both, which only lent content over HTTP/2 asks for (ha_interest_mask): what came is received first, as under epoll, and
+                                            ; its completion's drive sends what waits: the client may want no more of it
+.writable:
     and     dword [rbx + conn.flags], ~C_WANT_WRITE
     mov     rdi, rbx
-    call    ha_conn_flush                   ; queues the SEND; its completion goes on
+    call    ha_conn_go_on                   ; queues the SEND, whose completion goes on; or, HTTP/2's lent content, sends at once and goes on itself
     jmp     .out
 .readable:
     test    r13d, EPOLLIN | EPOLLRDHUP
@@ -1043,7 +1107,7 @@ ha_uring_conn:
     jz      .out
     and     dword [rbx + conn.flags], ~C_WANT_WRITE
     mov     rdi, rbx
-    call    ha_conn_flush                   ; queues the SEND; its completion goes on
+    call    ha_conn_go_on                   ; (as in .poll)
     jmp     .out
 .upstream:
     ; An upstream connection (upstream.asm) has only polls, never a RECV or SEND: it does its I/O

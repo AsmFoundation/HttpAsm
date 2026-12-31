@@ -3474,6 +3474,21 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_exchange_respond")]
     internal static partial int ExchangeRespond(nint exchange, ushort status, HttpField* fields, uint count, byte* body, nuint length);
 
+    /// <summary>int httpasm_exchange_respond_borrowed(exchange, status, fields, count, body, length, done, context): the body is lent until done(context) was called, or,
+    /// without a function, until the uint32_t at context is 1.</summary>
+    /// <param name="exchange">The exchange.</param>
+    /// <param name="status">The status.</param>
+    /// <param name="fields">The fields.</param>
+    /// <param name="count">How many.</param>
+    /// <param name="body">The body.</param>
+    /// <param name="length">Its length.</param>
+    /// <param name="done">void done(void *context), or null.</param>
+    /// <param name="context">Its argument; without it the flag's address, or 0.</param>
+    /// <returns>0 or a negative error, and then done() never comes.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_exchange_respond_borrowed")]
+    internal static partial int ExchangeRespondBorrowed(nint exchange, ushort status, HttpField* fields, uint count, byte* body, nuint length,
+        delegate* unmanaged[Cdecl]<nint, void> done, nint context);
+
     /// <summary>int httpasm_exchange_refuse(exchange, status, retry_after): HTTP/1.1 answers the status
     /// with no content (and Retry-After when not 0), HTTP/2 resets the stream with REFUSED_STREAM.</summary>
     /// <param name="exchange">The exchange.</param>
