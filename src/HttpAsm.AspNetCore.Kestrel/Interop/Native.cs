@@ -344,6 +344,23 @@ internal static unsafe partial class Native
                                                 byte* body, nuint length);
 
     /// <summary>
+    /// <see cref="ExchangeRespond"/> with the body lent, not copied: the library sends it from where it lies, and says in <paramref name="over"/> when nothing reads it
+    /// any more. One that a copy serves better it copies all the same (a short one, as a rule), and says so before this returns, as for one that the answer does not have (204, 304).
+    /// </summary>
+    /// <param name="exchange">The exchange; invalid once answered.</param>
+    /// <param name="status">100-599.</param>
+    /// <param name="fields">The fields, copied before this returns.</param>
+    /// <param name="count">How many.</param>
+    /// <param name="body">The body's octets. Footgun: they have to stay where they are, pinned and unchanged, until <paramref name="over"/> says otherwise.</param>
+    /// <param name="length">How many.</param>
+    /// <param name="done">0. (A function of the program's, called on a worker, for which every connection of that worker's waits: not for .NET.)</param>
+    /// <param name="over">Four octets of native memory that become 1, once for each call that returned 0: from a worker's thread, or before this returns.</param>
+    /// <returns>As <see cref="ExchangeRespond"/>. Anything but 0: nothing was sent, the body is the caller's, and <paramref name="over"/> stays as it is.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_exchange_respond_borrowed")]
+    internal static partial int ExchangeRespondBorrowed(nint exchange, ushort status, HttpAsmField* fields, uint count,
+                                                        byte* body, nuint length, nint done, uint* over);
+
+    /// <summary>
     /// Refuses the request unprocessed, the way its version refuses (the owner's pick for overload):
     /// HTTP/1.1 answers <paramref name="status"/> with no content and a Retry-After when
     /// <paramref name="retryAfter"/> is not 0; HTTP/2 resets the stream with REFUSED_STREAM, which

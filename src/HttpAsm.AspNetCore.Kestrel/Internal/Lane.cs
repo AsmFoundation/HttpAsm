@@ -10,7 +10,7 @@ namespace HttpAsm.AspNetCore.Kestrel.Internal;
 /// </summary>
 /// <remarks>
 /// A thread has one lane at the most and it is one dispatcher's, for a worker belongs to its server and a taker to its ring.
-/// Only that thread touches a lane, but for <see cref="EndElsewhere"/>, which any thread may call, and
+/// Only that thread touches a lane, but for <see cref="EndElsewhere"/> and <see cref="Buffers"/>, which any thread may call, and
 /// <see cref="InFlight"/>, which the server asks as it is disposed.
 /// </remarks>
 internal sealed class Lane
@@ -54,11 +54,17 @@ internal sealed class Lane
     /// <see cref="RequestContext{TContext}"/> of the lane's dispatcher.</summary>
     internal object? Spare;
 
+    /// <summary>The memory of this lane's larger answers, which the library sends from where they lie. Here, and not in one place for all lanes, so that the threads do not wait
+    /// for one another where every answer is large; an answer that another thread gives belongs to the lane that its request began on.</summary>
+    internal readonly AnswerBuffers Buffers;
+
     /// <summary>A lane for the calling thread.</summary>
+    /// <param name="dispatcher">Whose requests it runs.</param>
     /// <param name="onWorker">Whether it is an assembly worker.</param>
-    private Lane(bool onWorker)
+    private Lane(Dispatcher dispatcher, bool onWorker)
     {
         OnWorker = onWorker;
+        Buffers = new AnswerBuffers(dispatcher);
         Clean = ExecutionContext.Capture();
     }
 
@@ -69,9 +75,10 @@ internal sealed class Lane
     /// Makes the calling thread's lane. Footgun: call it before any app code runs on the thread, or the app's AsyncLocal
     /// values become what every request starts with.
     /// </summary>
+    /// <param name="dispatcher">Whose requests the thread runs.</param>
     /// <param name="onWorker">Whether the thread is an assembly worker.</param>
     /// <returns>The lane.</returns>
-    internal static Lane Open(bool onWorker) => t_here = new Lane(onWorker);
+    internal static Lane Open(Dispatcher dispatcher, bool onWorker) => t_here = new Lane(dispatcher, onWorker);
 
     /// <summary>Counts a request in. For the lane's own thread.</summary>
     internal void Begin() => Volatile.Write(ref _counts.Begun, _counts.Begun + 1);

@@ -8,7 +8,9 @@ A SCENARIO is one of
   h1      HTTP/1.1, 256 connections, one request at a time on each;
   h1json  the same, for an answer in JSON;
   h1p     HTTP/1.1, 256 connections, 16 requests in flight on each;
-  h2      HTTP/2, 64 connections, 32 streams on each.
+  h2      HTTP/2, 64 connections, 32 streams on each;
+or PROTOCOL-OCTETS, an answer of so many octets with the connections and requests that ../server/cycles.py has for it (h1-4096, h2-65536), or PROTOCOLjson-N, a list of N messages in JSON of 28 octets each, with
+those that it has for as many octets (h2json-600).
 
 Why again and again: where a .NET process has its code and its objects is another draw at every start, and it moves what a request costs by up to a tenth either way for as long as the process lives. Of twelve starts of two builds that
 cost the same, single ones said anything from 0.91 to 1.09, and all rounds within a start agreed with it (2026-12-29). So rounds tell how sure the figure of a start is, and only starts tell how sure the build's is: some hundredths in a
@@ -35,7 +37,7 @@ import urllib.error
 import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server"))
-from cycles import Quiet, cheapest, turn  # noqa: E402 (the path comes first)
+from cycles import Quiet, cheapest, load, turn  # noqa: E402 (the path comes first)
 
 LOADS = {
     "h1": (["--h1", "-t6", "-c256", "-m1"], "/"),
@@ -49,6 +51,28 @@ MODELS = {                      # App's arguments: its one port, or Kestrel's tw
     "ringpool": "httpasm minimal {0} decoupled ringpool",
     "kestrel": "kestrel minimal {0} {1}",
 }
+
+
+def loaded(scenario):
+    """What h2load is told for a scenario.
+
+    Args:
+        scenario: a name out of LOADS, PROTOCOL-OCTETS or PROTOCOLjson-N.
+
+    Returns:
+        Its arguments, and the path that is asked for.
+
+    Raises:
+        SystemExit: for a scenario that is none.
+    """
+    if scenario in LOADS:
+        return LOADS[scenario]
+    protocol, _, size = scenario.partition("-")
+    if not size.isdigit() or protocol.removesuffix("json") not in ("h1", "h1p", "h2", "h2s"):
+        raise SystemExit(f"starts.py: {scenario} is no scenario: {', '.join(LOADS)}, PROTOCOL-OCTETS or PROTOCOLjson-N")
+    if protocol.endswith("json"):
+        return load(f"{protocol.removesuffix('json')}-{int(size) * 28}", 0)[0], f"/json/{size}"
+    return load(scenario, 0)[:2]
 
 
 def free():
@@ -102,7 +126,7 @@ def start(ways, scenarios, place, options, quiet, work):
 
     Args:
         ways: the two, as main has them: (name, FOLDER:MODEL), in the order in which they are to be started.
-        scenarios: names out of LOADS.
+        scenarios: names that loaded knows.
         place: the servers' processor and h2load's, as "3:5,10".
         options: main's.
         quiet: cycles.py's Quiet, which every turn waits for.
@@ -123,7 +147,7 @@ def start(ways, scenarios, place, options, quiet, work):
 
             def asked(name, scenario):
                 """h2load's arguments and the address, for one server and one scenario."""
-                arguments, path = LOADS[scenario]
+                arguments, path = loaded(scenario)
                 return arguments, servers[name][1 if "--h1" in arguments else 2] + path
 
             for scenario in scenarios:                      # (both at once: what the JIT and the collector do at first is over behind this)
@@ -180,8 +204,10 @@ def main():
     options = options.parse_args()
     ways = [each.split("=", 1) for each in options.words if "=" in each]
     scenarios = [each for each in options.words if "=" not in each]
-    if len(ways) != 2 or not scenarios or not set(scenarios) <= set(LOADS):
-        raise SystemExit(f"starts.py: two NAME=FOLDER:MODEL, and scenarios out of {', '.join(LOADS)}")
+    if len(ways) != 2 or not scenarios:
+        raise SystemExit("starts.py: two NAME=FOLDER:MODEL, and scenarios")
+    for scenario in scenarios:
+        loaded(scenario)                                    # (one that is none ends this before anything is started)
     places = options.places.split()
     quiet = Quiet(options.quiet, options.patience, os.environ.get("QUIET_ASK", ""), float(os.environ.get("QUIET_HOST", 3)))
     (one, _), (two, _) = ways

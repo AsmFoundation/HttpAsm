@@ -10,7 +10,7 @@ time per request read from `/proc`.
 
 | Path | What it is |
 |---|---|
-| `App/` | One ASP.NET Core app, served three ways: by Kestrel, by HttpAsm's server (`src/HttpAsm.AspNetCore.Kestrel`), or driven in-process with no server and no network (`AloneServer`: the app's own cost). Two apps: `minimal` (minimal APIs with routing: `GET /`, `GET /json`) and `raw` (one middleware). |
+| `App/` | One ASP.NET Core app, served three ways: by Kestrel, by HttpAsm's server (`src/HttpAsm.AspNetCore.Kestrel`), or driven in-process with no server and no network (`AloneServer`: the app's own cost). Two apps: `minimal` (minimal APIs with routing: `GET /`, `GET /json`, and for larger answers `GET /bytes/N` and `GET /json/N`, a list of N messages) and `raw` (one middleware). |
 | `aspnetcore.sh` | Every measurement, interleaved round by round: Kestrel's share of a request (Kestrel's CPU per request minus the same app alone), HttpAsm's network side (`samples/Hello`, no app), and HttpAsm's server under each execution model and hand-off rival. |
 | `starts.py` | One build of the server beside another, both started anew twelve times and more, by the cycles of their own threads: for a change that is worth some hundredths, which one start cannot tell from chance (below). |
 
@@ -50,6 +50,7 @@ QUIET=4 benchmarks/aspnetcore/aspnetcore.sh              # on a machine that oth
 SERVER_CPUS=0-3 CLIENT_CPUS=4-13 benchmarks/aspnetcore/aspnetcore.sh   # four processors for each server, and the load on others
 dotnet build benchmarks/aspnetcore/App -c Release -p:HttpAsmPackages=0.1.0-prerelease1   # a published version, as its users get it, in the tree's place
 benchmarks/aspnetcore/starts.py before=/path/of/another/net10.0:inlined now=benchmarks/aspnetcore/App/bin/Release/net10.0:inlined h1 h2    # two builds, twelve starts of each
+benchmarks/aspnetcore/starts.py kestrel=benchmarks/aspnetcore/App/bin/Release/net10.0:kestrel ours=benchmarks/aspnetcore/App/bin/Release/net10.0:ring h2-65536 h2json-600    # answers of 64 KiB, and of 600 messages in JSON
 ```
 
 - **One start of a .NET server is one draw.** Where the process has its code and its objects moves what a request costs by up to a tenth either way, for as long as it lives, and every round of that start agrees with it. In one

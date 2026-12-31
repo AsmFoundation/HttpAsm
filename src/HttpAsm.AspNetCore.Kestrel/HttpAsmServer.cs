@@ -57,6 +57,9 @@ public class HttpAsmServer : IServer
     /// <summary>The server's features: its addresses (<see cref="IServerAddressesFeature"/>).</summary>
     public IFeatureCollection Features { get; } = new FeatureCollection();
 
+    /// <summary>How many buffers of larger answers are out, lent to the library (<see cref="Dispatcher.LentBuffers"/>). For tests.</summary>
+    internal int LentBuffers => _dispatcher?.LentBuffers ?? 0;
+
     /// <summary>
     /// Starts serving the app: checks the platform and the library, binds the endpoint, starts the
     /// workers, and reports the bound address to hosting.
@@ -216,6 +219,7 @@ public class HttpAsmServer : IServer
             return;
         }
         Native.ServerDestroy(server);
+        _dispatcher.ServerIsGone();
         _handle.Free();
         GC.SuppressFinalize(this);
     }

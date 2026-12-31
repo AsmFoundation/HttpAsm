@@ -26,7 +26,8 @@
 //
 // The apps:
 //   minimal  minimal APIs with routing: GET / -> "Hello, World!", GET /json -> {"message":...},
-//            the shapes a typical small API takes;
+//            the shapes a typical small API takes; GET /bytes/N and GET /json/N, a list of N such
+//            messages, for what larger answers cost;
 //   raw      one middleware (app.Run) writing "Hello, World!" with Content-Length and text/plain,
 //            the thinnest app ASP.NET Core runs (TechEmpower's "platform" level).
 // No logging in either (both servers run the same quiet app, as TechEmpower's ASP.NET Core

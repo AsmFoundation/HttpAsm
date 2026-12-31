@@ -86,6 +86,17 @@ internal abstract unsafe class Dispatcher
     /// <param name="timeout">How long to wait in all.</param>
     /// <returns>True when every taker ended (or there are none).</returns>
     public abstract bool JoinTakers(TimeSpan timeout);
+
+    /// <summary>Has somebody look, within a second, at the buffers of answers that the library sends from where they lie (<see cref="AnswerBuffers"/>), and again for as long as any is
+    /// out or lies there unused: the library wakes nobody when it is done with one. Called for each such answer, and costs a read where the timer runs.</summary>
+    public abstract void LookLater();
+
+    /// <summary>Lets go of what the library had of this dispatcher's: the buffers of its larger answers. Footgun: only behind httpasm_server_destroy, once every request is
+    /// over (<see cref="InFlight"/>): until then a worker may read them.</summary>
+    public abstract void ServerIsGone();
+
+    /// <summary>How many buffers of larger answers the library has, or had when somebody last looked: 0 within a second or two of the last such answer. For tests.</summary>
+    public abstract int LentBuffers { get; }
 }
 
 /// <summary>
@@ -132,6 +143,17 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     /// <summary>How many exchanges a taker takes from its ring at most per call.</summary>
     private const int TakeMax = 64;
 
+    /// <summary>How often the buffers of larger answers are looked at while there are any, in milliseconds (<see cref="LookLater"/>): how long one whose answer has left may
+    /// go unseen on an idle server.</summary>
+    private const int LookMs = 1000;
+
+    /// <summary>Looks at them. Started by <see cref="LookLater"/>, once each time.</summary>
+    private readonly Timer _look;
+    /// <summary>1 from the moment that the timer is started until it looks.</summary>
+    private int _looking;
+    /// <summary>Whether the native server is gone, so that nobody has to look any more. Under <see cref="_lanes"/>' lock.</summary>
+    private bool _gone;
+
     /// <summary>A dispatcher for an app under a server's settings.</summary>
     /// <param name="application">The app.</param>
     /// <param name="options">The settings.</param>
@@ -155,6 +177,74 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
             _delivery = NativeDelivery.Ring;
             _takerRuns = !options.OffloadToThreadPool;
         }
+        _look = LookTimer();
+    }
+
+    /// <summary>The timer that looks at the buffers of larger answers, not started: outside the flow of whoever makes the server, for a timer runs in the flow that it was made in, and would hold
+    /// on to what is in it, the host's own activity say, for the server's life.</summary>
+    /// <returns>The timer.</returns>
+    private Timer LookTimer()
+    {
+        bool flows = !ExecutionContext.IsFlowSuppressed();
+        if (flows)
+            ExecutionContext.SuppressFlow();
+        try
+        {
+            return new Timer(static state => Unsafe.As<Dispatcher<TContext>>(state!).Look(), this, Timeout.Infinite, Timeout.Infinite);
+        }
+        finally
+        {
+            if (flows)
+                ExecutionContext.RestoreFlow();
+        }
+    }
+
+    /// <inheritdoc/>
+    public override void LookLater()
+    {
+        if (Volatile.Read(ref _looking) == 0 && Interlocked.Exchange(ref _looking, 1) == 0)
+            _look.Change(LookMs, Timeout.Infinite);
+    }
+
+    /// <summary>The timer's work: looks at every buffer, and starts the timer again while there are any.</summary>
+    private void Look()
+    {
+        Volatile.Write(ref _looking, 0);        // (before the look: an answer that is lent meanwhile may not be seen by it, and starts the timer again)
+        bool any = false;
+        lock (_lanes)
+        {
+            if (_gone)
+                return;
+            foreach (Lane lane in _lanes)
+                any |= lane.Buffers.Look();
+            if (any)
+                LookLater();
+        }
+    }
+
+    /// <inheritdoc/>
+    public override int LentBuffers
+    {
+        get
+        {
+            int all = 0;
+            lock (_lanes)
+                foreach (Lane lane in _lanes)
+                    all += lane.Buffers.Out;
+            return all;
+        }
+    }
+
+    /// <inheritdoc/>
+    public override void ServerIsGone()
+    {
+        lock (_lanes)
+        {
+            _gone = true;
+            foreach (Lane lane in _lanes)
+                lane.Buffers.Look();            // (the library has said of each that it is done with it)
+            _look.Dispose();
+        }
     }
 
     /// <inheritdoc/>
@@ -175,7 +265,7 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     /// <returns>The lane.</returns>
     private Lane Open(bool onWorker)
     {
-        Lane lane = Lane.Open(onWorker);
+        Lane lane = Lane.Open(this, onWorker);
         lock (_lanes)
             _lanes.Add(lane);
         return lane;

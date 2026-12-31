@@ -520,13 +520,14 @@ public sealed class AspNetCoreHeadersTests
     public async Task ALaneCountsWhatIsNotOver()
     {
         const int Requests = 40_000;
+        var dispatcher = new Dispatcher<object>(new Nothing(), new HttpAsmServerOptions { ExecutionModel = HttpAsmExecutionModel.Inlined }, NullLogger.Instance);
         Lane lane = null!;
         long least = long.MaxValue;
         var elsewhere = new SemaphoreSlim(0);
         Task[] others = [];
         var thread = new Thread(() =>
         {
-            lane = Lane.Open(onWorker: false);
+            lane = Lane.Open(dispatcher, onWorker: false);
             Assert.Same(lane, Lane.Here);
             others = [.. Enumerable.Range(0, 4).Select(_ => Task.Run(async () =>
             {
@@ -565,7 +566,7 @@ public sealed class AspNetCoreHeadersTests
         var dispatcher = new Dispatcher<object>(new Nothing(), new HttpAsmServerOptions { ExecutionModel = HttpAsmExecutionModel.Inlined }, NullLogger.Instance);
         OnAThreadOfItsOwn(() =>
         {
-            Lane lane = Lane.Open(onWorker: false);
+            Lane lane = Lane.Open(dispatcher, onWorker: false);
             for (int i = 0; i < 3; i++)
                 lane.Begin();
             OnAThreadOfItsOwn(() => dispatcher.Release(new RequestContext<object>(dispatcher), lane));

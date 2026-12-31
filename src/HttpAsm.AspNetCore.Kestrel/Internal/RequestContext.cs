@@ -30,8 +30,8 @@ namespace HttpAsm.AspNetCore.Kestrel.Internal;
 /// awaited, and that goes on with one, is refused or finds it empty for good. No app ever holds this object, which serves the thread's next request, and that may be
 /// anyone's. (Until 2026-12-28 all of it was used again, and such a task wrote into other clients' answers. On Kestrel all of it is the connection's, so there it
 /// writes into those of its next requests.)</para>
-/// <para>The answer is whole for now (P1): the body is buffered here and copied once into the
-/// worker's output by <c>httpasm_exchange_respond</c>. Streaming answers come with P2.</para>
+/// <para>The answer is whole for now (P1): the body is buffered here, and <c>httpasm_exchange_respond</c> copies it into the worker's output. A longer one it sends from
+/// here instead, and the buffer is lent to it for so long (<see cref="AnswerBuffers"/>). Streaming answers come with P2.</para>
 /// </remarks>
 internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature, IThreadPoolWorkItem
     where TContext : notnull
@@ -40,8 +40,11 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
     private const int KeptTarget = 256;
 
     /// <summary>The most octets of an answer's body whose buffer stays with a thread's own context for its next request: most
-    /// answers fit, and renting one for each took longer than to write it.</summary>
-    private const int KeptBody = 4096;
+    /// answers fit, and renting one for each took longer than to write it. (One a thread, so that it may be a larger answer's as well: a short one that came into it gives nothing back.)</summary>
+    private const int KeptBody = 65536;
+
+    /// <summary>The array that an answer begins in where the last one was short: as much as the framework's own writers ask for at a time.</summary>
+    private const int ShortBody = 4096;
 
     /// <summary>The dispatcher this context belongs to: the app, the options, the pool.</summary>
     private readonly Dispatcher<TContext> _dispatcher;
@@ -55,9 +58,13 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
     private TContext? _application;
     /// <summary>Whether hosting's context exists for the current request (TContext may be a struct).</summary>
     private bool _hasApplication;
-    /// <summary>The answer's body, buffered: rented from the shared pool, returned at reset unless it stays for the next
+    /// <summary>The answer's body, buffered: a short one in an array of the shared pool's, a longer one in <see cref="_buffer"/>'s. Returned at reset unless it stays for the next
     /// request (<see cref="KeptBody"/>).</summary>
     private byte[] _body = Array.Empty<byte>();
+    /// <summary>What <see cref="_body"/> is of where the library can send from it: one of the lane's buffers. Null: it is an array of the shared pool's, or none.</summary>
+    private AnswerBuffer? _buffer;
+    /// <summary>How many octets of a body <see cref="_body"/> has room for.</summary>
+    private int _room;
     /// <summary>Octets of <see cref="_body"/> written.</summary>
     private int _bodyLength;
     /// <summary>How many octets behind those the app was given to write into: the most that it may count as written
@@ -502,6 +509,9 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
     /// stays with it then. False for one that goes to the pool, where thousands may rest for long.</param>
     internal void Reset(bool stays)
     {
+        if (_lent || _room > (stays ? KeptBody : 0))
+            LetGoOfBody();
+        _bodyLength = 0;
         _exchange = 0;
         _lane = null!;
         _app?.End();                            // (from here on whoever kept a part of it is refused)
@@ -514,15 +524,6 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
             HostContext = default;
         _hostingIsDone = _hostingLent = false;
         Factory = null;
-        if (_lent)
-            // The app never counted what it was given last, and may still write there: neither the next request nor the pool gets it.
-            _body = Array.Empty<byte>();
-        else if (_body.Length > (stays ? KeptBody : 0))
-        {
-            ArrayPool<byte>.Shared.Return(_body);
-            _body = Array.Empty<byte>();
-        }
-        _bodyLength = 0;
         // (Each ends here, or goes on as it is where nobody ever had it.)
         _writer?.End();
         _writer = null;
@@ -673,8 +674,8 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
 
     /// <summary>
     /// Hands the whole answer to the worker: the status, the app's fields (<see cref="AnswerFields"/>), the buffered body.
-    /// The library copies everything before it returns. A status or field the library refuses becomes a 500 with nothing
-    /// else.
+    /// The library copies everything before it returns, but for a larger body, whose buffer is not this request's any more then
+    /// (<see cref="AnswerBuffers"/>). A status or field the library refuses becomes a 500 with nothing else.
     /// </summary>
     /// <remarks>Behind <see cref="Close"/>, and never before it: the buffer's length is believed here.</remarks>
     /// <exception cref="InvalidOperationException">The headers changed as they were read (<see cref="AnswerFields.Write"/>); other exceptions are possible
@@ -694,15 +695,26 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
             length = _responseHeaders.ContentLength is long announced ? (nuint)announced : length != 0 ? length : Native.LengthUnknown;
         if (status == StatusCodes.Status205ResetContent)
             length = 0;                         // (which has no content and says so: RFC 9110 15.3.6)
-        fixed (byte* body = _body)
+        if (!_head)
+            _lane.Buffers.WasOf((int)length);
+        int rc;
+        if (_buffer is not null && length >= AnswerBuffers.Least && !_head)
         {
-            int rc = Native.ExchangeRespond(_exchange, (ushort)status, _fields.Records, _fields.Count, body, length);
-            if (rc < 0 && rc != -22)
-            {
-                // A field or status the library refused (nothing was sent): the client gets a 500 instead.
-                _dispatcher.Logger.LogError("The answer was refused by the library ({Code}); answering 500.", rc);
-                Native.ExchangeRespond(_exchange, 500, null, 0, null, 0);
-            }
+            // (Others get the buffer behind it but where the app has memory in it that it never counted: LetGoOfBody has the same.)
+            rc = _lane.Buffers.Respond(_exchange, (ushort)status, _fields.Records, _fields.Count, _buffer, (int)length, again: !_lent, out bool kept);
+            if (!kept)
+                ForgetBody();
+        }
+        else
+        {
+            fixed (byte* body = _body)
+                rc = Native.ExchangeRespond(_exchange, (ushort)status, _fields.Records, _fields.Count, body, length);
+        }
+        if (rc < 0 && rc != -22)
+        {
+            // A field or status the library refused (nothing was sent): the client gets a 500 instead.
+            _dispatcher.Logger.LogError("The answer was refused by the library ({Code}); answering 500.", rc);
+            Native.ExchangeRespond(_exchange, 500, null, 0, null, 0);
         }
     }
 
@@ -723,8 +735,7 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
     }
 
     /// <summary>
-    /// Makes room in the body buffer for <paramref name="sizeHint"/> more octets (doubling, from the
-    /// shared pool). For who holds <see cref="_writing"/>.
+    /// Makes room in the body buffer for <paramref name="sizeHint"/> more octets. For who holds <see cref="_writing"/>.
     /// </summary>
     /// <param name="sizeHint">The least that is needed; 0 means any.</param>
     /// <returns>The free part of the buffer, lent (<see cref="_lent"/>).</returns>
@@ -732,22 +743,61 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
     private Memory<byte> Room(int sizeHint)
     {
         int need = checked(_bodyLength + Math.Max(sizeHint, 1));
-        if (need > _body.Length)
-        {
-            byte[] larger = ArrayPool<byte>.Shared.Rent(Math.Max(need, Math.Max(_body.Length * 2, 4096)));
-            _body.AsSpan(0, _bodyLength).CopyTo(larger);
-            if (_lent)
-                // Somebody was given the rest of the smaller one and has not counted it yet. They may still write there, so the pool does not
-                // get it, or the next who rents it would find their octets among its own. And they may count it yet, in the larger one, where
-                // only the pool's last user has written so far, for another client maybe: so that is wiped.
-                larger.AsSpan(_bodyLength).Clear();
-            else if (_body.Length > 0)
-                ArrayPool<byte>.Shared.Return(_body);
-            _body = larger;
-        }
-        _given = _body.Length - _bodyLength;
+        if (need > _room)
+            Grow(need);
+        _given = _room - _bodyLength;
         _lent = true;
-        return _body.AsMemory(_bodyLength);
+        return _body.AsMemory(_bodyLength, _given);
+    }
+
+    /// <summary>
+    /// Puts what there is of the body into a larger buffer: at first an array of the shared pool's, which most answers fit into, and from there on, twice as large each time, one that the library can send
+    /// from. Where the lane's last answer was long enough to be lent, such a one at once.
+    /// </summary>
+    /// <param name="need">How many octets the body is to have room for, more than it has.</param>
+    /// <exception cref="OverflowException">No array is so long.</exception>
+    private void Grow(int need)
+    {
+        AnswerBuffers buffers = _lane.Buffers;
+        if (_room == 0)
+        {
+            if (need <= ShortBody && buffers.Usual == 0)
+            {
+                _body = ArrayPool<byte>.Shared.Rent(ShortBody);
+                _room = _body.Length;
+                return;
+            }
+            need = Math.Max(need, buffers.Usual);
+        }
+        AnswerBuffer larger = buffers.Rent(need);
+        _body.AsSpan(0, _bodyLength).CopyTo(larger.Octets);
+        if (_lent)
+            // Somebody was given the rest of the smaller one and has not counted it yet. They may still write there, so no pool
+            // gets it (LetGoOfBody), or the next who has it would find their octets among its own. And they may count it yet, in the larger one, where
+            // only its last user has written so far, for another client maybe: so that is wiped.
+            larger.Octets.AsSpan(_bodyLength).Clear();
+        LetGoOfBody();                          // (its buffer may be the very next that somebody asks for: nothing of it is read any more)
+        _body = larger.Octets;
+        _buffer = larger;
+        _room = larger.Room;
+    }
+
+    /// <summary>Gives the body's buffer back to whose it is, but where the app has memory in it that it never counted, and may still write there: then nobody gets it again but the collector.</summary>
+    private void LetGoOfBody()
+    {
+        if (!_lent && _buffer is not null)
+            _lane.Buffers.Return(_buffer);
+        else if (!_lent && _room != 0)
+            ArrayPool<byte>.Shared.Return(_body);
+        ForgetBody();
+    }
+
+    /// <summary>The body has no buffer any more.</summary>
+    private void ForgetBody()
+    {
+        _body = Array.Empty<byte>();
+        _buffer = null;
+        _room = 0;
     }
 
     /// <summary>Counts octets the app wrote into <see cref="BodyMemory"/>.</summary>

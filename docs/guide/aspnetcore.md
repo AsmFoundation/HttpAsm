@@ -63,7 +63,8 @@ The app runs unchanged. The tests run the same apps on this server and on Kestre
 and what the app found behind its answer, over HTTP/1.1 and HTTP/2. These things differ:
 
 - **An answer leaves whole,** once the app is done with it, and has a `Content-Length` where Kestrel sends chunks. Flushing fixes the status and the headers, as there, but
-  sends nothing yet: an answer without an end, server-sent events for one, has to wait for the next phase.
+  sends nothing yet: an answer without an end, server-sent events for one, has to wait for the next phase. It lies in the server's memory until then, and from there it is sent: the next version does
+  not copy a larger one any more ([what that saves](../benchmarks/aspnetcore.md#larger-answers-the-next-version); not released yet).
 - **An app that fails half-way answers 500,** for nothing of its answer has left. It is the same for one that is cancelled, and for one that writes less than it announced. Kestrel has sent
   the beginning by then, and cuts the connection.
 - **`RequestAborted` never fires** yet, and `HttpContext.Abort` does nothing.
