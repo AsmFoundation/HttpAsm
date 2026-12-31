@@ -672,7 +672,7 @@ public sealed partial class LoanTests
             for (int round = 0; round < 40; round++)
             {
                 Action leave = Ask(over, server.Port, each, random);
-                Exchange[] taken = [.. Enumerable.Range(0, each).Select(_ => came.Take())];
+                Exchange[] taken = [.. Enumerable.Range(1, each).Select(i => came.TakeSoon($"round {round}: request {i} of {each}"))];
                 random.Shuffle(taken);
                 int before = random.Next(each + 1);
                 void Answer(Exchange x)
@@ -981,6 +981,7 @@ public sealed partial class LoanTests
                 reads.SendU32(H2Connection.WindowUpdate, 1, 1 << 30);
                 reads.SendRequest(3, true, "GET", "/2");                    // (whose window nobody opens: ten octets of it come)
                 byte[] came = new byte[length];
+                bool asked = false;
                 var pace = Stopwatch.StartNew();
                 for (int had = 0; had < length;)
                 {
@@ -988,12 +989,21 @@ public sealed partial class LoanTests
                     frame.Payload.CopyTo(came, had);
                     had += frame.Payload.Length;
                     Pause.AtLeast(pace.ElapsedMilliseconds < 3 * idle ? 10 : 0);    // (1,600 KB a second at the most, for three timeouts)
+                    if (!asked && had > length / 2)
+                    {
+                        // The connection goes on behind the end of the one stream: asked in the middle of the other, for one with nothing under way is idle, and ends when this thread gets its turn a timeout too late.
+                        reads.SendFrame(H2Connection.Ping, 0, 0, new byte[8]);
+                        asked = true;
+                    }
+                }
+
+                if (reads.PingsAnswered == 0)
+                {
+                    _ = reads.Expect(H2Connection.Ping);                    // (its answer stands behind what the socket held already)
                 }
 
                 slow.AssertCame(came, "a slow reader");
                 Assert.Equal(H2Connection.Cancel, BinaryPrimitives.ReadUInt32BigEndian(reads.ExpectOn(H2Connection.RstStream, 3).Payload));
-                reads.SendFrame(H2Connection.Ping, 0, 0, new byte[8]);
-                _ = reads.Expect(H2Connection.Ping);
             }
             else
             {

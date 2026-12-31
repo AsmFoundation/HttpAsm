@@ -20,7 +20,11 @@ public sealed partial class LoanTests
     /// </summary>
     /// <param name="over">The version.</param>
     /// <returns>The test.</returns>
-    /// <remarks>A call that reads it after all ends the process.</remarks>
+    /// <remarks>
+    /// A call that reads it after all ends the process, and so does a worker that nobody holds: the hold has no limit of its own, and the test waits for the hold and not for the answer whose end it is. Over TLS on io_uring that
+    /// answer lies sealed with the worker until the worker goes on: until 2026-12-31 the test waited for it, for the ten seconds that a hold lasted then, and locked the content before a worker that had gone on. Mostly it had
+    /// it readable again before that one read it; where it had not, the whole suite ended (CI run 52966548938).
+    /// </remarks>
     [Theory]
     [MemberData(nameof(Versions))]
     public async Task ReadsNothingWhileItLends(LentOver over)
@@ -32,7 +36,7 @@ public sealed partial class LoanTests
         using var holds = new Lent(Least, 2, () =>
         {
             held.Set();
-            _ = SpinWait.SpinUntil(() => go.IsSet, 10_000);
+            go.Wait();
         });
         using (var server = new LoanServer(over, LentBy.Ring, x =>
         {
@@ -46,23 +50,31 @@ public sealed partial class LoanTests
             }
         }))
         {
-            Task<LoanAnswer> asked = OwnThread.Run(() =>
+            Task<LoanAnswer> Ask(string target, Lent content) => OwnThread.Run(() =>
             {
                 using LoanClient client = server.Connect();
-                LoanAnswer answer = client.Get("/0").GetAwaiter().GetResult();
-                client.AwaitOver(lent);
+                LoanAnswer answer = client.Get(target).GetAwaiter().GetResult();
+                client.AwaitOver(content);
                 return answer;
             });
-            Exchange x = kept.Take(TestContext.Current.CancellationToken);
-            using LoanClient another = server.Connect();
-            holds.AssertCame((await another.Get("/1")).Body, "the one whose end holds the worker");
-            another.AwaitOver(holds);
-            Assert.True(held.Wait(10_000, TestContext.Current.CancellationToken));
-            lent.Protect(readable: false);
-            int said = lent.Answer(x.Pointer);
-            lent.Protect(readable: true);
-            go.Set();
+            Task<LoanAnswer> asked = Ask("/0", lent), another;
+            int said;
+            try
+            {
+                Exchange x = kept.TakeSoon("the request that is answered while the worker is held");
+                another = Ask("/1", holds);
+                Assert.True(held.Wait(20_000, TestContext.Current.CancellationToken), "nothing held the worker");
+                lent.Protect(readable: false);
+                said = lent.Answer(x.Pointer);
+                lent.Protect(readable: true);
+            }
+            finally
+            {
+                go.Set();                                                   // (whatever failed: the server's end waits for its worker)
+            }
+
             Assert.Equal(0, said);
+            holds.AssertCame((await another).Body, "the one whose end held the worker");
             lent.AssertCame((await asked).Body, "that nobody could read when it was lent");
         }
 
@@ -209,7 +221,7 @@ public sealed partial class LoanTests
                     client.AwaitControlTaken();
                     ulong stream = client.Send(H3Client.Request("GET", "/"));
                     client.Quic.Pump(() => came.Count > 0, 10_000, "the request");
-                    x = promised = came.Take(TestContext.Current.CancellationToken);
+                    x = promised = came.TakeSoon("the request");
                     if (pushes)
                     {
                         promised = x.Push("GET", "/pushed")!;
@@ -423,7 +435,7 @@ public sealed partial class LoanTests
 
                 Read(() => came.Sum(one => one.Length) > 1 << 20);
                 Pause.AtLeast(100);                                         // (both are under way, and the socket is full by now)
-                Exchange third = late.Take(TestContext.Current.CancellationToken), fourth = late.Take(TestContext.Current.CancellationToken);
+                Exchange third = late.TakeSoon("the third request"), fourth = late.TakeSoon("the fourth request");
                 Assert.Equal(0, fourth.Respond(200, copied));
                 Pause.AtLeast(50);
                 client.SendFrame(H2Connection.Data, 0, 0, new byte[5]);     // DATA belongs to a stream (RFC 9113 6.1)
@@ -975,7 +987,7 @@ public sealed partial class LoanTests
             async Task<byte[]> Ask(int thread, Action<Exchange> answer)
             {
                 Task<LoanAnswer> asked = client.Get("/");
-                Exchange x = came.Take(TestContext.Current.CancellationToken);
+                Exchange x = came.TakeSoon("the request");
                 work[thread].Add(() => answer(x), TestContext.Current.CancellationToken);
                 return (await asked).Body;
             }

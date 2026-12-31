@@ -9,6 +9,9 @@
 #        HTTPASM_TEST_PARTS="heap native" tests/run-linux.sh ...       (default "suites heap native faults", everything below:
 #                                                                        step 1, the Heap=checked tests, step 2, step 3. CI has
 #                                                                        them on machines of their own; an unknown part fails)
+#        HTTPASM_TEST_LIMIT=3000 tests/run-linux.sh ...                (the seconds that one process of the suite may take, 1200
+#                                                                        by itself, three times what the longest one takes on CI:
+#                                                                        tests/hung.sh ends it then, and says where it stood)
 #        HTTPASM_COVERAGE_DIR=<dir> tests/run-linux.sh Coverage         (tests/coverage/run.sh does this:
 #                                                                        every process writes its marks there)
 #
@@ -82,6 +85,7 @@ for part in $parts; do
   case "$part" in suites|heap|native|faults) ;; *) echo "run-linux.sh: HTTPASM_TEST_PARTS knows suites, heap, native and faults, not \"$part\"" >&2; exit 2;; esac
 done
 [ -n "${parts// /}" ] || { echo "run-linux.sh: HTTPASM_TEST_PARTS names no part" >&2; exit 2; }
+limit="${HTTPASM_TEST_LIMIT:-1200}"
 # asked PART: whether PART is one of them.
 asked() { case " $parts " in *" $1 "*) return 0;; *) return 1;; esac; }
 sde_archive=sde-external-10.13.1-2026-07-28-lin.tar.xz
@@ -157,6 +161,8 @@ if [ "$runner" = docker ]; then side_by_side="$(docker run --rm mcr.microsoft.co
 # server asks for io_uring: HTTPASM_TEST_IO=uring). WSL's and a Linux host's kernels allow
 # io_uring, so a server asking for it and silently falling back to epoll fails either run there
 # (HTTPASM_REQUIRE_URING=1); Docker's seccomp refuses it, so there they fall back by design.
+# A test that takes longer than two minutes is named, and again every two minutes; a process that is not
+# over within the limit is ended by tests/hung.sh, its threads' places in the log.
 suite_process() {
   local io="$1" cpu="$2" require_uring=0 test_io=""
   shift 2
@@ -166,7 +172,7 @@ suite_process() {
     native|wsl)
       local dotnet=dotnet
       if [ "$runner" = wsl ]; then dotnet='$HOME/.dotnet/dotnet'; fi
-      on_linux "$linux_env cd '$(lpath "$out")' && HTTPASM_CPU=$cpu HTTPASM_REQUIRE_LINUX=1 HTTPASM_H2SPEC='$(lpath "$tools")/h2spec' HTTPASM_REQUIRE_H2SPEC=1 HTTPASM_H3SPEC='$(lpath "$tools")/h3spec' HTTPASM_REQUIRE_H3SPEC=1 HTTPASM_VECTORS='$(lpath "$tools")' HTTPASM_REQUIRE_VECTORS=1 HTTPASM_REQUIRE_URING=$require_uring HTTPASM_TEST_IO=$test_io $echpeer_env DOTNET_NOLOGO=1 $dotnet HttpAsm.Tests.dll $*"
+      on_linux "$linux_env cd '$(lpath "$out")' && HTTPASM_CPU=$cpu HTTPASM_REQUIRE_LINUX=1 HTTPASM_H2SPEC='$(lpath "$tools")/h2spec' HTTPASM_REQUIRE_H2SPEC=1 HTTPASM_H3SPEC='$(lpath "$tools")/h3spec' HTTPASM_REQUIRE_H3SPEC=1 HTTPASM_VECTORS='$(lpath "$tools")' HTTPASM_REQUIRE_VECTORS=1 HTTPASM_REQUIRE_URING=$require_uring HTTPASM_TEST_IO=$test_io $echpeer_env DOTNET_NOLOGO=1 bash '$(lpath "$here/tests/hung.sh")' $limit $dotnet HttpAsm.Tests.dll $* -longRunning 120"
       ;;
     docker)
       # Docker Desktop on Windows needs a Windows path; Git Bash's /k/... form means nothing to it.
@@ -181,7 +187,7 @@ suite_process() {
         -e HTTPASM_VECTORS=/tools -e HTTPASM_REQUIRE_VECTORS=1 \
         -e HTTPASM_REQUIRE_URING="$require_uring" -e HTTPASM_TEST_IO="$test_io" \
         mcr.microsoft.com/dotnet/aspnet:10.0 \
-        dotnet HttpAsm.Tests.dll "$@"
+        dotnet HttpAsm.Tests.dll "$@" -longRunning 120
       ;;
   esac
 }
@@ -253,7 +259,7 @@ run_heap() {
   echo "run-linux.sh: the Heap=checked tests at $first under glibc's checked allocator, servers on $io" >&2
   on_linux "$linux_env m=''; for f in /lib/x86_64-linux-gnu/libc_malloc_debug.so.0 /usr/lib/x86_64-linux-gnu/libc_malloc_debug.so.0 /usr/lib64/libc_malloc_debug.so.0; do [ -f \$f ] && m=\$f && break; done; \
     if [ -z \"\$m\" ]; then echo 'run-linux.sh: no libc_malloc_debug.so.0 (glibc 2.34 or later) on the Linux side' >&2; exit 1; fi; \
-    cd '$(lpath "$out")' && HTTPASM_LEAKS_OVER=\$m MALLOC_CHECK_=3 MALLOC_PERTURB_=165 HTTPASM_CPU=$first HTTPASM_REQUIRE_LINUX=1 HTTPASM_REQUIRE_URING=1 HTTPASM_TEST_IO=$test_io DOTNET_NOLOGO=1 bash '$(lpath "$here/tests/native/leaks.sh")' $dotnet HttpAsm.Tests.dll -trait Heap=checked"
+    cd '$(lpath "$out")' && HTTPASM_LEAKS_OVER=\$m MALLOC_CHECK_=3 MALLOC_PERTURB_=165 HTTPASM_CPU=$first HTTPASM_REQUIRE_LINUX=1 HTTPASM_REQUIRE_URING=1 HTTPASM_TEST_IO=$test_io DOTNET_NOLOGO=1 bash '$(lpath "$here/tests/hung.sh")' $limit bash '$(lpath "$here/tests/native/leaks.sh")' $dotnet HttpAsm.Tests.dll -trait Heap=checked -longRunning 120"
 }
 
 # run_native: the native programs but tests/native/faults (run_faults). tests/native/fallback (a seccomp filter refuses io_uring;
@@ -363,6 +369,28 @@ run_faults() {
 # Every tier on both backends, then the native programs, as far as asked for; the exit status is the first failure's.
 status=0
 note() { local code=$?; [ "$status" -ne 0 ] || status=$code; }
+if [ -n "${HTTPASM_HUNT:-}" ]; then
+  log=/tmp/cores/round.log
+  for ((round = 1; round <= HTTPASM_HUNT; round++)); do
+    code=0
+    run_suite "${HTTPASM_HUNT_IO:-uring}" "$cpus" > "$log" 2>&1 || code=$?
+    [ -z "${HTTPASM_COVERAGE_DIR:-}" ] || find "$HTTPASM_COVERAGE_DIR" -type f -delete
+    echo "$(date +%T) round $round: status $code; $(grep -a "Total:" "$log" | sed -e 's/\x1b\[[0-9;]*m//g' | sed 's/ *HttpAsm.Tests *//' | tr '\n' ' ')"
+    if [ "$code" -ne 0 ]; then
+      sed -i -e 's/\x1b\[[0-9;]*m//g' "$log"
+      grep -a -n "\[FAIL\]" -A 60 "$log" | head -400 || true
+      grep -a -n "hung\.sh: \|Long Running Test\|fault\|Aborted\|corrupt\|free()" "$log" | head -600 || true
+      for core in /tmp/cores/core.*; do
+        [ -f "$core" ] || continue
+        echo "== $core"
+        gdb -batch -nx -ex "set pagination off" -ex "info threads" -ex "bt 40" -ex "info registers" -ex "x/24i \$rip-48" -ex "thread apply all bt 24" "$(command -v dotnet)" "$core" 2> /dev/null | cut -c1-260 | head -1500
+        zstd -q --rm "$core" || true
+      done
+      exit "$code"
+    fi
+  done
+  exit 0
+fi
 for cpu in $cpus; do
   asked suites || break
   if [ "$cpu" = v4 ] && [ "$avx512" = 0 ]; then

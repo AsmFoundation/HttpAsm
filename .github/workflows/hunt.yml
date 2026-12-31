@@ -1,0 +1,101 @@
+# Temporary (2026-12-31): one part of the suite again and again on several machines, until a process of it crashes or hangs, and what it left
+# behind then. On a branch ci-hunt-* alone, which is deleted afterwards; never on main.
+name: Hunt
+
+on:
+  push:
+    branches: ['ci-hunt-*']
+
+permissions:
+  contents: read
+
+env:
+  HTTPASM_REQUIRE_LINUX: "1"
+  DOTNET_NOLOGO: "1"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+
+jobs:
+  hunt:
+    name: "${{ matrix.machine }}: ${{ matrix.what }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { machine: 1, what: "mended, v2, uring", config: Coverage, cpu: v2, io: uring, ref: "" }
+          - { machine: 2, what: "mended, v2, uring", config: Coverage, cpu: v2, io: uring, ref: "" }
+          - { machine: 3, what: "mended, v2, uring", config: Coverage, cpu: v2, io: uring, ref: "" }
+          - { machine: 4, what: "mended, v2, uring", config: Coverage, cpu: v2, io: uring, ref: "" }
+          - { machine: 5, what: "mended, v2, uring", config: Coverage, cpu: v2, io: uring, ref: "" }
+          - { machine: 6, what: "mended, v2, uring", config: Coverage, cpu: v2, io: uring, ref: "" }
+          - { machine: 7, what: "mended, v3, uring", config: Coverage, cpu: v3, io: uring, ref: "" }
+          - { machine: 8, what: "mended, v3, uring", config: Coverage, cpu: v3, io: uring, ref: "" }
+          - { machine: 9, what: "mended, v2, epoll", config: Coverage, cpu: v2, io: epoll, ref: "" }
+          - { machine: 10, what: "mended, v2, epoll", config: Coverage, cpu: v2, io: epoll, ref: "" }
+          - { machine: 11, what: "mended, v2, uring, Release", config: Release, cpu: v2, io: uring, ref: "" }
+          - { machine: 12, what: "mended, v2, uring, Release", config: Release, cpu: v2, io: uring, ref: "" }
+    steps:
+      - name: Check out HttpAsm
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: The other commit's sources, where one is asked for
+        if: matrix.ref != ''
+        run: |
+          rm -rf src tests/HttpAsm.Tests
+          git checkout ${{ matrix.ref }} -- src tests/HttpAsm.Tests tests/coverage tests/native
+          git status --short | wc -l
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build (core, libhttpasm.so, tests)
+        run: dotnet build HttpAsm.slnx -c Release
+
+      - name: The external test tools and the references
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            tests/.tools
+            !tests/.tools/sde
+          key: tools-${{ hashFiles('tests/tools.sh') }}
+
+      - name: OpenSSL 3.5.9
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/httpasm/openssl-3.5.9
+          key: openssl-3.5.9-${{ hashFiles('tests/tools.sh', 'tests/interop/openssl/build.sh') }}
+
+      - name: gdb, and cores
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q gdb
+          mkdir -p /tmp/cores
+          sudo sysctl -w kernel.core_pattern=/tmp/cores/core.%e.%p.%s
+          uname -r; grep -m1 'model name' /proc/cpuinfo; nproc; free -g | head -2; df -h /tmp | tail -1
+
+      - name: Hunt
+        env:
+          HTTPASM_RUNNER: native
+          HTTPASM_TEST_PARTS: suites
+          HTTPASM_TEST_CPUS: ${{ matrix.cpu }}
+          HTTPASM_HUNT: 14
+          HTTPASM_HUNT_IO: ${{ matrix.io }}
+          HTTPASM_TEST_LIMIT: 900
+        run: |
+          ulimit -c unlimited
+          if [ "${{ matrix.config }}" = Coverage ]; then bash tests/coverage/run.sh runs; else bash tests/run-linux.sh Release; fi
+
+      - name: What the crash left
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hunt-${{ matrix.machine }}
+          path: |
+            /tmp/cores
+            tests/HttpAsm.Tests/bin/${{ matrix.config }}/net10.0/runtimes/linux-x64/native/libhttpasm.so
+          compression-level: 6

@@ -747,7 +747,7 @@ public sealed partial class H3ServerTests
         client.Write(pending, client.Headers(pending, H3Client.Request("POST", "/pending")));
         client.Quic.Flush();
         client.Quic.Run(50);                                        // its head read, its body still to come
-        Exchange x = later.Take(ct);
+        Exchange x = later.TakeSoon("the deferred request");
         answered.Enqueue(x.Respond(200, "late"));
         client.Quic.Run(100);
         Assert.Equal(0, client.Answer(owed).Code);
@@ -767,7 +767,7 @@ public sealed partial class H3ServerTests
         client.Quic.Pump(() => later.Count > 0, what: "the second deferral");
         Assert.Equal(0, client.Quic.Connection.StopStream(unwanted, H3Codes.RequestCancelled));
         client.Quic.Run(100);
-        Exchange stillOwed = later.Take(ct);
+        Exchange stillOwed = later.TakeSoon("the second deferred request");
         await StopPromptly(server, client, ct, () => Assert.Equal(0, stillOwed.Respond(200, "after the close")));
     }
 
