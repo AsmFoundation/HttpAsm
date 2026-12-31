@@ -299,6 +299,10 @@ public sealed class AspNetCoreEndpointsTests
         {
             return null;                // (the second: this machine has no such address, ::1 that is)
         }
+        catch (SocketException e) when (e.SocketErrorCode == SocketError.ConnectionReset)
+        {
+            return "closing";           // (the kernel had answered for a listener that closed before this side's connect() came back: CI, 2026-12-31)
+        }
         using (client)
             try
             {
