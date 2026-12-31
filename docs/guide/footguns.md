@@ -22,6 +22,9 @@
   epoll: check `httpasm_server_io`.
 - **The thread that started a server on io_uring can meet an `EINTR` without a signal** some tens of milliseconds after the
   server stopped, in an `epoll_wait` or a `recv` with a time limit of its own ([why](../architecture/engine/backends.md#falling-back)).
+- **In 0.1.0-prerelease1 a server on io_uring needs a kernel that has memory left.** Where it has none in the moment in which
+  a connection closes, one client's octets can go to another one ([why](../architecture/engine/backends.md#io_urings-safety-by-construction)).
+  The next version has nothing of it (not released yet). epoll, the default, never had.
 - **`httpasm_exchange_refuse` is only for a request nothing acted on:** HTTP/2's REFUSED_STREAM tells the client it may
   send it again. Once the program touched it, answer 503.
 - **A 2xx answer to CONNECT is refused:** the server carries no tunnels.
