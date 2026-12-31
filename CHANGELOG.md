@@ -10,6 +10,13 @@ is recorded in docs/DESIGN.md, its decision log first.
 
 ## [Unreleased]
 
+### Security: on io_uring, what the kernel had no memory for no longer goes out late, to whoever has the socket's number by then (2026-12-31)
+
+A server with `HTTPASM_SERVER_URING` hands its sends and receives over to the kernel together, once a turn. (epoll, the default, has nothing of this.) A kernel that has no memory for one of them takes fewer than it was given, or none, and the rest waited for the next turn. A connection that was closed in between, because its time was over say, had given its socket's number and its buffers back by then. So one client's octets could go to another
+client, or to any other socket of the program's that had the number, and what came for that one could be read away. It takes a kernel that is out of memory in the very moment in which a connection closes; a test that refuses such calls on purpose showed it every time. It is so in 0.1.0-prerelease1. What the kernel did not take is handed over again now before the worker does anything else.
+
+The .NET packages are not concerned: the ASP.NET Core server runs on epoll, and with `IoBackend = IoUring` the `HttpClient` handler sends and receives by calls of its own.
+
 ### Added: `httpasm_exchange_respond_borrowed`, for an answer that is sent from the program's own memory (2026-12-30)
 
 `httpasm_exchange_respond` copies the body before it returns, and every client that reads slowly keeps a copy of its own until it has read it: a hundred of them that fetch one file of 16 MiB had the server hold 1.6 GiB. With the new call the server sends the body from where it lies, and tells the program when it has it back:

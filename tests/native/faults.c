@@ -6949,7 +6949,7 @@ int main(int argc, char **argv)
     /* 4. The k-th call of each system call (sweep_entries). */
     /* Not swept, measured 2026-11-26: io_uring_enter, whose completions run as the caller's
      * task work, which the notification's wait holds back - even a counting run, failing
-     * nothing, hung; and the eventfd's write, which no kernel fails with EAGAIN below its
+     * nothing, hung (tests/native/cuts.c refuses it, in its seventh part); and the eventfd's write, which no kernel fails with EAGAIN below its
      * counter's 2^64 - 2 (a failing wake hung the stop, which waits for the woken worker). */
     /* The supervisor's count lives in memory the children share with this process. */
     notify_seen = mmap(NULL, sizeof *notify_seen, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);

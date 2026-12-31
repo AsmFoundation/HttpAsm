@@ -420,6 +420,9 @@ stays only if the difference is within noise.
      - SQEs are written only right before `io_uring_enter`, from each connection's state
        then, so none names a descriptor number reused since; a closed connection is freed
        only when its last operation has completed (`conn.uops`);
+     - and the kernel has all of them before the worker does anything else: what it did not
+       take, for want of memory, is handed over again at once (2026-12-31; section 7, "What a
+       turn writes into its ring is taken whole");
      - the ring's memory budget: Linux 6.14 to 7.2 charge every page of a ring to the
        user's RLIMIT_MEMLOCK (8 MiB by default on Ubuntu 24.04, shared by all of the user's
        processes), unless the kernel carries upstream commit b59cabf9b4ac (2026-10-06). That
@@ -10263,6 +10266,16 @@ wins"; built on the branch `wins`, beside M5's client):
   14 SETTINGS and 225 PINGs, whose answers are the 3,951 octets that a fifth record needs to fill the buffer to its last one, and from then on the flush leaves before it looks. Another request's answer, lent by another thread meanwhile and cancelled as well, leaves the mark on, and some quiet seconds later the state is folded. The guards would have held. Now the folding takes the mark off, in one place, and a test comes by (`IsFoldedBehindACancelledAnswer`).
   (Two versions of that test had passed without coming there, whatever their remarks said: the library without that line passed them too, and a trap in its place never went off.)
 - *What is left.* A large answer that is copied over HTTP/2 still keeps its connection from being read while its socket is full, and is cut into TLS records wherever they end. `httpasm_exchange_respond` from another thread still pays for a block of the allocator's from 4 KiB on: who can keep a body lends it. The ASP.NET Core server still gathers an answer whole before any of it leaves, which is the next phase's.
+
+**What a turn writes into its ring is taken whole** (2026-12-31; io_uring alone):
+- *What was wrong.* The backend's safety rests on one sentence: what a turn has written into the ring is over when `io_uring_enter` returns. That is so for what the kernel takes. Where it has no memory for a request it takes those before it, or none, says so by their number or with `EAGAIN`, and waits for nothing. The worker went on with completions and deadlines then, and what was left went with the next turn. But it names a socket by its number, a
+  buffer of the worker's and content that was lent, and a connection that ended in between had given all three away. So one client's answer went to whoever had the number by then, and what came for that one was read into a buffer of somebody else's. It takes a kernel that is out of memory in the very moment in which a connection ends, and nobody has met it that we know of. It was so since the first ring (M1), in 0.1.0-prerelease1 too, and answers that are lent
+  had just made a promise on top of it: that nothing reads the body once `done()` was called.
+- *How it was found:* `loan.asm` read once more with that one question, what the kernel may still do with a body that is the program's again. No test had asked: the sweep that fails each system call in turn (`tests/native/faults.c`) leaves this one out, for its counting run hangs on it.
+- *What is done now.* Behind the call the ring's head is held against its tail, four instructions a turn. What is left is handed over again before anything is handled, for as long as the kernel says `EAGAIN` (`ha_uring_submit`); the worker does nothing else meanwhile, and a stop waits with it. The other way would let it go on: take the entries back out of the ring, undo what each has left in its connection, and write them anew in the next turn. That is much more code, which only a kernel without a few hundred octets
+  to give would ever run. Any other refusal is taken for one for good. What it refuses never runs, so nothing is late, and the server of a program that forbids itself the call later can still be stopped.
+- *Proof.* `tests/native/cuts`, its seventh part, in the kernel's place: it refuses three calls in a row and holds the first until the connection's time is over, or has the kernel take one entry of several, and gives the number of a socket that the server closes to a stranger at once. Over the library as it was each of the four cases failed in each of five runs: 24 octets that somebody had written to the stranger were read, and an answer of 700 octets, with its head, and one of 50,000 that was lent
+  came out at the stranger's. Over this one nothing does, the client has its answers whole, also beside 32 busy loops; four mutants of the mend are all noticed.
 
 **The pass, its sixth part: what an app keeps of a request ends with it** (2026-12-28 and 29; the owner's pick of 2026-12-30, of three shown as pages):
 - *What was asked.* What a stray task could still do (the fifth part; "The first packages" has the figures): its request's context goes to the thread's next request, whosever that is, and what the task holds is that one's then. In the test for it the other client's answer was the task's five writes and nothing of its own.

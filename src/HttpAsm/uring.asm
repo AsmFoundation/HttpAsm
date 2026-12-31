@@ -45,6 +45,12 @@
 ;     between is skipped, so no SQE can name a descriptor number the kernel has since given to
 ;     a new connection. (Only the listener's and the eventfd's polls are queued directly: those
 ;     descriptors outlive every SQE that names them.)
+;   - And the kernel has every one of them before anything else happens on the worker. Where it has no
+;     memory for a request it takes fewer than it is given, or none, and waits for nothing: what is
+;     left is handed over again at once, as often as it takes (ha_uring_submit). (Until 2026-12-31 it
+;     was left to the next turn. A connection that closed in between had given its number away, its
+;     buffer and what had been lent to its answer, and the late SQE sent its octets to whoever had the number
+;     by then, or took that one's: tests/native/cuts.c, part 7.)
 ;   - A connection's operations are counted (conn.uops) until their completions are handled; a
 ;     closed connection is freed only at 0 (ha_conn_reap): the walk removes its armed poll, and
 ;     that poll's completion is its last reference. A multishot poll counts once, however many
@@ -385,8 +391,13 @@ ha_uring_sqe:
 .end:
 
 ; -----------------------------------------------------------------------------
-; ha_uring_submit: the SQEs written so far go to the kernel now, without waiting for anything
-; (begin_stop: the listener's poll must be gone before its descriptor closes).
+; ha_uring_submit: the SQEs written so far go to the kernel now, every one of them, without waiting for
+; anything: for a stop (begin_stop: the listener's poll must be gone before its descriptor closes), and
+; for what is left of a turn's submission that the kernel took in part (uring_enter).
+;   A kernel without memory for a request takes those before it and says so by their number, or EAGAIN where
+;   there are none. It is asked again at once, and this worker does nothing else for as long as that lasts:
+;   what these SQEs name must not change before they are taken. Any other refusal is one for good - a
+;   seccomp filter that the program put on this thread since, say -, and what it refuses never runs.
 ;   In: rdi = worker (with a ring). Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 global ha_uring_submit:function hidden (ha_uring_submit.end - ha_uring_submit)
@@ -394,7 +405,11 @@ align 16
 ha_uring_submit:
     push    rbx
     mov     rbx, rdi
-    call    uring_publish                   ; esi = the SQEs to submit (rsp aligned)
+.again:
+    mov     rdi, rbx
+    call    uring_publish                   ; esi = the SQEs that the kernel has not taken (rsp aligned)
+    test    esi, esi
+    jz      .out
     mov     edi, [rbx + worker.ring_fd]
     xor     edx, edx
     xor     r10d, r10d
@@ -402,6 +417,11 @@ ha_uring_submit:
     xor     r9d, r9d
     mov     eax, SYS_io_uring_enter
     syscall
+    test    eax, eax
+    jns     .again                          ; (the ring's head says what is left)
+    cmp     eax, -EAGAIN
+    je      .again
+.out:
     pop     rbx
     ret
 .end:
@@ -762,7 +782,8 @@ uring_conn_work:
 ; timeout passes, all in one io_uring_enter. The RECVs and SENDs just submitted complete in
 ; that same call (MSG_DONTWAIT), so their completions are there when it returns.
 ;   In: rdi = worker (with a ring), rsi = the timeout in ms, or -1 for none.
-;   Out: nothing; -ETIME, -EINTR and -EBUSY (completions waiting) all mean "handle what came".
+;   Out: nothing; -ETIME, -EINTR and -EBUSY (completions waiting) all mean "handle what came". What came is
+;   handled once the kernel has all that the walk wrote, and not before.
 ;   Clobbers every caller-saved register.
 ; ha_uring_enter_us: (M4 step 6b) the same with the timeout in microseconds - a worker with QUIC, whose timers (a
 ;   pacer's next send, an acknowledgment's delay) are often well under a millisecond away. The two differ only in the
@@ -832,10 +853,21 @@ uring_enter:
     mov     r9d, 24
     mov     eax, SYS_io_uring_enter
     syscall
+    ; Did the kernel take all of it? What is left names a socket by its number, a buffer of the worker's and content that a program lent, and the caller goes on with completions and deadlines, which close connections. So it
+    ; goes first (this file's header, "Safety"). What the call returned does not say it: a count, or whatever the wait came to.
+    mov     rax, [rbx + worker.sq_khead]
+    mov     ecx, [rbx + worker.sq_tail]
+    cmp     ecx, [rax]
+    jne     .left
+.taken:
     add     rsp, E_FRAME
     pop     r12
     pop     rbx
     ret
+.left:
+    mov     rdi, rbx
+    call    ha_uring_submit
+    jmp     .taken
 .end:
 
 ; -----------------------------------------------------------------------------

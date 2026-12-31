@@ -48,7 +48,8 @@
 #             octets, over HTTP/1.1 and HTTP/2: each goes whole or not at all, and the connection's next answers are their own
 #   cuts      tests/native/cuts.c: a socket that takes a part of what it is offered, cut wherever a message of lent content has a seam (seccomp's user notification takes the kernel's
 #             place): the client reads the very octets that it reads uncut, a stream that is reset in the middle of a frame ends with that frame, and no memory for a frame's rest ends the connection there;
-#             and a client that is always ready for more gets a mebibyte in a turn of the worker's, and no more
+#             and a client that is always ready for more gets a mebibyte in a turn of the worker's, and no more; and what a kernel without memory did not take of an io_uring goes before
+#             anything else happens, so that nothing is sent to a stranger who has a closed socket's number by then
 #   buffers   tests/native/buffers.c: a server's connection holds a buffer of its worker's only while something is in it, and none ever has another's octets: connections that idle, that stand in the
 #             middle of something while hundreds of others are served, that are cut anywhere and mixed, without memory, and answers of another thread that come at once; and over HTTP/3 the
 #             memory of a handshake, which a worker lends for a round trip or two and of which nothing may be left for the next connection

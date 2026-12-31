@@ -19,12 +19,17 @@
  *   6. A turn's share. The socket of a client that takes everything at once is never full, and a content that lies in the program's memory may be a large file: however much more the socket would take, the worker looks at
  *      its other connections behind each MiB of it, over HTTP/1.1, over HTTP/2 and over TLS. (The filter hands the worker's waits for events over as well, which the kernel then carries out itself: what is sent between
  *      two of them is a turn's.)
+ *   7. (io_uring alone) A kernel without memory for what the worker asks of its ring: it takes nothing of it and says EAGAIN, or takes one thing of several and says 1. What was written there names a socket by its number,
+ *      a buffer of the worker's and content that was lent, so all of it has to be taken before anything else happens on that worker. Here the first refusal lasts until the connection's time is over, and the number of a
+ *      socket that the server has closed goes to a stranger at once, as it goes to whichever thread opens one next. Nothing may come to the stranger, nothing that others wrote to it may be read, and the client has its answers
+ *      whole. At last the kernel refuses every call (EPERM), as behind a filter that a program puts on itself later: no answer leaves any more, but the connection ends with its time, the content is this program's again, and
+ *      the server stops when it is told to.
  *
  * Each content is a block of its own, written over when done() says that it is the program's again: an octet that the server reads after that arrives wrong. At the end done() must have come once for each.
  * And some cut must have fallen into the output, into a frame's head, into a content and between two pieces, or nothing was shown.
  *
- * On io_uring the library sends lent content over HTTP/2 in the clear by the same system call, and the rest by the ring, which no filter sees: so there the cases of that run alone, and where a cut lies is known from the
- * socket's own count of what it was given.
+ * On io_uring the library sends lent content over HTTP/2 in the clear by the same system call, and the rest by the ring, which no filter sees: so there the cases of that run alone (and the seventh part, whose filter sees the call
+ * that hands the ring over), and where a cut lies is known from the socket's own count of what it was given.
  *
  * Usage: cuts [both|epoll|uring [SEED]]
  *   both    the server on epoll, then on io_uring: what it does unless said
@@ -35,6 +40,7 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
@@ -75,6 +81,9 @@ enum {
     LONG = 3500000,             /* the octets of the content that takes several turns, */
     SHARE = 1 << 20,            /* what one has of it, */
     TURNS = 100,                /* and the most turns that are counted */
+    HASTE = 500,                /* ms: the time that the seventh part's server gives a connection which does nothing, */
+    HELD = 2 * HASTE,           /* how long the call is held that finds no memory first: that time is over then, */
+    REFUSED = 3,                /* and how many calls find none, one behind the other */
     WAIT = 10,                  /* s: a server that says nothing for so long hangs */
     ALARM = 600,                /* s: and a run that takes longer */
 };
@@ -117,7 +126,7 @@ void *malloc(size_t n)
     return __libc_malloc(n);
 }
 
-/* ---- The server's side. A request's target is /L or /C and a number: an answer of so many octets, lent or copied. */
+/* ---- The server's side. A request's target is /L or /C and a number: an answer of so many octets, lent or copied. Or /D and one: the seventh part gives that answer, on its own thread. */
 
 /* A content that is lent: on the worker's list while it is the program's. */
 typedef struct block {
@@ -147,11 +156,21 @@ static void done(void *context)
     atomic_fetch_add(&over, 1);
 }
 
+static void scarce_here(void);          /* (the seventh part's) */
+static _Atomic(httpasm_exchange *) later;       /* a request that waits for that part's answer */
+
 static void handler(void *context, httpasm_exchange *exchange)
 {
     (void)context;
     worker = 1;
+    scarce_here();
     const httpasm_request *request = httpasm_exchange_request(exchange);
+    if (request->target[1] == 'D') {
+        if (httpasm_exchange_defer(exchange) != 0)
+            broken("a request cannot be answered later");
+        atomic_store(&later, exchange);
+        return;
+    }
     size_t length = 0;
     for (uint32_t i = 2; i < request->target_length; i++)
         length = length * 10 + (size_t)(request->target[i] - '0');
@@ -202,7 +221,7 @@ typedef struct mark {
 static mark marks[MARKS];               /* in the order of their places */
 static int mark_count;
 static _Atomic uint64_t planned;        /* the connection that they are for: a number of its own above the client's port, or 0 */
-static uint16_t port, port_tls;         /* the servers': in the clear, and over TLS */
+static uint16_t port, port_tls, port_hasty;     /* the servers': in the clear, over TLS, and the seventh part's */
 static int client_fd;                   /* and its socket */
 
 static int notify = -1;                 /* the filter's listener */
@@ -217,6 +236,19 @@ static size_t at_once;
 static size_t turn[TURNS];              /* by turns, the last one still under way */
 static int turn_count;                  /* how many are over */
 static __u32 turning;                   /* the worker whose turns they are (there may be another server's) */
+
+/* The seventh part's: the kernel has no memory for what a worker asks of its ring. */
+static _Atomic int scarce_case;         /* 0: nothing of this; 1: the next request's worker and socket are noted; 2: and that one's answer finds no memory */
+static _Atomic __u32 scarce_worker;     /* the worker, */
+static _Atomic int scarce_socket = -1;  /* its end of the connection at hand, by its number, until that was closed and the stranger has it, */
+static _Atomic int scarce_left;         /* how many more of its calls that bring something are refused, */
+static _Atomic int scarce_times;        /* of so many, */
+static _Atomic int scarce_error;        /* with this errno; */
+static _Atomic int scarce_part;         /* 1: but the second of them takes one thing of several. */
+static _Atomic long scarce_calls;       /* How many calls it made, */
+static _Atomic long scarce_refused;     /* how many of them were not carried out whole, */
+static _Atomic long scarce_parted;      /* and how many of these in part */
+static int stranger[2];                 /* a socket of somebody else's, and the end that sees what comes to it */
 
 /* given: how many octets a socket was given since it was connected, whoever gave them. */
 static size_t given(int fd)
@@ -295,11 +327,65 @@ static void wants_no_more(int fd, int stream)
  *   plan    what was planned when the send came */
 static int at_hand(int fd, uint64_t plan)
 {
-    struct sockaddr_in end;
+    struct sockaddr_in end = { 0 };     /* (a local socket's end has no port, and the kernel leaves its place as it is) */
     socklen_t length = sizeof end;
     if (plan != 0)
         return getpeername(fd, (struct sockaddr *)&end, &length) == 0 && ntohs(end.sin_port) == (uint16_t)plan;
     return getsockname(fd, (struct sockaddr *)&end, &length) == 0 && ntohs(end.sin_port) == port_tls;
+}
+
+/* scarce_here: on a worker, in its handler: a request of the seventh part's connection. Who this worker is and which socket it has are noted, and a case that is about the answer begins. */
+static void scarce_here(void)
+{
+    int how = atomic_load(&scarce_case);
+    if (how == 0)
+        return;
+    uint64_t plan = atomic_load(&planned);
+    for (int fd = 3; fd < 1024; fd++)
+        if (at_hand(fd, plan))
+            atomic_store(&scarce_socket, fd);
+    atomic_store(&scarce_worker, (__u32)syscall(SYS_gettid));
+    if (how == 2) {
+        atomic_store(&scarce_case, 1);
+        atomic_store(&scarce_left, atomic_load(&scarce_times));
+    }
+}
+
+/* The waits' numbers, which older headers may not have. */
+enum { EPOLL_PWAIT2 = 441, IO_URING_ENTER = 426 };
+
+/* scarce: a call of a worker's, which it is held in: is it one that hands over what the kernel has no memory for? And where that worker has closed its socket, its number is the stranger's from here on.
+ *   error  out: the errno that the worker is told,
+ *   value  out: or how much of what it brought was taken
+ * Returns 1 when the worker is to be told that; 0: the kernel carries the call out. */
+static int scarce(const struct seccomp_notif *request, int *error, long *value)
+{
+    if (request->data.nr != IO_URING_ENTER || request->pid != atomic_load(&scarce_worker))
+        return 0;
+    atomic_fetch_add(&scarce_calls, 1);
+    const __u64 *a = request->data.args;        /* the ring, and how much there is in it */
+    if (a[1] > 0 && atomic_load(&scarce_left) > 0) {
+        int left = atomic_fetch_sub(&scarce_left, 1);
+        if (left == REFUSED)
+            usleep(HELD * 1000);        /* (the first of several) */
+        atomic_fetch_add(&scarce_refused, 1);
+        if (left == REFUSED - 1 && a[1] > 1 && atomic_load(&scarce_part)) {
+            /* There is memory for one: this thread, whom no filter sees, hands that one over in the worker's place. */
+            *value = syscall(IO_URING_ENTER, (int)a[0], 1, 0, 0, NULL, 0);
+            if (*value != 1)
+                unready("the kernel does not take one thing of several");
+            atomic_fetch_add(&scarce_parted, 1);
+        } else
+            *error = atomic_load(&scarce_error);
+        return 1;
+    }
+    int number = atomic_load(&scarce_socket);
+    if (number >= 0 && fcntl(number, F_GETFD) < 0) {
+        if (dup2(stranger[0], number) != number)
+            unready("no descriptor for the stranger");
+        atomic_store(&scarce_socket, -1);
+    }
+    return 0;
 }
 
 /* carry_out: one send of the worker's, as the case has it.
@@ -403,7 +489,13 @@ static void *supervisor(void *installed)
             if (request->pid == turning && turn[turn_count] > 0 && turn_count < TURNS - 1)
                 turn_count++;
             pthread_mutex_unlock(&counting);
-            response->flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+            int refusal = 0;
+            long taken = 0;
+            if (scarce(request, &refusal, &taken)) {
+                response->error = -refusal;
+                response->val = taken;
+            } else
+                response->flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
             ioctl(notify, SECCOMP_IOCTL_NOTIF_SEND, response);
             continue;
         }
@@ -421,9 +513,6 @@ static void *supervisor(void *installed)
     }
     return NULL;
 }
-
-/* The waits' numbers, which older headers may not have. */
-enum { EPOLL_PWAIT2 = 441, IO_URING_ENTER = 426 };
 
 /* install_filter: on this thread and those that it makes from now on: a server's worker is one. */
 static void install_filter(void)
@@ -542,10 +631,10 @@ static void opened(scene *s, uint32_t window, uint32_t connection, size_t conten
         number(s, 8, 0, connection - 65535);
 }
 
-/* connected: a connection, with a case: its cuts begin with the first octet that the server sends on it, which is not before the client's first. */
-static void connected(void)
+/* connected_to: a connection to a server's port, with a case: its cuts begin with the first octet that the server sends on it, which is not before the client's first. */
+static void connected_to(uint16_t server)
 {
-    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) }, own;
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(server), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) }, own;
     struct timeval patience = { WAIT, 0 };
     struct linger none = { 1, 0 };      /* a close is a reset: thousands of connections leave no port behind that waits a minute to be used again */
     socklen_t length = sizeof own;
@@ -560,6 +649,12 @@ static void connected(void)
     ended = 0;
     atomic_store(&sends, 0);
     atomic_store(&planned, ++number_of << 16 | ntohs(own.sin_port));
+}
+
+/* connected: one to the server in the clear. */
+static void connected(void)
+{
+    connected_to(port);
 }
 
 /* closed: the connection's end, by a reset. */
@@ -1152,6 +1247,141 @@ static void turns_tls(void)
     back("behind its last turn");
 }
 
+/* ---- The seventh part. */
+
+/* Which call finds no memory. */
+typedef enum { RECEIVES, ANSWERS, ANSWERS_LATER } which;
+
+/* rests: waits until the seventh part's worker waits: it has made no call for a while. */
+static void rests(void)
+{
+    long calls;
+    do {
+        calls = atomic_load(&scarce_calls);
+        usleep(20000);
+    } while (atomic_load(&scarce_calls) != calls);
+}
+
+/* scarcity: a connection's second request, and the kernel has no memory for the call that would receive it, or for the one that sends its answer. It says so REFUSED times, the first time when the connection's time is over.
+ *   name    what is refused, for a report
+ *   target  what the request asks for
+ *   call    RECEIVES: the one that would receive it. ANSWERS: the one that sends the handler's answer. ANSWERS_LATER: the one that sends this thread's answer; it brings more than one thing, and the second time one of them is
+ *           taken */
+static void scarcity(const char *name, const char *target, which call)
+{
+    static const char word[] = "a word to somebody else";
+    static scene s;
+    static uint8_t body[1000];
+    const size_t length = (size_t)strtol(target + 2, NULL, 10);
+    snprintf(running, sizeof running, "the kernel has no memory for %s", name);
+    memset(&s, 0, sizeof s);
+    step(&s, 7);
+    ask(&s, 0, "/C7");
+    step(&s, 7 + length);
+    ask(&s, 0, target);
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, stranger) != 0 || send(stranger[1], word, sizeof word, 0) != sizeof word)
+        unready("no stranger");
+    mark_count = 0;
+    atomic_store(&scarce_times, REFUSED);
+    atomic_store(&scarce_error, EAGAIN);
+    atomic_store(&scarce_part, call == ANSWERS_LATER);
+    const long refused = atomic_load(&scarce_refused), parted = atomic_load(&scarce_parted);
+    int number = -1;
+    for (int tries = 1;; tries++) {
+        atomic_store(&scarce_case, 1);
+        connected_to(port_hasty);
+        said(&s, 0);
+        while (content_came(&s) < 7)
+            if (!more(0))
+                broken("the first request has no answer");
+        number = atomic_load(&scarce_socket);
+        if (call == ANSWERS)
+            atomic_store(&scarce_case, 2);
+        else if (call == RECEIVES) {
+            rests();                    /* what it asks for next is to receive the request */
+            atomic_store(&scarce_left, REFUSED);
+        }
+        (void)!send(client_fd, s.step[1].octets, s.step[1].length, MSG_NOSIGNAL);
+        if (call == ANSWERS_LATER) {
+            httpasm_exchange *exchange = NULL;
+            for (int i = 0; i < 2000 && (exchange = atomic_exchange(&later, NULL)) == NULL; i++)
+                usleep(1000);
+            if (exchange != NULL) {
+                rests();
+                for (size_t i = 0; i < length; i++)
+                    body[i] = octet_of(length, i);
+                atomic_store(&scarce_left, REFUSED);
+                if (httpasm_exchange_respond(exchange, 200, NULL, 0, body, length) != 0)
+                    broken("this thread's answer was refused");
+            }
+        }
+        while (more(0)) { }             /* (the server closes once the connection's time is over, whatever became of the request) */
+        for (int i = 0; atomic_load(&scarce_socket) >= 0; i++) {
+            if (i == 5000)
+                broken("the server's end is open 5 s after the client saw it close");
+            usleep(1000);
+        }
+        if (atomic_load(&scarce_refused) > refused)
+            break;
+        /* Nothing was refused: on a busy machine the connection's time was over before the server had read the client's second word. Again. */
+        if (tries == 10)
+            broken("the case does not come about");
+        atomic_store(&scarce_left, 0);
+        closed();
+        close(number);                  /* (the stranger's, by that number) */
+    }
+    const size_t content = content_came(&s);
+    int whole = content == 7 + length;
+    for (size_t i = 0; whole && i < length; i++)
+        whole = in[have - length + i] == octet_of(length, i);
+    closed();
+    /* Another connection's answer: by then the kernel has whatever the worker had left in its ring. */
+    atomic_store(&scarce_case, 0);
+    connected_to(port_hasty);
+    said(&s, 0);
+    while (content_came(&s) < 7)
+        if (!more(0))
+            broken("the next connection has no answer");
+    closed();
+    char other[4096];
+    ssize_t came = recv(stranger[1], other, sizeof other, MSG_DONTWAIT);
+    if (came > 0)
+        broken("%s%zd octets went to a stranger, who has the number of the socket that was closed", came == sizeof other ? "at least " : "", came);
+    int unread = 0;
+    if (ioctl(stranger[0], FIONREAD, &unread) != 0 || unread != sizeof word)
+        broken("%d octets that somebody wrote to a stranger are gone: the server read them", (int)sizeof word - unread);
+    if (!whole)
+        broken("the client has %zu octets of content, not %zu, or others", content, 7 + length);
+    if (call == ANSWERS_LATER && atomic_load(&scarce_parted) == parted)
+        broken("nothing was taken in part: nothing was shown");
+    close(number);
+    close(stranger[0]);
+    close(stranger[1]);
+    back("when its connection is gone");
+}
+
+/* forbidden: the kernel refuses every call of that worker's from a lent answer on, for as long as it lives. (Its server is stopped next: serving.) */
+static void forbidden(void)
+{
+    static scene s;
+    snprintf(running, sizeof running, "the kernel refuses every call");
+    memset(&s, 0, sizeof s);
+    step(&s, 50000);
+    ask(&s, 0, "/L50000");
+    mark_count = 0;
+    atomic_store(&scarce_times, INT_MAX);
+    atomic_store(&scarce_error, EPERM);
+    atomic_store(&scarce_part, 0);
+    atomic_store(&scarce_case, 2);
+    connected_to(port_hasty);
+    said(&s, 0);
+    while (more(0)) { }
+    if (have != 0)
+        broken("%zu octets came all the same", have);
+    closed();
+    back("behind an answer that cannot leave");
+}
+
 /* ---- The server's life: its thread has the filter, which its worker inherits. */
 
 typedef struct life {
@@ -1171,8 +1401,16 @@ static void *serving(void *context)
         unready("the servers");
     port = httpasm_server_port(server);
     port_tls = httpasm_server_port(secure);
+    options.tls = NULL;
+    options.idle_timeout_ms = HASTE;
+    httpasm_server *hasty = httpasm_server_create(&options, &error);
+    if (hasty == NULL || httpasm_server_start(hasty) != 0)
+        unready("the third server");
+    port_hasty = httpasm_server_port(hasty);
     sem_post(&l->started);
     while (sem_wait(&l->over) != 0) { }
+    httpasm_server_stop(hasty);
+    httpasm_server_destroy(hasty);
     httpasm_server_stop(secure);
     httpasm_server_destroy(secure);
     httpasm_server_stop(server);
@@ -1200,7 +1438,7 @@ static void *filtered(void *context)
 static void backend(life *l)
 {
     scene *all[] = { &three, &many, &windows, &pipeline };
-    long connections = 0, started = atomic_load(&lent);
+    long connections = 0, started = atomic_load(&lent), scarce_most = 0;
     while (sem_wait(&l->started) != 0) { }
     for (int i = 0; i < 4 - l->uring; i++) {            /* (over HTTP/1.1 the ring sends them) */
         all[i]->piece_count = 0;
@@ -1216,6 +1454,13 @@ static void backend(life *l)
     if (!l->uring) {                                    /* (the rest the ring sends) */
         turns(&longer, 300000, 300000);
         turns_tls();
+    } else {
+        scarcity("the receipt of a request", "/C700", RECEIVES);
+        scarcity("a copied answer", "/C700", ANSWERS);
+        scarcity("a lent answer", "/L50000", ANSWERS);
+        scarcity("another thread's answer, and then for a part", "/D700", ANSWERS_LATER);
+        scarce_most = atomic_load(&scarce_refused);
+        forbidden();
     }
     snprintf(running, sizeof running, "the end");
     sem_post(&l->over);
@@ -1224,6 +1469,8 @@ static void backend(life *l)
     for (int i = 0; i < 4; i++)
         printf("%s %s %ld", i == 0 ? "" : ",", fell_names[i], atomic_load(&fell[i]));
     printf("; %ld full sockets, %ld signals: the octets were the same everywhere, and no turn sent more than its share\n", atomic_load(&refusals), atomic_load(&signals));
+    if (l->uring)
+        printf("cuts: io_uring: %ld calls that the kernel did not carry out, or in part: what they brought went before anything else, and nothing to a stranger; and a server that may make none any more stopped\n", scarce_most);
     for (int i = 0; i < 4; i++)
         if (atomic_exchange(&fell[i], 0) == 0)
             broken("no cut fell %s: nothing was shown", fell_names[i]);

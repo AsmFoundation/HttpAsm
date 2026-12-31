@@ -1717,7 +1717,7 @@ extern ha_uring_pending     ; (rdi = conn): onto the pending list (work for the 
 extern ha_uring_enter       ; (rdi = worker, rsi = timeout ms or -1): submit, then wait for a CQE
 extern ha_uring_enter_us    ; (rdi = worker, rsi = timeout us or -1): the same, to the microsecond (6b: QUIC's timers)
 extern ha_uring_conn        ; (rdi = conn, esi = UT_*, edx = res): one completion of a connection
-extern ha_uring_submit      ; (rdi = worker): the SQEs written go to the kernel now, no wait
+extern ha_uring_submit      ; (rdi = worker): the SQEs written go to the kernel now, all of them, no wait
 extern ha_uring_poll        ; (rdi = worker, esi = fd, edx = tag): POLL_ADD for the listener or eventfd
 extern ha_uring_unpoll      ; (rdi = worker, esi = tag): removes the poll armed under the tag
 extern ha_uring_cqe         ; (rdi = worker) -> rax = user_data (0: none left), edx = res

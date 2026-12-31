@@ -63,6 +63,11 @@ should the program.
 - **A connection's submissions are written only right before `io_uring_enter`,** from its state at that
   moment. A connection closed in between is skipped, so no submission can name a descriptor number the
   kernel has since given to a new connection.
+- **The kernel has all of them before the worker does anything else.** Each names a descriptor's number, a
+  buffer and maybe a body that was lent, and all three are somebody else's once the connection is closed.
+  Where the kernel has no memory for a request it takes fewer than it was given, or none, and what is left
+  is handed over again at once. (0.1.0-prerelease1 left it to the next turn, so that one client's octets
+  could go to another: a test that refuses such calls on purpose showed it every time.)
 - **A connection's operations are counted until their completions are handled,** and a closed connection
   is freed only at zero: its armed poll's completion is its last reference.
 - **A poll is removed with an asynchronous cancel, sent again when the kernel answers `-EALREADY`.** An
