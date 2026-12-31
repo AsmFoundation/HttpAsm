@@ -45,8 +45,9 @@
 ;     between is skipped, so no SQE can name a descriptor number the kernel has since given to
 ;     a new connection. (Only the listener's and the eventfd's polls are queued directly: those
 ;     descriptors outlive every SQE that names them.)
-;   - And the kernel has every one of them before anything else happens on the worker. Where it has no
-;     memory for a request it takes fewer than it is given, or none, and waits for nothing: what is
+;   - And the kernel has every one of them before anything else happens on the worker. It takes fewer than
+;     it is given, or none, where it has no memory for a request, and stops behind one that it refuses as
+;     it stands (a body that a program lent from an address which it cannot have is one). It waits for nothing then: what is
 ;     left is handed over again at once, as often as it takes (ha_uring_submit). (Until 2026-12-31 it
 ;     was left to the next turn. A connection that closed in between had given its number away, its
 ;     buffer and what had been lent to its answer, and the late SQE sent its octets to whoever had the number
@@ -398,6 +399,8 @@ ha_uring_sqe:
 ;   there are none. It is asked again at once, and this worker does nothing else for as long as that lasts:
 ;   what these SQEs name must not change before they are taken. Any other refusal is one for good - a
 ;   seccomp filter that the program put on this thread since, say -, and what it refuses never runs.
+;   (Asking again ends as soon as there is memory: io_submit_sqes has no other reason to take nothing in any
+;   release from 5.13 on, the oldest that this backend accepts. 5.12 refused with EBUSY while completions waited, which nobody takes here.)
 ;   In: rdi = worker (with a ring). Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 global ha_uring_submit:function hidden (ha_uring_submit.end - ha_uring_submit)
