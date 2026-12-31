@@ -4,10 +4,12 @@
 connections - parsing, framing, refusals - and the app runs unchanged.
 
 > [!NOTE]
-> **Its first phase.** The server serves one IPv4 endpoint in cleartext - HTTP/1.1, and HTTP/2 with prior
-> knowledge - with request bodies read whole. HTTPS endpoints, several listeners and IPv6 come next; then streaming
-> bodies; then Unix sockets. Where it cannot serve, it refuses to start with an error naming what is missing. Linux
-> x64 only: elsewhere it throws `PlatformNotSupportedException`.
+> **Its first phase.** The server serves HTTP/1.1, and HTTP/2 with prior knowledge, in the clear, with request bodies read whole: on one IPv4 endpoint in 0.1.0-prerelease1, and in the next version (not released yet) wherever Kestrel would listen without
+> HTTPS. HTTPS comes next; then streaming bodies; then Unix sockets. Linux x64 only: elsewhere it throws `PlatformNotSupportedException`.
+
+> [!WARNING]
+> **0.1.0-prerelease1 reads none of Kestrel's settings, and does not say so.** What an application sets in `ConfigureKestrel`, and the `Kestrel` section of its configuration, has no effect there. An application whose HTTPS endpoint stands in `appsettings.json` is
+> served in the clear, at `http://localhost:5000`. With that version say in `UseHttpAsm` where to listen, and end HTTPS in front of the application. The next version reads those settings, and does not start where it cannot do what one of them asks for.
 
 ## Using it
 
@@ -29,6 +31,50 @@ app.Run();
 
 `UseHttpAsm` lives in Kestrel's namespace, so it reads as `UseKestrel` does; the last server registered wins, so it
 replaces the Kestrel that `WebApplication`'s builder registers. The package brings `libhttpasm.so` with it.
+
+## Where it listens, and Kestrel's settings
+
+This is about the next version (not released yet). 0.1.0-prerelease1 has the few options [below](#the-options), and one endpoint.
+
+The server listens where the application says it for Kestrel: in `ConfigureKestrel`, in the `Kestrel` section of its configuration, by `UseUrls`, `ASPNETCORE_URLS` or `ASPNETCORE_HTTP_PORTS`, and at `http://localhost:5000` where nobody says anything. Kestrel's own code decides it. So
+the same places win over the same others, `localhost` is 127.0.0.1 and ::1, `*` is every address of both families, a port that is taken is an error, and endpoints open and close when the configuration changes. The tests say it in more than fifty ways to both servers and compare
+where they answer, what they log and how they fail.
+
+`HttpAsmServerOptions` is a `KestrelServerOptions`, and the only one that there is: what works in `ConfigureKestrel` works in `UseHttpAsm`, whose callbacks run last.
+
+```csharp
+builder.WebHost.ConfigureKestrel(options =>
+{
+    options.ListenAnyIP(8080);
+    options.Limits.MaxRequestBodySize = 10_000_000;
+});
+builder.WebHost.UseHttpAsm();
+```
+
+**What the server cannot do yet it refuses as it starts,** all of it at once and by name. A limit that does not count, or an HTTPS endpoint that is none, would be worse:
+
+```text
+HttpAsm does not start: the application asks for what the server cannot do yet, and nothing is left out without a word.
+- Limits.KeepAliveTimeout = 00:05:00: it does not count yet; a connection that nothing happens on closes after 60 seconds.
+- https://localhost:5001: HTTPS is not served yet. End it in front of the application (a proxy) and listen on http there, or serve the application with Kestrel.
+```
+
+| What Kestrel has | Here |
+|---|---|
+| endpoints over IPv4 and IPv6, `localhost`, every address, any free port, as many as there are; in code, in the configuration, by URLs; a configuration that changes | as on Kestrel |
+| `ConfigureEndpointDefaults`, and `EndpointDefaults` in the configuration | as on Kestrel, with one footgun below |
+| `Limits.MaxRequestBodySize`, `AddServerHeader`, `AllowSynchronousIO` | as on Kestrel; the server's name is `HttpAsm` |
+| `Protocols` | an endpoint answers HTTP/1.1 and HTTP/2 both, where Kestrel's without HTTPS answers one of them. One that is to answer a single one is refused |
+| HTTPS and HTTP/3, Unix sockets, sockets from systemd (`UseSystemd`, `ListenHandle`) | refused |
+| connection middleware (`Use`, `UseConnectionLogging`, `UseConnectionHandler`), a transport of the application's own | refused: the workers read the connections themselves |
+| every other limit and switch, and what `UseSockets` can set | refused once it is changed. One that is left alone is [the server's own](../architecture/http/limits.md), near Kestrel's and not the same |
+
+Footguns:
+
+- **A request's body is read whole before the application runs.** So `MaxRequestBodySize` is what one request may hold of the memory, and by itself it is Kestrel's 30,000,000 octets. Set it lower where strangers can send.
+- **Each endpoint has workers of its own,** one for each processor: three endpoints on a machine with 16 have 48 threads, and 48 of .NET's beside them in the default model. Set `Workers` in an application with many.
+- **Defaults and endpoints in one callback:** where one callback of `ConfigureKestrel` calls `ConfigureEndpointDefaults` and then adds an endpoint, the server cannot see that endpoint being made. It does not start, and says so. Set the defaults in a callback of their own before that one, or
+  hand it to `UseHttpAsm`, where the same lines work.
 
 ## Where the app's code runs
 
@@ -80,15 +126,15 @@ and what the app found behind its answer, over HTTP/1.1 and HTTP/2. These things
 - **Where a target is a whole URI, the host is that URI's,** whatever the Host line says (RFC 9112 3.2.2). Kestrel answers 400 where the two differ, unless its `AllowHostHeaderOverride` is set.
 - **The connection is the server's.** What an app says of it is left out: `Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`, `TE`. So `Connection: close` closes nothing yet.
 - **A status below 200 or beyond 599** is sent as 500: there is no such answer (RFC 9110 15).
-- **Of its own address the server says what it listens on.** Where that is every address, `Connection.LocalIpAddress` is null, and Kestrel names the one that the client reached. An IPv4 client is `203.0.113.7` here also then, where
-  Kestrel has it mapped to IPv6, `::ffff:203.0.113.7`: mind it in a list of addresses.
+- **Of its own address the server says what it listens on.** Where that is every address, `Connection.LocalIpAddress` is null, and Kestrel names the one that the client reached. An IPv4 client of a server that listens on every address of both families is
+  `::ffff:203.0.113.7`, mapped to IPv6, as on Kestrel (not released yet). 0.1.0-prerelease1 listens over IPv4 alone, and there it is `203.0.113.7`: mind it in a list of addresses.
 - **`Connection.Id` is the client's address and port.** No other open connection has the same, but a later one may.
 
 These are not there yet, and an app that asks for them is told so in ASP.NET Core's own way:
 
 - **Trailers,** a request's and an answer's: `SupportsTrailers()` says no. gRPC services need them.
 - **WebSockets** and other upgrades: `IsWebSocketRequest` is false.
-- **A size of its own for one endpoint's requests** (`[RequestSizeLimit]`): the server's `MaxRequestBodySize` is for all.
+- **A size of its own for one endpoint's requests** (`[RequestSizeLimit]`): the server's `MaxRequestBodySize` is for all. It counts the body alone. Of a chunked one Kestrel counts what stands between the chunks as well.
 
 And these are as on Kestrel, and easily got wrong on either:
 
@@ -103,19 +149,26 @@ And these are as on Kestrel, and easily got wrong on either:
 
 ## The options
 
-| Option | Default | Kestrel's |
+HttpAsm's own, beside [Kestrel's](#where-it-listens-and-kestrels-settings):
+
+| Option | Default | |
 |---|---|---|
-| `Listen(address, port)` | - | `Listen`: one IPv4 endpoint so far; port 0 lets the kernel choose |
-| `ExecutionModel` | `SinglethreadDecoupled` | - |
-| `Workers` | one per CPU the process may run on | as Kestrel sizes its I/O queues |
-| `AddServerHeader` | true: `Server: HttpAsm` | `AddServerHeader` |
-| `AllowSynchronousIO` | false | `AllowSynchronousIO` |
-| `MaxRequestBodySize` | 1 MiB (413 past it) | `MaxRequestBodySize` - Kestrel's default is 30,000,000; the body is read whole here, so the bound is the memory a request holds |
-| `OffloadToThreadPool` | false | - |
-| `RingSlots` | 4,096 a worker | - |
-| `Admission.MaxRequestsInFlight` | no limit | - |
-| `Admission.RejectionStatusCode` | 503 (429 for a client asking too much) | - |
-| `Admission.RetryAfter` | 1 second | - |
+| `ExecutionModel` | `SinglethreadDecoupled` | [where the app's code runs](#where-the-apps-code-runs) |
+| `Workers` | one per CPU the process may run on | for each endpoint; as Kestrel sizes its I/O queues |
+| `OffloadToThreadPool` | false | every request on the thread pool, as Kestrel has them |
+| `RingSlots` | 4,096 a worker | how many requests a worker holds for its taker: a power of two from 16 to 65,536 |
+| `Admission.MaxRequestsInFlight` | no limit | over all endpoints |
+| `Admission.RejectionStatusCode` | 503 | 429 for a client asking too much; any error from 400 to 599 |
+| `Admission.RetryAfter` | 1 second | up to 65,535 |
+
+And in 0.1.0-prerelease1, where Kestrel's have no effect:
+
+| Option | Default | |
+|---|---|---|
+| `Listen(address, port)` | the application's URL, or 127.0.0.1:5000 | one IPv4 endpoint, and a second one is refused; port 0 lets the kernel choose. Kestrel's own call in the next version |
+| `AddServerHeader` | true: `Server: HttpAsm` | the same in the next version |
+| `AllowSynchronousIO` | false | the same in the next version |
+| `MaxRequestBodySize` | 1 MiB (413 past it) | `Limits.MaxRequestBodySize` in the next version, with Kestrel's default, 30,000,000 |
 
 ## Refusing load
 

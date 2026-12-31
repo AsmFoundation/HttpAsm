@@ -33,22 +33,35 @@ internal abstract unsafe class Dispatcher
     /// <summary><see cref="LocalPort"/>, once a request has asked for it; 0 before. (Several may ask at once: each writes the same.)</summary>
     private int _localPort;
 
-    /// <summary>The address that the server listens on, which is the server's end of each connection; null where it listens on every
-    /// one (0.0.0.0): which of them a client reached the library does not say, and to say 0.0.0.0 would be wrong of all of them.</summary>
-    public IPAddress? LocalAddress { get; private set; }
+    /// <summary>The IPv4 address that the server listens on (null: none, or every one).</summary>
+    private IPAddress? _four;
+    /// <summary>The IPv6 address, likewise.</summary>
+    private IPAddress? _six;
+
+    /// <summary>The server's end of a connection: the address that the server listens on, of the client's family; null where it listens on every
+    /// one (0.0.0.0, ::): which of them a client reached the library does not say, and to say 0.0.0.0 would be wrong of all of them.</summary>
+    /// <param name="peer">The client's end.</param>
+    /// <returns>The address, the same object each time, or null.</returns>
+    public IPAddress? LocalAddress(in HttpAsmAddress peer) => peer.Family == 10 ? _six : _four;
 
     /// <summary>The port that the server listens on, the kernel's choice where 0 was asked for. Read from the server by the first request
     /// that is here: under Inlined that one may come before the call that starts the server has returned. Footgun: only for a
     /// request that is not over, for the server is freed behind the last.</summary>
     public int LocalPort => _localPort != 0 ? _localPort : _localPort = Native.ServerPort(_server);
 
+    /// <summary>Whether the server listens on every address of both families. Kestrel has one socket for the two then, and an IPv4 client's address is an IPv6 one there (::ffff:203.0.113.7): so an app is told here as well.</summary>
+    public bool MapsIPv4 { get; private set; }
+
     /// <summary>Says where the requests will come from. Called before the server starts, or its first ones would not know.</summary>
     /// <param name="server">The native server, made and not started.</param>
-    /// <param name="endpoint">What it listens on, as it was asked for.</param>
-    public void ListensOn(nint server, IPEndPoint endpoint)
+    /// <param name="four">The IPv4 address that it listens on, as it was asked for; null: none.</param>
+    /// <param name="six">The IPv6 address, likewise.</param>
+    public void ListensOn(nint server, IPAddress? four, IPAddress? six)
     {
         _server = server;
-        LocalAddress = endpoint.Address.Equals(IPAddress.Any) ? null : endpoint.Address;
+        _four = IPAddress.Any.Equals(four) ? null : four;
+        _six = IPAddress.IPv6Any.Equals(six) ? null : six;
+        MapsIPv4 = IPAddress.Any.Equals(four) && IPAddress.IPv6Any.Equals(six);
     }
 
     /// <summary>
@@ -65,10 +78,10 @@ internal abstract unsafe class Dispatcher
     /// <summary>How the library must hand requests to this dispatcher, from the execution model.</summary>
     public abstract NativeDelivery Delivery { get; }
 
-    /// <summary>The status a refusal carries: the admission option's, 503 unless it is 400-599.</summary>
+    /// <summary>The status a refusal carries over HTTP/1.1: the admission option's, an error.</summary>
     public abstract int RefusalStatus { get; }
 
-    /// <summary>The refusal's Retry-After in whole seconds (0: none), capped at 65535 for the library's field.</summary>
+    /// <summary>The refusal's Retry-After in whole seconds; 0: none.</summary>
     public abstract ushort RefusalRetryAfterSeconds { get; }
 
     /// <summary>
@@ -129,9 +142,9 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     /// still give the library its answer, which is why the server waits for them before it frees what the library has
     /// (<see cref="HttpAsmServer.Dispose"/>). Under its own lock: written once a thread.</summary>
     private readonly List<Lane> _lanes = new();
-    /// <summary>Requests received and not yet answered: what the limit is about. Counted only where there is one, for
+    /// <summary>Requests received and not yet answered: what the limit is about, one count for all of the app's endpoints. Counted only where there is a limit, for
     /// every request of every worker would write here.</summary>
-    private int _unanswered;
+    private readonly StrongBox<int> _unanswered;
     /// <summary>How the library hands requests over: Handler for Inlined, Ring for SinglethreadDecoupled.</summary>
     private readonly NativeDelivery _delivery;
     /// <summary>Ring delivery: whether a taker runs each request itself (the default) or queues it to the
@@ -158,14 +171,13 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     /// <param name="application">The app.</param>
     /// <param name="options">The settings.</param>
     /// <param name="logger">Where errors go.</param>
-    /// <exception cref="NotSupportedException">The Singlethread model (it needs the workers to run posted work, still to come).</exception>
-    public Dispatcher(IHttpApplication<TContext> application, HttpAsmServerOptions options, ILogger logger)
+    /// <param name="unanswered">The count that the limit on requests goes by, which the dispatchers of the app's other endpoints have too; null: one of its own.</param>
+    public Dispatcher(IHttpApplication<TContext> application, HttpAsmServerOptions options, ILogger logger, StrongBox<int>? unanswered = null)
     {
         Application = application;
         Options = options;
         Logger = new QuietLogger(logger);
-        if (options.ExecutionModel == HttpAsmExecutionModel.Singlethread)
-            throw new NotSupportedException("HttpAsmExecutionModel.Singlethread needs the workers to run posted continuations, which libhttpasm.so cannot do yet: choose Inlined or SinglethreadDecoupled.");
+        _unanswered = unanswered ?? new StrongBox<int>();
         // Enough contexts retained for every request a busy server holds at once; past it the extra
         // ones are dropped to the GC rather than kept forever.
         _pool = new DefaultObjectPool<RequestContext<TContext>>(new Policy(this), maximumRetained: 4096);
@@ -275,12 +287,10 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     public override NativeDelivery Delivery => _delivery;
 
     /// <inheritdoc/>
-    public override int RefusalStatus => Options.Admission.RejectionStatusCode is >= 400 and <= 599 ? Options.Admission.RejectionStatusCode : 503;
+    public override int RefusalStatus => Options.Admission.RejectionStatusCode;
 
     /// <inheritdoc/>
-    public override ushort RefusalRetryAfterSeconds => Options.Admission.RetryAfter is TimeSpan after
-        ? (ushort)Math.Clamp(Math.Ceiling(after.TotalSeconds), 0, ushort.MaxValue)
-        : (ushort)0;
+    public override ushort RefusalRetryAfterSeconds => Options.Admission.RetryAfter is TimeSpan after ? (ushort)Math.Ceiling(after.TotalSeconds) : (ushort)0;
 
     /// <inheritdoc/>
     public override void StartTakers(nint server)
@@ -363,8 +373,8 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
             return;
         }
         RequestContext<TContext> context = Rent(lane);
-        if (!context.Bind(exchange, lane))
-            RespondMalformed(exchange, context, lane);
+        if (context.Bind(exchange, lane) is var status and not 0)
+            RespondError(exchange, status, context, lane);
         else if (runHere)
             context.RunInlined();
         else
@@ -382,10 +392,10 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
             return;
         }
         RequestContext<TContext> context = Rent(lane);
-        if (context.Bind(exchange, lane))
-            context.RunInlined();
+        if (context.Bind(exchange, lane) is var status and not 0)
+            RespondError(exchange, status, context, lane);
         else
-            RespondMalformed(exchange, context, lane);
+            context.RunInlined();
     }
 
     /// <summary>A context for a request: the one that the thread's last request left, or one of the pool's.</summary>
@@ -413,17 +423,19 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
         Native.ExchangeRefuse(exchange, (ushort)RefusalStatus, RefusalRetryAfterSeconds);
 
     /// <summary>
-    /// Answers 400 to a request that the library let through and that no app may get (<see cref="RequestContext{TContext}.Bind"/>), and ends it. Its connection
+    /// Answers an error to a request that the library let through and that no app may get (<see cref="RequestContext{TContext}.Bind"/>), and ends it. Its connection
     /// goes on, where Kestrel closes it: the request's end is as clear as any other's.
     /// </summary>
     /// <param name="exchange">The exchange, unanswered: inside the handler or deferred.</param>
+    /// <param name="status">The error's status, which says what is wrong with the request.</param>
     /// <param name="context">The context that was to have it; the next request's behind this.</param>
     /// <param name="lane">The calling thread's lane, which has counted the request in.</param>
-    private void RespondMalformed(nint exchange, RequestContext<TContext> context, Lane lane)
+    private void RespondError(nint exchange, int status, RequestContext<TContext> context, Lane lane)
     {
-        Logger.LogDebug("A request was refused with 400, for its path has a zero in it or a header is no UTF-8.");
+        Logger.LogDebug("A request was refused with {Status} before the application: {Why}.", status,
+            status == StatusCodes.Status413PayloadTooLarge ? "it has a body, and MaxRequestBodySize is 0" : "its path has a zero in it, or a header is no UTF-8");
         Answering();
-        Native.ExchangeRespond(exchange, StatusCodes.Status400BadRequest, null, 0, null, 0);
+        Native.ExchangeRespond(exchange, (ushort)status, null, 0, null, 0);
         Release(context, lane);
     }
 
@@ -432,9 +444,9 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     /// <returns>False: it is one more than the limit has room for, and was not counted.</returns>
     private bool TryCountIn(Lane lane)
     {
-        if (_limit != int.MaxValue && Interlocked.Increment(ref _unanswered) > _limit)
+        if (_limit != int.MaxValue && Interlocked.Increment(ref _unanswered.Value) > _limit)
         {
-            Interlocked.Decrement(ref _unanswered);
+            Interlocked.Decrement(ref _unanswered.Value);
             return false;
         }
         lane.Begin();
@@ -450,7 +462,7 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     internal void Answering()
     {
         if (_limit != int.MaxValue)
-            Interlocked.Decrement(ref _unanswered);
+            Interlocked.Decrement(ref _unanswered.Value);
     }
 
     /// <summary>A request's end is over: its context stays with the thread for the next request, or goes back to the pool where

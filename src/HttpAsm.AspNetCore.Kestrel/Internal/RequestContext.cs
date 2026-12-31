@@ -174,9 +174,7 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
         _fields = new AnswerFields(dispatcher.Options.AddServerHeader);
         _finishLater = () => Resume(_dispatcher.Finishes);
         _completeLater = () => Resume(_dispatcher.Completes);
-        // A new context starts as Reset leaves a returned one: the options' switch, not the default, and at rest.
-        AllowSynchronousIO = dispatcher.Options.AllowSynchronousIO;
-        Rest();
+        Rest();                                 // (a new context starts as Reset leaves a returned one)
     }
 
     // ---- the request's life ------------------------------------------------------------------
@@ -187,35 +185,40 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
     /// </summary>
     /// <param name="exchange">The exchange the handler was given, or that the ring held.</param>
     /// <param name="lane">The calling thread's lane, which has counted the request in.</param>
-    /// <returns>False for a request that no app may get, for what it says is no text: its path has a zero in it, or a header is neither ASCII nor UTF-8.
-    /// Then the caller answers it, and nothing but <see cref="Reset"/> may be called of this context.</returns>
-    public bool Bind(nint exchange, Lane lane)
+    /// <returns>0, or the status of an error for a request that no app may get: 400 where what it says is no text, for its path has a zero in it, or a header is neither ASCII nor UTF-8; 413 where it has a body
+    /// and none may have one (a MaxRequestBodySize of 0, which is the library's word for a default). Then the caller answers it, and nothing but <see cref="Reset"/> may be called of this context.</returns>
+    public int Bind(nint exchange, Lane lane)
     {
         _exchange = exchange;
         _lane = lane;
         HasStarted = false;                     // (at rest it is one that has: Rest)
         _responseHeaders.IsReadOnly = false;
         Volatile.Write(ref _writable, true);    // (so that another thread that sees this sees an empty buffer too)
+        AllowSynchronousIO = _dispatcher.Options.AllowSynchronousIO;        // (with each request: an app may change it while it runs)
         HttpAsmRequest* request = Native.ExchangeRequest(exchange);
         if (!ReadRequestLine(request) || !_requestHeaders.Load(request))
-            return false;
+            return StatusCodes.Status400BadRequest;
         nuint length;
         byte* octets = Native.ExchangeBody(exchange, &length);
         if (length != 0)
+        {
+            if (_dispatcher.Options.Limits.MaxRequestBodySize == 0)
+                return StatusCodes.Status413PayloadTooLarge;
             _received = new RequestBody(octets, length, this);
+        }
         // Content-Length above zero, chunked framing, or octets that the worker read: an HTTP/2 request may send DATA
         // without Content-Length.
         CanHaveBody = (request->Flags & Native.RequestChunked) != 0
             || ((request->Flags & Native.RequestContentLength) != 0 ? request->ContentLength > 0 : length > 0);
-        HttpAsmAddress peer;
+        HttpAsmAddress peer = default;          // (where the library does not know the client it writes nothing)
         if (Native.ExchangePeer(exchange, &peer) == 0)
         {
             _peer = peer;
             RemotePort = peer.Port;
         }
-        LocalIpAddress = _dispatcher.LocalAddress;
+        LocalIpAddress = _dispatcher.LocalAddress(peer);
         LocalPort = _dispatcher.LocalPort;
-        return true;
+        return 0;
     }
 
     /// <summary>
@@ -570,7 +573,6 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
         Endpoint = null;
         _statusCode = 200;
         _reasonPhrase = null;
-        AllowSynchronousIO = _dispatcher.Options.AllowSynchronousIO;
         RequestAborted = default;
         _pending = null;
         _flowBefore = null;
@@ -1116,8 +1118,8 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
 
     /// <summary>
     /// The client's address: the other end of the connection, or what the app put in its place for this request, as UseForwardedHeaders does with
-    /// what a proxy says. The same behind the answer as before it. IPv4 for an IPv4 client: Kestrel gives it mapped to IPv6
-    /// (::ffff:203.0.113.7) where it listens on every address, and a list of addresses that only has those finds nobody here.
+    /// what a proxy says. The same behind the answer as before it. An IPv4 client's is mapped to IPv6 (::ffff:203.0.113.7) where the server listens on every address of
+    /// both families, as on Kestrel (<see cref="Dispatcher.MapsIPv4"/>).
     /// </summary>
     /// <remarks>
     /// Until 2026-12-28 there was none, and null is no harmless answer: it is what an app gets of a server without a network, a test's. So
@@ -1125,7 +1127,7 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
     /// </remarks>
     public IPAddress? RemoteIpAddress
     {
-        get => _remoteIpAddress ?? (_remoteIsSet ? null : _remoteIpAddress = _peer.ToIPAddress());
+        get => _remoteIpAddress ?? (_remoteIsSet ? null : _remoteIpAddress = _dispatcher.MapsIPv4 ? _peer.ToIPAddress()?.MapToIPv6() : _peer.ToIPAddress());
         set
         {
             _remoteIpAddress = value;

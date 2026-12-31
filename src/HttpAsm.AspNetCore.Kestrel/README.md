@@ -16,8 +16,8 @@ app.MapGet("/", () => "Hello from HttpAsm");
 app.Run();
 ```
 
-`UseHttpAsm` replaces the Kestrel that the builder registers. It listens where the application's URLs say, or where
-`options.Listen(address, port)` does.
+`UseHttpAsm` replaces the Kestrel that the builder registers. It listens where Kestrel would: where `ConfigureKestrel`, the
+`Kestrel` section of the configuration or the application's URLs say.
 
 ## This is its first phase
 
@@ -26,12 +26,13 @@ It is for trying out, behind a proxy or inside a network, and not for an applica
 | | Now | Next |
 |---|---|---|
 | HTTPS | HTTP/1.1, and HTTP/2 with prior knowledge, in the clear | HTTPS |
-| Endpoints | one, over IPv4 | several, and IPv6; Unix sockets later |
-| Bodies | whole: a request's is read before the application runs (1 MiB at most, `MaxRequestBodySize`), an answer's is sent once the application is done | streaming both ways |
+| Endpoints | over IPv4 and IPv6, as Kestrel has them | Unix sockets |
+| Bodies | whole: a request's is read before the application runs (30,000,000 octets at most, `Limits.MaxRequestBodySize`), an answer's is sent once the application is done | streaming both ways |
 | Of a request | no trailers, so no gRPC services; no WebSockets; `RequestAborted` never fires | all three |
-| Kestrel's settings | the few of `HttpAsmServerOptions`; the configuration's `Kestrel` section is not read | the rest |
+| Kestrel's settings | where to listen, the body's limit, the server's name, synchronous I/O | the rest |
 
-An endpoint that it cannot serve it refuses at start, with a message that says what is missing. The guide lists
+Whatever else of Kestrel's an application has set, the server refuses as it starts, all of it at once and by name: nothing is left out
+without a word. The guide lists
 [what else an application finds different](https://asmfoundation.github.io/HttpAsm/guide/aspnetcore.html#what-an-app-finds).
 
 ## What it costs

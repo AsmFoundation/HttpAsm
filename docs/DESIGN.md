@@ -23,7 +23,10 @@ lies above the wire - redirects, cookies, credentials, content codings, proxies 
 C6, parity with .NET's own handler, is next, on the owner's word. The ASP.NET Core server that
 replaces Kestrel (`HttpAsm.AspNetCore.Kestrel`, M5's server) has its P0 done (section 7, "M5's
 server, pulled forward"): built for whole bodies, measured on one core (Inlined and
-SinglethreadDecoupled's rings 2.7-3.2x cheaper than Kestrel on HTTP/1.1), the owner's pick kept.
+SinglethreadDecoupled's rings 2.7-3.2x cheaper than Kestrel on HTTP/1.1), the owner's pick kept. Since
+2026-12-31 it listens wherever Kestrel would without HTTPS, and refuses by name what it cannot do yet
+(section 7, "Where Kestrel would listen"): the first of the steps to Kestrel's whole public API, which the
+owner asked for.
 Working on Linux x64:
 - the server: HTTP/1.1 and HTTP/2 (h2c with prior knowledge, h2spec 146/146) on one port, and
   HTTP/3 over QUIC on the same port's UDP (h3spec: 83 of its 86 cases run, none failing),
@@ -142,6 +145,7 @@ The owner's decisions, from the brainstorm of 2026-11-21 to 2026-11-23:
 | 2026-12-30 | **A server asks new QUIC clients for a Retry by itself, once a worker is half full** (the owner's pick of three shown as pages, beside never unless it is set, as it was, and always; with the comment "and you can set"; section 7, "Half full"). `quic_retry_above` 0 had meant never, which `HTTPASM_QUIC_RETRY_NEVER` says now: a hard break. And a token that proves nothing counts as none, for the server and, by `HTTPASM_QUIC_CF_RETRY` and `httpasm_quic_accept`'s answer -3, for a loop of a program's own: any octet in the token field had gone past every Retry. |
 | 2026-12-30 | **What browsers send in a URL though no URI may hold it, an ASP.NET Core application gets, and any other program that asks** (the owner's pick of three shown as pages, beside every program getting it and refusing it everywhere, as it was; section 7, "The characters that browsers send"). An application that moves over from Kestrel finds the same, and the C ABI keeps RFC 9112 3.2's 400 until `HTTPASM_H1_RAW_TARGETS` says otherwise. A hard break: `httpasm_h2_request` and `httpasm_h3_request` take the flag as a fourth argument. |
 | 2026-12-30 | **A program may have its answer sent from its own memory, and is told when it has it back: `httpasm_exchange_respond_borrowed`** (the owner's pick of two shown as pages, "Build it", beside large answers that go on being copied; section 7, "Answers that are lent"). The server copies by itself what is cheaper copied, so the call is right for every length, and the ASP.NET Core server's larger answers go this way without anybody's asking. |
+| 2026-12-31 | **Kestrel's own code says where the ASP.NET Core server listens, and its options are Kestrel's class** (section 7, "Where Kestrel would listen"). The owner had asked on 2026-12-07 to "go over kestrel's C#'s api and support and fix our support and coverage. add lots of coverage please on C# side", and picked of the question pages "Here, every phase": the start refuses what it had left out, then HTTPS and every setting, streaming, WebSockets, the rest, each with tests that run the same app on Kestrel. An object of Kestrel's server stands behind ours and gets our listeners through the interface that every transport uses, so none of its rules is written a second time and no internal member is read. Turned down: a reader of the "Kestrel" section of our own, as designed on 2026-12-05, for it would be some 2,000 lines of Kestrel's rules to keep equal with every .NET. |
 | 2026-12-10 | **AF_XDP is built whole, opt-in, for zero-copy NICs only** (M4 step 11; the owner's pick of three shown as pages after the prototype's measure - measured and not built, receive only, all for zero-copy NICs): in VM 920 AF_XDP could run in copy mode only (veth and virtio-net refuse `XDP_ZEROCOPY`), where its sends cost 5.5x the kernel UDP's CPU an octet (GSO's trains lost) and its receives 10% less (step 11's record). So the datapath refuses a NIC without zero-copy (a test-only switch lets the tests run it in copy mode), and its speed stays unmeasured - nothing claimed - until a zero-copy NIC on a spare port exists. |
 | 2026-12-07 | **Teardown is tested under glibc's checked allocator** (M4 step 6b): `tests/run-linux.sh`'s `run_heap` runs the tests tagged `Heap=checked` - answers and zombie connections left to a stop, a restart or a destroy - again on both backends with `libc_malloc_debug.so` and `MALLOC_CHECK_=3`, where a double free aborts instead of corrupting the heap quietly. It was found by `drain_queues` freeing an HTTP/2 zombie at the first of its two queued answers, which the plain allocator let pass with the suite green. |
 | 2026-12-07 | **The server listens on IPv6** (M4 step 6a; the architecture's "IPv6 for both listeners"): the options' IPv4-only `bind_address` became `address4` beside `address6` and `scope_id`, a hard break. **Which families listen**: the flags `HTTPASM_SERVER_IPV4` / `_IPV6` when either is set; else each family whose address is set; else both on their unspecified addresses, IPv6 left out only where the kernel has none - so a server told 127.0.0.1 never listens on every IPv6 interface, and one told nothing serves both. An unknown flag fails create. |
@@ -10465,7 +10469,10 @@ ID prefix reservation"). The owner left its name open.
    none of its members are virtual and its endpoint lists and each listener's HTTPS settings are
    internal; so endpoints set through `ConfigureKestrel` do not carry over, and endpoints go on
    `UseHttpAsm` or in appsettings.json. A test is to compare the mirror with Kestrel's public members
-   on every supported version.
+   on every supported version. (2026-12-31: it takes none of them, and the class is inherited, which is what the
+   owner had asked for first, "You can inherit kestrel options if possible". What had been overlooked: nobody has to
+   read those lists. Kestrel's own server reads them, and asks a transport for each listener. "Where Kestrel would
+   listen", below.)
 6. **Where HttpAsm cannot serve, the start fails everywhere, naming the fix** (the owner's pick):
    another OS or CPU than Linux x64, connection middleware (`ListenOptions.Use`,
    `UseConnectionLogging`), named pipes, HTTP/3 until M4, asynchronous TLS callbacks until P4.
@@ -10484,7 +10491,7 @@ Kestrel's MaxRequestBodySize is 30,000,000), and answers with one whole response
 
 - **P0, measure:** Kestrel's share of a request (Kestrel against TestServer, the same app), and the
   hand-off rivals on a minimal server.
-- **P1, apps with whole bodies:** the three models, the refusals and the route registry; several
+- **P1, apps with whole bodies** (its listeners, IPv6 and the configuration's reader are done since 2026-12-31, "Where Kestrel would listen", below)**:** the three models, the refusals and the route registry; several
   listeners per server with IPv6 (a server has one port and one address per family today: M4 step 6a
   gave the library IPv6, the server here still takes IPv4 endpoints alone), a protocol set
   per listener, the local address and a connection id, the Server field, HTTPS from certificates and
@@ -10567,6 +10574,36 @@ HttpAsm keeps refusing bare LF line endings for now (RFC 9112 2.2 allows either;
 and counts them), to revisit in P4. Open: the alias package's name; .NET target frameworks beside
 net10.0, which the first packages are for; whether the C ABI's .NET bindings get a package of their own
 (M5's `HttpClient` handler needs them too: until then each of the two has its own, internal).
+
+**Where Kestrel would listen** (2026-12-31; the first of the steps to Kestrel's public API, on the owner's "Here, every phase"):
+
+An application that moved over found none of its settings read, and nothing said so. A probe of the published 0.1.0-prerelease1 with an HTTPS endpoint in `appsettings.json` showed it served in the clear, at 127.0.0.1:5000, or on every address where the container set `ASPNETCORE_HTTP_PORTS`. Of Kestrel's 42 settings three had an effect.
+
+*Three ways to read what an application says to Kestrel.* A class of our own with a reader of the configuration, as designed on 2026-12-05: endpoints in code would not carry over, and Kestrel's rules - which place wins over which, what `localhost`, `*` and a name are, what happens when the configuration changes, some 2,000 lines - would have to be written again and kept equal. Kestrel's class with
+its internal lists read by reflection: ruled out by the owner. The third is built: **an object of Kestrel's server class behind ours.** It reads the options, the configuration and the URLs as ever, and asks for each listener by `IConnectionListenerFactory`, the public interface that its sockets, its named pipes and other people's transports stand behind. Ours starts a server of the library's there
+and gives back a listener that never has a connection. So what Kestrel decides nobody decides again: a taken port is an `IOException` with its words, `localhost` goes on with one address where the other is missing, a changed configuration stops and starts what it has to, `IServerAddressesFeature` and the log say what they say there.
+
+The parts, in `src/HttpAsm.AspNetCore.Kestrel/Internal`:
+
+- `HttpAsmTransport` answers Kestrel's questions. `[::]` is one server for both families, for Kestrel's socket there takes IPv4 clients too; `localhost` is one as well, started for the first of Kestrel's two questions and handed over at the second.
+- `NativeServer` is one server of the library's, from its start to its free. It asks the kernel for a named port in the ordinary way first: the workers share theirs (SO_REUSEPORT), and an application that is started twice by mistake would share it with itself.
+- `EndpointWatch` knows which of the application's endpoints Kestrel is asking for, which the interface does not say: it is given an address alone. Two public places tell. `ConfigureEndpointDefaults` runs over each endpoint as it is made, and an endpoint's connection middleware is put together right before Kestrel listens on it; the watch has the first place in both. An application's own call of
+  `ConfigureEndpointDefaults` in `ConfigureKestrel` takes that place without a word, so the watch looks behind each callback whether it is still there. It looks by making an endpoint that throws before Kestrel has it in its list. Where the application's defaults stand there instead, two such endpoints, one with no protocol and one with all, show what they do, and the watch does the same from then
+  on. What it cannot see is an endpoint that one callback adds behind such a call of its own; Kestrel asks for it all the same, nobody knows it, and the start is refused with the way out.
+- `KestrelSettings` has every setting that does not count yet, compared with what Kestrel makes by itself. All that is changed is refused at once.
+- `HttpAsmServerOptionsSetup` runs the application's callbacks for Kestrel's options on our object, in .NET's order: configure, configure afterwards, validate. `KestrelLog` takes out what Kestrel's object would say wrongly of us: that HTTP/2 is not there without TLS.
+
+*What it costs:* 57 to 65 ms of a start that takes two seconds on the lab's Xeon E5-2690 v2, as much as Kestrel's own takes there, for some 280 more methods that .NET compiles; 3 MiB; and Kestrel's heartbeat, a thread that wakes once a second. A request meets none of it.
+
+*How it is held to Kestrel:* `AspNetCoreEndpointsTests` says where to listen in 57 ways, on Kestrel and here, at the same ports: the same addresses have to answer and no others, the server has to name the same ones, log the same lines and fail with the same exceptions; on a machine without ::1 as well, which a container is by itself. Each way has its outcome written down as well, or two equal mistakes would pass. `AspNetCoreSettingsTests` has a verdict for each public member of
+Kestrel's five assemblies by which an application says something to its server, 106 names with their overloads: served, with the test that shows it; refused, with the test that changes it and looks for its name; or nothing to do, and why. It is compared with the assemblies by reflection, so a setting that a later .NET brings fails there until somebody has said what becomes of it. The features of a request are held the same way: 19 of Kestrel's are missing
+over HTTP/1.1 and 21 over HTTP/2, each by name with what it waits for.
+
+What these found in the first version of this very change: `Protocols = None` was let through, and Kestrel answers nobody there; `localhost` with a taken ::1 blamed 127.0.0.1; a limit that was taken away was shown as nothing; the refusal of one change of the configuration was repeated for the next. And in what was there before: `AllowSynchronousIO` was read a request too early, and `Admission`'s
+options took values that they then left out.
+
+Two things of Kestrel's that are not copied: it counts what stands between the chunks of a body towards `MaxRequestBodySize`, so a chunked body of just that length is too long there; and a second start of a running server stops it. Known and open: every endpoint has workers of its own, where Kestrel's share their queues; `LocalIpAddress` is null where the server listens on every address, until the library says it
+(with HTTPS, next); where the target is a whole URI and the Host line names another host, Kestrel answers 400 by itself and this server goes by the target (`AllowHostHeaderOverride`), which RFC 9112 3.2.2 asks for.
 
 **M5's client: the `HttpClient` handler** (designed 2026-12-12 with the owner, one round of four
 questions shown as pages, after the owner's "All of M5 here, client first"; built before the

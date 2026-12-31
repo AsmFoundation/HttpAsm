@@ -1,0 +1,177 @@
+using System.Globalization;
+using System.Text;
+using Microsoft.AspNetCore.Connections;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets;
+
+namespace HttpAsm.AspNetCore.Kestrel.Internal;
+
+/// <summary>
+/// What the server cannot do yet of what Kestrel has a setting for. It asks here before it listens, and does not start where an app has changed one of these: an app is better off with an error that names
+/// the setting than with a limit that does not count (the owner's "refuse everywhere", 2026-12-05).
+/// </summary>
+/// <remarks>
+/// A setting counts as changed where its value is not Kestrel's default: more nobody can tell from the outside. One that is served leaves the list with the change that serves it, and
+/// <c>AspNetCoreSettingsTests</c> holds the list against Kestrel's public members: each of them is refused here when it is changed, or a test says what it does.
+/// </remarks>
+internal static class KestrelSettings
+{
+    /// <summary>One setting of Kestrel's.</summary>
+    /// <typeparam name="TOptions">The class that has it.</typeparam>
+    /// <param name="Name">What it is called, from the class on.</param>
+    /// <param name="Read">Reads it: something that can be compared, and that says what it is.</param>
+    /// <param name="Why">What the server does instead, and what helps.</param>
+    private sealed record Setting<TOptions>(string Name, Func<TOptions, object?> Read, string Why);
+
+    /// <summary>What is not served of the server's options and limits.</summary>
+    private static readonly Setting<KestrelServerOptions>[] s_options =
+    [
+        new("AllowAlternateSchemes", o => o.AllowAlternateSchemes, "a request's scheme is its connection's, whatever :scheme says"),
+        new("AllowResponseHeaderCompression", o => o.AllowResponseHeaderCompression, "HTTP/2 answers compress their headers"),
+        new("DisableStringReuse", o => o.DisableStringReuse, "a host and a path that come again and again are the same strings"),
+        new("RequestHeaderEncodingSelector", o => new Callback(o.RequestHeaderEncodingSelector), "request headers are read as UTF-8"),
+        new("ResponseHeaderEncodingSelector", o => new Callback(o.ResponseHeaderEncodingSelector), "answers' headers are written in one way"),
+        new("Limits.KeepAliveTimeout", o => o.Limits.KeepAliveTimeout, "a connection that nothing happens on closes after 60 seconds"),
+        new("Limits.RequestHeadersTimeout", o => o.Limits.RequestHeadersTimeout, "a request's head has 60 seconds"),
+        new("Limits.MaxConcurrentConnections", o => o.Limits.MaxConcurrentConnections, "connections are not limited; HttpAsmServerOptions.Admission limits requests"),
+        new("Limits.MaxConcurrentUpgradedConnections", o => o.Limits.MaxConcurrentUpgradedConnections, "no connection is upgraded yet"),
+        new("Limits.MaxRequestBufferSize", o => o.Limits.MaxRequestBufferSize, "a request's body is read whole, up to MaxRequestBodySize"),
+        new("Limits.MaxRequestHeaderCount", o => o.Limits.MaxRequestHeaderCount, "a request may have 128 headers"),
+        new("Limits.MaxRequestHeadersTotalSize", o => o.Limits.MaxRequestHeadersTotalSize, "a request's head may have 65,536 octets"),
+        new("Limits.MaxRequestLineSize", o => o.Limits.MaxRequestLineSize, "a request's target may have 8,192 octets"),
+        new("Limits.MaxResponseBufferSize", o => o.Limits.MaxResponseBufferSize, "an answer is kept whole until the application is done with it"),
+        new("Limits.MinRequestBodyDataRate", o => Rate(o.Limits.MinRequestBodyDataRate), "a body that moves by less than 240 octets a second over a minute ends its connection"),
+        new("Limits.MinResponseDataRate", o => Rate(o.Limits.MinResponseDataRate), "an answer that moves by less than 240 octets a second over a minute ends its connection"),
+        new("Limits.Http2.HeaderTableSize", o => o.Limits.Http2.HeaderTableSize, "the table has 4,096 octets"),
+        new("Limits.Http2.InitialConnectionWindowSize", o => o.Limits.Http2.InitialConnectionWindowSize, "the window has 16 MiB"),
+        new("Limits.Http2.InitialStreamWindowSize", o => o.Limits.Http2.InitialStreamWindowSize, "the window has 256 KiB"),
+        new("Limits.Http2.KeepAlivePingDelay", o => o.Limits.Http2.KeepAlivePingDelay, "the server sends no pings"),
+        new("Limits.Http2.KeepAlivePingTimeout", o => o.Limits.Http2.KeepAlivePingTimeout, "the server sends no pings"),
+        new("Limits.Http2.MaxFrameSize", o => o.Limits.Http2.MaxFrameSize, "a frame may have 16,384 octets"),
+        new("Limits.Http2.MaxRequestHeaderFieldSize", o => o.Limits.Http2.MaxRequestHeaderFieldSize, "a request's head may have 65,536 octets"),
+        new("Limits.Http2.MaxStreamsPerConnection", o => o.Limits.Http2.MaxStreamsPerConnection, "a connection may have 100 streams"),
+        new("Limits.Http3.MaxRequestHeaderFieldSize", o => o.Limits.Http3.MaxRequestHeaderFieldSize, "HTTP/3 is not served yet"),
+    ];
+
+    /// <summary>What is not served of the options of Kestrel's sockets (<c>UseSockets</c>): the library has sockets of its own.</summary>
+    private static readonly Setting<SocketTransportOptions>[] s_sockets =
+    [
+        new("Backlog", o => o.Backlog, "4,096 connections may wait"),
+        new("CreateBoundListenSocket", o => new Callback(o.CreateBoundListenSocket), "the library opens its sockets itself"),
+        new("IOQueueCount", o => o.IOQueueCount, "HttpAsmServerOptions.Workers says how many threads read and write"),
+        new("MaxReadBufferSize", o => o.MaxReadBufferSize, "a request's body is read whole, up to MaxRequestBodySize"),
+        new("MaxWriteBufferSize", o => o.MaxWriteBufferSize, "an answer is kept whole until the application is done with it"),
+        new("NoDelay", o => o.NoDelay, "answers are sent at once"),
+        new("UnsafePreferInlineScheduling", o => o.UnsafePreferInlineScheduling, "HttpAsmServerOptions.ExecutionModel = Inlined runs the application on the thread that reads"),
+        new("WaitForDataBeforeAllocatingBuffer", o => o.WaitForDataBeforeAllocatingBuffer, "a connection has a buffer while there is something in it"),
+    ];
+
+    /// <summary>A callback, as something that can be compared and shown.</summary>
+    /// <param name="Set">The callback.</param>
+    private sealed record Callback(Delegate Set)
+    {
+        /// <summary>In words: a callback has no value to show.</summary>
+        /// <returns>"a callback".</returns>
+        public override string ToString() => "a callback";
+    }
+
+    /// <summary>A rate, likewise: two that say the same are two objects.</summary>
+    /// <param name="rate">The rate; null: none is asked for.</param>
+    /// <returns>It in words; null for none.</returns>
+    private static string? Rate(MinDataRate? rate) =>
+        rate is null ? null : string.Create(CultureInfo.InvariantCulture, $"{rate.BytesPerSecond} bytes a second, behind {rate.GracePeriod}");
+
+    /// <summary>The settings that an app has changed and that would not count.</summary>
+    /// <typeparam name="TOptions">The class that has them.</typeparam>
+    /// <param name="settings">The settings to look at.</param>
+    /// <param name="options">The app's options.</param>
+    /// <param name="defaults">The same as Kestrel makes them.</param>
+    /// <param name="from">What stands before a setting's name.</param>
+    /// <returns>A line for each.</returns>
+    private static IEnumerable<string> Changed<TOptions>(Setting<TOptions>[] settings, TOptions options, TOptions defaults, string from)
+    {
+        foreach (Setting<TOptions> setting in settings)
+        {
+            object? value = setting.Read(options);
+            if (!Equals(value, setting.Read(defaults)))
+                yield return $"{from}{setting.Name} = {(value is null ? "null" : Convert.ToString(value, CultureInfo.InvariantCulture))}: it does not count yet; {setting.Why}";
+        }
+    }
+
+    /// <summary>What an app's options ask for and the server cannot do, but for its endpoints.</summary>
+    /// <param name="options">The options.</param>
+    /// <returns>A line for each; none: everything counts.</returns>
+    internal static IEnumerable<string> Unserved(HttpAsmServerOptions options)
+    {
+        IEnumerable<string> changed = Changed(s_options, options, new KestrelServerOptions(), string.Empty);
+        return options.ExecutionModel is HttpAsmExecutionModel.Inlined or HttpAsmExecutionModel.SinglethreadDecoupled
+            ? changed
+            : changed.Prepend($"ExecutionModel = {options.ExecutionModel}: it needs the workers to run what an application posts to them, which the library cannot do yet. Choose Inlined or SinglethreadDecoupled");
+    }
+
+    /// <summary>The same of the options of Kestrel's sockets.</summary>
+    /// <param name="options">The options.</param>
+    /// <returns>A line for each.</returns>
+    internal static IEnumerable<string> Unserved(SocketTransportOptions options) => Changed(s_sockets, options, new SocketTransportOptions(), "UseSockets: ");
+
+    /// <summary>The same of the transports that an app has registered for Kestrel: one of its own carries connections in a way that the library does not.</summary>
+    /// <param name="transports">The transports.</param>
+    /// <returns>A line for each that is not Kestrel's.</returns>
+    internal static IEnumerable<string> Unserved(IEnumerable<IConnectionListenerFactory> transports)
+    {
+        foreach (IConnectionListenerFactory transport in transports)
+            // (Kestrel's own two, sockets and Windows' named pipes, come from Kestrel's assemblies.)
+            if (!transport.GetType().Assembly.GetName().Name!.StartsWith("Microsoft.AspNetCore.Server.Kestrel.", StringComparison.Ordinal))
+                yield return $"the transport {transport.GetType()}: HttpAsm's workers open and read their sockets themselves, and it would carry nothing";
+    }
+
+    /// <summary>The endpoints that the server cannot serve: those that the app has given the options, or the URLs, whichever Kestrel goes by.</summary>
+    /// <param name="watch">The watch over the options, the configuration being loaded.</param>
+    /// <param name="urls">The host's URLs.</param>
+    /// <param name="prefersUrls">Whether the host has them come before the options.</param>
+    /// <returns>A line for each.</returns>
+    internal static IEnumerable<string> Unserved(EndpointWatch watch, ICollection<string> urls, bool prefersUrls)
+    {
+        if (watch.Problem is { } defaults)
+            yield return $"{defaults}: hand that callback to UseHttpAsm, or say it for each endpoint";
+        if (urls.Count == 0 || (watch.Endpoints.Count != 0 && !prefersUrls))
+        {
+            foreach (WatchedEndpoint endpoint in watch.Endpoints)
+            {
+                endpoint.LookForMiddleware();   // (behind the endpoint's own callback, which the watch does not see)
+                if (endpoint.Problem() is { } problem)
+                    yield return problem;
+            }
+            yield break;
+        }
+        // (These become endpoints once Kestrel listens. HTTPS would have it look for a certificate first, and say that there is none.)
+        foreach (string url in urls)
+            if (IsHttps(url))
+                yield return $"{url}: HTTPS is not served yet. End it in front of the application (a proxy) and listen on http there, or serve the application with Kestrel";
+
+        // What is no URL at all Kestrel says better.
+        static bool IsHttps(string url)
+        {
+            try
+            {
+                return BindingAddress.Parse(url).Scheme.Equals("https", StringComparison.OrdinalIgnoreCase);
+            }
+            catch (FormatException)
+            {
+                return false;
+            }
+        }
+    }
+
+    /// <summary>The refusal: all that is missing at once, for an app that is told of one thing at a time starts as many times.</summary>
+    /// <param name="problems">A line for each.</param>
+    /// <returns>The exception; null: nothing is missing.</returns>
+    internal static NotSupportedException? Refusal(IEnumerable<string> problems)
+    {
+        StringBuilder? text = null;
+        foreach (string problem in problems)
+            (text ??= new StringBuilder("HttpAsm does not start: the application asks for what the server cannot do yet, and nothing is left out without a word.")).Append(Environment.NewLine).Append("- ").Append(problem).Append('.');
+        return text is null ? null : new NotSupportedException(text.ToString());
+    }
+}

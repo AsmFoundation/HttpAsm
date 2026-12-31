@@ -249,7 +249,7 @@ public sealed class AspNetCoreServerTests
             SpinWait.SpinUntil(() => begun.Task.IsCompleted);
             underWay = !reader.IsCompleted;
             return Task.CompletedTask;
-        }), options => options.MaxRequestBodySize = Length);
+        }), options => options.Limits.MaxRequestBodySize = Length);
         int met = 0;
         for (int i = 1; i <= 200 && met < Wanted; i++)
         {
@@ -291,7 +291,7 @@ public sealed class AspNetCoreServerTests
         Platform.RequireLinuxX64();
         int calls = 0;
         await using var host = await AppHost.StartAsync("ringpool", app => app.MapPost("/", () => Interlocked.Increment(ref calls)),
-            options => options.MaxRequestBodySize = 1000);
+            options => options.Limits.MaxRequestBodySize = 1000);
         using HttpResponseMessage response = await host.Client.PostAsync("/", new ByteArrayContent(new byte[2000]), Ct);
         Assert.Equal(HttpStatusCode.RequestEntityTooLarge, response.StatusCode);
         Assert.Equal(0, calls);

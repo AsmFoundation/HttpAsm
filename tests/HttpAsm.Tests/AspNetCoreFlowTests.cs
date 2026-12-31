@@ -1,7 +1,9 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
+using System.Net.Sockets;
 using HttpAsm.AspNetCore.Kestrel;
+using HttpAsm.AspNetCore.Kestrel.Internal;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -160,7 +162,7 @@ public sealed class AspNetCoreFlowTests
 
     /// <summary>
     /// A stop is over when every request is, and not when the last answer has left: a callback that takes its time behind the answer has run to its end, and so has hosting's end of the request, while the application's services
-    /// are still there. Kestrel's is so, whose connections close behind their last request.
+    /// are still there. Kestrel's is so, whose connections close behind their last request. It waits for as long as hosting gives it: the few seconds that the server waits before it gives its memory up are not what ends it.
     /// </summary>
     /// <param name="server">The server.</param>
     /// <param name="awaits">Whether the application itself waits for something, so that its answer leaves from another thread.</param>
@@ -170,6 +172,9 @@ public sealed class AspNetCoreFlowTests
     [InlineData("kestrel", false), InlineData("inlined", false), InlineData("ring", false), InlineData("ringpool", false)]
     public async Task AStopWaitsForWhatRunsBehindTheAnswers(string server, bool awaits)
     {
+        TimeSpan patience = NativeServer.Patience;
+        NativeServer.Patience = TimeSpan.FromMilliseconds(20);
+        using var _ = new Restore(() => NativeServer.Patience = patience);
         var told = new ConcurrentQueue<string>();
         await using WebApplication app = Made(server, builder => builder.Services.AddSingleton<Audit>());
         app.Run(context =>
@@ -234,6 +239,62 @@ public sealed class AspNetCoreFlowTests
         }
     }
 
+    /// <summary>
+    /// A request that the application got is answered, though the server stops in that moment: its answer leaves before its connection closes. Eight clients ask without a pause, on a connection for each request or on one
+    /// for all; whoever comes too late is refused, or his connection ends without an answer, and then the application has not heard of him.
+    /// </summary>
+    /// <param name="server">The server.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Servers))]
+    public async Task WhoeverTheApplicationServedIsAnsweredThoughTheServerStops(string server)
+    {
+        for (int round = 0; round < 12; round++)
+        {
+            ConcurrentDictionary<string, bool> served = [], answered = [];
+            await using WebApplication app = Made(server, _ => { });
+            app.Run(context =>
+            {
+                served[context.Request.Path.Value!] = true;
+                context.Response.ContentLength = 4;
+                return context.Response.WriteAsync("done");
+            });
+            await app.StartAsync(Ct);
+            int port = PortOf(app);
+            bool keeps = round % 2 != 0;
+            Task[] clients = [.. Enumerable.Range(0, 8).Select(client => Task.Factory.StartNew(() => AskOn(client), Ct, TaskCreationOptions.LongRunning, TaskScheduler.Default))];
+            Assert.True(SpinWait.SpinUntil(() => answered.Count >= 40, 30_000), $"{answered.Count} answers in half a minute");
+            await app.StopAsync(Ct);
+            await Task.WhenAll(clients).WaitAsync(TimeSpan.FromSeconds(30), Ct);
+            Assert.Equal("", string.Join(", ", served.Keys.Except(answered.Keys)));
+
+            void AskOn(int client)
+            {
+                RawConnection? connection = null;
+                for (int i = 0; ; i++)
+                    try
+                    {
+                        connection ??= new RawConnection(port);
+                        connection.Send($"GET /{client}-{i} HTTP/1.1\r\nHost: t\r\n{(keeps ? "" : "Connection: close\r\n")}\r\n");
+                        answered[$"/{client}-{i}"] = connection.ReadResponse().Text == "done";
+                        if (keeps)
+                            continue;
+                        connection.Dispose();
+                        connection = null;
+                    }
+                    catch (SocketException e) when (e.SocketErrorCode == SocketError.ConnectionRefused)
+                    {
+                        return;
+                    }
+                    catch (Exception e) when (e is IOException or SocketException { SocketErrorCode: SocketError.ConnectionReset or SocketError.Shutdown or SocketError.ConnectionAborted })
+                    {
+                        connection?.Dispose();
+                        connection = null;
+                    }
+            }
+        }
+    }
+
     /// <summary>A service that the application writes to behind its answers, and that is taken down with the others.</summary>
     private sealed class Audit : IDisposable
     {
@@ -242,6 +303,14 @@ public sealed class AspNetCoreFlowTests
 
         /// <inheritdoc/>
         public void Dispose() => IsGone = true;
+    }
+
+    /// <summary>Puts something back at the end of a test.</summary>
+    /// <param name="back">Does it.</param>
+    private sealed class Restore(Action back) : IDisposable
+    {
+        /// <inheritdoc/>
+        public void Dispose() => back();
     }
 
     /// <summary>Hears of each request's end by hosting.</summary>

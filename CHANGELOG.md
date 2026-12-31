@@ -10,6 +10,35 @@ is recorded in docs/DESIGN.md, its decision log first.
 
 ## [Unreleased]
 
+### Security: an ASP.NET Core application that asks for HTTPS is no longer served in the clear (2026-12-31)
+
+The ASP.NET Core server read none of Kestrel's settings, and said nothing of it. An application whose HTTPS endpoint stood in `appsettings.json` or in `ConfigureKestrel` was served without TLS, at `http://localhost:5000` or where its URLs said, and a limit that it had set had no effect. It is so in 0.1.0-prerelease1.
+
+What the server cannot do yet it refuses now as it starts, HTTPS first of all: every endpoint and every setting by its name, all of them at once, with what helps ([Kestrel's settings](docs/guide/aspnetcore.md#where-it-listens-and-kestrels-settings)).
+
+### Changed: the ASP.NET Core server listens where Kestrel would, and its options are Kestrel's (2026-12-31)
+
+It had one IPv4 endpoint. Now an application says where it listens as it does for Kestrel - `ConfigureKestrel`, the `Kestrel` section of the configuration, URLs, nothing at all - and is there: over IPv4 and IPv6, at as many endpoints as it names, and at others when the configuration changes. Kestrel's own code decides it, and more than fifty
+tests hold the outcome against Kestrel's.
+
+`HttpAsmServerOptions` inherits `KestrelServerOptions`, and `IOptions<KestrelServerOptions>` gives the same object. A start costs 60 ms more than before for it on the lab's Xeon E5-2690 v2, and as much as Kestrel's.
+
+**What an application has to change:**
+
+| | Before | Now |
+|---|---|---|
+| `options.MaxRequestBodySize` | 1 MiB by itself | `options.Limits.MaxRequestBodySize`, 30,000,000 by itself, as on Kestrel; `null` is no limit, 0 takes no body at all |
+| a second `Listen` or URL, an IPv6 address, a host's name in a URL | the start was refused | an endpoint for each; a name stands for every address, as on Kestrel |
+| `http://localhost:5000` | 127.0.0.1 | 127.0.0.1 and ::1 |
+| `http://*:5000`, `http://+:5000`, `http://[::]:5000` | every IPv4 address | every address of both families; an IPv4 client's is mapped then (`::ffff:203.0.113.7`), as on Kestrel |
+| `ConfigureKestrel`, the `Kestrel` section | no effect | they count, or the start is refused |
+| a `RejectionStatusCode` that is no error, a negative `Workers`, a `RetryAfter` of a day | 503, the default, 18 hours, without a word | `ArgumentOutOfRangeException` where it is set |
+| `new HttpAsmServer(options, loggerFactory)` | | `UseHttpAsm` alone makes one |
+
+### Fixed: `AllowSynchronousIO` is asked with each request of an ASP.NET Core application (2026-12-31)
+
+An application that changed it while it ran, on the options that .NET hands it, was heard one request late.
+
 ### Security: on io_uring, what the kernel had no memory for no longer goes out late, to whoever has the socket's number by then (2026-12-31)
 
 A server with `HTTPASM_SERVER_URING` hands its sends and receives over to the kernel together, once a turn. (epoll, the default, has nothing of this.) A kernel that has no memory for one of them takes fewer than it was given, or none, and the rest waited for the next turn. A connection that was closed in between, because its time was over say, had given its socket's number and its buffers back by then. So one client's octets could go to another

@@ -162,7 +162,7 @@ internal unsafe struct NativeServerOptions
     /// <summary>The full ring's answer's Retry-After in seconds; 0 sends none.</summary>
     public ushort RefusalRetryAfter;
     /// <summary>(M4 step 6a) The IPv6 address, network byte order (all zero: ::); listened on only under
-    /// HTTPASM_SERVER_IPV6's rule (P1 serves IPv6 endpoints).</summary>
+    /// HTTPASM_SERVER_IPV6's rule (<see cref="Native.ServerIpv6"/>).</summary>
     public fixed byte Address6[16];
     /// <summary>(M4 step 6b) A QUIC server configuration (httpasm_quic_config) for HTTP over QUIC beside TCP, or null:
     /// TCP alone. This server leaves it null until it serves HTTP/3 (M4 step 7, its P-steps after).</summary>
@@ -208,6 +208,9 @@ internal static unsafe partial class Native
     /// <summary>(M4 step 6a) HTTPASM_SERVER_IPV4: listen on <see cref="NativeServerOptions.Address4"/> alone (without
     /// it, an all-zero address with no IPv6 address listens on both families).</summary>
     internal const ushort ServerIpv4 = 0x0002;
+
+    /// <summary>(M4 step 6a) HTTPASM_SERVER_IPV6: listen on <see cref="NativeServerOptions.Address6"/>, where IPv4 clients never come as mapped addresses.</summary>
+    internal const ushort ServerIpv6 = 0x0004;
 
     /// <summary>HTTPASM_H1_RAW_TARGETS, of <see cref="HttpAsmH1Limits.Flags"/>: a target may hold every visible ASCII character but '#', and a '%' that
     /// begins no escape, whatever the version. Without it the library answers such a request with 400, before any app sees it.</summary>

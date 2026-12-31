@@ -1,18 +1,23 @@
-using System.Net;
-using System.Net.Sockets;
+using HttpAsm.AspNetCore.Kestrel.Internal;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 
 namespace HttpAsm.AspNetCore.Kestrel;
 
 /// <summary>
-/// The settings of <see cref="HttpAsmServer"/>. Kestrel's names and defaults where Kestrel has the
-/// setting (the owner's "mirror, no internals", 2026-12-05), and HttpAsm's own beside them. Not
-/// sealed, as the owner asked. This is P0's part of the mirror; P1 completes it (Limits, the
-/// endpoint and HTTPS defaults, UseHttps, the "Kestrel" configuration section).
+/// The settings of <see cref="HttpAsmServer"/>: Kestrel's, for this is Kestrel's own class, and HttpAsm's beside them. What an app says in <c>ConfigureKestrel</c>, and in the "Kestrel" section
+/// of its configuration, stands here as well, so one that moves over from Kestrel keeps its lines. Not sealed, as the owner asked.
 /// </summary>
-public class HttpAsmServerOptions
+/// <remarks>
+/// <para>An app's callbacks run in this order: those for Kestrel (<c>ConfigureKestrel</c>, <c>Configure&lt;KestrelServerOptions&gt;</c>), then those of <c>UseHttpAsm</c>, each group as it was
+/// registered. <c>IOptions&lt;KestrelServerOptions&gt;</c> gives the same object.</para>
+/// <para>What the server cannot do yet of Kestrel's settings it refuses by name as it starts, and never leaves out without a word: a limit that does not count, or an HTTPS endpoint that is none, is
+/// worse than a server that does not start. (Until 2026-12-31 it read none of Kestrel's settings. An HTTPS endpoint in appsettings.json was then served in the clear, on another port.)</para>
+/// <para>Footgun: everything here is read as the server starts, but for <see cref="KestrelServerOptions.AllowSynchronousIO"/>, which each request reads.</para>
+/// </remarks>
+public class HttpAsmServerOptions : KestrelServerOptions
 {
-    /// <summary>The endpoints set with <see cref="Listen(IPAddress, int)"/>, in order.</summary>
-    private readonly List<IPEndPoint> _listen = new();
+    /// <summary>Kestrel's defaults, and HttpAsm's. Made by .NET for the server as the first asks for it; one that an app makes by hand reaches no server.</summary>
+    public HttpAsmServerOptions() => Watch = new EndpointWatch(this);
 
     /// <summary>
     /// Where the app's code runs for each request; <see cref="HttpAsmExecutionModel.SinglethreadDecoupled"/>
@@ -21,58 +26,23 @@ public class HttpAsmServerOptions
     public HttpAsmExecutionModel ExecutionModel { get; set; } = HttpAsmExecutionModel.SinglethreadDecoupled;
 
     /// <summary>
-    /// How many assembly workers serve the connections: 0 (the default) means one per CPU the process
-    /// may run on, as Kestrel's socket transport sizes its I/O queues.
+    /// How many assembly workers serve the connections of each endpoint: 0 (the default) means one per CPU the process
+    /// may run on, as Kestrel's socket transport sizes its I/O queues. Footgun: Kestrel's endpoints share their queues, and
+    /// these do not share their workers yet: an app with many endpoints sets a number.
     /// </summary>
-    public int Workers { get; set; }
-
-    /// <summary>
-    /// Kestrel's AddServerHeader: whether answers carry "Server: HttpAsm" (true by default, as
-    /// Kestrel sends "Server: Kestrel"). An app that sets its own Server field keeps it.
-    /// </summary>
-    public bool AddServerHeader { get; set; } = true;
-
-    /// <summary>
-    /// Kestrel's AllowSynchronousIO: whether the app may read the request and write the answer with
-    /// synchronous calls (false by default). On an assembly worker (<see cref="HttpAsmExecutionModel.Inlined"/>
-    /// before the first await, <see cref="HttpAsmExecutionModel.Singlethread"/>) a synchronous call
-    /// that waits would wait on the worker itself, so streaming bodies (P2) refuse it there whatever
-    /// this says.
-    /// </summary>
-    public bool AllowSynchronousIO { get; set; }
+    /// <exception cref="ArgumentOutOfRangeException">The value set is negative.</exception>
+    public int Workers
+    {
+        get;
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            field = value;
+        }
+    }
 
     /// <summary>How the server refuses work it cannot take (the owner's picks of 2026-12-05).</summary>
     public HttpAsmAdmissionOptions Admission { get; } = new();
-
-    /// <summary>
-    /// The largest request body the server reads, in octets: past it the answer is 413. The body is
-    /// read whole before the app runs until streaming bodies come (P2), so this bounds the memory a
-    /// request holds; Kestrel's MaxRequestBodySize defaults to 30,000,000, this to 1 MiB, the
-    /// library's own default.
-    /// </summary>
-    public long MaxRequestBodySize { get; set; } = 1024 * 1024;
-
-    /// <summary>
-    /// Kestrel's Listen: serve on this address and port. P0 serves one IPv4 endpoint per server
-    /// (several listeners and IPv6 come in P1); a server with other endpoints refuses to start.
-    /// </summary>
-    /// <param name="address">The address; IPv4 for now.</param>
-    /// <param name="port">The port; 0 lets the kernel choose (the bound one is reported to hosting).</param>
-    /// <exception cref="ArgumentNullException"><paramref name="address"/> is null.</exception>
-    /// <exception cref="ArgumentOutOfRangeException"><paramref name="port"/> is not 0 to 65535.</exception>
-    /// <exception cref="NotSupportedException"><paramref name="address"/> is IPv6 (P1 adds it).</exception>
-    public void Listen(IPAddress address, int port)
-    {
-        ArgumentNullException.ThrowIfNull(address);
-        ArgumentOutOfRangeException.ThrowIfLessThan(port, 0);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(port, 65535);
-        if (address.AddressFamily != AddressFamily.InterNetwork)
-            throw new NotSupportedException($"HttpAsm serves IPv4 endpoints so far; {address} is {address.AddressFamily} (IPv6 comes with P1's listeners)");
-        _listen.Add(new IPEndPoint(address, port));
-    }
-
-    /// <summary>The endpoints set in code, in the order they were set.</summary>
-    internal IReadOnlyList<IPEndPoint> ListenEndpoints => _listen;
 
     /// <summary>
     /// <see cref="HttpAsmExecutionModel.SinglethreadDecoupled"/>: run every request on .NET's thread
@@ -108,6 +78,23 @@ public class HttpAsmServerOptions
 
     /// <summary>The value behind <see cref="RingSlots"/>.</summary>
     private int _ringSlots = 4096;
+
+    /// <summary>What sees the endpoints that the app gives these options, whichever way it does.</summary>
+    internal EndpointWatch Watch { get; }
+
+    /// <summary>
+    /// Kestrel's ConfigureEndpointDefaults: a callback over each endpoint that is made from here on, before the endpoint's own. The last one counts, in the place of any before it.
+    /// </summary>
+    /// <remarks>Its own here, for the place that Kestrel keeps for such a callback is the server's: that is how it sees the endpoints. Called on this object as a <see cref="KestrelServerOptions"/>, as
+    /// <c>ConfigureKestrel</c> has it, Kestrel's runs instead, and the server finds out behind that callback of the app's. Footgun: endpoints that the very same callback adds behind such a call
+    /// the server cannot see, and it does not start: hand that callback to <c>UseHttpAsm</c>, where the same lines work.</remarks>
+    /// <param name="configureOptions">Changes an endpoint's settings, its protocols say.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="configureOptions"/> is null.</exception>
+    public new void ConfigureEndpointDefaults(Action<ListenOptions> configureOptions)
+    {
+        ArgumentNullException.ThrowIfNull(configureOptions);
+        Watch.Defaults = configureOptions;
+    }
 }
 
 /// <summary>
@@ -118,18 +105,48 @@ public class HttpAsmServerOptions
 public sealed class HttpAsmAdmissionOptions
 {
     /// <summary>
-    /// The most requests in flight (received and not yet answered) at once; null (the default)
+    /// The most requests in flight (received and not yet answered) at once, over all of the server's endpoints; null (the default)
     /// means no limit and no counting at all.
     /// </summary>
-    public int? MaxRequestsInFlight { get; set; }
+    /// <exception cref="ArgumentOutOfRangeException">The value set is zero, with which no request would ever be served, or negative.</exception>
+    public int? MaxRequestsInFlight
+    {
+        get;
+        set
+        {
+            if (value <= 0)
+                throw new ArgumentOutOfRangeException(nameof(value), value, "MaxRequestsInFlight must be positive, or null for no limit.");
+            field = value;
+        }
+    }
 
     /// <summary>
     /// The status a refused HTTP/1.1 request gets: 503 by default (RFC 9110 15.6.4: the server is
     /// overloaded), or 429 (RFC 6585 4: this client asked too much); explained by its reason phrase.
     /// HTTP/2 refuses with REFUSED_STREAM instead, whatever this says.
     /// </summary>
-    public int RejectionStatusCode { get; set; } = 503;
+    /// <exception cref="ArgumentOutOfRangeException">The value set is no error, 400 to 599: any other would tell a client that its request was served, or is elsewhere.</exception>
+    public int RejectionStatusCode
+    {
+        get;
+        set
+        {
+            if (value is < 400 or > 599)
+                throw new ArgumentOutOfRangeException(nameof(value), value, "RejectionStatusCode must be an error, from 400 to 599.");
+            field = value;
+        }
+    } = 503;
 
-    /// <summary>The Retry-After a refusal carries, in whole seconds; null sends none. One second by default.</summary>
-    public TimeSpan? RetryAfter { get; set; } = TimeSpan.FromSeconds(1);
+    /// <summary>The Retry-After a refusal carries, in whole seconds, a part of one counting as one; null or zero sends none. One second by default.</summary>
+    /// <exception cref="ArgumentOutOfRangeException">The value set is negative, or more than 65,535 seconds (18 hours), which is what the library has room for.</exception>
+    public TimeSpan? RetryAfter
+    {
+        get;
+        set
+        {
+            if (value < TimeSpan.Zero || value > TimeSpan.FromSeconds(ushort.MaxValue))
+                throw new ArgumentOutOfRangeException(nameof(value), value, "RetryAfter must be from zero to 65,535 seconds, or null.");
+            field = value;
+        }
+    } = TimeSpan.FromSeconds(1);
 }

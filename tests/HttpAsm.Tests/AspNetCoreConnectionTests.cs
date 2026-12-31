@@ -187,7 +187,7 @@ public sealed class AspNetCoreConnectionTests
 
     /// <summary>
     /// A server that listens on every address says its port, and of its address nothing, where Kestrel names the one that the client reached. An IPv4
-    /// client's address is IPv4, where Kestrel's for all addresses of both families has it mapped to IPv6.
+    /// client's address is mapped to IPv6 where the server listens for both families, as on Kestrel, which has one socket for the two.
     /// </summary>
     /// <param name="server">The server.</param>
     /// <returns>The test.</returns>
@@ -205,8 +205,26 @@ public sealed class AspNetCoreConnectionTests
         await using (Host host = await StartAsync(server, app => app.Run(context => Answer(context, Told(context))), "http://*:0"))
         {
             using var client = new RawConnection(host.Port, local: IPAddress.Parse("127.0.0.7"));
-            string mapped = kestrel && Socket.OSSupportsIPv6 ? "::ffff:" : "";
+            string mapped = Socket.OSSupportsIPv6 ? "::ffff:" : "";
             Assert.Equal($"{mapped}127.0.0.7 {client.LocalPort} {(kestrel ? mapped + "127.0.0.1" : "none")} {host.Port}", Ask(client, "/"));
+        }
+    }
+
+    /// <summary>A client of either family finds the server's address of its own family: "localhost" is two addresses, and what one client was told no other is.</summary>
+    /// <param name="server">The server.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Servers))]
+    public async Task EachFamilyIsToldItsOwnAddresses(string server)
+    {
+        Platform.RequireLinuxX64();
+        Assert.SkipUnless(AspNetCoreApp.HasIPv6, "This machine has no ::1.");
+        int port = AspNetCoreApp.FreePorts(1);
+        await using Host host = await StartAsync(server, app => app.Run(context => Answer(context, Told(context))), $"http://localhost:{port}");
+        foreach (IPAddress address in new[] { IPAddress.IPv6Loopback, IPAddress.Loopback, IPAddress.IPv6Loopback })
+        {
+            using var client = new RawConnection(port, remote: address);
+            Assert.Equal($"{address} {client.LocalPort} {address} {port}", Ask(client, "/"));
         }
     }
 
