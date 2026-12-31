@@ -1631,11 +1631,24 @@ public sealed class QuicServerTests
 
     /// <summary>Stopped and started again, the server serves QUIC on the same port (a start with steering drawn anew, every
     /// worker's ID table emptied and keyed again).</summary>
+    /// <remarks>Between a stop and a start the port's UDP side is anybody's (<see cref="HeldPort"/>), and a socket of a test beside this one that asks for any port may be given it: the server moves then, as httpasm.h says of
+    /// port 0, and nothing is wrong (CI run 52932529745, 2026-12-31). So a server that moved is let go of and another one tried, up to five times.</remarks>
     [Fact]
     public void ServesQuicAgainAfterARestart()
     {
         Platform.RequireLinuxX64();
         using var quic = new QuicServerConfig();
+        for (int attempt = 1; !Restarts(quic, mayMove: attempt < 5); attempt++)
+        {
+        }
+    }
+
+    /// <summary>One attempt of <see cref="ServesQuicAgainAfterARestart"/>: a server that is stopped and started twice, and serves each time.</summary>
+    /// <param name="quic">The QUIC configuration.</param>
+    /// <param name="mayMove">Whether a server that comes back at another port returns false rather than failing.</param>
+    /// <returns>Whether it was at one port all along.</returns>
+    private static bool Restarts(QuicServerConfig quic, bool mayMove)
+    {
         using var server = new TestServer(x => x.Respond(200, x.Target), workers: 3, edit: quic.Options());
         using var world = HqWorld();
         int port = server.Port;
@@ -1645,6 +1658,11 @@ public sealed class QuicServerTests
             {
                 server.Stop();
                 Assert.Equal(0, server.Start());
+                if (mayMove && server.Port != port)
+                {
+                    return false;
+                }
+
                 Assert.Equal(port, server.Port);
             }
 
@@ -1652,6 +1670,8 @@ public sealed class QuicServerTests
             Assert.True(client.Connect());
             Assert.Equal($"/round{round}", Encoding.ASCII.GetString(client.Get($"/round{round}").Body));
         }
+
+        return true;
     }
 
     /// <summary>
