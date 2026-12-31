@@ -50,7 +50,7 @@ struc httpasm_server_options
     .tls_select_context: resq 1 ; its first argument
     ; (2026-12-31) Who judges the certificates that clients show, and who gets back what is kept with a connection (httpasm.h)
     .tls_judge:         resq 1  ; int (*)(void *context, httpasm_tls_question *question, const httpasm_tls13_connection *tls,
-                                ; const httpasm_tls13_server_config *config): 0, an alert, or HTTPASM_TLS_LATER. Needs .tls
+                                ; const httpasm_tls13_server_config *config): 0, an alert, or HTTPASM_TLS_LATER. Needs .tls or .quic
     .tls_judge_context: resq 1  ; its first argument
     .connection_end:    resq 1  ; void (*)(void *context, void *state), as such a connection is gone
     .connection_end_context: resq 1 ; its first argument
@@ -74,7 +74,8 @@ HTTPASM_SERVER_NO_LISTEN    equ 0x0040  ; (M5's client, C0) no listener: the wor
 ; One version alone in the clear (httpasm.h). Over TLS the configuration's protocols say it, and neither is taken beside one.
 HTTPASM_SERVER_HTTP1_ONLY   equ 0x0080  ; HTTP/2's preface is answered with a GOAWAY, HTTP_1_1_REQUIRED
 HTTPASM_SERVER_HTTP2_ONLY   equ 0x0100  ; an HTTP/1.x request is answered with a 400 that says why
-HTTPASM_SERVER_FLAGS        equ HTTPASM_SERVER_URING | HTTPASM_SERVER_IPV4 | HTTPASM_SERVER_IPV6 | HTTPASM_SERVER_QUIC_RETRY | HTTPASM_SERVER_NO_ALT_SVC | HTTPASM_SERVER_XDP_COPY | HTTPASM_SERVER_NO_LISTEN | HTTPASM_SERVER_HTTP1_ONLY | HTTPASM_SERVER_HTTP2_ONLY ; every flag known
+HTTPASM_SERVER_HTTP3_ONLY   equ 0x0200  ; (2026-12-31) QUIC's sockets alone: no TCP listener (httpasm.h)
+HTTPASM_SERVER_FLAGS        equ HTTPASM_SERVER_URING | HTTPASM_SERVER_IPV4 | HTTPASM_SERVER_IPV6 | HTTPASM_SERVER_QUIC_RETRY | HTTPASM_SERVER_NO_ALT_SVC | HTTPASM_SERVER_XDP_COPY | HTTPASM_SERVER_NO_LISTEN | HTTPASM_SERVER_HTTP1_ONLY | HTTPASM_SERVER_HTTP2_ONLY | HTTPASM_SERVER_HTTP3_ONLY ; every flag known
 ; (M4 step 11b) httpasm_server_xdp_stats's answer: the AF_XDP datapath's counts since the start, every worker's summed.
 struc httpasm_xdp_stats
     .received:          resq 1  ; frames taken from the NIC's rings and handed to QUIC
@@ -566,6 +567,7 @@ extern httpasm_exchange_refuse      ; int (exchange, status, retry_after): 4xx/5
 extern httpasm_exchange_push        ; httpasm_exchange * (exchange, promised): server push (M4 step 8), or 0
 extern httpasm_exchange_tls         ; const httpasm_tls13_connection * (exchange): HTTPS's state, or 0
 extern httpasm_exchange_peer        ; int (exchange, httpasm_address *peer): the client's (phase G)
+extern httpasm_exchange_local       ; int (exchange, httpasm_address *local): ours, that the client speaks to (2026-12-31)
 extern httpasm_exchange_connection_state ; void * (exchange, void *state): what the program keeps with the connection
 extern httpasm_tls_answer           ; int (httpasm_tls_question *, uint32_t alert, uint32_t flags, void *state): 0, -EINVAL
 extern httpasm_client_connect       ; httpasm_client * (const httpasm_address *, timeout_ms, int *error)

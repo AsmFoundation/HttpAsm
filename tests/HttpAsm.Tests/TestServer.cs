@@ -330,6 +330,7 @@ internal sealed unsafe class TestServer : IDisposable
             TlsSelectContext = tlsSelectContext,
         };
         edit?.Invoke(ref options);
+        overTcp = (options.Flags & ServerIo.Http3Only) == 0;
         int error = 0;
         server = Native.ServerCreate(&options, &error);
         if (server == 0)
@@ -371,6 +372,9 @@ internal sealed unsafe class TestServer : IDisposable
 
     /// <summary>(M5's client, C5) <see cref="Port"/> kept for this server while it is stopped, or null.</summary>
     private HeldPort? held;
+
+    /// <summary>Whether it listens over TCP: one of HTTP/3 alone has no TCP port to keep, and a socket of ours at its UDP port would send it elsewhere.</summary>
+    private readonly bool overTcp;
 
     /// <summary>(M4 step 6a) The families its listeners serve now: <see cref="ServerIo.Ipv4"/> and
     /// <see cref="ServerIo.Ipv6"/> bits, 0 while stopped.</summary>
@@ -433,7 +437,7 @@ internal sealed unsafe class TestServer : IDisposable
         lock (life)
         {
             ObjectDisposedException.ThrowIf(server == 0, this);
-            held ??= new HeldPort(Port, Listening);                     // before its listeners close: there is no moment in which the port is anybody's
+            held ??= overTcp ? new HeldPort(Port, Listening) : null;    // before its listeners close: there is no moment in which the port is anybody's
             Native.ServerStop(server);
         }
     }

@@ -116,7 +116,14 @@ public sealed class AspNetCoreClientCertificatesTests(AspNetCoreClientCertificat
     /// <param name="Say">Says it, for a port.</param>
     /// <param name="In">Who comes in, by <see cref="Client.Who"/>, over either version of TLS: "*" for all.</param>
     /// <param name="Clients">Who comes; none: <see cref="s_clients"/>. <paramref name="In"/> has the names that they ask for then, "friend@a.example.org".</param>
-    private sealed record Setting(Action<WebApplicationBuilder, int, Asked> Say, string In, params Client[] Clients);
+    private sealed record Setting(Action<WebApplicationBuilder, int, Asked> Say, string In, params Client[] Clients)
+    {
+        /// <summary>The names among those that have protocols of their own without HTTP/3, so that an endpoint which has it has it not for them.</summary>
+        public string[] WithoutHttp3 { get; init; } = [];
+
+        /// <summary>Whether the names are the configuration's ("Sni"), for which Kestrel has no HTTP/3 at all.</summary>
+        public bool HasSni { get; init; }
+    }
 
     /// <summary>A way that is said of the settings of one endpoint in code.</summary>
     /// <param name="set">Says it.</param>
@@ -224,10 +231,21 @@ public sealed class AspNetCoreClientCertificatesTests(AspNetCoreClientCertificat
         ["names, each with a mode of its own"] = Configured("friend@a.example.org, friend@b.example.org, nobody@b.example.org, friend@c.example.org, nobody@c.example.org", s_names,
             ("Endpoints:Web:Sni:a.example.org:ClientCertificateMode", "RequireCertificate"), ("Endpoints:Web:Sni:b.example.org:ClientCertificateMode", "AllowCertificate"),
             ("Endpoints:Web:Sni:*.example.org:ClientCertificateMode", "NoCertificate"), ("Endpoints:Web:Sni:a.example.org:Certificate:Path", "~/other.pfx"),
-            ("Endpoints:Web:Sni:a.example.org:Certificate:Password", HttpsCertificates.Password)),
+            ("Endpoints:Web:Sni:a.example.org:Certificate:Password", HttpsCertificates.Password)) with { HasSni = true },
+        // (The names' modes stand in the configuration, and their certificates come from the app's code, once a client has said which name it means: two halves of what the client gets that meet in its handshake.)
+        ["names, each with a mode of its own, and a selector"] = new((b, port, asked) =>
+        {
+            Configured("", s_names, ("Endpoints:Web:Sni:a.example.org:ClientCertificateMode", "RequireCertificate"), ("Endpoints:Web:Sni:b.example.org:ClientCertificateMode", "AllowCertificate"),
+                ("Endpoints:Web:Sni:*.example.org:ClientCertificateMode", "NoCertificate")).Say(b, port, asked);
+            b.WebHost.ConfigureKestrel(o => o.ConfigureHttpsDefaults(https =>
+            {
+                https.ServerCertificateSelector = (_, name) => name == "a.example.org" ? asked.Own.Servers.Own : asked.Own.Servers.Other;
+                https.ClientCertificateValidation = asked.Judge(static (_, _, _) => true);
+            }));
+        }, "friend@a.example.org, friend@b.example.org, nobody@b.example.org, friend@c.example.org, nobody@c.example.org", s_names) { HasSni = true },
         ["names that leave it to the endpoint"] = Configured("friend@a.example.org, friend@b.example.org, nobody@b.example.org, friend@c.example.org, friend@other.test", s_names,
             ("Endpoints:Web:ClientCertificateMode", "RequireCertificate"), ("Endpoints:Web:Sni:b.example.org:ClientCertificateMode", "NoCertificate"), ("Endpoints:Web:Sni:a.example.org:Protocols", "Http1"),
-            ("Endpoints:Web:Sni:*:Protocols", "Http1AndHttp2")),
+            ("Endpoints:Web:Sni:*:Protocols", "Http1AndHttp2")) with { HasSni = true, WithoutHttp3 = ["a.example.org", "c.example.org", "other.test"] },
     };
 
     /// <summary>The ways' names.</summary>
@@ -281,6 +299,81 @@ public sealed class AspNetCoreClientCertificatesTests(AspNetCoreClientCertificat
             all.Append($"{client}: {(isRefused ? "refused" : saw)}; asked {asked.Taken()}\n");
         }
         return (all.ToString(), string.Join('\n', came));
+    }
+
+    /// <summary>
+    /// Over HTTP/3 the same clients come in and the same are refused as over HTTP/2, the callback is asked the same about each, once, and a request is told the same: whichever way an app asks for certificates, it asks for them over every
+    /// version of HTTP that its endpoint has.
+    /// </summary>
+    /// <param name="setting">Which of <see cref="Settings"/>.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Settings))]
+    public async Task WhoComesInOverHttp3IsWhoDoesOverHttp2(string setting)
+    {
+        Platform.RequireLinuxX64();
+        Setting asks = s_settings[setting];
+        int port = AspNetCoreApp.FreePorts(1);
+        var asked = new Asked(certificates);
+        await using AspNetCoreApp app = await StartWithHttp3("httpasm", asks, port, asked, Tell);
+        foreach (Client client in (asks.Clients.Length == 0 ? s_clients : asks.Clients).Where(static client => client.Versions == SslProtocols.None && client.Protocols == "h2 http/1.1"))
+        {
+            string two = Met(TlsVisitor.Visit(port, client.Name, mine: certificates.Clients.All[client.Who])), three = Met(Http3Visitor.Visit(port, client.Name, certificates.Clients.All[client.Who]));
+            // (An endpoint that has TLS 1.2 alone has it over TCP: QUIC is TLS 1.3.)
+            Assert.Equal($"{client}: {(asks.WithoutHttp3.Contains(client.Name) ? "refused; asked nothing" : two.Replace("Tls12", "Tls13"))}", $"{client}: {three.Replace("h3", "h2").Replace("HTTP/3", "HTTP/2")}");
+        }
+
+        string Met(string saw) => $"{(saw == "no handshake" || saw.EndsWith(": closed", StringComparison.Ordinal) ? "refused" : saw)}; asked {asked.Taken()}";
+    }
+
+    /// <summary>Starts an app that asks for certificates in one way, with HTTP/3 at its endpoint beside the others.</summary>
+    /// <param name="server">The server.</param>
+    /// <param name="setting">The way.</param>
+    /// <param name="port">Its port.</param>
+    /// <param name="asked">Writes down what the callback is asked.</param>
+    /// <param name="map">Makes the app.</param>
+    /// <returns>The app, started.</returns>
+    private Task<AspNetCoreApp> StartWithHttp3(string server, Setting setting, int port, Asked asked, Action<WebApplication> map) => AspNetCoreApp.StartAsync(server, builder =>
+    {
+        builder.WebHost.ConfigureKestrel(static o => o.ConfigureEndpointDefaults(static listen => listen.Protocols = HttpProtocols.Http1AndHttp2AndHttp3));
+        setting.Say(builder, port, asked);
+        foreach ((string key, string? value) in builder.Configuration.AsEnumerable().ToArray())
+            if (value?.StartsWith("~/", StringComparison.Ordinal) == true)
+                builder.Configuration[key] = certificates.Servers.In(value[2..]);
+    }, map);
+
+    /// <summary>
+    /// On Kestrel the same clients come in over HTTP/3, by the same judgement of the same chain; but for the names of the configuration's "Sni", with which it has no HTTP/3.
+    /// </summary>
+    /// <remarks>
+    /// Its callback is not asked quite the same there as over TCP, which this server goes by over either: .NET's QUIC puts the client's own certificate among those that came with it, too, and where a callback chooses the server's certificate
+    /// it holds the client's against the name that the client asked for, a server's (RemoteCertificateNameMismatch).
+    /// </remarks>
+    /// <param name="setting">Which of <see cref="Settings"/>.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Settings))]
+    public async Task KestrelLetsTheSameInOverHttp3(string setting)
+    {
+        AspNetCoreApp.RequireHttp3Of("kestrel");
+        Setting asks = s_settings[setting];
+        var met = new Dictionary<string, List<string>>();
+        foreach (string server in new[] { "kestrel", "httpasm" })
+        {
+            var asked = new Asked(certificates);
+            int port = AspNetCoreApp.FreePorts(1);
+            await using AspNetCoreApp app = await StartWithHttp3(server, asks, port, asked, static app => app.Run(static context => Say(context, $"{context.Connection.ClientCertificate?.Subject ?? "nobody"}")));
+            met[server] = [];
+            foreach (Client client in (asks.Clients.Length == 0 ? s_clients : asks.Clients).Where(static client => client.Versions == SslProtocols.None && client.Protocols == "h2 http/1.1"))
+            {
+                string saw = Http3Visitor.Visit(port, client.Name, certificates.Clients.All[client.Who]);
+                if (asks.HasSni && server == "kestrel")
+                    Assert.Equal("no handshake", saw);
+                else if (!asks.HasSni)
+                    met[server].Add($"{client}: {(saw == "no handshake" || saw.EndsWith(": closed", StringComparison.Ordinal) ? "refused" : saw)}; asked {asked.Taken().Split(", beside it")[0].Replace("RemoteCertificateNameMismatch, ", "")}");
+            }
+        }
+        Assert.Equal(string.Join('\n', met["kestrel"]), string.Join('\n', met["httpasm"]));
     }
 
     /// <summary>The app: it tells what a request knows of its client, by each of the ways to ask, and of the connection's TLS.</summary>
@@ -500,9 +593,16 @@ public sealed class AspNetCoreClientCertificatesTests(AspNetCoreClientCertificat
     /// <param name="port">The endpoint's port.</param>
     /// <param name="mode">Whether a client has to have one.</param>
     /// <param name="judge">The app's callback; null: any certificate will do.</param>
-    private void Ask(WebApplicationBuilder builder, int port, ClientCertificateMode mode = ClientCertificateMode.AllowCertificate, Func<X509Certificate2, X509Chain?, SslPolicyErrors, bool>? judge = null) =>
+    /// <param name="protocols">The endpoint's versions of HTTP.</param>
+    private void Ask(WebApplicationBuilder builder, int port, ClientCertificateMode mode = ClientCertificateMode.AllowCertificate, Func<X509Certificate2, X509Chain?, SslPolicyErrors, bool>? judge = null,
+        HttpProtocols protocols = HttpProtocols.Http1AndHttp2) =>
         builder.WebHost.ConfigureKestrel(o => o.Listen(IPAddress.Loopback, port, listen => listen.UseHttps(certificates.Servers.Own, https =>
-            (https.ClientCertificateMode, https.ClientCertificateValidation) = (mode, judge ?? ((_, _, _) => true)))));
+            (https.ClientCertificateMode, https.ClientCertificateValidation) = (mode, judge ?? ((_, _, _) => true))).Protocols = protocols));
+
+    /// <summary>The versions that an endpoint gets which is visited over each that its server can speak here: this one all three, and Kestrel, whose HTTP/3 has tests of its own, those of TCP.</summary>
+    /// <param name="server">The server.</param>
+    /// <returns>The versions.</returns>
+    private static HttpProtocols AllOf(string server) => server == "kestrel" ? HttpProtocols.Http1AndHttp2 : HttpProtocols.Http1AndHttp2AndHttp3;
 
     /// <summary>
     /// Every request of a connection finds the same object for its client's certificate, those of an HTTP/2 connection that run at once too, and it is the one that the app's callback was asked about: so an app may keep what it has worked
@@ -816,7 +916,7 @@ public sealed class AspNetCoreClientCertificatesTests(AspNetCoreClientCertificat
             https.ServerCertificateSelector = (_, _) => certificates.Servers.Own;
             https.ClientCertificateMode = ClientCertificateMode.AllowCertificate;
             https.AllowAnyClientCertificate();
-        }))), app => app.Run(context =>
+        }).Protocols = AllOf(server))), app => app.Run(context =>
         {
             context.Response.ContentLength = 0;
             if (context.Request.Path == "/later")
@@ -834,12 +934,14 @@ public sealed class AspNetCoreClientCertificatesTests(AspNetCoreClientCertificat
         {
             Assert.StartsWith("Tls13 h2 CN=own: 200 ", TlsVisitor.Visit(port, names[i % 2], mine: certificates.Clients.All[who[i % 2]], path: "/later"));
             Assert.StartsWith("Tls12 http/1.1 CN=own: 200 ", TlsVisitor.Visit(port, names[1 - i % 2], "http/1.1", SslProtocols.Tls12, certificates.Clients.All[who[1 - i % 2]]));
+            if (server != "kestrel")
+                Assert.StartsWith("Tls13 h3 CN=own: 200 ", Http3Visitor.Visit(port, names[i % 2], certificates.Clients.All[who[1 - i % 2]], path: "/later"));
         }
-        await AspNetCoreEndpointsTests.Until("every request has ended", () => told.Count == 3 * Rounds);
+        await AspNetCoreEndpointsTests.Until("every request has ended", () => told.Count == (server == "kestrel" ? 3 : 5) * Rounds);
         IEnumerable<string> expected = Enumerable.Range(0, Rounds).SelectMany(i => new[]
         {
             $"completed CN={who[i % 2]} Tls13 {names[i % 2]} h2", $"ended CN={who[i % 2]} Tls13 {names[i % 2]} h2", $"ended CN={who[1 - i % 2]} Tls12 {names[1 - i % 2]} http/1.1",
-        });
+        }.Concat(server == "kestrel" ? [] : [$"completed CN={who[1 - i % 2]} Tls13 {names[i % 2]} h3", $"ended CN={who[1 - i % 2]} Tls13 {names[i % 2]} h3"]));
         Assert.Equal(expected.Order(StringComparer.Ordinal), told.Order(StringComparer.Ordinal));
     }
 
@@ -875,7 +977,7 @@ public sealed class AspNetCoreClientCertificatesTests(AspNetCoreClientCertificat
             https.ServerCertificateSelector = (_, _) => certificates.Servers.Own;
             https.ClientCertificateMode = ClientCertificateMode.AllowCertificate;
             https.AllowAnyClientCertificate();
-        }))), app => app.Run(context =>
+        }).Protocols = HttpProtocols.Http1AndHttp2AndHttp3)), app => app.Run(context =>
         {
             kept.Enqueue((context.Features.Get<ITlsConnectionFeature>()!, context.Features.Get<ITlsHandshakeFeature>()!));
             context.Response.ContentLength = 0;
@@ -884,7 +986,9 @@ public sealed class AspNetCoreClientCertificatesTests(AspNetCoreClientCertificat
         string[] who = ["friend", "self", "rsa"];
         foreach (string one in who)
             Assert.StartsWith("Tls13 h2 CN=own: 200 ", TlsVisitor.Visit(port, one + ".example", mine: certificates.Clients.All[one]));
-        Assert.Equal(who.Select(static one => $"CN={one} {one}.example"), kept.Select(static of => $"{of.Client.ClientCertificate?.Subject} {of.Handshake.HostName}"));
+        foreach (string one in who)
+            Assert.StartsWith("Tls13 h3 CN=own: 200 ", Http3Visitor.Visit(port, one + ".example", certificates.Clients.All[one]));
+        Assert.Equal([.. who.Concat(who).Select(static one => $"CN={one} {one}.example")], kept.Select(static of => $"{of.Client.ClientCertificate?.Subject} {of.Handshake.HostName}"));
     }
 
     // ---- sessions ----------------------------------------------------------------------------------------------
@@ -994,6 +1098,198 @@ public sealed class AspNetCoreClientCertificatesTests(AspNetCoreClientCertificat
         }
     }
 
+    // ---- over HTTP/3 -------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Whoever is refused over HTTP/3 hears why by the alerts that it would hear over TLS 1.3 on TCP, each as the code that its connection is closed with (RFC 9001 4.8); and the log says the same of it.
+    /// </summary>
+    /// <param name="model">How the server runs the app.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(AspNetCoreServerTests.Models), MemberType = typeof(AspNetCoreServerTests))]
+    public async Task WhoIsRefusedOverHttp3IsToldWhyToo(string model)
+    {
+        Platform.RequireLinuxX64();
+        int port = AspNetCoreApp.FreePorts(1);
+        await using AspNetCoreApp app = await AspNetCoreApp.StartAsync(model, builder => Ask(builder, port, ClientCertificateMode.RequireCertificate, (certificate, chain, _) =>
+        {
+            bool isInOrder = IsOf(certificate, chain!, certificates.Clients.Root);
+            return certificate.Subject switch { "CN=rsa" => Fail(), "CN=anybody" => false, _ => isInOrder };
+        }, HttpProtocols.Http3), Tell);
+        foreach ((string who, uint why) in new (string, uint)[]
+        {
+            // (unknown_ca, certificate_expired, bad_certificate, internal_error, certificate_required.)
+            ("friend alone", 48), ("self", 48), ("late", 45), ("early", 45), ("server", 42), ("anybody", 42), ("rsa", 80), ("nobody", 116),
+        })
+        {
+            using Http3Visitor visitor = Http3Visitor.Connect(port, mine: certificates.Clients.All[who]);
+            Assert.Equal((who, "closed", (uint?)why), (who, visitor.Get(), visitor.Alert));
+        }
+        Assert.StartsWith("Tls13 h3 CN=own: 200 CN=friend,", Http3Visitor.Visit(port, mine: certificates.Clients.All["friend"]));
+        Journal.Line failure = Assert.Single(app.Journal.Lines, static line => line.Level >= LogLevel.Warning);
+        Assert.Equal((LogLevel.Error, $"https://127.0.0.1:{port}: a client's certificate could not be judged, or the ClientCertificateValidation failed; the client was refused.", "mine"), (failure.Level, failure.Text, failure.Error?.Message));
+        Assert.Equal(6, app.Journal.Lines.Count(static line => line.Level == LogLevel.Debug && line.Text.Contains("a client's certificate was refused")));
+    }
+
+    /// <summary>
+    /// Every request of an HTTP/3 connection finds the same object for its client's certificate, those that run at once too: the one that the callback was asked about, once. An app's own certificate for one request is that request's alone.
+    /// </summary>
+    /// <param name="model">How the server runs the app.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(AspNetCoreServerTests.Models), MemberType = typeof(AspNetCoreServerTests))]
+    public async Task EveryRequestOfAnHttp3ConnectionFindsTheSameCertificate(string model)
+    {
+        Platform.RequireLinuxX64();
+        int port = AspNetCoreApp.FreePorts(1);
+        var judged = new ConcurrentQueue<X509Certificate2>();
+        var found = new ConcurrentQueue<X509Certificate2?>();
+        using var all = new CountdownEvent(20);
+        X509Certificate2 other = certificates.Clients.All["self"]!.TargetCertificate;
+        await using AspNetCoreApp app = await AspNetCoreApp.StartAsync(model, builder => Ask(builder, port, judge: (certificate, _, _) =>
+        {
+            judged.Enqueue(certificate);
+            return true;
+        }, protocols: HttpProtocols.Http3), app => app.Run(async context =>
+        {
+            if (context.Request.Path == "/set")
+                context.Connection.ClientCertificate = other;
+            found.Enqueue(context.Connection.ClientCertificate);
+            if (context.Request.Path == "/together")
+            {
+                all.Signal();
+                while (!all.IsSet)
+                    await Task.Delay(1);
+                found.Enqueue(await context.Connection.GetClientCertificateAsync());
+            }
+            context.Response.ContentLength = 0;
+        }));
+        using Http3Visitor visitor = Http3Visitor.Connect(port, mine: certificates.Clients.All["friend"]);
+        ulong[] asked = [.. Enumerable.Range(0, 20).Select(_ => visitor.Wire.Send(H3Client.Request("GET", "/together")))];
+        Assert.All(asked, stream => Assert.Equal(200, visitor.Wire.Await(stream, 20_000).Code));
+        foreach (string path in new[] { "/set", "/" })
+            Assert.Equal("200 ", visitor.Get(path));
+        Assert.Equal([.. Enumerable.Repeat(Assert.Single(judged), 40), other, judged.Single()], found.ToArray());
+    }
+
+    /// <summary>
+    /// Over HTTP/3, too, only who shows no certificate, where that is allowed, gets a ticket and goes on with its session; who shows one is judged with each connection. A ticket of an endpoint that did not ask opens nothing where one is
+    /// asked for.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task OnlyWhoShowsNoCertificateGoesOnWithItsSessionOverHttp3()
+    {
+        Platform.RequireLinuxX64();
+        int port = AspNetCoreApp.FreePorts(2), judged = 0;
+        bool Count(X509Certificate2 certificate, X509Chain? chain, SslPolicyErrors errors) => Interlocked.Increment(ref judged) > 0;
+        await using AspNetCoreApp app = await AspNetCoreApp.StartAsync("httpasm", builder =>
+        {
+            Ask(builder, port, ClientCertificateMode.AllowCertificate, Count, HttpProtocols.Http3);
+            Ask(builder, port + 1, ClientCertificateMode.RequireCertificate, Count, HttpProtocols.Http3);
+        }, Tell);
+        using var world = new QuicWorld();
+        world.Tickets.UseRealTime();
+        List<byte[]> sessions = Came(0, null, null, isResumed: false);
+        Assert.NotEmpty(sessions);
+        Came(0, null, sessions[0], isResumed: true);
+        for (int i = 1; i <= 3; i++)
+        {
+            Assert.Empty(Came(i % 2, "friend", null, isResumed: false));
+            Assert.Equal(i, Volatile.Read(ref judged));
+        }
+        using Http3Visitor visitor = Http3Visitor.Connect(port + 1, world: world, session: sessions[0]);
+        Assert.Equal((false, "closed", (uint?)116), (visitor.IsResumed, visitor.Get(), visitor.Alert));
+
+        // One connection: two requests and their answers, behind the second of which every ticket has come; the sessions that it leaves behind.
+        List<byte[]> Came(int offset, string? who, byte[]? with, bool isResumed)
+        {
+            using Http3Visitor visitor = Http3Visitor.Connect(port + offset, mine: who is null ? null : certificates.Clients.All[who], world: world, session: with);
+            Assert.Equal(isResumed, visitor.IsResumed);
+            for (int i = 0; i < 2; i++)
+                Assert.StartsWith($"200 {(who is null ? "nobody" : $"CN={who}")}, whoever asks", visitor.Get());
+            return [.. visitor.Sessions];
+        }
+    }
+
+    /// <summary>
+    /// While clients over HTTP/3 are being judged the others are served, over either transport and by the same workers. Their connections live on meanwhile, longer than a datagram is waited for, and their requests are answered behind the
+    /// callback's word.
+    /// </summary>
+    /// <param name="model">How the server runs the app.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(AspNetCoreServerTests.Models), MemberType = typeof(AspNetCoreServerTests))]
+    public async Task OthersAreServedWhileAClientOverHttp3IsJudged(string model)
+    {
+        Platform.RequireLinuxX64();
+        int port = AspNetCoreApp.FreePorts(1);
+        using var goOn = new ManualResetEventSlim();
+        using var asked = new SemaphoreSlim(0);
+        await using AspNetCoreApp app = await AspNetCoreApp.StartAsync(model, builder => Ask(builder, port, judge: (_, _, _) =>
+        {
+            asked.Release();
+            return goOn.Wait(TimeSpan.FromSeconds(60));
+        }, protocols: HttpProtocols.Http1AndHttp2AndHttp3), Tell);
+        Task<string>[] waiting = [.. Enumerable.Range(0, 3).Select(_ => Task.Factory.StartNew(() => Http3Visitor.Visit(port, mine: certificates.Clients.All["friend"]), Ct, TaskCreationOptions.LongRunning, TaskScheduler.Default))];
+        try
+        {
+            foreach (Task _ in waiting)
+                Assert.True(await asked.WaitAsync(20_000, Ct), "nobody was asked");
+            long began = Environment.TickCount64;
+            for (int i = 0; i < 20 || Environment.TickCount64 - began < 1_500; i++)
+                Assert.StartsWith($"Tls13 {(i % 2 == 0 ? "h2" : "h3")} CN=own: 200 nobody, whoever asks", i % 2 == 0 ? TlsVisitor.Visit(port) : Http3Visitor.Visit(port));
+            Assert.All(waiting, static one => Assert.False(one.IsCompleted));
+        }
+        finally
+        {
+            goOn.Set();
+        }
+        Assert.All(await Task.WhenAll(waiting), static saw => Assert.StartsWith("Tls13 h3 CN=own: 200 CN=friend, whoever asks", saw));
+    }
+
+    /// <summary>A client over HTTP/3 may be gone before it is judged, whichever way the judge goes then: the server serves on, and nothing is left of the client. One that goes without a word is gone with the server at the latest.</summary>
+    /// <param name="isLetIn">What the callback says.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AClientOverHttp3MayGoWhileItIsJudged(bool isLetIn)
+    {
+        Platform.RequireLinuxX64();
+        int port = AspNetCoreApp.FreePorts(1);
+        using var goOn = new SemaphoreSlim(0);
+        using var asked = new SemaphoreSlim(0);
+        var clients = new ConcurrentQueue<WeakReference>();
+        await using (AspNetCoreApp app = await AspNetCoreApp.StartAsync("httpasm", builder => Ask(builder, port, judge: (certificate, _, _) =>
+        {
+            clients.Enqueue(new WeakReference(certificate));
+            asked.Release();
+            Assert.True(goOn.Wait(TimeSpan.FromSeconds(60)));
+            return isLetIn;
+        }, protocols: HttpProtocols.Http3), Tell))
+        {
+            NativeServer server = Assert.Single(((HttpAsmServer)app.Services.GetRequiredService<IServer>()).Servers);
+            for (int i = 0; i < 6; i++)
+            {
+                Http3Visitor visitor = Http3Visitor.Connect(port, mine: certificates.Clients.All["friend"]);
+                visitor.Wire.Send(H3Client.Request("GET", "/"));
+                visitor.Wire.Quic.Flush();
+                Assert.True(await asked.WaitAsync(20_000, Ct), "nobody was asked");
+                Assert.Equal(1, server.Tls!.Judging);
+                visitor.Wire.LeaveOpen = i == 5;                            // (the last says no goodbye)
+                visitor.Dispose();
+                goOn.Release();
+                await AspNetCoreEndpointsTests.Until("the client is judged", () => server.Tls!.Judging == 0);
+                if (i == 4)
+                    await Gone(clients, 5);
+            }
+            goOn.Release();
+            Assert.Equal(isLetIn, Http3Visitor.Visit(port, mine: certificates.Clients.All["friend"]).StartsWith("Tls13 h3 CN=own: 200 CN=friend", StringComparison.Ordinal));
+        }
+        await Gone(clients, 7);
+    }
+
     // ---- judging takes time ------------------------------------------------------------------------------------
 
     /// <summary>While clients are being judged the others are served, by the same workers: the app's callback may ask a database, and nobody but its client waits for it.</summary>
@@ -1045,15 +1341,18 @@ public sealed class AspNetCoreClientCertificatesTests(AspNetCoreClientCertificat
         {
             Thread.Sleep(2);
             return IsOf(certificate, chain!, certificates.Clients.Root);
-        }), Tell);
-        string[] seen = await Task.WhenAll(Enumerable.Range(0, 220).Select(i => Task.Run(() => TlsVisitor.Visit(port, protocols: i % 3 == 0 ? "http/1.1" : "h2", versions: i % 5 == 0 ? SslProtocols.Tls12 : SslProtocols.None,
-            mine: certificates.Clients.All[who[i % who.Length]]), Ct)));
+        }, protocols: AllOf(server)), Tell);
+        bool IsOverQuic(int i) => server != "kestrel" && i % 4 == 1;
+        // (Each on a thread of its own: they wait where they are, and the callback needs the pool's threads.)
+        string[] seen = await Task.WhenAll(Enumerable.Range(0, 220).Select(i => Task.Factory.StartNew(() => IsOverQuic(i) ? Http3Visitor.Visit(port, mine: certificates.Clients.All[who[i % who.Length]])
+            : TlsVisitor.Visit(port, protocols: i % 3 == 0 ? "http/1.1" : "h2", versions: i % 5 == 0 ? SslProtocols.Tls12 : SslProtocols.None, mine: certificates.Clients.All[who[i % who.Length]]),
+            Ct, TaskCreationOptions.LongRunning, TaskScheduler.Default)));
         string[] inOrder = InOrder.Split(", ");
         for (int i = 0; i < seen.Length; i++)
         {
             string one = who[i % who.Length];
             if (one == "nobody" || inOrder.Contains(one))
-                Assert.StartsWith($"{(i % 5 == 0 ? "Tls12" : "Tls13")} {(i % 3 == 0 ? "http/1.1" : "h2")} CN=own: 200 {(one == "nobody" ? one : $"CN={one}")}, whoever asks", seen[i]);
+                Assert.StartsWith($"{(IsOverQuic(i) ? "Tls13 h3" : $"{(i % 5 == 0 ? "Tls12" : "Tls13")} {(i % 3 == 0 ? "http/1.1" : "h2")}")} CN=own: 200 {(one == "nobody" ? one : $"CN={one}")}, whoever asks", seen[i]);
             else
                 Assert.True(seen[i] == "no handshake" || seen[i].EndsWith(": closed", StringComparison.Ordinal), $"{one}: {seen[i]}");
         }
@@ -1142,27 +1441,34 @@ public sealed class AspNetCoreClientCertificatesTests(AspNetCoreClientCertificat
         {
             clients.Enqueue(new WeakReference(certificate));
             return certificate.Subject != "CN=self";
-        }), Tell);
+        }, protocols: HttpProtocols.Http1AndHttp2AndHttp3), Tell);
         TlsVisitor? open = null;
+        Http3Visitor? openOverQuic = null;
         try
         {
             for (int i = 0; i < 30; i++)
-                TlsVisitor.Visit(port, protocols: i % 2 == 0 ? "h2" : "http/1.1", versions: i % 3 == 0 ? SslProtocols.Tls12 : SslProtocols.Tls13, mine: certificates.Clients.All[i % 5 == 0 ? "self" : "friend"]);
+                if (i % 4 == 1)
+                    Http3Visitor.Visit(port, mine: certificates.Clients.All[i % 5 == 0 ? "self" : "friend"]);
+                else
+                    TlsVisitor.Visit(port, protocols: i % 2 == 0 ? "h2" : "http/1.1", versions: i % 3 == 0 ? SslProtocols.Tls12 : SslProtocols.Tls13, mine: certificates.Clients.All[i % 5 == 0 ? "self" : "friend"]);
             await Gone(clients, 30);
-            // One that stays: it is there for as long as its connection, and goes with the server.
+            // One over each transport that stays: it is there for as long as its connection, and goes with the server.
             open = TlsVisitor.Connect(port, protocols: "http/1.1", mine: certificates.Clients.All["friend"]);
             Assert.StartsWith("200 CN=friend", Got(open));
+            openOverQuic = Http3Visitor.Connect(port, mine: certificates.Clients.All["friend"]);
+            Assert.StartsWith("200 CN=friend", openOverQuic.Get());
             GC.Collect();
             GC.WaitForPendingFinalizers();
-            Assert.True(clients.Last().IsAlive);
+            Assert.Equal([true, true], clients.Skip(30).Select(static client => client.IsAlive));
         }
         finally
         {
             await app.DisposeAsync();
         }
         app = null!;
-        await Gone(clients, 31);
+        await Gone(clients, 32);
         open.Dispose();
+        openOverQuic.Dispose();
 
         // A request on a connection that stays open.
         static string Got(TlsVisitor visitor)

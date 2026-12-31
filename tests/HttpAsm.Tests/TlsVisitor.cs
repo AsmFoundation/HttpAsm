@@ -48,6 +48,9 @@ internal sealed class TlsVisitor : IDisposable
     /// <summary>The protocol that the server chose: "h2", "http/1.1"; "-" where none was chosen.</summary>
     public string Protocol => Tls.NegotiatedApplicationProtocol.Protocol.IsEmpty ? "-" : Tls.NegotiatedApplicationProtocol.ToString();
 
+    /// <summary>What the last answer said of another version of HTTP that the server has (its Alt-Svc): "h3=\":443\"; ma=86400". Null: nothing, or nobody has asked yet.</summary>
+    public string? AltSvc { get; private set; }
+
     /// <summary>What was agreed on and shown, in words that two servers can be compared by: "Tls13 h2 CN=leaf CN=middle".</summary>
     public string Seen => $"{Tls.SslProtocol} {Protocol} {string.Join(' ', Sent.Prepend(Certificate).Select(static certificate => certificate.Subject))}";
 
@@ -114,10 +117,11 @@ internal sealed class TlsVisitor : IDisposable
     /// <param name="address">Likewise.</param>
     /// <param name="path">What is asked for.</param>
     /// <param name="resumes">As <see cref="Connect"/> has it.</param>
+    /// <param name="tellsAltSvc">Whether the answer's Alt-Svc is told behind it, where there is one: "... [h3=":443"; ma=86400]".</param>
     /// <returns>"Tls13 h2 CN=own: 200 ..." with the answer's content; "no handshake"; or "...: closed" where the server ended the connection behind the handshake and answered nothing.</returns>
     /// <exception cref="SocketException">Nobody listens there, or the server was silent for ten seconds.</exception>
     public static string Visit(int port, string? name = "localhost", string protocols = "h2 http/1.1", SslProtocols versions = SslProtocols.None, SslStreamCertificateContext? mine = null, IPAddress? address = null, string path = "/",
-        bool resumes = false)
+        bool resumes = false, bool tellsAltSvc = false)
     {
         TlsVisitor visitor;
         try
@@ -129,7 +133,10 @@ internal sealed class TlsVisitor : IDisposable
             return "no handshake";
         }
         using (visitor)
-            return $"{visitor.Seen}: {visitor.Get(path, name ?? "127.0.0.1")}";
+        {
+            string seen = $"{visitor.Seen}: {visitor.Get(path, name ?? "127.0.0.1")}";
+            return tellsAltSvc && visitor.AltSvc is { } told ? $"{seen} [{told}]" : seen;
+        }
     }
 
     /// <summary>Asks for something, in the protocol that was agreed on.</summary>
@@ -147,11 +154,13 @@ internal sealed class TlsVisitor : IDisposable
                 two.Authority = host;
                 two.SendRequest(1, path: path);
                 H2Response answer = two.ReadResponse(1);
+                AltSvc = answer.Fields.SingleOrDefault(static field => field.Name == "alt-svc")?.Value;
                 return $"{answer.Status} {System.Text.Encoding.UTF8.GetString(answer.Body)}";
             }
             using RawConnection one = Http1();
             one.Send($"GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n");
             RawResponse response = one.ReadResponse();
+            AltSvc = response.Field("Alt-Svc");
             return $"{response.Status} {response.Text}";
         }
         catch (Exception e) when (IsTheEnd(e))

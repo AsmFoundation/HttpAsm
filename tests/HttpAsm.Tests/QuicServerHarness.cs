@@ -92,6 +92,20 @@ internal sealed unsafe class QuicServerConfig : IDisposable
         };
     }
 
+    /// <summary>The option edit of a server that speaks HTTP/3 alone (<see cref="ServerIo.Http3Only"/>).</summary>
+    /// <param name="also">More to change in the options, or null.</param>
+    /// <returns>The edit.</returns>
+    public TestServer.OptionsEdit Alone(TestServer.OptionsEdit? also = null)
+    {
+        TestServer.OptionsEdit quic = Options();
+        return (ref ServerOptions o) =>
+        {
+            quic(ref o);
+            o.Flags |= ServerIo.Http3Only;
+            also?.Invoke(ref o);
+        };
+    }
+
     /// <summary>Frees the configurations. Footgun: every server made with it must be destroyed first.</summary>
     public void Dispose()
     {
@@ -148,11 +162,13 @@ internal sealed unsafe class QuicUdpClient : IDisposable
     /// <param name="early">(7c) Offer 0-RTT with the session: what the test writes before the handshake completes goes in
     /// 0-RTT packets.</param>
     /// <param name="credential">The certificate, with its key, that the client gives to a server that asks for one (null: it has none).</param>
+    /// <param name="serverName">The name that it asks for (null: none).</param>
+    /// <param name="behind">What it sends behind that certificate (null: nothing).</param>
     /// <exception cref="InvalidOperationException">The client's configuration was refused, or httpasm_quic_connect
     /// refused to start the connection.</exception>
     public QuicUdpClient(QuicWorld world, int port, bool ipv6 = false, QuicConfigSetter? configure = null, Socket? socket = null,
         ClientConfigSetter? tlsSettings = null, IPAddress? at = null, byte[]? session = null, bool early = false,
-        TlsInteropTests.Credential? credential = null)
+        TlsInteropTests.Credential? credential = null, string? serverName = "localhost", IReadOnlyList<byte[]>? behind = null)
     {
         // Room for the tests' many requests at once (the library's 16 streams and 8 unacknowledged writes a stream are a
         // core test's defaults; a client here opens 50 streams, or writes a request one octet at a time), then the test's.
@@ -161,7 +177,7 @@ internal sealed unsafe class QuicUdpClient : IDisposable
             c->Streams = 128;
             c->Segments = 64;
             configure?.Invoke(c);
-        }, credential: credential, clientTls: tlsSettings);
+        }, credential: credential, chain: behind, clientTls: tlsSettings);
         if (side.TlsAnswer != 0 || side.Answer != 0)
         {
             throw new InvalidOperationException($"the client's configuration: TLS {side.TlsAnswer}, QUIC {side.Answer}");
@@ -172,12 +188,13 @@ internal sealed unsafe class QuicUdpClient : IDisposable
         this.socket = socket ?? new Socket(loopback.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
         if (!Shared)
         {
-            this.socket.Bind(new IPEndPoint(loopback, 0));
+            // (A link-local address is an interface's, and nobody there can answer to the loopback's.)
+            this.socket.Bind(new IPEndPoint(at is { IsIPv6LinkLocal: true } ? at : loopback, 0));
         }
 
         server = new IPEndPoint(at ?? loopback, port);
         Path = MakePath((IPEndPoint)this.socket.LocalEndPoint!, server);
-        Connection = QuicEndpoint.Connect(side, Now, Path, session: session, early: early);
+        Connection = QuicEndpoint.Connect(side, Now, Path, serverName, session, early);
         if (Connection.StartAnswer != 0)
         {
             throw new InvalidOperationException($"httpasm_quic_connect: {Connection.StartAnswer}");

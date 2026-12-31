@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using HttpAsm.AspNetCore.Kestrel;
 using Microsoft.AspNetCore.Builder;
@@ -136,6 +138,47 @@ public sealed class AspNetCoreSideBySideTests
         await SameBehind(kestrel, ours);
     }
 
+    /// <summary>
+    /// Over HTTP/3 the same, eight requests at a time on one connection: with TLS below it, another framing and another compression of the headers, an app sees and answers what it does on Kestrel.
+    /// </summary>
+    /// <remarks>Kestrel's HTTP/3 needs Microsoft's msquic: tests/interop/run.sh runs this where there is one.</remarks>
+    /// <param name="model">The model: "inlined", "ring" (the taker runs it) or "ringpool" (the thread pool does).</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Models))]
+    public async Task AnswersAsKestrelDoesOverHttp3(string model)
+    {
+        AspNetCoreApp.RequireHttp3Of("kestrel");
+        await using var kestrel = await Served.StartAsync(null, http3: true);
+        await using var ours = await Served.StartAsync(model, http3: true);
+        const int Rounds = 60, AtOnce = 8;
+        var answers = new Dictionary<Served, List<string>> { [kestrel] = [], [ours] = [] };
+        foreach (Served server in new[] { kestrel, ours })
+        {
+            using Http3Visitor visitor = Http3Visitor.Connect(server.PortOfHttp3);
+            for (int round = 0; round < Rounds; round++)
+            {
+                var asked = new List<(int Number, ulong Stream)>();
+                for (int i = 0; i < AtOnce; i++)
+                {
+                    int number = 20_000 + round * AtOnce + i;
+                    Random random = Chooser(number, 0);
+                    byte[] body = random.Next(3) == 0 ? Content(random) : [];
+                    (string, string)[] fields = [("x-number", number.ToString()), .. Lines(random).Select(line => (line.Name.ToLowerInvariant(), line.Value))];
+                    asked.Add((number, visitor.Wire.Send(H3Client.Request(body.Length == 0 ? "GET" : "POST", Pick(random, s_targets), fields), body)));
+                }
+                foreach ((int number, ulong stream) in asked)
+                {
+                    H3Answer answer = visitor.Wire.Await(stream, 10_000);
+                    answers[server].Add($"request {number}\n" + (answer.Reset is { } code ? $"reset 0x{code:x}" : Compared(answer.Code, answer.Head!.Select(static field => (field.Name, field.Value)), answer.Text)));
+                }
+            }
+        }
+        for (int i = 0; i < Rounds * AtOnce; i++)
+            Assert.Equal(answers[kestrel][i], answers[ours][i]);
+        await SameBehind(kestrel, ours);
+    }
+
     // ---- the app -------------------------------------------------------------------------------------------
 
     /// <summary>
@@ -150,7 +193,7 @@ public sealed class AspNetCoreSideBySideTests
     {
         AppRequest request = context.Request;
         AppResponse response = context.Response;
-        int number = server.IsHttp2(context) ? int.Parse(request.Headers["X-Number"]!) : server.Number;
+        int number = server.IsMultiplexed(context) ? int.Parse(request.Headers["X-Number"]!) : server.Number;
         Random random = Chooser(number, 1);
         var told = new StringBuilder();
 
@@ -187,7 +230,9 @@ public sealed class AspNetCoreSideBySideTests
         }
 
         // The content: read in one way or another, or not asked for before the answer has left.
-        told.Append($"{context.Features.Get<IHttpRequestBodyDetectionFeature>()!.CanHaveBody} ");
+        // (Over HTTP/3 Kestrel says that every request may have some, a GET without any too, for it is asked before it knows: AspNetCoreHttp3Tests.ARequestWithoutContentSaysSo.)
+        if (server.PortOf(context) != server.PortOfHttp3)
+            told.Append($"{context.Features.Get<IHttpRequestBodyDetectionFeature>()!.CanHaveBody} ");
         int reads = random.Next(4);
         if (reads != 0)
             told.Append($"{request.Body.CanSeek} ");
@@ -274,7 +319,7 @@ public sealed class AspNetCoreSideBySideTests
         }
         if (random.Next(10) == 0)
             context.Features.Get<IHttpResponseFeature>()!.ReasonPhrase = "Changed";
-        if (server.IsHttp2(context) && random.Next(3) == 0)
+        if (server.IsMultiplexed(context) && random.Next(3) == 0)
             await Task.Delay(random.Next(1, 4));
         if (random.Next(20) == 0)
             throw new InvalidOperationException("the app's own failure");
@@ -353,7 +398,7 @@ public sealed class AspNetCoreSideBySideTests
     private static string Client(HttpContext context, Served server)
     {
         ConnectionInfo connection = context.Connection;
-        return $"{connection.RemoteIpAddress} {connection.RemotePort != 0} {connection.LocalIpAddress} {connection.LocalPort == (server.IsHttp2(context) ? server.PortOfHttp2 : server.Port)} {(connection.Id == "changed" ? "changed" : connection.Id.Length != 0)}\n";
+        return $"{connection.RemoteIpAddress} {connection.RemotePort != 0} {connection.LocalIpAddress} {connection.LocalPort == server.PortOf(context)} {(connection.Id == "changed" ? "changed" : connection.Id.Length != 0)}\n";
     }
 
     /// <summary>Asks a request for some names, and says what it answers.</summary>
@@ -482,7 +527,7 @@ public sealed class AspNetCoreSideBySideTests
 
     /// <summary>
     /// An answer as far as both servers must agree: its status, the app's fields in the order of their names (several of one name
-    /// in their own), its content. Not the fields that each writes for itself: Date, Server, Connection, and Content-Length, which HttpAsm
+    /// in their own), its content. Not the fields that each writes for itself: Date, Server, Connection, Alt-Svc, which Kestrel repeats over HTTP/3, and Content-Length, which HttpAsm
     /// sends where Kestrel leaves it out.
     /// </summary>
     /// <param name="status">The status.</param>
@@ -491,7 +536,7 @@ public sealed class AspNetCoreSideBySideTests
     /// <returns>All of it as text.</returns>
     private static string Compared(int status, IEnumerable<(string Name, string Value)> fields, string content)
     {
-        string[] own = ["date", "server", "connection", "content-length"];
+        string[] own = ["date", "server", "connection", "content-length", "alt-svc", ":status"];         // (the last a field of HTTP/3's client, and said before)
         return $"{status}\n{string.Join("\n", fields.Select(field => (Name: field.Name.ToLowerInvariant(), field.Value)).Where(field => !own.Contains(field.Name)).OrderBy(field => field.Name, StringComparer.Ordinal).Select(field => $"{field.Name}: {field.Value}"))}\n\n{content}";
     }
 
@@ -526,6 +571,9 @@ public sealed class AspNetCoreSideBySideTests
         /// <summary>The port for HTTP/2 without TLS: HttpAsm's is the same one, Kestrel wants one for itself.</summary>
         public int PortOfHttp2 { get; private set; }
 
+        /// <summary>The port for HTTP/3, where there is one: 0 else.</summary>
+        public int PortOfHttp3 { get; private set; }
+
         /// <summary>The number of the request over HTTP/1.1 that is under way: there is one at a time.</summary>
         public volatile int Number;
 
@@ -538,33 +586,48 @@ public sealed class AspNetCoreSideBySideTests
         /// <summary>What became of changes that came too late, by request.</summary>
         public ConcurrentDictionary<int, string> Late { get; } = new();
 
-        /// <summary>Whether a request came over HTTP/2, asked in a way that a request cannot have changed.</summary>
+        /// <summary>Whether a request came over HTTP/2 or HTTP/3, asked in a way that a request cannot have changed.</summary>
         /// <param name="context">The request.</param>
         /// <returns>True when it did.</returns>
-        public bool IsHttp2(HttpContext context) => context.Items["http2"] is true;
+        public bool IsMultiplexed(HttpContext context) => context.Items["protocol"] is "HTTP/2" or "HTTP/3";
+
+        /// <summary>The port that a request came to, by the same.</summary>
+        /// <param name="context">The request.</param>
+        /// <returns>The port.</returns>
+        public int PortOf(HttpContext context) => context.Items["protocol"] switch { "HTTP/2" => PortOfHttp2, "HTTP/3" => PortOfHttp3, _ => Port };
 
         /// <summary>Starts the app.</summary>
         /// <param name="model">HttpAsm's model, or null for Kestrel.</param>
+        /// <param name="http3">Whether it has an endpoint for HTTP/3 as well.</param>
         /// <returns>The app, started.</returns>
         /// <exception cref="Exception">Whatever starting the app throws.</exception>
-        public static async Task<Served> StartAsync(string? model)
+        public static async Task<Served> StartAsync(string? model, bool http3 = false)
         {
             var served = new Served();
+            X509Certificate2? certificate = http3 ? HttpsCertificates.Alone("own", ECDsa.Create(ECCurve.NamedCurves.nistP256)) : null;
+            // (HTTP/3 alone, for the kernel is to choose the port.)
+            void Three(KestrelServerOptions options)
+            {
+                if (http3)
+                    options.Listen(IPAddress.Loopback, 0, listen => listen.UseHttps(certificate!).Protocols = HttpProtocols.Http3);
+            }
             // (A host with nothing in it: the middleware that the others bring asks every request for its Host, and none would come
             // whose headers nobody has asked for.)
             WebApplicationBuilder builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions());
             builder.Logging.AddProvider(served._errors);
             if (model is null)
-                builder.WebHost.UseKestrelCore().ConfigureKestrel(options =>
+                builder.WebHost.UseKestrelCore().UseKestrelHttpsConfiguration().UseQuic().ConfigureKestrel(options =>
                 {
                     options.AllowHostHeaderOverride = true;     // (the target's host counts: RFC 9112 3.2.2. By itself it answers 400)
                     options.Listen(IPAddress.Loopback, 0);
                     options.Listen(IPAddress.Loopback, 0, listen => listen.Protocols = HttpProtocols.Http2);
+                    Three(options);
                 });
             else
                 builder.WebHost.UseHttpAsm(options =>
                 {
                     options.Listen(IPAddress.Loopback, 0);
+                    Three(options);
                     options.Workers = 2;
                     options.ExecutionModel = model == "inlined" ? HttpAsmExecutionModel.Inlined : HttpAsmExecutionModel.SinglethreadDecoupled;
                     options.OffloadToThreadPool = model == "ringpool";
@@ -572,7 +635,7 @@ public sealed class AspNetCoreSideBySideTests
             served._app = builder.Build();
             served._app.Use((context, next) =>
             {
-                context.Items["http2"] = context.Request.Protocol == "HTTP/2";
+                context.Items["protocol"] = context.Request.Protocol;
                 // (Here and not in the app, which is an async method: what one of those sets is gone when it returns, whatever
                 // the server does.)
                 context.Items["ambient"] = s_ambient.Value;
@@ -582,6 +645,8 @@ public sealed class AspNetCoreSideBySideTests
             served._app.Run(context => Tell(context, served));
             await served._app.StartAsync(Ct);
             int[] ports = [.. served._app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Select(address => new Uri(address).Port)];
+            if (http3)
+                (served.PortOfHttp3, ports) = (ports[^1], ports[..^1]);
             (served.Port, served.PortOfHttp2) = (ports[0], ports[^1]);
             return served;
         }

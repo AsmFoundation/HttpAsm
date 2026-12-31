@@ -66,25 +66,36 @@ httpasm_exchange_tls:
 ; void *httpasm_exchange_connection_state(httpasm_exchange *exchange, void *state)
 ;   (2026-12-31) What the program keeps with the exchange's connection (conn.kept), from any thread while the exchange is: with a NULL state, it as it is; else
 ;   the state is kept if there is none yet, by a compare-exchange, for requests of one connection may come here at once. The first stays for the
-;   connection's life. Returns what is kept now: the caller's, or that of whoever came first. A connection over QUIC keeps nothing yet: NULL.
+;   connection's life. Returns what is kept now: the caller's, or that of whoever came first.
 ; -----------------------------------------------------------------------------
 global httpasm_exchange_connection_state:function (httpasm_exchange_connection_state.end - httpasm_exchange_connection_state)
 align 16
 httpasm_exchange_connection_state:
-    xor     eax, eax
+    mov     rax, [rdi + exchange.conn]
+    lea     rcx, [rax + qconn.kept]
+    lea     rdx, [rax + conn.kept]
     cmp     dword [rdi + exchange.kind], EK_QUIC
-    jae     .out                            ; a qconn's layout is not a conn's
-    mov     rdi, [rdi + exchange.conn]
+    cmovb   rcx, rdx                        ; (a qconn's layout is not a conn's)
     test    rsi, rsi
     jz      .as_it_is
-    lock cmpxchg [rdi + conn.kept], rsi     ; (rax: 0 where ours is kept, else the one that is)
+    xor     eax, eax
+    lock cmpxchg [rcx], rsi                 ; (rax: 0 where ours is kept, else the one that is)
     cmovz   rax, rsi
-.out:
     ret
 .as_it_is:
-    mov     rax, [rdi + conn.kept]
+    mov     rax, [rcx]
     ret
 .end:
+
+; QUIC_PATH reg: reg = the path of an exchange over QUIC (rdi) as its request went to the program: its stream's own copy, for the connection may move, or
+; end, while the program's threads ask. Clobbers rax.
+%macro QUIC_PATH 1
+    mov     %1, [rdi + exchange.stream]
+    lea     rax, [%1 + h3stream.path]
+    lea     %1, [%1 + hqstream.path]
+    cmp     dword [rdi + exchange.kind], EK_H3
+    cmove   %1, rax
+%endmacro
 
 ; -----------------------------------------------------------------------------
 ; int httpasm_exchange_peer(const httpasm_exchange *exchange, httpasm_address *peer)
@@ -93,10 +104,9 @@ httpasm_exchange_connection_state:
 ;   the connection, HTTP/2's streams included, and valid while the exchange is (a zombie
 ;   connection's memory stays until its answer). (2026-12-18, one address type everywhere: either
 ;   family whole, as an httpasm_address - an IPv6 client got -EAFNOSUPPORT and no address before.)
-;   An exchange over QUIC (exchange.kind EK_QUIC or EK_H3: its .conn a qconn, not a conn) is not
-;   served yet: -EOPNOTSUPP, nothing written.
+;   (2026-12-31) Over QUIC, where a connection may move: the address that the client had as this request went to the program.
 ;   In: rdi = exchange, rsi = the address out.
-;   Out: eax = 0; -EOPNOTSUPP (over QUIC); -EINVAL for a NULL exchange or out (nothing written).
+;   Out: eax = 0; -EINVAL for a NULL exchange or out (nothing written). Clobbers rcx.
 ; -----------------------------------------------------------------------------
 global httpasm_exchange_peer:function (httpasm_exchange_peer.end - httpasm_exchange_peer)
 align 16
@@ -106,20 +116,113 @@ httpasm_exchange_peer:
     jz      .out
     test    rsi, rsi
     jz      .out                            ; nowhere to write it: refused, as a NULL exchange
-    mov     eax, -EOPNOTSUPP_DRIVER
     cmp     dword [rdi + exchange.kind], EK_QUIC
-    jae     .out                            ; a qconn's layout is not a conn's: nothing read
+    jae     .quic
     mov     rcx, [rdi + exchange.conn]
-    ; The 24 octets as accept_all wrote them: family, port, scope id, address.
-    mov     rax, [rcx + conn.peer]
+    add     rcx, conn.peer
+.copy:
+    ; The 24 octets as accept_all wrote them, or as the path has them: family, port, scope id, address.
+    mov     rax, [rcx]
     mov     [rsi], rax
-    mov     rax, [rcx + conn.peer + 8]
+    mov     rax, [rcx + 8]
     mov     [rsi + 8], rax
-    mov     rax, [rcx + conn.peer + 16]
+    mov     rax, [rcx + 16]
     mov     [rsi + 16], rax
     xor     eax, eax
     times -(httpasm_address_size != 24) db 0    ; (the three moves above are the whole address)
 .out:
+    ret
+.quic:
+    QUIC_PATH rcx
+    add     rcx, httpasm_quic_path.remote
+    jmp     .copy
+.end:
+
+; -----------------------------------------------------------------------------
+; int httpasm_exchange_local(const httpasm_exchange *exchange, httpasm_address *local)
+;   (2026-12-31) The address of this server's that the exchange's client speaks to. Over QUIC it is the path's, as the peer's. Over TCP the
+;   kernel is asked, on the caller's thread, each time: a server on one address knows it already, and one on all of them hears this question seldom, while
+;   an accept that kept the answer would pay a system call for every connection.
+;   The connection's worker may close the descriptor meanwhile, and the number then be another connection's. ha_conn_close takes it out of the connection
+;   before it closes it: so whoever finds the same number there behind the call as before it has asked about this connection (x86 shows one thread's
+;   stores to the others in their order, and a thread's loads stay in theirs).
+;   In: rdi = exchange, rsi = the address out.
+;   Out: eax = 0; -ENOTCONN: over TCP, the connection is closed (its client went, and a deferred exchange is left of it), or the kernel says nothing (a
+;   seccomp filter); -EINVAL for a NULL exchange or out. Nothing written then. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+EL_ADDRESS  equ 0       ; sockaddr_in6's room, for either family
+EL_LENGTH   equ 32
+EL_FRAME    equ 40      ; entered at 8 past 16: 40 more is 16-aligned (system calls alone: kept for any later call)
+global httpasm_exchange_local:function (httpasm_exchange_local.end - httpasm_exchange_local)
+align 16
+httpasm_exchange_local:
+    mov     eax, -EINVAL
+    test    rdi, rdi
+    jz      .out
+    test    rsi, rsi
+    jz      .out
+    cmp     dword [rdi + exchange.kind], EK_QUIC
+    jae     .quic
+    sub     rsp, EL_FRAME
+    mov     r8, rsi
+    mov     r9, [rdi + exchange.conn]
+    mov     edi, [r9 + conn.fd]
+    test    edi, edi
+    js      .gone                           ; closed already (the kernel would say as much of no descriptor)
+    mov     dword [rsp + EL_LENGTH], SOCKADDR_IN6_SIZE
+    lea     rsi, [rsp + EL_ADDRESS]
+    lea     rdx, [rsp + EL_LENGTH]
+    mov     eax, SYS_getsockname
+    syscall                                 ; (it keeps rdi, r8 and r9)
+    cmp     edi, [r9 + conn.fd]
+    jne     .gone                           ; closed meanwhile: whose address that is, nobody knows
+    test    eax, eax
+    js      .gone
+    movzx   eax, word [rsp + EL_ADDRESS]    ; as accept_all keeps the client's: the family, the port in our octets' order, then the address by the family
+    movzx   ecx, word [rsp + EL_ADDRESS + 2]
+    xchg    cl, ch
+    mov     [r8 + httpasm_address.family], ax
+    mov     [r8 + httpasm_address.port], cx
+    cmp     eax, AF_INET6
+    jne     .four
+    mov     ecx, [rsp + EL_ADDRESS + 24]
+    mov     [r8 + httpasm_address.scope_id], ecx
+    mov     rax, [rsp + EL_ADDRESS + 8]
+    mov     [r8 + httpasm_address.address], rax
+    mov     rax, [rsp + EL_ADDRESS + 16]
+    mov     [r8 + httpasm_address.address + 8], rax
+    jmp     .told
+.four:
+    mov     eax, [rsp + EL_ADDRESS + 4]     ; (its other three quarters go to 0 with the load)
+    mov     [r8 + httpasm_address.address], rax
+    mov     qword [r8 + httpasm_address.address + 8], 0
+    mov     dword [r8 + httpasm_address.scope_id], 0
+.told:
+    xor     eax, eax
+    add     rsp, EL_FRAME
+.out:
+    ret
+.gone:
+    mov     eax, -ENOTCONN_DRIVER
+    add     rsp, EL_FRAME
+    ret
+.quic:
+    ; The path's scope is the interface that the client's datagrams came in by, whatever the address (IPV6_PKTINFO), and an answer goes out by it. An
+    ; address has one where it is link-local, as the kernel tells it over TCP: ::1 with a scope would be equal to no program's ::1.
+    QUIC_PATH rcx
+    mov     rax, [rcx + httpasm_quic_path.local]    ; the family and the port, and the scope id in its upper half
+    mov     rdx, [rcx + httpasm_quic_path.local + 8]
+    mov     r8d, edx
+    and     r8d, 0xc0ff                     ; fe80::/10, the address's first octet lowest (an IPv4 address that looks like it has no scope anyway)
+    cmp     r8d, 0x80fe
+    je      .scoped
+    mov     eax, eax                        ; (the upper half goes)
+.scoped:
+    mov     [rsi], rax
+    mov     [rsi + 8], rdx
+    mov     rax, [rcx + httpasm_quic_path.local + 16]
+    mov     [rsi + 16], rax
+    xor     eax, eax
     ret
 .end:
 

@@ -191,6 +191,14 @@ The TLS 1.3 engine (RFC 9846): a server's and a client's handshake and records, 
                                              * authentication on QUIC), or without .alpn (-1);
                                              * .memory counts the QUIC span (2,400 octets) and
                                              * .output_min our transport parameters' room */
+#define HTTPASM_TLS_NO_ALT_SVC        65536 /* (2026-12-31) a server configuration's flag, over TCP:
+                                             * an httpasm_server that has HTTP/3 does not tell the
+                                             * clients whom this configuration serves (Alt-Svc) - for
+                                             * a name, chosen by .sni, that is not served in HTTP/3:
+                                             * a client that believes the offer tries it, is refused,
+                                             * and has lost the time. HTTPASM_SERVER_NO_ALT_SVC says
+                                             * it for the whole server. Init refuses it beside
+                                             * HTTPASM_TLS_QUIC (-1) */
 ```
 
 ```c

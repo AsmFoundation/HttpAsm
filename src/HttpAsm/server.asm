@@ -159,7 +159,8 @@ cpu_count:
 ; httpasm_server *httpasm_server_create(const httpasm_server_options *options, int *error)
 ;   A server with these options, not started. NULL on failure with *error = -errno (EINVAL: not
 ;   exactly one of handler and ring_slots, ring_slots not a power of two from 16 to 65536,
-;   refusal_status neither 0 nor 400-599, a flag that it does not know, in flags or in limits.flags, HTTPASM_SERVER_HTTP1_ONLY or
+;   refusal_status neither 0 nor 400-599, a flag that it does not know, in flags or in limits.flags, HTTPASM_SERVER_HTTP3_ONLY
+;   without quic or beside what is TCP's, HTTPASM_SERVER_HTTP1_ONLY or
 ;   _HTTP2_ONLY beside a TLS configuration or both of them, or a TLS configuration init has not filled - its memory
 ;   0; (phase G) a tls_select on a cleartext server; (M4 step 6b) or a QUIC configuration the
 ;   server cannot run - not a server's, no TLS configuration, IDs other than 8 octets, steering
@@ -241,6 +242,17 @@ httpasm_server_create:
     cmp     qword [r12 + httpasm_server_options.tls], 0
     jne     .fail
 .versions_checked:
+    ; (2026-12-31) HTTP/3 alone has no TCP socket. It needs a QUIC configuration, and what is TCP's beside it would count for nothing.
+    ; (HTTPASM_SERVER_NO_ALT_SVC as well: ha_qd_create refuses that where there is no TLS over TCP.)
+    test    word [r12 + httpasm_server_options.flags], HTTPASM_SERVER_HTTP3_ONLY
+    jz      .alone_checked
+    test    ecx, ecx
+    jnz     .fail                           ; and one of the other two alone
+    cmp     qword [r12 + httpasm_server_options.tls], 0
+    jne     .fail
+    cmp     qword [r12 + httpasm_server_options.quic], 0
+    je      .fail
+.alone_checked:
     ; (2026-12-30) The same of its limits' flags, of which a server reads one: HTTPASM_H1_JOIN_FOLDS is for an answer's trailers, and joined in a
     ; request's it would read what the proxy before it read in another way.
     test    dword [r12 + httpasm_server_options.limits + httpasm_h1_limits.flags], ~HTTPASM_H1_RAW_TARGETS
@@ -296,20 +308,10 @@ httpasm_server_create:
     cmp     qword [r12 + httpasm_server_options.tls_select], 0
     jne     .fail
     cmp     qword [r12 + httpasm_server_options.tls_judge], 0
-    jne     .fail                           ; (nor would who judges their certificates)
+    je      .options_checked
+    cmp     qword [r12 + httpasm_server_options.quic], 0
+    je      .fail                           ; (nor would who judges their certificates, unless QUIC brings some)
 .options_checked:
-    ; Nobody is asked yet about a certificate that comes over QUIC: a server that asks for some there and has a judge would let everybody in.
-    cmp     qword [r12 + httpasm_server_options.tls_judge], 0
-    je      .judge_checked
-    mov     rcx, [r12 + httpasm_server_options.quic]
-    test    rcx, rcx
-    jz      .judge_checked
-    mov     rcx, [rcx + httpasm_quic_config.tls_server]
-    test    rcx, rcx
-    jz      .judge_checked                  ; (refused for what it is: ha_qd_create)
-    test    dword [rcx + httpasm_tls13_server_config.flags], HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE
-    jnz     .fail                           ; (QUIC has no third way to ask: CLIENT_AUTH_POST is refused by the configuration's init, RFC 9001 4.4)
-.judge_checked:
     mov     edi, 1
     mov     esi, server_size
     call    calloc wrt ..plt
@@ -575,12 +577,12 @@ httpasm_server_create:
 ; and the kernel gives one, its io_uring ring (uring.asm); and its listening sockets - (M4 step
 ; 6a) one per family in server.listening, which httpasm_server_start set from server.families -,
 ; bound and listening (open_listener); (M4 step 6b) with QUIC, a UDP socket per such family too
-; (ha_udp_open, into the worker's quicw). Under epoll the listeners, the UDP sockets and the
+; (ha_udp_open, into the worker's quicw), or alone (HTTPASM_SERVER_HTTP3_ONLY). Under epoll the listeners, the UDP sockets and the
 ; worker's eventfd (made by httpasm_server_create) join the epoll instance here; under io_uring
 ; worker_main arms a poll for each instead.
 ;   In: rdi = worker. Out: eax = 0, or -errno (what is already open stays for close_worker).
 ;   The first worker of a server with port 0 learns the port the kernel chose from its first
-;   listener, and every later listener binds that one. IPv6 left to the server's choice (the
+;   listener (HTTP/3 alone: from ha_udp_open), and every later listener binds that one. IPv6 left to the server's choice (the
 ;   default rule: server.optional6) on a kernel without IPv6: the first worker's socket(AF_INET6)
 ;   answers EAFNOSUPPORT, and IPv6 leaves server.listening for this start, so the other workers
 ;   open IPv4 alone. The worker's run state starts over (a server may be started again).
@@ -625,6 +627,8 @@ worker_open:
 .socket:
     ; The listeners, IPv4's first (its port, when the kernel chooses, is every later listener's),
     ; each joining the wait under its tag (watch_fd: epoll now, io_uring when worker_main starts).
+    test    dword [r12 + server.flags], HTTPASM_SERVER_HTTP3_ONLY
+    jnz     .udp                            ; none: the workers' listeners stay -1, as in a server that never listens
     test    dword [r12 + server.listening], HTTPASM_SERVER_IPV4
     jz      .ipv6
     mov     rdi, rbx
@@ -665,7 +669,7 @@ worker_open:
     js      .out
 .udp:
     ; (M4 step 6b) QUIC: a UDP socket per family the TCP listeners opened, on their port (known by
-    ; now: this start's first TCP listener bound it), each joining the wait under its tag as a
+    ; now: this start's first TCP listener bound it; HTTP/3 alone: ha_udp_open chooses it), each joining the wait under its tag as a
     ; listener does (udp.asm). Every worker binds its own in worker order, which is the order of
     ; the family's SO_REUSEPORT group - the steering program names a worker by that index
     ; (httpasm_server_start attaches it once all are bound). A port whose UDP side is taken fails
@@ -693,7 +697,18 @@ worker_open:
     mov     esi, AF_INET6
     call    ha_udp_open
     test    eax, eax
-    js      .out
+    jns     .udp6_open
+    ; HTTP/3 alone asks the kernel for IPv6 here first: the rule is the listeners' (.ipv6). Beside a listener that has IPv6
+    ; already nothing is left out, for the server would say that it serves a family over one of its two sides.
+    cmp     eax, -EAFNOSUPPORT
+    jne     .out
+    cmp     dword [r12 + server.optional6], 0
+    je      .out
+    test    dword [r12 + server.flags], HTTPASM_SERVER_HTTP3_ONLY
+    jz      .out
+    and     dword [r12 + server.listening], ~HTTPASM_SERVER_IPV6
+    jmp     .wake
+.udp6_open:
     mov     rcx, [rbx + worker.quic]
     mov     [rcx + quicw.udp6], eax
     mov     edx, eax
@@ -1130,6 +1145,8 @@ drain_queues:
     je      .h3_promise
     cmp     dword [r15 + completion.kind], EK_TLS
     je      .judged
+    cmp     dword [r15 + completion.kind], EK_TLS_QUIC
+    je      .judged_quic
     cmp     dword [r15 + completion.kind], EK_H3
     jne     .tcp
     mov     rdi, r15
@@ -1143,6 +1160,10 @@ drain_queues:
     mov     [rdi + conn.kept], rax
     dec     dword [rdi + conn.deferred]
     jmp     .owed
+.judged_quic:
+    mov     rdi, r15
+    call    ha_qd_judged                    ; (a zombie by now: it goes)
+    jmp     .free_completion
 .h3_promise:
     ; (M4 step 8b) HTTP/3's promise, as HTTP/2's below: its connection a zombie, ha_h3_promised counts the promised
     ; answer owed and detaches its stream, which that answer's ha_h3_drop then frees - reading nothing of the worker.
@@ -2645,7 +2666,7 @@ serve_read:
 ; same order, so a promise goes before any answer posted after it. A TCP exchange's answer (EK_TCP:
 ; HTTP/1.1's, or an HTTP/2 stream's) goes through ha_completion_apply (phase G, merged into M5's
 ; branch on 2026-12-12), whose steps an answer given inside an upstream done() shares.
-; The program's word on a client's certificate comes this way as well (EK_TLS: ha_tls_answered), and its connection goes on with it.
+; The program's word on a client's certificate comes this way as well (EK_TLS: ha_tls_answered; over QUIC EK_TLS_QUIC: ha_qd_judged), and its connection goes on with it.
 ;   A connection on which other answers are owed still is driven once the whole batch was applied, for they may be in it: the answers
 ; of an HTTP/2 connection's streams leave in one send. (Until 2026-12-27 each was sent by itself, a system call and a segment an
 ; answer, which is nearly all that a small answer costs.) So do those of requests that an HTTP/1.1 client pipelined and that were handed
@@ -2699,6 +2720,8 @@ handle_completions:
     je      .h3_promise
     cmp     dword [r15 + completion.kind], EK_TLS
     je      .judged
+    cmp     dword [r15 + completion.kind], EK_TLS_QUIC
+    je      .judged_quic
     ; A TCP exchange's answer: ha_completion_apply's steps, its connection driven below.
     mov     r13, [r15 + completion.conn]
     mov     rdi, r15
@@ -2734,6 +2757,12 @@ handle_completions:
     mov     rdi, r15
     call    free wrt ..plt
     jmp     .applied
+.judged_quic:
+    mov     rdi, r15
+    call    ha_qd_judged                    ; (what it sends goes with this turn's QUIC output)
+    mov     rdi, r15
+    call    free wrt ..plt
+    jmp     .reversed
 .quic:
     mov     rdi, r15
     call    ha_hq_completion                ; (rbx = the worker; the completion stays ours to free)

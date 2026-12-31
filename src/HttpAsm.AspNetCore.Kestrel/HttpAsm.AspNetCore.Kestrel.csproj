@@ -23,8 +23,8 @@
     <IsAotCompatible>true</IsAotCompatible>
     <IsPackable>true</IsPackable>
     <PackageId>HttpAsm.AspNetCore.Kestrel</PackageId>
-    <Description>An ASP.NET Core server that takes Kestrel's place: connections, parsing and framing are x86-64 assembly (HttpAsm), and the application runs unchanged. Its first phase: HTTP/1.1 and HTTP/2 in the clear, wherever Kestrel would listen, bodies read and sent whole; HTTPS and streaming come next. Linux x64.</Description>
-    <PackageTags>kestrel;aspnetcore;server;webserver;http;http2;networking;assembly;linux</PackageTags>
+    <Description>An ASP.NET Core server that takes Kestrel's place: connections, parsing and framing are x86-64 assembly (HttpAsm), and the application runs unchanged. Its first phase: HTTP/1.1, HTTP/2 and HTTP/3, over HTTPS and in the clear, wherever Kestrel would listen, bodies read and sent whole; streaming comes next. Linux x64.</Description>
+    <PackageTags>kestrel;aspnetcore;server;webserver;http;http2;http3;quic;networking;assembly;linux</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />

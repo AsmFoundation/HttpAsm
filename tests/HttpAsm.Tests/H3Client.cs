@@ -89,12 +89,18 @@ internal sealed class H3Client : IDisposable
     /// (64: the encoder's tracking room; past it, sections go without references until acknowledgments come) - a test
     /// that needs every one of many sections acknowledged (the server's decoder stream piling up) asks for more.</param>
     /// <param name="credential">The certificate, with its key, that the client gives to a server that asks for one (null: it has none).</param>
+    /// <param name="at">The server's address (null: 127.0.0.1).</param>
+    /// <param name="serverName">The name that the client asks for in its handshake (null: none).</param>
+    /// <param name="behind">What the client sends behind that certificate (null: nothing).</param>
+    /// <param name="tls">Changes the client's TLS configuration before its init (null: none) - the largest message that it takes, say.</param>
     /// <exception cref="InvalidOperationException">The client's configuration or start was refused.</exception>
     public H3Client(int port, uint dynamicTable = 0, QuicConfigSetter? configure = null, QuicWorld? world = null,
-        byte[]? session = null, bool early = false, uint sections = 64, TlsInteropTests.Credential? credential = null)
+        byte[]? session = null, bool early = false, uint sections = 64, TlsInteropTests.Credential? credential = null, System.Net.IPAddress? at = null, string? serverName = "localhost",
+        IReadOnlyList<byte[]>? behind = null, ClientConfigSetter? tls = null)
     {
         ownWorld = world is null ? new QuicWorld(Protocols.List(Alpn)) : null;
-        Quic = new QuicUdpClient(world ?? ownWorld!, port, configure: configure, session: session, early: early, credential: credential);
+        Quic = new QuicUdpClient(world ?? ownWorld!, port, ipv6: at?.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6, configure: configure, at: at, session: session, early: early,
+            credential: credential, serverName: serverName, behind: behind, tlsSettings: tls);
         encoder = new QpackEncoder(dynamicTable, sections,
             dynamicTable > 0 ? Abi.QpackHuffman | Abi.QpackDynamic : Abi.QpackHuffman);
         decoder = new QpackDecoder(0, 0);

@@ -2734,6 +2734,10 @@ HTTPASM_TLS_QUIC                equ 32768   ; (M4 step 3, RFC 9001) the configur
                                             ; the inner's protocols and transport parameters (RFC
                                             ; 9849 10.5: values independent of the true server - a
                                             ; QUIC server answering the outer hello requires both)
+HTTPASM_TLS_NO_ALT_SVC          equ 65536   ; (2026-12-31) a server's, over TCP: the name that it serves is not
+                                            ; served in HTTP/3, so its connections' answers do not offer that
+                                            ; (httpasm_server_create's servers read it; the engine does nothing
+                                            ; with it). A QUIC configuration's init refuses it
 
 ; QUIC's encryption levels (RFC 9001 4.1.3; M4 step 3): the TLS QUIC mode's levels of CRYPTO data
 ; and of the secrets it hands over (httpasm_tls13_quic_receive, _output, _secret, _discard)

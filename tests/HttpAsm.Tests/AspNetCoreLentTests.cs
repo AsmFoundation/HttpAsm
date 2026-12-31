@@ -3,11 +3,13 @@ using System.Diagnostics;
 using System.Net;
 using System.Runtime.InteropServices;
 using HttpAsm.AspNetCore.Kestrel;
+using HttpAsm.Net.Http;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace HttpAsm.Tests;
@@ -19,10 +21,12 @@ namespace HttpAsm.Tests;
 /// <remarks>
 /// A buffer that came back too early would be the next answer's while its first client still reads, and one that never came back a leak of as many octets as the answer had: neither is
 /// seen by a test of one request. So every content here has octets of its own, and each test ends with the count of what is out (<see cref="HttpAsmServer.LentBuffers"/>).
+/// Over HTTP/3 a buffer is out for longer: until the client has said that it has the octets, for whatever is lost on the way is sent from there again.
 /// Run alone, as <see cref="AspNetCoreServerTests"/> is, and for its reason.
 /// </remarks>
+/// <param name="certificates">The certificate of the servers that speak HTTP/3.</param>
 [Collection(nameof(SerialCollection))]
-public sealed class AspNetCoreLentTests
+public sealed class AspNetCoreLentTests(AspNetCoreHttp3Tests.Certificates certificates) : IClassFixture<AspNetCoreHttp3Tests.Certificates>
 {
     /// <summary>More than a socket on the loopback takes by itself, whatever Linux makes of its buffers: a client that does not read holds a part of it back.</summary>
     private const int Huge = 16 << 20;
@@ -30,8 +34,14 @@ public sealed class AspNetCoreLentTests
     /// <summary>Every way the server runs an app, as in <see cref="AspNetCoreServerTests.Models"/>.</summary>
     public static TheoryData<string> Models => AspNetCoreServerTests.Models;
 
-    /// <summary>The same, over HTTP/1.1 and over HTTP/2.</summary>
-    public static TheoryData<string, bool> ModelsAndVersions => new()
+    /// <summary>The same, over each version of HTTP.</summary>
+    public static TheoryData<string, int> ModelsAndVersions => new()
+    {
+        { "inlined", 1 }, { "inlined", 2 }, { "inlined", 3 }, { "ring", 1 }, { "ring", 2 }, { "ring", 3 }, { "ringpool", 1 }, { "ringpool", 2 }, { "ringpool", 3 },
+    };
+
+    /// <summary>The same, over TCP and over QUIC, where a client that does not read is told by something else: the kernel's buffers here, and there QUIC's own windows.</summary>
+    public static TheoryData<string, bool> ModelsAndTransports => new()
     {
         { "inlined", false }, { "inlined", true }, { "ring", false }, { "ring", true }, { "ringpool", false }, { "ringpool", true },
     };
@@ -44,11 +54,11 @@ public sealed class AspNetCoreLentTests
     /// client gets its own.
     /// </summary>
     /// <param name="model">The model: "inlined", "ring" (the taker runs it) or "ringpool" (the thread pool does).</param>
-    /// <param name="http2">Whether the clients speak HTTP/2, where the answers of one connection go out in turns.</param>
+    /// <param name="version">Which version of HTTP the clients speak: over 2 and 3 the answers of one connection go out in turns.</param>
     /// <returns>The test.</returns>
     [Theory]
     [MemberData(nameof(ModelsAndVersions))]
-    public async Task EachComesAsItWasWritten(string model, bool http2)
+    public async Task EachComesAsItWasWritten(string model, int version)
     {
         Platform.RequireLinuxX64();
         int[] lengths =
@@ -75,11 +85,14 @@ public sealed class AspNetCoreLentTests
                 if (salt % 4 == 1)
                     await context.Response.BodyWriter.FlushAsync(ct);
             }
-        }));
-        using var client = new HttpClient(new SocketsHttpHandler { EnableMultipleHttp2Connections = false })
+        }), overQuic: version == 3);
+        // (Over HTTP/3 HttpAsm's own client: .NET's needs Microsoft's msquic, which few machines have.)
+        using HttpMessageHandler way = version == 3 ? new HttpAsmHandler(new HttpAsmClientOptions { Tls = new HttpAsmTlsOptions { TrustedRoots = [certificates.All.Own] } })
+            : new SocketsHttpHandler { EnableMultipleHttp2Connections = false };
+        using var client = new HttpClient(way)
         {
-            BaseAddress = new Uri($"http://127.0.0.1:{host.Port}"),
-            DefaultRequestVersion = http2 ? HttpVersion.Version20 : HttpVersion.Version11,
+            BaseAddress = new Uri(version == 3 ? $"https://localhost:{host.Port}" : $"http://127.0.0.1:{host.Port}"),
+            DefaultRequestVersion = version switch { 3 => HttpVersion.Version30, 2 => HttpVersion.Version20, _ => HttpVersion.Version11 },
             DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact,
         };
         int asked = 0;
@@ -100,10 +113,11 @@ public sealed class AspNetCoreLentTests
     /// it goes back.
     /// </summary>
     /// <param name="model">The model: "inlined", "ring" (the taker runs it) or "ringpool" (the thread pool does).</param>
+    /// <param name="overQuic">Whether the clients come over HTTP/3.</param>
     /// <returns>The test.</returns>
     [Theory]
-    [MemberData(nameof(Models))]
-    public async Task ABufferIsNobodyElsesUntilItsAnswerHasLeft(string model)
+    [MemberData(nameof(ModelsAndTransports))]
+    public async Task ABufferIsNobodyElsesUntilItsAnswerHasLeft(string model, bool overQuic)
     {
         Platform.RequireLinuxX64();
         byte[]? slow = null;
@@ -117,46 +131,62 @@ public sealed class AspNetCoreLentTests
             else if (ReferenceEquals(buffer, slow))
                 shared++;
             return Task.CompletedTask;
-        }));
-        using var reader = new RawConnection(host.Port, receiveBuffer: 4096);
-        reader.Send("GET /slow HTTP/1.1\r\nHost: t\r\n\r\n");
-        Assert.True(SpinWait.SpinUntil(() => host.Server.LentBuffers == 1, 5000), "the answer's buffer was not lent, so this proved nothing");
-        using (var other = new RawConnection(host.Port))
+        }), overQuic);
+        using var reader = new Idler(host, "/slow");
+        for (int i = 0; i < (overQuic ? 3 : 6); i++)
         {
-            for (int i = 0; i < 6; i++)
-            {
-                other.Send("GET /other HTTP/1.1\r\nHost: t\r\n\r\n");
-                Assert.True(other.ReadResponse().Body.AsSpan().SequenceEqual(Lent.Octets(Huge, 2)), "another answer was not its own");
-            }
+            using var other = new Idler(host, "/other", lent: 2);
+            Assert.True(other.Read().AsSpan().SequenceEqual(Lent.Octets(Huge, 2)), "another answer was not its own");
         }
         Assert.Equal(0, shared);
-        RawResponse answer = reader.ReadResponse();
-        Assert.True(answer.Body.AsSpan().SequenceEqual(Lent.Octets(Huge, 1)), "the slow client's answer was written over");
+        Assert.True(reader.Read().AsSpan().SequenceEqual(Lent.Octets(Huge, 1)), "the slow client's answer was written over");
         host.AssertAllBack();
     }
 
     /// <summary>A client that leaves in the middle of its answer keeps nothing of the app's: the buffer comes back without it. So it does where the client has taken its time before, and the timer has looked in vain.</summary>
     /// <param name="model">The model: "inlined", "ring" (the taker runs it) or "ringpool" (the thread pool does).</param>
+    /// <param name="overQuic">Whether the client comes over HTTP/3.</param>
     /// <returns>The test.</returns>
     [Theory]
-    [MemberData(nameof(Models))]
-    public async Task AClientThatLeavesGivesItsBufferBack(string model)
+    [MemberData(nameof(ModelsAndTransports))]
+    public async Task AClientThatLeavesGivesItsBufferBack(string model, bool overQuic)
     {
         Platform.RequireLinuxX64();
         await using Host host = await StartAsync(model, workers: 1, app => app.Run(context =>
         {
             Write(context, Lent.Octets(Huge, 3));
             return Task.CompletedTask;
-        }));
+        }), overQuic);
         for (int round = 0; round < 3; round++)
         {
-            using var reader = new RawConnection(host.Port, receiveBuffer: 4096);
-            reader.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
-            Assert.True(SpinWait.SpinUntil(() => host.Server.LentBuffers == 1, 5000), "the answer's buffer was not lent, so this proved nothing");
+            using var reader = new Idler(host, "/");
             if (round == 2)
                 Pause.AtLeast(2_200);                                           // (nobody else asks for memory, so the timer alone looks: twice by now)
-            reader.Abort();
+            reader.Leave();
             host.AssertAllBack();
+        }
+    }
+
+    /// <summary>Over HTTP/3 a client may want no more of one answer and stay: that answer's buffer comes back, and the next answer of the same connection comes whole.</summary>
+    /// <param name="model">The model: "inlined", "ring" (the taker runs it) or "ringpool" (the thread pool does).</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Models))]
+    public async Task WhoWantsNoMoreOfAnAnswerGivesItsBufferBackAndStays(string model)
+    {
+        Platform.RequireLinuxX64();
+        await using Host host = await StartAsync(model, workers: 1, app => app.Run(context =>
+        {
+            Write(context, Lent.Octets(context.Request.Path == "/short" ? 100_000 : Huge, 10));
+            return Task.CompletedTask;
+        }), overQuic: true);
+        using var reader = new Idler(host, "/");
+        for (int round = 0; round < 3; round++)
+        {
+            reader.Refuse();
+            Assert.True(reader.Ask("/short").AsSpan().SequenceEqual(Lent.Octets(100_000, 10)), "the next answer was not its own");
+            host.AssertAllBack();
+            reader.Begin("/");
         }
     }
 
@@ -385,22 +415,56 @@ public sealed class AspNetCoreLentTests
         host.AssertAllBack();
     }
 
+    /// <summary>So it is over HTTP/3, where every one of them is asked for on the same connection.</summary>
+    /// <param name="model">The model: "inlined", "ring" (the taker runs it) or "ringpool" (the thread pool does).</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Models))]
+    public async Task WhatIsNotSentOverHttp3IsNotLent(string model)
+    {
+        Platform.RequireLinuxX64();
+        await using Host host = await StartAsync(model, workers: 1, app => app.Run(context =>
+        {
+            if (context.Request.Path == "/long")
+                context.Response.ContentLength = 5_000_000_000;
+            Write(context, Lent.Octets(200_000, 6));
+            if (context.Request.Path == "/bad")
+                context.Response.Headers["X-Bad"] = "two\nlines";
+            return Task.CompletedTask;
+        }), overQuic: true);
+        using Http3Visitor visitor = Http3Visitor.Connect(host.Port);
+        for (int round = 0; round < 20; round++)
+        {
+            H3Answer failed = visitor.Ask("GET", "/bad"), refused = visitor.Wire.Exchange([new(":method", "CONNECT"), new(":authority", "t:80")]);
+            Assert.Equal((500, 0, 500, 0), (failed.Code, failed.Body.Length, refused.Code, refused.Body.Length));
+            foreach ((string path, string length) in ((string, string)[])[("/", "200000"), ("/long", "5000000000")])
+            {
+                H3Answer head = visitor.Ask("HEAD", path);
+                Assert.Equal((200, length, 0), (head.Code, head.Field("content-length"), head.Body.Length));
+            }
+            Assert.Equal(0, host.Server.LentBuffers);
+        }
+        Assert.True(visitor.Ask("GET", "/").Body.AsSpan().SequenceEqual(Lent.Octets(200_000, 6)));
+        host.AssertAllBack();
+    }
+
     /// <summary>
     /// A server that ends while a client still reads takes the buffer back from the library: its stop waits five seconds for the client, and the end of the server is the end of the loan.
     /// </summary>
+    /// <param name="overQuic">Whether the client comes over HTTP/3.</param>
     /// <returns>The test.</returns>
-    [Fact]
-    public async Task AServerThatEndsTakesItsBuffersBack()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AServerThatEndsTakesItsBuffersBack(bool overQuic)
     {
         Platform.RequireLinuxX64();
         Host host = await StartAsync("ring", workers: 1, app => app.Run(context =>
         {
             Write(context, Lent.Octets(Huge, 7));
             return Task.CompletedTask;
-        }));
-        using var reader = new RawConnection(host.Port, receiveBuffer: 4096);
-        reader.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
-        Assert.True(SpinWait.SpinUntil(() => host.Server.LentBuffers == 1, 5000), "the answer's buffer was not lent, so this proved nothing");
+        }), overQuic);
+        using var reader = new Idler(host, "/");
         await host.DisposeAsync();
         Assert.Equal(0, host.Server.LentBuffers);
     }
@@ -420,11 +484,103 @@ public sealed class AspNetCoreLentTests
         return buffer.Array!;
     }
 
+    /// <summary>
+    /// A client that asks for a huge answer and takes none of it until it is told to, so that the server has to keep the rest: over TCP it does not read, with a small buffer of the kernel's; over HTTP/3 it opens no window beyond its first
+    /// ones, 256 KiB a stream. Once it is made its answer's buffer is out.
+    /// </summary>
+    private sealed class Idler : IDisposable
+    {
+        /// <summary>The app.</summary>
+        private readonly Host _host;
+
+        /// <summary>The connection of one over TCP, or null.</summary>
+        private readonly RawConnection? _overTcp;
+
+        /// <summary>The connection of one over HTTP/3, or null.</summary>
+        private readonly Http3Visitor? _overQuic;
+
+        /// <summary>The request's stream, over HTTP/3.</summary>
+        private ulong _stream;
+
+        /// <summary>Asks, and waits until the answer's buffer is lent.</summary>
+        /// <param name="host">The app, which says over what it is spoken to.</param>
+        /// <param name="path">What is asked for.</param>
+        /// <param name="lent">How many buffers are out then, with those of others.</param>
+        public Idler(Host host, string path, int lent = 1)
+        {
+            _host = host;
+            if (host.IsOverQuic)
+            {
+                _overQuic = Http3Visitor.Connect(host.Port);
+                Begin(path, lent);
+                return;
+            }
+            _overTcp = new RawConnection(host.Port, receiveBuffer: 4096);
+            _overTcp.Send($"GET {path} HTTP/1.1\r\nHost: t\r\n\r\n");
+            Assert.True(SpinWait.SpinUntil(() => host.Server.LentBuffers == lent, 5000), "the answer's buffer was not lent, so this proved nothing");
+        }
+
+        /// <summary>Asks for another huge answer on the same connection, over HTTP/3, and takes none of it.</summary>
+        /// <param name="path">What is asked for.</param>
+        /// <param name="lent">How many buffers are out then.</param>
+        public void Begin(string path, int lent = 1)
+        {
+            QuicUdpClient quic = _overQuic!.Wire.Quic;
+            quic.Connection.AutoConsume = false;
+            _stream = _overQuic.Wire.Send(H3Client.Request("GET", path));
+            quic.Pump(() => _host.Server.LentBuffers == lent && quic.Connection.DeliveredLength(_stream) > 0, 10_000, "the answer whose buffer is lent");
+        }
+
+        /// <summary>Takes the whole answer.</summary>
+        /// <returns>Its content.</returns>
+        public byte[] Read()
+        {
+            if (_overTcp is not null)
+                return _overTcp.ReadResponse().Body;
+            QuicEndpoint quic = _overQuic!.Wire.Quic.Connection;
+            Assert.Equal(0, quic.Consumed(_stream, (ulong)quic.DeliveredLength(_stream)));
+            quic.AutoConsume = true;
+            return _overQuic.Wire.Await(_stream, 60_000).Body;
+        }
+
+        /// <summary>Says over HTTP/3 that it wants no more of the answer (STOP_SENDING, as a browser does whose user goes on), and stays until its buffer is back.</summary>
+        public void Refuse()
+        {
+            QuicUdpClient quic = _overQuic!.Wire.Quic;
+            Assert.Equal(0, quic.Connection.StopStream(_stream, H3Codes.RequestCancelled));
+            quic.Pump(() => _host.Server.LentBuffers == 0, 10_000, "the buffer of the answer that is not wanted any more");
+        }
+
+        /// <summary>Asks for something else on the same connection, over HTTP/3, and takes it.</summary>
+        /// <param name="path">What is asked for.</param>
+        /// <returns>The content.</returns>
+        public byte[] Ask(string path)
+        {
+            _overQuic!.Wire.Quic.Connection.AutoConsume = true;
+            return _overQuic.Ask("GET", path).Body;
+        }
+
+        /// <summary>Leaves in the middle: a reset over TCP, and over HTTP/3 a close.</summary>
+        public void Leave()
+        {
+            _overTcp?.Abort();
+            _overQuic?.Dispose();
+        }
+
+        /// <inheritdoc/>
+        public void Dispose()
+        {
+            _overTcp?.Dispose();
+            _overQuic?.Dispose();
+        }
+    }
+
     /// <summary>An app on this server.</summary>
     /// <param name="App">The app.</param>
     /// <param name="Port">Its port.</param>
     /// <param name="Server">Its server.</param>
-    private sealed record Host(WebApplication App, int Port, HttpAsmServer Server) : IAsyncDisposable
+    /// <param name="IsOverQuic">Whether it speaks HTTP/3, over HTTPS; else the older ones in the clear.</param>
+    private sealed record Host(WebApplication App, int Port, HttpAsmServer Server, bool IsOverQuic) : IAsyncDisposable
     {
         /// <summary>Every buffer that was lent comes back by itself, within a second or two of the last answer: the timer looks for them.</summary>
         public void AssertAllBack()
@@ -446,14 +602,18 @@ public sealed class AspNetCoreLentTests
     /// <param name="model">The model: "inlined"; else SinglethreadDecoupled, "ringpool" with OffloadToThreadPool.</param>
     /// <param name="workers">How many workers.</param>
     /// <param name="map">Makes the app.</param>
+    /// <param name="overQuic">Whether it speaks HTTP/3, over HTTPS; else the older ones in the clear.</param>
     /// <returns>The app, started.</returns>
     /// <exception cref="Exception">Whatever starting it throws.</exception>
-    private static async Task<Host> StartAsync(string model, int workers, Action<WebApplication> map)
+    private async Task<Host> StartAsync(string model, int workers, Action<WebApplication> map, bool overQuic = false)
     {
         WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
         builder.WebHost.UseHttpAsm(options =>
         {
-            options.Listen(IPAddress.Loopback, 0);
+            if (overQuic)
+                options.Listen(IPAddress.Loopback, 0, listen => listen.UseHttps(certificates.All.Own).Protocols = HttpProtocols.Http3);
+            else
+                options.Listen(IPAddress.Loopback, 0);
             options.Workers = workers;
             options.ExecutionModel = model == "inlined" ? HttpAsmExecutionModel.Inlined : HttpAsmExecutionModel.SinglethreadDecoupled;
             options.OffloadToThreadPool = model == "ringpool";
@@ -462,6 +622,6 @@ public sealed class AspNetCoreLentTests
         map(app);
         await app.StartAsync(Ct);
         var server = (HttpAsmServer)app.Services.GetRequiredService<IServer>();
-        return new Host(app, new Uri(server.Features.Get<IServerAddressesFeature>()!.Addresses.Single()).Port, server);
+        return new Host(app, new Uri(server.Features.Get<IServerAddressesFeature>()!.Addresses.Single()).Port, server, overQuic);
     }
 }

@@ -889,6 +889,9 @@ internal static class ServerIo
 
     /// <summary>HTTPASM_SERVER_HTTP2_ONLY: an HTTP/1.x request is answered with a 400 that says why. In the clear alone, and never together with <see cref="Http1Only"/>: create refuses both.</summary>
     public const ushort Http2Only = 0x0100;
+
+    /// <summary>HTTPASM_SERVER_HTTP3_ONLY: QUIC's sockets alone, and no TCP listener. Create refuses it without a QUIC configuration, and beside what is TCP's: a TLS configuration, <see cref="Http1Only"/>, <see cref="Http2Only"/>, HTTPASM_SERVER_NO_ALT_SVC.</summary>
+    public const ushort Http3Only = 0x0200;
 }
 
 /// <summary>httpasm_server_options (httpasm.h): 168 octets since the judge of clients' certificates and the connection's end
@@ -3211,6 +3214,9 @@ internal static class TlsEngine
     /// <summary>HTTPASM_TLS_QUIC (M4 step 3): either configuration's flag - its connections are QUIC's (started by
     /// httpasm_tls13_quic_*_init, their handshake bytes by level); TLS 1.3 alone, protocols required.</summary>
     public const uint Quic = 32768;
+
+    /// <summary>HTTPASM_TLS_NO_ALT_SVC: a server configuration's flag, over TCP - the name that it serves has no HTTP/3, and its clients are not offered any by a server that has.</summary>
+    public const uint NoAltSvc = 65536;
 
     /// <summary>HTTPASM_TLS_TICKET_QUIC (M4 step 3): a ticket state's flag, issued over QUIC (its quic_context the
     /// server's early-data context's hash; its 0-RTT taken back over QUIC under the same context alone).</summary>

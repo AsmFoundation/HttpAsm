@@ -505,6 +505,11 @@ internal sealed unsafe class QuicEndpoint : IDisposable
     /// out): the tests read its QUIC secrets with httpasm_tls13_quic_secret to open the packets on the wire themselves.</summary>
     public TlsConnection* Tls => (TlsConnection*)connection;
 
+    /// <summary>What the server showed, of a client's connection: its certificate and those that it sent behind it.</summary>
+    /// <returns>The DER certificates, the server's own first (empty before its Certificate, and on a resumed connection).</returns>
+    /// <exception cref="InvalidDataException">The kept list does not walk.</exception>
+    public List<byte[]> PeerChain() => TlsClientHarness.PeerChain(Tls);
+
     /// <summary>Allocates a connection and its memory (zeroed, so a refused start leaves nothing to wipe).</summary>
     /// <param name="side">The configuration.</param>
     /// <param name="at">The path.</param>
@@ -1037,6 +1042,7 @@ internal sealed unsafe class QuicEndpoint : IDisposable
     /// <see cref="AutoConsume"/> asks.</summary>
     /// <param name="answer">The call's answer: the events written, or -1.</param>
     /// <returns>The events.</returns>
+    /// <exception cref="InvalidOperationException">The core refuses octets of a stream as consumed that it had just delivered.</exception>
     private List<QuicSeen> Collect(long answer)
     {
         if (!KeepEvents)

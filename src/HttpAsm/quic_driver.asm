@@ -42,6 +42,12 @@
 ; ends its application (h3.asm's or hq.asm's: exchanges still owed by other threads detached) and frees it - or, while answers are
 ; still owed (qconn.deferred), keeps its memory as a zombie for them (ha_qd_release frees it after the last).
 ;
+; A client's certificate (2026-12-31). Where the server has someone to judge them (options.tls_judge) the program is asked as the handshake ends (qd_ask),
+; before the application opens. Until its word comes the connection goes on - the client's SETTINGS and QPACK are taken, its packets acknowledged -, but
+; no request reaches the program: those that are whole wait on their streams (h3_dispatch, ha_h3_let_in). A refused client's connection closes with
+; its alert as RFC 9001 4.8 has it, CRYPTO_ERROR. There is no window for the program's time but the connection's own idle timeout, and a stop closes such a
+; connection as one that is idle: nobody is served yet.
+;
 ; The stop (ha_qd_stop): no new connections; a connection with no exchange in progress is closed at once
 ; (CONNECTION_CLOSE, NO_ERROR); the others when their exchanges end, or at the grace's end (ha_qd_force); a closing
 ; connection is freed as soon as its close went out - a stopping server does not wait out closing periods.
@@ -71,6 +77,9 @@ extern ha_h3_context                        ; (create: HTTP/3's settings as the 
 extern ha_notify_worker
 extern httpasm_tls13_alpn                   ; (c, &name): the protocol ALPN chose, its octets
 
+extern ha_tls_forget_chain                  ; engine.asm: (rdi = a connected server's TLS connection), clobbers nothing
+
+QD_CRYPTO_ERROR     equ 0x100   ; RFC 9001 4.8: this and an alert are the code that a connection closes with where TLS ends it
 QD_STRAY_BIT        equ 0x100   ; ha_qd_datagram's ecx: the datagram was handed over already - never again
 QD_SIP_V0           equ 0x736f6d6570736575  ; SipHash's initial constants ("somepseudorandomlygeneratedbytes")
 QD_SIP_V1           equ 0x646f72616e646f6d
@@ -1545,6 +1554,12 @@ qd_start_connection:
     je      .closing
     or      dword [r13 + qconn.flags], QF_HANDSHAKE
     inc     dword [r12 + quicw.handshakes]
+    mov     rax, [rbx + worker.server]
+    cmp     qword [rax + server.tls_judge], 0
+    je      .tickets_told
+    mov     rdi, [r13 + qconn.quic]         ; (its TLS connection is its first member) Who judges certificates also says who gets a ticket for the next time.
+    call    httpasm_tls13_hold_tickets      ; They are made as the client's Finished comes, which no first datagram brings
+.tickets_told:
     ; Its handshake ID (sequence 0) and the client's original Destination ID route to it.
     mov     rdi, [r13 + qconn.quic]
     lea     rsi, [rsp + SC_SCID]
@@ -1856,8 +1871,9 @@ qd_events:
     call    qd_remove
 .opened:
     cmp     qword [r13 + qconn.app], 0
-    jne     .event
-    call    qd_open_application
+    jne     .event                          ; (open since its early data: a session that goes on, about whose client nobody is asked)
+    call    qd_ask
+    call    qd_open_application             ; (none for a client that was refused: it closes)
     jmp     .event
 .closed:
     or      dword [r13 + qconn.flags], QF_ENDED
@@ -1866,6 +1882,169 @@ qd_events:
     add     rsp, 8
     pop     r15
     pop     r14
+    ret
+
+; -----------------------------------------------------------------------------
+; qd_ask: the handshake is over, and the client may have shown a certificate, whose key it proved to hold: the program is asked what it thinks of it
+; (options.tls_judge), as tls.asm's tls_ask does over TCP. Nobody is asked where the server has nobody to ask, about a client that showed none, and about a
+; session that goes on. The connection is held before the program hears of the question (QF_HELD), for it may answer from another thread before this one is back; its
+; word comes through the worker's queue (ha_qd_judged), unless the call itself says it. Without memory for the question the client is refused.
+;   In: rbx, r12, r13 as qd_receive's. Afterwards the connection goes on, held (QF_HELD) or not, or it was refused and closes (QF_CLOSING). Keeps rbx, rbp, r12-r15. Clobbers the
+;   caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+qd_ask:
+    push    r14                             ; (aligned for the calls)
+    mov     rax, [rbx + worker.server]
+    cmp     qword [rax + server.tls_judge], 0
+    je      .go_on
+    mov     rdi, [r13 + qconn.quic]         ; its TLS connection is its first member
+    xor     esi, esi
+    xor     edx, edx
+    call    httpasm_tls13_peer_certificates
+    test    eax, eax
+    jle     .go_on                          ; none asked for, or none shown
+    mov     edi, 1
+    mov     esi, tlsq_size
+    call    calloc wrt ..plt
+    mov     esi, HTTPASM_TLS_ALERT_INTERNAL_ERROR
+    test    rax, rax
+    jz      .refused
+    mov     r14, rax
+    mov     dword [r14 + tlsq.posted + completion.kind], EK_TLS_QUIC
+    mov     [r14 + tlsq.posted + completion.conn], r13
+    or      dword [r13 + qconn.flags], QF_HELD
+    inc     dword [r13 + qconn.deferred]
+    mov     rax, [rbx + worker.server]
+    mov     rdi, [rax + server.tls_judge_context]
+    mov     rsi, r14
+    mov     rdx, [r13 + qconn.quic]
+    mov     rcx, [rdx + httpasm_tls13_connection.config]
+    call    [rax + server.tls_judge]
+    test    eax, eax
+    js      .go_on
+    ; It said so at once, and nobody else has the question.
+    and     dword [r13 + qconn.flags], ~QF_HELD
+    dec     dword [r13 + qconn.deferred]
+    mov     rdi, r14
+    mov     r14d, eax
+    call    free wrt ..plt
+    mov     esi, r14d
+    test    esi, esi
+    jz      .go_on
+.refused:
+    call    qd_refuse
+.go_on:
+    pop     r14
+    ret
+
+; -----------------------------------------------------------------------------
+; qd_refuse: a client whose certificate the program does not want: its connection closes with that alert (RFC 9001 4.8). A number that is no alert is internal_error's, as over
+; TCP: who was refused does not come in because the program misspoke. Its first requests may lie in the very datagram that ended its handshake, and be the next events: from
+; here on no application opens for it (qd_open_application) and none is handed over (h3_dispatch).
+;   In: r12, r13 as qd_receive's, esi = the alert. Called from a frame aligned at 16. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+qd_refuse:
+    sub     rsp, 8
+    or      dword [r13 + qconn.flags], QF_CLOSING
+    mov     eax, HTTPASM_TLS_ALERT_INTERNAL_ERROR
+    cmp     esi, 255
+    cmova   esi, eax
+    add     esi, QD_CRYPTO_ERROR
+    mov     rdi, [r13 + qconn.quic]
+    xor     edx, edx                        ; a transport error's close (0x1c)
+    xor     ecx, ecx
+    xor     r8d, r8d
+    call    httpasm_quic_close              ; (-1: it closes already, and that goes out)
+    call    qd_pend
+    add     rsp, 8
+    ret
+
+; -----------------------------------------------------------------------------
+; ha_qd_judged: what the program said of the certificate of a client over QUIC came to its connection's worker (handle_completions), or behind the worker's end to the
+; thread that destroys the server (drain_queues). What the program keeps with the connection is the connection's from here on, whatever became of its client.
+; One that ended meanwhile left its memory for the certificate's sake (qd_end): it is wiped now and goes. One that may go on gets its tickets if the
+; program says so, gives its handshake's memory back if nobody reads the certificate any more, and its requests that waited go to the handler.
+;   In: rdi = the question (struc tlsq; the caller frees it). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_qd_judged:function hidden (ha_qd_judged.end - ha_qd_judged)
+align 16
+ha_qd_judged:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, 8                          ; (four pushes and 8: aligned for the calls)
+    mov     r14, rdi
+    mov     r13, [r14 + tlsq.posted + completion.conn]
+    mov     rbx, [r13 + qconn.worker]
+    mov     r12, [rbx + worker.quic]
+    mov     rax, [r14 + tlsq.kept]
+    mov     [r13 + qconn.kept], rax
+    dec     dword [r13 + qconn.deferred]
+    and     dword [r13 + qconn.flags], ~QF_HELD
+    test    dword [r13 + qconn.flags], QF_ZOMBIE
+    jnz     .gone
+    test    dword [r13 + qconn.flags], QF_ENDED | QF_CLOSING
+    jnz     .out                            ; it closes: nobody is to be let in or refused
+    mov     esi, [r14 + tlsq.alert]
+    test    esi, esi
+    jnz     .refused
+    test    dword [r14 + tlsq.flags], HTTPASM_TLS_TICKETS
+    jz      .tickets_done
+    mov     rdi, [r13 + qconn.quic]
+    call    ha_quic_tickets
+    mov     esi, HTTPASM_TLS_ALERT_INTERNAL_ERROR
+    test    eax, eax
+    jnz     .refused                        ; (the random source: TLS failed with it)
+.tickets_done:
+    test    dword [r14 + tlsq.flags], HTTPASM_TLS_FORGET
+    jz      .let_in
+    mov     rdi, [r13 + qconn.quic]
+    call    ha_tls_forget_chain
+    mov     rdi, [r13 + qconn.quic]
+    call    ha_quic_handshake_over          ; (.lent is there still: a certificate that may be read keeps it. Not over yet - tickets that wait to go -, the next
+    test    rax, rax                        ; datagram asks again)
+    jz      .let_in
+    call    qd_lent_back
+.let_in:
+    cmp     qword [r13 + qconn.app], 0
+    je      .sent                           ; (none could open: the connection closes)
+    call    ha_h3_let_in                    ; (HTTP/3's: a held connection opens no other, qd_open_application)
+.sent:
+    call    qd_pend
+    jmp     .out
+.refused:
+    call    qd_refuse
+    jmp     .out
+.gone:
+    call    qd_wipe
+    mov     rdi, r13
+    call    ha_qd_release                   ; (the only answer that was owed on it: no request had gone to the program)
+.out:
+    add     rsp, 8
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; qd_wipe: a connection that ended loses its secrets, and what it was lent for its handshake is the worker's again.
+;   In: rbx = the worker, r13 = the connection. Called from a frame aligned at 16. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+qd_wipe:
+    sub     rsp, 8
+    mov     rdi, [r13 + qconn.quic]
+    call    httpasm_quic_wipe
+    cmp     qword [r13 + qconn.lent], 0
+    je      .returned
+    call    qd_lent_back                    ; its handshake was not over
+.returned:
+    add     rsp, 8
     ret
 
 ; -----------------------------------------------------------------------------
@@ -1881,8 +2060,8 @@ OA_FRAME    equ 8       ; entered at 8 past 16: 8 more is 16-aligned
 align 16
 qd_open_application:
     sub     rsp, OA_FRAME
-    test    dword [r13 + qconn.flags], QF_ENDED
-    jnz     .out
+    test    dword [r13 + qconn.flags], QF_ENDED | QF_CLOSING
+    jnz     .out                            ; over, or closing with its client refused: nobody is served
     mov     rdi, [r13 + qconn.quic]         ; its TLS connection is its first member
     lea     rsi, [rsp + OA_NAME]
     call    httpasm_tls13_alpn
@@ -1900,6 +2079,8 @@ qd_open_application:
     inc     ecx
     cmp     ecx, HQ_INTEROP_LENGTH
     jb      .compare
+    test    dword [r13 + qconn.flags], QF_HELD
+    jnz     .unknown                        ; its requests would not wait for the program's word, as HTTP/3's do: a client that is still judged has no such protocol
     call    ha_hq_open                      ; (rbx, r13): 0, or -ENOMEM
     test    eax, eax
     jnz     .no_memory
@@ -1996,7 +2177,8 @@ qd_send:
 ; qd_end: a connection the core is done with leaves every structure - its IDs the table, the heap, the worker's list -
 ; its application ends (hq.asm: streams whose answers other threads still owe are detached), its secrets are wiped, and
 ; its memory is freed; while answers are still owed (qconn.deferred), the memory stays as a zombie for them
-; (ha_qd_release frees it after the last), counted with the TCP side's zombies so a stop waits for them.
+; (ha_qd_release frees it after the last), counted with the TCP side's zombies so a stop waits for them. One that is held (QF_HELD) keeps
+; its TLS unwiped until the program's word (ha_qd_judged): somebody may be reading the client's certificate in it.
 ;   In: rbx = the worker, r12 = its quicw, r13 = the connection (off the send list). Keeps rbx, rbp, r12-r15. Clobbers
 ;   the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -2053,12 +2235,10 @@ qd_end:
     dec     dword [r12 + quicw.handshakes]
 .handshake_counted:
     dec     dword [r12 + quicw.conns]
-    mov     rdi, [r13 + qconn.quic]
-    call    httpasm_quic_wipe
-    cmp     qword [r13 + qconn.lent], 0
-    je      .returned
-    call    qd_lent_back                    ; its handshake was not over
-.returned:
+    test    dword [r13 + qconn.flags], QF_HELD
+    jnz     .wiped
+    call    qd_wipe
+.wiped:
     cmp     dword [r13 + qconn.deferred], 0
     je      .free
     or      dword [r13 + qconn.flags], QF_ZOMBIE
@@ -2066,7 +2246,7 @@ qd_end:
     jmp     .out
 .free:
     mov     rdi, r13
-    call    free wrt ..plt
+    call    ha_qd_gone
 .out:
     pop     r14
     ret
@@ -2080,7 +2260,29 @@ align 16
 ha_qd_release:
     mov     rax, [rdi + qconn.worker]
     dec     qword [rax + worker.zombies]
-    jmp     free wrt ..plt                  ; (a tail call: rdi the memory)
+    ; (falls into ha_qd_gone)
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_qd_gone: nobody names the connection any more: what the program kept with it goes back to it (options.connection_end), as a TCP connection's does in
+; ha_conn_free, and the memory goes.
+;   In: rdi = the connection (its TLS wiped). Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global ha_qd_gone:function hidden (ha_qd_gone.end - ha_qd_gone)
+ha_qd_gone:
+    push    rdi                             ; (aligned for the calls)
+    mov     rsi, [rdi + qconn.kept]
+    test    rsi, rsi
+    jz      .free
+    mov     rax, [rdi + qconn.worker]
+    mov     rax, [rax + worker.server]
+    cmp     qword [rax + server.connection_end], 0
+    je      .free
+    mov     rdi, [rax + server.connection_end_context]
+    call    [rax + server.connection_end]
+.free:
+    pop     rdi
+    jmp     free wrt ..plt                  ; (a tail call)
 .end:
 
 ; -----------------------------------------------------------------------------
@@ -2242,6 +2444,8 @@ ha_qd_settle:
     jnz     .next
     cmp     qword [r13 + qconn.app], 0
     je      .close                          ; no application yet: nothing in progress
+    test    dword [r13 + qconn.flags], QF_HELD
+    jnz     .close                          ; its client is not let in yet: nobody is served (as over TCP)
     cmp     dword [r13 + qconn.app_kind], QA_H3
     je      .h3_busy
     call    ha_hq_busy                      ; (r13) eax 1 while an exchange is in progress

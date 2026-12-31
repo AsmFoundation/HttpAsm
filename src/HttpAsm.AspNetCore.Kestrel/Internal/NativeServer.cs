@@ -11,7 +11,8 @@ using Microsoft.Extensions.Logging;
 namespace HttpAsm.AspNetCore.Kestrel.Internal;
 
 /// <summary>
-/// One server of the library's: its workers, which listen on one port at an address of each family at the most, and the dispatcher that they hand their requests to. An endpoint of the app's is one of these.
+/// One server of the library's: its workers, which listen on one port at an address of each family at the most, over TCP, over QUIC or over both, and the dispatcher that they hand their requests to. An endpoint of the app's is
+/// one of these.
 /// </summary>
 /// <remarks>
 /// Its life: started and listening once it is made (<see cref="Start"/>), stopped (<see cref="StopAsync"/>), freed (<see cref="FreeAsync"/>). The library's memory is touched by nobody behind the last, which is why
@@ -66,7 +67,7 @@ internal sealed class NativeServer
     /// <summary>Makes a server and has it listen: its workers serve from here on.</summary>
     /// <remarks>
     /// A port that somebody listens on is refused, as on Kestrel, by asking for it first in the ordinary way. The library's workers share their port among themselves (SO_REUSEPORT), and the kernel lets any program of
-    /// the same user into that share: an app that is started twice by mistake would run twice, and each would get half of the clients.
+    /// the same user into that share: an app that is started twice by mistake would run twice, and each would get half of the clients. (Of UDP's port the library asks by itself.)
     /// </remarks>
     /// <param name="dispatcher">What gets the requests. Its own: a dispatcher has one server.</param>
     /// <param name="options">The app's options, all of which the server can do.</param>
@@ -82,7 +83,7 @@ internal sealed class NativeServer
     /// <exception cref="IOException">The library could not make a server: no memory, or no descriptor left.</exception>
     internal static unsafe NativeServer Start(Dispatcher dispatcher, HttpAsmServerOptions options, HttpProtocols protocols, TlsEndpoint? tls, IPAddress? four, IPAddress? six, int port, ILogger logger)
     {
-        if (port != 0)
+        if (port != 0 && (protocols & HttpProtocols.Http1AndHttp2) != 0)
         {
             ThrowIfTaken(four, port);
             ThrowIfTaken(six, port);

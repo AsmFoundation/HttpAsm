@@ -3,6 +3,8 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Security;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace HttpAsm.Tests;
@@ -13,7 +15,7 @@ namespace HttpAsm.Tests;
 /// HTTP/2's, as the field Alt-Svc: h3=":port"; ma=86400 (its own port, the UDP side's too; RFC 7838's default lifetime
 /// written out) - the client caches it for the origin, so later answers go without it; cleartext answers and HTTP/3's
 /// own carry none; a handler's own Alt-Svc stands alone, in the advertisement's place; HTTPASM_SERVER_NO_ALT_SVC
-/// turns it off, and is refused where there is nothing to turn off. The clients over TLS are SslStream (HTTP/1.1's
+/// turns it off, and is refused where there is nothing to turn off; HTTPASM_TLS_NO_ALT_SVC does so for one name. The clients over TLS are SslStream (HTTP/1.1's
 /// octets) and .NET's HttpClient (both versions; it parses Alt-Svc itself), the library's QUIC client over HTTP/3.
 /// </summary>
 public sealed class AltSvcTests
@@ -223,6 +225,86 @@ public sealed class AltSvcTests
             Assert.Equal(version, ok.Version);
             Assert.Empty(AltSvc(ok));
         }
+    }
+
+    /// <summary>
+    /// A name that the server does not serve in HTTP/3, though it has it, is not offered: its TLS configuration says so (HTTPASM_TLS_NO_ALT_SVC), the one that the SNI callback chose, on the first answer of a connection and on every
+    /// later one, whichever thread gives it. A handler's own Alt-Svc goes to its clients as to any. The next name's clients are offered HTTP/3 as ever.
+    /// </summary>
+    /// <param name="version">The version of HTTP.</param>
+    /// <param name="first">The connection's first request: answered by the worker, or by another thread.</param>
+    /// <returns>A task.</returns>
+    [Theory]
+    [InlineData("1.1", "/")]
+    [InlineData("1.1", "/later")]
+    [InlineData("2.0", "/")]
+    [InlineData("2.0", "/later")]
+    public async Task OffersNothingForANameWithoutHttp3(string version, string first)
+    {
+        Platform.RequireLinuxX64();
+        using HttpsConfig plain = HttpsServerTests.Config(flags: TlsEngine.NoAltSvc);
+        using HttpsConfig tls = ByName(plain);
+        using var quic = new QuicServerConfig(protocols: ["h3"]);
+        using var server = new TestServer(Handler, tls: tls, edit: quic.Options());
+        foreach ((string name, string[] offered) in new[] { ("plain.example.org", Array.Empty<string>()), ("www.example.org", [$"h3=\":{server.Port}\""]) })
+        {
+            // (.NET's handler asks for the name that the address has, whatever SslOptions.TargetHost says: so the address has it, and the connection goes here.)
+            using var client = new HttpClient(new SocketsHttpHandler
+            {
+                SslOptions = { RemoteCertificateValidationCallback = (_, _, _, _) => true },
+                ConnectCallback = async (_, cancellation) =>
+                {
+                    var tcp = new TcpClient();
+                    await tcp.ConnectAsync(IPAddress.Loopback, server.Port, cancellation);
+                    return tcp.GetStream();
+                },
+            })
+            {
+                DefaultRequestVersion = Version.Parse(version),
+                DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact,
+                Timeout = TimeSpan.FromSeconds(30),
+            };
+            foreach ((string target, string[] expected) in new[] { (first, offered), ("/", []), ("/own", ["clear"]), ("/later", []) })
+            {
+                using HttpResponseMessage answer = await client.GetAsync($"https://{name}:{server.Port}{target}", TestContext.Current.CancellationToken);
+                Assert.Equal(expected, AltSvc(answer));
+            }
+        }
+    }
+
+    /// <summary>A TLS configuration whose SNI callback has another one serve the name "plain.example.org".</summary>
+    /// <param name="plain">That one. It has to outlive every server of this.</param>
+    /// <returns>The configuration.</returns>
+    private static unsafe HttpsConfig ByName(HttpsConfig plain) => HttpsServerTests.Config(configure: c =>
+    {
+        c->Sni = &OnName;
+        c->SniContext = (void*)plain.Pointer;
+    });
+
+    /// <summary>The callback of <see cref="ByName"/>, on a worker.</summary>
+    /// <param name="context">The configuration for that name.</param>
+    /// <param name="name">The name's octets.</param>
+    /// <param name="length">How many.</param>
+    /// <param name="chosen">Where the configuration goes; left as it is for any other name.</param>
+    /// <returns>0: the handshake goes on.</returns>
+    [UnmanagedCallersOnly]
+    private static unsafe int OnName(void* context, byte* name, nuint length, TlsServerConfig** chosen)
+    {
+        if (new ReadOnlySpan<byte>(name, (int)length).SequenceEqual("plain.example.org"u8))
+        {
+            *chosen = (TlsServerConfig*)context;
+        }
+
+        return 0;
+    }
+
+    /// <summary>A QUIC configuration may not say so: there is no advertisement on an answer over HTTP/3, and a word that counts for nothing is refused.</summary>
+    [Fact]
+    public unsafe void RefusesToHideHttp3InHttp3()
+    {
+        Platform.RequireLinuxX64();
+        InvalidOperationException refused = Assert.Throws<InvalidOperationException>(() => new QuicServerConfig(protocols: ["h3"], tlsSettings: c => c->Flags |= TlsEngine.NoAltSvc));
+        Assert.Equal("httpasm_tls13_server_config_init: -1", refused.Message);
     }
 
     /// <summary>HTTPASM_SERVER_NO_ALT_SVC where there is no advertisement to turn off - no QUIC, a QUIC side that serves

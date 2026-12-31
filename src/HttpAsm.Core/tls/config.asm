@@ -230,14 +230,14 @@ httpasm_tls13_server_config_init:
     ; library lacks is told so, not served without it; M3 step 9: TLS13_ONLY, TLS 1.2 refused -
     ; or TLS12_ONLY, TLS 1.3 passed over: never both, and never beside ECH keys, which are TLS
     ; 1.3's alone - a server that cannot speak it could only reject every ECH offer)
-    test    dword [rbx + httpasm_tls13_server_config.flags], ~(HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE | HTTPASM_TLS_SERVER_GROUP_ORDER | HTTPASM_TLS_LEGACY_PKCS1 | HTTPASM_TLS_DELEGATED_CREDENTIALS | HTTPASM_TLS_CLIENT_AUTH_POST | HTTPASM_TLS_STATUS_REQUEST | HTTPASM_TLS_CT_SOFT | HTTPASM_TLS_TLS13_ONLY | HTTPASM_TLS_TLS12_ONLY | HTTPASM_TLS_QUIC)
+    test    dword [rbx + httpasm_tls13_server_config.flags], ~(HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE | HTTPASM_TLS_SERVER_GROUP_ORDER | HTTPASM_TLS_LEGACY_PKCS1 | HTTPASM_TLS_DELEGATED_CREDENTIALS | HTTPASM_TLS_CLIENT_AUTH_POST | HTTPASM_TLS_STATUS_REQUEST | HTTPASM_TLS_CT_SOFT | HTTPASM_TLS_TLS13_ONLY | HTTPASM_TLS_TLS12_ONLY | HTTPASM_TLS_QUIC | HTTPASM_TLS_NO_ALT_SVC)
     jnz     .refused
     ; (M4 step 3) QUIC: TLS 1.3 alone (RFC 9001 4.2: never TLS12_ONLY), protocols required (8.1:
     ; ALPN is how QUIC agrees on its application), and no post-handshake authentication (4.4-5:
-    ; a server MUST NOT use it - CLIENT_AUTH_POST asks for nothing else)
+    ; a server MUST NOT use it - CLIENT_AUTH_POST asks for nothing else). Nor NO_ALT_SVC: an answer over HTTP/3 offers no HTTP/3 in any case
     test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_QUIC
     jz      .quic_known
-    test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_TLS12_ONLY | HTTPASM_TLS_CLIENT_AUTH_POST
+    test    dword [rbx + httpasm_tls13_server_config.flags], HTTPASM_TLS_TLS12_ONLY | HTTPASM_TLS_CLIENT_AUTH_POST | HTTPASM_TLS_NO_ALT_SVC
     jnz     .refused
     cmp     qword [rbx + httpasm_tls13_server_config.alpn], 0
     je      .refused

@@ -20,6 +20,9 @@ Alt-Svc: h3=":8443"; ma=86400
   list holding both would be invalid (RFC 7838 3).
 - **`HTTPASM_SERVER_NO_ALT_SVC`** turns it off - for a server advertised otherwise (another port, behind a
   balancer), or one that wants no client to move.
+- **`HTTPASM_TLS_NO_ALT_SVC`** (not released yet) turns it off for the clients of one TLS configuration: a name
+  that the server's SNI callback leads to, and that is not served in HTTP/3. A client that believes the
+  advertisement tries it, is refused, and has lost the time.
 
 ## Why once per connection
 

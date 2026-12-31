@@ -14,11 +14,12 @@ namespace HttpAsm.AspNetCore.Kestrel.Internal;
 /// One certificate as the library's TLS shows it, with its chain and its key, and the protocols and the versions that go with it. All of it is copied into memory of its own: the certificate may be disposed of behind this.
 /// </summary>
 /// <remarks>
-/// Workers read it with every handshake, and a connection for as long as it lives. Footgun: free it only behind the server.
+/// <para>For one transport: TCP, with HTTP/1.1 and HTTP/2, or QUIC, with HTTP/3. An endpoint that speaks over both has two for each certificate.</para>
+/// <para>Workers read it with every handshake, and a connection for as long as it lives. Footgun: free it only behind the server.</para>
 /// </remarks>
 internal sealed unsafe class TlsConfiguration : IDisposable
 {
-    /// <summary>The octets behind the configuration that its protocols lie in: "h2" and "http/1.1", each behind its length.</summary>
+    /// <summary>The octets behind the configuration that its protocols lie in: "h2" and "http/1.1", each behind its length, or "h3".</summary>
     private const int AlpnRoom = 16;
 
     /// <summary>The configuration, and behind it, in one block, its protocols, the keys of its tickets and its private key.</summary>
@@ -33,15 +34,17 @@ internal sealed unsafe class TlsConfiguration : IDisposable
     /// <summary>Makes a configuration.</summary>
     /// <param name="certificate">The server's certificate, with its private key.</param>
     /// <param name="chain">Certificates that its chain may be made of, beside those that the machine has; null: none.</param>
-    /// <param name="protocols">The versions of HTTP that are spoken, HTTP/3 not among them: this is TLS over TCP.</param>
-    /// <param name="versions">The versions of TLS, 1.2 and 1.3 or one of them; none: both.</param>
+    /// <param name="protocols">The versions of HTTP that are spoken to whom it serves, over either transport: one that the transport carries is among them. A client over TCP is told of HTTP/3 (Alt-Svc) only where that is among
+    /// them too.</param>
+    /// <param name="isQuic">Whether it is for QUIC, which carries HTTP/3; else for TCP, which carries HTTP/1.1 and HTTP/2.</param>
+    /// <param name="versions">The versions of TLS, 1.2 and 1.3 or one of them; none: both. (Not looked at for QUIC, which has TLS 1.3 by its nature. Kestrel does not look at them there either.)</param>
     /// <param name="clients">Whether clients are asked for a certificate.</param>
     /// <param name="sni">Called with each client's name (<see cref="HttpAsmTlsServerConfig.Sni"/>); null: this configuration is for every name.</param>
     /// <param name="context">Its first argument.</param>
     /// <exception cref="InvalidOperationException">The certificate is not for servers: its extended key usage says what it is for, and that is not among it.</exception>
     /// <exception cref="NotSupportedException">The library does not sign with the certificate's key, or the key does not leave the place that it is kept in.</exception>
     /// <exception cref="CryptographicException">The certificate cannot be read.</exception>
-    internal TlsConfiguration(X509Certificate2 certificate, X509Certificate2Collection? chain, HttpProtocols protocols, SslProtocols versions, ClientCertificateMode clients,
+    internal TlsConfiguration(X509Certificate2 certificate, X509Certificate2Collection? chain, HttpProtocols protocols, bool isQuic, SslProtocols versions, ClientCertificateMode clients,
         delegate* unmanaged<void*, byte*, nuint, HttpAsmTlsServerConfig**, int> sni = null, void* context = null)
     {
         certificate = WithPrivateKey(certificate);
@@ -55,12 +58,15 @@ internal sealed unsafe class TlsConfiguration : IDisposable
             _config->Key = block + keyAt;
             _config->Random = Native.FunctionOf("httpasm_tls_random");
             _config->Time = Native.FunctionOf("httpasm_tls_time");
-            _config->Flags = versions switch
-            {
-                SslProtocols.Tls12 => Native.TlsOnly12,
-                SslProtocols.Tls13 => Native.TlsOnly13,
-                _ => 0,
-            } | clients switch
+            _config->Flags = isQuic ? Native.TlsQuic : (protocols & HttpProtocols.Http3) == 0 ? Native.TlsNoAltSvc : 0;
+            if (!isQuic)
+                _config->Flags |= versions switch
+                {
+                    SslProtocols.Tls12 => Native.TlsOnly12,
+                    SslProtocols.Tls13 => Native.TlsOnly13,
+                    _ => 0,
+                };
+            _config->Flags |= clients switch
             {
                 ClientCertificateMode.AllowCertificate => Native.TlsClientAuthRequest,
                 ClientCertificateMode.RequireCertificate => Native.TlsClientAuthRequire,
@@ -69,7 +75,7 @@ internal sealed unsafe class TlsConfiguration : IDisposable
             _config->Sni = sni;
             _config->SniContext = context;
             _config->Alpn = block + alpnAt;
-            _config->AlpnLength = WriteProtocols(protocols, new Span<byte>(block + alpnAt, AlpnRoom));
+            _config->AlpnLength = WriteProtocols(isQuic ? HttpProtocols.Http3 : protocols & HttpProtocols.Http1AndHttp2, new Span<byte>(block + alpnAt, AlpnRoom));
             // (A client that shows a certificate shows it again with each connection, for it is judged with each: it gets no ticket (ClientCertificates). One that shows none, and may, goes on with its session, as on Kestrel.)
             if (clients is not ClientCertificateMode.RequireCertificate)
             {
@@ -180,12 +186,17 @@ internal sealed unsafe class TlsConfiguration : IDisposable
         }
     }
 
-    /// <summary>Writes the protocols down that a client may choose among: HTTP/2 first, as Kestrel has it.</summary>
-    /// <param name="protocols">The versions of HTTP.</param>
+    /// <summary>Writes the protocols down that a client may choose among: HTTP/2 before HTTP/1.1, as Kestrel has it.</summary>
+    /// <param name="protocols">The versions of HTTP: HTTP/3 alone, or the others.</param>
     /// <param name="alpn">Where they go.</param>
     /// <returns>Their octets.</returns>
     private static uint WriteProtocols(HttpProtocols protocols, Span<byte> alpn)
     {
+        if (protocols == HttpProtocols.Http3)
+        {
+            "\u0002h3"u8.CopyTo(alpn);
+            return 3;
+        }
         int length = 0;
         if ((protocols & HttpProtocols.Http2) != 0)
         {

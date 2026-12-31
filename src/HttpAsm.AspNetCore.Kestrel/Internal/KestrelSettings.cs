@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.AspNetCore.Server.Kestrel.Https;
+using Microsoft.AspNetCore.Server.Kestrel.Transport.Quic;
 using Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets;
 
 namespace HttpAsm.AspNetCore.Kestrel.Internal;
@@ -53,7 +54,7 @@ internal static class KestrelSettings
         new("Limits.Http2.MaxFrameSize", o => o.Limits.Http2.MaxFrameSize, "a frame may have 16,384 octets"),
         new("Limits.Http2.MaxRequestHeaderFieldSize", o => o.Limits.Http2.MaxRequestHeaderFieldSize, "a request's head may have 65,536 octets"),
         new("Limits.Http2.MaxStreamsPerConnection", o => o.Limits.Http2.MaxStreamsPerConnection, "a connection may have 100 streams"),
-        new("Limits.Http3.MaxRequestHeaderFieldSize", o => o.Limits.Http3.MaxRequestHeaderFieldSize, "HTTP/3 is not served yet"),
+        new("Limits.Http3.MaxRequestHeaderFieldSize", o => o.Limits.Http3.MaxRequestHeaderFieldSize, "a request's head may have 65,536 octets"),
     ];
 
     /// <summary>What is not served of the options of Kestrel's sockets (<c>UseSockets</c>): the library has sockets of its own.</summary>
@@ -67,6 +68,19 @@ internal static class KestrelSettings
         new("NoDelay", o => o.NoDelay, "answers are sent at once"),
         new("UnsafePreferInlineScheduling", o => o.UnsafePreferInlineScheduling, "HttpAsmServerOptions.ExecutionModel = Inlined runs the application on the thread that reads"),
         new("WaitForDataBeforeAllocatingBuffer", o => o.WaitForDataBeforeAllocatingBuffer, "a connection has a buffer while there is something in it"),
+    ];
+
+    /// <summary>What is not served of the options of Kestrel's QUIC (<c>UseQuic</c>), but for how many streams a client may have (<see cref="Unserved(QuicTransportOptions)"/>): the library has a QUIC of its own.</summary>
+    private static readonly Setting<QuicTransportOptions>[] s_quic =
+    [
+        new("Backlog", o => o.Backlog, "a connection waits for nobody: the workers take each as it comes"),
+        // (Kestrel's own UseKestrel sets these two to the codes that RFC 9114 has for them, which are the library's as well.)
+        new("DefaultCloseErrorCode", o => o.DefaultCloseErrorCode is 0x100 ? 0 : o.DefaultCloseErrorCode, "a connection is closed with the code that RFC 9114 has for the reason"),
+        new("DefaultStreamErrorCode", o => o.DefaultStreamErrorCode is 0x10c ? 0 : o.DefaultStreamErrorCode, "a request is reset with the code that RFC 9114 has for the reason"),
+#pragma warning disable CA2252 // (Marked as a preview since .NET 6, as all of QUIC was then. An app that sets one is told all the same.)
+        new("MaxReadBufferSize", o => o.MaxReadBufferSize, "a request's body is read whole, up to MaxRequestBodySize"),
+        new("MaxWriteBufferSize", o => o.MaxWriteBufferSize, "an answer is kept whole until the application is done with it"),
+#pragma warning restore CA2252
     ];
 
     /// <summary>What is not served of an endpoint's HTTPS settings, but for its TLS versions (<see cref="Unserved(HttpsChoice?)"/>). Of ClientCertificateMode one value is not, and the others read as nothing here.</summary>
@@ -149,13 +163,30 @@ internal static class KestrelSettings
     /// <returns>A line for each.</returns>
     internal static IEnumerable<string> Unserved(SocketTransportOptions options) => Changed(s_sockets, options, new SocketTransportOptions(), "UseSockets: ");
 
-    /// <summary>The same of the transports that an app has registered for Kestrel: one of its own carries connections in a way that the library does not.</summary>
-    /// <param name="transports">The transports.</param>
-    /// <returns>A line for each that is not Kestrel's.</returns>
-    internal static IEnumerable<string> Unserved(IEnumerable<IConnectionListenerFactory> transports)
+    /// <summary>The same of the options of Kestrel's QUIC.</summary>
+    /// <param name="options">The options.</param>
+    /// <returns>A line for each.</returns>
+    internal static IEnumerable<string> Unserved(QuicTransportOptions options)
     {
-        foreach (IConnectionListenerFactory transport in transports)
-            // (Kestrel's own two, sockets and Windows' named pipes, come from Kestrel's assemblies.)
+        IEnumerable<string> changed = Changed(s_quic, options, new QuicTransportOptions(), "UseQuic: ");
+#pragma warning disable CA2252 // (as above)
+        int requests = options.MaxBidirectionalStreamCount, streams = options.MaxUnidirectionalStreamCount;
+#pragma warning restore CA2252
+        // (.NET's QUIC takes neither a negative number nor more than 65,535 of either kind, and says so to each client that comes.)
+        if (requests is < 1 or > QuicConfiguration.Requests)
+            changed = changed.Append(string.Create(CultureInfo.InvariantCulture, $"UseQuic: MaxBidirectionalStreamCount = {requests}: a client may have 1 to {QuicConfiguration.Requests:N0} requests at once over HTTP/3"));
+        if (streams is < 0 or > QuicConfiguration.Others)
+            changed = changed.Append(string.Create(CultureInfo.InvariantCulture, $"UseQuic: MaxUnidirectionalStreamCount = {streams}: a client may have 0 to {QuicConfiguration.Others:N0} such streams at once, and three where that is fewer, for HTTP/3 begins with these"));
+        return changed;
+    }
+
+    /// <summary>The same of the transports that an app has registered for Kestrel: one of its own carries connections in a way that the library does not.</summary>
+    /// <param name="transports">The transports, for TCP's connections and for QUIC's.</param>
+    /// <returns>A line for each that is not Kestrel's.</returns>
+    internal static IEnumerable<string> Unserved(IEnumerable<object> transports)
+    {
+        foreach (object transport in transports)
+            // (Kestrel's own three, sockets, Windows' named pipes and QUIC, come from Kestrel's assemblies.)
             if (!transport.GetType().Assembly.GetName().Name!.StartsWith("Microsoft.AspNetCore.Server.Kestrel.", StringComparison.Ordinal))
                 yield return $"the transport {transport.GetType()}: HttpAsm's workers open and read their sockets themselves, and it would carry nothing";
     }

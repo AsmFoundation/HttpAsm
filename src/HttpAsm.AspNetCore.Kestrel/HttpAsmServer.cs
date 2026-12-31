@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.AspNetCore.Server.Kestrel.Transport.Quic;
 using Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -16,7 +17,7 @@ namespace HttpAsm.AspNetCore.Kestrel;
 
 /// <summary>
 /// An ASP.NET Core server that replaces Kestrel: libhttpasm.so's assembly workers own the
-/// connections (TLS, HTTP/1.1 and HTTP/2 parsing and framing, refusals), and the app runs where
+/// connections (TLS and QUIC, HTTP/1.1, HTTP/2 and HTTP/3 parsing and framing, refusals), and the app runs where
 /// <see cref="HttpAsmServerOptions.ExecutionModel"/> says. Registered by <c>UseHttpAsm()</c>.
 /// </summary>
 /// <remarks>
@@ -24,9 +25,8 @@ namespace HttpAsm.AspNetCore.Kestrel;
 /// (the owner's "refuse everywhere", 2026-12-05).</para>
 /// <para>Where to listen Kestrel says, by its own rules: there is one of its servers behind this, which reads the options, the configuration and the URLs as ever, and gets its listeners here (<see
 /// cref="HttpAsmTransport"/>). It never sees a connection.</para>
-/// <para>What there is so far: endpoints with HTTPS and without, over IPv4 and IPv6, in HTTP/1.1 and HTTP/2; request bodies read whole before the app
-/// runs (up to Kestrel's <c>Limits.MaxRequestBodySize</c>), whole answers. HTTP/3 comes next, then
-/// streaming, then upgrades (docs/DESIGN.md, section 7).</para>
+/// <para>What there is so far: endpoints with HTTPS and without, over IPv4 and IPv6, in HTTP/1.1, HTTP/2 and HTTP/3; request bodies read whole before the app
+/// runs (up to Kestrel's <c>Limits.MaxRequestBodySize</c>), whole answers. Streaming comes next, then upgrades (docs/DESIGN.md, section 7).</para>
 /// </remarks>
 public sealed class HttpAsmServer : IServer
 {
@@ -47,8 +47,8 @@ public sealed class HttpAsmServer : IServer
     /// <param name="options">The settings.</param>
     /// <param name="services">The app's services.</param>
     /// <param name="loggerFactory">Where the server logs.</param>
-    /// <param name="kestrel">Makes Kestrel's own server over a transport.</param>
-    internal HttpAsmServer(HttpAsmServerOptions options, IServiceProvider services, ILoggerFactory loggerFactory, Func<IConnectionListenerFactory, IServer> kestrel)
+    /// <param name="kestrel">Makes Kestrel's own server over a transport, for TCP's listeners and for QUIC's.</param>
+    internal HttpAsmServer(HttpAsmServerOptions options, IServiceProvider services, ILoggerFactory loggerFactory, Func<HttpAsmTransport, IServer> kestrel)
     {
         _options = options;
         _services = services;
@@ -133,9 +133,11 @@ public sealed class HttpAsmServer : IServer
         _options.ConfigurationLoader?.Load();
         var addresses = Features.Get<IServerAddressesFeature>()!;
         IEnumerable<string> problems = [.. KestrelSettings.Unserved(_options), .. KestrelSettings.Unserved(_options.Watch, addresses.Addresses, addresses.PreferHostingUrls),
-            .. KestrelSettings.Unserved(_services.GetServices<IConnectionListenerFactory>())];
+            .. KestrelSettings.Unserved(_services.GetServices<IConnectionListenerFactory>()), .. KestrelSettings.Unserved(_services.GetServices<IMultiplexedConnectionListenerFactory>())];
         if (_services.GetService<IOptions<SocketTransportOptions>>() is { } sockets)
             problems = problems.Concat(KestrelSettings.Unserved(sockets.Value));
+        if (_services.GetService<IOptions<QuicTransportOptions>>() is { } quic)
+            problems = problems.Concat(KestrelSettings.Unserved(_transport.Quic = quic.Value));
         if (!ReferenceEquals(_services.GetService<IOptions<KestrelServerOptions>>()?.Value, _options))
             problems = problems.Append("IOptions<KestrelServerOptions> is registered by the application itself, and the server does not go by that object. Say what it says in ConfigureKestrel or in UseHttpAsm");
         if (KestrelSettings.Refusal(problems) is { } refusal)

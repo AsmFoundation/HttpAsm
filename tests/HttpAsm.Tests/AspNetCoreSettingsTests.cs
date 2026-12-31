@@ -15,6 +15,7 @@ using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Server.Kestrel;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.AspNetCore.Server.Kestrel.Https;
+using Microsoft.AspNetCore.Server.Kestrel.Transport.Quic;
 using Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -75,6 +76,12 @@ public sealed class AspNetCoreSettingsTests
     /// <summary>Where the ways to ask clients for a certificate are tried.</summary>
     private static readonly Verdict s_clients = Served($"{nameof(AspNetCoreClientCertificatesTests)}.{nameof(AspNetCoreClientCertificatesTests.WhoComesInIsWhoDoesOnKestrel)}");
 
+    /// <summary>Where the ways to ask for HTTP/3 are tried.</summary>
+    private static readonly Verdict s_http3 = Served($"{nameof(AspNetCoreHttp3Tests)}.{nameof(AspNetCoreHttp3Tests.ClientsFindWhatTheAppAsksFor)}");
+
+    /// <summary>How many streams a client may have over QUIC: as many as the app says, within the library's bounds.</summary>
+    private static readonly Verdict s_streams = Served($"{nameof(AspNetCoreHttp3Tests)}.{nameof(AspNetCoreHttp3Tests.AClientMayHaveAsManyRequestsAsTheAppSays)}", nameof(WhatIsAskedForIsRefusedByName));
+
     /// <summary>What an endpoint may ask of its HTTPS and does not get: as an object of the app's own, or a callback that answers each handshake.</summary>
     private static readonly Verdict s_unread = Refused(nameof(WhatIsAskedForIsRefusedByName));
 
@@ -88,7 +95,7 @@ public sealed class AspNetCoreSettingsTests
         (typeof(WebHostBuilderKestrelExtensions), "ConfigureKestrel", 2, s_ways),
         (typeof(WebHostBuilderSocketExtensions), "UseSockets", 2, s_changed),
         (typeof(WebHostBuilderNamedPipeExtensions), "UseNamedPipes", 2, Nothing("Windows' own: elsewhere it does nothing on Kestrel either")),
-        (typeof(WebHostBuilderQuicExtensions), "UseQuic", 2, Nothing("an endpoint that asks for HTTP/3 over HTTPS is refused, and nobody else reads QUIC's settings")),
+        (typeof(WebHostBuilderQuicExtensions), "UseQuic", 2, s_streams),
 
         // The options.
         (typeof(KestrelServerOptions), "AddServerHeader", 1, Served(nameof(TheServerSaysItsNameUnlessItIsToldNotTo))),
@@ -145,7 +152,7 @@ public sealed class AspNetCoreSettingsTests
         // An endpoint.
         (typeof(ListenOptions), "ApplicationServices", 1, Nothing("it only tells")),
         (typeof(ListenOptions), "Build", 1, s_asked),
-        (typeof(ListenOptions), "DisableAltSvcHeader", 1, Nothing("there is no Alt-Svc to hide without HTTP/3")),
+        (typeof(ListenOptions), "DisableAltSvcHeader", 1, s_http3),
         (typeof(ListenOptions), "EndPoint", 1, Nothing("it only tells")),
         (typeof(ListenOptions), "FileHandle", 1, Nothing("it only tells")),
         (typeof(ListenOptions), "IPEndPoint", 1, Nothing("it only tells")),
@@ -153,7 +160,7 @@ public sealed class AspNetCoreSettingsTests
         (typeof(ListenOptions), "PipeName", 1, Nothing("it only tells")),
         (typeof(ListenOptions), "Protocols", 1, Served($"{nameof(AspNetCoreEndpointsTests)}.{nameof(AspNetCoreEndpointsTests.OneVersionAloneTellsTheOthersClientsAsKestrelDoes)}",
             $"{nameof(AspNetCoreEndpointsTests)}.{nameof(AspNetCoreEndpointsTests.ItAnswersOverBothVersionsAndSaysNothingElse)}", $"{nameof(AspNetCoreHttpsTests)}.{nameof(AspNetCoreHttpsTests.ClientsSeeWhatTheySeeOnKestrel)}",
-            nameof(WhatIsAskedForIsRefusedByName))),       // (None, and HTTP/3 over HTTPS, are refused)
+            s_http3.Because[0], nameof(WhatIsAskedForIsRefusedByName))),       // (None is refused)
         (typeof(ListenOptions), "SocketPath", 1, Nothing("it only tells")),
         (typeof(ListenOptions), "ToString", 1, Nothing("it only tells")),
         (typeof(ListenOptions), "Use", 1, s_asked),
@@ -201,6 +208,15 @@ public sealed class AspNetCoreSettingsTests
         (typeof(SocketTransportOptions), "NoDelay", 1, s_changed),
         (typeof(SocketTransportOptions), "UnsafePreferInlineScheduling", 1, s_changed),
         (typeof(SocketTransportOptions), "WaitForDataBeforeAllocatingBuffer", 1, s_changed),
+
+        // Kestrel's QUIC.
+        (typeof(QuicTransportOptions), "Backlog", 1, s_changed),
+        (typeof(QuicTransportOptions), "DefaultCloseErrorCode", 1, s_changed),
+        (typeof(QuicTransportOptions), "DefaultStreamErrorCode", 1, s_changed),
+        (typeof(QuicTransportOptions), "MaxBidirectionalStreamCount", 1, s_streams),
+        (typeof(QuicTransportOptions), "MaxReadBufferSize", 1, s_changed),
+        (typeof(QuicTransportOptions), "MaxUnidirectionalStreamCount", 1, s_streams),
+        (typeof(QuicTransportOptions), "MaxWriteBufferSize", 1, s_changed),
     ];
 
     /// <summary>Kestrel's other public types, by which no app says anything to its server: what a request has of them is <see cref="ARequestHasKestrelsFeaturesOrTheyAreMissedByName"/>'s.</summary>
@@ -220,9 +236,8 @@ public sealed class AspNetCoreSettingsTests
         "Microsoft.AspNetCore.Server.Kestrel.Core.Internal.Http.IHttpHeadersHandler", "Microsoft.AspNetCore.Server.Kestrel.Core.Internal.Http.IHttpRequestLineHandler",
         "Microsoft.AspNetCore.Server.Kestrel.Core.Internal.Http.TargetOffsetPathLength", "Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets.SocketConnectionContextFactory",
         "Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets.SocketConnectionFactoryOptions", "Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets.SocketTransportFactory",
-        // Windows' pipes, and QUIC's own settings, which wait for HTTP/3.
+        // Windows' pipes.
         "Microsoft.AspNetCore.Server.Kestrel.Transport.NamedPipes.CreateNamedPipeServerStreamContext", "Microsoft.AspNetCore.Server.Kestrel.Transport.NamedPipes.NamedPipeTransportOptions",
-        "Microsoft.AspNetCore.Server.Kestrel.Transport.Quic.QuicTransportOptions",
     ];
 
     /// <summary>
@@ -269,6 +284,7 @@ public sealed class AspNetCoreSettingsTests
     private static readonly (Type Type, string Before)[] s_classes =
     [
         (typeof(KestrelServerOptions), ""), (typeof(KestrelServerLimits), "Limits."), (typeof(Http2Limits), "Limits.Http2."), (typeof(Http3Limits), "Limits.Http3."), (typeof(SocketTransportOptions), "UseSockets: "),
+        (typeof(QuicTransportOptions), "UseQuic: "),
     ];
 
     /// <summary>The settings that are refused once they are changed, as a refusal names them.</summary>
@@ -287,11 +303,11 @@ public sealed class AspNetCoreSettingsTests
 
     /// <summary>A setting's property, and the object that has it.</summary>
     /// <param name="setting">The setting, as a refusal names it.</param>
-    /// <param name="options">The options that it is one of, or is below: Kestrel's or its sockets'.</param>
+    /// <param name="options">The options that it is one of, or is below: Kestrel's, its sockets' or its QUIC's.</param>
     /// <returns>Both.</returns>
     private static (PropertyInfo Property, object Owner) Find(string setting, object options)
     {
-        string[] path = setting.Replace("UseSockets: ", "").Split('.');
+        string[] path = setting.Replace("UseSockets: ", "").Replace("UseQuic: ", "").Split('.');
         object owner = options;
         foreach (string step in path[..^1])
             owner = owner.GetType().GetProperty(step)!.GetValue(owner)!;
@@ -335,6 +351,8 @@ public sealed class AspNetCoreSettingsTests
             }
             if (setting.StartsWith("UseSockets: ", StringComparison.Ordinal))
                 builder.WebHost.UseSockets(Change);
+            else if (setting.StartsWith("UseQuic: ", StringComparison.Ordinal))
+                builder.WebHost.UseQuic(Change);
             else
                 builder.WebHost.ConfigureKestrel(Change);
         }
@@ -387,6 +405,8 @@ public sealed class AspNetCoreSettingsTests
     [InlineData("Limits.MinResponseDataRate")]
     [InlineData("UseSockets: MaxReadBufferSize")]
     [InlineData("UseSockets: MaxWriteBufferSize")]
+    [InlineData("UseQuic: MaxReadBufferSize")]
+    [InlineData("UseQuic: MaxWriteBufferSize")]
     public async Task ALimitTakenAwayIsRefusedToo(string setting)
     {
         Platform.RequireLinuxX64();
@@ -404,16 +424,21 @@ public sealed class AspNetCoreSettingsTests
     {
         Platform.RequireLinuxX64();
         string[] settings = [.. Refusals.Select(row => row.Data)];
-        Assert.Equal(33, settings.Length);
+        Assert.Equal(38, settings.Length);
         string[] lines = Lines(await Assert.ThrowsAsync<NotSupportedException>(() => AspNetCoreApp.StartAsync("httpasm", builder =>
         {
             Set(builder, settings, Another);
             builder.WebHost.UseUrls("https://*:1111").ConfigureKestrel(options => options.ConfigureHttpsDefaults(https => https.HandshakeTimeout *= 2));
             builder.Services.AddSingleton<IConnectionListenerFactory, NoTransport>();
+            builder.Services.AddSingleton<IMultiplexedConnectionListenerFactory, NoTransportOverQuic>();
+#pragma warning disable CA2252 // (Marked as a preview since .NET 6, as all of QUIC was then.)
+            builder.WebHost.UseQuic(options => options.MaxUnidirectionalStreamCount = 501);
+#pragma warning restore CA2252
             builder.WebHost.UseHttpAsm(options => options.ExecutionModel = HttpAsmExecutionModel.Singlethread);
         })));
-        Assert.Equal([.. settings, "ExecutionModel", "https://*:1111: UseHttps: HandshakeTimeout", "the transport HttpAsm.Tests.AspNetCoreSettingsTests+NoTransport"],
-            lines.Select(line => line.Split(line.Contains(" = ") ? " = " : ": ")[0]).OrderBy(name => Array.IndexOf(settings, name) is >= 0 and var at ? at : int.MaxValue));
+        Assert.Equal([.. settings, "ExecutionModel", "UseQuic: MaxUnidirectionalStreamCount", "https://*:1111: UseHttps: HandshakeTimeout", "the transport HttpAsm.Tests.AspNetCoreSettingsTests+NoTransport",
+            "the transport HttpAsm.Tests.AspNetCoreSettingsTests+NoTransportOverQuic"],
+            lines.Select(line => line.Split(line.Contains(" = ") ? " = " : ": ")[0]).OrderBy(name => Array.IndexOf(settings, name) is >= 0 and var at ? at : int.MaxValue).ThenBy(name => Array.IndexOf(settings, name) >= 0 ? "" : name, StringComparer.Ordinal));
 
         await using AspNetCoreApp app = await AspNetCoreApp.StartAsync("httpasm", builder =>
         {
@@ -477,7 +502,43 @@ public sealed class AspNetCoreSettingsTests
         ["a callback over a client's first octets"] = Https(https => https.TlsClientHelloBytesCallback = (_, _) => { }, "TlsClientHelloBytesCallback = a callback: it does not count yet; "),
         ["TLS 1.1"] = Https(https => https.SslProtocols = SslProtocols.Tls11 | SslProtocols.Tls12, "SslProtocols = Tls11, Tls12: TLS 1.2 and 1.3 are spoken, and no older version"),
 #pragma warning restore CS0618, SYSLIB0039
-        ["HTTP/3 over HTTPS"] = Endpoint((listen, certificate, _) => listen.UseHttps(certificate).Protocols = HttpProtocols.Http1AndHttp2AndHttp3, "https://127.0.0.1:1111: Protocols = Http1AndHttp2AndHttp3. HTTP/3 is not served yet."),
+        ["UseConnectionLogging before HTTP/3 alone"] = Endpoint((listen, certificate, _) =>
+        {
+            listen.UseConnectionLogging();
+            listen.UseHttps(certificate).Protocols = HttpProtocols.Http3;
+        }, NoMiddlewareWithHttps),
+        ["middleware before HTTP/3 alone, and none before the others"] = Endpoint((listen, certificate, _) =>
+        {
+            listen.UseHttps(certificate).Protocols = HttpProtocols.Http1AndHttp2AndHttp3;
+            ((IMultiplexedConnectionBuilder)listen).Use(static next => connection => next(connection));
+        }, NoMiddlewareWithHttps),
+        ["middleware before HTTP/3, which fails to be made"] = Endpoint((listen, certificate, _) =>
+        {
+            listen.UseHttps(certificate).Protocols = HttpProtocols.Http3;
+            ((IMultiplexedConnectionBuilder)listen).Use(static _ => throw new TimeZoneNotFoundException("mine"));
+        }, NoMiddlewareWithHttps),
+        ["middleware before the others, beside HTTP/3"] = Endpoint((listen, certificate, _) =>
+        {
+            listen.UseHttps(certificate).Protocols = HttpProtocols.Http1AndHttp2AndHttp3;
+            listen.Use(static next => async connection => await next(connection));
+        }, NoMiddlewareWithHttps),
+        ["middleware before HTTP/3 by defaults in ConfigureKestrel"] = new((b, _, _) => b.WebHost.ConfigureKestrel(o => o.ConfigureEndpointDefaults(listen =>
+            ((IMultiplexedConnectionBuilder)listen).Use(static next => connection => next(connection)))).UseUrls("http://127.0.0.1:1111"),
+            "ConfigureEndpointDefaults, called in ConfigureKestrel, adds connection middleware (Use, UseConnectionLogging, UseConnectionHandler): hand that callback to UseHttpAsm, or say it for each endpoint."),
+        ["a callback for each handshake, for HTTP/3"] = Endpoint((listen, certificate, _) => listen.UseHttps(new TlsHandshakeCallbackOptions
+        {
+            OnConnection = _ => new(new SslServerAuthenticationOptions { ServerCertificate = certificate }),
+        }).Protocols = HttpProtocols.Http3, Unread),
+#pragma warning disable CA2252 // (Marked as a preview since .NET 6, as all of QUIC was then.)
+        ["no requests over HTTP/3"] = new((b, _, _) => b.WebHost.UseQuic(quic => quic.MaxBidirectionalStreamCount = 0), "UseQuic: MaxBidirectionalStreamCount = 0: a client may have 1 to 65,000 requests at once over HTTP/3."),
+        ["more requests than a connection has room for"] = new((b, _, _) => b.WebHost.UseQuic(quic => quic.MaxBidirectionalStreamCount = 65_001),
+            "UseQuic: MaxBidirectionalStreamCount = 65001: a client may have 1 to 65,000 requests at once over HTTP/3."),
+        ["numbers of streams that are none"] = new((b, _, _) => b.WebHost.UseQuic(quic => (quic.MaxBidirectionalStreamCount, quic.MaxUnidirectionalStreamCount) = (-1, -1)),
+            "UseQuic: MaxBidirectionalStreamCount = -1: ", "UseQuic: MaxUnidirectionalStreamCount = -1: a client may have 0 to 500 such streams at once, and three where that is fewer, for HTTP/3 begins with these."),
+        ["more streams of the other kind than there may be"] = new((b, _, _) => b.WebHost.UseQuic(quic => quic.MaxUnidirectionalStreamCount = 501), "UseQuic: MaxUnidirectionalStreamCount = 501: "),
+#pragma warning restore CA2252
+        ["a QUIC of the app's own"] = new((b, _, _) => b.Services.AddSingleton<IMultiplexedConnectionListenerFactory, NoTransportOverQuic>(),
+            "the transport HttpAsm.Tests.AspNetCoreSettingsTests+NoTransportOverQuic: HttpAsm's workers open and read their sockets themselves"),
         ["a client's certificate, later, by defaults, for two URLs"] = new((b, certificate, _) => b.WebHost.UseUrls("http://127.0.0.1:2222", "HTTPS://127.0.0.1:1111", "https://localhost:3333").ConfigureKestrel(o =>
             o.ConfigureHttpsDefaults(https => (https.ServerCertificate, https.ClientCertificateMode) = (certificate, ClientCertificateMode.DelayCertificate))),
             "HTTPS://127.0.0.1:1111: UseHttps: ClientCertificateMode = DelayCertificate: ", "https://localhost:3333: UseHttps: ClientCertificateMode = DelayCertificate: "),
@@ -558,7 +619,7 @@ public sealed class AspNetCoreSettingsTests
         {
             listen.UseConnectionLogging();
             listen.UseHttps(certificate, https => (https.ClientCertificateMode, https.HandshakeTimeout) = (ClientCertificateMode.DelayCertificate, TimeSpan.FromSeconds(3))).Protocols = HttpProtocols.Http1AndHttp2AndHttp3;
-        }, "https://127.0.0.1:1111: Protocols = Http1AndHttp2AndHttp3.", NoMiddlewareWithHttps, "https://127.0.0.1:1111: UseHttps: ClientCertificateMode = DelayCertificate: ",
+        }, NoMiddlewareWithHttps, "https://127.0.0.1:1111: UseHttps: ClientCertificateMode = DelayCertificate: ",
             "https://127.0.0.1:1111: UseHttps: HandshakeTimeout = 00:00:03: "),
         ["ListenUnixSocket"] = new((b, _, _) => b.WebHost.ConfigureKestrel(o => o.ListenUnixSocket("/tmp/an.app.sock")), "http://unix:/tmp/an.app.sock: Unix sockets are not served yet."),
         ["UnixSocketEndpoint"] = new((b, _, _) => b.WebHost.ConfigureKestrel(o => o.Configure().UnixSocketEndpoint("/tmp/an.app.sock")), "http://unix:/tmp/an.app.sock: Unix sockets are not served yet."),
@@ -651,6 +712,13 @@ public sealed class AspNetCoreSettingsTests
         public ValueTask<IConnectionListener> BindAsync(EndPoint endpoint, CancellationToken cancellationToken = default) => throw new InvalidOperationException("Nobody asks this one");
     }
 
+    /// <summary>The same over QUIC.</summary>
+    private sealed class NoTransportOverQuic : IMultiplexedConnectionListenerFactory
+    {
+        /// <inheritdoc/>
+        public ValueTask<IMultiplexedConnectionListener> BindAsync(EndPoint endpoint, IFeatureCollection? features = null, CancellationToken cancellationToken = default) => throw new InvalidOperationException("Nobody asks this one");
+    }
+
     /// <summary>A handler of whole connections, in the place of HTTP.</summary>
     private sealed class NoHandler : ConnectionHandler
     {
@@ -669,7 +737,7 @@ public sealed class AspNetCoreSettingsTests
         Platform.RequireLinuxX64();
         await using AspNetCoreApp app = await AspNetCoreApp.StartAsync("httpasm", builder =>
         {
-            builder.WebHost.UseSockets().UseSockets(_ => { }).UseUrls("http://127.0.0.1:0").ConfigureKestrel(options =>
+            builder.WebHost.UseSockets().UseSockets(_ => { }).UseQuic().UseQuic(_ => { }).UseUrls("http://127.0.0.1:0").ConfigureKestrel(options =>
             {
                 options.UseSystemd();
                 options.ConfigureHttpsDefaults(https => https.ClientCertificateMode = ClientCertificateMode.RequireCertificate);
@@ -680,7 +748,7 @@ public sealed class AspNetCoreSettingsTests
 
     /// <summary>
     /// What an app names and Kestrel passes over is passed over here as well, and refused by nobody: an HTTPS URL, as a container's environment has it, where the app has endpoints of its own; and those endpoints, whatever
-    /// they ask for, where the host prefers its URLs.
+    /// they ask for, where the host prefers its URLs. And middleware before a version of HTTP that its endpoint does not have.
     /// </summary>
     /// <param name="server">The server.</param>
     /// <returns>The test.</returns>
@@ -694,7 +762,40 @@ public sealed class AspNetCoreSettingsTests
         await using (AspNetCoreApp app = await AspNetCoreApp.StartAsync(server, builder => builder.WebHost.UseUrls("http://127.0.0.1:0").PreferHostingUrls(true).ConfigureKestrel(options =>
             options.Listen(IPAddress.IPv6Loopback, 1111, listen => listen.UseHttps(https => (https.ServerCertificateSelector, https.HandshakeTimeout) = ((_, _) => null, TimeSpan.FromSeconds(3)))))))
             Assert.StartsWith("http://127.0.0.1:", Assert.Single(app.Addresses));
+        // (Nor what stands before HTTP/3 at an endpoint in the clear, which has none though it names it.)
+        foreach (HttpProtocols protocols in new[] { HttpProtocols.Http1AndHttp2, HttpProtocols.Http1AndHttp2AndHttp3 })
+            await using (AspNetCoreApp app = await AspNetCoreApp.StartAsync(server, builder => builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0, listen =>
+            {
+                listen.Protocols = protocols;
+                ((IMultiplexedConnectionBuilder)listen).Use(static next => connection => next(connection));
+            })), Hello))
+                Assert.Equal("hello", Ask(app, "GET / HTTP/1.1\r\nHost: test\r\n\r\n").Text);
     }
+
+    /// <summary>The same the other way round: what stands before the older versions nobody asks where an endpoint has HTTP/3 alone. (A test of its own, for Kestrel needs a msquic.)</summary>
+    /// <param name="server">The server.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(AspNetCoreApp.Both), MemberType = typeof(AspNetCoreApp))]
+    public async Task MiddlewareBeforeTheOthersIsNothingToHttp3Alone(string server)
+    {
+        AspNetCoreApp.RequireHttp3Of(server);
+        using X509Certificate2 certificate = HttpsCertificates.Alone("own", ECDsa.Create(ECCurve.NamedCurves.nistP256));
+        await using AspNetCoreApp app = await AspNetCoreApp.StartAsync(server, builder => builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0, listen =>
+        {
+            listen.Use(static next => connection => next(connection));
+            listen.UseHttps(certificate).Protocols = HttpProtocols.Http3;
+        })), Hello);
+        Assert.Equal("Tls13 h3 CN=own: 200 hello", Http3Visitor.Visit(new Uri(Assert.Single(app.Addresses)).Port));
+    }
+
+    /// <summary>An app that says "hello".</summary>
+    /// <param name="app">The app.</param>
+    private static void Hello(WebApplication app) => app.Run(static context =>
+    {
+        context.Response.ContentLength = 5;             // (or Kestrel sends chunks, which the tests' client of HTTP/1.1 does not read)
+        return context.Response.WriteAsync("hello");
+    });
 
     // ---- what is served --------------------------------------------------------------------------------------
 
@@ -843,17 +944,18 @@ public sealed class AspNetCoreSettingsTests
     /// What a request offers beside itself, its features: all that Kestrel's have, but for those that are named here and wait for what they are part of. One that the server learns has to leave this list, and one
     /// that a later Kestrel brings has to come onto it.
     /// </summary>
-    /// <param name="http2">Over HTTP/2, or HTTP/1.1.</param>
+    /// <param name="version">Over HTTP/1.1, HTTP/2 or HTTP/3: 1 to 3.</param>
     /// <param name="https">Over HTTPS, or in the clear.</param>
     /// <returns>The test.</returns>
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    public async Task ARequestHasKestrelsFeaturesOrTheyAreMissedByName(bool http2, bool https)
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    [InlineData(1, true)]
+    [InlineData(2, true)]
+    [InlineData(3, true)]
+    public async Task ARequestHasKestrelsFeaturesOrTheyAreMissedByName(int version, bool https)
     {
-        Platform.RequireLinuxX64();
+        AspNetCoreApp.RequireHttp3Of(version == 3 ? "kestrel" : "httpasm");
         using X509Certificate2 certificate = HttpsCertificates.Alone("own", ECDsa.Create(ECCurve.NamedCurves.nistP256));
         var features = new Dictionary<string, string[]>();
         foreach (string server in new[] { "kestrel", "httpasm" })
@@ -861,7 +963,9 @@ public sealed class AspNetCoreSettingsTests
             await using AspNetCoreApp app = await AspNetCoreApp.StartAsync(server, builder => builder.WebHost.UseUrls($"http{(https ? "s" : "")}://127.0.0.1:0").ConfigureKestrel(options =>
             {
                 options.ConfigureHttpsDefaults(settings => settings.ServerCertificate = certificate);
-                if (server == "kestrel" && http2)
+                if (version == 3)
+                    options.ConfigureEndpointDefaults(listen => listen.Protocols = HttpProtocols.Http3);
+                else if (server == "kestrel" && version == 2)
                     options.ConfigureEndpointDefaults(listen => listen.Protocols = HttpProtocols.Http2);
             }), app => app.Run(context =>
             {
@@ -869,9 +973,11 @@ public sealed class AspNetCoreSettingsTests
                 context.Response.ContentLength = 0;
                 return Task.CompletedTask;
             }));
-            if (https)
-                Assert.StartsWith($"Tls13 {(http2 ? "h2" : "http/1.1")} CN=own: 200 ", TlsVisitor.Visit(new Uri(app.Addresses.Single()).Port, protocols: http2 ? "h2" : "http/1.1"));
-            else if (http2)
+            if (version == 3)
+                Assert.StartsWith("Tls13 h3 CN=own: 200 ", Http3Visitor.Visit(new Uri(app.Addresses.Single()).Port));
+            else if (https)
+                Assert.StartsWith($"Tls13 {(version == 2 ? "h2" : "http/1.1")} CN=own: 200 ", TlsVisitor.Visit(new Uri(app.Addresses.Single()).Port, protocols: version == 2 ? "h2" : "http/1.1"));
+            else if (version == 2)
             {
                 using var client = new H2Connection(new Uri(app.Addresses.Single()).Port);
                 client.SendRequest(1);
@@ -880,38 +986,44 @@ public sealed class AspNetCoreSettingsTests
             else
                 Assert.Equal(200, Ask(app, "GET / HTTP/1.1\r\nHost: test\r\n\r\n").Status);
         }
-        // (Over HTTPS there is one more: .NET's own stream, for who looks further than the features do. The library's TLS has none.)
-        Assert.Equal(string.Join(", ", s_missed.Where(missed => http2 ? missed.OverHttp2 : missed.OverHttp1).Select(missed => missed.Feature).Concat(https ? ["ISslStreamFeature"] : []).Order(StringComparer.Ordinal)),
+        // (Over HTTPS there is one more: .NET's own stream, for who looks further than the features do. The library's TLS has none, and QUIC's has none either.)
+        Assert.Equal(string.Join(", ", s_missed.Where(missed => missed.Over.Contains(version)).Select(missed => missed.Feature).Concat(https && version != 3 ? ["ISslStreamFeature"] : []).Order(StringComparer.Ordinal)),
             string.Join(", ", features["kestrel"].Except(features["httpasm"])));
         Assert.Equal(https, features["httpasm"].Contains(nameof(ITlsConnectionFeature)) && features["httpasm"].Contains("ITlsHandshakeFeature") && features["httpasm"].Contains("ITlsApplicationProtocolFeature"));
-        Assert.Equal("", string.Join(", ", features["httpasm"].Except(features["kestrel"])));
+        // (Over HTTP/3 Kestrel tells nothing of TLS but the client's certificate.)
+        Assert.Equal(version == 3 ? "ITlsApplicationProtocolFeature, ITlsHandshakeFeature" : "", string.Join(", ", features["httpasm"].Except(features["kestrel"])));
     }
 
     /// <summary>The features of a request on Kestrel that are not there yet, by name, and what each waits for.</summary>
-    private static readonly (string Feature, bool OverHttp1, bool OverHttp2, string Waits)[] s_missed =
+    private static readonly (string Feature, int[] Over, string Waits)[] s_missed =
     [
-        ("IBadRequestExceptionFeature", true, true, "bodies that come while the app runs: what is wrong with one is told behind its first octets"),
-        ("IConnectionCompleteFeature", true, true, "a connection that the app can hold on to"),
-        ("IConnectionHeartbeatFeature", true, true, "a connection that the app can hold on to"),
-        ("IConnectionIdFeature", true, true, "a connection that the app can hold on to"),
-        ("IConnectionItemsFeature", true, true, "a connection that the app can hold on to"),
-        ("IConnectionLifetimeFeature", true, true, "the end of a connection being told, as RequestAborted"),
-        ("IConnectionLifetimeNotificationFeature", true, true, "the end of a connection being told, as RequestAborted"),
-        ("IConnectionSocketFeature", true, true, "nothing: the socket is the library's, and an app that read from it would take a request's octets"),
-        ("IConnectionTransportFeature", true, true, "nothing: the connection's octets are the library's to read and write"),
-        ("IHttp2StreamIdFeature", false, true, "a request that the app can reset"),
-        ("IHttpExtendedConnectFeature", true, true, "WebSockets"),
-        ("IHttpMaxRequestBodySizeFeature", true, true, "bodies that come while the app runs: until then the limit is the server's"),
-        ("IHttpMinRequestBodyDataRateFeature", true, true, "a time limit for each thing"),
-        ("IHttpMinResponseDataRateFeature", true, false, "a time limit for each thing"),
-        ("IHttpRequestTrailersFeature", true, true, "trailers, which gRPC needs"),
-        ("IHttpResetFeature", false, true, "a request that the app can reset"),
-        ("IHttpResponseTrailersFeature", false, true, "trailers, which gRPC needs"),
-        ("IHttpUpgradeFeature", true, true, "WebSockets"),
-        ("IHttpWebTransportFeature", true, true, "nothing yet: it is an experiment of Kestrel's over HTTP/3"),
-        ("IMemoryPoolFeature", true, true, "nothing: the pool is that of Kestrel's connections"),
-        ("IPersistentStateFeature", true, true, "a connection that the app can hold on to"),
-        ("IRequestBodyPipeFeature", true, true, "bodies that come while the app runs; HttpRequest.BodyReader is there all the same, over the body that is"),
+        ("IBadRequestExceptionFeature", [1, 2, 3], "bodies that come while the app runs: what is wrong with one is told behind its first octets"),
+        ("IConnectionCompleteFeature", [1, 2, 3], "a connection that the app can hold on to"),
+        ("IConnectionHeartbeatFeature", [1, 2, 3], "a connection that the app can hold on to"),
+        ("IConnectionIdFeature", [1, 2, 3], "a connection that the app can hold on to"),
+        ("IConnectionItemsFeature", [1, 2, 3], "a connection that the app can hold on to"),
+        ("IConnectionLifetimeFeature", [1, 2, 3], "the end of a connection being told, as RequestAborted"),
+        ("IConnectionLifetimeNotificationFeature", [1, 2, 3], "the end of a connection being told, as RequestAborted"),
+        ("IConnectionSocketFeature", [1, 2], "nothing: the socket is the library's, and an app that read from it would take a request's octets"),
+        ("IConnectionTransportFeature", [1, 2, 3], "nothing: the connection's octets are the library's to read and write"),
+        ("IHttp2StreamIdFeature", [2], "a request that the app can reset"),
+        ("IHttpExtendedConnectFeature", [1, 2, 3], "WebSockets"),
+        ("IHttpMaxRequestBodySizeFeature", [1, 2, 3], "bodies that come while the app runs: until then the limit is the server's"),
+        ("IHttpMinRequestBodyDataRateFeature", [1, 2, 3], "a time limit for each thing"),
+        ("IHttpMinResponseDataRateFeature", [1], "a time limit for each thing"),
+        ("IHttpRequestTrailersFeature", [1, 2, 3], "trailers, which gRPC needs"),
+        ("IHttpResetFeature", [2, 3], "a request that the app can reset"),
+        ("IHttpResponseTrailersFeature", [2, 3], "trailers, which gRPC needs"),
+        ("IHttpUpgradeFeature", [1, 2, 3], "WebSockets"),
+        ("IHttpWebTransportFeature", [1, 2, 3], "nothing yet: it is an experiment of Kestrel's over HTTP/3"),
+        ("IMemoryPoolFeature", [1, 2, 3], "nothing: the pool is that of Kestrel's connections"),
+        ("IPersistentStateFeature", [1, 2, 3], "a connection that the app can hold on to"),
+        ("IProtocolErrorCodeFeature", [3], "a request that the app can reset"),
+        ("IRequestBodyPipeFeature", [1, 2, 3], "bodies that come while the app runs; HttpRequest.BodyReader is there all the same, over the body that is"),
+        ("IStreamAbortFeature", [3], "a request that the app can reset"),
+        ("IStreamClosedFeature", [3], "the end of a connection being told, as RequestAborted"),
+        ("IStreamDirectionFeature", [3], "nothing: a request's stream goes both ways"),
+        ("IStreamIdFeature", [3], "a request that the app can reset"),
     ];
 
     // ---- HttpAsm's own options -------------------------------------------------------------------------------

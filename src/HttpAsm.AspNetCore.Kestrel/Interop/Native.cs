@@ -164,17 +164,17 @@ internal unsafe struct NativeServerOptions
     /// <summary>(M4 step 6a) The IPv6 address, network byte order (all zero: ::); listened on only under
     /// HTTPASM_SERVER_IPV6's rule (<see cref="Native.ServerIpv6"/>).</summary>
     public fixed byte Address6[16];
-    /// <summary>(M4 step 6b) A QUIC server configuration (httpasm_quic_config) for HTTP over QUIC beside TCP, or null:
-    /// TCP alone. This server leaves it null until it serves HTTP/3 (M4 step 7, its P-steps after).</summary>
-    public void* Quic;
+    /// <summary>(M4 step 6b) A QUIC server configuration (httpasm_quic_config) for HTTP/3, on the UDP side of the same port, or null:
+    /// TCP alone. With <see cref="Native.ServerHttp3Only"/> it is QUIC alone.</summary>
+    public HttpAsmQuicConfig* Quic;
     /// <summary>(M4 step 6b) QUIC connections a worker holds at once at most; 0: 1024. Unused while <see cref="Quic"/>
-    /// is null.</summary>
+    /// is null, and refused then.</summary>
     public uint QuicConnections;
-    /// <summary>(M4 step 6b) Handshakes in progress per worker past which a new QUIC connection is asked for a Retry
-    /// first; 0: never. Unused while <see cref="Quic"/> is null.</summary>
+    /// <summary>(M4 step 6b) Handshakes in progress per worker past which a new QUIC client is asked to prove its address first, by a
+    /// Retry; 0: once they hold half of the places that are left. Refused while <see cref="Quic"/> is null.</summary>
     public uint QuicRetryAbove;
     /// <summary>(M4 step 11b) The interface for AF_XDP's datapath (QUIC's datagrams on the NIC's rings); 0: none. This
-    /// server leaves it 0 (it has no QUIC yet). The 4 octets after it are C's padding, before the pointers that
+    /// server leaves it 0: it needs root, and Kestrel has no word for it. The 4 octets after it are C's padding, before the pointers that
     /// follow.</summary>
     public uint XdpIfindex;
     /// <summary>(Phase G) An httpasm_tls_select_fn choosing each connection's TLS configuration by its client's
@@ -183,8 +183,8 @@ internal unsafe struct NativeServerOptions
     public void* TlsSelect;
     /// <summary>(Phase G) <see cref="TlsSelect"/>'s first argument; null here.</summary>
     public void* TlsSelectContext;
-    /// <summary>httpasm_tls_judge_fn: asked on a worker about each client that showed a certificate, before anything else that it says is
-    /// acted on. Null: nobody is asked. The library refuses one without <see cref="Tls"/>.</summary>
+    /// <summary>httpasm_tls_judge_fn: asked on a worker about each client that showed a certificate, over TCP or QUIC, before anything else that it says is
+    /// acted on. Null: nobody is asked. The library refuses one without <see cref="Tls"/> and <see cref="Quic"/>.</summary>
     public delegate* unmanaged[Cdecl]<void*, nint, nint, nint, int> TlsJudge;
     /// <summary><see cref="TlsJudge"/>'s first argument.</summary>
     public void* TlsJudgeContext;
@@ -241,6 +241,61 @@ internal unsafe struct HttpAsmTlsServerConfig
 }
 
 /// <summary>
+/// How a server's connections over QUIC behave (httpasm.h's httpasm_quic_config, 496 octets), as far as the server sets it: what is between is zero, and the library's default. Every connection reads it, so it stays where it
+/// is, and as it is, until the last of them is gone.
+/// </summary>
+/// <remarks>What a client may send at once goes to it with the handshake, as QUIC's transport parameters (RFC 9000 18.2), each of which counts only with its bit in <see cref="Present"/>.</remarks>
+[StructLayout(LayoutKind.Explicit, Size = 496)]
+internal unsafe struct HttpAsmQuicConfig
+{
+    /// <summary>HTTPASM_QUIC_CF_*: <see cref="Native.QuicServer"/>.</summary>
+    [FieldOffset(0)]
+    public uint Flags;
+    /// <summary>The TLS that a connection starts with: a configuration with <see cref="Native.TlsQuic"/>, ready. Its <see cref="HttpAsmTlsServerConfig.Memory"/> is read as this one is made ready, so the room for others comes before that.</summary>
+    [FieldOffset(8)]
+    public HttpAsmTlsServerConfig* TlsServer;
+    /// <summary>Milliseconds after which a connection is over on which nothing came or went (0: it never is, and a client that has vanished keeps its place). The client's own counts where it is shorter.</summary>
+    [FieldOffset(24)]
+    public ulong MaxIdleTimeout;
+    /// <summary>Octets that a client may send on all streams together before the server has read some.</summary>
+    [FieldOffset(40)]
+    public ulong MaxData;
+    /// <summary>The same for one stream that the server opened both ways: HTTP/3 has none.</summary>
+    [FieldOffset(48)]
+    public ulong MaxStreamDataBidiLocal;
+    /// <summary>For one that the client opened both ways: a request.</summary>
+    [FieldOffset(56)]
+    public ulong MaxStreamDataBidiRemote;
+    /// <summary>For one that goes from the client to the server alone: HTTP/3's own, of which each needs 1,024 octets.</summary>
+    [FieldOffset(64)]
+    public ulong MaxStreamDataUni;
+    /// <summary>Requests that a client may have open at once.</summary>
+    [FieldOffset(72)]
+    public ulong MaxStreamsBidi;
+    /// <summary>Streams of its own: HTTP/3 takes three, and the library refuses fewer.</summary>
+    [FieldOffset(80)]
+    public ulong MaxStreamsUni;
+    /// <summary>Which of the above are said to the client: a bit for each, by its number in RFC 9000 18.2.</summary>
+    [FieldOffset(120)]
+    public ulong Present;
+    /// <summary>The version of QUIC that the server likes best.</summary>
+    [FieldOffset(296)]
+    public uint FirstVersion;
+    /// <summary>The next one; 0: no other.</summary>
+    [FieldOffset(300)]
+    public uint SecondVersion;
+    /// <summary>The random source: httpasm_tls_random.</summary>
+    [FieldOffset(320)]
+    public nint Random;
+    /// <summary>32 random octets, a secret: by them a client of a server that is no more is told so, and by nobody else.</summary>
+    [FieldOffset(336)]
+    public byte* ResetKey;
+    /// <summary>The key that a client's proofs of its address are sealed with (<see cref="Native.AesGcmInit"/>); null: none is ever asked for.</summary>
+    [FieldOffset(344)]
+    public void* TokenKey;
+}
+
+/// <summary>
 /// libhttpasm.so's C ABI, as far as the server uses it (httpasm.h). Every function here is
 /// documented there; the comments say only what matters to the managed side.
 /// </summary>
@@ -258,7 +313,7 @@ internal static unsafe partial class Native
     internal const uint AbiVersion = 0;
 
     /// <summary>httpasm_struct_size's ids of the structures mirrored above.</summary>
-    internal const uint StructField = 1, StructRequest = 2, StructServerOptions = 7, StructPrivateKey = 25, StructTlsServerConfig = 31, StructTicketKeys = 35, StructAddress = 87;
+    internal const uint StructField = 1, StructRequest = 2, StructServerOptions = 7, StructAesGcmKey = 15, StructPrivateKey = 25, StructTlsServerConfig = 31, StructTicketKeys = 35, StructAddress = 87, StructQuicConfig = 89;
 
     /// <summary>(M4 step 6a) HTTPASM_SERVER_IPV4: listen on <see cref="NativeServerOptions.Address4"/> alone (without
     /// it, an all-zero address with no IPv6 address listens on both families).</summary>
@@ -271,14 +326,32 @@ internal static unsafe partial class Native
     /// protocols say what is spoken.</summary>
     internal const ushort ServerHttp1Only = 0x0080, ServerHttp2Only = 0x0100;
 
+    /// <summary>HTTPASM_SERVER_HTTP3_ONLY: QUIC's sockets, and no listener over TCP. Only with <see cref="NativeServerOptions.Quic"/>, and never beside <see cref="NativeServerOptions.Tls"/>.</summary>
+    internal const ushort ServerHttp3Only = 0x0200;
+
+    /// <summary>HTTPASM_SERVER_NO_ALT_SVC: clients over TCP are not told that there is HTTP/3. Only where there is both, or the library refuses it.</summary>
+    internal const ushort ServerNoAltSvc = 0x0010;
+
     /// <summary>Flags of <see cref="HttpAsmTlsServerConfig.Flags"/>: a client is asked for a certificate, or gets no connection without one.</summary>
     internal const uint TlsClientAuthRequest = 1, TlsClientAuthRequire = 2;
 
     /// <summary>Likewise: TLS 1.3 alone, or TLS 1.2 alone; neither: both.</summary>
     internal const uint TlsOnly13 = 8192, TlsOnly12 = 16384;
 
-    /// <summary>What <see cref="HttpAsmTlsServerConfig.Sni"/> ends a handshake with (TLS' alerts): a name that is not served, and a failure of the server's own.</summary>
-    internal const int AlertUnrecognizedName = 112, AlertInternalError = 80;
+    /// <summary>Likewise: HTTPASM_TLS_QUIC, TLS as QUIC carries it, which is 1.3 and has no records. Such a configuration serves no connection over TCP, and no other one a connection over QUIC.</summary>
+    internal const uint TlsQuic = 32768;
+
+    /// <summary>Likewise: HTTPASM_TLS_NO_ALT_SVC, for a name that is not served in HTTP/3 by a server that has it: clients who asked for that name are not told of it. (For a whole server: <see cref="ServerNoAltSvc"/>.)</summary>
+    internal const uint TlsNoAltSvc = 65536;
+
+    /// <summary>What <see cref="HttpAsmTlsServerConfig.Sni"/> ends a handshake with (TLS' alerts): a name that is not served, one that is not served over this transport, and a failure of the server's own.</summary>
+    internal const int AlertUnrecognizedName = 112, AlertNoApplicationProtocol = 120, AlertInternalError = 80;
+
+    /// <summary>HTTPASM_QUIC_CF_SERVER, of <see cref="HttpAsmQuicConfig.Flags"/>.</summary>
+    internal const uint QuicServer = 1;
+
+    /// <summary>QUIC's versions, 1 (RFC 9000) and 2 (RFC 9369), which differ in a few constants alone.</summary>
+    internal const uint QuicVersion1 = 1, QuicVersion2 = 0x6b3343cf;
 
     /// <summary>What a client is told whose certificate is refused (RFC 9846 6.2): something is wrong with it; its issuer took it back; its time is over, or has not come; whatever else speaks against it; nobody here knows who
     /// issued it.</summary>
@@ -458,14 +531,24 @@ internal static unsafe partial class Native
 
     /// <summary>
     /// Who the exchange's connection came from, as the kernel said it when the worker accepted it: 24 octets copied, so it is asked
-    /// for with every request. The same for each request of a connection. Footgun: behind a proxy this is the proxy.
+    /// for with every request. The same for each request of a connection over TCP; over QUIC a client may move, and this is where it was when the request had come. Footgun: behind a proxy this is the proxy.
     /// </summary>
     /// <param name="exchange">The exchange.</param>
     /// <param name="peer">Receives the address.</param>
-    /// <returns>0; -EOPNOTSUPP over QUIC, whose clients the library does not name yet (nothing is written then).</returns>
+    /// <returns>0.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_exchange_peer")]
     [SuppressGCTransition]
     internal static partial int ExchangePeer(nint exchange, HttpAsmAddress* peer);
+
+    /// <summary>
+    /// Which of this machine's addresses the exchange's client speaks to. Over TCP the kernel is asked, a system call each time: only for an app that asks.
+    /// </summary>
+    /// <param name="exchange">The exchange, unanswered.</param>
+    /// <param name="local">Receives the address.</param>
+    /// <returns>0; -ENOTCONN over TCP where the client has left already, and nothing is written then.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_exchange_local")]
+    [SuppressGCTransition]
+    internal static partial int ExchangeLocal(nint exchange, HttpAsmAddress* local);
 
     /// <summary>The TLS state of the exchange's connection, or null on a cleartext one.</summary>
     /// <param name="exchange">The exchange.</param>
@@ -566,6 +649,20 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_tls13_ticket_keys_add")]
     internal static partial int TicketKeysAdd(void* keys, byte* name, byte* secret);
 
+    /// <summary>Checks a server's side of QUIC, and makes it ready.</summary>
+    /// <param name="config">It, what goes in set, its TLS ready.</param>
+    /// <returns>0; -1: a setting that means nothing.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_config_init")]
+    internal static partial int QuicConfigInit(HttpAsmQuicConfig* config);
+
+    /// <summary>Prepares a key of AES-GCM.</summary>
+    /// <param name="key">Where it goes: <see cref="StructAesGcmKey"/>'s octets at a multiple of 16, a secret from here on.</param>
+    /// <param name="octets">The key.</param>
+    /// <param name="length">Its octets: 16 or 32.</param>
+    /// <returns>0; -1: another length.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_aes_gcm_init")]
+    internal static partial int AesGcmInit(void* key, byte* octets, nuint length);
+
     /// <summary>A function of the library's as C has it, for a structure that the library calls it by.</summary>
     /// <param name="name">Its name.</param>
     /// <returns>Its address.</returns>
@@ -588,6 +685,7 @@ internal static unsafe partial class Native
         Check(StructServerOptions, sizeof(NativeServerOptions), nameof(NativeServerOptions));
         Check(StructAddress, sizeof(HttpAsmAddress), nameof(HttpAsmAddress));
         Check(StructTlsServerConfig, sizeof(HttpAsmTlsServerConfig), nameof(HttpAsmTlsServerConfig));
+        Check(StructQuicConfig, sizeof(HttpAsmQuicConfig), nameof(HttpAsmQuicConfig));
 
         // One structure: the library's size against this mirror's.
         static void Check(uint id, int managed, string name)

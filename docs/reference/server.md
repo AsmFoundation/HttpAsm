@@ -2,7 +2,7 @@
 
 The server (Linux): one worker thread per core, each with its own listening socket (SO\_REUSEPORT), io\_uring ring (or epoll, where io\_uring is refused or not wanted), and connections. Handlers run on the worker that read the request.
 
-**In this section:** [`httpasm_server`](#httpasm_server) · [`httpasm_exchange`](#httpasm_exchange) · [`httpasm_handler`](#httpasm_handler) · [`httpasm_tls_select_fn`](#httpasm_tls_select_fn) · [`httpasm_tls_question`](#httpasm_tls_question) · [`httpasm_tls_judge_fn`](#httpasm_tls_judge_fn) · [`httpasm_connection_end_fn`](#httpasm_connection_end_fn) · [`httpasm_server_options`](#httpasm_server_options) · [`httpasm_tls_answer`](#httpasm_tls_answer) · [`httpasm_ring_take`](#httpasm_ring_take) · [`httpasm_server_workers`](#httpasm_server_workers) · [`httpasm_server_create`](#httpasm_server_create) · [`httpasm_server_start`](#httpasm_server_start) · [`httpasm_server_port`](#httpasm_server_port) · [`httpasm_server_io`](#httpasm_server_io) · [`httpasm_server_listening`](#httpasm_server_listening) · [`httpasm_xdp_stats`](#httpasm_xdp_stats) · [`httpasm_server_xdp_stats`](#httpasm_server_xdp_stats) · [`httpasm_server_stop`](#httpasm_server_stop) · [`httpasm_server_destroy`](#httpasm_server_destroy) · [`httpasm_exchange_request`](#httpasm_exchange_request) · [`httpasm_exchange_body`](#httpasm_exchange_body) · [`httpasm_exchange_trailers`](#httpasm_exchange_trailers) · [`httpasm_exchange_defer`](#httpasm_exchange_defer) · [`httpasm_exchange_respond`](#httpasm_exchange_respond) · [`httpasm_exchange_respond_borrowed`](#httpasm_exchange_respond_borrowed) · [`httpasm_exchange_refuse`](#httpasm_exchange_refuse) · [`httpasm_exchange_push`](#httpasm_exchange_push) · [`httpasm_exchange_tls`](#httpasm_exchange_tls) · [`httpasm_exchange_connection_state`](#httpasm_exchange_connection_state) · [`httpasm_exchange_peer`](#httpasm_exchange_peer)
+**In this section:** [`httpasm_server`](#httpasm_server) · [`httpasm_exchange`](#httpasm_exchange) · [`httpasm_handler`](#httpasm_handler) · [`httpasm_tls_select_fn`](#httpasm_tls_select_fn) · [`httpasm_tls_question`](#httpasm_tls_question) · [`httpasm_tls_judge_fn`](#httpasm_tls_judge_fn) · [`httpasm_connection_end_fn`](#httpasm_connection_end_fn) · [`httpasm_server_options`](#httpasm_server_options) · [`httpasm_tls_answer`](#httpasm_tls_answer) · [`httpasm_ring_take`](#httpasm_ring_take) · [`httpasm_server_workers`](#httpasm_server_workers) · [`httpasm_server_create`](#httpasm_server_create) · [`httpasm_server_start`](#httpasm_server_start) · [`httpasm_server_port`](#httpasm_server_port) · [`httpasm_server_io`](#httpasm_server_io) · [`httpasm_server_listening`](#httpasm_server_listening) · [`httpasm_xdp_stats`](#httpasm_xdp_stats) · [`httpasm_server_xdp_stats`](#httpasm_server_xdp_stats) · [`httpasm_server_stop`](#httpasm_server_stop) · [`httpasm_server_destroy`](#httpasm_server_destroy) · [`httpasm_exchange_request`](#httpasm_exchange_request) · [`httpasm_exchange_body`](#httpasm_exchange_body) · [`httpasm_exchange_trailers`](#httpasm_exchange_trailers) · [`httpasm_exchange_defer`](#httpasm_exchange_defer) · [`httpasm_exchange_respond`](#httpasm_exchange_respond) · [`httpasm_exchange_respond_borrowed`](#httpasm_exchange_respond_borrowed) · [`httpasm_exchange_refuse`](#httpasm_exchange_refuse) · [`httpasm_exchange_push`](#httpasm_exchange_push) · [`httpasm_exchange_tls`](#httpasm_exchange_tls) · [`httpasm_exchange_connection_state`](#httpasm_exchange_connection_state) · [`httpasm_exchange_peer`](#httpasm_exchange_peer) · [`httpasm_exchange_local`](#httpasm_exchange_local)
 
 > [!NOTE]
 > The declarations and their comments below are `httpasm.h`'s own. A label such as `(M4 step 6a)` names the
@@ -81,25 +81,31 @@ typedef struct httpasm_tls_question httpasm_tls_question;
  * and with a trust store in the configuration that the store vouches for the chain. What is left is the
  * program's: without a trust store all of it - issuers, dates, revocation -, and with one who may come in.
  * Over TLS 1.2 the question comes inside the handshake, which fails where the client is refused; over TLS
- * 1.3 the client has finished its side by then, and learns of a refusal as it reads.
+ * 1.3 the client has finished its side by then, and learns of a refusal as it reads. Over QUIC, which is
+ * TLS 1.3, the refusal is the connection's end: a CONNECTION_CLOSE with CRYPTO_ERROR, 0x100 and the alert
+ * (RFC 9001 4.8).
  *   tls: the connection: its certificates (httpasm_tls13_peer_certificates), the name that it asked for
  *   (httpasm_tls13_server_name), and what else httpasm_exchange_tls tells. config: the configuration that
  *   serves it, which its SNI callback may have chosen. Both may be read until the question is answered.
  * Returns 0: the client may go on. 1 to 255: it is refused, and this is the alert that it gets
  * (HTTPASM_TLS_ALERT_UNKNOWN_CA, _BAD_CERTIFICATE, _CERTIFICATE_EXPIRED, _CERTIFICATE_REVOKED, ...); a
  * larger number refuses it with internal_error. HTTPASM_TLS_LATER: httpasm_tls_answer says it, once, from
- * any thread. Until then nothing is read from the client, and the worker serves the others.
+ * any thread. Until then nothing is read from the client, and the worker serves the others. (HTTP/3's
+ * requests are read, and those that are whole wait.)
  * Called on the connection's worker, by every worker at once: ask a revocation list, a name server or a
  * database on a thread of your own. The client's wait counts against its handshake's window
- * (idle_timeout_ms), whoever takes the time: behind that its connection is closed, as it is by a stop of
- * the server, and the answer has to come all the same. (A stop waits for it as for a deferred exchange's.)
+ * (idle_timeout_ms; over QUIC the connection's own idle timeout), whoever takes the time: behind that its
+ * connection is closed, as it is by a stop of the server, and the answer has to come all the same. (A stop
+ * waits for it as for a deferred exchange's.)
  * Nobody is asked about a client that showed no certificate - HTTPASM_TLS_CLIENT_AUTH_REQUIRE refuses it
  * by itself, with _REQUEST its requests come, and httpasm_tls13_peer_certificates answers 0 or -1 -, nor
  * about one that comes back with a session ticket, which shows none: httpasm_tls13_resumed says so, with the
  * hash of the certificate behind it. So a client that was judged gets tickets only by an answer with
  * HTTPASM_TLS_TICKETS; one that is let in by a returned 0 shows its certificate the next time too, and is
- * judged again. Footgun: servers that share ticket keys take each other's word for it.
- * Not over QUIC yet: create refuses a judge beside a QUIC configuration that asks for certificates. */
+ * judged again. Footgun: servers that share ticket keys take each other's word for it. So do the two sides
+ * of a server that has TLS over TCP and QUIC, where their configurations share theirs: a client that got a
+ * ticket over the one is let in with it over the other.
+ * hq-interop has no place for a client that waits for the program's word: its connection closes. */
 typedef int (*httpasm_tls_judge_fn)(void *context, httpasm_tls_question *question,
                                     const httpasm_tls13_connection *tls,
                                     const httpasm_tls13_server_config *config);
@@ -140,7 +146,8 @@ typedef struct httpasm_server_options {
                                    0.0.0.0); whether IPv4 listens: HTTPASM_SERVER_IPV4 */
     uint16_t port;              /* 0: any free port (httpasm_server_port tells which); every
                                    family listens on the same port - and (6b) QUIC's UDP side on
-                                   it too. With 0, a start whose port the kernel chose for one
+                                   it too, or alone (HTTPASM_SERVER_HTTP3_ONLY). With 0, a start
+                                   whose port the kernel chose for one
                                    socket turns out taken for another (the UDP side held by
                                    another program, or IPv6's beside IPv4's) closes everything and
                                    tries another, up to 8 times; a restart tries the last start's
@@ -278,7 +285,7 @@ typedef struct httpasm_server_options {
     void *tls_select_context;   /* its first argument */
     /* (2026-12-31) Who judges the certificates that clients show (httpasm_tls_judge_fn). NULL: nobody is
      * asked, and a handler that cares looks at httpasm_tls13_peer_certificates itself, with each request.
-     * Only with tls: create refuses it on a cleartext server (-EINVAL). */
+     * Only with tls or quic: create refuses it on a cleartext server (-EINVAL). */
     httpasm_tls_judge_fn tls_judge;
     void *tls_judge_context;    /* its first argument */
     /* (2026-12-31) Gives back what the program kept with a connection (httpasm_connection_end_fn). NULL:
@@ -297,9 +304,9 @@ typedef struct httpasm_server_options {
  * from any thread, once - inside the callback too, by which it can say more than yes or no at once.
  *   alert: 0: the client may go on; 1 to 255: it is refused with this alert (httpasm_tls_judge_fn).
  *   flags: 0, or of these: HTTPASM_TLS_FORGET: the program needs the certificates no more. Over TLS 1.3 the
- *     connection gives its handshake's memory back then, 68 KiB with the usual limits, while without the flag
- *     it holds that for its certificates as long as it lives; httpasm_tls13_peer_certificates answers -1
- *     afterwards.
+ *     connection gives its handshake's memory back then, 68 KiB with the usual limits (over QUIC some 260), while
+ *     without the flag it holds that for its certificates as long as it lives;
+ *     httpasm_tls13_peer_certificates answers -1 afterwards.
  *     HTTPASM_TLS_TICKETS: the client gets session tickets, as the configuration has them. It comes back
  *     sooner with one, and unasked: until the ticket ends (ticket_lifetime) it is let in, whatever became
  *     of its certificate meanwhile.
@@ -479,7 +486,8 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * and curl reads nothing else - its HTTP/2 code takes no ALTSVC frame (curl 8.5's alt-svc cache, in
  * tests/interop/run.sh's curl cases, holds the advertisement after either version's answer).
  * HTTPASM_SERVER_NO_ALT_SVC: no advertisement - a caller that advertises otherwise (another port,
- * behind a balancer) or wants no client to move. */
+ * behind a balancer) or wants no client to move. For one name of several: its TLS configuration's
+ * HTTPASM_TLS_NO_ALT_SVC. */
 #define HTTPASM_SERVER_NO_ALT_SVC   0x0010
 ```
 
@@ -518,6 +526,15 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * configuration's protocols say what is spoken ("tls" below). */
 #define HTTPASM_SERVER_HTTP1_ONLY   0x0080
 #define HTTPASM_SERVER_HTTP2_ONLY   0x0100
+```
+
+```c
+/* (2026-12-31) HTTP/3 alone: the server opens QUIC's UDP sockets and no TCP listener. For a program whose TCP side is
+ * another server's on the same port, or that is to have none. Create refuses it (-EINVAL) without quic, and beside
+ * tls, the two flags above and HTTPASM_SERVER_NO_ALT_SVC, which are TCP's and would count for nothing. With port 0
+ * the kernel chooses among the UDP ports, whatever TCP has there. Footgun: browsers learn of HTTP/3 from an answer
+ * over TCP (Alt-Svc) or from DNS. A server like this is met by who was told to speak HTTP/3. */
+#define HTTPASM_SERVER_HTTP3_ONLY   0x0200
 #define HTTPASM_SERVER_IO_NONE      0   /* httpasm_server_io: not running */
 #define HTTPASM_SERVER_IO_EPOLL     1   /* every worker on epoll */
 #define HTTPASM_SERVER_IO_URING     2   /* every worker on its own io_uring */
@@ -856,8 +873,7 @@ const httpasm_tls13_connection *httpasm_exchange_tls(const httpasm_exchange *exc
  * is kept if nothing is yet, for as long as the connection lives - it cannot be changed or taken back -,
  * and connection_end returns it to the program. Of several requests that come here at once one wins.
  * Returns what is kept now: whoever gets another than its own state has to let go of its own.
- * From any thread, while the exchange is: before its answer is given. NULL over QUIC (HTTP/3,
- * hq-interop), where nothing is kept yet. */
+ * From any thread, while the exchange is: before its answer is given. */
 void *httpasm_exchange_connection_state(httpasm_exchange *exchange, void *state);
 ```
 
@@ -869,11 +885,28 @@ void *httpasm_exchange_connection_state(httpasm_exchange *exchange, void *state)
 /* (Phase G) The client the exchange's connection came from, as accept saw it, into *peer: an IPv4
  * client or (2026-12-18; -EAFNOSUPPORT before, the address left out) an IPv6 one, with its scope
  * id when its address is link-local. Every request of a connection (each HTTP/2 stream's too)
- * gives the same. Valid for the exchange's whole life, a deferred one's too. Returns 0; -EINVAL
- * for a NULL exchange or peer, -EOPNOTSUPP for an exchange over QUIC (HTTP/3, hq-interop) - not
- * served yet -, nothing written.
+ * gives the same. Over QUIC (HTTP/3, hq-interop; since 2026-12-31) a connection may move: it is the
+ * address that the client had as this request came whole, and the next request may have another.
+ * Valid for the exchange's whole life, a deferred one's too. Returns 0; -EINVAL for a NULL
+ * exchange or peer, nothing written.
  * Footgun: behind a NAT or another proxy this is that hop's address, not the browser's (the VPN's
  * gateway, for every VPN client): a decision by address trusts the network that address stands
  * for. */
 int httpasm_exchange_peer(const httpasm_exchange *exchange, httpasm_address *peer);
+```
+
+<a id="httpasm_exchange_local"></a>
+
+### `httpasm_exchange_local`
+
+```c
+/* (2026-12-31) The address of this server's that the exchange's client speaks to, into *local: for a server
+ * that listens on several addresses or on all of them, and answers by which one it was. From any thread,
+ * while the exchange is. Over TCP the kernel is asked, a system call each time: whoever needs it for every
+ * request keeps it with the connection (httpasm_exchange_connection_state). Over QUIC it costs nothing, and
+ * is the one of httpasm_exchange_peer's moment.
+ * Returns 0; -ENOTCONN over TCP where the connection is closed already, its client gone, and only a deferred
+ * exchange is left of it, or where the kernel does not say it (a seccomp filter's refusal); -EINVAL for a NULL
+ * exchange or local. Nothing is written then. */
+int httpasm_exchange_local(const httpasm_exchange *exchange, httpasm_address *local);
 ```

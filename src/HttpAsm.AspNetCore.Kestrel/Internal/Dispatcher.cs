@@ -39,7 +39,7 @@ internal abstract unsafe class Dispatcher
     private IPAddress? _six;
 
     /// <summary>The server's end of a connection: the address that the server listens on, of the client's family; null where it listens on every
-    /// one (0.0.0.0, ::): which of them a client reached the library does not say, and to say 0.0.0.0 would be wrong of all of them.</summary>
+    /// one (0.0.0.0, ::): which of them a client reached its connection says (<see cref="Native.ExchangeLocal"/>).</summary>
     /// <param name="peer">The client's end.</param>
     /// <returns>The address, the same object each time, or null.</returns>
     public IPAddress? LocalAddress(in HttpAsmAddress peer) => peer.Family == 10 ? _six : _four;

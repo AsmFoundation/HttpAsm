@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Net;
+using System.Net.Quic;
 using System.Net.Sockets;
 using HttpAsm.AspNetCore.Kestrel;
 using Microsoft.AspNetCore.Builder;
@@ -37,6 +38,15 @@ internal sealed class AspNetCoreApp : IAsyncDisposable
 
     /// <summary>Whether this machine has ::1. A container has none as a rule, though its kernel knows IPv6: what an app does there Kestrel shows, and the tests that need a client at ::1 are skipped.</summary>
     public static bool HasIPv6 { get; } = LooksForIPv6();
+
+    /// <summary>Skips a test that has a server speak HTTP/3 which cannot on this machine: Kestrel's stands on Microsoft's msquic, which few have. This server's needs nothing.</summary>
+    /// <param name="server">The server, as in <see cref="Build"/>.</param>
+    public static void RequireHttp3Of(string server)
+    {
+        Platform.RequireLinuxX64();
+        Assert.SkipUnless(server != "kestrel" || (OperatingSystem.IsLinux() && QuicListener.IsSupported),
+            ".NET finds no libmsquic here, which Kestrel needs for HTTP/3: tests/interop/run.sh runs this where there is one");
+    }
 
     /// <summary>What the app logged.</summary>
     public Journal Journal { get; }
@@ -115,7 +125,7 @@ internal sealed class AspNetCoreApp : IAsyncDisposable
         }
     }
 
-    /// <summary>Ports in a row that nobody listens on, whatever the family, for tests that have to name one ("localhost" takes no 0) or need the same for two servers one after the other.</summary>
+    /// <summary>Ports in a row that nobody has, over TCP or UDP and whatever the family, for tests that have to name one ("localhost" takes no 0) or need the same for two servers one after the other.</summary>
     /// <param name="count">How many.</param>
     /// <returns>The first of them.</returns>
     /// <exception cref="InvalidOperationException">There are none.</exception>
@@ -125,14 +135,15 @@ internal sealed class AspNetCoreApp : IAsyncDisposable
         for (int tried = 0; tried < 200; tried++)
         {
             int first = Random.Shared.Next(20_000, 32_000 - count);
-            if (Enumerable.Range(first, count).All(static port => IsFree(IPAddress.Any, port) && IsFree(IPAddress.IPv6Any, port)))
+            if (Enumerable.Range(first, count).All(static port => IsFree(IPAddress.Any, port, ProtocolType.Tcp) && IsFree(IPAddress.IPv6Any, port, ProtocolType.Tcp)
+                && IsFree(IPAddress.Any, port, ProtocolType.Udp) && IsFree(IPAddress.IPv6Any, port, ProtocolType.Udp)))
                 return first;
         }
         throw new InvalidOperationException($"No {count} free ports in a row between 20000 and 32000.");
 
-        static bool IsFree(IPAddress address, int port)
+        static bool IsFree(IPAddress address, int port, ProtocolType transport)
         {
-            using var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+            using var socket = new Socket(address.AddressFamily, transport == ProtocolType.Tcp ? SocketType.Stream : SocketType.Dgram, transport);
             if (address.AddressFamily == AddressFamily.InterNetworkV6)
                 socket.DualMode = false;
             try
@@ -146,6 +157,10 @@ internal sealed class AspNetCoreApp : IAsyncDisposable
             }
         }
     }
+
+    /// <summary>Stops the app, as somebody does who presses Ctrl+C: the requests that it has may end.</summary>
+    /// <returns>The stop. (<see cref="DisposeAsync"/> stops it as well, and once is enough.)</returns>
+    public Task StopAsync() => _app.StopAsync(TestContext.Current.CancellationToken);
 
     /// <summary>Stops the app and frees its server, which has to be possible: HttpAsm's leaves itself allocated where its counts say that a request is not over, and says so in its log alone.</summary>
     /// <returns>The stop.</returns>

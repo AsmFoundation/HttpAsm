@@ -23,7 +23,7 @@ public sealed class PeerTests
     /// <summary>-EINVAL.</summary>
     private const int Einval = -22;
 
-    /// <summary>-EOPNOTSUPP: a phase G call on an exchange over QUIC, not served yet.</summary>
+    /// <summary>-EOPNOTSUPP: an upstream's call on an exchange over QUIC, not served yet.</summary>
     internal const int Eopnotsupp = -95;
 
     /// <summary>
@@ -230,34 +230,6 @@ public sealed class PeerTests
         Assert.Equal(IPAddress.IPv6Loopback, Assert.Single(chooser.Calls).Address);
     }
 
-    /// <summary>
-    /// (The merge, as above: phase G was written before M4's QUIC.) An exchange over QUIC - an HTTP/3 request - is not
-    /// served yet: httpasm_exchange_peer answers -EOPNOTSUPP and writes nothing, rather than read a QUIC connection as a
-    /// TCP one.
-    /// </summary>
-    [Fact]
-    public unsafe void RefusesThePeerOverQuic()
-    {
-        Platform.RequireLinuxX64();
-        using var tickets = new TlsTickets();
-        using QuicServerConfig quic = H3ClientTests.ServerConfig(tickets);
-        var seen = new ConcurrentQueue<(int Result, bool Untouched)>();
-        using var server = new TestServer(x =>
-        {
-            // A sentinel: a refusal must leave the output as it was.
-            HttpAsmAddress peer = Sentinel();
-            int result = Native.ExchangePeer(x.Pointer, &peer);
-            seen.Enqueue((result, IsSentinel(peer)));
-            x.Respond(200, "ok");
-        }, workers: 1, edit: quic.Options());
-        using HttpsClientConfig config = H3ClientTests.ClientConfig();
-        using AsmClient client = H3ClientTests.Connect(server.Port, config);
-
-        ClientResult answer = client.Send("GET", "/");
-        Assert.Equal((0, 200), (answer.Result, answer.Status));
-        Assert.Equal((Eopnotsupp, true), Assert.Single(seen));
-    }
-
     /// <summary>Listens on ::1 alone (no IPv4 address, IPv6's loopback): an IPv6-only server.</summary>
     /// <param name="o">The options.</param>
     internal static unsafe void OnlyIpv6Loopback(ref ServerOptions o)
@@ -312,7 +284,7 @@ public sealed class PeerTests
     /// <summary>An address of 0xFF octets throughout (family 0xFFFF, which no call writes), to see a refusal write
     /// nothing.</summary>
     /// <returns>The sentinel.</returns>
-    private static unsafe HttpAsmAddress Sentinel()
+    internal static unsafe HttpAsmAddress Sentinel()
     {
         HttpAsmAddress peer = default;
         new Span<byte>(&peer, sizeof(HttpAsmAddress)).Fill(0xFF);
@@ -322,7 +294,7 @@ public sealed class PeerTests
     /// <summary>Whether an address is still <see cref="Sentinel"/>'s, every octet 0xFF.</summary>
     /// <param name="peer">The address.</param>
     /// <returns>True when no octet changed.</returns>
-    private static unsafe bool IsSentinel(HttpAsmAddress peer) =>
+    internal static unsafe bool IsSentinel(HttpAsmAddress peer) =>
         !new ReadOnlySpan<byte>(&peer, sizeof(HttpAsmAddress)).ContainsAnyExcept((byte)0xFF);
 
     /// <summary>A handler for servers that are never started.</summary>

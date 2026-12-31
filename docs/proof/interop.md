@@ -109,8 +109,12 @@ Kestrel against the upstream client (`tests/interop/dotnet_h3.cs`). Both speak Q
 implementation, from its own package. 12 cases: small answers and megabytes either way, many at once, content echoed, and
 each way again through a relay that loses every fiftieth datagram (`tests/interop/lossy.py`).
 
+**An ASP.NET Core application on HttpAsm's server and on Kestrel, over HTTP/3** (`kestrel_h3`): five classes of the suite say an application's lines to
+both servers and send both the same clients, over HTTP/3 and over TCP. Whom they serve, by which certificate, what the application reads of each request, what its client
+gets, who is refused and what the servers log has to be the same, or is written down as something else. They run here because Kestrel's HTTP/3 stands on msquic, which the suite's own runs do not have.
+
 > [!NOTE]
-> These cases came of a defect they hold now. msquic sends new data before what it lost, and until 2026-12-23 the server held
+> The cases of `dotnet_h3` came of a defect they hold now. msquic sends new data before what it lost, and until 2026-12-23 the server held
 > 32 KiB of what arrives past a loss and dropped the rest. So the first lost packet of a fast upload could stop .NET's
 > client for good. The server holds what its flow control lets come now. See
 > [Streams](../architecture/quic/streams.md), "Reading".

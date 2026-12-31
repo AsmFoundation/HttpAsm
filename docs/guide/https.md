@@ -84,11 +84,13 @@ httpasm_tls_answer(question, client != NULL ? 0 : HTTPASM_TLS_ALERT_UNKNOWN_CA, 
 
 - **What you know of the client** goes along as the answer's `state`. Each of its requests finds it, and you get it back in any case, also where the client was refused or did not wait
   ([Keeping something with a connection](server.md#keeping-something-with-a-connection)).
-- **`HTTPASM_TLS_FORGET`** says that you have read what you need. Over TLS 1.3 the connection then gives the memory of its handshake back, 68 KiB with the usual limits, which it holds for the certificates otherwise as long as it is open.
-- **A client that you judged gets no ticket,** and is judged with each connection: whoever comes back with a ticket shows no certificate. `HTTPASM_TLS_TICKETS` in the answer gives it some. It is let in with those until they end, whatever became of its certificate meanwhile.
+- **`HTTPASM_TLS_FORGET`** says that you have read what you need. Over TLS 1.3 the connection then gives the memory of its handshake back, 68 KiB with the usual limits and some 260 over QUIC, which it holds for the certificates otherwise as long as it is open.
+- **A client that you judged gets no ticket,** and is judged with each connection: whoever comes back with a ticket shows no certificate. `HTTPASM_TLS_TICKETS` in the answer gives it some. It is let in with those until they end, whatever became of its certificate meanwhile,
+  and over HTTP/3 as over TCP where the two configurations share their ticket keys.
 - **The handshake's time runs on** while you judge: past `idle_timeout_ms` the client is gone, and so it is when the server stops.
 - **Who shows no certificate** is no question: `HTTPASM_TLS_CLIENT_AUTH_REQUIRE` refuses such a client by itself, and with `_REQUEST` its requests come.
-- **Not over HTTP/3 yet:** a server with a judge beside a QUIC configuration that asks for certificates is not made (`-EINVAL`).
+- **Over HTTP/3 as well,** where the TLS configuration of the QUIC side asks for certificates. Requests that come before your word wait for it, and who is refused gets the alert as the connection's end. What bounds your time there is `params.max_idle_timeout`. A client of
+  hq-interop cannot wait: it is served where you say so at once, and its connection closes where you say `HTTPASM_TLS_LATER`.
 
 **Footgun:** every question has to be answered before `httpasm_server_destroy`, that of a client which is long gone as well. An answer behind it writes to freed memory.
 

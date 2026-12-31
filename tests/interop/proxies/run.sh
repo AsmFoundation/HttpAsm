@@ -43,7 +43,8 @@ end() {
 trap end EXIT
 # fail WHAT [LOG...]: says what did not start and what the logs say, and ends with 2.
 fail() { echo "run.sh: $1" >&2; shift; [ $# = 0 ] || tail -n 20 "$@" >&2 2> /dev/null; exit 2; }
-free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'; }
+# free_port: a port that nobody holds and that this run has not had before (../free_port.py says why both matter).
+free_port() { python3 "$root/tests/interop/free_port.py" "$work/ports"; }
 # opens PORT...: waits until somebody listens on each of them.
 opens() {
   local port i

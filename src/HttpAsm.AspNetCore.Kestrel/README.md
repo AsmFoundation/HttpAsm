@@ -25,7 +25,7 @@ It is for trying out, behind a proxy or inside a network, and not for an applica
 
 | | Now | Next |
 |---|---|---|
-| Protocols | HTTP/1.1 and HTTP/2, over TLS 1.3 and 1.2 and in the clear | HTTP/3 |
+| Protocols | HTTP/1.1 and HTTP/2, over TLS 1.3 and 1.2 and in the clear; HTTP/3, without `libmsquic` | time limits for slow clients over HTTP/3 |
 | HTTPS | certificates from code, files and stores, by name and by a callback; clients' certificates | a handshake's time limit, callbacks that answer each handshake |
 | Endpoints | over IPv4 and IPv6, as Kestrel has them | Unix sockets |
 | Bodies | whole: a request's is read before the application runs (30,000,000 octets at most, `Limits.MaxRequestBodySize`), an answer's is sent once the application is done | streaming both ways |

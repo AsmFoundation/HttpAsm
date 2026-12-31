@@ -57,6 +57,7 @@ EAFNOSUPPORT        equ 97      ; socket(AF_INET6) on a kernel without IPv6; (ph
 EOPNOTSUPP_DRIVER   equ 95      ; (phase G, merged into M5's branch) a phase G call on an exchange over QUIC,
                                 ; which phase G - written before M4 - does not serve yet (EOPNOTSUPP; named
                                 ; apart from client_quic.asm's own EOPNOTSUPP, which includes this file)
+ENOTCONN_DRIVER     equ 107     ; (2026-12-31) httpasm_exchange_local: the connection is closed
 SOCK_STREAM         equ 1
 SOCK_NONBLOCK       equ 0x800
 SOCK_CLOEXEC        equ 0x80000
@@ -361,6 +362,7 @@ EK_H3_PROMISE       equ 4       ; (M4 step 8b) HTTP/3's, as EK_H2_PROMISE: .conn
 EK_TLS              equ 5       ; (2026-12-31) a completion's kind alone: what the program said of a client's certificate (struc tlsq, whose first
                                 ; part the completion is). Its connection had waited for it as for a deferred exchange's answer: C_DEFERRED,
                                 ; conn.deferred
+EK_TLS_QUIC         equ 6       ; the same of a client over QUIC: .conn the qconn (QF_HELD, qconn.deferred)
 
 X_IDLE              equ 0       ; no request
 X_IN_HANDLER        equ 1       ; the handler runs: respond writes straight into the output
@@ -437,7 +439,9 @@ struc conn
                                 ; the server's HTTP/3 advertisement (Alt-Svc): the next ones go without it. A
                                 ; dword of its own, stored 1 by the worker (ha_conn_respond) or by a thread posting a
                                 ; deferred answer (exchange.asm): two stores of 1 cannot conflict, and conn.flags,
-                                ; which the worker changes by read-modify-write, is never touched from outside
+                                ; which the worker changes by read-modify-write, is never touched from outside.
+                                ; 1 from the handshake on where the name that the client asked for has no HTTP/3
+                                ; (HTTPASM_TLS_NO_ALT_SVC: tls.asm's tls_choose): nothing is offered then
     .tls:               resq 1  ; HTTPS: the connection's TLS layer (struc tlsc, tls.asm), or 0.
                                 ; With it the socket's octets are records: reads land in tlsc.tin
                                 ; and sends leave from tlsc.tout, while rbuf and wbuf keep the
@@ -904,10 +908,10 @@ endstruc
 ; A question to the program about a client's certificate (tls.asm's tls_ask): a block of malloc's, with the place for the answer in it, so that an answer
 ; asks nobody for memory. The program has it until httpasm_tls_answer, which posts it; the worker frees it then.
 struc tlsq
-    .posted:            resb completion_size    ; .kind EK_TLS, .conn the connection; the rest 0
+    .posted:            resb completion_size    ; .kind EK_TLS or EK_TLS_QUIC, .conn the connection; the rest 0
     .alert:             resd 1  ; the answer: 0, or the alert by which the connection ends
     .flags:             resd 1  ; HTTPASM_TLS_FORGET, HTTPASM_TLS_TICKETS
-    .kept:              resq 1  ; what the program keeps with the connection (conn.kept), or 0
+    .kept:              resq 1  ; what the program keeps with the connection (conn.kept, qconn.kept), or 0
 endstruc
 
 ; An answer's content that is sent from the program's own memory (loan.asm): a block of malloc's, made by the thread that answers. It hangs on the posted
@@ -1463,6 +1467,8 @@ struc qconn
     .odcid:             resb 24
     .lent:              resq 1  ; the memory for its handshake, a buffer of the worker's (buffers.asm); 0 once it went back (qd_lent_back)
     .lent_octets:       resq 1  ; that buffer's octets, as ha_buffer_take said them
+    .kept:              resq 1  ; (2026-12-31) what the program keeps with the connection, as conn.kept: written once, by its word on the client's
+                                ; certificate or by the first request that gives something; or 0. server.connection_end gets it back
     .ids:               resb QCONN_IDS * QCONN_ID
 endstruc
 QCONN_SIZE          equ (qconn_size + 63) / 64 * 64     ; the core's connection follows, 64-aligned
@@ -1471,8 +1477,10 @@ QF_PENDING          equ 0x01    ; on the worker's send list
 QF_HANDSHAKE        equ 0x02    ; counted in quicw.handshakes (not CONNECTED yet)
 QF_ENDED            equ 0x04    ; the core reported the end (CLOSED, or a closed answer): freed once CLOSED
 QF_ZOMBIE           equ 0x08    ; out of every table and list, its memory kept for answers still owed
-QF_CLOSING          equ 0x10    ; the driver closed it (a stop): nothing new is dispatched
+QF_CLOSING          equ 0x10    ; the driver closed it (a stop; (2026-12-31) or its client refused, qd_refuse): nothing new is dispatched
 QF_DISCARD          equ 0x20    ; ended once its close went out (started closing, or closed by force)
+QF_HELD             equ 0x40    ; (2026-12-31) the program has not said yet what it thinks of the client's certificate (qd_ask): requests that are
+                                ; whole wait (H3Q_HELD), and the certificate stays where the program reads it, though the connection end meanwhile
 
 ; qconn.app_kind (M4 step 7c): the application ALPN chose.
 QA_HQ               equ 1       ; hq-interop (hq.asm)
@@ -1507,6 +1515,7 @@ struc hqstream
     .status:            resd 1  ; a deferred answer's status, kept until it is written
     .body:              resq 1  ; the answer's body (a copy, ours until its FIN is acknowledged), or 0
     .body_length:       resq 1
+    .path:              resb httpasm_quic_path_size     ; as h3stream.path
     .request:           resb httpasm_request_size
     .exchange:          resb exchange_size
     .inline:            resb HQ_INLINE
@@ -1675,6 +1684,9 @@ struc h3stream
     .loan:              resq 1  ; the answer's content where it is the program's own memory (struc loan): a write of its own, with the FIN,
                                 ; behind .answer's, and the core's to read until the FIN is acknowledged or our side is reset, which
                                 ; ends the stream, and the loan with it (h3_free); or 0
+    .path:              resb httpasm_quic_path_size     ; (2026-12-31) our address and the client's as its request went to the program
+                                ; (httpasm_exchange_local, _peer): a connection may move, and its program's threads ask when they like. A promised
+                                ; request has those of the one that it was promised on
     .request:           resb httpasm_request_size
     .exchange:          resb exchange_size
 endstruc
@@ -1710,6 +1722,7 @@ H3Q_ANSWER_WAITING  equ 0x40000 ; (M4 step 8c) the answer is made (.answer, .ans
                                 ; acknowledgment writes it (h3_answer_flush). Before 8c such a refusal was read as a
                                 ; closing connection's and the answer was lost
 H3Q_LOAN_BEHIND     equ 0x80000 ; ... and it has no FIN: the lent content (.loan) goes behind it, the next write
+H3Q_HELD            equ 0x100000    ; (2026-12-31) the request is whole, and waits for the program's word on its client's certificate (QF_HELD)
 
 ; ---- functions shared between the driver's files ----
 extern ha_date_format       ; (rdi = 32-octet buffer) -> the current IMF-fixdate, rax = its second
@@ -1728,6 +1741,9 @@ extern ha_conn_respond      ; (rdi = conn, esi = status, rdx = fields, ecx = cou
                             ;   the body's loan or 0)
 extern ha_lru_touch         ; (rdi = conn): the deadline moves to now + idle, to the list's tail
 extern ha_tls_answered      ; (rdi = a struc tlsq): what the program said of a client's certificate, on its connection's worker
+extern ha_qd_judged         ; (rdi = a struc tlsq): the same of a client over QUIC; on the worker, or behind its end
+extern ha_qd_gone           ; (rdi = a qconn that nobody names any more): what the program kept with it goes back, then its memory
+extern ha_h3_let_in         ; (rbx = worker, r13 = qconn): its requests that waited for the program's word go to the handler
 extern ha_conn_expire       ; (rdi = conn) -> eax 1 kept (a new window), 0 to close: its deadline passed
 extern ha_conn_way          ; (rdi = conn) -> rax octets its peer's kernel has, edx 1 more on their way, ecx ms since it let some through
 extern ha_set_interest      ; (rdi = conn): the events waited for follow the connection's flags
@@ -1786,6 +1802,8 @@ extern ha_tls_settle        ; (the core's: rdi = engine, rsi = room, rdx = its o
 extern ha_quic_layout       ; (the core's: rdi = configuration, rsi = 0, rdx = 0: measured) -> rax = a connection's octets, rdx of them its own part's
 extern ha_quic_accept_lent  ; (the core's: httpasm_quic_accept, rdx = the memory of the connection's own part, r10 = of its handshake's)
 extern ha_quic_handshake_over   ; (the core's: rdi = connection) -> rax = its handshake's memory, wiped, once it needs it no more; 0: it does
+extern ha_quic_tickets      ; (the core's: rdi = connection) -> eax = 0, or -1: the tickets that TLS held back go to the client now
+extern ha_quic_path_now     ; (the core's: rdi = connection, rsi = an httpasm_quic_path): the path that it is on, into that
 extern ha_h2_detect         ; (rdi = conn) -> eax 1 HTTP/2's preface, 0 HTTP/1.1, -1 too few octets to tell,
                             ;   2 an HTTP/2 preface broken after its first line (close silently)
 extern ha_h2_start          ; (rdi = conn) -> eax 0 or -ENOMEM: the connection speaks HTTP/2 from now on

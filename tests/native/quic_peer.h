@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -332,6 +333,10 @@ static const uint8_t qp_h3_control[] = { 0x00, 0x04, 0x00 };
  * the request stream's PUSH_PROMISE frames are skipped as every frame but DATA is (qp_h3_frames). */
 static const uint8_t qp_h3_max_push[] = { 0x0d, 0x01, 0x3f };
 static int qp_h3_push;
+/* (2026-12-31) qp_h3_as: the configuration of qp_h3's clients, or NULL: qp_client_h3, who has no certificate. qp_h3_leave: a client goes as soon as this says 1,
+ * its connection closed as at its end; NULL: it stays for its answer. */
+static const httpasm_quic_config *qp_h3_as;
+static _Atomic int *qp_h3_leave;
 static const uint8_t qp_h3_encoder_first[] = { 0x02, 0x3F };
 static const uint8_t qp_h3_encoder_rest[] = { 0xE1, 0x1F };
 
@@ -451,7 +456,7 @@ static long qp_h3_frames(const uint8_t *raw, size_t length, uint8_t *body, size_
  * allocation there, where the connection's failure must stop the request it decoded - h3_section_done's H3C_FAILED
  * test). The answer's stream is read to its FIN (its octets kept, up to qp_raw's room) and its DATA copied into body.
  * Returns the body's length, or QP_* (QP_RESET with the reset's code in *reset). (Unused by the programs that make
- * hq-interop requests alone - forks.c, fallback.c - whose -Werror would refuse an unused static function otherwise.) */
+ * hq-interop requests alone - forks.c - whose -Werror would refuse an unused static function otherwise.) */
 __attribute__((unused))
 static long qp_h3(int ipv6, uint16_t port, const char *target, const uint8_t *request_body, size_t request_length,
                   uint8_t *body, size_t capacity, int timeout_ms, uint64_t *reset, int request_first)
@@ -493,7 +498,8 @@ static long qp_h3(int ipv6, uint16_t port, const char *target, const uint8_t *re
     }
     int fd = socket(family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     httpasm_quic_connection *c = aligned_alloc(16, sizeof *c);
-    uint8_t *memory = malloc(qp_client_h3.memory);
+    const httpasm_quic_config *as = qp_h3_as != NULL ? qp_h3_as : &qp_client_h3;
+    uint8_t *memory = malloc(as->memory);
     long result = QP_SETUP;
     if (fd < 0 || c == NULL || memory == NULL
         || connect(fd, (struct sockaddr *)&server, server_length) != 0
@@ -514,7 +520,7 @@ static long qp_h3(int ipv6, uint16_t port, const char *target, const uint8_t *re
         memcpy(path.remote.address, &loopback, 4);
     }
     memset(c, 0, sizeof *c);
-    if (httpasm_quic_connect(c, &qp_client_h3, memory, qp_client_h3.memory, &path, NULL, qp_now()) != 0)
+    if (httpasm_quic_connect(c, as, memory, as->memory, &path, NULL, qp_now()) != 0)
         goto out_free;
     uint64_t end = qp_now() + (uint64_t)timeout_ms * 1000u;
     int connected = 0, ended = 0, done = 0, encoder_rest = 0;
@@ -531,11 +537,13 @@ static long qp_h3(int ipv6, uint16_t port, const char *target, const uint8_t *re
             continue;
         }
         uint64_t now = qp_now();
-        if (now >= end)
+        if (now >= end || (qp_h3_leave != NULL && atomic_load(qp_h3_leave)))
             break;
         uint64_t deadline = httpasm_quic_deadline(c);
         uint64_t until = deadline < end ? deadline : end;
         int wait_ms = until > now ? (int)((until - now + 999) / 1000) : 0;
+        if (qp_h3_leave != NULL && wait_ms > 1)
+            wait_ms = 1;                            /* (nothing comes with the word to go) */
         struct pollfd p = { .fd = fd, .events = POLLIN };
         int ready = poll(&p, 1, wait_ms);
         if (ready < 0 && errno != EINTR)

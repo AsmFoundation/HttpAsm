@@ -76,8 +76,10 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
     /// <summary>Whether the client asked with HEAD, whatever the app makes of <see cref="Method"/>: the answer has no content, and
     /// says how long GET's would be.</summary>
     private bool _head;
-    /// <summary>Whether the request came over HTTP/2, whatever the app makes of <see cref="Protocol"/>.</summary>
+    /// <summary>Whether the request came over HTTP/2 or HTTP/3, whatever the app makes of <see cref="Protocol"/>.</summary>
     private bool _multiplexed;
+    /// <summary>Whether it came over QUIC, in HTTP/3, likewise.</summary>
+    private bool _isOverQuic;
     /// <summary>Whether something may be written: from <see cref="Bind"/> until the answer leaves. What an app writes behind that,
     /// from a task that nobody awaited, would stand at the front of the next request's answer.</summary>
     private bool _writable;
@@ -142,6 +144,10 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
     private IPAddress? _remoteIpAddress;
     /// <summary>Whether the app put one there, null among them: <see cref="_peer"/> is not asked then.</summary>
     private bool _remoteIsSet;
+    /// <summary>The server's address that the client reached: known where the server listens on one, else once the app has asked for it, or what the app put in its place.</summary>
+    private IPAddress? _localIpAddress;
+    /// <summary>Whether the app put one there, null among them: nobody is asked then.</summary>
+    private bool _localIsSet;
     /// <summary>The connection's id, once the app has asked for it or set it.</summary>
     private string? _connectionId;
     /// <summary>What the connection's TLS agreed on, if it has any.</summary>
@@ -222,7 +228,7 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
             _peer = peer;
             RemotePort = peer.Port;
         }
-        LocalIpAddress = _dispatcher.LocalAddress(peer);
+        _localIpAddress = _dispatcher.LocalAddress(peer);
         LocalPort = _dispatcher.LocalPort;
         if (_dispatcher.KeepsClients)
             _client = ClientConnection.Of(exchange);
@@ -575,8 +581,8 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
         _onCompleted.Clear();
         _routeValues = null;
         _peer = default;
-        _remoteIpAddress = LocalIpAddress = null;
-        _remoteIsSet = false;
+        _remoteIpAddress = _localIpAddress = null;
+        _remoteIsSet = _localIsSet = false;
         RemotePort = LocalPort = 0;
         _connectionId = null;
         _client = null;
@@ -911,6 +917,7 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
     {
         _head = r->MethodId == 2;
         _multiplexed = r->Version >= 20;
+        _isOverQuic = r->Version >= 30;
         Method = r->MethodId switch
         {
             1 => HttpMethods.Get,
@@ -924,7 +931,7 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
             9 => HttpMethods.Patch,
             _ => Encoding.ASCII.GetString(r->Method, (int)r->MethodLength),
         };
-        Protocol = r->Version switch { 20 => "HTTP/2", 10 => "HTTP/1.0", _ => "HTTP/1.1" };
+        Protocol = r->Version switch { 20 => "HTTP/2", 30 => "HTTP/3", 10 => "HTTP/1.0", _ => "HTTP/1.1" };
         _handshake.Read(Native.ExchangeTls(_exchange));
         Scheme = _handshake.Version != 0 ? "https" : "http";
         var target = new ReadOnlySpan<byte>(r->Target, (int)r->TargetLength);
@@ -1131,7 +1138,7 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
     /// <summary>
     /// The client's address: the other end of the connection, or what the app put in its place for this request, as UseForwardedHeaders does with
     /// what a proxy says. The same behind the answer as before it. An IPv4 client's is mapped to IPv6 (::ffff:203.0.113.7) where the server listens on every address of
-    /// both families, as on Kestrel (<see cref="Dispatcher.MapsIPv4"/>).
+    /// both families, as on Kestrel, over TCP there as here (<see cref="MapsIPv4"/>).
     /// </summary>
     /// <remarks>
     /// Until 2026-12-28 there was none, and null is no harmless answer: it is what an app gets of a server without a network, a test's. So
@@ -1139,7 +1146,7 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
     /// </remarks>
     public IPAddress? RemoteIpAddress
     {
-        get => _remoteIpAddress ?? (_remoteIsSet ? null : _remoteIpAddress = _dispatcher.MapsIPv4 ? _peer.ToIPAddress()?.MapToIPv6() : _peer.ToIPAddress());
+        get => _remoteIpAddress ?? (_remoteIsSet ? null : _remoteIpAddress = MapsIPv4 ? _peer.ToIPAddress()?.MapToIPv6() : _peer.ToIPAddress());
         set
         {
             _remoteIpAddress = value;
@@ -1150,9 +1157,35 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
     /// <summary>The client's port, or what the app put in its place for this request.</summary>
     public int RemotePort { get; set; }
 
-    /// <summary>The server's address that the client reached, where the server listens on one; null where it listens on all (<see
-    /// cref="Dispatcher.LocalAddress"/>). Kestrel knows it there as well.</summary>
-    public IPAddress? LocalIpAddress { get; set; }
+    /// <summary>The server's address that the client reached, or what the app put in its place for this request. Mapped to IPv6 where <see cref="RemoteIpAddress"/> is.</summary>
+    /// <remarks>
+    /// Where the server listens on every address, the library is asked for it as the app asks for the first time, a system call over TCP. So behind the answer there is one only if the app asked before, and none either where the
+    /// client had left by then. (Kestrel has the kernel say it with each connection, before anybody asks. Until 2027-01-01 it was null wherever the server listens on every address.)
+    /// </remarks>
+    public IPAddress? LocalIpAddress
+    {
+        get => _localIpAddress ?? (_localIsSet ? null : _localIpAddress = ReachedAddress());
+        set
+        {
+            _localIpAddress = value;
+            _localIsSet = true;
+        }
+    }
+
+    /// <summary>Asks the library which of this machine's addresses the request's client speaks to.</summary>
+    /// <returns>The address, a new object each time; null: the answer has left, or the client.</returns>
+    private IPAddress? ReachedAddress()
+    {
+        HttpAsmAddress local;
+        // (The exchange may be asked only until it is answered, and a task of the app's that nobody awaited may ask at any time: no answer leaves while this lock is held.)
+        lock (_writing)
+            if (!_writable || Native.ExchangeLocal(_exchange, &local) != 0)
+                return null;
+        return MapsIPv4 ? local.ToIPAddress()?.MapToIPv6() : local.ToIPAddress();
+    }
+
+    /// <summary>Whether an IPv4 address of this request's connection is said mapped into IPv6: over TCP, where the server listens for both families. Over QUIC Kestrel says it as it is wherever the server listens, and so does this one.</summary>
+    private bool MapsIPv4 => _dispatcher.MapsIPv4 && !_isOverQuic;
 
     /// <summary>The server's port: what an app looks at that answers some of its paths on one port alone, its health checks say.</summary>
     public int LocalPort { get; set; }

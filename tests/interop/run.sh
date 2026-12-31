@@ -159,6 +159,10 @@
 # which a program hears from both handlers alike), run from the built suite where .NET finds a msquic:
 # their HTTP/3 cases need one on Kestrel's side, and .NET's handler's, and the suite's own runs have none.
 #
+# And (2026-12-31) the ASP.NET Core server beside Kestrel over HTTP/3, the peer "kestrel_h3": the suite's own classes that ask both servers
+# the same (AspNetCoreHttp3Tests, AspNetCoreSideBySideTests, AspNetCoreRequestsTests, AspNetCoreClientCertificatesTests,
+# AspNetCoreSettingsTests), run from the built suite as well, for Kestrel's HTTP/3 stands on the same msquic.
+#
 # And (M5's client, C5) HTTP authentication, the peer "auth": httpasm-auth (tests/interop/auth.c: refused, it answers the strongest
 # challenge, then sends requests under one nonce) against servers that judge every answer by code of their own - Apache's
 # mod_auth_digest (MD5, qop=auth; it refuses a count that is not the next one, and proves with each answer that it knows the password
@@ -167,7 +171,7 @@
 #
 # Usage: tests/interop/run.sh [Release|Debug] [PEER...]   (PEER: curl openssl gnutls bssl rustls
 #   browsers nginx h2o quictls quicossl hqossl h3ossl nghttp aioquic aioquic_server ossl_server browsers_h3 curl_h3,
-#   (M5's client, C3d step 2, C4f, C4g, C5) up_h2 up_h3 up_proxy dotnet_h3 dotnet_grpc auth,
+#   (M5's client, C3d step 2, C4f, C4g, C5) up_h2 up_h3 up_proxy dotnet_h3 dotnet_grpc auth, (2026-12-31) kestrel_h3,
 #   default all; and schannel, only when named). HTTPASM_INTEROP_TLS (M3 step
 #   10c) names the versions whose cases run: "1.3 1.2" (default), "1.3" (each peer's peer_*
 #   function) or "1.2" (its tls12_*). HTTPASM_DOTNET_EXE: the schannel cases' dotnet.exe (default
@@ -191,7 +195,7 @@ if [ "${1:-}" = "Release" ] || [ "${1:-}" = "Debug" ]; then
 fi
 peers=("$@")
 [ "${#peers[@]}" -eq 0 ] && peers=(curl openssl gnutls bssl rustls browsers nginx h2o quictls quicossl hqossl h3ossl nghttp aioquic
-                                   aioquic_server ossl_server browsers_h3 curl_h3 up_h2 up_h3 up_proxy dotnet_h3 dotnet_grpc auth)
+                                   aioquic_server ossl_server browsers_h3 curl_h3 up_h2 up_h3 up_proxy dotnet_h3 dotnet_grpc kestrel_h3 auth)
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cache="${HTTPASM_CACHE:-$HOME/.cache/httpasm}"
 work="$cache/interop"
@@ -210,7 +214,7 @@ for v in $tls_versions; do
 done
 [ -n "${tls_versions// /}" ] || { echo "run.sh: HTTPASM_INTEROP_TLS names no version" >&2; exit 2; }
 mkdir -p "$work/logs"
-rm -f "$work"/logs/*
+rm -f "$work"/logs/* "$work/ports"
 
 # ---- the counts and the verdicts
 pass=0; fail=0; skipped=0; failures=()
@@ -355,8 +359,8 @@ refused() {
 # ---- a server peer of ours to talk to: a process on a free port, stopped after its cases
 peer_pid=""
 
-# free_port: a port nothing listens on (the kernel's choice, released at once).
-free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'; }
+# free_port: a port that nobody holds and that this run has not had before (free_port.py says why both matter).
+free_port() { python3 "$here/tests/interop/free_port.py" "$work/ports"; }
 
 # wait_port PORT: until something listens on PORT (10 s at most). Returns 0 when it does.
 wait_port() {
@@ -3060,28 +3064,42 @@ tls12_dotnet_h3() { :; }
 
 # ===== (M5's client, C5) gRPC over the HttpClient handler, and the trailers it lives by, over HTTP/3 too
 
-# peer_dotnet_grpc: the suite's four classes, from the built suite, a case each. A class that skipped anything found no msquic: that is
-# a peer which is not there, not a pass. (The last of them skips nothing: without a msquic it asks our handler alone, as in the suite's own runs.)
-peer_dotnet_grpc() {
-  local dotnet class log status suite="$here/tests/HttpAsm.Tests/bin/$config/net10.0/HttpAsm.Tests.dll"
+# suite_with_msquic PEER WHAT CLASS...: classes of the suite, from the built suite, a case each: PEER names them, WHAT says over what they run.
+# A class that skipped anything found no msquic: that is a peer which is not there, not a pass.
+suite_with_msquic() {
+  local peer="$1" what="$2" dotnet class log status suite="$here/tests/HttpAsm.Tests/bin/$config/net10.0/HttpAsm.Tests.dll"
+  shift 2
   dotnet="$(command -v dotnet || echo "$HOME/.dotnet/dotnet")"
-  [ -x "$dotnet" ] || { skip dotnet_grpc "no dotnet"; return; }
-  [ -f "$suite" ] || { skip dotnet_grpc "the suite is not built: dotnet build tests/HttpAsm.Tests -c $config"; return; }
-  for class in HttpClientGrpcTests HttpClientTrailerTests HttpClientConversationTests HttpClientErrorCodeTests; do
-    log="$(logname "dotnet_grpc: $class")"
+  [ -x "$dotnet" ] || { skip "$peer" "no dotnet"; return; }
+  [ -f "$suite" ] || { skip "$peer" "the suite is not built: dotnet build tests/HttpAsm.Tests -c $config"; return; }
+  for class in "$@"; do
+    log="$(logname "$peer: $class")"
     timeout 600 env ${HTTPASM_MSQUIC:+LD_LIBRARY_PATH="$HTTPASM_MSQUIC"} "$dotnet" "$suite" -class "HttpAsm.Tests.$class" > "$log" 2>&1
     status=$?
     if [ "$status" = 0 ] && ! grep -q "Skipped: 0," "$log"; then
-      skip "dotnet_grpc: $class" ".NET finds no msquic: Microsoft's package libmsquic, or the folder of its libmsquic.so.2 in HTTPASM_MSQUIC"
+      skip "$peer: $class" ".NET finds no msquic: Microsoft's package libmsquic, or the folder of its libmsquic.so.2 in HTTPASM_MSQUIC"
     else
-      result "dotnet_grpc: $class - $(grep -o 'Total: [0-9]*' "$log" | tail -1 | tr -dc 0-9) cases, over HTTP/1.1, HTTP/2 and HTTP/3" "$status" \
+      result "$peer: $class - $(grep -o 'Total: [0-9]*' "$log" | tail -1 | tr -dc 0-9) cases, $what" "$status" \
         "exit $status: $(sed -n 's/^ *HttpAsm\.Tests\.\(.*\) \[FAIL\].*/\1;/p' "$log" | sort -u | tr '\n' ' ' | head -c 1500) the first: $(grep -A3 '\[FAIL\]' "$log" | head -4 | tr '\n' ' ' | head -c 600)"
     fi
   done
 }
 
+# peer_dotnet_grpc: the suite's four classes. (The last of them skips nothing: without a msquic it asks our handler alone, as in the suite's own runs.)
+peer_dotnet_grpc() {
+  suite_with_msquic dotnet_grpc "over HTTP/1.1, HTTP/2 and HTTP/3" HttpClientGrpcTests HttpClientTrailerTests HttpClientConversationTests HttpClientErrorCodeTests
+}
+
 # tls12_dotnet_grpc: nothing - what lies above TLS does not change with its version.
 tls12_dotnet_grpc() { :; }
+
+# peer_kestrel_h3: (2026-12-31) the ASP.NET Core server's classes that say an app's lines on Kestrel too, whose clients have to see the same of both.
+peer_kestrel_h3() {
+  suite_with_msquic kestrel_h3 "ours beside Kestrel, over HTTP/3 too" AspNetCoreHttp3Tests AspNetCoreSideBySideTests AspNetCoreRequestsTests AspNetCoreClientCertificatesTests AspNetCoreSettingsTests
+}
+
+# tls12_kestrel_h3: nothing - QUIC is TLS 1.3's alone, and what these ask over TCP they ask in both versions by themselves.
+tls12_kestrel_h3() { :; }
 
 # ===== (M5's client, C5) httpasm-auth - the library's Basic and Digest (tests/interop/auth.c) - against Apache, lighttpd and nginx.
 
@@ -3247,7 +3265,7 @@ tls12_auth() { :; }
 for p in "${peers[@]}"; do
   case "$p" in
     curl|openssl|gnutls|bssl|rustls|browsers|nginx|h2o|quictls|quicossl|hqossl|h3ossl|nghttp|aioquic|aioquic_server) ;;
-    ossl_server|schannel|browsers_h3|curl_h3|up_h2|up_h3|up_proxy|dotnet_h3|dotnet_grpc|auth) ;;
+    ossl_server|schannel|browsers_h3|curl_h3|up_h2|up_h3|up_proxy|dotnet_h3|dotnet_grpc|kestrel_h3|auth) ;;
     *) echo "run.sh: unknown peer $p" >&2; exit 2 ;;
   esac
   # (10c) each peer's TLS 1.3 cases, then its TLS 1.2 cases, as HTTPASM_INTEROP_TLS names them -

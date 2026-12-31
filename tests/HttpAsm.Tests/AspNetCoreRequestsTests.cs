@@ -27,8 +27,9 @@ namespace HttpAsm.Tests;
 /// <para>Until 2026-12-30 a target with a character that no URI may hold got 400, though browsers send some of them (fetch("/search?tags=a|b")) and Kestrel answers.</para>
 /// <para>What can run on Kestrel does, with the same expectations. Run alone, as <see cref="AspNetCoreServerTests"/> is, and for its reason.</para>
 /// </remarks>
+/// <param name="certificates">The certificate of the servers that speak HTTP/3.</param>
 [Collection(nameof(SerialCollection))]
-public sealed class AspNetCoreRequestsTests
+public sealed class AspNetCoreRequestsTests(AspNetCoreHttp3Tests.Certificates certificates) : IClassFixture<AspNetCoreHttp3Tests.Certificates>
 {
     /// <summary>Kestrel, and every way this server runs an app (<see cref="AspNetCoreServerTests.Models"/>).</summary>
     public static TheoryData<string> Servers => new("kestrel", "inlined", "ring", "ringpool");
@@ -49,6 +50,21 @@ public sealed class AspNetCoreRequestsTests
     /// pair of surrogates, letters written longer than they are, and beyond the last one.</summary>
     private static readonly string[] s_noText =
         ["\u00e9", "Zo\u00eb", "a\u00c3", "\u00c3(", "\u00f0\u009f\u0098", "\u00ed\u00a0\u0080", "\u00c0\u00af", "\u00e0\u0080\u00af", "\u00f4\u0090\u0080\u0080", "\u00c3\u00a9 \u00e9", "\u00ff", "\u0080"];
+
+    /// <summary>Targets as browsers send them though no URI may hold them.</summary>
+    private static readonly string[] s_browsers =
+    [
+        "/search?tags=a|b", "/list?filter={%22size%22:%22L%22}", "/calc?q=x^2", "/open?path=C:\\temp", "/sale?discount=100%", "/a|b/50%/c", "/quoted?q=\"a\"&r=<b>&s=`c`", "/%", "/%%", "/%%41", "/100%/..%2f/x",
+        "/a%4/%zz/%41%", "/a\\..\\b", "/a\\../b", "/..\\a", "/{id}/../^", "/%7Ba|b%7D", "/caf%C3%A9|%C3%", "/|%C3%A9|", "/%5c|\\", "/a|b?", "/?|", "/a?b=%zz&c=%41|", "/a%2|%2F", "/<script>?<script>",
+    ];
+
+    /// <summary>What a path is made of at random: slashes, dots, letters, escapes of whole letters and of halves, and what no URI may hold.</summary>
+    private static readonly string[] s_pieces =
+    [
+        "/", "/", "/", "/", ".", ".", "..", "a", "caf", "%2e", "%2E", "%2f", "%2F", "%5c", "%25", "%20", "%41", "%7f", "%0a", "%C3%A9", "%c3%a9", "%C3", "%A9", "%C3%28", "%E2%82%AC", "%E2%82", "%F0%9F%98%80",
+        "%F0%9F%98", "%ED%A0%80", "%C0%AF", "%F4%90%80%80", "%F4%8F%BF%BF", "%E0%80%AF", "%80", "%FF", "+", ";", "=", "@", ":", "~",
+        "%", "%", "%4", "%zz", "%C", "4", "1", "|", "{", "}", "^", "`", "\\", "\"", "<", ">",
+    ];
 
     /// <summary>
     /// An app reads a header's value as UTF-8: asked for by its name, out of all of them, and several under one name, over HTTP/1.1 and HTTP/2; and the
@@ -133,6 +149,86 @@ public sealed class AspNetCoreRequestsTests
     }
 
     /// <summary>
+    /// Over HTTP/3 an app reads what it reads over HTTP/2: values that are text in letters of every length, by their names, out of all of them and several under one name; and targets of every kind, those that no URI may hold among them.
+    /// </summary>
+    /// <param name="server">The server.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Servers))]
+    public async Task OverHttp3AnAppReadsWhatItDoesOverHttp2(string server)
+    {
+        AspNetCoreApp.RequireHttp3Of(server);
+        await using Host host = await StartAsync(server, context =>
+        {
+            var request = context.Request;
+            if (request.Path == "/all")
+                _ = request.Headers.Count;                                      // (from here on a dictionary of the framework's has them)
+            return string.Join('\n', request.Path.Value, request.QueryString.Value, context.Features.Get<IHttpRequestFeature>()!.RawTarget, string.Join('&', request.Query.Select(pair => $"{pair.Key}={pair.Value}")),
+                request.Headers["X-Name"], string.Join(";", request.Headers["X-Two"].ToArray()), request.Headers.Cookie, request.Headers.UserAgent, request.Host.Value, request.Method);
+        }, overQuic: true);
+        using var two = new H2Connection(host.PortOfHttp2) { Authority = "localhost" };
+        two.SendU32(H2Connection.WindowUpdate, 0, 1 << 24);                     // (room for all the answers at once: this client opens no window by itself)
+        using Http3Visitor three = Http3Visitor.Connect(host.PortOfHttp3);
+        int stream = 1;
+        foreach (string text in s_text)
+            foreach (string path in new[] { "/", "/all" })
+            {
+                (int Status, string Text) answer = Both(path, [("x-name", Octets(text)), ("x-two", "a"), ("x-two", Octets(text)), ("cookie", $"a=b; who={Octets(text)}"), ("user-agent", "test")]);
+                Assert.Equal((200, true), (answer.Status, answer.Text.Contains($"\n{text}\na;{text}\na=b; who={text}\ntest\n", StringComparison.Ordinal)));
+                Both(path, []);
+            }
+        foreach (string target in s_browsers)
+            Both(target, []);
+        var random = new Random(3);
+        for (int i = 0; i < 1500; i++)
+            Both("/" + string.Concat(Enumerable.Range(0, random.Next(1, 9)).Select(_ => s_pieces[random.Next(s_pieces.Length)])) + (random.Next(4) == 0 ? "?" + s_pieces[random.Next(s_pieces.Length)] : ""), []);
+
+        // The same request over both: one answer.
+        (int Status, string Text) Both(string target, (string, string)[] fields)
+        {
+            (int Status, string Text) expected = Ask(two, stream, target, fields);
+            stream += 2;
+            Assert.Equal((target, 200), (target, expected.Status));
+            Assert.Equal(expected, Ask(three, target, fields));
+            return expected;
+        }
+    }
+
+    /// <summary>
+    /// Over HTTP/3 a request with a value that is no UTF-8, or with a zero in its path, is answered with 400 and reaches no app; its connection goes on. (Kestrel resets such a request's stream, and its connection goes on as well.) And it is over: where one request
+    /// may be under way at a time, the next one has its place.
+    /// </summary>
+    /// <param name="server">The server.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Servers))]
+    public async Task WhatIsNoTextReachesNoAppOverHttp3(string server)
+    {
+        AspNetCoreApp.RequireHttp3Of(server);
+        var seen = new ConcurrentQueue<string>();
+        await using Host host = await StartAsync(server, context =>
+        {
+            seen.Enqueue(context.Request.Path);
+            return "seen";
+        }, mostRequests: 1, overQuic: true);
+        using Http3Visitor client = Http3Visitor.Connect(host.PortOfHttp3);
+        (string Path, (string, string)[] Fields)[] requests =
+        [
+            .. s_noText.Select(value => ("/value", new[] { ("x-a", "a"), ("x-name", value), ("x-b", "b") })),
+            ("/cut", [("x-a", "a\u00c3"), ("x-b", "\u00a9b")]),
+            .. new[] { "/%00", "/a%00b", "/a/%00", "/%C3%A9%00", "/%C3%00", "/a%00/../b", "/%00?a" }.Select(path => (path, Array.Empty<(string, string)>())),
+        ];
+        foreach ((string path, (string, string)[] fields) in requests)
+        {
+            // (0: no answer came.)
+            for (int twice = 0; twice < 2; twice++)
+                Assert.Equal((path, server == "kestrel" ? 0 : 400), (path, Ask(client, path, fields).Status));
+            Assert.Equal((200, "seen"), Ask(client, "/behind?%00", []));
+        }
+        Assert.Equal([.. Enumerable.Repeat("/behind", requests.Length)], seen.ToArray());
+    }
+
+    /// <summary>
     /// A refused request is over: where one request may be under way at a time, the next one has its place, and the server's end, which waits for every
     /// request, comes.
     /// </summary>
@@ -173,16 +269,11 @@ public sealed class AspNetCoreRequestsTests
             return string.Join('\n', request.Path.Value, request.QueryString.Value, context.Features.Get<IHttpRequestFeature>()!.RawTarget,
                 string.Join('&', request.Query.Select(pair => $"{pair.Key}={pair.Value}")), request.GetDisplayUrl(), request.GetEncodedUrl());
         }
-        string[] targets =
-        [
-            "/search?tags=a|b", "/list?filter={%22size%22:%22L%22}", "/calc?q=x^2", "/open?path=C:\\temp", "/sale?discount=100%", "/a|b/50%/c", "/quoted?q=\"a\"&r=<b>&s=`c`", "/%", "/%%", "/%%41", "/100%/..%2f/x",
-            "/a%4/%zz/%41%", "/a\\..\\b", "/a\\../b", "/..\\a", "/{id}/../^", "/%7Ba|b%7D", "/caf%C3%A9|%C3%", "/|%C3%A9|", "/%5c|\\", "/a|b?", "/?|", "/a?b=%zz&c=%41|", "/a%2|%2F", "/<script>?<script>",
-        ];
         await using Host kestrel = await StartAsync("kestrel", Told), ours = await StartAsync(model, Told);
         using RawConnection one = new(kestrel.Port), other = new(ours.Port);
         using H2Connection oneOfHttp2 = new(kestrel.PortOfHttp2), otherOfHttp2 = new(ours.PortOfHttp2);
         int stream = 1;
-        foreach (string target in targets)
+        foreach (string target in s_browsers)
         {
             (int Status, string Text) expected = Ask(one, target, []), expectedOfHttp2 = Ask(oneOfHttp2, stream, target, []);
             Assert.Equal((target, 200, 200), (target, expected.Status, expectedOfHttp2.Status));
@@ -207,19 +298,13 @@ public sealed class AspNetCoreRequestsTests
         static string Told(HttpContext context) =>
             string.Join(Between, context.Request.PathBase.Value, context.Request.Path.Value, context.Request.QueryString.Value, context.Features.Get<IHttpRequestFeature>()!.RawTarget);
         await using Host kestrel = await StartAsync("kestrel", Told), ours = await StartAsync("ring", Told);
-        string[] pieces =
-        [
-            "/", "/", "/", "/", ".", ".", "..", "a", "caf", "%2e", "%2E", "%2f", "%2F", "%5c", "%25", "%20", "%41", "%7f", "%0a", "%C3%A9", "%c3%a9", "%C3", "%A9", "%C3%28", "%E2%82%AC", "%E2%82", "%F0%9F%98%80",
-            "%F0%9F%98", "%ED%A0%80", "%C0%AF", "%F4%90%80%80", "%F4%8F%BF%BF", "%E0%80%AF", "%80", "%FF", "+", ";", "=", "@", ":", "~",
-            "%", "%", "%4", "%zz", "%C", "4", "1", "|", "{", "}", "^", "`", "\\", "\"", "<", ">",
-        ];
         var random = new Random(1);
         RawConnection one = new(kestrel.Port), other = new(ours.Port);
         int refused = 0, unread = 0, climbed = 0, raw = 0;
         for (int i = 0; i < 9000; i++)
         {
-            string path = "/" + string.Concat(Enumerable.Range(0, random.Next(1, 9)).Select(_ => random.Next(200) == 0 ? "%00" : pieces[random.Next(pieces.Length)]));
-            string target = path + (random.Next(4) == 0 ? "?" + pieces[random.Next(pieces.Length)] : "");
+            string path = "/" + string.Concat(Enumerable.Range(0, random.Next(1, 9)).Select(_ => random.Next(200) == 0 ? "%00" : s_pieces[random.Next(s_pieces.Length)]));
+            string target = path + (random.Next(4) == 0 ? "?" + s_pieces[random.Next(s_pieces.Length)] : "");
             (int status, string told) = Ask(one, target, []);
             (int Status, string Text) said = Ask(other, target, []);
             Assert.Equal((target, status), (target, said.Status));
@@ -277,6 +362,17 @@ public sealed class AspNetCoreRequestsTests
         return (response.Status, Encoding.UTF8.GetString(response.Body));
     }
 
+    /// <summary>One request over HTTP/3.</summary>
+    /// <param name="client">The connection, which stays open.</param>
+    /// <param name="path">The path.</param>
+    /// <param name="fields">Its fields beside the pseudo-headers, a Latin-1 letter for each octet.</param>
+    /// <returns>The answer's status, 0 where there was none, and its content read as UTF-8.</returns>
+    private static (int Status, string Text) Ask(Http3Visitor client, string path, (string Name, string Value)[] fields)
+    {
+        H3Answer answer = client.Ask("GET", path, fields: fields);
+        return (answer.Code, answer.Text);
+    }
+
     // ---- the servers ---------------------------------------------------------------------------------------
 
     /// <summary>An app that runs.</summary>
@@ -284,7 +380,8 @@ public sealed class AspNetCoreRequestsTests
     /// <param name="Log">What its server said of errors.</param>
     /// <param name="Port">Its port for HTTP/1.1.</param>
     /// <param name="PortOfHttp2">Its port for HTTP/2 without TLS: HttpAsm's is the same one, Kestrel wants one for itself.</param>
-    private sealed record Host(WebApplication App, Errors Log, int Port, int PortOfHttp2) : IAsyncDisposable
+    /// <param name="PortOfHttp3">Its port for HTTP/3, where it was asked for; else 0.</param>
+    private sealed record Host(WebApplication App, Errors Log, int Port, int PortOfHttp2, int PortOfHttp3) : IAsyncDisposable
     {
         /// <summary>Stops the app and frees its server, which has to be possible: HttpAsm's leaves itself allocated where its counts say that a request is not
         /// over, and says so in its log alone.</summary>
@@ -301,23 +398,32 @@ public sealed class AspNetCoreRequestsTests
     /// <param name="server">"kestrel", or this server's model.</param>
     /// <param name="tell">What the app answers with, from the request.</param>
     /// <param name="mostRequests">How many requests may be under way at once; null: any number.</param>
+    /// <param name="overQuic">Whether it speaks HTTP/3 as well, on an endpoint of its own.</param>
     /// <returns>The app, started.</returns>
     /// <exception cref="Exception">Whatever starting it throws.</exception>
-    private static async Task<Host> StartAsync(string server, Func<HttpContext, string> tell, int? mostRequests = null)
+    private async Task<Host> StartAsync(string server, Func<HttpContext, string> tell, int? mostRequests = null, bool overQuic = false)
     {
         var log = new Errors();
         WebApplicationBuilder builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions());
         builder.Logging.AddProvider(log);
         if (server == "kestrel")
+        {
+#pragma warning disable CA2252 // (Marked as a preview since .NET 6, as all of QUIC was then.)
+            if (overQuic)
+                builder.WebHost.UseQuic();
+#pragma warning restore CA2252
             builder.WebHost.UseKestrelCore().ConfigureKestrel(options =>
             {
                 options.Listen(IPAddress.Loopback, 0);
                 options.Listen(IPAddress.Loopback, 0, listen => listen.Protocols = HttpProtocols.Http2);
+                AddHttp3(options);
             });
+        }
         else
             builder.WebHost.UseHttpAsm(options =>
             {
                 options.Listen(IPAddress.Loopback, 0);
+                AddHttp3(options);
                 options.Workers = 1;
                 options.ExecutionModel = server == "inlined" ? HttpAsmExecutionModel.Inlined : HttpAsmExecutionModel.SinglethreadDecoupled;
                 options.OffloadToThreadPool = server == "ringpool";
@@ -332,7 +438,13 @@ public sealed class AspNetCoreRequestsTests
         });
         await app.StartAsync(Ct);
         int[] ports = [.. app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Select(address => new Uri(address).Port)];
-        return new Host(app, log, ports[0], ports[^1]);
+        return new Host(app, log, ports[0], ports[server == "kestrel" ? 1 : 0], overQuic ? ports[^1] : 0);
+
+        void AddHttp3(KestrelServerOptions options)
+        {
+            if (overQuic)
+                options.Listen(IPAddress.Loopback, 0, listen => listen.UseHttps(certificates.All.Own).Protocols = HttpProtocols.Http3);
+        }
     }
 
     /// <summary>A log that keeps its errors and warnings.</summary>

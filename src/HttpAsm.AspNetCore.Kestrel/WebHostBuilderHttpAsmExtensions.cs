@@ -46,7 +46,8 @@ public static class WebHostBuilderHttpAsmExtensions
             {
                 HttpAsmServerOptions options = provider.GetRequiredService<IOptions<HttpAsmServerOptions>>().Value;
                 return new HttpAsmServer(options, provider, provider.GetRequiredService<ILoggerFactory>(), transport => (IServer)ActivatorUtilities.CreateInstance(provider, kestrel.ImplementationType!,
-                    Options.Create<KestrelServerOptions>(options), new[] { transport }, Array.Empty<IMultiplexedConnectionListenerFactory>(), new KestrelLog(provider.GetRequiredService<ILoggerFactory>())));
+                    Options.Create<KestrelServerOptions>(options), new IConnectionListenerFactory[] { transport }, new IMultiplexedConnectionListenerFactory[] { transport },
+                    new KestrelLog(provider.GetRequiredService<ILoggerFactory>())));
             });
             // Who asks for Kestrel's options gets those that the server goes by, as with Kestrel: apps read a limit there, or set AllowSynchronousIO once they are built. (An app that has put an object of its own there
             // keeps it, and the start is refused: Kestrel would go by that object.)

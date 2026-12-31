@@ -36,7 +36,7 @@ httpasm_server_destroy(server);
 | `tls_judge`, `tls_judge_context` | nobody is asked | a function that says which clients may come in, by the certificates that they show ([Judging clients' certificates](https.md#judging-clients-certificates); not in 0.1.0-prerelease1) |
 | `connection_end`, `connection_end_context` | nobody is told | a function that gets back what you kept with a connection, once it is gone ([below](#keeping-something-with-a-connection); not in 0.1.0-prerelease1) |
 | `quic`, `quic_connections`, `quic_retry_above` | no QUIC | HTTP/3 (see [HTTP/3](http3.md)) |
-| `flags` | - | `HTTPASM_SERVER_URING`, `_IPV4`, `_IPV6`, `_QUIC_RETRY`, `_NO_ALT_SVC`; `_HTTP1_ONLY`, `_HTTP2_ONLY` ([below](#one-version-alone)) |
+| `flags` | - | `HTTPASM_SERVER_URING`, `_IPV4`, `_IPV6`, `_QUIC_RETRY`, `_NO_ALT_SVC`; `_HTTP1_ONLY`, `_HTTP2_ONLY`, `_HTTP3_ONLY` ([below](#one-version-alone)) |
 
 An unknown flag, or an option without what it needs, fails `httpasm_server_create` with `-EINVAL` rather than
 be ignored.
@@ -90,7 +90,7 @@ if (client == NULL) {
 ```
 
 The first state stays for as long as the connection lives. `options.connection_end(options.connection_end_context, state)` gives it back once the connection is gone and none of its requests is open, whatever ended it: on the connection's worker, so be quick there, or on the
-thread that destroys the server. Requests of one HTTP/2 connection may ask at the same moment, each on a thread of its own, and one of them wins. A connection over HTTP/3 keeps nothing yet: the call returns NULL.
+thread that destroys the server. Requests of one connection over HTTP/2 or HTTP/3 may ask at the same moment, each on a thread of its own, and one of them wins.
 
 **Footgun:** behind a proxy a connection is the proxy's, and carries the requests of many people. What you keep there must not be about one of them.
 
@@ -171,6 +171,9 @@ the version has none, or the limits are reached. Push before answering the excha
 **Footgun:** naming one family's address listens on that family alone, so a server told 127.0.0.1 never listens on
 IPv6 - name both, or set both flags. `httpasm_server_listening` tells what listens.
 
+`httpasm_exchange_peer(exchange, &address)` says where a request's client is, and `httpasm_exchange_local(exchange, &address)` which of the server's own addresses it reached, for a server that listens on several of them (not in 0.1.0-prerelease1, where the first one says nothing over HTTP/3).
+Over TCP the second asks the kernel, a system call each time: what every request needs you keep [with the connection](#keeping-something-with-a-connection). Over HTTP/3 a client may move to another address and its connection goes on, so both say what was true as the request came whole.
+
 ## One version alone
 
 Not released yet. A server without TLS speaks HTTP/1.1 and HTTP/2 on its port, for a connection's first octets tell which one its client speaks: HTTP/2's preface (prior
@@ -182,6 +185,8 @@ knowledge), or anything else. With one of two flags it speaks one of them, and t
 | `HTTPASM_SERVER_HTTP2_ONLY` | an HTTP/1.x request gets a 400 in HTTP/1.1, whose text says that the server speaks HTTP/2 alone, once its first line is whole; what is neither gets a GOAWAY frame with `PROTOCOL_ERROR` |
 
 Over TLS the configuration's protocols (`alpn`) say which versions are spoken. The two flags are refused beside `tls`, and so are both together.
+
+A server with HTTP/3 and nothing beside it has `HTTPASM_SERVER_HTTP3_ONLY`: see [HTTP/3 alone](http3.md#http3-alone).
 
 ## Ports
 

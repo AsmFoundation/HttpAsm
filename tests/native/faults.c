@@ -85,9 +85,11 @@
  * there is no room and which ends the connection while the others are out, and a client that leaves then.
  * And (2026-12-31) a server that speaks HTTP/2 alone and a client of HTTP/1.1, who is told so (one_version_steps) or, without
  * memory for the words, is closed.
- * And (2026-12-31) a server whose program judges its clients' certificates from another thread (judge_steps): one client that is let in, one that is gone by then.
+ * And (2026-12-31) a server whose program judges its clients' certificates from another thread (judge_steps): one client that is let in, and whose request has the program
+ * ask for the address that it speaks to, and one that is gone by then.
  * Without memory for the question a client is refused, for nobody could judge it: none is served that nobody asked about, and what the program kept
  * with a connection comes back once (SCENARIO_JUDGED).
+ * And (2026-12-31) the same over QUIC, by a server that speaks HTTP/3 alone and has the kernel choose its port (alone_steps).
  * And answers whose 256 KiB the servers send from this program's memory (2026-12-30: lend, httpasm_exchange_respond_borrowed), from a handler
  * and from another thread: in a pipeline over HTTP/1.1, over HTTP/2 past their windows, over HTTP/3, the first two over TLS as well, and from the ring, out of their order and
  * to a client that leaves. Whatever fails, each body that a server took is this program's again when that server is gone, told once (SCENARIO_LENT).
@@ -212,6 +214,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
+#include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
@@ -308,7 +311,8 @@ enum { ROLE_OTHERS, ROLE_SCENARIO, ROLES };
  * connection more beside a full one, over HTTP/2 and over HTTP/3; (C4e) 58 with sessions resumed; (C5) 64 with the five
  * through proxies and the one with a pinned connection, and 80 since; 65 with the cookie store; (2026-12-28) 68 with
  * the server that has a ring; (2026-12-30) 74 with the five whose answers are lent and the ring's server for two of them;
- * (2026-12-31) 76 with the server of one version, and 79 with the one whose program judges its clients' certificates: 96 since. */
+ * (2026-12-31) 76 with the server of one version, 79 with the one whose program judges its clients' certificates, and 82 with the one that does so over
+ * HTTP/3 alone: 96 since. */
 #define STEPS 96
 
 /* step: the scenario's step, moved on by its own thread alone (step_enter) and only once the
@@ -1045,11 +1049,28 @@ static void forward(httpasm_exchange *exchange)
  * listens (cleartext_steps), served by handler; 0 before. Static: making it allocates nothing. */
 static on_pki online_pki;
 
+/* local_right: (2026-12-31) whether httpasm_exchange_local says what it has to of a client over loopback: its address with the server's port, or, where the kernel
+ * did not answer, -ENOTCONN and nothing written. Anything else is said, and the child ended by a signal, which judge() reports: no failure has that outcome.
+ *   exchange  the request. */
+static void local_right(const httpasm_exchange *exchange)
+{
+    httpasm_address here, none;
+    memset(&here, 0, sizeof here);
+    memset(&none, 0, sizeof none);
+    int told = httpasm_exchange_local(exchange, &here);
+    uint32_t loopback = htonl(INADDR_LOOPBACK);
+    if (told == 0 ? here.family == AF_INET && here.port != 0 && memcmp(here.address, &loopback, 4) == 0 : told == -ENOTCONN && memcmp(&here, &none, sizeof here) == 0)
+        return;
+    fprintf(stderr, "faults: httpasm_exchange_local answered %d, with family %u, port %u\n", told, here.family, here.port);
+    abort();
+}
+
 /* handler: "/echo" answers the body it got, "/big" big_body, "/large-head" "ok" under a 64 KB
  * field, "/defer" and "/defer-big" defer and answer from a thread of their own, small or
  * big_body (inline when no thread can be made: under injection pthread_create fails, and a
  * deferred exchange nobody answers would hold its connection until the stop); (2026-12-30) "/lent" and
- * "/lent-later" big_body as well, lent (without memory for that "/lent" is a 503); the online PKI's
+ * "/lent-later" big_body as well, lent (without memory for that "/lent" is a 503); (2026-12-31) "/local" "ok", once the
+ * program has asked which address the client speaks to (local_right); the online PKI's
  * routes (online_pki.h: its certificates, CRLs and responses); anything else "ok". */
 static void handler(void *context, httpasm_exchange *exchange)
 {
@@ -1072,6 +1093,9 @@ static void handler(void *context, httpasm_exchange *exchange)
     } else if (target_is(r, "/lent")) {
         if (lend(exchange, sizeof big_body) == -ENOMEM)
             httpasm_exchange_respond(exchange, 503, NULL, 0, NULL, 0);
+    } else if (target_is(r, "/local")) {
+        local_right(exchange);
+        httpasm_exchange_respond(exchange, 200, NULL, 0, (const uint8_t *)"ok", 2);
     } else if (target_is(r, "/huge")) {
         httpasm_exchange_respond(exchange, 200, NULL, 0, huge_body, sizeof huge_body);
     } else if (target_is(r, "/vast")) {
@@ -1377,6 +1401,12 @@ static httpasm_tls13_server_config tls_asking_config;
 static httpasm_tls13_client_config tls_showing_config;
 static uint8_t tls_asking_certificate[400], tls_showing_certificate[400];
 
+/* The same two over QUIC (alone_steps), and the QUIC configurations over them, made from quic_peer.h's (build_quic_judged). */
+static httpasm_tls13_server_config quic_tls_asking;
+static httpasm_tls13_client_config quic_tls_showing;
+static uint8_t quic_asking_certificate[400], quic_showing_certificate[400];
+static httpasm_quic_config quic_asking, quic_showing;
+
 /* select_h1_once: (C3d step 4) 1 makes the HTTPS server's next accepted connection start under tls_server_h1_config,
  * so its ALPN chooses http/1.1; faults_tls_select takes it back to 0 on the server's worker. Set by tls_adopt_steps
  * before its first request and cleared again after its last (a request a failure kept from dialling leaves it set, and
@@ -1506,6 +1536,34 @@ static int build_tls(void)
         || httpasm_tls13_client_config_init(&tls_showing_config, chain, lengths, 1, tls_showing_certificate, sizeof tls_showing_certificate) != 0)
         return -1;
     return 0;
+}
+
+/* build_quic_judged: (2026-12-31) alone_steps' pair, once quic_peer.h's own are there (qp_setup). Returns 0, or -1 when the library refused one. */
+static int build_quic_judged(void)
+{
+    const uint8_t *chain[1] = { qp_cert_der };
+    size_t lengths[1] = { sizeof qp_cert_der };
+    quic_tls_asking.key = &qp_key;
+    quic_tls_asking.random = httpasm_tls_random;
+    quic_tls_asking.time = httpasm_tls_time;
+    quic_tls_asking.ticket_keys = qp_tls_server.ticket_keys;
+    quic_tls_asking.flags = HTTPASM_TLS_QUIC | HTTPASM_TLS_CLIENT_AUTH_REQUIRE;
+    quic_tls_asking.alpn = qp_alpn_h3;
+    quic_tls_asking.alpn_length = sizeof qp_alpn_h3;
+    quic_tls_showing.key = &qp_key;
+    quic_tls_showing.random = httpasm_tls_random;
+    quic_tls_showing.time = httpasm_tls_time;
+    quic_tls_showing.flags = HTTPASM_TLS_QUIC;
+    quic_tls_showing.alpn = qp_alpn_h3;
+    quic_tls_showing.alpn_length = sizeof qp_alpn_h3;
+    if (httpasm_tls13_server_config_init(&quic_tls_asking, chain, lengths, 1, quic_asking_certificate, sizeof quic_asking_certificate) != 0
+        || httpasm_tls13_client_config_init(&quic_tls_showing, chain, lengths, 1, quic_showing_certificate, sizeof quic_showing_certificate) != 0)
+        return -1;
+    quic_asking = qp_server;
+    quic_asking.tls_server = &quic_tls_asking;
+    quic_showing = qp_client_h3;
+    quic_showing.tls_client = &quic_tls_showing;
+    return httpasm_quic_config_init(&quic_asking) != 0 || httpasm_quic_config_init(&quic_showing) != 0 ? -1 : 0;
 }
 
 /* tls_flush: sends what the engine queued. Returns 0, or -1 when the socket refused it (the
@@ -4554,7 +4612,7 @@ static int syscalls_fail;
 #define SCENARIO_LENT 96
 
 /* SCENARIO_JUDGED: (2026-12-31) scenario's answer when a client was served whose certificate nobody was asked about, or when a state that the program kept with a
- * connection did not come back, or more than once (judge_steps): a failure (judge). */
+ * connection did not come back, or more than once (judge_steps, alone_steps): a failure (judge). */
 #define SCENARIO_JUDGED 95
 
 /* trust_pem: der as one PEM block labelled label (RFC 7468: base64, 64 characters a line) into
@@ -4976,6 +5034,26 @@ static httpasm_tls_question *judge_take(void)
     return NULL;
 }
 
+/* judge_end: the end of a server whose program judged its clients: what nobody took is answered - a client whose connect failed left it (judge_later) -, and the server stops and goes.
+ *   s  the server; unasked  1 when a client was served whose certificate nobody was asked about; result  the steps' own.
+ * Returns result, or SCENARIO_JUDGED (its words). */
+static int judge_end(httpasm_server *s, int unasked, int result)
+{
+    atomic_store(&judge_over, 1);
+    httpasm_tls_question *left = atomic_exchange(&judge_asked, NULL);
+    if (left != NULL)
+        judge_answer(left, 0);
+    httpasm_server_stop(s);
+    httpasm_server_destroy(s);
+    long states = atomic_load(&judge_states);
+    if (unasked || states != 0) {
+        fprintf(stderr, "faults: %s; %ld states of the program's kept with connections, less those that came back\n",
+                unasked ? "a client was served whose certificate nobody was asked about" : "each client that was served had been judged", states);
+        return SCENARIO_JUDGED;
+    }
+    return result;
+}
+
 /* judge_steps: (2026-12-31) a server whose program judges the certificates of its clients (options.tls_judge), from the scenario's thread, and two clients that show one: the first is let
  * in and asks for something, the second has left when its answer comes. Both speak TLS 1.3, where a client's handshake is over before the server's program is asked. answered: as
  * pipeline_steps has it. Returns 0; 21 when the server could not be created or started, or a client did not get what it came for; or SCENARIO_JUDGED (its words). */
@@ -5012,7 +5090,7 @@ static int judge_steps(int answered)
         httpasm_tls_question *question = judge_take();
         if (question != NULL)
             judge_answer(question, HTTPASM_TLS_FORGET | HTTPASM_TLS_TICKETS);
-        int served = client_get(c, "/") == 0;
+        int served = client_get(c, "/local") == 0;
         unasked = served && question == NULL;
         if (!served)
             result = 21;
@@ -5033,29 +5111,93 @@ static int judge_steps(int answered)
         result = 21;
     }
 
-    /* What nobody took: a client whose connect failed left it (judge_later). */
-    atomic_store(&judge_over, 1);
-    httpasm_tls_question *left = atomic_exchange(&judge_asked, NULL);
-    if (left != NULL)
-        judge_answer(left, 0);
-    httpasm_server_stop(s);
-    httpasm_server_destroy(s);
-    long states = atomic_load(&judge_states);
-    if (unasked || states != 0) {
-        fprintf(stderr, "faults: %s; %ld states of the program's kept with connections, less those that came back\n",
-                unasked ? "a client was served whose certificate nobody was asked about" : "each client that was served had been judged", states);
-        return SCENARIO_JUDGED;
+    return judge_end(s, unasked, result);
+}
+
+/* judge_inside: 1 while judge_quic answers what it is asked by itself, within the question; 0: it keeps the question, as judge_later does. judge_heard: how many it was asked.
+ * judge_kept: 1 once it has kept one, which is when the client that it is about goes (qp_h3_leave). */
+static _Atomic int judge_inside, judge_heard, judge_kept;
+
+/* judge_quic: alone_steps' server's tls_judge, on its worker. The scenario's thread is the client's, which waits for its answer: so the program says yes within the question here, or keeps
+ * it until that client is gone. The parameters are httpasm_tls_judge_fn's. Returns HTTPASM_TLS_LATER. */
+static int judge_quic(void *context, httpasm_tls_question *question, const httpasm_tls13_connection *tls, const httpasm_tls13_server_config *config)
+{
+    atomic_fetch_add(&judge_heard, 1);
+    if (atomic_load(&judge_inside)) {
+        judge_answer(question, HTTPASM_TLS_FORGET | HTTPASM_TLS_TICKETS);
+        return HTTPASM_TLS_LATER;
     }
-    return result;
+    int later = judge_later(context, question, tls, config);
+    atomic_store(&judge_kept, 1);
+    return later;
+}
+
+/* alone_steps: (2026-12-31) a server of HTTP/3 alone (HTTPASM_SERVER_HTTP3_ONLY) on both families, with a port of the kernel's choice, whose program judges the certificates of its
+ * clients; and two clients that show one: the first is let in and asks for something, the second has left when its answer comes. answered: as pipeline_steps has it. Returns 0; 22
+ * when the server could not be created or started, or a client did not get what it came for; or SCENARIO_JUDGED (its words). */
+static int alone_steps(int answered)
+{
+    httpasm_server_options o;
+    memset(&o, 0, sizeof o);
+    o.handler = handler;
+    o.workers = 1;
+    o.flags = scenario_flags | HTTPASM_SERVER_HTTP3_ONLY;
+    o.address4 = htonl(INADDR_LOOPBACK);
+    o.address6[15] = 1;
+    o.quic = &quic_asking;
+    o.tls_judge = judge_quic;
+    o.connection_end = judge_back;
+    atomic_store(&judge_asked, NULL);
+    atomic_store(&judge_over, 0);
+    atomic_store(&judge_states, 0);
+    atomic_store(&judge_heard, 0);
+    atomic_store(&judge_kept, 0);
+    atomic_store(&judge_inside, 1);
+    step_enter("a server of HTTP/3 alone whose program judges its clients' certificates: its create and start");
+    int error = 0, result = 0, unasked = 0;
+    httpasm_server *s = httpasm_server_create(&o, &error);
+    if (s == NULL)
+        return 22;
+    if (httpasm_server_start(s) != 0) {
+        httpasm_server_destroy(s);
+        return 22;
+    }
+    uint16_t at = httpasm_server_port(s);
+    uint8_t got[64];
+    qp_h3_as = &quic_showing;
+
+    step_enter("HTTP/3 alone, over IPv4: a client whose certificate the program judges, let in");
+    if (answered) {
+        int served = qp_h3(0, at, "/", NULL, 0, got, sizeof got, QUIC_STEP_MS, NULL, 0) == 2;       /* "ok" */
+        unasked = served && atomic_load(&judge_heard) == 0;
+        if (!served)
+            result = 22;
+    }
+
+    step_enter("HTTP/3 alone, over IPv6: a client whose certificate the program judges, gone by the answer");
+    atomic_store(&judge_inside, 0);
+    qp_h3_leave = &judge_kept;
+    if (answered) {
+        if (qp_h3(1, at, "/", NULL, 0, got, sizeof got, QUIC_STEP_MS, NULL, 0) >= 0)
+            unasked = 1;                        /* (nobody has let it in) */
+        httpasm_tls_question *question = atomic_load(&judge_kept) ? judge_take() : NULL;
+        if (question != NULL)
+            judge_answer(question, 0);
+        else
+            result = 22;
+    }
+    qp_h3_leave = NULL;
+    qp_h3_as = NULL;
+    return judge_end(s, unasked, result);
 }
 
 /* scenario: both halves, cleartext then HTTPS (HTTPS first when scenario_https_first is set),
  * then the trust stores' step (first when scenario_trust_first is set), (C5) the cookie store's, (2026-12-28) the ring's and (2026-12-31) the one
- * version's and the judge's, from step 0. Returns 0
+ * version's, the judge's and that of HTTP/3 alone, from step 0. Returns 0
  * when all went whole, else the first failure code (1-4, 12 and 13 the cleartext steps' - 12 the
  * fetches', 13 the online verification's -, 5-8 and 17 the HTTPS steps', 9-11 the trust and CRL
- * stores', 18 the cookie store's, 19 a server's with a ring, 20 one's of one version, 21 one's whose program judges), as cleartext_steps, https_steps, trust_steps, cookie_steps,
- * pipeline_steps, one_version_steps and judge_steps report them - but
+ * stores', 18 the cookie store's, 19 a server's with a ring, 20 one's of one version, 21 one's whose program judges, 22 one's that does so over HTTP/3 alone), as cleartext_steps,
+ * https_steps, trust_steps, cookie_steps, pipeline_steps, one_version_steps, judge_steps and alone_steps report them - but
  * SCENARIO_PARTIAL from the last goes before what came before it, and (M5's client, C4e) SCENARIO_LEAK before all of them
  * when a block the library asked for is left (blocks_left prints which), and (C5) SCENARIO_KEPT, (2026-12-30) SCENARIO_LENT and (2026-12-31) SCENARIO_JUDGED behind that one. */
 static int scenario(void)
@@ -5075,6 +5217,7 @@ static int scenario(void)
     int pipelines = pipeline_steps(answered, 0), lent_too = pipeline_steps(answered && pipelines == 0, 1);
     int versions = one_version_steps(answered && pipelines == 0 && lent_too == 0);
     int judged = judge_steps(answered && pipelines == 0 && lent_too == 0 && versions == 0);
+    int alone = alone_steps(answered && pipelines == 0 && lent_too == 0 && versions == 0 && judged == 0);
     if (blocks_left() != 0)
         return SCENARIO_LEAK;
     if (atomic_load(&seal_kept) != 0)
@@ -5083,12 +5226,12 @@ static int scenario(void)
         fprintf(stderr, "faults: %ld bodies lent, given back %ld times\n", atomic_load(&lent_taken), atomic_load(&lent_over));
         return SCENARIO_LENT;
     }
-    if (judged == SCENARIO_JUDGED)
+    if (judged == SCENARIO_JUDGED || alone == SCENARIO_JUDGED)
         return SCENARIO_JUDGED;
     if (cookies == SCENARIO_PARTIAL)
         return SCENARIO_PARTIAL;
     return first != 0 ? first : second != 0 ? second : trusted != 0 ? trusted : cookies != 0 ? cookies : pipelines != 0 ? pipelines : lent_too != 0 ? lent_too
-        : versions != 0 ? versions : judged;
+        : versions != 0 ? versions : judged != 0 ? judged : alone;
 }
 
 /* ---- 2. System calls: a seccomp filter failing one, with an errno. */
@@ -5116,14 +5259,14 @@ static int fail_syscall(int nr, int err)
  * 1-4: the cleartext step whose API reported the failure, 5-8: the HTTPS step's, 9-10: the trust
  * stores' load and load_system, 11: the CRL store's load, 12: a fetch, 13: an online
  * verification, 14: (M4 step 6b) a QUIC request, 15: (M4 step 9d) the HTTP/3 client's step, 16: (M5's merge of phase G)
- * the upstream client's step, 17: (M5's C1) the upstream client's TLS member's step, 18: (C5) the cookie store, 19: the server with a ring, 20: the one of one version, 21: the one whose program judges, 100: the filter could not be
+ * the upstream client's step, 17: (M5's C1) the upstream client's TLS member's step, 18: (C5) the cookie store, 19: the server with a ring, 20: the one of one version, 21: the one whose program judges, 22: the one of HTTP/3 alone, 100: the filter could not be
  * installed) - the evidence that the injected failures reach
  * the library
  * rather than passing unnoticed. SCENARIO_PARTIAL (99) is never counted: judge fails it. */
 static long outcomes[101];
 
-/* CHILD_CPU_LIMIT: the most CPU seconds a child may use. A whole scenario takes tens of
- * milliseconds; one whose waits time out (a server that never accepts, say) lives about ten
+/* CHILD_CPU_LIMIT: the most CPU seconds a child may use. A whole scenario takes about a quarter of a
+ * second (a Xeon of 2013); one whose waits time out (a server that never accepts, say) lives about ten
  * seconds, nearly all of them asleep. A worker that spins instead - woken again and again by
  * a listener or a connection it cannot act on - uses a core for all of them. */
 #define CHILD_CPU_LIMIT 1.5
@@ -5761,7 +5904,7 @@ static void call_site_seen(uintptr_t from, long k)
  * message and returns their count; (M5's client, C5) the upstream client's trains, a sendmsg each, meet the same
  * (client_answer). (C5) KERNEL_CANNOT: the same with EINVAL, and whoever asks for the option's value hears
  * ENOPROTOOPT (option_answer): so
- * does gVisor answer, which knows neither. ONE_TRAIN: EINVAL for the first train of the server and of each of the
+ * does gVisor answer, which knows neither. ONE_TRAIN: EINVAL for the first train of each of the servers' and of the
  * clients' workers, everything else let through, the question for the option too: so does Linux refuse a train whose
  * datagrams no longer fit their link (up to 6.13). notify_eagain (with ROUTE_CANNOT): the first call of two
  * messages or more that the GSO rule lets through fails with EAGAIN instead, as a full socket
@@ -5772,43 +5915,66 @@ static int notify_gso;
 static int notify_eagain;
 
 /* gso_counts: in memory shared with the parent during a send-path check (datapath_check), by
- * GSO_*: the calls refused for GSO; those refused once the send area had been flushed again since
- * the first refusal (a worker that kept asking for segmentation); the runs refused with EAGAIN;
+ * GSO_*: the calls refused for GSO; those refused once their worker had flushed its send area again since
+ * its first refusal (it kept asking for segmentation); the runs refused with EAGAIN;
  * the calls made inside a run refused with EAGAIN (its rest sent, not dropped); the runs the
  * kernel took in part (notify_eagain's second run of two messages or more: its first message
  * alone); the calls after such a partial send that did not go on from the next message (the
  * run's rest not sent again); over every message of every call whatever its answer, those
  * whose ECN cmsg asks for ECT(0), and those asking for anything but ECT(0) or Not-ECT (ecn_of); (M5's client, C5) the
- * server's calls with a train that ONE_TRAIN let through after the one it refused, made by the worker that met it; the
+ * servers' calls with a train that ONE_TRAIN let through after the one it refused, made by the worker that met it; the
  * client's trains refused, those of them from a worker that had met a refusal before (it kept asking), and those let
- * through to a worker that had; the questions for the option's value; and the octets of the server's trains refused,
- * with those that its socket sent one datagram at a time (a train that is lost instead comes again too, but only once
+ * through to a worker that had; the questions for the option's value; and the octets of the servers' trains refused,
+ * with those that the same socket sent one datagram at a time (a train that is lost instead comes again too, but only once
  * QUIC has waited for its acknowledgment: a second in a handshake, which no count of requests served shows). */
 enum { GSO_REFUSED, GSO_LATE, GSO_EAGAIN, GSO_INSIDE, GSO_PARTIAL, GSO_RESUMED_ELSEWHERE, GSO_ECT0, GSO_ECN_WRONG,
        GSO_AFTER, GSO_CLIENT_REFUSED, GSO_CLIENT_LATE, GSO_CLIENT_AFTER, GSO_ASKED, GSO_OWED, GSO_PAID, GSO_COUNTS };
 static _Atomic long *gso_counts;
 
 /* The GSO rule's memory of the calls before, the supervisor's alone (one thread answers them all,
- * in order): the last call's message vector (the library's flush sends its send area's messages
- * in order, every call past the one before, so a call at or below the last one's address begins a
- * new flush - and the first refusal's flush over, gso_settled is set: from then on the worker has
- * seen the refusal and must ask for no segmentation); and the EAGAIN-refused run's vector, from
- * eagain_from to eagain_to, while the call after it is still to be judged (eagain_open). */
-static uintptr_t gso_last_vec;
-static int gso_settled;
+ * in order): for each of the servers' workers with QUIC, by its thread's ID, its last call's message vector (the
+ * library's flush sends its send area's messages in order, every call past the one before, so a call at or below the
+ * last one's address begins a new flush); whether a train of its was refused, and the socket (plus 1; 0: none yet) on
+ * which that one's datagrams have to go then, one by one; and settled, once the flush of its first refusal is over: from
+ * then on it has seen the refusal and must ask for no segmentation. Each keeps for itself whether it may ask, so each is
+ * judged by its own sends alone (one memory did for all until 2027-01-01, when the scenario got its second server with
+ * QUIC). worker 0: a free place. */
+static struct sender {
+    uint32_t worker;
+    int refused, settled;
+    uintptr_t last;
+    uint64_t socket;
+} senders[16];
+/* The EAGAIN-refused run's vector, from eagain_from to eagain_to, while the call after it is still to be judged (eagain_open). */
 static uintptr_t eagain_from, eagain_to;
 static int eagain_open;
 /* (and the partially sent run's next message, where the call after it must begin, while that call is still to be
  * judged: partial_open) */
 static uintptr_t partial_next;
 static int partial_open;
-/* (M5's client, C5) The threads that met a refusal, by their IDs: the server's worker (gso_answer), and
- * the clients' workers whose train was refused (client_answer) - each keeps for itself whether it may ask again -, and
- * the server's socket that was refused one, plus 1 (0: none yet), on which its datagrams have to go. */
-static uint32_t server_refused;
-static uint64_t server_socket;
+/* (M5's client, C5) The clients' workers whose train was refused (client_answer), by their IDs: each keeps for itself
+ * whether it may ask again. */
 static uint32_t client_refused[256];
 static unsigned client_refused_count;
+
+/* sender_of: what is remembered of one of the servers' workers. A process with more of them than there are places ends
+ * with 100, as client_answer has it.
+ *   worker  its thread's ID.
+ *   add     non-zero: it gets a place where it has none yet. Returns its place, or NULL where it has none. */
+static struct sender *sender_of(uint32_t worker, int add)
+{
+    for (size_t i = 0; i < sizeof senders / sizeof senders[0]; i++) {
+        if (senders[i].worker == 0 && add)
+            senders[i].worker = worker;         /* (the places are taken in order: nobody lies behind the first free one) */
+        if (senders[i].worker == worker)
+            return &senders[i];
+        if (senders[i].worker == 0)
+            return NULL;
+    }
+    if (add)
+        exit(100);
+    return NULL;
+}
 
 /* carries_segment: whether a message's control holds a UDP_SEGMENT cmsg (a GSO send). Reads the
  * caller's memory directly: the supervisor is a thread of the process whose call it answers, and
@@ -5854,7 +6020,8 @@ static void client_answer(const struct seccomp_notif *request, struct seccomp_no
     if (m == NULL)
         return;
     if (!carries_segment(m)) {
-        if (server_socket != 0 && request->data.args[0] == server_socket - 1 && m->msg_iovlen == 1)
+        const struct sender *server = sender_of(request->pid, 0);
+        if (server != NULL && request->data.args[0] + 1 == server->socket && m->msg_iovlen == 1)
             atomic_fetch_add(&gso_counts[GSO_PAID], (long)m->msg_iov[0].iov_len);
         return;
     }
@@ -5903,6 +6070,7 @@ static void gso_answer(const struct seccomp_notif *request, struct seccomp_notif
     struct mmsghdr *vec = (struct mmsghdr *)(uintptr_t)request->data.args[1];
     unsigned vlen = (unsigned)request->data.args[2];
     uintptr_t at = (uintptr_t)vec;
+    struct sender *server = sender_of(request->pid, 1);
     /* every message's ECN field, read before any answer: a refused call's messages are built as the others are, and a
      * mark the kernel would never send is still the worker's choice (the U7 survivor of step 6b's mutation run marked
      * every datagram CE, and loopback carried it to a client whose congestion response only slowed the tests) */
@@ -5913,8 +6081,8 @@ static void gso_answer(const struct seccomp_notif *request, struct seccomp_notif
         else if (tos != 0 && tos != -1)
             atomic_fetch_add(&gso_counts[GSO_ECN_WRONG], 1);    /* CE, ECT(1), or a DSCP bit */
     }
-    if (atomic_load(&gso_counts[GSO_REFUSED]) > 0 && at <= gso_last_vec)
-        gso_settled = 1;                        /* a flush after the first refusal's */
+    if (server->refused && at <= server->last)
+        server->settled = 1;                    /* a flush after its first refusal's */
     if (eagain_open) {
         /* the call after the refused run: the flush must go on past the run (ha_udp_flush's .drop_run), not
          * from the run's next message */
@@ -5929,7 +6097,7 @@ static void gso_answer(const struct seccomp_notif *request, struct seccomp_notif
             atomic_fetch_add(&gso_counts[GSO_RESUMED_ELSEWHERE], 1);
         partial_open = 0;
     }
-    gso_last_vec = at;
+    server->last = at;
     unsigned first = vlen;
     for (unsigned i = 0; i < vlen; i++) {
         if (carries_segment(&vec[i].msg_hdr)) {
@@ -5937,19 +6105,19 @@ static void gso_answer(const struct seccomp_notif *request, struct seccomp_notif
             break;
         }
     }
-    if (notify_gso == ONE_TRAIN && atomic_load(&gso_counts[GSO_REFUSED]) > 0) {
-        /* (C5) the one train was refused: the kernel takes this call as it is */
-        if (first < vlen && request->pid == server_refused)
+    if (notify_gso == ONE_TRAIN && server->refused) {
+        /* (C5) this worker's one train was refused: the kernel takes this call as it is */
+        if (first < vlen)
             atomic_fetch_add(&gso_counts[GSO_AFTER], 1);
         response->flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
         return;
     }
     if (first == 0) {
         atomic_fetch_add(&gso_counts[GSO_REFUSED], 1);
-        if (gso_settled)
+        if (server->settled)
             atomic_fetch_add(&gso_counts[GSO_LATE], 1);
-        server_refused = request->pid;
-        server_socket = request->data.args[0] + 1;
+        server->refused = 1;
+        server->socket = request->data.args[0] + 1;
         atomic_fetch_add(&gso_counts[GSO_OWED], (long)vec[0].msg_hdr.msg_iov[0].iov_len);
         response->error = notify_gso == ROUTE_CANNOT ? -EIO : -EINVAL;
         return;
@@ -6023,6 +6191,17 @@ static void *supervise(void *unused)
                 continue;
             atomic_store(&notify_gone, errno);
             return NULL;                            /* the listener is gone: the process ends */
+        }
+        if (request->data.nr == SYS_epoll_ctl && (int)request->data.args[1] == EPOLL_CTL_MOD) {
+            /* (2026-12-31) Never failed, nor counted: no kernel fails it. A descriptor that epoll has gets other events without any
+             * memory (ep_modify answers 0 whatever happens), and the library, which knows that it has it, reads no answer
+             * (ha_set_interest). Refused all the same, a worker went on hearing of what it no longer waited for, over and over until the
+             * connection's window ended: a second of CPU, which took such a child near CHILD_CPU_LIMIT, and past it on a busy machine. */
+            memset(response, 0, sizes.seccomp_notif_resp);
+            response->id = request->id;
+            response->flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+            ioctl(fd, SECCOMP_IOCTL_NOTIF_SEND, response);
+            continue;
         }
         long k = atomic_fetch_add(&notify_calls, 1) + 1;
         uintptr_t from = (uintptr_t)request->data.instruction_pointer;
@@ -6740,12 +6919,12 @@ static int datapath_check(int rule, int eagain)
         return -1;
     }
     if (late != 0) {
-        fprintf(stderr, "faults: %s: %ld of the %ld sends refused for GSO came in a later flush than the first refusal's "
-                "(the worker kept asking for segmentation)\n", name, late, refused);
+        fprintf(stderr, "faults: %s: %ld of the %ld sends refused for GSO came in a later flush than their worker's first "
+                "refusal (it kept asking for segmentation)\n", name, late, refused);
         return -1;
     }
     if (paid != owed) {
-        fprintf(stderr, "faults: %s: of %ld octets in the server's trains refused, %ld went one datagram at a time on the same "
+        fprintf(stderr, "faults: %s: of %ld octets in the servers' trains refused, %ld went one datagram at a time on the same "
                 "socket (the rest was lost)\n", name, owed, paid);
         return -1;
     }
@@ -6759,7 +6938,7 @@ static int datapath_check(int rule, int eagain)
         return -1;
     }
     if (rule == ONE_TRAIN && (after == 0 || client_after == 0)) {
-        fprintf(stderr, "faults: %s: after the one refused, the server's worker sent %ld trains and the client's %ld (whoever "
+        fprintf(stderr, "faults: %s: after the one refused, the servers' workers sent %ld trains and the client's %ld (whoever "
                 "sent none gave segmentation up for one train)\n", name, after, client_after);
         return -1;
     }
@@ -6796,11 +6975,11 @@ static int datapath_check(int rule, int eagain)
                 "marked\n", name);
         return -1;
     }
-    printf("faults: %s: the scenario served whole; %ld sends refused for GSO, all in the flush that met the first%s; "
+    printf("faults: %s: the scenario served whole; %ld sends refused for GSO, each in the flush of its worker's first%s; "
            "%ld messages marked ECT(0), none CE, ECT(1) or DSCP\n", name, refused,
            eagain ? "; one run refused with EAGAIN, its rest dropped; one taken in part, its rest sent again" : "", ect0);
     printf("faults: %s: the client's trains refused: %ld, one to a worker; the kernel asked %ld times whether it knows "
-           "the option; let through after a refusal: %ld of the server's, %ld of the client's\n", name, client, asked, after,
+           "the option; let through after a refusal: %ld of the servers', %ld of the client's\n", name, client, asked, after,
            client_after);
     return 0;
 }
@@ -6923,7 +7102,7 @@ int main(int argc, char **argv)
     }
     qp_tls_server.ticket_keys = &quic_ticket_keys;
     /* (M4 step 6b) QUIC's configurations, once, before any count (children inherit them as made) */
-    if (qp_setup() != 0 || build_h3_upstream() != 0) {      /* ((C4b) and the upstream client's own, over quic_peer.h's) */
+    if (qp_setup() != 0 || build_quic_judged() != 0 || build_h3_upstream() != 0) {      /* ((C4b) and the upstream client's own, over quic_peer.h's; so are alone_steps') */
         fprintf(stderr, "faults: the library refused the QUIC configurations\n");
         return 1;
     }

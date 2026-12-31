@@ -426,6 +426,9 @@ hq_dispatch:
 .not_early:
     lea     rax, [rel hq_empty]
     mov     [r14 + hqstream.request + httpasm_request.fields], rax
+    mov     rdi, [r13 + qconn.quic]
+    lea     rsi, [r14 + hqstream.path]
+    call    ha_quic_path_now                ; (as h3_dispatch)
     lea     r15, [r14 + hqstream.exchange]
     mov     [r15 + exchange.conn], r13
     mov     [r15 + exchange.stream], r14
@@ -780,7 +783,7 @@ ha_hq_drop:
     cmp     dword [r13 + qconn.deferred], 0
     jne     .out
     mov     rdi, r13
-    call    free wrt ..plt                  ; (the worker is gone: its zombie count is no one's now)
+    call    ha_qd_gone                      ; (the worker is gone: its zombie count is no one's now)
 .out:
     add     rsp, 8
     pop     r14

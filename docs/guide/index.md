@@ -19,7 +19,7 @@ and calls it through one C ABI.
 | QUIC | versions 1 and 2, both roles, as a connection any program can drive: streams, datagrams, migration, path MTU discovery, loss recovery, CUBIC, NewReno, HyStart++, Careful Resume |
 | Certificates | X.509 validation and path building, server identity, CRLs, OCSP, fetching, Certificate Transparency, PKCS #12 |
 | Codecs | HTTP/1.1's parser and writers, HPACK, QPACK, HTTP/3's frames - each usable alone |
-| .NET | an ASP.NET Core server that replaces Kestrel (its first phase: cleartext HTTP/1.1 and HTTP/2); an `HttpClient` handler over HTTP/1.1, HTTP/2 and HTTP/3 - redirects, cookies, credentials, proxies and content codings as an application expects them -, and its `IHttpClientFactory` integration ([HttpClient](httpclient.md)) |
+| .NET | an ASP.NET Core server that replaces Kestrel (its first phase: cleartext HTTP/1.1 and HTTP/2; HTTPS and HTTP/3 in the next version, not released yet); an `HttpClient` handler over HTTP/1.1, HTTP/2 and HTTP/3 - redirects, cookies, credentials, proxies and content codings as an application expects them -, and its `IHttpClientFactory` integration ([HttpClient](httpclient.md)) |
 
 ## What is not
 

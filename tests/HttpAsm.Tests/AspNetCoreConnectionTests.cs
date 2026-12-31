@@ -186,27 +186,78 @@ public sealed class AspNetCoreConnectionTests
     }
 
     /// <summary>
-    /// A server that listens on every address says its port, and of its address nothing, where Kestrel names the one that the client reached. An IPv4
-    /// client's address is mapped to IPv6 where the server listens for both families, as on Kestrel, which has one socket for the two.
+    /// A server that listens on every address says to which of them the client came, with each request of a connection, over HTTP/1.1 and HTTP/2. An IPv4 address is mapped to IPv6, the client's as the server's, where the server listens for
+    /// both families, as on Kestrel, which has one socket for the two.
+    /// </summary>
+    /// <remarks>Until 2027-01-01 there was none, where Kestrel names one: an app that has a door of its own for each address of its machine could not tell by which one somebody had come.</remarks>
+    /// <param name="server">The server.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Servers))]
+    public async Task AServerOnEveryAddressSaysWhichOneWasReached(string server)
+    {
+        Platform.RequireLinuxX64();
+        foreach ((string url, bool isForBoth) in new[] { ("http://0.0.0.0:0", false), ("http://*:0", true) })
+        {
+            await using Host host = await StartAsync(server, app => app.Run(context => Answer(context, Told(context))), url);
+            string mapped = isForBoth && Socket.OSSupportsIPv6 ? "::ffff:" : "";
+            foreach (string reached in new[] { "127.0.0.1", "127.0.0.2", "127.100.200.255", "127.0.0.1" })
+            {
+                using var client = new RawConnection(host.Port, local: IPAddress.Parse("127.0.0.7"), remote: IPAddress.Parse(reached));
+                for (int i = 0; i < 2; i++)
+                    Assert.Equal((url, $"{mapped}127.0.0.7 {client.LocalPort} {mapped}{reached} {host.Port}"), (url, Ask(client, "/")));
+            }
+            if (isForBoth && AspNetCoreApp.HasIPv6)
+            {
+                using var client = new RawConnection(host.Port, remote: IPAddress.IPv6Loopback);
+                Assert.Equal($"::1 {client.LocalPort} ::1 {host.Port}", Ask(client, "/"));
+            }
+            if (server != "kestrel")                    // (whose endpoints without TLS have HTTP/1.1 here)
+            {
+                using var multiplexed = H2Connection.From(IPAddress.Loopback, host.PortOfHttp2);
+                Assert.Equal([$"{mapped}127.0.0.1 {multiplexed.LocalPort} {mapped}127.0.0.1 {host.Port}", $"{mapped}127.0.0.1 {multiplexed.LocalPort} {mapped}127.0.0.1 {host.Port}"], new[] { Ask(multiplexed, 1, "/"), Ask(multiplexed, 3, "/") });
+            }
+        }
+    }
+
+    /// <summary>
+    /// The address that was reached is asked for as the app first wants it, on this server: whoever asked before the answer finds it behind that as well, and who did not finds none, for the exchange is over and the next one's by then. (On
+    /// Kestrel each connection knows it from its beginning.) What an app puts in its place, null as well, stands, and for that request alone.
     /// </summary>
     /// <param name="server">The server.</param>
     /// <returns>The test.</returns>
     [Theory]
     [MemberData(nameof(Servers))]
-    public async Task AServerOnEveryAddressSaysNoneOfItsOwn(string server)
+    public async Task TheAddressThatWasReachedIsAskedForInTime(string server)
     {
         Platform.RequireLinuxX64();
-        bool kestrel = server == "kestrel";
-        await using (Host host = await StartAsync(server, app => app.Run(context => Answer(context, Told(context))), "http://0.0.0.0:0"))
+        var behind = new BlockingCollection<string>();
+        await using Host host = await StartAsync(server, app => app.Run(async context =>
         {
-            using var client = new RawConnection(host.Port, local: IPAddress.Parse("127.0.0.7"));
-            Assert.Equal($"127.0.0.7 {client.LocalPort} {(kestrel ? "127.0.0.1" : "none")} {host.Port}", Ask(client, "/"));
-        }
-        await using (Host host = await StartAsync(server, app => app.Run(context => Answer(context, Told(context))), "http://*:0"))
+            ConnectionInfo connection = context.Connection;
+            string told = "nobody asked";
+            if (context.Request.Path == "/none")
+                connection.LocalIpAddress = null;
+            if (context.Request.Path == "/another")
+                connection.LocalIpAddress = IPAddress.Parse("203.0.113.10");
+            if (context.Request.Path != "/behind")
+                told = $"{connection.LocalIpAddress}";
+            context.Response.OnCompleted(() =>
+            {
+                behind.Add($"{connection.LocalIpAddress}", Ct);
+                return Task.CompletedTask;
+            });
+            await Answer(context, told);
+        }), "http://0.0.0.0:0");
+        using var client = new RawConnection(host.Port, remote: IPAddress.Parse("127.0.0.3"));
+        foreach ((string path, string before, string after) in new[]
         {
-            using var client = new RawConnection(host.Port, local: IPAddress.Parse("127.0.0.7"));
-            string mapped = Socket.OSSupportsIPv6 ? "::ffff:" : "";
-            Assert.Equal($"{mapped}127.0.0.7 {client.LocalPort} {(kestrel ? mapped + "127.0.0.1" : "none")} {host.Port}", Ask(client, "/"));
+            ("/", "127.0.0.3", "127.0.0.3"), ("/none", "", ""), ("/another", "203.0.113.10", "203.0.113.10"), ("/behind", "nobody asked", server == "kestrel" ? "127.0.0.3" : ""), ("/", "127.0.0.3", "127.0.0.3"),
+        })
+        {
+            Assert.Equal((path, before), (path, Ask(client, path)));
+            Assert.True(behind.TryTake(out string? said, 10_000, Ct), $"{path}: the callback did not run");
+            Assert.Equal((path, after), (path, said));
         }
     }
 

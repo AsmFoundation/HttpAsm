@@ -66,6 +66,8 @@ One run of the scenario is a whole life, through the public API as any caller dr
   with HTTP/2, so the member is marked HTTP/1.1 and then a connection dialled that way is taken over as
   HTTP/2; its TLS to a proxy, and the origin's TLS inside a proxy's, two layers on one socket; HTTP/2 over TLS; a cleartext request on the TLS port, answered
   with an alert.
+- **Clients' certificates that the program judges** from a thread of its own, over TLS on TCP and by a server of HTTP/3 alone, whose port the kernel
+  chooses: a client that is let in, whose request has the program ask which address it reached, and one that is gone before the word comes.
 - **Certificates:** trust stores and CRL stores loaded from files, directories and the system's paths;
   fetches over HTTP (a large body under the client's limit and deadline, a query too long for the fetch's
   frame, a name through the resolver, OCSP requests as GET and as POST); the online verification asking

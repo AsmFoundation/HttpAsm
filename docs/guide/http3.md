@@ -20,7 +20,17 @@ configuration.
 
 The first answer of each HTTPS connection carries `Alt-Svc: h3=":PORT"; ma=86400`, and a client that reads it uses
 HTTP/3 for the origin's next requests. `HTTPASM_SERVER_NO_ALT_SVC` turns it off - for a server advertised otherwise,
-behind a balancer, say. See [Alt-Svc](../architecture/http/alt-svc.md).
+behind a balancer, say. A server that has HTTP/3 for some of its names and not for another gives that one's TLS configuration
+`HTTPASM_TLS_NO_ALT_SVC` (not released yet), or its clients try what is not there. See [Alt-Svc](../architecture/http/alt-svc.md).
+
+## HTTP/3 alone
+
+Not released yet. With `HTTPASM_SERVER_HTTP3_ONLY` a server opens QUIC's UDP sockets and no TCP listener: for a program whose TCP
+side is another server's on the same port, or that is to have none. It takes `quic` and no `tls`, and with port 0 the kernel
+chooses among UDP's ports.
+
+**Footgun:** browsers learn of HTTP/3 from an answer over TCP, or from DNS. A server like this is met by clients that were told
+to speak HTTP/3.
 
 ## Options that matter
 
@@ -43,6 +53,11 @@ behind a balancer, say. See [Alt-Svc](../architecture/http/alt-svc.md).
 The same handlers, deferral and rings as HTTP/1.1 and HTTP/2, with `version` 30; push with `httpasm_exchange_push`;
 0-RTT for clients whose ticket allows it, bound to the server's HTTP/3 settings. The server's QPACK encoder uses
 the static table alone, so its answers never block a stream.
+
+In the next version (not released yet) also what HTTP/1.1 and HTTP/2 had before it: the program
+[judges its clients' certificates](https.md#judging-clients-certificates), keeps
+[something with a connection](server.md#keeping-something-with-a-connection), and learns
+[both ends of it](server.md#addresses).
 
 ## The client
 

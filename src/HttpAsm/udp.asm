@@ -146,7 +146,8 @@ ha_udp_areas:
 ; -----------------------------------------------------------------------------
 ; ha_udp_open: one of a worker's UDP sockets - AF_INET on the server's address4, or AF_INET6 (IPV6_V6ONLY) on its
 ; address6 and scope_id - bound to the server's port with SO_REUSEPORT and the datapath's options (this file's header).
-; The port is the TCP listeners' (known by now: a TCP listener of this start bound it first). (M4 step 9d's suite) The
+; The port is the TCP listeners' (known by now: a TCP listener of this start bound it first). A server of HTTP/3 alone has none:
+; where any port will do, its first socket has the kernel choose one (udp_port_choose). (M4 step 9d's suite) The
 ; first worker's socket of each family probes the port first (udp_port_taken): a live socket on it bound to no device -
 ; a stopping server's above all - fails the open with EADDRINUSE rather than let this server join that socket's group.
 ;   In: rdi = worker, esi = the family. Out: eax = the descriptor, or -errno (the socket closed then): EADDRINUSE when
@@ -231,6 +232,16 @@ ha_udp_open:
     cmp     rbx, [r12 + server.workers]
     jne     .bind_own
     mov     [rsp + UO_LENGTH], edx
+    cmp     dword [r12 + server.port], 0
+    jne     .port_known
+    lea     rsi, [rsp + UO_ADDRESS]
+    mov     ecx, [rsp + UO_FAMILY]
+    call    udp_port_choose                 ; into the address, too
+    test    eax, eax
+    js      .failed
+    mov     [r12 + server.port], eax
+    mov     edx, [rsp + UO_LENGTH]
+.port_known:
     lea     rsi, [rsp + UO_ADDRESS]
     mov     ecx, [rsp + UO_FAMILY]
     call    udp_port_taken
@@ -413,6 +424,77 @@ udp_port_taken:
 .out:
     mov     eax, [rsp + UP_ANSWER]
     add     rsp, UP_FRAME
+    ret
+
+; -----------------------------------------------------------------------------
+; udp_port_choose: (2026-12-31) a UDP port that nobody has, for a server of HTTP/3 alone whose options ask for any. The kernel chooses it for
+; a socket without SO_REUSEPORT, which is closed again. It would choose for the server's own as well, but among the ports of this user's
+; other groups too: to it such a socket fits in with them (udp_lib_lport_inuse), and the server would share a port with a stranger, whose
+; datagrams it would get and who would get its own. (udp_port_taken would find that and the start would draw again, eight times at the most:
+; here it is drawn right at once.) Somebody may take the port between the close here and the server's bind. That fails with
+; EADDRINUSE then, by udp_port_taken's word or its own, and the start tries another (httpasm_server_start).
+;   In: rsi = the address (sockaddr_in or sockaddr_in6, its port 0), edx = its length, ecx = the family. Out: eax = the port, which the address
+;   has as well; or -errno (no descriptor or memory; an address that this machine does not have; no port left). Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+UC_ADDRESS  equ 0       ; the address's pointer
+UC_LENGTH   equ 8       ; its length, which getsockname writes back
+UC_FD       equ 12      ; the socket
+UC_FAMILY   equ 16
+UC_VALUE    equ 20      ; an int option value; then what the calls came to
+UC_FRAME    equ 24      ; entered at 8 past 16: 24 more is 16-aligned (system calls alone: kept for any later call)
+
+align 16
+udp_port_choose:
+    sub     rsp, UC_FRAME
+    mov     [rsp + UC_ADDRESS], rsi
+    mov     [rsp + UC_LENGTH], edx
+    mov     [rsp + UC_FAMILY], ecx
+    mov     edi, ecx
+    mov     esi, SOCK_DGRAM | SOCK_CLOEXEC
+    xor     edx, edx
+    mov     eax, SYS_socket
+    syscall
+    test    eax, eax
+    js      .out
+    mov     [rsp + UC_FD], eax
+    cmp     dword [rsp + UC_FAMILY], AF_INET6
+    jne     .bind
+    mov     dword [rsp + UC_VALUE], 1       ; for IPv6 alone, as the server's own: a port that IPv4 has is as good
+    mov     edi, eax
+    mov     esi, IPPROTO_IPV6
+    mov     edx, IPV6_V6ONLY
+    lea     r10, [rsp + UC_VALUE]
+    mov     r8d, 4
+    mov     eax, SYS_setsockopt
+    syscall
+    test    eax, eax
+    js      .close
+.bind:
+    mov     edi, [rsp + UC_FD]
+    mov     rsi, [rsp + UC_ADDRESS]
+    mov     edx, [rsp + UC_LENGTH]
+    mov     eax, SYS_bind
+    syscall
+    test    eax, eax
+    js      .close
+    mov     edi, [rsp + UC_FD]
+    mov     rsi, [rsp + UC_ADDRESS]
+    lea     rdx, [rsp + UC_LENGTH]
+    mov     eax, SYS_getsockname
+    syscall
+    test    eax, eax
+    js      .close
+    mov     rsi, [rsp + UC_ADDRESS]
+    movzx   eax, word [rsi + 2]             ; the port: at 2 in either family's address
+    xchg    al, ah
+.close:
+    mov     [rsp + UC_VALUE], eax
+    mov     edi, [rsp + UC_FD]
+    mov     eax, SYS_close
+    syscall
+    mov     eax, [rsp + UC_VALUE]
+.out:
+    add     rsp, UC_FRAME
     ret
 
 ; -----------------------------------------------------------------------------

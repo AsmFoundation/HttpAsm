@@ -46,6 +46,7 @@ extern httpasm_tls13_quic_version
 extern httpasm_tls13_alpn
 extern httpasm_tls13_session_save
 extern httpasm_tls13_wipe
+extern httpasm_tls13_give_tickets
 extern ha_quic_initial_keys
 extern ha_quic_pump
 extern ha_quic_discard
@@ -2817,6 +2818,54 @@ httpasm_quic_scid:
     lea     rax, [rdi + ha_quic_conn.scid]
     mov     [rsi], rax
     movzx   eax, byte [rdi + ha_quic_conn.scid_length]
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_path_now - the path that a connection is on (httpasm_quic_path: our address and the peer's), for our server's driver, whose programs ask from
+; which address a request came. A connection may move (RFC 9000 9), and this is where its peer is now: the last address that a packet other than a probe
+; came from, validated yet or not.
+;   In: rdi the connection, rsi the path out (48 octets). A leaf: clobbers rax, rcx, xmm0.
+; -----------------------------------------------------------------------------
+global ha_quic_path_now:function hidden (ha_quic_path_now.end - ha_quic_path_now)
+align 16
+ha_quic_path_now:
+    movzx   eax, byte [rdi + ha_quic_conn.active]
+    imul    eax, eax, HA_QUIC_PATH_SIZE
+    lea     rcx, [rdi + ha_quic_conn.paths + rax + ha_quic_pth.addr]
+    movdqu  xmm0, [rcx]
+    movdqu  [rsi], xmm0
+    movdqu  xmm0, [rcx + 16]
+    movdqu  [rsi + 16], xmm0
+    movdqu  xmm0, [rcx + 32]
+    movdqu  [rsi + 32], xmm0
+    times -(httpasm_quic_path_size != 48) db 0  ; (the three moves above are the whole path)
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_tickets - a server connection whose client's certificate was judged by the program: the session tickets that TLS had held back until then
+; (httpasm_tls13_hold_tickets) are made now, and go as CRYPTO data of the 1-RTT level with the next httpasm_quic_send, as they would have gone with the
+; handshake's end.
+;   In: rdi the connection, connected. Out: eax 0; or -1: TLS failed over them (its random source), and the connection is the caller's to close.
+;   Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global ha_quic_tickets:function hidden (ha_quic_tickets.end - ha_quic_tickets)
+align 16
+ha_quic_tickets:
+    push    rbx                             ; (aligned for the calls)
+    mov     rbx, rdi
+    lea     rdi, [rbx + ha_quic_conn.tls]
+    call    httpasm_tls13_give_tickets
+    test    eax, eax
+    jnz     .failed
+    call    ha_quic_pump                    ; (their room is the level's own: HA_QUIC_TICKET_ROOM, whenever they come)
+    test    eax, eax
+    jz      .done
+.failed:
+    mov     eax, -1
+.done:
+    pop     rbx
     ret
 .end:
 

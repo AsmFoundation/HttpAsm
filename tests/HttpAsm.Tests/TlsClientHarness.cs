@@ -589,7 +589,14 @@ internal sealed unsafe class TlsClientHarness : IDisposable
     /// library's own entry reader.</summary>
     /// <returns>The DER certificates, the leaf first (empty before the server's Certificate).</returns>
     /// <exception cref="InvalidDataException">The kept list does not walk.</exception>
-    public List<byte[]> PeerChain()
+    public List<byte[]> PeerChain() => PeerChain(connection);
+
+    /// <summary>The same of any TLS 1.3 client connection - a QUIC connection's, say, whose first member it is
+    /// (<see cref="QuicEndpoint.PeerChain"/>).</summary>
+    /// <param name="connection">The connection.</param>
+    /// <returns>The DER certificates, the leaf first (empty before the server's Certificate, and on a resumed connection).</returns>
+    /// <exception cref="InvalidDataException">The kept list does not walk.</exception>
+    internal static List<byte[]> PeerChain(TlsConnection* connection)
     {
         byte* list;
         nuint length;

@@ -19,8 +19,8 @@ internal unsafe struct Handshake
     internal ushort Version;
     /// <summary>The cipher suite, by its number.</summary>
     internal ushort Suite;
-    /// <summary>The octets of the protocol that was agreed on, by which it is known: 2 ("h2"), 8 ("http/1.1"); 0: none was.</summary>
-    internal byte ProtocolLength;
+    /// <summary>The last octet of the protocol that was agreed on, by which it is known: '3' ("h3"), '2' ("h2"), '1' ("http/1.1"); 0: none was.</summary>
+    internal byte ProtocolEnd;
     /// <summary>How many octets of <see cref="Name"/> count.</summary>
     internal byte NameLength;
     /// <summary>The name that the client asked for, as it came.</summary>
@@ -34,11 +34,12 @@ internal unsafe struct Handshake
         if (tls == 0)
             return;
         uint suite;
-        byte* name;
+        byte* name, protocol;
         Native.TlsNegotiated(tls, &suite, null, null);
         Version = (ushort)Native.TlsVersion(tls);
         Suite = (ushort)suite;
-        ProtocolLength = (byte)Native.TlsAlpn(tls, null);
+        nuint length = Native.TlsAlpn(tls, &protocol);
+        ProtocolEnd = length == 0 ? (byte)0 : protocol[length - 1];
         NameLength = (byte)Native.TlsServerName(tls, &name);
         Unsafe.CopyBlockUnaligned(ref Name[0], ref *name, NameLength);
     }
@@ -56,6 +57,7 @@ internal unsafe struct Handshake
 /// What the app of a request over HTTPS is told of its connection's TLS: the client's certificate, the version, the cipher suite, the name that the client asked for, the protocol. Made as it asks, for its own request.
 /// </summary>
 /// <remarks>
+/// <para>Over HTTP/3 as over TCP. (Kestrel tells an app of the certificate alone there: .NET's QUIC knows the rest, and does not pass it on.)</para>
 /// <para>Nothing here is read from the library any more, so it may be kept beyond the request, unlike anything else that an app is given of one.</para>
 /// <para>An app may set the certificate, as one does that has it from a proxy, in a header. That counts for its request alone. (On Kestrel for the whole connection, whose later requests find the one that was set last: behind
 /// a proxy that is another client's.)</para>
@@ -79,11 +81,12 @@ internal sealed class AppTls(in Handshake handshake, X509Certificate2? certifica
 
     // ---- ITlsApplicationProtocolFeature ------------------------------------------------------------------
 
-    /// <summary>The protocol that was agreed on (ALPN): "h2", "http/1.1", or nothing.</summary>
-    public ReadOnlyMemory<byte> ApplicationProtocol { get; } = handshake.ProtocolLength switch
+    /// <summary>The protocol that was agreed on (ALPN): "h3", "h2", "http/1.1", or nothing.</summary>
+    public ReadOnlyMemory<byte> ApplicationProtocol { get; } = handshake.ProtocolEnd switch
     {
         0 => default,
-        2 => SslApplicationProtocol.Http2.Protocol,
+        (byte)'3' => SslApplicationProtocol.Http3.Protocol,
+        (byte)'2' => SslApplicationProtocol.Http2.Protocol,
         _ => SslApplicationProtocol.Http11.Protocol,
     };
 
@@ -95,7 +98,7 @@ internal sealed class AppTls(in Handshake handshake, X509Certificate2? certifica
     /// <inheritdoc/>
     public TlsCipherSuite? NegotiatedCipherSuite => (TlsCipherSuite)_suite;
 
-    /// <summary>The name that the client asked for; empty: none. (Kestrel tells it to apps alone whose certificate a callback or the configuration's "Sni" chooses, and is silent for the others.)</summary>
+    /// <summary>The name that the client asked for; empty: none. (Kestrel tells it to apps alone whose certificate a callback or the configuration's "Sni" chooses, over TCP, and is silent for the others.)</summary>
     public string HostName { get; } = handshake.HostName();
 
     // What .NET says of these suites (TlsCipherSuiteData). They are obsolete there, for no number says any more how strong a connection is; an app that writes them down goes on doing so.

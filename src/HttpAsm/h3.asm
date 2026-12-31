@@ -1440,16 +1440,27 @@ h3_error_response:
 ; h3_dispatch: a whole request goes to the handler - its exchange (EK_H3: .conn the connection, .stream the stream)
 ; with the request, body and trailers (under ring delivery deferred at once and collected instead, as HTTP/2's). A
 ; deferral counts on the connection (it stays allocated while any is owed); a handler that returns without an answer
-; gets 500 for its stream.
+; gets 500 for its stream. (2026-12-31) On a connection whose client the program is still judging it waits instead (H3Q_HELD), for ha_h3_let_in: whole, and
+; on the list as one that is being read, so whatever ends its stream or the connection meanwhile frees it. So it does, for good, on a connection that the driver closed
+; (QF_CLOSING), its client refused or the server stopping: nothing new goes to the handler there. (That is a second look: no application opens for a refused client,
+; qd_open_application, and a connection that was closed has no more events.)
 ;   In: r12 = the state, r13 = the connection, r14 = the stream. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved
 ;   registers.
 ; -----------------------------------------------------------------------------
 align 16
 h3_dispatch:
+    test    dword [r13 + qconn.flags], QF_HELD | QF_CLOSING
+    jz      .let_in
+    or      dword [r14 + h3stream.flags], H3Q_HELD
+    ret
+.let_in:
     push    r15
     push    rbp
     sub     rsp, 8
     or      dword [r14 + h3stream.flags], H3Q_DISPATCHED
+    mov     rdi, [r13 + qconn.quic]
+    lea     rsi, [r14 + h3stream.path]
+    call    ha_quic_path_now                ; where its client is now, for as long as the program asks (httpasm_exchange_peer)
     lea     r15, [r14 + h3stream.exchange]
     mov     [r15 + exchange.conn], r13
     mov     [r15 + exchange.stream], r14
@@ -1526,6 +1537,47 @@ h3_dispatch:
     pop     rbp
     pop     r15
     ret
+
+; -----------------------------------------------------------------------------
+; ha_h3_let_in: the program let the client in (ha_qd_judged): the requests that waited for that go to the handler, in the order in which their streams came.
+;   In: rbx = the worker, r13 = the connection, not held any more, its HTTP/3 state open. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global ha_h3_let_in:function hidden (ha_h3_let_in.end - ha_h3_let_in)
+align 16
+ha_h3_let_in:
+    push    r12
+    push    r14
+    push    r15
+    mov     r12, [r13 + qconn.app]
+    mov     r14, [r12 + h3conn.streams]
+    test    r14, r14
+    jz      .out
+.last:                                      ; a stream joins the list at its head: the first to come is the last there
+    mov     rax, [r14 + h3stream.next]
+    test    rax, rax
+    jz      .stream
+    mov     r14, rax
+    jmp     .last
+.stream:
+    test    dword [r12 + h3conn.flags], H3C_FAILED
+    jnz     .out                            ; (failed meanwhile, or by an answer below: its end frees them)
+    mov     r15, [r14 + h3stream.prev]      ; (a dispatch frees no stream but its own, which the settling below may)
+    test    dword [r14 + h3stream.flags], H3Q_HELD
+    jz      .next
+    and     dword [r14 + h3stream.flags], ~H3Q_HELD     ; (nobody looks at it again, for a client is let in once: the flag means what it says)
+    call    h3_dispatch
+    mov     rdi, r14
+    call    h3_settle                       ; an answer that was given at once and is gone ends the stream now, and not with its connection (rare: memory alone tells of it)
+.next:
+    mov     r14, r15
+    test    r14, r14
+    jnz     .stream
+.out:
+    pop     r15
+    pop     r14
+    pop     r12
+    ret
+.end:
 
 ; -----------------------------------------------------------------------------
 ; h3_request_reset: the client reset its side of a request stream (STREAM_RESET) while it was being read - the core
@@ -2447,6 +2499,14 @@ h3_push_stream:
     mov     rcx, [rbx + exchange.conn]
     mov     [r14 + h3stream.conn], rcx
     mov     dword [r14 + h3stream.flags], H3Q_PUSHED | H3Q_FIN_RECEIVED | H3Q_DISPATCHED
+    ; The addresses of the request that it is promised on: this may be any thread, and only the worker reads the connection's own.
+    mov     rax, [rbx + exchange.stream]
+    movdqu  xmm0, [rax + h3stream.path]
+    movdqu  [r14 + h3stream.path], xmm0
+    movdqu  xmm0, [rax + h3stream.path + 16]
+    movdqu  [r14 + h3stream.path + 16], xmm0
+    movdqu  xmm0, [rax + h3stream.path + 32]
+    movdqu  [r14 + h3stream.path + 32], xmm0
     ; Its exchange, as h3_dispatch sets one up (lengths and counts 0: calloc's).
     lea     rdx, [r14 + h3stream.exchange]
     mov     [rdx + exchange.conn], rcx
@@ -3898,7 +3958,7 @@ ha_h3_drop:
     cmp     dword [r13 + qconn.deferred], 0
     jne     .out
     mov     rdi, r13
-    call    free wrt ..plt                  ; (the worker is gone: its zombie count is no one's now)
+    call    ha_qd_gone                      ; (the worker is gone: its zombie count is no one's now)
 .out:
     add     rsp, 8
     pop     r14

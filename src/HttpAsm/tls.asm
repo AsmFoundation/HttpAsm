@@ -293,6 +293,13 @@ align 16
 tls_choose:
     sub     rsp, 24                         ; [rsp] the protocol's name (aligned: 8 + 24)
     or      dword [r12 + tlsc.flags], TC_OPEN
+    ; A name without HTTP/3, on a server that has it: no answer of this connection offers it, as if one of them had before. (Known here and not
+    ; before: the configuration is the one that serves the name which the client gave.)
+    mov     rax, [r12 + httpasm_tls13_connection.config]
+    test    dword [rax + httpasm_tls13_server_config.flags], HTTPASM_TLS_NO_ALT_SVC
+    jz      .offers
+    mov     dword [rbx + conn.advertised], 1
+.offers:
     mov     rdi, r12
     mov     rsi, rsp
     call    httpasm_tls13_alpn              ; rax = the name's octets (0: none chosen)
@@ -480,7 +487,8 @@ ha_tls_answered:
 ; -----------------------------------------------------------------------------
 ; int httpasm_tls_answer(httpasm_tls_question *question, uint32_t alert, uint32_t flags, void *state)
 ;   What the program thinks of a client's certificate (httpasm.h), from any thread, once: posted to the connection's worker as an exchange's answer is, in the
-;   question's own memory. Returns 0; -EINVAL for an alert above 255 or an unknown flag, the question open as before. Clobbers the caller-saved registers.
+;   question's own memory. (The worker of a connection over QUIC as well: EK_TLS_QUIC.) Returns 0; -EINVAL for an alert above 255 or an unknown flag, the question
+;   open as before. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global httpasm_tls_answer:function (httpasm_tls_answer.end - httpasm_tls_answer)
 align 16
@@ -493,8 +501,11 @@ httpasm_tls_answer:
     mov     [rdi + tlsq.flags], edx
     mov     [rdi + tlsq.kept], rcx
     mov     rdx, rdi                        ; the completion: the question's start
-    mov     rdi, [rdi + tlsq.posted + completion.conn]
-    mov     rdi, [rdi + conn.worker]
+    mov     rcx, [rdi + tlsq.posted + completion.conn]
+    mov     rax, [rcx + qconn.worker]       ; (a qconn's first member; of a conn it is something else, and not used)
+    mov     rdi, [rcx + conn.worker]
+    cmp     dword [rdx + tlsq.posted + completion.kind], EK_TLS_QUIC
+    cmove   rdi, rax
 .push:
     mov     rax, [rdi + worker.queue]
     mov     [rdx + completion.next], rax

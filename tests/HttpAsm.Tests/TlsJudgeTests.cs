@@ -871,8 +871,8 @@ public sealed class TlsJudgeTests
     }
 
     /// <summary>
-    /// A server is not made with a judge that nobody would ask: without TLS, or beside a QUIC configuration that asks its clients for certificates, about which nobody is asked yet. Beside one that asks for none it is; and one that has no TLS configuration
-    /// is refused for that, judge or not.
+    /// A server is not made with a judge that nobody would ask, for nobody shows a certificate without TLS. With TLS over TCP it is, and with QUIC, beside it or alone, whether or not the configurations ask for one: a name may lead to one that does.
+    /// A QUIC configuration that has no TLS configuration is refused for that, judge or not.
     /// </summary>
     [Fact]
     public unsafe void CreateRefusesAJudgeThatNobodyAsks()
@@ -881,17 +881,14 @@ public sealed class TlsJudgeTests
         using var judge = new TlsJudge();
         using HttpsConfig tls = Config(Tls13, TlsEngine.ClientAuthRequire);
         Assert.Equal(Einval, Create(0, 0));
-        foreach (uint asks in new[] { TlsEngine.ClientAuthRequest, TlsEngine.ClientAuthRequire })
-        {
-            using var asking = new QuicServerConfig(tlsSettings: Also(asks));
-            Assert.Equal((0, Einval), (asking.Answer, Create(tls.Pointer, (nint)asking.Config)));
-        }
-
-        using var quic = new QuicServerConfig();
-        Assert.Equal(0, Create(tls.Pointer, (nint)quic.Config));
         Assert.Equal(0, Create(tls.Pointer, 0));
-        quic.Config->TlsServer = null;
-        Assert.Equal(Einval, Create(tls.Pointer, (nint)quic.Config));
+        foreach (uint asks in new[] { 0u, TlsEngine.ClientAuthRequest, TlsEngine.ClientAuthRequire })
+        {
+            using var quic = new QuicServerConfig(tlsSettings: Also(asks));
+            Assert.Equal((0, 0, 0), (quic.Answer, Create(tls.Pointer, (nint)quic.Config), Create(0, (nint)quic.Config)));
+            quic.Config->TlsServer = null;
+            Assert.Equal((Einval, Einval), (Create(tls.Pointer, (nint)quic.Config), Create(0, (nint)quic.Config)));
+        }
 
         int Create(nint tls, nint quic)
         {
@@ -902,35 +899,6 @@ public sealed class TlsJudgeTests
             Native.ServerDestroy(server);
             return server == 0 ? error : 0;
         }
-    }
-
-    /// <summary>Beside QUIC the server's clients over TCP are judged as ever; an exchange over QUIC has nothing that a program kept.</summary>
-    [Fact]
-    public void OverQuicNothingIsKept()
-    {
-        Platform.RequireLinuxX64();
-        using var tickets = new TlsTickets();
-        using QuicServerConfig quic = H3ClientTests.ServerConfig(tickets);
-        using var keeper = new TlsJudge();
-        var found = new ConcurrentQueue<(nint, nint)>();
-        TestServer.OptionsEdit over = quic.Options();
-        using var server = new TestServer(x =>
-        {
-            found.Enqueue((Native.ExchangeConnectionState(x.Pointer, 5), Native.ExchangeConnectionState(x.Pointer, 0)));
-            x.Respond(200, "ok");
-        }, workers: 1, edit: (ref ServerOptions o) =>
-        {
-            over(ref o);
-            keeper.InstallEnd(ref o);
-        });
-        using HttpsClientConfig config = H3ClientTests.ClientConfig();
-        using (AsmClient client = H3ClientTests.Connect(server.Port, config))
-        {
-            Assert.Equal(200, client.Send("GET", "/").Status);
-        }
-
-        Assert.Equal((0, 0), Assert.Single(found));
-        Assert.Empty(keeper.Ended);
     }
 
     /// <summary>

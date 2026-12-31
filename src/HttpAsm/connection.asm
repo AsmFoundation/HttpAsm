@@ -502,10 +502,12 @@ ha_conn_close:
     mov     eax, SYS_epoll_ctl
     syscall
 .unregistered:
+    ; Out of the connection first, then closed: from the close on the number may be another's, and a thread of the program's may be asking about ours
+    ; (httpasm_exchange_local, which looks here before its question and behind it).
     mov     edi, [rbx + conn.fd]
+    mov     dword [rbx + conn.fd], -1
     mov     eax, SYS_close
     syscall
-    mov     dword [rbx + conn.fd], -1
     ; io_uring: the connection's poll, armed in the kernel, holds the socket and is not ended by
     ; the close: the next submission removes it (uring.asm sees C_CLOSED or C_ZOMBIE by then),
     ; and the memory waits for its last operation's completion (conn.uops, ha_conn_reap).

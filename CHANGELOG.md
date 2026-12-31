@@ -10,6 +10,31 @@ is recorded in docs/DESIGN.md, its decision log first.
 
 ## [Unreleased]
 
+### Added: HTTP/3 for ASP.NET Core applications (2027-01-01)
+
+An endpoint with HTTPS serves it where its `Protocols` name it, as on Kestrel: beside the other versions or alone, in code or in the configuration, by certificates, names (`Sni`) and callbacks, with clients' certificates too. The QUIC is HttpAsm's own, so there is no `libmsquic` to install. `UseQuic` says how many requests a client may have open. The tests ask both
+servers for it in 36 ways and compare who is served, by which certificate and what is logged, and send both the same requests ([HTTP/3](docs/guide/aspnetcore.md#http3), with what differs: names work over it, which on Kestrel they do not).
+
+### Fixed: an ASP.NET Core application is told which address its client reached (2027-01-01)
+
+`Connection.LocalIpAddress` was null where the server listens on every address, as most do. It names the client's now, as on Kestrel, over all versions of HTTP. It is so in 0.1.0-prerelease1.
+
+### Added: `httpasm_exchange_local`, and `httpasm_exchange_peer` over HTTP/3 (2027-01-01)
+
+A server that listens on several addresses can ask by which one a client came. Over TCP the kernel is asked, a system call each time. Where the client is, `httpasm_exchange_peer` says over HTTP/3 and hq-interop too, for which it returned `-EOPNOTSUPP`. A client of theirs may move to another address: both calls say what was true as the request came whole ([Addresses](docs/guide/server.md#addresses)).
+
+### Added: `tls_judge` and `httpasm_exchange_connection_state` over HTTP/3 (2027-01-01)
+
+A program judges the certificates of its clients over HTTP/3 as over TCP. Requests that come before its word wait, and a refused client's connection closes with the alert (CRYPTO_ERROR, RFC 9001 4.8). `httpasm_server_create` refused such a server until now. What a program keeps with a connection it can keep with one over QUIC, and gets back by `connection_end`.
+
+### Added: `HTTPASM_SERVER_HTTP3_ONLY`, for a server that has HTTP/3 and nothing beside it (2027-01-01)
+
+It opens QUIC's UDP sockets and no TCP listener: for a program whose TCP side is another server's on the same port, or that is to have none ([HTTP/3 alone](docs/guide/http3.md#http3-alone)).
+
+### Added: `HTTPASM_TLS_NO_ALT_SVC`, for a name that is not served in HTTP/3 (2027-01-01)
+
+A server that has HTTP/3 tells its clients so with the first answer of each TCP connection. For a client whose name leads to a TLS configuration with this flag it does not: that client would try, be refused, and have lost the time.
+
 ### Fixed: a client that reads on is no longer cut for having taken all that was on its way (2026-12-31)
 
 As a connection's idle window ends, the server asks its kernel what the client has taken. "Nothing is on its way" counted as idleness, and it is so for a moment in the middle of a long answer too, whenever a client has just emptied the server's socket. The connection was closed then, if the server's own kernel had taken nothing in that window either, as is usual with a client that reads
@@ -22,7 +47,7 @@ A handshake and the request behind it shared one window of `idle_timeout_ms`. A 
 ### Added: clients' certificates for ASP.NET Core applications (2026-12-31)
 
 `ClientCertificateMode` (`AllowCertificate`, `RequireCertificate`), `ClientCertificateValidation`, `AllowAnyClientCertificate` and `CheckCertificateRevocation` do what they do on Kestrel: in code and in the configuration, for an endpoint and for one of its names. A request has the certificate in `Connection.ClientCertificate`, and what its connection's TLS agreed on in `ITlsConnectionFeature`,
-`ITlsHandshakeFeature` and `ITlsApplicationProtocolFeature`. The callback runs on the thread pool, and the worker serves its other connections meanwhile. The tests have eleven kinds of clients come to both servers in 22 such settings ([Clients' certificates](docs/guide/aspnetcore.md#clients-certificates), with what differs).
+`ITlsHandshakeFeature` and `ITlsApplicationProtocolFeature`. The callback runs on the thread pool, and the worker serves its other connections meanwhile. The tests have eleven kinds of clients come to both servers in 23 such settings ([Clients' certificates](docs/guide/aspnetcore.md#clients-certificates), with what differs).
 
 ### Added: `tls_judge`, for a server whose program judges its clients' certificates (2026-12-31)
 

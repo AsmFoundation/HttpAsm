@@ -3757,7 +3757,7 @@ internal static unsafe partial class Native
     /// <summary>void *httpasm_exchange_connection_state(httpasm_exchange *exchange, void *state): what the program keeps with the exchange's connection.</summary>
     /// <param name="exchange">The exchange, not answered yet.</param>
     /// <param name="state">What to keep if nothing is kept yet; 0: only tell.</param>
-    /// <returns>What is kept now, or 0; 0 over QUIC.</returns>
+    /// <returns>What is kept now, or 0.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_exchange_connection_state")]
     internal static partial nint ExchangeConnectionState(nint exchange, nint state);
 
@@ -3766,9 +3766,17 @@ internal static unsafe partial class Native
     /// from, as accept saw it, either family.</summary>
     /// <param name="exchange">The exchange (0 is refused).</param>
     /// <param name="peer">Receives the address (null is refused).</param>
-    /// <returns>0; -EINVAL for a null exchange or peer; -EOPNOTSUPP over QUIC.</returns>
+    /// <returns>0; -EINVAL for a null exchange or peer.</returns>
+    /// <remarks>Over QUIC it is the address that the client had as this request came whole: a connection may move.</remarks>
     [LibraryImport(Library, EntryPoint = "httpasm_exchange_peer")]
     internal static partial int ExchangePeer(nint exchange, HttpAsmAddress* peer);
+
+    /// <summary>int httpasm_exchange_local(const httpasm_exchange *exchange, httpasm_address *local): the address of the server's that the exchange's client speaks to. From any thread.</summary>
+    /// <param name="exchange">The exchange (0 is refused).</param>
+    /// <param name="local">Receives the address (null is refused).</param>
+    /// <returns>0; -ENOTCONN over TCP where the connection is closed already; -EINVAL for a null exchange or local. Nothing is written then.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_exchange_local")]
+    internal static partial int ExchangeLocal(nint exchange, HttpAsmAddress* local);
 
     /// <summary>void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset).</summary>
     /// <param name="addr">A placement hint; zero lets the kernel choose.</param>

@@ -4,8 +4,8 @@
 connections - parsing, framing, refusals - and the app runs unchanged.
 
 > [!NOTE]
-> **Its first phase.** The server serves HTTP/1.1 and HTTP/2, with request bodies read whole: in the clear and on one IPv4 endpoint in 0.1.0-prerelease1, and in the next version (not released yet) wherever Kestrel would listen, over HTTPS too.
-> HTTP/3 comes next; then streaming bodies; then Unix sockets. Linux x64 only: elsewhere it throws `PlatformNotSupportedException`.
+> **Its first phase.** The server serves HTTP/1.1 and HTTP/2, with request bodies read whole: in the clear and on one IPv4 endpoint in 0.1.0-prerelease1, and in the next version (not released yet) wherever Kestrel would listen, over HTTPS and in HTTP/3 too.
+> Streaming bodies come next; then WebSockets; then Unix sockets. Linux x64 only: elsewhere it throws `PlatformNotSupportedException`.
 
 > [!WARNING]
 > **0.1.0-prerelease1 reads none of Kestrel's settings, and does not say so.** What an application sets in `ConfigureKestrel`, and the `Kestrel` section of its configuration, has no effect there. An application whose HTTPS endpoint stands in `appsettings.json` is
@@ -56,7 +56,7 @@ builder.WebHost.UseHttpAsm();
 ```text
 HttpAsm does not start: the application asks for what the server cannot do yet, and nothing is left out without a word.
 - Limits.KeepAliveTimeout = 00:05:00: it does not count yet; a connection that nothing happens on closes after 60 seconds.
-- https://localhost:5001: Protocols = Http1AndHttp2AndHttp3. HTTP/3 is not served yet. Leave it out: clients go on in HTTP/2 or HTTP/1.1.
+- http://unix:/run/shop.sock: Unix sockets are not served yet. Listen on an address, or serve the application with Kestrel.
 ```
 
 | What Kestrel has | Here |
@@ -67,9 +67,10 @@ HttpAsm does not start: the application asks for what the server cannot do yet, 
 | Clients' certificates, asked for in the handshake | as on Kestrel: [Clients' certificates](#clients-certificates) |
 | `Limits.MaxRequestBodySize`, `AddServerHeader`, `AllowSynchronousIO` | as on Kestrel; the server's name is `HttpAsm` |
 | `Protocols` | as on Kestrel, one version alone too. But an endpoint without HTTPS that names both, as every endpoint does by itself, answers HTTP/2 (with prior knowledge) beside HTTP/1.1, where Kestrel's answers HTTP/1.1 alone |
-| HTTP/3, Unix sockets, sockets from systemd (`UseSystemd`, `ListenHandle`) | refused |
+| HTTP/3, and how much a client may have open (`UseQuic`) | as on Kestrel: [HTTP/3](#http3) |
+| Unix sockets, sockets from systemd (`UseSystemd`, `ListenHandle`) | refused |
 | connection middleware (`Use`, `UseConnectionLogging`, `UseConnectionHandler`), a transport of the application's own | refused: the workers read the connections themselves |
-| every other limit and switch, and what `UseSockets` can set | refused once it is changed. One that is left alone is [the server's own](../architecture/http/limits.md), near Kestrel's and not the same |
+| every other limit and switch, and what `UseSockets` and `UseQuic` can set | refused once it is changed. One that is left alone is [the server's own](../architecture/http/limits.md), near Kestrel's and not the same |
 
 Footguns:
 
@@ -143,7 +144,7 @@ builder.WebHost.ConfigureKestrel(options => options.ConfigureHttpsDefaults(https
 ```
 
 Without a callback a client comes in whose certificate the machine trusts, and whose time and purpose are in order. With one the callback decides alone, and `AllowAnyClientCertificate` takes everybody's. It runs on the thread pool in each execution model: it may ask a database, and nobody but its client waits for it. A request has the
-certificate in `HttpContext.Connection.ClientCertificate`, all requests of a connection the same object. The tests have eleven kinds of clients come to both servers in 22 such settings, over TLS 1.3 and 1.2, and compare who comes in, what the callback is asked, to the last flag of its chain, and what a request is told.
+certificate in `HttpContext.Connection.ClientCertificate`, all requests of a connection the same object. The tests have eleven kinds of clients come to both servers in 23 such settings, over TLS 1.3 and 1.2, and compare who comes in, what the callback is asked, to the last flag of its chain, and what a request is told.
 
 What differs:
 
@@ -155,6 +156,49 @@ What differs:
 
 Not served yet, and refused by name: `HandshakeTimeout` (a handshake that nothing moves on ends after 60 seconds), `OnAuthenticate`, `TlsClientHelloBytesCallback`, settings that are an object of the application's own (`UseHttps(HttpsConnectionAdapterOptions)`; set them in a
 callback, `UseHttps(https => ...)`), callbacks that answer each handshake (`TlsHandshakeCallbackOptions`, `ServerOptionsSelectionCallback`), and connection middleware on either side of HTTPS.
+
+## HTTP/3
+
+This is about the next version (not released yet). 0.1.0-prerelease1 has no HTTP/3.
+
+An endpoint with HTTPS serves it where its `Protocols` name it, as on Kestrel: beside the other versions or alone, in code or in the configuration.
+
+```csharp
+builder.WebHost.ConfigureKestrel(options => options.ListenAnyIP(443, listen =>
+{
+    listen.UseHttps("shop.pfx", password);
+    listen.Protocols = HttpProtocols.Http1AndHttp2AndHttp3;
+}));
+builder.WebHost.UseHttpAsm();
+```
+
+QUIC is [HttpAsm's own](../architecture/quic/index.md), as TLS is: there is no `libmsquic` to install. What holds for the other versions holds for this one: the certificates, names and callbacks, clients' certificates, the limits, the execution models. The tests ask both servers for it in 36 ways, and compare
+who is served, by which certificate, and what the servers log.
+
+- **Let UDP through.** HTTP/3 has the endpoint's port over UDP. Open it in the firewall, and publish it from a container beside TCP's (`-p 443:443 -p 443:443/udp`). Where it is shut nobody hears of it: clients go on in HTTP/2.
+- **Browsers come over TCP first,** and the answer tells them of HTTP/3 (`Alt-Svc`). So an endpoint that has HTTP/3 alone is met by clients that were set to it. And no browser goes over to it for .NET's development certificate: Chromium wants one below a root that it ships with. Try it with `curl --http3-only -k`, or with
+  `HttpClient`.
+- **Not at a port that the kernel chooses** (0), unless HTTP/3 is alone there: TCP's and UDP's would be two. The endpoint serves the other versions then, and the log says so, as on Kestrel.
+
+How much a client may have open at once is said in `UseQuic`:
+
+| Option | By itself | |
+|---|---|---|
+| `MaxBidirectionalStreamCount` | 100 | requests, from 1 to 65,000. A connection keeps memory for each, used or not: one that may have 10,000 holds 1.5 MB while it is idle |
+| `MaxUnidirectionalStreamCount` | 10 | streams that go one way, up to 500. HTTP/3 begins with three, so a client may always have those |
+
+What else `UseQuic` can set is refused once it is changed.
+
+What differs:
+
+- **Names may have it.** An endpoint with names below `Sni` serves nobody over HTTP/3 on Kestrel. Here each name does whose `Protocols` have it. Clients of a name without it are not told of it either, and a name that has nothing else is served over QUIC alone.
+- **`ServerCertificateChain` comes along,** as over TCP. Kestrel hands its QUIC the certificate alone, and a client that does not know the next one refuses that.
+- **Clients are told of HTTP/3 once,** with the first answer of each TCP connection. Kestrel says it with every answer, over HTTP/3 too. On both an `Alt-Svc` of the application's own stands in its place, and `DisableAltSvcHeader` leaves it out.
+- **Where many come at once they prove their addresses.** Once 256 handshakes are in progress on a worker, new clients go one round trip further (a Retry, RFC 9000 8.1.2). So whoever sends first packets in the names of others gets 22 MB of its memory, and no more.
+- **What TLS agreed on is told as over TCP.** Kestrel has no `ITlsHandshakeFeature` and no `ITlsApplicationProtocolFeature` over HTTP/3.
+- **`IHttpRequestBodyDetectionFeature.CanHaveBody` is false** where a request ends with its headers. Kestrel says true for every one over HTTP/3.
+- **What is no text gets 400,** as over HTTP/2: a header's value that is no UTF-8, a zero in the path. Kestrel resets that request's stream. The connection goes on, on both.
+- **Nobody is cut for being slow yet** over HTTP/3. A client may be silent for 60 seconds; [what else bounds it](http3.md#footguns).
 
 ## Where the app's code runs
 
@@ -186,7 +230,7 @@ In the next version (not released yet) `Inlined` costs little more than the defa
 ## What an app finds
 
 The app runs unchanged. The tests run the same apps on this server and on Kestrel, send both the same octets, and compare what the app saw, what its client got
-and what the app found behind its answer, over HTTP/1.1 and HTTP/2. These things differ:
+and what the app found behind its answer, over HTTP/1.1, HTTP/2 and HTTP/3. These things differ:
 
 - **An answer leaves whole,** once the app is done with it, and has a `Content-Length` where Kestrel sends chunks. Flushing fixes the status and the headers, as there, but
   sends nothing yet: an answer without an end, server-sent events for one, has to wait for the next phase. It lies in the server's memory until then, and from there it is sent: the next version does
@@ -206,8 +250,9 @@ and what the app found behind its answer, over HTTP/1.1 and HTTP/2. These things
 - **Where a target is a whole URI, the host is that URI's,** whatever the Host line says (RFC 9112 3.2.2). Kestrel answers 400 where the two differ, unless its `AllowHostHeaderOverride` is set.
 - **The connection is the server's.** What an app says of it is left out: `Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`, `TE`. So `Connection: close` closes nothing yet.
 - **A status below 200 or beyond 599** is sent as 500: there is no such answer (RFC 9110 15).
-- **Of its own address the server says what it listens on.** Where that is every address, `Connection.LocalIpAddress` is null, and Kestrel names the one that the client reached. An IPv4 client of a server that listens on every address of both families is
-  `::ffff:203.0.113.7`, mapped to IPv6, as on Kestrel (not released yet). 0.1.0-prerelease1 listens over IPv4 alone, and there it is `203.0.113.7`: mind it in a list of addresses.
+- **`Connection.LocalIpAddress` is null in 0.1.0-prerelease1** where the server listens on every address. The next version names the address that the client reached, as Kestrel does (not released yet). Behind the answer, or once the client is gone, it still does if the app had asked before.
+- **An IPv4 client of a server that listens on every address of both families** is `::ffff:203.0.113.7`, mapped to IPv6, as on Kestrel (not released yet), and `203.0.113.7` over HTTP/3, as there too. 0.1.0-prerelease1 listens over IPv4 alone, and there it is `203.0.113.7`. Mind it in a list of addresses:
+  `RemoteIpAddress.MapToIPv4()` where `IsIPv4MappedToIPv6` says so makes them one.
 - **`Connection.Id` is the client's address and port.** No other open connection has the same, but a later one may.
 
 These are not there yet, and an app that asks for them is told so in ASP.NET Core's own way:
@@ -253,5 +298,5 @@ And in 0.1.0-prerelease1, where Kestrel's have no effect:
 ## Refusing load
 
 The server refuses what it cannot take in assembly, before .NET sees the request: past `MaxRequestsInFlight`, or when a
-worker's ring is full, HTTP/1.1 is answered 503 (or 429) with Retry-After, and an HTTP/2 stream is reset with
-REFUSED_STREAM - which tells the client it may send the request again, a POST included.
+worker's ring is full, HTTP/1.1 is answered 503 (or 429) with Retry-After, and a request over HTTP/2 or HTTP/3 has its stream reset with
+REFUSED_STREAM or H3_REQUEST_REJECTED - which tells the client it may send the request again, a POST included.

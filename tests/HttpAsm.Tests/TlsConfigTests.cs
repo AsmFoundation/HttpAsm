@@ -108,6 +108,8 @@ public sealed unsafe class TlsConfigTests
         Assert.Equal(-1, Init(key.Key, chain, c => { c->Suites[0] = 0x1304; c->SuiteCount = 1; }, room, out _, out _));
         Assert.Equal(-1, Init(key.Key, chain, c => c->MaxMessage = 511, room, out _, out _));
         Assert.Equal(-1, Init(key.Key, chain, c => c->Flags = 8, room, out _, out _));          // a flag the engine lacks
+        Assert.Equal(-1, Init(key.Key, chain, c => c->Flags = 2 * TlsEngine.NoAltSvc, room, out _, out _));      // the one behind the last that it has
+        Assert.Equal(0, Init(key.Key, chain, c => c->Flags = TlsEngine.NoAltSvc, room, out _, out _));
         Assert.Equal(0, Init(key.Key, chain, c => c->MaxMessage = 512, room, out TlsServerConfig small, out _));
         Assert.Equal(512u, small.MaxMessage);
         Assert.Equal(-2, Init(key.Key, [[0x30, 0x03, 0x02, 0x01, 0x01]], null, room, out _, out _));

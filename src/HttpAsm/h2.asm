@@ -3003,6 +3003,8 @@ ha_h2_respond:
     jnz     .callers_own
     cmp     qword [rbx + conn.tls], 0
     je      .advertised
+    cmp     dword [rbx + conn.advertised], 0
+    jne     .advertised                     ; the name that its client asked for has no HTTP/3 (tls_choose; nobody else writes it over HTTP/2)
     mov     rdx, [rbx + conn.worker]
     mov     rdx, [rdx + worker.server]
     mov     r8d, [rdx + server.alt_svc_length]
