@@ -299,7 +299,7 @@ public sealed class TunnelAskTests
             },
         }.Open();
         H2Call call = engine.Send(upstream.Pointer, "GET", "/");
-        ulong tunnel = asked.Take(TestContext.Current.CancellationToken);
+        ulong tunnel = asked.TakeSoon("on_tunnel", TunnelAbi.Patience);
         Assert.InRange(tunnel & 0xFF_FFFF, 0ul, 1ul);                                   // the worker's index, in its lowest 24 bits
         Assert.Equal(Einval, TunnelUpstream.Authorize(0, tunnel, "x"));
         Assert.Equal(Einval, TunnelUpstream.Authorize(engine.Server, 0, "x"));
@@ -339,7 +339,7 @@ public sealed class TunnelAskTests
                 },
             }.Open();
             H2Call call = engine.Send(upstream.Pointer, "GET", "/");
-            ulong tunnel = asked.Take(TestContext.Current.CancellationToken);
+            ulong tunnel = asked.TakeSoon("on_tunnel", TunnelAbi.Patience);
             var stop = new Thread(() => Native.ServerStop(engine.Server)) { IsBackground = true };
             stop.Start();
             if (inTime)
@@ -1216,7 +1216,7 @@ public sealed class TunnelAskTests
         }.Open();
         using var engine = new H2Engine();
         H2Call call = engine.Send(upstream.Pointer, "GET", "/");
-        ulong tunnel = asked.Take(TestContext.Current.CancellationToken);
+        ulong tunnel = asked.TakeSoon("on_tunnel", TunnelAbi.Patience);
         Assert.True(said.Wait(TunnelAbi.Patience, TestContext.Current.CancellationToken));
         Pause.AtLeast(50);                                                              // (it has come by then)
         Assert.Equal(0, TunnelUpstream.Authorize(engine.Server, tunnel, value));
@@ -1333,7 +1333,7 @@ public sealed class TunnelAskTests
             },
         }.Open();
         H2Call call = engine.Send(upstream.Pointer, "GET", "/");
-        ulong tunnel = asked.Take(TestContext.Current.CancellationToken);
+        ulong tunnel = asked.TakeSoon("on_tunnel", TunnelAbi.Patience);
         Native.UpstreamDestroy(upstream.Pointer);
         Pause.AtLeast(50);
         Assert.Equal(0, TunnelUpstream.Authorize(engine.Server, tunnel, null));

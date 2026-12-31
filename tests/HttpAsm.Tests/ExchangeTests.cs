@@ -441,7 +441,7 @@ public sealed unsafe class ExchangeTests
             using var c = new H2Connection(server.Port);
             c.SendRequest(1, path: "/later");
             c.SendRequest(3, path: "/later");
-            Exchange first = waiting.Take(TestContext.Current.CancellationToken), second = waiting.Take(TestContext.Current.CancellationToken);
+            Exchange first = waiting.TakeSoon("the first request"), second = waiting.TakeSoon("the second request");
             c.Abort();
             Pause.AtLeast(100);                                  // the worker sees the reset
             Assert.Equal(0, first.Respond(200, "nobody"));
@@ -452,7 +452,7 @@ public sealed unsafe class ExchangeTests
         {
             using var c = new RawConnection(server.Port);
             c.Send("GET /later HTTP/1.1\r\nHost: t\r\n\r\n");
-            Exchange only = waiting.Take(TestContext.Current.CancellationToken);
+            Exchange only = waiting.TakeSoon("the request");
             c.Abort();
             Pause.AtLeast(100);
             Assert.Equal(0, only.Respond(200, "nobody"));

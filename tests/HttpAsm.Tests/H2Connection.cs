@@ -99,6 +99,9 @@ internal sealed class H2Connection : IDisposable
     /// <summary>The PINGs (without ACK) the server sent so far.</summary>
     public int PingsReceived { get; private set; }
 
+    /// <summary>The answers to PINGs of ours that came so far, whoever read them: <see cref="ExpectOn"/> passes over them, as over every frame of the connection's own.</summary>
+    public int PingsAnswered { get; private set; }
+
     /// <summary>The size of the dynamic table that decodes the server's blocks: the server's
     /// encoder's table, as its blocks so far describe it (RFC 7541 4.1).</summary>
     public uint DecoderSize => decoder.Size;
@@ -482,6 +485,11 @@ internal sealed class H2Connection : IDisposable
                 SendFrame(Ping, Ack, 0, frame.Payload);
             }
         }
+        else if (frame.Type == Ping)
+        {
+            PingsAnswered++;
+        }
+
         if (frame.Type is Headers or Continuation or PushPromise)
         {
             if (frame.Type == PushPromise)

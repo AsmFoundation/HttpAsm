@@ -553,6 +553,7 @@ jobs:
           if [ "$status" -ne 0 ]; then
             echo "::error::the runs against the Coverage build failed with $status"
             grep -n -E '\[FAIL\]' -A 450 coverage.md | head -2500 || true    # (two handlers' runs of one scenario, one below the other, are some 400 lines, and the second one's are what tells)
+            grep -n -E 'hung\.sh: |Long Running Test' coverage.md | head -1500 || true    # (a process that did not end: which tests it was at, and where its threads stood)
             tail -120 coverage.md
           fi
           exit "$status"

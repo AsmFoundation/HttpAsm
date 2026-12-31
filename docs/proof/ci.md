@@ -32,6 +32,8 @@ A step that fails fails the run, and `main` moves only once a run passes.
   falls back to epoll fails the run.
 - `HTTPASM_REQUIRE_XDP=1`: AF_XDP's tests run as root through `sudo`, on a kernel with AF_XDP; a skip fails
   the run.
+- **Nothing waits for good.** A process of the suite that is not over after twenty minutes, three times what the longest one takes, fails the run. The log
+  names the test that it was at, and says where each of its threads stood.
 - A missing interop peer fails the run.
 - h2spec's 146 cases are required, not merely run.
 - The coverage gate judges the marks of all six parts or fails.
