@@ -754,10 +754,10 @@ public sealed class Http2FrameTests
         using var server = NewServer(idleMs: Timeout);
         for (int attempt = 1; ; attempt++)
         {
+            var pace = new ReadingPace();                           // (from here on: it may be held up before its request too)
             using var c = new H2Connection(server.Port, 65536, (4, 0x7FFFFFFF));
             c.SendU32(WindowUpdate, 0, 0x7FFFFFFF - 65535);         // the connection's window too
             c.SendRequest(1, path: "/big");
-            var pace = new ReadingPace();
             var body = new MemoryStream();
             string? cut = null;
             for (bool ended = false; !ended && cut is null;)
@@ -779,7 +779,7 @@ public sealed class Http2FrameTests
                 }
             }
 
-            long slowest = pace.Slowest(200_000);
+            long slowest = cut is null ? pace.Slowest(200_000) : Math.Max(pace.Slowest(200_000), pace.Latest(200_000));
             if (cut is not null && slowest >= Timeout && attempt < 8)
             {
                 continue;                   // (this machine held the reader up, not the server the answer)

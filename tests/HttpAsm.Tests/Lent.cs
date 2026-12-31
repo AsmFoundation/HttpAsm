@@ -722,6 +722,9 @@ internal sealed class LoanWire : IDisposable
         }
     }
 
+    /// <summary>Its own port, by which the server's socket for it is found (<see cref="OwnSocket.Find"/>).</summary>
+    public int LocalPort => ((IPEndPoint)socket.LocalEndPoint!).Port;
+
     /// <summary>Over TLS: how many records of application data the server has sent, as far as they were read, those of its handshake and its tickets among them. In the clear 0.</summary>
     public int Records => records?.Count ?? 0;
 

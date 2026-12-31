@@ -58,7 +58,8 @@
 #   claims    tests/native/claims.c (M5's client, C5): posts that go for idle connections, and the workers that tell of them, one of them made to stand before each of its instructions
 #             in turn while others go on: no connection that was not needed, and the counts are what idles
 #   untold    tests/native/untold.c (M5's client, C5): timeouts over a kernel that refuses TCP_INFO, or answers it as gVisor's does, without
-#             a word on what moved: whoever is silent is given up one window behind the last thing that moved here, and none waits for ever
+#             a word on what moved: whoever is silent is given up one window behind the last thing that moved here, and none waits for ever;
+#             or says that nothing is on its way, as a client that has just taken all leaves it: one that reads on is not cut for that
 #   serve     tests/interop/serve.c (M2 step 6): httpasm-serve, the server as a program for
 #             tlsfuzzer, interop with curl and browsers, and the benchmarks (built here so the
 #             C ABI it uses is compiled with every build of these programs)

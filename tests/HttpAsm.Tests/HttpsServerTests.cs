@@ -518,12 +518,12 @@ public sealed class HttpsServerTests
         using var server = new TestServer(x => x.Respond(200, big), idleMs: Timeout, tls: config);
         for (int attempt = 1; ; attempt++)
         {
+            var pace = new ReadingPace();   // (from here on: a client that says nothing for a window is idle, and may be held up before its request too)
             using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true, ReceiveBufferSize = 65_536, ReceiveTimeout = 10_000 };
             socket.Connect(IPAddress.Loopback, server.Port);
             using var ssl = new SslStream(new NetworkStream(socket), false, (_, _, _, _) => true);
             ssl.AuthenticateAsClient(new SslClientAuthenticationOptions { TargetHost = "localhost", ApplicationProtocols = [SslApplicationProtocol.Http11] });
             ssl.Write("GET / HTTP/1.1\r\nHost: t\r\n\r\n"u8);
-            var pace = new ReadingPace();
             var got = new MemoryStream();
             byte[] piece = new byte[65_536];
             string cut = "nothing";
@@ -548,11 +548,16 @@ public sealed class HttpsServerTests
             byte[] all = got.ToArray();
             int head = all.AsSpan().IndexOf("\r\n\r\n"u8) + 4;
             long slowest = pace.Slowest(200_000);
-            if (all.Length - head < big.Length && slowest >= Timeout && attempt < 8)
+            if (all.Length - head < big.Length)
             {
-                continue;                   // (this machine held the reader up, not the server the answer)
+                slowest = Math.Max(slowest, pace.Latest(200_000));
+                if (slowest >= Timeout && attempt < 8)
+                {
+                    continue;               // (this machine held the reader up, not the server the answer)
+                }
             }
 
+            Assert.True(head > 4, $"no answer, cut by {cut}, to a client that was held up for {slowest} ms at the most");
             Assert.True(big.AsSpan().SequenceEqual(all.AsSpan(head)), $"{all.Length - head} of {big.Length} octets came, cut by {cut}, to a reader that needed {slowest} ms at the most for 200 KB");
             Assert.True(pace.ElapsedMs > 9 * Timeout, $"{pace.ElapsedMs} ms: the read was not slow");
             return;

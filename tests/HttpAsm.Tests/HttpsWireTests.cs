@@ -1053,6 +1053,61 @@ public sealed class HttpsWireTests
     }
 
     /// <summary>
+    /// Behind a handshake a new window begins, as one does behind a request's head: a client that needed most of the first for its handshake has a whole one for what it asks next. So has one whose first request came
+    /// early, in 0-RTT data, and was answered long before its Finished.
+    /// </summary>
+    /// <param name="early">Whether a request comes before the handshake's end.</param>
+    /// <remarks>
+    /// Until 2026-12-31 the next request had what the handshake left of the one window. A process of .NET's needs some 400 ms for its first handshake on a busy machine, for it compiles its TLS then: LoanTests' slow reader, whose
+    /// windows are that long, was closed as idle 10 ms behind it. A machine that is late for a step here shows nothing, and it is tried again.
+    /// </remarks>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BeginsAWindowBehindTheHandshake(bool early)
+    {
+        Platform.RequireLinuxX64();
+        const int window = 1_000, step = window * 3 / 5;
+        (TlsTickets world, HttpsConfig config) = EarlyConfig(Http11);
+        using (world)
+        using (config)
+        {
+            using var server = new TestServer(Early, idleMs: window, tls: config);
+            for (int attempt = 1; ; attempt++)
+            {
+                byte[] session = FirstSession(server.Port, world, Http11);
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                using var wire = new HttpsWire(server.Port, Http11, world, early ? session : null, early) { AutoFlush = false };
+                wire.Flush();
+                int answers = early ? 1 : 0;
+                if (early)
+                {
+                    Assert.Equal(Get(7).Length, wire.Write(Get(7)));
+                }
+
+                bool isAnswered = wire.Pump(w => w.ConnectedFlags is not null && HttpsPlain.Responses(w.Plain).Count >= answers);
+                Pause.AtLeast((int)Math.Max(1, step - clock.ElapsedMilliseconds));
+                long shakes = clock.ElapsedMilliseconds;
+                wire.AutoFlush = true;
+                wire.Flush();                                               // our Finished, held back until now
+                Pause.AtLeast(step);
+                _ = wire.Write(Get(8));
+                long asked = clock.ElapsedMilliseconds;
+                isAnswered = wire.Pump(w => HttpsPlain.Responses(w.Plain).Count > answers) && isAnswered;
+                if (!isAnswered && (shakes >= window || asked - shakes >= window) && attempt < 8)
+                {
+                    continue;
+                }
+
+                Assert.True(isAnswered, $"the handshake ended {shakes} ms behind the connect, and the request {asked - shakes} ms later had no answer: ended {wire.Ended}, alert {wire.Alert}");
+                Assert.Equal(HttpsServerTests.Pattern(8), HttpsPlain.Responses(wire.Plain)[answers].Body);
+                Assert.Equal("0", HttpsPlain.Responses(wire.Plain)[answers].Field("X-Early"));
+                return;
+            }
+        }
+    }
+
+    /// <summary>
     /// A handshake kept busy with records that do not move it (M2 step 6d, from tlsfuzzer's
     /// change_cipher_spec scripts): after its ClientHello the client sends a change_cipher_spec
     /// record every 100 ms - each dropped, as RFC 9846 5 asks of one between the first ClientHello

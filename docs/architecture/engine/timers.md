@@ -20,7 +20,8 @@ A server's `idle_timeout_ms` (60 seconds by default) is a window for each TCP co
 - **A deferred exchange holds its connection open:** the program decides.
 - **A TLS handshake counts as a request head.**
 
-New windows start at a request head (HTTP/1.1's body, an HTTP/2 request) and at an answer queued.
+New windows start at a request head (HTTP/1.1's body, an HTTP/2 request), at an answer queued, and behind a TLS
+handshake: a client that needed most of one for its handshake has a whole one for its first request.
 
 ## What moved
 
@@ -36,6 +37,10 @@ needs two to three seconds for so much, and with a window of one second it would
 reason an answer is in progress until the client's kernel has all of it. A connection that is closed before that,
 because the server has nothing more to do for it, answers the client's next octets with a reset, and what had not left
 yet is lost.
+
+Nor is an answer over because nothing is on its way. A client that takes the last of what the server's socket held
+leaves it empty until the server sends again, and a window may end in that very moment. What waits here for the
+socket is in progress still, and what the client took in the window decides.
 
 Where the kernel does not say what was acknowledged, as in a gVisor sandbox, the first count decides alone.
 

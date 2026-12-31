@@ -319,7 +319,7 @@ tls_choose:
 ;   connection (ha_h2_renegotiation: RFC 9113 9.2.1's connection error, C_CLOSE_AFTER). The
 ;   handshake's records go to the engine, its
 ;   flights to its output (ha_tls_flush sends them); CONNECTED, or early data first, chooses the
-;   protocol (tls_choose). Plaintext that came in 0-RTT data moves tlsc.early_end to the input's
+;   protocol (tls_choose), and CONNECTED begins a new window. Plaintext that came in 0-RTT data moves tlsc.early_end to the input's
 ;   end. A record whose plaintext would pass the input's room is taken whole all the same: its
 ;   rest waits in tlsc.pt (in tin, which is not compacted while it does). The input is borrowed for the first plaintext
 ;   there is (a handshake's records bring none); without memory for it the connection ends, since
@@ -427,9 +427,14 @@ ha_tls_read:
     jmp     .plaintext
 .connected:
     test    dword [r12 + tlsc.flags], TC_OPEN
-    jnz     .record                         ; chosen at the early data already
+    jnz     .shaken                         ; chosen at the early data already
     call    tls_choose
     mov     dword [rsp + R_MOVED], 1
+.shaken:
+    ; A handshake is as a request's head, and behind it a new window begins too: for what the client asks next. (Until 2026-12-31 that had what the handshake
+    ; left of the one window, and a client that had needed most of it was closed as idle right behind its Finished.)
+    mov     rdi, rbx
+    call    ha_lru_touch
     jmp     .record
 .closed:
     or      dword [r12 + tlsc.flags], TC_PEER_CLOSED

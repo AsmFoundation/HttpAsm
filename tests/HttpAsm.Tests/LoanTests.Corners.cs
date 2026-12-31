@@ -83,6 +83,96 @@ public sealed partial class LoanTests
     }
 
     /// <summary>
+    /// A client that has just taken all that the server's kernel held is in the middle of its answer, though nothing of it is on its way in that moment: a window that ends there is judged by what the client took in it. The only
+    /// worker is held across the end of a window in which its kernel took nothing of 32 MiB, and the client takes meanwhile what there is of them. The rest goes on as soon as the worker does, and comes whole.
+    /// </summary>
+    /// <param name="over">HTTP/1.1, in the clear or over TLS.</param>
+    /// <returns>The test.</returns>
+    /// <remarks>
+    /// The worker is held between two of its turns, in the done() of another answer. So one turn finds the socket writable and the window over: under io_uring a send is queued by then, which goes with the next submission, behind the
+    /// judging. (Until 2026-12-31 that passed for idleness, and the connection closed. <c>tests/native/untold</c> has the moment on both backends, by a kernel of its own.) It is the second window: the first begins with the request, so its
+    /// end is known, and in the second the client lets nothing through before the worker is held. A machine that is too late for either shows nothing, and it is tried again.
+    /// </remarks>
+    [Theory]
+    [InlineData(LentOver.Http1)]
+    [InlineData(LentOver.Http1Tls)]
+    [Requirement("RFC9112-9.5-4")]
+    public async Task KeepsAClientThatTookAllThereWasAsItsWindowEnded(LentOver over)
+    {
+        Platform.RequireLinuxX64();
+        const int timeout = 500, length = 32 << 20;
+        byte[] big = Lent.Octets(length, 1), came = new byte[length];
+        for (int attempt = 1; ; attempt++)
+        {
+            using ManualResetEventSlim held = new(), go = new();
+            using var holds = new Lent(100_000, 2, () =>                    // (long enough to be lent by a handler too: a copied one is over within the handler's call)
+            {
+                held.Set();
+                go.Wait();
+            });
+            int had = 0;
+            long heldAt, taken;
+            var reading = new ReadingPace();
+            using (var server = new LoanServer(over, LentBy.Handler, x => Assert.Equal(0, x.Target == "/0" ? x.Respond(200, big) : holds.Answer(x.Pointer)), idleMs: timeout))
+            {
+                var clock = Stopwatch.StartNew();
+                using var client = new LoanWire(server.Port, over == LentOver.Http1Tls, 1 << 16);
+                clock.Restart();                                            // (its handshake is over: the first window begins with the request)
+                client.Send("GET /0 HTTP/1.1\r\nHost: t\r\n\r\n");
+                Pause.AtLeast(timeout * 6 / 5);
+                using LoanClient other = server.Connect();
+                Task<LoanAnswer> another = OwnThread.Run(() => other.Get("/1").GetAwaiter().GetResult());
+                try
+                {
+                    Assert.True(held.Wait(20_000, TestContext.Current.CancellationToken), "nothing held the worker");
+                    heldAt = clock.ElapsedMilliseconds;
+                    int own = OwnSocket.Find(client.LocalPort, server.Port);
+                    Assert.Equal(200, client.ReadHead().Status);
+                    while (had < length && (had == 0 || OwnSocket.Waits(own, client.LocalPort) is > 0))
+                    {
+                        int n = client.ReadSome(came.AsSpan(had));
+                        Assert.True(n > 0, $"the connection ended after {had} octets while its worker was held");
+                        had += n;
+                    }
+
+                    taken = had;
+                    Pause.AtLeast((int)Math.Max(1, (timeout * 11 / 5) - clock.ElapsedMilliseconds));
+                }
+                finally
+                {
+                    go.Set();                                               // (whatever failed: the server's end waits for its worker)
+                }
+
+                reading = new ReadingPace();
+                try
+                {
+                    for (int n; had < length && (n = client.ReadSome(came.AsSpan(had))) > 0; had += n)
+                    {
+                        reading.Came(had - taken + n);
+                    }
+                }
+                catch (IOException)
+                {
+                    // (a reset, or over TLS an end without a close_notify: what came until then is judged)
+                }
+
+                bool isLate = heldAt >= timeout * 9 / 5 || Math.Max(reading.Slowest(200_000), reading.Latest(200_000)) >= timeout;
+                if (had < length && isLate && attempt < 8)
+                {
+                    continue;
+                }
+
+                holds.AssertCame((await another).Body, "the one whose end held the worker");
+            }
+
+            Assert.InRange(taken, 200_000, length - 1);                     // (else nothing was tried)
+            Assert.True(had == length, $"{had} of {length} octets came, {taken} of them while the worker was held, from {heldAt} ms on");
+            Assert.True(big.AsSpan().SequenceEqual(came));
+            return;
+        }
+    }
+
+    /// <summary>
     /// Over HTTP/3 an answer may find all the writes that its stream may have out: its 100 (Continue) is not acknowledged. Then its head waits, and its lent content behind it (where two may be out, the content alone), and an
     /// acknowledgment brings the rest, whole. A client that wants it no more instead gives the content back.
     /// </summary>

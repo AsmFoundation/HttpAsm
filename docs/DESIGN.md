@@ -15170,6 +15170,22 @@ Lesson: a test that has to be widened a second time is telling something. `Serve
 
 And one more: a mutant that survives is a question about the code, not about the tests alone. Of these seventeen, two were faults of the code.
 
+*Nothing on its way, and megabytes to send* (2026-12-31). `LoanTests`' slow reader was cut in one run of twenty on io_uring, beside busy loops. It took 16 KiB every 10 ms, never paused for more than 15, and lost its connection after 1,229 ms, as its third window of 400 ms ended. The rule above asked whether more was on its way before it looked at what the client had taken, and took
+"nothing" for idleness. But nothing is on its way either where the client has just emptied our kernel's buffer and the next octets have not gone. Under epoll they go in the very turn that hears of the room. Under io_uring the send is queued then and goes with the next submission, behind the judging of the windows. So a client that begins to read faster right as its window ends meets that
+moment; the test's did so at three times its timeout, to the millisecond. What waits for the socket (`C_WANT_WRITE`, `C_SEND_QUEUED`) is in progress now, and what the client took decides, as it does while octets are on their way.
+
+Shown without a busy machine in two ways. `untold` has a third kernel, which tells the truth but that nothing is on its way: over it the library of before cuts all of its slow readers, on epoll too. And `LoanTests.KeepsAClientThatTookAllThereWasAsItsWindowEnded` holds the server's only worker across a window's end while the client empties the buffer, over the kernel as it is. Its
+first form held the worker in a handler and could not fail: whatever comes while a handler runs is handled in the same turn, by the clock that the turn began with, so the window was judged a turn later, behind the send. The hold has to lie between two turns, which is where the done() of a lent answer runs. Only the old library beside it told the two forms apart.
+
+*A handshake that used its window up* (2026-12-31). The same slow reader over the mended library: 14 of 60 runs failed over TLS beside 18 busy loops, each with a connection that ended before an octet of its answer. The first guess was the test's own order, two handshakes before the first request. It was wrong: the client had been silent for 6 to 23 ms. What it had needed was 398 to 545 ms
+for its own handshake, in every run that failed, and at most 376 in every run that did not, for .NET compiles its TLS for the first connection of a process. A handshake counts as a request's head against the idle timeout, and behind a head a new window begins. Behind a handshake none did, so that client had what was left of the first, and was closed as idle. `ha_tls_read` begins
+one now where the engine says CONNECTED, as the program's word on a client's certificate did already. `HttpsWireTests.BeginsAWindowBehindTheHandshake` holds a client's Finished back for three fifths of a window and lets it ask three fifths behind that, with a request in 0-RTT data before it and without.
+
+What is left: a transfer's end begins no window. Whoever took an answer that was longer than a window is idle from its end on, and closed as the window ends in which that was, so sooner than one that took a short answer. When the client had the last of it only its kernel knows, and asking ours for each answer costs a system call. It is to be settled with the timeouts that Kestrel has for each
+of these (`KeepAliveTimeout`, `RequestHeadersTimeout`, `HandshakeTimeout`).
+
+Lesson: ask the client how long it paused before a busy machine is blamed. Fifteen milliseconds said at once whose fault the first was, and six to 23 the second. (`SendsAnswersLongerThanTheIdleTimeout` had failed once over HTTPS on the same lab, without an octet of its answer. It was put down to the machine at first. It is what the second fault looks like.)
+
 *The suite went inside gVisor whole* (2026-12-27, before any of this was on `main`; a07b5ede5). `untold` stands in for that kernel, and what it answers had come from a few tests run there by hand. Then all of them were: release-20261226.0, without a privilege, over its loopback. Three faults of the library showed that no test on Linux
 could have met:
 

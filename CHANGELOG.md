@@ -10,6 +10,15 @@ is recorded in docs/DESIGN.md, its decision log first.
 
 ## [Unreleased]
 
+### Fixed: a client that reads on is no longer cut for having taken all that was on its way (2026-12-31)
+
+As a connection's idle window ends, the server asks its kernel what the client has taken. "Nothing is on its way" counted as idleness, and it is so for a moment in the middle of a long answer too, whenever a client has just emptied the server's socket. The connection was closed then, if the server's own kernel had taken nothing in that window either, as is usual with a client that reads
+slowly. On io_uring a test with windows of 400 ms met it in one run of twenty on a busy machine; on epoll, the default, the moment is far shorter. It is so in 0.1.0-prerelease1. What waits for the socket is in progress now, and what the client took in the window decides ([What moved](docs/architecture/engine/timers.md#what-moved)).
+
+### Fixed: behind a TLS handshake a new idle window begins (2026-12-31)
+
+A handshake and the request behind it shared one window of `idle_timeout_ms`. A client that needed most of it to shake hands was closed as idle right behind its handshake, before it could ask for anything. With the default of 60 seconds hardly anybody will have met that; with 400 ms a .NET client did, whose first handshake takes about that long on a busy machine. It is so in 0.1.0-prerelease1 ([Idle timeouts are windows](docs/architecture/engine/timers.md#idle-timeouts-are-windows)).
+
 ### Added: HTTPS for ASP.NET Core applications (2026-12-31)
 
 An application asks for it as it does on Kestrel, and finds the same: `UseHttps` with a certificate, a file or a store's, `ConfigureHttpsDefaults`, an `https` URL, the certificates, endpoints and names (`Sni`) of its configuration, a `ServerCertificateSelector`, .NET's development certificate. TLS 1.3 and 1.2 are HttpAsm's own, and the workers make the handshakes. The tests ask both servers for it in 82 ways and have .NET's own client

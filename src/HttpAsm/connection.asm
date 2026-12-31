@@ -265,6 +265,11 @@ lru_unlink:
 ;     acknowledged since it was last asked (ha_conn_way), once a window, and that much counts as well.
 ;     The last question lies a window back at the least, so whoever kept the pace passes; one that
 ;     moved before its last window alone passes once, and is cut at the next one's end;
+;   - nothing on its way is idleness only where nothing waits here either. A client that takes the last of
+;     what our kernel had right before the question leaves it empty until this side sends again, and under
+;     io_uring a SEND that is queued already goes with the next submission, behind this. (Until 2026-12-31 it
+;     was cut, in the middle of its answer: LoanTests' slow reader, one run in twenty beside busy loops.)
+;     What it has taken since the last question decides then, as it does while octets are on their way;
 ;   - an HTTP/2 connection that is kept has every stream judged on its own (ha_h2_sweep
 ;     answers 408 or resets the stuck ones), so other streams' traffic cannot hide one.
 ;   The verdict is reached before the streams are judged: the sweep may queue a 408, and an
@@ -323,7 +328,10 @@ ha_conn_expire:
     test    r13d, r13d
     jnz     .keep
     test    edx, edx
-    jz      .close                          ; nothing is on its way: idle, or a body that came too slowly
+    jnz     .taken
+    test    dword [rbx + conn.flags], C_WANT_WRITE | C_SEND_QUEUED
+    jz      .close                          ; nothing is on its way, nor waits for the socket: idle, or a body that came too slowly
+.taken:
     imul    rcx, rcx, 1000
     cmp     rcx, r12
     jb      .close

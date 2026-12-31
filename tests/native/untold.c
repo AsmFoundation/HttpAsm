@@ -9,7 +9,11 @@
  *
  * How a kernel is made to say nothing: a seccomp filter on this program's threads hands getsockopt(IPPROTO_TCP, TCP_INFO) to a thread of this program's (SECCOMP_RET_USER_NOTIF, as cancel.c uses it), which answers in the kernel's place,
  *   refused     ENOPROTOOPT, or
- *   as gVisor   0, with the fields that gVisor's pkg/sentry/socket/netstack fills in, at values it gave over its loopback.
+ *   as gVisor   0, with the fields that gVisor's pkg/sentry/socket/netstack fills in, at values it gave over its loopback, or
+ *   emptied     what the kernel itself says, but that nothing is on its way: so it is for a moment whenever a client has taken the last of what the server's kernel held, however much the server has still to send.
+ *
+ * That moment is short where the server sends as soon as there is room. Under io_uring it is not: a send that is queued goes with the next submission, and a window that ended is judged before that. A server that takes the moment for idleness cuts a client in the
+ * middle of an answer that it reads (until 2026-12-31 it did: one run in twenty of a test of the .NET suite, beside busy loops).
  *
  * Neither kernel answers SIOCOUTQ either, how much of what a socket was given is on its way still: gVisor's knows it of no TCP socket (ENOPROTOOPT). Whoever takes that for "nothing" closes
  * a connection on a content whose answer came first, at once, and what the server says of what it reads meets a reset, which costs it the rest: until 2026-12-27 it was so.
@@ -24,6 +28,10 @@
  *   7. and though the client's worker stops right behind the answer, where that server needs two seconds for the million;
  *   8. but one of six octets left at once, and keeps nobody: its connection closes when its time is over, and waits for no server;
  *   9. a PING that nobody answers ends its connection when its time is over, though a request goes the same way every 120 ms: our socket takes each of them, and the server none.
+ * And over the third:
+ *  10. a client that reads an answer of 16 MiB at 400 KB a second for three windows, and then as fast as it comes, has it whole, over HTTP/1.1 and HTTP/2, copied or lent. The server's kernel makes room for a third of what it holds at once, a megabyte or so,
+ *      so there are windows in which it takes nothing: what the client took decides alone, and it took enough in each;
+ *  11. and still a connection that idles is closed in time, and a client that reads nothing is cut in time (3 and 4).
  *   None of the ends by time comes a window later: nobody is given time for what nobody said. A machine that stands still makes such an end late and never early, so each run is made up to four times, and once in time is enough. And the question has to
  *   have been asked in every run, or nothing was tried.
  *
@@ -72,7 +80,11 @@ enum {
     PIECE_US = 8000,            /* and how often: two seconds for all of it */
     PING_DELAY = 100,           /* ms of silence behind which a PING goes, whose answer has a window to come */
     KEPT = 50,                  /* ms: how long a connection is kept behind a content whose answer came first */
+    LUMP_PIECE = 16384,         /* what a client takes at a time for whom the server's kernel seldom makes room, */
+    LUMP_US = 40000,            /* and how often: its own kernel says that there is room again every 127,000 octets, which is within a window */
     TCP_INFO_NR = 11,           /* TCP_INFO (linux/tcp.h, which does not go with netinet/tcp.h) */
+    UNACKED = 24,               /* where its answer has tcpi_unacked, */
+    NOTSENT = 144,              /* and tcpi_notsent_bytes: the two that say whether anything is on its way */
     SIOCOUTQ_NR = 0x5411,       /* SIOCOUTQ (linux/sockios.h) */
 };
 
@@ -100,10 +112,11 @@ static long now_ms(void)
 
 /* ---- The kernel that says nothing. */
 
-static int as_gvisor;                           /* it answers as gVisor does; else it refuses the question */
+static enum { REFUSES, AS_GVISOR, EMPTIED } kernel;     /* how it answers (this file's header) */
 static _Atomic int notify_fd = -1;              /* the filter's listener, once installed */
 static _Atomic int asked;                       /* so many questions were put to it, */
 static _Atomic int asked_way;                   /* and so many for what is on its way (SIOCOUTQ) */
+static _Atomic int hidden;                      /* so often it said that nothing was, where something was */
 
 /* gvisor_says: struct tcp_info as gVisor fills it in (netstack.go, its case linux.TCP_INFO), at what it said of a connection over its loopback on 2026-12-27.
  *   info    where the caller wants it.
@@ -122,6 +135,24 @@ static void gvisor_says(void *info, socklen_t *length)
     if (*length > sizeof said)
         *length = sizeof said;
     memcpy(info, said, *length);
+}
+
+/* emptied_says: the kernel's own answer, but that nothing is on its way. (Whoever answers may ask: the filter is not on its thread, and the socket is the process's.)
+ *   question  what is asked, TCP_INFO or SIOCOUTQ, into the asker's own memory. Returns 0, or -errno. */
+static int emptied_says(const struct seccomp_notif *question)
+{
+    int s = (int)question->data.args[0];
+    if (question->data.nr == SYS_ioctl)
+        return ioctl(s, SIOCOUTQ_NR, (void *)(uintptr_t)question->data.args[2]) == 0 ? 0 : -errno;
+    unsigned char *info = (void *)(uintptr_t)question->data.args[3];
+    if (getsockopt(s, IPPROTO_TCP, TCP_INFO_NR, info, (socklen_t *)(uintptr_t)question->data.args[4]) != 0)
+        return -errno;
+    static const unsigned char none[4];
+    if (memcmp(info + UNACKED, none, 4) != 0 || memcmp(info + NOTSENT, none, 4) != 0)
+        atomic_fetch_add(&hidden, 1);
+    memcpy(info + UNACKED, none, 4);
+    memcpy(info + NOTSENT, none, 4);
+    return 0;
 }
 
 /* supervise: the thread that answers in the kernel's place. The caller's memory is this process's own.
@@ -148,15 +179,15 @@ static void *supervise(void *unused)
         memset(out, 0, sizeof out);
         answer->id = question->id;
         if (question->data.nr == SYS_ioctl) {
-            answer->error = -ENOPROTOOPT;
+            answer->error = kernel == EMPTIED ? emptied_says(question) : -ENOPROTOOPT;
             atomic_fetch_add(&asked_way, 1);
             ioctl(fd, SECCOMP_IOCTL_NOTIF_SEND, answer);
             continue;
         }
-        if (as_gvisor)
+        if (kernel == AS_GVISOR)
             gvisor_says((void *)(uintptr_t)question->data.args[3], (socklen_t *)(uintptr_t)question->data.args[4]);
         else
-            answer->error = -ENOPROTOOPT;
+            answer->error = kernel == EMPTIED ? emptied_says(question) : -ENOPROTOOPT;
         atomic_fetch_add(&asked, 1);
         ioctl(fd, SECCOMP_IOCTL_NOTIF_SEND, answer);
     }
@@ -195,10 +226,10 @@ static void say_nothing(void)
     uint32_t segment = 0;
     int s = socket(AF_INET, SOCK_STREAM, 0), result = getsockopt(s, IPPROTO_TCP, TCP_INFO_NR, info, &length), error = errno;
     memcpy(&segment, info + 16, 4);
-    if (as_gvisor ? result != 0 || length != sizeof info || segment != 65455 : result == 0 || error != ENOPROTOOPT)
+    if (kernel == REFUSES ? result == 0 || error != ENOPROTOOPT : result != 0 || length != sizeof info || (kernel == AS_GVISOR && segment != 65455))
         fail("the question is not answered as it should be: %d (%s), %u octets, a segment of %u", result, strerror(error), length, segment);
     int way = 0;
-    if (ioctl(s, SIOCOUTQ_NR, &way) == 0 || errno != ENOPROTOOPT)
+    if (kernel != EMPTIED && (ioctl(s, SIOCOUTQ_NR, &way) == 0 || errno != ENOPROTOOPT))
         fail("the kernel says what is on its way: %d (%s)", way, strerror(errno));
     close(s);
     atomic_store(&asked, 0);
@@ -212,11 +243,15 @@ static uint8_t *content;                        /* LONG octets: an answer's, and
 static httpasm_exchange *_Atomic unanswered[TRIES * 2]; /* what the server will never answer, */
 static _Atomic int unanswered_count;            /* so many of them (they are let go at the end, so that the server can stop) */
 
-/* handler: the server's: /long has LONG octets, /never nothing, ever, anything else a word. */
+/* handler: the server's: /long has LONG octets, and so has /lent, from where they lie; /never nothing, ever, anything else a word. */
 static void handler(void *context, httpasm_exchange *exchange)
 {
     (void)context;
     const httpasm_request *request = httpasm_exchange_request(exchange);
+    if (request->target_length == 5 && memcmp(request->target, "/lent", 5) == 0) {
+        httpasm_exchange_respond_borrowed(exchange, 200, NULL, 0, content, LONG, NULL, NULL);   /* (nobody asks when it is over: the content stays) */
+        return;
+    }
     if (request->target_length == 6 && memcmp(request->target, "/never", 6) == 0) {
         if (httpasm_exchange_defer(exchange) == 0)
             atomic_store(&unanswered[atomic_fetch_add(&unanswered_count, 1)], exchange);
@@ -417,14 +452,20 @@ static void post(struct request *it)
 }
 
 /* connected: a client's connection to the server, with a small receive buffer.
- *   request  what it asks at once. Returns the socket. */
-static int connected(const char *request)
+ *   request  what it asks at once, length octets. Returns the socket. */
+static int connected(const char *request, size_t length)
 {
     struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(httpasm_server_port(server)), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
     int room = 65536, s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (s < 0 || setsockopt(s, SOL_SOCKET, SO_RCVBUF, &room, sizeof room) != 0 || connect(s, (struct sockaddr *)&to, sizeof to) != 0 || send(s, request, strlen(request), MSG_NOSIGNAL) != (ssize_t)strlen(request))
+    if (s < 0 || setsockopt(s, SOL_SOCKET, SO_RCVBUF, &room, sizeof room) != 0 || connect(s, (struct sockaddr *)&to, sizeof to) != 0 || send(s, request, length, MSG_NOSIGNAL) != (ssize_t)length)
         fail("no connection to the server: %s", strerror(errno));
     return s;
+}
+
+/* asked_for: the same for a request that is a string. */
+static int asked_for(const char *request)
+{
+    return connected(request, strlen(request));
 }
 
 /* all_of: what comes over a connection until its server closes it.
@@ -450,7 +491,7 @@ static void *idles(void *unused)
     (void)unused;
     char answer[1024];
     long since = now_ms();                      /* (before the server's answer begins its window: a client held up behind that would call a whole one short) */
-    int s = connected("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+    int s = asked_for("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     if (recv(s, answer, sizeof answer, 0) <= 0)
         fail("the server did not answer");
     if (recv(s, answer, sizeof answer, 0) != 0)
@@ -465,7 +506,7 @@ static void *idles(void *unused)
 static void *stops(void *unused)
 {
     (void)unused;
-    int s = connected("GET /long HTTP/1.1\r\nHost: a\r\n\r\n");
+    int s = asked_for("GET /long HTTP/1.1\r\nHost: a\r\n\r\n");
     usleep(STOPPED * 1000);
     stopped_had = all_of(s, 0);
     close(s);
@@ -477,8 +518,42 @@ static void *stops(void *unused)
 static void *goes_on(void *unused)
 {
     (void)unused;
-    int s = connected("GET /long HTTP/1.1\r\nHost: a\r\n\r\n");
+    int s = asked_for("GET /long HTTP/1.1\r\nHost: a\r\n\r\n");
     went_on_had = all_of(s, PIECE_US);
+    close(s);
+    return NULL;
+}
+
+/* An HTTP/2 client's first octets: the preface, SETTINGS and WINDOW_UPDATE that open every window wide, and HEADERS, END_STREAM and END_HEADERS, stream 1: GET, "http", five octets of a path, "a" (HPACK's static table). */
+#define OVER_HTTP2(path) \
+    "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" "\0\0\6\4\0\0\0\0\0" "\0\4\x7F\xFF\xFF\xFF" "\0\0\4\x8\0\0\0\0\0" "\x7F\xFF\0\0" "\0\0\xC\1\5\0\0\0\1" "\x82\x86\4\5" path "\x41\1" "a"
+
+/* Clients for whom the server's kernel seldom makes room, each with what it had of its answer in the end. */
+static struct lumps {
+    const char *name, *request;
+    size_t length;                              /* the request's */
+    size_t had;
+} lumps[] = {
+    { .name = "a copied answer over HTTP/1.1", .request = "GET /long HTTP/1.1\r\nHost: a\r\n\r\n", .length = sizeof "GET /long HTTP/1.1\r\nHost: a\r\n\r\n" - 1 },
+    { .name = "a lent answer over HTTP/1.1", .request = "GET /lent HTTP/1.1\r\nHost: a\r\n\r\n", .length = sizeof "GET /lent HTTP/1.1\r\nHost: a\r\n\r\n" - 1 },
+    { .name = "a copied answer over HTTP/2", .request = OVER_HTTP2("/long"), .length = sizeof OVER_HTTP2("/long") - 1 },
+    { .name = "a lent answer over HTTP/2", .request = OVER_HTTP2("/lent"), .length = sizeof OVER_HTTP2("/lent") - 1 },
+};
+enum { LUMPS = sizeof lumps / sizeof lumps[0] };
+
+/* in_lumps: (a thread) a client that reads its answer slowly for three windows, and then as fast as it comes.
+ *   client  which. Returns NULL. */
+static void *in_lumps(void *client)
+{
+    static _Thread_local char into[LUMP_PIECE];
+    struct lumps *it = client;
+    int s = connected(it->request, it->length);
+    long since = now_ms();
+    size_t had = 0;
+    for (ssize_t n; had < LONG && (n = recv(s, into, sizeof into, 0)) > 0; had += (size_t)n)
+        if (now_ms() - since < 3 * WINDOW)
+            usleep(LUMP_US);
+    it->had = had;
     close(s);
     return NULL;
 }
@@ -561,11 +636,39 @@ static int try(int last)
     return held && idled <= LATEST && stopped_had < LONG && went_on_had >= LONG;
 }
 
+/* try_emptied: everything over the kernel whose client has just taken all, once.
+ *   last  it has to hold now. Returns 1 when it did. */
+static int try_emptied(int last)
+{
+    pthread_t clients[LUMPS], idler, stopper;
+    for (int i = 0; i < LUMPS; i++)
+        if (pthread_create(&clients[i], NULL, in_lumps, &lumps[i]) != 0)
+            fail("no thread");
+    if (pthread_create(&idler, NULL, idles, NULL) != 0 || pthread_create(&stopper, NULL, stops, NULL) != 0)
+        fail("no thread");
+    for (int i = 0; i < LUMPS; i++)
+        pthread_join(clients[i], NULL);
+    pthread_join(idler, NULL);
+    pthread_join(stopper, NULL);
+
+    int held = idled <= LATEST && stopped_had < LONG;
+    if (idled < SOONEST || (last && idled > LATEST))
+        fail("a connection that idles was closed after %ld ms", idled);
+    if (last && stopped_had >= LONG)
+        fail("a client that read nothing was not cut within %d ms, %d times", STOPPED, TRIES);
+    for (int i = 0; i < LUMPS; i++) {
+        held = held && lumps[i].had >= LONG;
+        if (last && lumps[i].had < LONG)
+            fail("%s: a client that read on had %zu octets of %d, %d times", lumps[i].name, lumps[i].had, LONG, TRIES);
+    }
+    return held;
+}
+
 /* ---- The runs. */
 
-/* body: one run: a kernel that answers in one way, a server on one backend.
+/* started: the server of a run, on one backend.
  *   uring  io_uring (where the kernel refuses it, the workers are on epoll all the same). */
-static void body(int uring)
+static void started(int uring)
 {
     say_nothing();                              /* (before any thread of the library's: they have the filter from this one) */
     content = malloc(LONG);
@@ -577,7 +680,27 @@ static void body(int uring)
     server = httpasm_server_create(&options, &error);
     if (server == NULL || (error = httpasm_server_start(server)) != 0)
         fail("no server: %d", error);
+}
 
+/* body_emptied: one run over the kernel whose client has just taken all.
+ *   uring  as started's. */
+static void body_emptied(int uring)
+{
+    started(uring);
+    int left = TRIES;
+    while (!try_emptied(left == 1))
+        left--;
+    if (atomic_load(&hidden) < LUMPS)
+        fail("something was on its way %d times as the kernel said that nothing was: nothing was tried", atomic_load(&hidden));
+    httpasm_server_stop(server);
+    httpasm_server_destroy(server);
+}
+
+/* body: one run over a kernel that says nothing, in one of the two ways.
+ *   uring  as started's. */
+static void body(int uring)
+{
+    started(uring);
     uint16_t unread, unread_h2;
     pthread_t greeter;
     silent_listener(&unread, 65536);
@@ -634,10 +757,11 @@ static void body(int uring)
         httpasm_upstream_destroy(requests[i].to);
 }
 
-/* main: the four runs, beside one another. Returns 0 when all held. */
+/* main: the six runs, beside one another. Returns 0 when all held. */
 int main(void)
 {
-    static const char *const names[] = { "a kernel that refuses the question, epoll", "a kernel that refuses the question, io_uring", "a kernel that answers as gVisor's, epoll", "a kernel that answers as gVisor's, io_uring" };
+    static const char *const names[] = { "a kernel that refuses the question, epoll", "a kernel that refuses the question, io_uring", "a kernel that answers as gVisor's, epoll", "a kernel that answers as gVisor's, io_uring",
+        "a client that has just taken all, epoll", "a client that has just taken all, io_uring" };
     enum { RUNS = sizeof names / sizeof names[0] };
     pid_t children[RUNS];
     int failed = 0;
@@ -648,8 +772,8 @@ int main(void)
         if (children[i] == 0) {
             alarm(RUN_SECONDS);
             running = names[i];
-            as_gvisor = i >= 2;
-            body(i % 2);
+            kernel = i / 2;
+            (kernel == EMPTIED ? body_emptied : body)(i % 2);
             exit(0);
         }
     }

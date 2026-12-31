@@ -8798,8 +8798,8 @@ typedef struct httpasm_server_options {
      * tickets, key log) run on every worker thread at once: they must be thread-safe
      * (httpasm_tls_random and httpasm_tls_time are). 0-RTT is the configuration's choice
      * (max_early_data); the requests that came in it carry HTTPASM_REQUEST_EARLY_DATA.
-     * A handshake counts as a request head against idle_timeout_ms (slowloris), and a TLS
-     * failure closes the connection after its alert. */
+     * A handshake counts as a request head against idle_timeout_ms (slowloris): behind it a new
+     * window begins. A TLS failure closes the connection after its alert. */
     const httpasm_tls13_server_config *tls;
     /* Ring delivery, instead of a handler (the ASP.NET Core server's SinglethreadDecoupled,
      * measured in its P0: docs/DESIGN.md section 7): a power of two from 16 to 65536. Every

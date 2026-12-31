@@ -967,61 +967,84 @@ public sealed partial class LoanTests
     public void TakesBackWhatAClientDoesNotRead(LentOver over)
     {
         Platform.RequireLinuxX64();
+        for (int attempt = 1; !IsTakenBack(over, mayBeLate: attempt < 8); attempt++)
+        {
+            // (this machine held the reader up for a whole window, in its handshake maybe, and the server cut it rightly: nothing was shown)
+        }
+    }
+
+    /// <summary>One round of <see cref="TakesBackWhatAClientDoesNotRead"/>, with a server and contents of its own.</summary>
+    /// <param name="over">The version.</param>
+    /// <param name="mayBeLate">Whether the end of a connection whose reader was held up for a window is no answer yet. Else it fails the test, whoever held it up. What came is judged in any case.</param>
+    /// <returns>True: all was as it should be. False: the reader was held up, and it is to be tried again.</returns>
+    private static bool IsTakenBack(LentOver over, bool mayBeLate)
+    {
         const uint idle = 400;
         const int length = 24 << 20;
         using Lent stuck = new(length, 1), slow = new(length, 2), windowed = new(100_000, 3);
+        var reading = new ReadingPace();                                    // (from before the connections: a handshake has a window too)
+        byte[] came = new byte[length];
+        uint reset = H2Connection.Cancel;
         using (var server = new LoanServer(over, LentBy.Handler, x => Assert.Equal(0, (x.Target == "/0" ? stuck : x.Target == "/1" ? slow : windowed).Answer(x.Pointer)), idleMs: idle))
         {
-            if (over == LentOver.Http2)
+            try
             {
-                using H2Connection idles = Wide(server.Port), reads = H2Connection.WithSmallSegments(server.Port, 1 << 16, 1_400, (4, 10));
-                idles.SendRequest(1, true, "GET", "/0");
-                reads.SendU32(H2Connection.WindowUpdate, 0, 1 << 30);
-                reads.SendRequest(1, true, "GET", "/1");
-                reads.SendU32(H2Connection.WindowUpdate, 1, 1 << 30);
-                reads.SendRequest(3, true, "GET", "/2");                    // (whose window nobody opens: ten octets of it come)
-                byte[] came = new byte[length];
-                bool asked = false;
-                var pace = Stopwatch.StartNew();
-                for (int had = 0; had < length;)
+                if (over == LentOver.Http2)
                 {
-                    H2Frame frame = reads.ExpectOn(H2Connection.Data, 1);
-                    frame.Payload.CopyTo(came, had);
-                    had += frame.Payload.Length;
-                    Pause.AtLeast(pace.ElapsedMilliseconds < 3 * idle ? 10 : 0);    // (1,600 KB a second at the most, for three timeouts)
-                    if (!asked && had > length / 2)
+                    using H2Connection idles = Wide(server.Port), reads = H2Connection.WithSmallSegments(server.Port, 1 << 16, 1_400, (4, 10));
+                    idles.SendRequest(1, true, "GET", "/0");
+                    reads.SendU32(H2Connection.WindowUpdate, 0, 1 << 30);
+                    reads.SendRequest(1, true, "GET", "/1");
+                    reads.SendU32(H2Connection.WindowUpdate, 1, 1 << 30);
+                    reads.SendRequest(3, true, "GET", "/2");                // (whose window nobody opens: ten octets of it come)
+                    bool asked = false;
+                    var pace = Stopwatch.StartNew();
+                    for (int had = 0; had < length;)
                     {
-                        // The connection goes on behind the end of the one stream: asked in the middle of the other, for one with nothing under way is idle, and ends when this thread gets its turn a timeout too late.
-                        reads.SendFrame(H2Connection.Ping, 0, 0, new byte[8]);
-                        asked = true;
+                        H2Frame frame = reads.ExpectOn(H2Connection.Data, 1);
+                        frame.Payload.CopyTo(came, had);
+                        had += frame.Payload.Length;
+                        reading.Came(had);
+                        Pause.AtLeast(pace.ElapsedMilliseconds < 3 * idle ? 10 : 0);    // (1,600 KB a second at the most, for three timeouts)
+                        if (!asked && had > length / 2)
+                        {
+                            // The connection goes on behind the end of the one stream: asked in the middle of the other, for one with nothing under way is idle, and ends when this thread gets its turn a timeout too late.
+                            reads.SendFrame(H2Connection.Ping, 0, 0, new byte[8]);
+                            asked = true;
+                        }
+                    }
+
+                    if (reads.PingsAnswered == 0)
+                    {
+                        _ = reads.Expect(H2Connection.Ping);                // (its answer stands behind what the socket held already)
+                    }
+
+                    reset = BinaryPrimitives.ReadUInt32BigEndian(reads.ExpectOn(H2Connection.RstStream, 3).Payload);
+                }
+                else
+                {
+                    using LoanWire reads = new(server.Port, over == LentOver.Http1Tls, 1 << 16), idles = new(server.Port, over == LentOver.Http1Tls, 1 << 16);
+                    idles.Send("GET /0 HTTP/1.1\r\nHost: t\r\n\r\n");
+                    reads.Send("GET /1 HTTP/1.1\r\nHost: t\r\n\r\n");
+                    Assert.Equal(200, reads.ReadHead().Status);
+                    var pace = Stopwatch.StartNew();
+                    for (int had = 0; had < length;)
+                    {
+                        int n = Math.Min(16_384, length - had);
+                        reads.ReadExactly(came.AsSpan(had, n));
+                        had += n;
+                        reading.Came(had);
+                        Pause.AtLeast(pace.ElapsedMilliseconds < 3 * idle ? 10 : 0);
                     }
                 }
-
-                if (reads.PingsAnswered == 0)
-                {
-                    _ = reads.Expect(H2Connection.Ping);                    // (its answer stands behind what the socket held already)
-                }
-
-                slow.AssertCame(came, "a slow reader");
-                Assert.Equal(H2Connection.Cancel, BinaryPrimitives.ReadUInt32BigEndian(reads.ExpectOn(H2Connection.RstStream, 3).Payload));
             }
-            else
+            catch (Exception) when (mayBeLate && Math.Max(reading.Slowest(200_000), reading.Latest(200_000)) >= idle)
             {
-                using LoanWire reads = new(server.Port, over == LentOver.Http1Tls, 1 << 16), idles = new(server.Port, over == LentOver.Http1Tls, 1 << 16);
-                idles.Send("GET /0 HTTP/1.1\r\nHost: t\r\n\r\n");
-                reads.Send("GET /1 HTTP/1.1\r\nHost: t\r\n\r\n");
-                Assert.Equal(200, reads.ReadHead().Status);
-                byte[] came = new byte[length];
-                var pace = Stopwatch.StartNew();
-                for (int had = 0; had < length; had += Math.Min(16_384, length - had))
-                {
-                    reads.ReadExactly(came.AsSpan(had, Math.Min(16_384, length - had)));
-                    Pause.AtLeast(pace.ElapsedMilliseconds < 3 * idle ? 10 : 0);
-                }
-
-                slow.AssertCame(came, "a slow reader");
+                return false;
             }
 
+            slow.AssertCame(came, "a slow reader");
+            Assert.Equal(H2Connection.Cancel, reset);
             Assert.True(stuck.IsOver(), "a client that reads nothing holds its content");
             Assert.True(slow.IsOver());
             Assert.True(over != LentOver.Http2 || windowed.IsOver(), "a window that nobody opens holds a content");
@@ -1030,6 +1053,7 @@ public sealed partial class LoanTests
         stuck.AssertOver();
         slow.AssertOver();
         windowed.AssertOver(over == LentOver.Http2 ? 1 : 0);
+        return true;
     }
 
     /// <summary>

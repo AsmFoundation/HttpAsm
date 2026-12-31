@@ -922,20 +922,24 @@ public sealed class ServerTests
         using var server = new TestServer(x => x.Respond(200, big), idleMs: Timeout, minDataRate: 100_000);
         for (int attempt = 1; ; attempt++)
         {
+            var pace = new ReadingPace();   // (from here on: a client that says nothing for a window is idle, and may be held up before its request too)
             using var c = new RawConnection(server.Port, receiveBuffer: 65536);
             c.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
-            var pace = new ReadingPace();
 
             byte[] got = c.ReadSlowly(int.MaxValue, 65536, 100, pace.Came);   // to the close, or the timeout
 
             int head = got.AsSpan().IndexOf("\r\n\r\n"u8) + 4;
-            Assert.True(head > 4, "no answer");
             long slowest = pace.Slowest(200_000);
-            if (got.Length - head < big.Length && slowest >= Timeout && attempt < 8)
+            if (got.Length - head < big.Length)
             {
-                continue;                   // (this machine held the reader up, not the server the answer)
+                slowest = Math.Max(slowest, pace.Latest(200_000));
+                if (slowest >= Timeout && attempt < 8)
+                {
+                    continue;               // (this machine held the reader up, not the server the answer)
+                }
             }
 
+            Assert.True(head > 4, $"no answer to a client that was held up for {slowest} ms at the most");
             Assert.True(big.AsSpan().SequenceEqual(got.AsSpan(head)), $"{got.Length - head} of {big.Length} octets came, to a reader that needed {slowest} ms at the most for 200 KB");
             Assert.True(pace.ElapsedMs > 9 * Timeout, $"{pace.ElapsedMs} ms: the read was not slow");
             return;
@@ -946,18 +950,23 @@ public sealed class ServerTests
     /// A connection is not idle while its last answer is on its way, though the server has nothing
     /// more to do for it: 2 MiB that the server's kernel took at once, read in 64 KiB pieces every
     /// 40 ms, take more than twice the 500 ms timeout, and a request that comes behind the first
-    /// 1.5 MiB of them is answered as any other. Then nothing is in progress, and the timeout closes
-    /// the connection, one window behind that request and not two: the megabyte that the client
+    /// 1.75 MiB of them is answered as any other. Then nothing is in progress, and the timeout closes
+    /// the connection, one window behind that request and not two: the quarter of a mebibyte that the client
     /// took in it is no reason to wait once all of it is there. (Until 2026-12-27 the connection
     /// closed at the first window's end: the kernel would have sent the rest by itself, but the
     /// client's next octets met a closed socket, whose reset took it.)
     /// </summary>
+    /// <remarks>
+    /// That quarter takes half a window. A client that this machine holds up has the last of it in the next window, and that one is the connection's last then: so what the close is held to is
+    /// the window in which the client had everything. (Until 2026-12-31 it was half a mebibyte, which took a whole window, and the close was held to the first one: right at the edge, where a
+    /// busy machine missed it eight times in a row.)
+    /// </remarks>
     [Fact]
     [Requirement("RFC9112-9.5-4")]
     public void KeepsAConnectionWhoseAnswerIsOnItsWay()
     {
         Platform.RequireLinuxX64();
-        const int Timeout = 500, Before = 3 << 19;
+        const int Timeout = 500, Before = 7 << 18;
         byte[] big = RandomBytes(2 << 20);
         using var server = new TestServer(x => x.Respond(200, x.Target == "/big" ? big : "next"u8.ToArray()), idleMs: Timeout);
         for (int attempt = 1; ; attempt++)
@@ -972,20 +981,47 @@ public sealed class ServerTests
             bool taken = TrySend(c, "GET /next HTTP/1.1\r\nHost: t\r\n\r\n");
             var window = Stopwatch.StartNew();
             byte[] rest = c.ReadSlowly(head + big.Length - Before, 65536, 40, octets => pace.Came(Before + octets));
+            long had = window.ElapsedMilliseconds;
             byte[] next = c.ReadSlowly(int.MaxValue, 65536, 0);             // to the close: the timeout's
-            long closed = window.ElapsedMilliseconds, slowest = pace.Slowest(200_000);
-            if ((((!taken || next.Length == 0) && slowest >= Timeout) || closed > Timeout * 8 / 5) && attempt < 8)
+            long closed = window.ElapsedMilliseconds, slowest = pace.Slowest(200_000), last = ((had / Timeout) + 1) * Timeout;
+            if ((((!taken || next.Length == 0) && slowest >= Timeout) || closed > last + (Timeout * 3 / 5)) && attempt < 8)
             {
-                continue;                   // (as above; or the machine was late with the last of it)
+                continue;                   // (as above; or the machine was late with the close)
             }
 
             byte[] body = [.. first.AsSpan(head), .. rest];
             Assert.True(big.AsSpan().SequenceEqual(body), $"{body.Length} of {big.Length} octets came, to a reader that needed {slowest} ms at the most for 200 KB");
             Assert.EndsWith("\r\n\r\nnext", Encoding.Latin1.GetString(next), StringComparison.Ordinal);
             Assert.True(pace.ElapsedMs > 2 * Timeout, $"{pace.ElapsedMs} ms: the answer was not long on its way");
-            Assert.True(closed <= Timeout * 8 / 5, $"closed {closed} ms behind its last request, idle since the client had all of it");
+            Assert.True(closed <= last + (Timeout * 3 / 5), $"closed {closed} ms behind its last request, idle since the client had all of it, {had} ms behind that request");
             return;
         }
+    }
+
+    /// <summary>
+    /// Whoever took a long answer and asks for nothing more is idle as anybody else, and gets no more time for it: the
+    /// connection closes as the window ends that began with the answer, however much of it the client took in that
+    /// window. What it took counts only while there is more for it.
+    /// </summary>
+    [Fact]
+    public void ClosesAConnectionThatIsIdleBehindALongAnswer()
+    {
+        Platform.RequireLinuxX64();
+        const int Timeout = 800;
+        byte[] big = HttpsServerTests.Pattern(4 << 20);
+        using var server = new TestServer(x => x.Respond(200, big), idleMs: Timeout);
+        long ended = long.MaxValue;
+        for (int attempt = 0; attempt < 8 && ended >= 2 * Timeout; attempt++)      // (a client that this machine held up for a window took the rest in the next one)
+        {
+            using var c = new RawConnection(server.Port);
+            var clock = Stopwatch.StartNew();
+            c.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+            byte[] got = c.ReadSlowly(int.MaxValue, 1 << 20, 0);                    // to the close
+            ended = clock.ElapsedMilliseconds;
+            Assert.True(got.AsSpan().EndsWith(big), $"{got.Length} octets came");
+        }
+
+        Assert.InRange(ended, Timeout * 9 / 10, (2 * Timeout) - 1);
     }
 
     /// <summary>
