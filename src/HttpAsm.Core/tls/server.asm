@@ -721,6 +721,33 @@ ha_tls_server_message:
     call    .quic_hello
     test    eax, eax
     jnz     .answer
+    ; ---- the server name (RFC 6066 3; 4f), before all that hangs on the configuration: a first
+    ; hello's kept (httpasm_tls13_server_name) and given to the SNI callback, which may switch the
+    ; configuration - the versions of TLS that are spoken with it (until 2026-12-31 the version was
+    ; settled first, and the flags of the configuration switched to, HTTPASM_TLS_TLS12_ONLY and
+    ; _TLS13_ONLY, counted for nothing). A second hello's is held to the first's (.second)
+    cmp     dword [rbx + httpasm_tls13_connection.state], TS_WAIT_CH2
+    je      .named
+    call    .server_name_read               ; -> rsi = the host_name, edx = its octets (0: none)
+    test    eax, eax
+    jnz     .answer
+    mov     [rbx + httpasm_tls13_connection.server_name], dl
+    lea     rdi, [rbx + httpasm_tls13_connection.server_name + 1]
+    mov     ecx, edx
+    rep     movsb
+    lea     rdi, [rbx + httpasm_tls13_connection.name_hash]  ; (what tickets bind: tls/names.asm)
+    lea     rsi, [rbx + httpasm_tls13_connection.server_name + 1]
+    movzx   edx, byte [rbx + httpasm_tls13_connection.server_name]
+    call    ha_tls_name_hash
+    ; the client random, kept for the key log (RFC 9850: each line names its connection by it)
+    mov     rsi, [rbp + SV_HELLO + httpasm_tls13_hello.random]
+    lea     rdi, [rbx + httpasm_tls13_connection.client_random]
+    mov     ecx, 32
+    rep     movsb
+    call    .sni
+    test    eax, eax
+    jnz     .answer
+.named:
     ; ---- the version (M3 step 9): TLS 1.3 whenever the hello offers it (supported_versions
     ; naming 0x0304: RFC 9325 3.1.1's preference, 4.2.2's legacy_version 0x0303 with it); TLS 1.2
     ; when it offers that and not 1.3 - supported_versions naming 0x0303, or none and a
@@ -760,10 +787,13 @@ ha_tls_server_message:
     ; TLS 1.2: refused by a configuration of TLS 1.3 alone, and inside ECH (RFC 9849 7.1: the
     ; inner hello is TLS 1.3's: an accepted one offering 1.2 alone is no hello a client sends),
     ; and on QUIC (M4 step 3, RFC 9001 4.2-3#2: "An endpoint MUST terminate the connection if a
-    ; version of TLS older than 1.3 is negotiated")
+    ; version of TLS older than 1.3 is negotiated"), which the connection itself says: the
+    ; configuration that a name switched to may be one of TCP's
     mov     rax, [rbx + httpasm_tls13_connection.config]
-    test    dword [rax + httpasm_tls13_server_config.flags], HTTPASM_TLS_TLS13_ONLY | HTTPASM_TLS_QUIC
+    test    dword [rax + httpasm_tls13_server_config.flags], HTTPASM_TLS_TLS13_ONLY
     jnz     .protocol_version
+    cmp     qword [rbx + httpasm_tls13_connection.quic], 0
+    jne     .protocol_version
     test    dword [rbx + httpasm_tls13_connection.flags], TF_ECH_ACCEPTED
     jnz     .illegal
     or      byte [rbx + httpasm_tls13_connection.tls12], T2_ON
@@ -790,30 +820,8 @@ ha_tls_server_message:
     cmova   eax, ecx
 .limited:
     mov     [rbx + httpasm_tls13_connection.peer_limit], ax
-    ; ---- the server name (RFC 6066 3; 4f): a first hello's kept (httpasm_tls13_server_name) and
-    ; given to the SNI callback, which may switch the configuration; a second's held to the
-    ; first's (.second)
-    call    .server_name_read               ; -> rsi = the host_name, edx = its octets (0: none)
-    test    eax, eax
-    jnz     .answer
     cmp     dword [rbx + httpasm_tls13_connection.state], TS_WAIT_CH2
     je      .second
-    mov     [rbx + httpasm_tls13_connection.server_name], dl
-    lea     rdi, [rbx + httpasm_tls13_connection.server_name + 1]
-    mov     ecx, edx
-    rep     movsb
-    lea     rdi, [rbx + httpasm_tls13_connection.name_hash]  ; (what tickets bind: tls/names.asm)
-    lea     rsi, [rbx + httpasm_tls13_connection.server_name + 1]
-    movzx   edx, byte [rbx + httpasm_tls13_connection.server_name]
-    call    ha_tls_name_hash
-    ; the client random, kept for the key log (RFC 9850: each line names its connection by it)
-    mov     rsi, [rbp + SV_HELLO + httpasm_tls13_hello.random]
-    lea     rdi, [rbx + httpasm_tls13_connection.client_random]
-    mov     ecx, 32
-    rep     movsb
-    call    .sni
-    test    eax, eax
-    jnz     .answer
     ; (M3 step 9) a TLS 1.2 hello: its negotiation and our flight are tls/server12.asm's, over the
     ; hello as read here (the server name kept and the SNI callback's configuration chosen above)
     test    byte [rbx + httpasm_tls13_connection.tls12], T2_ON
@@ -878,8 +886,10 @@ ha_tls_server_message:
 
 .second:
     ; ---- the second ClientHello (4.2.2): what the retry asked for changed, and nothing else:
-    ; the same server_name (4f: the configuration was chosen by the first's; rsi, edx from
-    ; .server_name_read), the same legacy_session_id
+    ; the same server_name (4f: the configuration was chosen by the first's), the same
+    ; legacy_session_id. (A name that .server_name_read refuses needs no look at its answer: the
+    ; first's was taken, so it is another one, by its length or by its NUL)
+    call    .server_name_read               ; -> rsi = the host_name, edx = its octets (0: none)
     movzx   ecx, byte [rbx + httpasm_tls13_connection.server_name]
     cmp     edx, ecx
     jne     .illegal

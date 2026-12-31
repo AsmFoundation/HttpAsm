@@ -687,7 +687,8 @@ int httpasm_tls13_binder(int hash, const uint8_t *psk, size_t psk_length, int ex
  * memory (its max_message no larger, its output_min no larger than the started configuration's
  * spans left; with client authentication the started configuration's memory must have the
  * peer-chain span, which a configuration with an SNI callback always has) - which then serves
- * the whole handshake: its key and certificate, lists, protocols, tickets. Or return an alert to
+ * the whole handshake: its key and certificate, lists, protocols, tickets, and the versions of TLS
+ * that its flags name (HTTPASM_TLS_TLS12_ONLY, _TLS13_ONLY). Or return an alert to
  * end the handshake with: HTTPASM_TLS_ALERT_UNRECOGNIZED_NAME for a name this server does not
  * serve (RFC 6066 3's first way; going on with a default configuration is its second), or
  * HTTPASM_TLS_ALERT_MISSING_EXTENSION when no name came and one is required (RFC 9846 9.2). Any

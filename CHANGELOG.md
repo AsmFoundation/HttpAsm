@@ -10,15 +10,34 @@ is recorded in docs/DESIGN.md, its decision log first.
 
 ## [Unreleased]
 
+### Added: HTTPS for ASP.NET Core applications (2026-12-31)
+
+An application asks for it as it does on Kestrel, and finds the same: `UseHttps` with a certificate, a file or a store's, `ConfigureHttpsDefaults`, an `https` URL, the certificates, endpoints and names (`Sni`) of its configuration, a `ServerCertificateSelector`, .NET's development certificate. TLS 1.3 and 1.2 are HttpAsm's own, and the workers make the handshakes. The tests ask both servers for it in 82 ways and have .NET's own client
+compare them ([HTTPS](docs/guide/aspnetcore.md#https), with what differs).
+
+Not there yet, and refused by name as the server starts: clients' certificates, `HandshakeTimeout`, callbacks that answer each handshake, connection middleware on either side of HTTPS.
+
+### Added: `HTTPASM_SERVER_HTTP1_ONLY` and `HTTPASM_SERVER_HTTP2_ONLY`, for a server that speaks one version in the clear (2026-12-31)
+
+Without TLS a server speaks HTTP/1.1 and HTTP/2 on its port, as each client begins. With one of the flags it speaks that version alone, and tells the other's clients so in Kestrel's words before it closes: a GOAWAY frame with `HTTP_1_1_REQUIRED`, or a 400 in HTTP/1.1 ([One version alone](docs/guide/server.md#one-version-alone)). ASP.NET Core applications get it by an endpoint's `Protocols`.
+
+### Fixed: the versions of TLS that a name's configuration speaks (2026-12-31)
+
+A server's SNI callback may lead a client to another configuration, and that one's `HTTPASM_TLS_TLS12_ONLY` or `HTTPASM_TLS_TLS13_ONLY` counted for nothing: the version was settled before the callback was asked. A name that was to be served over TLS 1.3 alone was served over 1.2 as well. It is so in 0.1.0-prerelease1.
+
+### Changed: a server whose protocols leave HTTP/1.1 out serves none over TLS (2026-12-31)
+
+A client that offers no protocol (ALPN) speaks HTTP/1.1. Where a configuration's `alpn` names others and not `http/1.1`, its connection closes now behind the handshake; it was served. Put `http/1.1` into the list to go on serving such clients. A configuration without a list serves HTTP/1.1, as before.
+
 ### Security: an ASP.NET Core application that asks for HTTPS is no longer served in the clear (2026-12-31)
 
 The ASP.NET Core server read none of Kestrel's settings, and said nothing of it. An application whose HTTPS endpoint stood in `appsettings.json` or in `ConfigureKestrel` was served without TLS, at `http://localhost:5000` or where its URLs said, and a limit that it had set had no effect. It is so in 0.1.0-prerelease1.
 
-What the server cannot do yet it refuses now as it starts, HTTPS first of all: every endpoint and every setting by its name, all of them at once, with what helps ([Kestrel's settings](docs/guide/aspnetcore.md#where-it-listens-and-kestrels-settings)).
+It is served over HTTPS now (above). What the server cannot do yet it refuses as it starts: every endpoint and every setting by its name, all of them at once, with what helps ([Kestrel's settings](docs/guide/aspnetcore.md#where-it-listens-and-kestrels-settings)).
 
 ### Changed: the ASP.NET Core server listens where Kestrel would, and its options are Kestrel's (2026-12-31)
 
-It had one IPv4 endpoint. Now an application says where it listens as it does for Kestrel - `ConfigureKestrel`, the `Kestrel` section of the configuration, URLs, nothing at all - and is there: over IPv4 and IPv6, at as many endpoints as it names, and at others when the configuration changes. Kestrel's own code decides it, and more than fifty
+It had one IPv4 endpoint. Now an application says where it listens as it does for Kestrel - `ConfigureKestrel`, the `Kestrel` section of the configuration, URLs, nothing at all - and is there: over IPv4 and IPv6, at as many endpoints as it names, and at others when the configuration changes; and in the versions of HTTP that an endpoint names, one alone too. Kestrel's own code decides it, and more than fifty
 tests hold the outcome against Kestrel's.
 
 `HttpAsmServerOptions` inherits `KestrelServerOptions`, and `IOptions<KestrelServerOptions>` gives the same object. A start costs 60 ms more than before for it on the lab's Xeon E5-2690 v2, and as much as Kestrel's.

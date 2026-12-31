@@ -1,5 +1,6 @@
 using HttpAsm.AspNetCore.Kestrel.Internal;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.AspNetCore.Server.Kestrel.Https;
 
 namespace HttpAsm.AspNetCore.Kestrel;
 
@@ -94,6 +95,20 @@ public class HttpAsmServerOptions : KestrelServerOptions
     {
         ArgumentNullException.ThrowIfNull(configureOptions);
         Watch.Defaults = configureOptions;
+    }
+
+    /// <summary>
+    /// Kestrel's ConfigureHttpsDefaults: a callback over the HTTPS settings of each endpoint that is made from here on, before the endpoint's own (<c>UseHttps(https => ...)</c>, the configuration's certificate). The last
+    /// one counts, in the place of any before it.
+    /// </summary>
+    /// <remarks>Its own here for the reason that <see cref="ConfigureEndpointDefaults"/> has. Called on this object as a <see cref="KestrelServerOptions"/> Kestrel's runs instead, and the server finds out before the next
+    /// endpoint uses HTTPS, within the same callback of the app's too. Footgun: on Kestrel as here, settings that an app makes itself and hands to <c>UseHttps(HttpsConnectionAdapterOptions)</c> see no defaults.</remarks>
+    /// <param name="configureOptions">Changes the settings, its certificate say.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="configureOptions"/> is null.</exception>
+    public new void ConfigureHttpsDefaults(Action<HttpsConnectionAdapterOptions> configureOptions)
+    {
+        ArgumentNullException.ThrowIfNull(configureOptions);
+        Watch.Https.Defaults = configureOptions;
     }
 }
 

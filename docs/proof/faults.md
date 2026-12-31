@@ -11,7 +11,7 @@ One run of the scenario is a whole life, through the public API as any caller dr
 
 - **The cleartext server:** created and started on 127.0.0.1 and ::1; an HTTP/1.1 request; a deferred one
   answered from another thread; requests that a client pipelined, taken together from a ring and answered in any order, with short answers and long ones; answers of 256 KiB sent from the program's own
-  memory, over HTTP/1.1, HTTP/2 and HTTP/3; a chunked 40 KB upload with a trailer, echoed; over QUIC, hq-interop
+  memory, over HTTP/1.1, HTTP/2 and HTTP/3; a request in HTTP/1.1 to a server that speaks HTTP/2 alone, whose client is told so; a chunked 40 KB upload with a trailer, echoed; over QUIC, hq-interop
   requests over IPv4 and IPv6 and the same over HTTP/3 (a GET whose QPACK instruction comes cut, a POST
   with a body and trailers deferred and answered with 256 KiB), HTTP/3 pushes; HTTP/2 requests whose
   heads span CONTINUATION frames, uploads with trailers, a 256 KiB answer past its stream's window,
@@ -156,7 +156,7 @@ allocations failed behind each other; the sweeps here fail one.
 - **Give every step a row of its own.** The worker threads' allocations are named by step, in tables with
   room for a fixed number of steps; past the last, steps share its row and their sites are named alike.
   The scenario had grown to 29 steps against room for 24 - found on 2026-12-12, when the upstream client's
-  steps listed their sites under "the trust stores' loads". The tables hold 80 now, for the scenario's 74.
+  steps listed their sites under "the trust stores' loads". The tables hold 80 now, for the scenario's 76.
 - **End a step where nothing allocates after it.** A step ends when its request is answered, and the upstream client gives a
   large input back after it told the answer: the small block that replaces it was named by whichever thread was quicker, and
   a sweep whose counting runs and child disagreed never failed it. On 2026-12-23 the coverage gate showed the branch

@@ -83,6 +83,8 @@
  * And last (2026-12-28) a server that delivers into a ring, whose clients send several requests without waiting for the
  * answers (pipeline_steps): the buffer in which the worker hands them over together, the answers that wait for their turn in it, one for which
  * there is no room and which ends the connection while the others are out, and a client that leaves then.
+ * And (2026-12-31) a server that speaks HTTP/2 alone and a client of HTTP/1.1, who is told so (one_version_steps) or, without
+ * memory for the words, is closed.
  * And answers whose 256 KiB the servers send from this program's memory (2026-12-30: lend, httpasm_exchange_respond_borrowed), from a handler
  * and from another thread: in a pipeline over HTTP/1.1, over HTTP/2 past their windows, over HTTP/3, the first two over TLS as well, and from the ring, out of their order and
  * to a client that leaves. Whatever fails, each body that a server took is this program's again when that server is gone, told once (SCENARIO_LENT).
@@ -302,7 +304,8 @@ enum { ROLE_OTHERS, ROLE_SCENARIO, ROLES };
  * the race's two make it 56, and 55 since /vast and the request after it are one step (2026-12-23); (C4d) 57 with one
  * connection more beside a full one, over HTTP/2 and over HTTP/3; (C4e) 58 with sessions resumed; (C5) 64 with the five
  * through proxies and the one with a pinned connection, and 80 since; 65 with the cookie store; (2026-12-28) 68 with
- * the server that has a ring; (2026-12-30) 74 with the five whose answers are lent and the ring's server for two of them. */
+ * the server that has a ring; (2026-12-30) 74 with the five whose answers are lent and the ring's server for two of them;
+ * (2026-12-31) 76 with the server of one version. */
 #define STEPS 80
 
 /* step: the scenario's step, moved on by its own thread alone (step_enter) and only once the
@@ -4863,11 +4866,44 @@ static int pipeline_steps(int answered, int lent)
     return 0;
 }
 
+/* one_version_steps: (2026-12-31) a server that speaks HTTP/2 alone in the clear (HTTPASM_SERVER_HTTP2_ONLY), and a client of HTTP/1.1, who is told
+ * so in that version. The words go straight into the connection's output (connection.asm's .last_words), its first; where there is no
+ * memory for one, the client is closed without them. A server of its own, for what the scenario's other servers speak is both versions. answered: as
+ * pipeline_steps has it. Returns 0, or 20 when the server could not be created or started, or the client heard something else than all of the words. */
+static int one_version_steps(int answered)
+{
+    static const char get[] = "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+    static const char told[] = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 56\r\n\r\n"
+                               "An HTTP/1.x request was sent to an HTTP/2 only endpoint.";
+    httpasm_server_options o;
+    memset(&o, 0, sizeof o);
+    o.handler = handler;
+    o.workers = 1;
+    o.flags = scenario_flags | HTTPASM_SERVER_HTTP2_ONLY;
+    o.address4 = htonl(INADDR_LOOPBACK);
+    step_enter("a server of HTTP/2 alone: its create and start");
+    int error = 0;
+    httpasm_server *s = httpasm_server_create(&o, &error);
+    if (s == NULL)
+        return 20;
+    if (httpasm_server_start(s) != 0) {
+        httpasm_server_destroy(s);
+        return 20;
+    }
+    step_enter("a server of HTTP/2 alone: an HTTP/1.1 request, whose client is told so");
+    ssize_t heard = answered ? exchange_raw(httpasm_server_port(s), get, sizeof get - 1) : (ssize_t)sizeof told - 1;
+    httpasm_server_stop(s);
+    httpasm_server_destroy(s);
+    return heard == (ssize_t)sizeof told - 1 ? 0 : 20;
+}
+
 /* scenario: both halves, cleartext then HTTPS (HTTPS first when scenario_https_first is set),
- * then the trust stores' step (first when scenario_trust_first is set), (C5) the cookie store's and (2026-12-28) the ring's, from step 0. Returns 0
+ * then the trust stores' step (first when scenario_trust_first is set), (C5) the cookie store's, (2026-12-28) the ring's and (2026-12-31) the one
+ * version's, from step 0. Returns 0
  * when all went whole, else the first failure code (1-4, 12 and 13 the cleartext steps' - 12 the
  * fetches', 13 the online verification's -, 5-8 and 17 the HTTPS steps', 9-11 the trust and CRL
- * stores', 18 the cookie store's, 19 a server's with a ring), as cleartext_steps, https_steps, trust_steps, cookie_steps and pipeline_steps report them - but
+ * stores', 18 the cookie store's, 19 a server's with a ring, 20 one's of one version), as cleartext_steps, https_steps, trust_steps, cookie_steps,
+ * pipeline_steps and one_version_steps report them - but
  * SCENARIO_PARTIAL from the last goes before what came before it, and (M5's client, C4e) SCENARIO_LEAK before all of them
  * when a block the library asked for is left (blocks_left prints which), and (C5) SCENARIO_KEPT and (2026-12-30) SCENARIO_LENT behind that one. */
 static int scenario(void)
@@ -4885,6 +4921,7 @@ static int scenario(void)
     int cookies = cookie_steps();
     int answered = first == 0 && second == 0;
     int pipelines = pipeline_steps(answered, 0), lent_too = pipeline_steps(answered && pipelines == 0, 1);
+    int versions = one_version_steps(answered && pipelines == 0 && lent_too == 0);
     if (blocks_left() != 0)
         return SCENARIO_LEAK;
     if (atomic_load(&seal_kept) != 0)
@@ -4895,7 +4932,7 @@ static int scenario(void)
     }
     if (cookies == SCENARIO_PARTIAL)
         return SCENARIO_PARTIAL;
-    return first != 0 ? first : second != 0 ? second : trusted != 0 ? trusted : cookies != 0 ? cookies : pipelines != 0 ? pipelines : lent_too;
+    return first != 0 ? first : second != 0 ? second : trusted != 0 ? trusted : cookies != 0 ? cookies : pipelines != 0 ? pipelines : lent_too != 0 ? lent_too : versions;
 }
 
 /* ---- 2. System calls: a seccomp filter failing one, with an errno. */
@@ -4923,7 +4960,7 @@ static int fail_syscall(int nr, int err)
  * 1-4: the cleartext step whose API reported the failure, 5-8: the HTTPS step's, 9-10: the trust
  * stores' load and load_system, 11: the CRL store's load, 12: a fetch, 13: an online
  * verification, 14: (M4 step 6b) a QUIC request, 15: (M4 step 9d) the HTTP/3 client's step, 16: (M5's merge of phase G)
- * the upstream client's step, 17: (M5's C1) the upstream client's TLS member's step, 18: (C5) the cookie store, 19: the server with a ring, 100: the filter could not be
+ * the upstream client's step, 17: (M5's C1) the upstream client's TLS member's step, 18: (C5) the cookie store, 19: the server with a ring, 20: the one of one version, 100: the filter could not be
  * installed) - the evidence that the injected failures reach
  * the library
  * rather than passing unnoticed. SCENARIO_PARTIAL (99) is never counted: judge fails it. */
@@ -6984,10 +7021,10 @@ int main(int argc, char **argv)
            "%ld at its send; HTTPS: %ld at create, %ld at start, %ld at the client's TLS connect, %ld at its send; trust "
            "stores: %ld at load, %ld at load_system; CRL stores: %ld at load; fetches: %ld; online verifications: %ld; QUIC "
            "requests: %ld; (M4 step 9d) the HTTP/3 client: %ld; (M5's merge of phase G) the upstream client: %ld; the cookie "
-           "store: %ld; the server with a ring: %ld; %ld without a filter; the most CPU a child used: %.2f s (the limit is %.1f s)\n",
+           "store: %ld; the server with a ring: %ld; the server of one version: %ld; %ld without a filter; the most CPU a child used: %.2f s (the limit is %.1f s)\n",
            outcomes[0], outcomes[1], outcomes[2], outcomes[3], outcomes[4], outcomes[5], outcomes[6], outcomes[7], outcomes[8],
            outcomes[9], outcomes[10], outcomes[11], outcomes[12], outcomes[13], outcomes[14], outcomes[15], outcomes[16],
-           outcomes[18], outcomes[19], outcomes[100], child_cpu_most, CHILD_CPU_LIMIT);
+           outcomes[18], outcomes[19], outcomes[20], outcomes[100], child_cpu_most, CHILD_CPU_LIMIT);
 
     int exhausted = exhaustion_all();
     return failures + syscall_failures + sweep_failures + datapath_failures + exhausted == 0 ? 0 : 1;

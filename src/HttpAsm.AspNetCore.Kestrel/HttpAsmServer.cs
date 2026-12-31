@@ -24,8 +24,8 @@ namespace HttpAsm.AspNetCore.Kestrel;
 /// (the owner's "refuse everywhere", 2026-12-05).</para>
 /// <para>Where to listen Kestrel says, by its own rules: there is one of its servers behind this, which reads the options, the configuration and the URLs as ever, and gets its listeners here (<see
 /// cref="HttpAsmTransport"/>). It never sees a connection.</para>
-/// <para>What there is so far: endpoints without HTTPS, over IPv4 and IPv6; request bodies read whole before the app
-/// runs (up to Kestrel's <c>Limits.MaxRequestBodySize</c>), whole answers. HTTPS comes next, then
+/// <para>What there is so far: endpoints with HTTPS and without, over IPv4 and IPv6, in HTTP/1.1 and HTTP/2; request bodies read whole before the app
+/// runs (up to Kestrel's <c>Limits.MaxRequestBodySize</c>), whole answers. HTTP/3 comes next, then
 /// streaming, then upgrades (docs/DESIGN.md, section 7).</para>
 /// </remarks>
 public sealed class HttpAsmServer : IServer
@@ -63,8 +63,8 @@ public sealed class HttpAsmServer : IServer
     /// <summary>How many buffers of larger answers are out, lent to the library (<see cref="Dispatcher.LentBuffers"/>). For tests.</summary>
     internal int LentBuffers => _transport.LentBuffers;
 
-    /// <summary>How many servers of the library's there are, each with workers of its own: one for each endpoint, "localhost" with its two addresses too. For tests.</summary>
-    internal int Servers => _transport.Servers;
+    /// <summary>The library's servers, each with workers of its own: one for each endpoint, "localhost" with its two addresses too. For tests.</summary>
+    internal NativeServer[] Servers => _transport.Servers;
 
     /// <summary>
     /// Starts serving the app: checks the platform and the library, and that nothing is asked for that it cannot do, and has the workers listen wherever Kestrel would.

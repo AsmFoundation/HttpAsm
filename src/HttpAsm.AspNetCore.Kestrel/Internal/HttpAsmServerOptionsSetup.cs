@@ -25,7 +25,7 @@ internal sealed class HttpAsmServerOptionsSetup(
     /// <exception cref="Exception">Whatever a callback throws, as on Kestrel: a certificate that cannot be read, say.</exception>
     public void Configure(HttpAsmServerOptions options)
     {
-        options.ApplicationServices = services;             // (Kestrel's own setup does it too; the watch needs it from the first callback on)
+        options.ApplicationServices = options.Watch.Https.Services(services);       // (Kestrel's own setup puts the app's there too; the watch needs them from the first callback on)
         string name = Options.DefaultName;
         foreach (IConfigureOptions<KestrelServerOptions> setup in setups)
         {

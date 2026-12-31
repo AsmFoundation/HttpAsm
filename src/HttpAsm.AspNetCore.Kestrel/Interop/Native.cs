@@ -186,6 +186,52 @@ internal unsafe struct NativeServerOptions
 }
 
 /// <summary>
+/// A TLS server configuration (httpasm.h's httpasm_tls13_server_config, 552 octets), as far as the server sets it or reads it: what is between is zero, and the library's default. Connections keep a pointer to it, so it
+/// stays where it is, and as it is, until the last of them is gone.
+/// </summary>
+[StructLayout(LayoutKind.Explicit, Size = 552)]
+internal unsafe struct HttpAsmTlsServerConfig
+{
+    /// <summary>In: the private key, loaded (<see cref="Native.PrivateKeyLoad"/>); read by every handshake.</summary>
+    [FieldOffset(0)]
+    public void* Key;
+    /// <summary>In: the random source: httpasm_tls_random.</summary>
+    [FieldOffset(8)]
+    public nint Random;
+    /// <summary>In: HTTPASM_TLS_* flags (<see cref="Native.TlsClientAuthRequest"/> and its siblings).</summary>
+    [FieldOffset(72)]
+    public uint Flags;
+    /// <summary>Out: the octets of the Certificate message, or of the room that it needs where there was too little.</summary>
+    [FieldOffset(88)]
+    public nuint CertificateLength;
+    /// <summary>Out: the room for its own messages that a handshake under this configuration needs.</summary>
+    [FieldOffset(104)]
+    public nuint OutputMin;
+    /// <summary>Out: the memory that a connection gets for its handshake, <see cref="OutputMin"/> among it. The one that a connection starts with has room for whichever it goes on with: it may be raised before the first
+    /// connection, and never behind it.</summary>
+    [FieldOffset(112)]
+    public nuint Memory;
+    /// <summary>In: called with the name that a client asks for, before its handshake is answered; it may put another configuration in this one's place. Null: this one serves every name.</summary>
+    [FieldOffset(120)]
+    public delegate* unmanaged<void*, byte*, nuint, HttpAsmTlsServerConfig**, int> Sni;
+    /// <summary>In: its first argument.</summary>
+    [FieldOffset(128)]
+    public void* SniContext;
+    /// <summary>In: the clock, httpasm_tls_time: tickets need one.</summary>
+    [FieldOffset(152)]
+    public nint Time;
+    /// <summary>In: the keys that seal the tickets by which a client goes on with a session (112 octets: <see cref="Native.TicketKeysAdd"/>); null: no tickets.</summary>
+    [FieldOffset(168)]
+    public void* TicketKeys;
+    /// <summary>In: the protocols that a client may choose among (ALPN), the server's favorite first, each behind an octet with its length.</summary>
+    [FieldOffset(240)]
+    public byte* Alpn;
+    /// <summary>In: their octets in all.</summary>
+    [FieldOffset(248)]
+    public uint AlpnLength;
+}
+
+/// <summary>
 /// libhttpasm.so's C ABI, as far as the server uses it (httpasm.h). Every function here is
 /// documented there; the comments say only what matters to the managed side.
 /// </summary>
@@ -203,7 +249,7 @@ internal static unsafe partial class Native
     internal const uint AbiVersion = 0;
 
     /// <summary>httpasm_struct_size's ids of the structures mirrored above.</summary>
-    internal const uint StructField = 1, StructRequest = 2, StructServerOptions = 7, StructAddress = 87;
+    internal const uint StructField = 1, StructRequest = 2, StructServerOptions = 7, StructPrivateKey = 25, StructTlsServerConfig = 31, StructTicketKeys = 35, StructAddress = 87;
 
     /// <summary>(M4 step 6a) HTTPASM_SERVER_IPV4: listen on <see cref="NativeServerOptions.Address4"/> alone (without
     /// it, an all-zero address with no IPv6 address listens on both families).</summary>
@@ -211,6 +257,19 @@ internal static unsafe partial class Native
 
     /// <summary>(M4 step 6a) HTTPASM_SERVER_IPV6: listen on <see cref="NativeServerOptions.Address6"/>, where IPv4 clients never come as mapped addresses.</summary>
     internal const ushort ServerIpv6 = 0x0004;
+
+    /// <summary>HTTPASM_SERVER_HTTP1_ONLY and HTTPASM_SERVER_HTTP2_ONLY: a server without TLS that speaks one version of HTTP alone, and tells the other's clients so. Never beside <see cref="NativeServerOptions.Tls"/>, whose
+    /// protocols say what is spoken.</summary>
+    internal const ushort ServerHttp1Only = 0x0080, ServerHttp2Only = 0x0100;
+
+    /// <summary>Flags of <see cref="HttpAsmTlsServerConfig.Flags"/>: a client is asked for a certificate, or gets no connection without one.</summary>
+    internal const uint TlsClientAuthRequest = 1, TlsClientAuthRequire = 2;
+
+    /// <summary>Likewise: TLS 1.3 alone, or TLS 1.2 alone; neither: both.</summary>
+    internal const uint TlsOnly13 = 8192, TlsOnly12 = 16384;
+
+    /// <summary>What <see cref="HttpAsmTlsServerConfig.Sni"/> ends a handshake with (TLS' alerts): a name that is not served, and a failure of the server's own.</summary>
+    internal const int AlertUnrecognizedName = 112, AlertInternalError = 80;
 
     /// <summary>HTTPASM_H1_RAW_TARGETS, of <see cref="HttpAsmH1Limits.Flags"/>: a target may hold every visible ASCII character but '#', and a '%' that
     /// begins no escape, whatever the version. Without it the library answers such a request with 400, before any app sees it.</summary>
@@ -396,6 +455,39 @@ internal static unsafe partial class Native
     [SuppressGCTransition]
     internal static partial nint ExchangeTls(nint exchange);
 
+    /// <summary>Prepares a private key for the library's signatures.</summary>
+    /// <param name="key">Where the prepared key goes: <see cref="StructPrivateKey"/>'s octets, a secret from here on.</param>
+    /// <param name="data">The key as PKCS#8 has it.</param>
+    /// <param name="length">Its octets.</param>
+    /// <returns>Its kind, above 0; or below 0: the library does not sign with such a key.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_private_key_load")]
+    internal static partial int PrivateKeyLoad(void* key, byte* data, nuint length);
+
+    /// <summary>Checks a TLS configuration, and puts its Certificate message together.</summary>
+    /// <param name="config">The configuration, what goes in set.</param>
+    /// <param name="chain">The certificates, the server's own first.</param>
+    /// <param name="lengths">Their octets.</param>
+    /// <param name="count">How many.</param>
+    /// <param name="buffer">Where the message goes, for as long as the configuration lives; null to ask how much room it needs.</param>
+    /// <param name="capacity">The room there.</param>
+    /// <returns>0; -3: too little room (<see cref="HttpAsmTlsServerConfig.CertificateLength"/> says how much it takes); -2: a certificate does not parse, or the key is not the first one's; -1: a setting that means nothing.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_server_config_init")]
+    internal static partial int TlsServerConfigInit(HttpAsmTlsServerConfig* config, byte** chain, nuint* lengths, nuint count, byte* buffer, nuint capacity);
+
+    /// <summary>Makes a key the one that new tickets are sealed with; the one before still opens its own. Safe while workers read them, for one caller at a time.</summary>
+    /// <param name="keys">The keys, zero at first.</param>
+    /// <param name="name">16 random octets, never used before.</param>
+    /// <param name="secret">32 likewise.</param>
+    /// <returns>0; -1: the name is the current key's.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_ticket_keys_add")]
+    internal static partial int TicketKeysAdd(void* keys, byte* name, byte* secret);
+
+    /// <summary>A function of the library's as C has it, for a structure that the library calls it by.</summary>
+    /// <param name="name">Its name.</param>
+    /// <returns>Its address.</returns>
+    /// <exception cref="EntryPointNotFoundException">The library has none of that name.</exception>
+    internal static nint FunctionOf(string name) => NativeLibrary.GetExport(NativeLibrary.Load(Library, typeof(Native).Assembly, null), name);
+
     /// <summary>
     /// Checks that the loaded library is the one these bindings were written for, as .NET checks a
     /// native library's architecture: the ABI's version and the size of every mirrored structure.
@@ -411,6 +503,7 @@ internal static unsafe partial class Native
         Check(StructRequest, sizeof(HttpAsmRequest), nameof(HttpAsmRequest));
         Check(StructServerOptions, sizeof(NativeServerOptions), nameof(NativeServerOptions));
         Check(StructAddress, sizeof(HttpAsmAddress), nameof(HttpAsmAddress));
+        Check(StructTlsServerConfig, sizeof(HttpAsmTlsServerConfig), nameof(HttpAsmTlsServerConfig));
 
         // One structure: the library's size against this mirror's.
         static void Check(uint id, int managed, string name)

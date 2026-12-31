@@ -24,7 +24,7 @@
 ; the first octet for the socket until the last one left. So an idle connection has neither.
 ; The protocol is the handshake's: ALPN "h2" makes HTTP/2 (the connection must open with its
 ; preface: RFC 9113 3.4), "http/1.1" or none HTTP/1.1 (RFC 9113 3.3: no HTTP/2 over TLS without
-; ALPN). 0-RTT data, when the configuration takes it, reaches the HTTP layers before the
+; ALPN), where the configuration has it. 0-RTT data, when the configuration takes it, reaches the HTTP layers before the
 ; handshake ends, and the requests whose heads began in it carry HTTPASM_REQUEST_EARLY_DATA
 ; (RFC 8470): tlsc.early_end marks the input's octets that came early, moved down as messages
 ; leave the input (ha_tls_consumed). A closing response sends close_notify before the FIN; the
@@ -35,6 +35,10 @@ default rel
 %include "internal/driver.inc"
 
 extern httpasm_tls13_alpn                ; (the rest of the engine's: httpasm.inc)
+extern ha_tls_alpn_find                  ; names.asm: (rdi, edx = a well-formed ALPN list, rsi = an entry) -> rax its place, or 0
+
+section .rodata
+s_http11:       db 8, "http/1.1"            ; as an ALPN list has it (RFC 7301 6)
 
 section .text
 
@@ -269,6 +273,8 @@ ha_tls_rest:
 ;   sets TC_H2 (the connection stays HA_PROTO_UNKNOWN, so the HTTP layer requires HTTP/2's
 ;   preface: ha_conn_process), anything else or nothing makes it HTTP/1.1 at once (no h2c
 ;   prior knowledge over TLS: RFC 9113 3.3). TC_OPEN set: plaintext may reach the HTTP layers.
+;   A client that offers no protocols speaks HTTP/1.1, and where the configuration has others and not that one it is not served: the
+;   connection closes (C_CLOSE_AFTER) behind what the engine still has to say, with a close_notify.
 ;   In: rbx = conn, r12 = its tlsc. Called from a frame aligned at 16. Clobbers the
 ;   caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -288,6 +294,18 @@ tls_choose:
     jmp     .out
 .h1:
     mov     dword [rbx + conn.proto], HA_PROTO_H1
+    test    rax, rax
+    jnz     .out                            ; chosen, so the configuration has it
+    mov     rax, [r12 + httpasm_tls13_connection.config]    ; (the one that serves the name which the client gave: the SNI callback's choice)
+    mov     edx, [rax + httpasm_tls13_server_config.alpn_length]
+    test    edx, edx
+    jz      .out                            ; it has none: HTTP/1.1 is all that such a server speaks
+    mov     rdi, [rax + httpasm_tls13_server_config.alpn]
+    lea     rsi, [rel s_http11]
+    call    ha_tls_alpn_find
+    test    rax, rax
+    jnz     .out
+    or      dword [rbx + conn.flags], C_CLOSE_AFTER
 .out:
     add     rsp, 24
     ret

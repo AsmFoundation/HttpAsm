@@ -56,8 +56,8 @@ and a v2 version SSE4.2 (see [CPU tiers](../cpu-tiers.md)).
   HTTP/1.0 without keep-alive (RFC 9112 9.3), or is a CONNECT: every CONNECT is answered with an error, and a
   server that rejects one closes the connection (RFC 9931 8), so octets a client sent behind it - a tunnel's,
   before any answer - are never read as the next request.
-- **A 505** says which versions the server speaks - "HTTP/1.1, and HTTP/2 with prior knowledge" - not only
-  that it refused one.
+- **A 505** says which versions the server speaks - "HTTP/1.1, and HTTP/2 with prior knowledge", or HTTP/1.1
+  alone where it was [told so](../../guide/server.md#one-version-alone) - not only that it refused one.
 
 ## The client's side
 

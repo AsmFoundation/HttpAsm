@@ -159,7 +159,8 @@ cpu_count:
 ; httpasm_server *httpasm_server_create(const httpasm_server_options *options, int *error)
 ;   A server with these options, not started. NULL on failure with *error = -errno (EINVAL: not
 ;   exactly one of handler and ring_slots, ring_slots not a power of two from 16 to 65536,
-;   refusal_status neither 0 nor 400-599, a flag that it does not know, in flags or in limits.flags, or a TLS configuration init has not filled - its memory
+;   refusal_status neither 0 nor 400-599, a flag that it does not know, in flags or in limits.flags, HTTPASM_SERVER_HTTP1_ONLY or
+;   _HTTP2_ONLY beside a TLS configuration or both of them, or a TLS configuration init has not filled - its memory
 ;   0; (phase G) a tls_select on a cleartext server; (M4 step 6b) or a QUIC configuration the
 ;   server cannot run - not a server's, no TLS configuration, IDs other than 8 octets, steering
 ;   already set, a Retry asked for (the flag, or a number in quic_retry_above) without a token key, or one
@@ -230,6 +231,16 @@ httpasm_server_create:
     ; caller built against a later header asking for something this server never does.
     test    word [r12 + httpasm_server_options.flags], ~HTTPASM_SERVER_FLAGS & 0xFFFF
     jnz     .fail
+    ; One version alone: one of the two, and in the clear, for over TLS the configuration's protocols say what is spoken, and a flag that
+    ; said something else would count for nothing.
+    movzx   ecx, word [r12 + httpasm_server_options.flags]
+    and     ecx, HTTPASM_SERVER_HTTP1_ONLY | HTTPASM_SERVER_HTTP2_ONLY
+    jz      .versions_checked
+    cmp     ecx, HTTPASM_SERVER_HTTP1_ONLY | HTTPASM_SERVER_HTTP2_ONLY
+    je      .fail
+    cmp     qword [r12 + httpasm_server_options.tls], 0
+    jne     .fail
+.versions_checked:
     ; (2026-12-30) The same of its limits' flags, of which a server reads one: HTTPASM_H1_JOIN_FOLDS is for an answer's trailers, and joined in a
     ; request's it would read what the proxy before it read in another way.
     test    dword [r12 + httpasm_server_options.limits + httpasm_h1_limits.flags], ~HTTPASM_H1_RAW_TARGETS

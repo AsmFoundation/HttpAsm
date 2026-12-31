@@ -34,6 +34,21 @@ s_text_plain:   db "text/plain"                                 ; plain text (RF
 ; A 505 says which versions this server speaks (RFC9110-15.6.6-1), not only that it refused one.
 s_505_body:     db "HTTP Version Not Supported: this server speaks HTTP/1.1, and HTTP/2 with prior knowledge", 10
 s_505_body_len  equ $ - s_505_body
+s_505_h1_body:  db "HTTP Version Not Supported: this server speaks HTTP/1.1", 10    ; (HTTPASM_SERVER_HTTP1_ONLY)
+s_505_h1_body_len equ $ - s_505_h1_body
+; What a client gets that speaks the version which a server without TLS was told to leave (httpasm.h, HTTPASM_SERVER_HTTP1_ONLY), and what one
+; gets that speaks neither: all three are Kestrel's, octet for octet, for whoever searches for the words finds what others found.
+s_only_h1:      db 0, 0, 8, 7, 0, 0, 0, 0, 0                    ; a GOAWAY frame, 8 octets, no flags, the connection's
+                db 0, 0, 0, 0, 0, 0, 0, 13                      ; no stream was processed; HTTP_1_1_REQUIRED (RFC 9113 7)
+s_only_h1_len   equ $ - s_only_h1
+s_neither:      db 0, 0, 8, 7, 0, 0, 0, 0, 0                    ; likewise, with PROTOCOL_ERROR: an invalid preface (RFC 9113 3.4)
+                db 0, 0, 0, 0, 0, 0, 0, 1
+s_neither_len   equ $ - s_neither
+s_only_h2:      db "HTTP/1.1 400 Bad Request", 13, 10, "Connection: close", 13, 10, "Content-Type: text/plain", 13, 10
+                db "Content-Length: 56", 13, 10, 13, 10
+s_only_h2_body: db "An HTTP/1.x request was sent to an HTTP/2 only endpoint."
+s_only_h2_len   equ $ - s_only_h2
+                times -($ - s_only_h2_body != 56) db 0          ; (what Content-Length says)
 
 section .text
 
@@ -1262,7 +1277,7 @@ ha_conn_append:
 ; 500 for a handler that did not answer) with status esi, and closes after it. Its body is a
 ; one-line explanation as text/plain (RFC9110-15.5-1#1, 15.6-1#1: a 4xx or 5xx explains
 ; itself): the status's reason phrase, or for 505 the versions this server speaks
-; (RFC9110-15.6.6-1). A HEAD request's answer drops the body, as the writer does for every
+; (RFC9110-15.6.6-1), HTTP/1.1 alone where it was told so. A HEAD request's answer drops the body, as the writer does for every
 ; HEAD; a status with no registered phrase goes out empty.
 ;   Without memory for it the connection closes all the same, nothing said: left open, its client
 ; would wait for an answer that never comes, and take the next request's answer for this one's
@@ -1293,6 +1308,12 @@ error_response:
 .version:
     lea     r8, [rel s_505_body]
     mov     r9d, s_505_body_len
+    mov     rax, [rdi + conn.worker]
+    mov     rax, [rax + worker.server]
+    test    dword [rax + server.flags], HTTPASM_SERVER_HTTP1_ONLY
+    jz      .typed
+    lea     r8, [rel s_505_h1_body]
+    mov     r9d, s_505_h1_body_len
 .typed:
     lea     rax, [rel s_content_type]
     mov     [rsp + E_FIELD + httpasm_field.name], rax
@@ -1533,8 +1554,10 @@ ha_conn_process:
     test    eax, eax
     js      .out                            ; a prefix of the preface: wait for more
     jz      .is_h1
+    test    dword [r13 + server.flags], HTTPASM_SERVER_HTTP1_ONLY
+    jnz     .only_h1                        ; an HTTP/2 client, whatever stands behind the preface's first line
     cmp     eax, 2
-    je      .not_http                       ; an invalid preface: close, nothing said
+    je      .bad_preface
     mov     rdi, rbx
     call    ha_h2_start
     test    eax, eax
@@ -1548,6 +1571,8 @@ ha_conn_process:
     ; (RFC 9113 3.4: a connection error otherwise; nothing can be said in HTTP/2 yet): close
     cmp     qword [rbx + conn.tls], 0
     jne     .not_http
+    test    dword [r13 + server.flags], HTTPASM_SERVER_HTTP2_ONLY
+    jnz     .only_h2
     mov     dword [rbx + conn.proto], HA_PROTO_H1
 .parse_head:
     mov     rdi, [rbx + conn.rbuf]
@@ -1662,6 +1687,65 @@ ha_conn_process:
 .not_http:
     or      dword [rbx + conn.flags], C_CLOSE_AFTER
     jmp     .out
+
+.bad_preface:
+    ; It begins as the preface does and goes on otherwise. Where HTTP/2 is all that is spoken, its client hears so; elsewhere the connection
+    ; closes, nothing said (RFC 9113 3.4: "A GOAWAY frame MAY be omitted in this case")
+    test    dword [r13 + server.flags], HTTPASM_SERVER_HTTP2_ONLY
+    jz      .not_http
+.neither:
+    lea     r14, [rel s_neither]
+    mov     r15d, s_neither_len
+    jmp     .last_words
+
+    ; A version that the server was told to leave (httpasm.h): its client is told, and the connection closes behind that.
+.only_h2:
+    ; HTTP/2 alone, and this is not its preface. An HTTP/1.x request says so at the end of its first line, which is waited for; what has
+    ; none, or another one, is an invalid preface, and hears that.
+    mov     rsi, [rbx + conn.rbuf]
+    mov     rcx, [rbx + conn.rlen]
+    mov     eax, 8192                       ; (as long as a target may be by itself; HTTP/1.x goes on no longer without an end of line)
+    cmp     rcx, rax
+    cmova   rcx, rax
+    xor     edx, edx
+.only_h2_line:
+    cmp     byte [rsi + rdx], 10
+    je      .only_h2_end
+    inc     rdx
+    cmp     rdx, rcx
+    jb      .only_h2_line
+    cmp     rcx, rax
+    je      .neither
+    jmp     .need_more
+.only_h2_end:
+    cmp     rdx, 11                         ; "X HTTP/1.1" and its CR at the least
+    jb      .neither
+    cmp     byte [rsi + rdx - 1], 13
+    jne     .neither
+    mov     rax, [rsi + rdx - 9]            ; what stands before them: the version
+    btr     rax, 56                         ; (1.1 becomes 1.0)
+    mov     rcx, 'HTTP/1.0'
+    cmp     rax, rcx
+    jne     .neither
+    lea     r14, [rel s_only_h2]
+    mov     r15d, s_only_h2_len
+    jmp     .last_words
+.only_h1:
+    lea     r14, [rel s_only_h1]
+    mov     r15d, s_only_h1_len
+.last_words:
+    mov     rdi, rbx
+    mov     esi, r15d
+    call    output_reserve
+    test    eax, eax
+    jnz     .not_http                       ; no memory: the close is all that it gets
+    mov     rdi, [rbx + conn.wbuf]
+    add     rdi, [rbx + conn.wlen]
+    mov     rsi, r14
+    mov     ecx, r15d
+    rep     movsb
+    add     [rbx + conn.wlen], r15
+    jmp     .not_http
 .answer_refusal:
     mov     rdi, rbx
     mov     esi, eax

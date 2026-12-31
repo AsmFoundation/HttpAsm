@@ -164,6 +164,9 @@ public sealed class AspNetCoreEndpointsTests
         ["no URL at all"] = new((b, _) => b.WebHost.UseUrls("127.0.0.1"), nameof(FormatException)),
         ["a port that is none"] = new((b, _) => b.WebHost.UseUrls("http://127.0.0.1:99999"), nameof(ArgumentOutOfRangeException)),
         ["a configured endpoint without a URL"] = new((b, _) => b.Configuration["Kestrel:Endpoints:Web:Protocols"] = "Http1", nameof(InvalidOperationException)),
+        ["HTTP/3 alone, without HTTPS"] = new((b, p) => In(b, o => o.Listen(IPAddress.Loopback, p, listen => listen.Protocols = HttpProtocols.Http3)), nameof(InvalidOperationException)),
+        ["HTTP/1.1 and HTTP/3 without HTTPS"] = new((b, p) => In(b, o => o.Listen(IPAddress.Loopback, p, listen => listen.Protocols = HttpProtocols.Http1 | HttpProtocols.Http3)), "127.0.0.1+0"),
+        ["HTTP/2 and HTTP/3 without HTTPS"] = new((b, p) => In(b, o => o.Listen(IPAddress.Loopback, p, listen => listen.Protocols = HttpProtocols.Http2 | HttpProtocols.Http3)), nameof(InvalidOperationException)),
         ["a certificate for an endpoint without HTTPS"] = new((b, p) =>
         {
             b.Configuration["Kestrel:Endpoints:Web:Url"] = $"http://127.0.0.1:{p}";
@@ -341,7 +344,7 @@ public sealed class AspNetCoreEndpointsTests
         await using AspNetCoreApp app = await AspNetCoreApp.StartAsync(server, null, Tell);
         Assert.Equal(["http://localhost:5000"], app.Addresses);
         if (app.Services.GetRequiredService<IServer>() is HttpAsmServer ours)
-            Assert.Equal(1, ours.Servers);                              // (one set of workers for both addresses)
+            Assert.Single(ours.Servers);                                // (one set of workers for both addresses)
         Assert.Contains("127.0.0.1 to port 5000", Ask(IPAddress.Loopback, 5000));
         if (AspNetCoreApp.HasIPv6)
             Assert.Contains("::1 to port 5000", Ask(IPAddress.IPv6Loopback, 5000));
@@ -414,7 +417,7 @@ public sealed class AspNetCoreEndpointsTests
 
     /// <summary>A configuration that a test changes under a running app.</summary>
     /// <param name="first">What it says at first.</param>
-    private sealed class Changing(params (string Key, string Value)[] first) : ConfigurationProvider, IConfigurationSource
+    internal sealed class Changing(params (string Key, string Value)[] first) : ConfigurationProvider, IConfigurationSource
     {
         /// <inheritdoc/>
         public override void Load() => Say(first);
@@ -439,7 +442,7 @@ public sealed class AspNetCoreEndpointsTests
     /// <param name="what">What it is, for the message.</param>
     /// <param name="isSo">Asks.</param>
     /// <returns>The wait; the test fails where it never is.</returns>
-    private static async Task Until(string what, Func<bool> isSo)
+    internal static async Task Until(string what, Func<bool> isSo)
     {
         for (int i = 0; i < 500; i++)
         {
@@ -488,7 +491,7 @@ public sealed class AspNetCoreEndpointsTests
         if (app.Services.GetRequiredService<IServer>() is HttpAsmServer ours)
         {
             // (What was closed is freed, and nothing is kept of the endpoints that Kestrel makes again with every change.)
-            await Until("two servers are left", () => ours.Servers == 2);
+            await Until("two servers are left", () => ours.Servers.Length == 2);
             Assert.Empty(app.Services.GetRequiredService<IOptions<HttpAsmServerOptions>>().Value.Watch.Endpoints);
         }
         Assert.Equal(
@@ -556,8 +559,8 @@ public sealed class AspNetCoreEndpointsTests
         int failed = 0;
         foreach (((string, string)[] change, string missing) in new ((string, string)[], string)[]
         {
-            ([url, ("Endpoints:New:Protocols", "Http2")], "Protocols = Http2"),
-            ([url, ("Endpoints:New:Protocols", "Http1")], "Protocols = Http1."),
+            ([url, ("Endpoints:New:Protocols", "None")], "Protocols = None"),
+            ([("Endpoints:New:Url", "http://unix:/tmp/an.app.sock")], "Unix sockets"),
             ([("Endpoints:Watched:Url", $"http://127.0.0.1:{port + 2}")], "connection middleware"),
         })
         {
@@ -565,7 +568,7 @@ public sealed class AspNetCoreEndpointsTests
             Journal.Line[] Failures() => [.. app.Journal.Lines.Where(line => line.Level == LogLevel.Critical)];
             await Until($"{missing} is logged", () => Failures().Length > failed);
             Journal.Line last = Failures()[failed++];
-            Assert.Matches(@"^Unable to bind to 'http://127\.0\.0\.1:\d+' on config reload\.$", last.Text);
+            Assert.Matches(@"^Unable to bind to 'http://(127\.0\.0\.1:\d+|unix:/tmp/an\.app\.sock)' on config reload\.$", last.Text);
             Assert.Contains(missing, Assert.IsType<NotSupportedException>(last.Error).Message);
             Assert.Equal("127.0.0.1+0", Answers(port).Places);
         }
@@ -592,31 +595,31 @@ public sealed class AspNetCoreEndpointsTests
     public async Task DefaultsHoldForEveryEndpoint(string way)
     {
         Platform.RequireLinuxX64();
-        static void OnlyHttp1(ListenOptions listen) => listen.Protocols = HttpProtocols.Http1;
+        static void Nothing(ListenOptions listen) => listen.Protocols = HttpProtocols.None;
         await using WebApplication app = AspNetCoreApp.Build("httpasm", builder =>
         {
             switch (way)
             {
                 case "ConfigureKestrel":
-                    In(builder, options => options.ConfigureEndpointDefaults(OnlyHttp1));
+                    In(builder, options => options.ConfigureEndpointDefaults(Nothing));
                     break;
                 case "Configure<KestrelServerOptions>":
-                    builder.Services.Configure<KestrelServerOptions>(options => options.ConfigureEndpointDefaults(OnlyHttp1));
+                    builder.Services.Configure<KestrelServerOptions>(options => options.ConfigureEndpointDefaults(Nothing));
                     break;
                 case "PostConfigure<KestrelServerOptions>":
-                    builder.Services.PostConfigure<KestrelServerOptions>(options => options.ConfigureEndpointDefaults(OnlyHttp1));
+                    builder.Services.PostConfigure<KestrelServerOptions>(options => options.ConfigureEndpointDefaults(Nothing));
                     break;
                 case "UseHttpAsm":
-                    builder.WebHost.UseHttpAsm(options => options.ConfigureEndpointDefaults(OnlyHttp1));
+                    builder.WebHost.UseHttpAsm(options => options.ConfigureEndpointDefaults(Nothing));
                     break;
                 case "UseHttpAsm, as Kestrel's options":
-                    builder.WebHost.UseHttpAsm(options => ((KestrelServerOptions)options).ConfigureEndpointDefaults(OnlyHttp1));
+                    builder.WebHost.UseHttpAsm(options => ((KestrelServerOptions)options).ConfigureEndpointDefaults(Nothing));
                     break;
                 case "PostConfigure<HttpAsmServerOptions>, as Kestrel's options":
-                    builder.Services.PostConfigure<HttpAsmServerOptions>(options => ((KestrelServerOptions)options).ConfigureEndpointDefaults(OnlyHttp1));
+                    builder.Services.PostConfigure<HttpAsmServerOptions>(options => ((KestrelServerOptions)options).ConfigureEndpointDefaults(Nothing));
                     break;
                 default:
-                    builder.Configuration["Kestrel:EndpointDefaults:Protocols"] = "Http1";
+                    builder.Configuration["Kestrel:EndpointDefaults:Protocols"] = "None";
                     break;
             }
             builder.WebHost.UseHttpAsm(options =>
@@ -631,7 +634,7 @@ public sealed class AspNetCoreEndpointsTests
         // (Those that UseHttpAsm adds are there already when PostConfigure runs.)
         bool isLast = way.StartsWith("PostConfigure<HttpAsmServerOptions>", StringComparison.Ordinal);
         foreach ((string endpoint, bool isHeld) in new[] { ("http://127.0.0.1:1111", !isLast), ("http://localhost:2222", !isLast), ("http://[::]:3333", true) })
-            Assert.Equal((endpoint, isHeld), (endpoint, refused.Contains($"- {endpoint}: Protocols = Http1.")));
+            Assert.Equal((endpoint, isHeld), (endpoint, refused.Contains($"- {endpoint}: Protocols = None.")));
     }
 
     /// <summary>
@@ -659,13 +662,12 @@ public sealed class AspNetCoreEndpointsTests
     [Fact]
     public async Task DefaultsChangeWhatTheyChangeAndNoMore()
     {
-        Platform.RequireLinuxX64();
-        foreach ((Action<ListenOptions> defaults, string configured, string expected) in new (Action<ListenOptions>, string, string)[]
+        foreach ((Action<ListenOptions> defaults, string configured, HttpProtocols expected) in new (Action<ListenOptions>, string, HttpProtocols)[]
         {
-            (listen => listen.Protocols |= HttpProtocols.Http3, "Http2", "Http2, Http3"),
-            (listen => listen.Protocols &= ~HttpProtocols.Http2, "Http1AndHttp2AndHttp3", "Http1, Http3"),
-            (listen => listen.DisableAltSvcHeader = true, "Http2", "Http2"),
-            (_ => { }, "Http1", "Http1"),
+            (listen => listen.Protocols |= HttpProtocols.Http3, "Http2", HttpProtocols.Http2 | HttpProtocols.Http3),
+            (listen => listen.Protocols &= ~HttpProtocols.Http2, "Http1AndHttp2AndHttp3", HttpProtocols.Http1 | HttpProtocols.Http3),
+            (listen => listen.DisableAltSvcHeader = true, "Http2", HttpProtocols.Http2),
+            (_ => { }, "Http1", HttpProtocols.Http1),
         })
         {
             await using WebApplication app = AspNetCoreApp.Build("httpasm", builder =>
@@ -674,7 +676,7 @@ public sealed class AspNetCoreEndpointsTests
                 In(builder, options => options.ConfigureEndpointDefaults(defaults));
                 In(builder, options => options.Listen(IPAddress.Loopback, 1111));
             }, Tell, new Journal());
-            Assert.Contains($"- http://127.0.0.1:1111: Protocols = {expected}.", (await Assert.ThrowsAsync<NotSupportedException>(() => app.StartAsync(Ct))).Message);
+            Assert.Equal(expected, Assert.Single(app.Services.GetRequiredService<IOptions<HttpAsmServerOptions>>().Value.Watch.Endpoints).Protocols);
         }
     }
 
@@ -876,6 +878,68 @@ public sealed class AspNetCoreEndpointsTests
 
         /// <inheritdoc/>
         public void DisposeContext(object context, Exception? exception) { }
+    }
+
+    /// <summary>
+    /// An endpoint without HTTPS that speaks one version of HTTP alone serves that one, in code and in the configuration, and tells the other's clients so in the very octets that Kestrel has for them: 400 with a line of text
+    /// for HTTP/1.x where HTTP/2 is spoken, GOAWAY with HTTP_1_1_REQUIRED for HTTP/2 where it is not, and with PROTOCOL_ERROR for what is neither.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task OneVersionAloneTellsTheOthersClientsAsKestrelDoes()
+    {
+        Platform.RequireLinuxX64();
+        int port = AspNetCoreApp.FreePorts(3);
+        byte[] hello = [.. H2Connection.Preface, 0, 0, 0, H2Connection.Settings, 0, 0, 0, 0, 0];
+        var seen = new Dictionary<string, string>();
+        foreach (string server in new[] { "kestrel", "httpasm" })
+        {
+            await using AspNetCoreApp app = await AspNetCoreApp.StartAsync(server, builder =>
+            {
+                In(builder, options =>
+                {
+                    options.Listen(IPAddress.Loopback, port, listen => listen.Protocols = HttpProtocols.Http1);
+                    options.Listen(IPAddress.Loopback, port + 1, listen => listen.Protocols = HttpProtocols.Http2);
+                });
+                builder.Configuration["Kestrel:Endpoints:Web:Url"] = $"http://127.0.0.1:{port + 2}";
+                builder.Configuration["Kestrel:Endpoints:Web:Protocols"] = "http2";
+            }, Tell);
+            Assert.Contains("HTTP/1.1", Ask(IPAddress.Loopback, port));
+            foreach (int offset in new[] { 1, 2 })
+            {
+                using var client = new H2Connection(port + offset);
+                client.SendRequest(1);
+                Assert.Contains("HTTP/2", Encoding.UTF8.GetString(client.ReadResponse(1).Body));
+            }
+            seen[server] = string.Join('\n',
+                $"HTTP/2 at HTTP/1.1's: {Said(port, hello)}",
+                $"HTTP/1.1 at HTTP/2's: {Said(port + 1, "GET / HTTP/1.1\r\nHost: test\r\n\r\n"u8)}",
+                $"HTTP/1.0 at HTTP/2's: {Said(port + 1, "GET / HTTP/1.0\r\n\r\n"u8)}",
+                $"neither at HTTP/2's: {Said(port + 1, "\u0016\u0003\u0001 is how TLS begins\r\n\r\n"u8)}",
+                $"HTTP/1.1 at the configured one: {Said(port + 2, "GET / HTTP/1.1\r\nHost: test\r\n\r\n"u8)}");
+        }
+        Assert.Contains("HTTP/1.1 400 Bad Request", seen["kestrel"]);
+        Assert.Equal(seen["kestrel"], seen["httpasm"]);
+
+        // All that a server says to some octets, up to the end of the connection, which is due.
+        static string Said(int port, ReadOnlySpan<byte> octets)
+        {
+            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { ReceiveTimeout = 10_000 };
+            socket.Connect(IPAddress.Loopback, port);
+            socket.Send(octets);
+            var said = new StringBuilder();
+            byte[] buffer = new byte[4096];
+            try
+            {
+                for (int n; (n = socket.Receive(buffer)) != 0;)
+                    said.Append(Encoding.Latin1.GetString(buffer, 0, n));
+            }
+            catch (SocketException e) when (e.SocketErrorCode == SocketError.ConnectionReset)
+            {
+                // (Something that the client sent was not read any more. What was said before that is here.)
+            }
+            return string.Concat(said.ToString().Select(static c => c is >= ' ' and <= '~' ? c.ToString() : $"<{(int)c:x2}>"));
+        }
     }
 
     /// <summary>

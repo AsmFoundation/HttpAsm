@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using HttpAsm.AspNetCore.Kestrel.Interop;
 using Microsoft.AspNetCore.Connections;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.Logging;
 
 namespace HttpAsm.AspNetCore.Kestrel.Internal;
@@ -38,11 +39,13 @@ internal sealed class NativeServer
     /// <param name="server">The library's.</param>
     /// <param name="handle">The dispatcher's handle, this one's to free.</param>
     /// <param name="dispatcher">The dispatcher.</param>
+    /// <param name="tls">Its TLS; null: it has none.</param>
     /// <param name="logger">Where the server logs.</param>
-    private NativeServer(nint server, GCHandle handle, Dispatcher dispatcher, ILogger logger)
+    private NativeServer(nint server, GCHandle handle, Dispatcher dispatcher, TlsEndpoint? tls, ILogger logger)
     {
         _server = server;
         _handle = handle;
+        Tls = tls;
         _logger = logger;
         Dispatcher = dispatcher;
         Port = Native.ServerPort(server);
@@ -50,6 +53,9 @@ internal sealed class NativeServer
 
     /// <summary>What the workers hand their requests to.</summary>
     internal Dispatcher Dispatcher { get; }
+
+    /// <summary>Its TLS, which is this one's to free; null: it has none.</summary>
+    internal TlsEndpoint? Tls { get; }
 
     /// <summary>The port that the server listens on: the kernel's choice where 0 was asked for.</summary>
     internal int Port { get; }
@@ -61,6 +67,8 @@ internal sealed class NativeServer
     /// </remarks>
     /// <param name="dispatcher">What gets the requests. Its own: a dispatcher has one server.</param>
     /// <param name="options">The app's options, all of which the server can do.</param>
+    /// <param name="protocols">The versions of HTTP that the endpoint speaks.</param>
+    /// <param name="tls">The endpoint's TLS, the server's from here on where one comes of it; null: it has none.</param>
     /// <param name="four">The IPv4 address to listen on; null: none.</param>
     /// <param name="six">The IPv6 address to listen on; null: none. The kernel gives it no IPv4 client.</param>
     /// <param name="port">The port of both; 0: one that is free.</param>
@@ -69,7 +77,7 @@ internal sealed class NativeServer
     /// <exception cref="AddressInUseException">Somebody listens on that port.</exception>
     /// <exception cref="SocketException">It cannot listen there otherwise: the machine has no such address, or no IPv6, or the port is not for this user.</exception>
     /// <exception cref="IOException">The library could not make a server: no memory, or no descriptor left.</exception>
-    internal static unsafe NativeServer Start(Dispatcher dispatcher, HttpAsmServerOptions options, IPAddress? four, IPAddress? six, int port, ILogger logger)
+    internal static unsafe NativeServer Start(Dispatcher dispatcher, HttpAsmServerOptions options, HttpProtocols protocols, TlsEndpoint? tls, IPAddress? four, IPAddress? six, int port, ILogger logger)
     {
         if (port != 0)
         {
@@ -111,6 +119,16 @@ internal sealed class NativeServer
         // from it finds the same. (The library's own default is 400, for its other callers put a target into a URI or a page as it is.)
         settings.Limits.Flags = Native.H1RawTargets;
         settings.Port = (ushort)port;
+        // One version of HTTP alone: TLS says so by its own protocols, and without it the library tells the other's clients. (HTTP/3 needs TLS, so in the clear it is as if nobody had named it: Kestrel goes on so as well.)
+        if (tls is not null)
+            settings.Tls = tls.Configuration;
+        else
+            settings.Flags |= (protocols & HttpProtocols.Http1AndHttp2) switch
+            {
+                HttpProtocols.Http1 => Native.ServerHttp1Only,
+                HttpProtocols.Http2 => Native.ServerHttp2Only,
+                _ => 0,
+            };
 
         GCHandle handle = GCHandle.Alloc(dispatcher);
         nint server = 0;
@@ -137,7 +155,7 @@ internal sealed class NativeServer
         // that a restarted ring is open before its taker looks).
         if (dispatcher.Delivery == NativeDelivery.Ring)
             dispatcher.StartTakers(server);
-        return new NativeServer(server, handle, dispatcher, logger);
+        return new NativeServer(server, handle, dispatcher, tls, logger);
     }
 
     /// <summary>Asks the kernel for a port in the ordinary way, and gives it back: it says no where anybody listens there.</summary>
@@ -244,6 +262,7 @@ internal sealed class NativeServer
             Native.ServerDestroy(_server);
             Dispatcher.ServerIsGone();
             _handle.Free();
+            Tls?.Dispose();
         }
     }
 

@@ -42,6 +42,9 @@ internal sealed class H2Connection : IDisposable
     /// <summary>The socket.</summary>
     private readonly Socket socket;
 
+    /// <summary>The TLS that this side's octets go through, over the socket; null: none.</summary>
+    private readonly Stream? tls;
+
     /// <summary>Encodes this side's field blocks.</summary>
     private readonly HpackTable encoder = new(4096);
 
@@ -187,12 +190,55 @@ internal sealed class H2Connection : IDisposable
 
         socket.Connect(IPAddress.Loopback, port);
         LocalPort = ((IPEndPoint)socket.LocalEndPoint!).Port;
-        if (!handshake)
+        if (handshake)
         {
-            return;
+            Handshake(settings);
         }
+    }
 
-        socket.Send(Preface);
+    /// <summary>Speaks HTTP/2 over a TLS connection that is there already (<see cref="TlsVisitor"/>), and does HTTP/2's own handshake.</summary>
+    /// <param name="socket">The connection's socket, with its timeouts; this one's to close.</param>
+    /// <param name="tls">The TLS over it, its handshake done and "h2" chosen.</param>
+    /// <param name="settings">This side's SETTINGS.</param>
+    /// <exception cref="IOException">The server closed the connection during the handshake.</exception>
+    /// <exception cref="SocketException">A read timed out.</exception>
+    /// <remarks>Footgun: <see cref="QuietFor"/> looks at the socket, where a record that TLS sends of its own accord (a session ticket) is no silence.</remarks>
+    public H2Connection(Socket socket, Stream tls, params (int Id, uint Value)[] settings)
+    {
+        this.socket = socket;
+        this.tls = tls;
+        Scheme = "https";
+        LocalPort = ((IPEndPoint)socket.LocalEndPoint!).Port;
+        Handshake(settings);
+    }
+
+    /// <summary>The :scheme of <see cref="RequestBlock"/>'s requests: "http", and "https" over TLS.</summary>
+    public string Scheme { get; set; } = "http";
+
+    /// <summary>Their :authority.</summary>
+    public string Authority { get; set; } = "127.0.0.1";
+
+    /// <summary>Sends octets as they are, all of them, through TLS where there is any.</summary>
+    /// <param name="octets">The octets.</param>
+    private void Write(ReadOnlySpan<byte> octets)
+    {
+        if (tls is null)
+        {
+            socket.Send(octets);
+        }
+        else
+        {
+            tls.Write(octets);
+        }
+    }
+
+    /// <summary>HTTP/2's handshake: the preface, and SETTINGS both ways with their ACKs.</summary>
+    /// <param name="settings">This side's SETTINGS.</param>
+    /// <exception cref="IOException">The server closed the connection during the handshake.</exception>
+    /// <exception cref="SocketException">A read timed out.</exception>
+    private void Handshake((int Id, uint Value)[] settings)
+    {
+        Write(Preface);
         SendSettings(settings);
         bool theirs = false, ours = false;
         while (!theirs || !ours)
@@ -254,7 +300,7 @@ internal sealed class H2Connection : IDisposable
 
     /// <summary>Writes octets as they are.</summary>
     /// <param name="octets">The octets.</param>
-    public void SendRaw(ReadOnlySpan<byte> octets) => socket.Send(octets);
+    public void SendRaw(ReadOnlySpan<byte> octets) => Write(octets);
 
     /// <summary>Writes one frame.</summary>
     /// <param name="type">Its type.</param>
@@ -277,7 +323,7 @@ internal sealed class H2Connection : IDisposable
         frame[4] = (byte)flags;
         BinaryPrimitives.WriteInt32BigEndian(frame.AsSpan(5), stream);
         payload.CopyTo(frame.AsSpan(9));
-        socket.Send(frame);
+        Write(frame);
     }
 
     /// <summary>
@@ -308,7 +354,7 @@ internal sealed class H2Connection : IDisposable
             octets.AddRange(payload);
         }
 
-        socket.Send(octets.ToArray());
+        Write(octets.ToArray());
     }
 
     /// <summary>Writes a SETTINGS frame.</summary>
@@ -375,7 +421,7 @@ internal sealed class H2Connection : IDisposable
         SendFrame(type, 0, stream, payload);
     }
 
-    /// <summary>A field block of a request: :method, :scheme http, :path, :authority, then the
+    /// <summary>A field block of a request: :method, :scheme (<see cref="Scheme"/>), :path, :authority (<see cref="Authority"/>), then the
     /// extra fields; encoded by this connection's encoder (its table changes with it).</summary>
     /// <remarks>
     /// Footgun: encoding inserts fields into the encoder's dynamic table, and later blocks refer
@@ -388,7 +434,7 @@ internal sealed class H2Connection : IDisposable
     /// <param name="extra">More fields, in order (pseudo-fields too, for malformed tests).</param>
     /// <returns>The block.</returns>
     public byte[] RequestBlock(string method = "GET", string path = "/", params (string Name, string Value)[] extra) =>
-        Block([(":method", method), (":scheme", "http"), (":path", path), (":authority", "127.0.0.1"), .. extra]);
+        Block([(":method", method), (":scheme", Scheme), (":path", path), (":authority", Authority), .. extra]);
 
     /// <summary>Any field block, in order, through this connection's encoder.</summary>
     /// <remarks>Changes the encoder's dynamic table: the footgun of <see cref="RequestBlock"/> applies.</remarks>
@@ -992,11 +1038,21 @@ internal sealed class H2Connection : IDisposable
             int n;
             try
             {
-                n = socket.Receive(buffer, end, buffer.Length - end, SocketFlags.None);
+                n = tls is null ? socket.Receive(buffer, end, buffer.Length - end, SocketFlags.None) : tls.Read(buffer, end, buffer.Length - end);
             }
             catch (SocketException e) when (e.SocketErrorCode == SocketError.ConnectionReset)
             {
                 return false;
+            }
+            catch (IOException e) when (e.InnerException is SocketException inner)
+            {
+                // (A stream wraps what a socket says; this class' callers know the socket's own words.)
+                if (inner.SocketErrorCode == SocketError.ConnectionReset)
+                {
+                    return false;
+                }
+
+                throw new SocketException((int)inner.SocketErrorCode);
             }
 
             if (n == 0)

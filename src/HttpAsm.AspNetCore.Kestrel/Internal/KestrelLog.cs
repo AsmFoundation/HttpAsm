@@ -4,7 +4,7 @@ namespace HttpAsm.AspNetCore.Kestrel.Internal;
 
 /// <summary>
 /// The app's log as Kestrel's server behind this one has it. What that says of endpoints stands, in its own words and under its own name, so an app's filters and alerts go on working; but for two warnings that
-/// would not be true: that an endpoint without HTTPS answers HTTP/1.1 alone. This server answers HTTP/2 there as well.
+/// would not be true: that an endpoint without HTTPS that asks for HTTP/1.1 and HTTP/2 answers HTTP/1.1 alone. This server answers HTTP/2 there as well.
 /// </summary>
 /// <param name="factory">The app's log.</param>
 internal sealed class KestrelLog(ILoggerFactory factory) : ILoggerFactory
@@ -29,6 +29,9 @@ internal sealed class KestrelLog(ILoggerFactory factory) : ILoggerFactory
     /// <param name="logger">The app's logger of that name.</param>
     private sealed class Corrected(ILogger logger) : ILogger
     {
+        /// <summary>The endpoint of which Kestrel said last that it goes without HTTP/2 (null: of none). What it says of HTTP/3 there comes right behind that.</summary>
+        private object? _withHttp2;
+
         /// <inheritdoc/>
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => logger.BeginScope(state);
 
@@ -47,15 +50,18 @@ internal sealed class KestrelLog(ILoggerFactory factory) : ILoggerFactory
             switch (eventId.Name)
             {
                 case "Http2DisabledWithHttp1AndNoTls":
+                    _withHttp2 = Endpoint();
                     return;
-                case "Http3DisabledWithHttp1AndNoTls":
-                    logger.Log(logLevel, eventId, "HTTP/3 is not enabled for {Endpoint}. HTTP/3 requires TLS. Connections to this endpoint will use HTTP/1.1 and HTTP/2.",
-                        (state as IReadOnlyList<KeyValuePair<string, object?>>)?.FirstOrDefault(value => value.Key == "Endpoint").Value);
+                case "Http3DisabledWithHttp1AndNoTls" when Endpoint() is { } endpoint && ReferenceEquals(endpoint, _withHttp2):
+                    logger.Log(logLevel, eventId, "HTTP/3 is not enabled for {Endpoint}. HTTP/3 requires TLS. Connections to this endpoint will use HTTP/1.1 and HTTP/2.", endpoint);
                     return;
                 default:
                     logger.Log(logLevel, eventId, state, exception, formatter);
                     return;
             }
+
+            // The endpoint that a message is about.
+            object? Endpoint() => (state as IReadOnlyList<KeyValuePair<string, object?>>)?.FirstOrDefault(static value => value.Key == "Endpoint").Value;
         }
     }
 }

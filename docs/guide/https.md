@@ -27,15 +27,16 @@ anything, initialize a new one.
 
 ## Protocols
 
-ALPN chooses: `h2` speaks HTTP/2, `http/1.1` or none speaks HTTP/1.1; HTTP/2 over TLS needs ALPN. The server speaks
-TLS 1.3, and TLS 1.2 to a client that offers no more - `HTTPASM_TLS_TLS13_ONLY` keeps it to 1.3.
+ALPN chooses: `h2` speaks HTTP/2, `http/1.1` or none speaks HTTP/1.1; HTTP/2 over TLS needs ALPN. Leave `http/1.1`
+out of the list, and nobody is served over HTTP/1.1. The server speaks TLS 1.3, and TLS 1.2 to a client that offers no more -
+`HTTPASM_TLS_TLS13_ONLY` keeps it to 1.3.
 
 ## The features, and how to turn each on
 
 | Feature | Set |
 |---|---|
 | Groups and suites in the server's order | `groups`, `suites` (0: the library's order: X25519MLKEM768 first) |
-| Many names, one server | `sni`: a callback that picks another configuration by the server name, or refuses the name |
+| Many names, one server | `sni`: a callback that picks another configuration by the server name, or refuses the name. The versions of TLS go with it, too (not released yet: 0.1.0-prerelease1 goes by the first configuration's) |
 | Tickets (resumption) | `ticket_keys` (two keys at a time, rotated with `httpasm_tls13_ticket_keys_add`) or a store of your own |
 | 0-RTT | `max_early_data`, and a replay filter (`replay`, one per process): requests in it carry `HTTPASM_REQUEST_EARLY_DATA` - answer 425 unless acting twice is harmless |
 | Client certificates | `HTTPASM_TLS_CLIENT_AUTH_REQUEST`, `_REQUIRE`, or `_POST` (asked only after the handshake) |

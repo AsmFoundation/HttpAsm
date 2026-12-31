@@ -40,6 +40,9 @@ internal sealed class RawConnection : IDisposable
     /// <summary>The socket, connected to 127.0.0.1.</summary>
     private readonly Socket socket;
 
+    /// <summary>The TLS that this side's octets go through, over the socket; null: none.</summary>
+    private readonly Stream? tls;
+
     /// <summary>Received octets; buffer[start..end) are not consumed yet.</summary>
     private byte[] buffer = new byte[65536];
 
@@ -89,6 +92,17 @@ internal sealed class RawConnection : IDisposable
         }
 
         socket.Connect(remote, port);
+        LocalPort = ((IPEndPoint)socket.LocalEndPoint!).Port;
+    }
+
+    /// <summary>Speaks HTTP/1.1 over a TLS connection that is there already (<see cref="TlsVisitor"/>).</summary>
+    /// <param name="socket">The connection's socket, with its timeouts; this one's to close.</param>
+    /// <param name="tls">The TLS over it, its handshake done.</param>
+    /// <remarks>Footgun: <see cref="QuietFor"/> looks at the socket, where a record that TLS sends of its own accord (a session ticket) is no silence, and <see cref="ReadSlowly"/> reads the socket itself.</remarks>
+    public RawConnection(Socket socket, Stream tls)
+    {
+        this.socket = socket;
+        this.tls = tls;
         LocalPort = ((IPEndPoint)socket.LocalEndPoint!).Port;
     }
 
@@ -152,8 +166,15 @@ internal sealed class RawConnection : IDisposable
     /// <summary>Sends octets, all of them.</summary>
     /// <param name="data">The octets.</param>
     /// <exception cref="SocketException">The connection failed.</exception>
+    /// <exception cref="IOException">The same over TLS.</exception>
     public void Send(ReadOnlySpan<byte> data)
     {
+        if (tls is not null)
+        {
+            tls.Write(data);
+            return;
+        }
+
         while (!data.IsEmpty)
         {
             data = data[socket.Send(data)..];
@@ -295,6 +316,7 @@ internal sealed class RawConnection : IDisposable
     /// <summary>Receives more octets into the buffer, compacting or growing it first when full.</summary>
     /// <returns>False at end-of-stream.</returns>
     /// <exception cref="SocketException">The read timed out, or the connection was reset.</exception>
+    /// <exception cref="IOException">Over TLS: the connection ended without a word of TLS'.</exception>
     private bool Fill()
     {
         if (end == buffer.Length)
@@ -311,7 +333,17 @@ internal sealed class RawConnection : IDisposable
             }
         }
 
-        int n = socket.Receive(buffer, end, buffer.Length - end, SocketFlags.None);
+        int n;
+        try
+        {
+            n = tls is null ? socket.Receive(buffer, end, buffer.Length - end, SocketFlags.None) : tls.Read(buffer, end, buffer.Length - end);
+        }
+        catch (IOException e) when (e.InnerException is SocketException inner)
+        {
+            // (A stream wraps what a socket says; this class' callers know the socket's own words.)
+            throw new SocketException((int)inner.SocketErrorCode);
+        }
+
         end += n;
         return n > 0;
     }

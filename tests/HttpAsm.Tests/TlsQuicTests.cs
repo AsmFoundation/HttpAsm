@@ -930,7 +930,8 @@ public sealed unsafe class TlsQuicTests
     /// <summary>
     /// TLS 1.3 alone over QUIC (RFC 9001 4.2): the client offers no other version (its hello's supported_versions is
     /// 0x0304 alone, its suites TLS 1.3's), a QUIC server configuration may not be TLS 1.2's, and a QUIC server reading
-    /// a hello that offers TLS 1.2 alone fails protocol_version (0x0146).
+    /// a hello that offers TLS 1.2 alone fails protocol_version (0x0146) - also where the name in it switches the connection to
+    /// a configuration of TCP's, which speaks TLS 1.2 there.
     /// </summary>
     [Fact]
     [Requirement("RFC9001-4.2-3#1", "RFC9001-4.2-3#2")]
@@ -950,6 +951,13 @@ public sealed unsafe class TlsQuicTests
         Assert.All(Enumerable.Range(0, (hello.Suites.Length - 2) / 2), i => Assert.Equal(0x13, hello.Suites[2 + (2 * i)]));
         TlsServerHarness.Received r = server.QuicReceive(Initial, hello.With(43, [2, 0x03, 0x03]).Write());
         Assert.Equal((-1L, ProtocolVersion), (r.Answer, r.Event.Alert));
+
+        using var tcp = new TlsServerHarness(QuicWorld.P256.Key, [QuicWorld.P256.Certificate]);
+        using var sni = new SniScript { Decide = _ => (0, (nint)tcp.ConfigPointer) };
+        using TlsServerHarness switching = world.Server(configure: c => sni.Install(c));
+        r = switching.QuicReceive(Initial, hello.With(43, [2, 0x03, 0x03]).Write());
+        Assert.Equal((-1L, ProtocolVersion), (r.Answer, r.Event.Alert));
+        Assert.Equal(["localhost"], sni.Names);
     }
 
     /// <summary>

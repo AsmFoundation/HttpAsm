@@ -1,8 +1,10 @@
 using System.Globalization;
+using System.Security.Authentication;
 using System.Text;
 using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.AspNetCore.Server.Kestrel.Https;
 using Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets;
 
 namespace HttpAsm.AspNetCore.Kestrel.Internal;
@@ -67,9 +69,20 @@ internal static class KestrelSettings
         new("WaitForDataBeforeAllocatingBuffer", o => o.WaitForDataBeforeAllocatingBuffer, "a connection has a buffer while there is something in it"),
     ];
 
+    /// <summary>What is not served of an endpoint's HTTPS settings, but for its TLS versions (<see cref="Unserved(HttpsChoice?)"/>).</summary>
+    private static readonly Setting<HttpsConnectionAdapterOptions>[] s_https =
+    [
+        new("ClientCertificateMode", o => o.ClientCertificateMode, "clients are not asked for a certificate"),
+        new("HandshakeTimeout", o => o.HandshakeTimeout, "a handshake that nothing moves on ends after 60 seconds"),
+        new("OnAuthenticate", o => new Callback(o.OnAuthenticate), "the library makes its handshakes itself, and has no SslServerAuthenticationOptions"),
+#pragma warning disable CS0618 // (.NET 11 has another way for it, and refuses this one no more than Kestrel does.)
+        new("TlsClientHelloBytesCallback", o => new Callback(o.TlsClientHelloBytesCallback), "HttpAsm's workers read a client's first octets themselves"),
+#pragma warning restore CS0618
+    ];
+
     /// <summary>A callback, as something that can be compared and shown.</summary>
     /// <param name="Set">The callback.</param>
-    private sealed record Callback(Delegate Set)
+    private sealed record Callback(Delegate? Set)
     {
         /// <summary>In words: a callback has no value to show.</summary>
         /// <returns>"a callback".</returns>
@@ -110,6 +123,26 @@ internal static class KestrelSettings
             : changed.Prepend($"ExecutionModel = {options.ExecutionModel}: it needs the workers to run what an application posts to them, which the library cannot do yet. Choose Inlined or SinglethreadDecoupled");
     }
 
+    /// <summary>The same of an endpoint's HTTPS settings.</summary>
+    /// <param name="https">What the endpoint goes by; null: nobody can say.</param>
+    /// <returns>A line for each, without the endpoint's name.</returns>
+    internal static IEnumerable<string> Unserved(HttpsChoice? https)
+    {
+        if (https is null)
+            return ["its HTTPS settings are an object of the application's own (UseHttps(HttpsConnectionAdapterOptions)), or a callback that answers each handshake (TlsHandshakeCallbackOptions, ServerOptionsSelectionCallback), "
+                + "which the server cannot read. Set them in a callback, UseHttps(https => ...), and choose a certificate by name in ServerCertificateSelector or in the configuration's \"Sni\""];
+        IEnumerable<string> problems = Of(https.Settings, "UseHttps: ");
+        return https.Names is null ? problems : problems.Concat(https.Names.SelectMany(name => Of(name.Settings, $"Sni:{name.Name}: ")));
+
+        static IEnumerable<string> Of(HttpsConnectionAdapterOptions settings, string from)
+        {
+            const SslProtocols served = SslProtocols.Tls12 | SslProtocols.Tls13;
+            IEnumerable<string> changed = Changed(s_https, settings, new HttpsConnectionAdapterOptions(), from);
+            return (settings.SslProtocols & ~served) == 0 ? changed
+                : changed.Append($"{from}SslProtocols = {settings.SslProtocols}: TLS 1.2 and 1.3 are spoken, and no older version, which RFC 8996 has taken out of use. Name those two, or leave SslProtocols as it is");
+        }
+    }
+
     /// <summary>The same of the options of Kestrel's sockets.</summary>
     /// <param name="options">The options.</param>
     /// <returns>A line for each.</returns>
@@ -139,16 +172,18 @@ internal static class KestrelSettings
         {
             foreach (WatchedEndpoint endpoint in watch.Endpoints)
             {
-                endpoint.LookForMiddleware();   // (behind the endpoint's own callback, which the watch does not see)
-                if (endpoint.Problem() is { } problem)
+                watch.LookAt(endpoint);         // (behind the endpoint's own callback, which the watch does not see)
+                foreach (string problem in endpoint.Problems())
                     yield return problem;
             }
             yield break;
         }
-        // (These become endpoints once Kestrel listens. HTTPS would have it look for a certificate first, and say that there is none.)
+        // (These become endpoints once Kestrel listens, and are looked at then. What their HTTPS will go by is known before, but for the certificate, so that all is said at once and before the first of them listens.)
+        IReadOnlyList<string>? unserved = null;
         foreach (string url in urls)
             if (IsHttps(url))
-                yield return $"{url}: HTTPS is not served yet. End it in front of the application (a proxy) and listen on http there, or serve the application with Kestrel";
+                foreach (string problem in unserved ??= [.. Unserved(new HttpsChoice(watch.Https.OfUrls(), null))])
+                    yield return $"{url}: {problem}";
 
         // What is no URL at all Kestrel says better.
         static bool IsHttps(string url)
@@ -166,12 +201,13 @@ internal static class KestrelSettings
 
     /// <summary>The refusal: all that is missing at once, for an app that is told of one thing at a time starts as many times.</summary>
     /// <param name="problems">A line for each.</param>
+    /// <param name="cause">What said so, where it was an exception; null: none.</param>
     /// <returns>The exception; null: nothing is missing.</returns>
-    internal static NotSupportedException? Refusal(IEnumerable<string> problems)
+    internal static NotSupportedException? Refusal(IEnumerable<string> problems, Exception? cause = null)
     {
         StringBuilder? text = null;
         foreach (string problem in problems)
             (text ??= new StringBuilder("HttpAsm does not start: the application asks for what the server cannot do yet, and nothing is left out without a word.")).Append(Environment.NewLine).Append("- ").Append(problem).Append('.');
-        return text is null ? null : new NotSupportedException(text.ToString());
+        return text is null ? null : new NotSupportedException(text.ToString(), cause);
     }
 }

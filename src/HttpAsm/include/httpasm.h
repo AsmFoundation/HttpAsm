@@ -4985,7 +4985,8 @@ int httpasm_tls13_binder(int hash, const uint8_t *psk, size_t psk_length, int ex
  * memory (its max_message no larger, its output_min no larger than the started configuration's
  * spans left; with client authentication the started configuration's memory must have the
  * peer-chain span, which a configuration with an SNI callback always has) - which then serves
- * the whole handshake: its key and certificate, lists, protocols, tickets. Or return an alert to
+ * the whole handshake: its key and certificate, lists, protocols, tickets, and the versions of TLS
+ * that its flags name (HTTPASM_TLS_TLS12_ONLY, _TLS13_ONLY). Or return an alert to
  * end the handshake with: HTTPASM_TLS_ALERT_UNRECOGNIZED_NAME for a name this server does not
  * serve (RFC 6066 3's first way; going on with a default configuration is its second), or
  * HTTPASM_TLS_ALERT_MISSING_EXTENSION when no name came and one is required (RFC 9846 9.2). Any
@@ -8787,7 +8788,10 @@ typedef struct httpasm_server_options {
      * prior knowledge). Its alpn decides the protocol: "h2" chosen - HTTP/2, the connection
      * opening with HTTP/2's preface (RFC 9113 3.4: anything else closes it); "http/1.1" chosen,
      * or no ALPN - HTTP/1.1 (no HTTP/2 over TLS without ALPN: RFC 9113 3.3). Offer
-     * "\x02h2\x08http/1.1" to serve both. A connection borrows the configuration's memory from its
+     * "\x02h2\x08http/1.1" to serve both. A configuration whose alpn has other protocols and not
+     * "http/1.1" serves no HTTP/1.1 (since 2026-12-31): the connection of a client without ALPN
+     * closes behind its handshake, and one that offers "http/1.1" alone gets
+     * no_application_protocol. A connection borrows the configuration's memory from its
      * worker for the handshake, and buffers for its records while there are any: idle, it holds
      * about 5 KiB (with a client's certificate, or over TLS 1.2, the configuration's memory
      * besides, until it closes). The configuration's callbacks (random, time, SNI,
@@ -9055,6 +9059,20 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * long each time after. A worker inherits the policy of the thread that calls httpasm_server_start, and keeps one other than
  * SCHED_OTHER whatever it does. */
 #define HTTPASM_SERVER_NO_LISTEN    0x0040
+
+/* One version alone in the clear. By itself a server without TLS speaks both, for a connection's first octets tell which
+ * one its client speaks: HTTP/2's preface (RFC 9113 3.3, prior knowledge), or anything else. With one of these flags the
+ * other's clients are told what they need, and their connections close:
+ * - HTTPASM_SERVER_HTTP1_ONLY: the preface gets a GOAWAY frame with HTTP_1_1_REQUIRED (RFC 9113 7), which an HTTP/2 client
+ *   reads as what to do instead.
+ * - HTTPASM_SERVER_HTTP2_ONLY: an HTTP/1.x request gets a 400 in HTTP/1.1 whose text says that the server speaks HTTP/2
+ *   alone, once its first line is whole. What is neither gets a GOAWAY frame with PROTOCOL_ERROR (RFC 9113 3.4: an invalid
+ *   preface).
+ * All these answers are Kestrel's, whose endpoints without HTTPS speak one version each.
+ * Over TLS these are not needed, and create refuses them beside tls (-EINVAL), as it refuses the two together: there the
+ * configuration's protocols say what is spoken ("tls" below). */
+#define HTTPASM_SERVER_HTTP1_ONLY   0x0080
+#define HTTPASM_SERVER_HTTP2_ONLY   0x0100
 #define HTTPASM_SERVER_IO_NONE      0   /* httpasm_server_io: not running */
 #define HTTPASM_SERVER_IO_EPOLL     1   /* every worker on epoll */
 #define HTTPASM_SERVER_IO_URING     2   /* every worker on its own io_uring */
@@ -9063,7 +9081,7 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
 /* A server with these options, not started. NULL on failure, with *error = -EINVAL (not exactly one
  * of handler and ring_slots, ring_slots not a power of two from 16 to 65536, a refusal_status that is
  * neither 0 nor 400-599, a TLS configuration init has not filled, (phase G) a tls_select without tls,
- * (6a) a flag this library does not know, or (6b) a QUIC configuration options.quic says create
+ * (6a) a flag this library does not know, HTTPASM_SERVER_HTTP1_ONLY or _HTTP2_ONLY beside tls or both together, or (6b) a QUIC configuration options.quic says create
  * refuses - (7c) one offering "h3" with too few unidirectional streams or too little credit for them
  * among it), -ENOMEM, or -EMFILE/-ENFILE (no descriptor left for a worker's eventfd); error may be
  * NULL. */

@@ -31,7 +31,7 @@ certificate, a staple or a store, initialize a new configuration.
 
 A server chooses its configuration by the ClientHello's server name (RFC 6066 3) through an **SNI callback**:
 given the name, it returns 0 to go on with the configuration the connection started with, or with another one -
-whose key, certificate, lists, protocols and tickets then serve the whole handshake - or an alert:
+whose key, certificate, lists, protocols, tickets and versions of TLS then serve the whole handshake - or an alert:
 `unrecognized_name` for a name the server does not serve, `missing_extension` when a name is required and
 none came. The callback runs once per connection, on its thread.
 
@@ -45,6 +45,8 @@ configuration's. A configuration with an SNI callback always reserves room for a
 
 The server chooses the first of its protocols the client offers (RFC 7301). HttpAsm's server uses the choice:
 `h2` speaks HTTP/2, `http/1.1` or none speaks HTTP/1.1 - never HTTP/2 over TLS without ALPN (RFC 9113 3.3).
+A configuration that has other protocols and not `http/1.1` serves no HTTP/1.1: the connection of a client that
+offers no protocol closes behind the handshake (not released yet; 0.1.0-prerelease1 speaks HTTP/1.1 with it).
 A client whose server chose a protocol it did not expect closes. Over QUIC, ALPN is required (RFC 9001 8.1).
 
 ## Versions

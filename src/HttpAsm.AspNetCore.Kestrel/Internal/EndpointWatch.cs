@@ -2,6 +2,7 @@ using System.Net;
 using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Server.Kestrel;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.AspNetCore.Server.Kestrel.Https;
 using Microsoft.Extensions.Configuration;
 
 namespace HttpAsm.AspNetCore.Kestrel.Internal;
@@ -33,24 +34,33 @@ internal sealed class EndpointWatch
     private readonly KestrelServerOptions _kestrel;
     /// <summary>The endpoints seen, in their order.</summary>
     private readonly List<WatchedEndpoint> _endpoints = [];
-    /// <summary>Whether the endpoints were looked at (<see cref="Forget"/>), and new ones are not kept.</summary>
-    private bool _forgets;
-    /// <summary>Whether an endpoint is being made only to be looked at.</summary>
-    private bool _looking;
     /// <summary>Whether the watch was asked over that one: it is in its place then.</summary>
     private bool _isInPlace;
     /// <summary>The endpoint whose middleware was put together last (null: none, or it was taken).</summary>
     private WatchedEndpoint? _next;
-    /// <summary>What Kestrel itself puts behind an endpoint that it listens on, by its class: the first one's says it, on which the app had put nothing (null: it listens on none yet).</summary>
-    private Type? _kestrels;
+    /// <summary>What stood behind the watch's own middleware on the first endpoint without HTTPS that Kestrel listened on and the app had put nothing on: Kestrel's server (null: there was none yet).</summary>
+    private ConnectionDelegate? _kestrels;
+    /// <summary>The same with HTTPS in front of it (null: no endpoint with HTTPS came yet).</summary>
+    private ConnectionDelegate? _kestrelsWithHttps;
 
-    /// <summary>Puts the watch in its place.</summary>
+    /// <summary>Puts the watch in its place, and the one over the HTTPS settings.</summary>
     /// <param name="kestrel">The options, new: an endpoint that they have already is one that the watch has not seen.</param>
     internal EndpointWatch(KestrelServerOptions kestrel)
     {
         _kestrel = kestrel;
         _kestrel.ConfigureEndpointDefaults(OnEndpoint);
+        Https = new HttpsWatch(kestrel, this);
+        Https.Begin();
     }
+
+    /// <summary>What finds the HTTPS settings that an endpoint goes by.</summary>
+    internal HttpsWatch Https { get; }
+
+    /// <summary>Whether an endpoint is being made only to be looked at (<see cref="Look"/>).</summary>
+    internal bool IsLooking { get; private set; }
+
+    /// <summary>Whether the endpoints were looked at, and Kestrel begins to listen (<see cref="Forget"/>): new ones are not kept.</summary>
+    internal bool HasStarted { get; private set; }
 
     /// <summary>The app's own callback over each endpoint that is made; the last one counts.</summary>
     internal Action<ListenOptions> Defaults { get; set; } = static _ => { };
@@ -66,7 +76,7 @@ internal sealed class EndpointWatch
     internal void Forget()
     {
         _endpoints.Clear();
-        _forgets = true;
+        HasStarted = true;
     }
 
     /// <summary>The endpoint that Kestrel is about to listen on: it has put the endpoint's middleware together, and asks for a listener next.</summary>
@@ -76,25 +86,49 @@ internal sealed class EndpointWatch
         if (_next is not { } next)
             return null;
         _next = null;
-        // (Nobody has looked behind the callback that an app has for an endpoint of the configuration by its name, where that comes with a change of the configuration.)
-        Type? behind = next.Behind?.Target?.GetType();
-        _kestrels ??= behind;
-        next.HasMiddleware |= behind != _kestrels;
+        // Nobody has looked behind the callback that an app has for an endpoint of the configuration by its name, where that comes with a change of the configuration. The very first endpoint was looked at, whichever way it
+        // came, and so says what Kestrel puts behind each: with HTTPS or without, for the first of the other kind may be one that comes with such a change.
+        ConnectionDelegate behind = next.Behind!;
+        if (next.IsHttps)
+        {
+            _kestrelsWithHttps ??= _kestrels is null ? behind : Https.WithHttps(_kestrels);
+            next.HasMiddleware |= !HttpsWatch.IsSameWay(behind, _kestrelsWithHttps);
+            next.Https ??= Https.Find(next);
+            return next;
+        }
+        if (_kestrels is null && (_kestrelsWithHttps is null || HttpsWatch.IsSameWay(Https.WithHttps(behind), _kestrelsWithHttps)))
+            _kestrels = behind;
+        next.HasMiddleware |= behind.Target?.GetType() != _kestrels?.Target?.GetType();     // (by its class: so the one that goes on and does nothing else is seen here)
         return next;
+    }
+
+    /// <summary>Looks at an endpoint behind the last of the app's callbacks: what HTTPS settings it goes by, and whether there is connection middleware on it.</summary>
+    /// <param name="endpoint">The endpoint.</param>
+    /// <exception cref="Exception">What Kestrel throws for names of the configuration ("Sni") that it cannot read.</exception>
+    internal void LookAt(WatchedEndpoint endpoint)
+    {
+        if (!endpoint.IsHttps)
+        {
+            endpoint.LookForMiddleware();
+            return;
+        }
+        endpoint.Https = Https.Find(endpoint);
+        endpoint.HasMiddleware |= Https.HasMiddleware(endpoint, endpoint.Https);
     }
 
     /// <summary>Kestrel's callback over a new endpoint.</summary>
     /// <param name="listen">The endpoint, as the configuration's defaults left it. What the app does to it comes behind this.</param>
     private void OnEndpoint(ListenOptions listen)
     {
-        if (_looking)
+        if (IsLooking)
         {
             _isInPlace = true;
             return;
         }
         var endpoint = new WatchedEndpoint(listen);
-        if (!_forgets)
+        if (!HasStarted)
             _endpoints.Add(endpoint);
+        Https.OnEndpoint(endpoint);
         // The first of its middleware is asked last, and whenever it is, Kestrel is about to listen on this very endpoint, or on a copy of it: "localhost" is two, one for each family.
         listen.Use(next =>
         {
@@ -106,7 +140,8 @@ internal sealed class EndpointWatch
             return next;
         });
         Defaults(listen);
-        endpoint.LookForMiddleware();           // (now, for a URL's endpoint: Kestrel listens next, and puts its own there first)
+        if (!endpoint.IsHttps)                  // (one that uses HTTPS by these defaults is looked at with its settings: TakeNext, LookAt)
+            endpoint.LookForMiddleware();       // (now, for a URL's endpoint: Kestrel listens next, and puts its own there first)
     }
 
     /// <summary>
@@ -119,15 +154,18 @@ internal sealed class EndpointWatch
     /// </remarks>
     internal void Settle()
     {
+        if (_kestrel.ApplicationServices is { } services)
+            _kestrel.ApplicationServices = Https.Services(services);        // (Kestrel's own setup puts the app's there, once or twice)
+        Https.Settle();
         _isInPlace = false;
         ListenOptions none, all;
         try
         {
-            Look(null);
+            MakeOne(protocols: null);
             if (_isInPlace)
                 return;
-            none = Look(HttpProtocols.None);
-            all = Look(Every);
+            none = MakeOne(HttpProtocols.None);
+            all = MakeOne(Every);
         }
         catch (Exception)
         {
@@ -137,7 +175,8 @@ internal sealed class EndpointWatch
         bool isPlain = added == HttpProtocols.None && left == Every;
         bool hidesHttp3 = none.DisableAltSvcHeader;
         var looked = new WatchedEndpoint(none);
-        looked.LookForMiddleware();
+        if (!looked.IsHttps)
+            looked.LookForMiddleware();
         Problem = looked.IsHttps ? "ConfigureEndpointDefaults, called in ConfigureKestrel, uses UseHttps"
             : looked.HasMiddleware ? "ConfigureEndpointDefaults, called in ConfigureKestrel, adds connection middleware (Use, UseConnectionLogging, UseConnectionHandler)" : null;
         Defaults = listen =>
@@ -154,21 +193,31 @@ internal sealed class EndpointWatch
     /// <param name="protocols">The protocols that it has at first; null: Kestrel's own default.</param>
     /// <returns>The endpoint. Kestrel does not know it.</returns>
     /// <exception cref="Exception">What the app's defaults throw.</exception>
-    private ListenOptions Look(HttpProtocols? protocols)
+    private ListenOptions MakeOne(HttpProtocols? protocols)
     {
         ListenOptions? made = null;
+        Look(protocols is { } first ? new Dictionary<string, string?> { ["EndpointDefaults:Protocols"] = first.ToString() } : null, listen => made = listen);
+        return made!;
+    }
+
+    /// <summary>Has Kestrel make an endpoint that is never in its list, and does something with it there.</summary>
+    /// <param name="configuration">What Kestrel's configuration says meanwhile; null: it has none.</param>
+    /// <param name="look">What is done. The app's defaults were over the endpoint, or the watch, whichever is in that place.</param>
+    /// <exception cref="Exception">What the app's defaults throw, or <paramref name="look"/>.</exception>
+    internal void Look(IEnumerable<KeyValuePair<string, string?>>? configuration, Action<ListenOptions> look)
+    {
         KestrelConfigurationLoader? loader = _kestrel.ConfigurationLoader;
-        _looking = true;
+        IsLooking = true;
         try
         {
-            // (Never with the app's configuration: defaults that use HTTPS would load it, sooner than Kestrel does, and what the app says behind this would come too late for its endpoints. One of
-            // the watch's own is the only way to have an endpoint begin with other protocols.)
+            // (Never with the app's configuration: UseHttps would load it, sooner than Kestrel does, and what the app says behind this would come too late for its endpoints. One of
+            // the watch's own is the only way to have an endpoint begin with other protocols, or HTTPS settings with other versions.)
             _kestrel.ConfigurationLoader = null;
-            if (protocols is { } first)
-                _kestrel.Configure(new ConfigurationBuilder().AddInMemoryCollection([new("EndpointDefaults:Protocols", first.ToString())]).Build());
+            if (configuration is not null)
+                _kestrel.Configure(new ConfigurationBuilder().AddInMemoryCollection(configuration).Build());
             _kestrel.Listen(new Nowhere(), listen =>
             {
-                made = listen;
+                look(listen);
                 throw new OnlyLooking();
             });
         }
@@ -177,11 +226,14 @@ internal sealed class EndpointWatch
         }
         finally
         {
-            _looking = false;
+            IsLooking = false;
             _kestrel.ConfigurationLoader = loader;
         }
-        return made!;
     }
+
+    /// <summary>Ends a <see cref="Look"/> from within something that Kestrel would go on with.</summary>
+    /// <exception cref="OnlyLooking">Always.</exception>
+    internal static void EndLook() => throw new OnlyLooking();
 }
 
 /// <summary>An endpoint that an app gave Kestrel's options.</summary>
@@ -196,6 +248,15 @@ internal sealed class WatchedEndpoint(ListenOptions listen)
 
     /// <summary>Whether it is HTTPS. (Kestrel says so in the name alone.)</summary>
     internal bool IsHttps => Name.StartsWith("https:", StringComparison.Ordinal);
+
+    /// <summary>The HTTPS settings that Kestrel made since the endpoint, up to the next one, in their order: its own are among them, as a rule (<see cref="HttpsWatch.Find"/>).</summary>
+    internal List<HttpsConnectionAdapterOptions> Settings { get; } = [];
+
+    /// <summary>What it goes by with HTTPS, once somebody has looked; null: nobody has, or nobody can say.</summary>
+    internal HttpsChoice? Https { get; set; }
+
+    /// <summary>The versions of HTTP that it speaks, as the app has them now.</summary>
+    internal HttpProtocols Protocols => listen.Protocols;
 
     /// <summary>Whether it is this machine's name for itself, "localhost" or one that ends so: two addresses then, 127.0.0.1 and ::1, for each of which Kestrel wants a listener.</summary>
     internal bool IsLocalhost
@@ -222,44 +283,74 @@ internal sealed class WatchedEndpoint(ListenOptions listen)
     internal bool HasMiddleware { get; set; }
 
     /// <summary>Looks whether the app has put connection middleware on the endpoint by now.</summary>
-    /// <remarks>Kestrel has a way to put the middleware together, and none to list it. What is added here ends it, and comes out as it is where nothing stands before it; at any other time it lets
-    /// what comes behind it through. An endpoint with HTTPS has Kestrel's own there, which counts.</remarks>
+    /// <remarks>For an endpoint without HTTPS, which is Kestrel's own middleware (<see cref="HttpsWatch.HasMiddleware"/>).</remarks>
     internal void LookForMiddleware()
     {
-        bool isEnd = true;
-        listen.Use(next => isEnd ? s_end : next);
-        IsAsked = true;
         try
         {
-            HasMiddleware |= !ReferenceEquals(listen.Build(), s_end);
+            HasMiddleware |= !ReferenceEquals(BuildUpTo(s_end), s_end);
         }
         catch (Exception)
         {
             HasMiddleware = true;               // (somebody's failed to be made: so there is some)
         }
+    }
+
+    /// <summary>Puts the endpoint's middleware together to be looked at.</summary>
+    /// <returns>It.</returns>
+    /// <exception cref="Exception">Some of it fails to be made.</exception>
+    internal ConnectionDelegate Build()
+    {
+        IsAsked = true;
+        try
+        {
+            return listen.Build();
+        }
         finally
         {
-            IsAsked = isEnd = false;
+            IsAsked = false;
+        }
+    }
+
+    /// <summary>Puts the endpoint's middleware together to be looked at, with an end of one's own.</summary>
+    /// <remarks>Kestrel has a way to put the middleware together, and none to list it. What is added here ends it, and comes out as it is where nothing stands before it; at any other time it lets what comes behind it
+    /// through.</remarks>
+    /// <param name="end">What stands behind all that is there.</param>
+    /// <returns>The middleware, or <paramref name="end"/> itself where there is none.</returns>
+    /// <exception cref="Exception">Some of it fails to be made.</exception>
+    internal ConnectionDelegate BuildUpTo(ConnectionDelegate end)
+    {
+        ConnectionDelegate? stop = end;
+        listen.Use(next => stop ?? next);
+        try
+        {
+            return Build();
+        }
+        finally
+        {
+            stop = null;
         }
     }
 
     /// <summary>What the server cannot do yet of what the endpoint asks for.</summary>
-    /// <returns>It in words, with what helps; null: nothing is missing.</returns>
-    internal string? Problem()
+    /// <returns>Each thing in words, with what helps; none: nothing is missing.</returns>
+    internal IEnumerable<string> Problems()
     {
         if (listen.SocketPath is not null)
-            return $"{Name}: Unix sockets are not served yet. Listen on an address, or serve the application with Kestrel";
+            return [$"{Name}: Unix sockets are not served yet. Listen on an address, or serve the application with Kestrel"];
         if (listen.PipeName is not null)
-            return $"{Name}: named pipes are Windows' own. Listen on an address";
+            return [$"{Name}: named pipes are Windows' own. Listen on an address"];
         if (listen.IPEndPoint is null)
-            return $"{Name}: sockets that are open already (ListenHandle, UseSystemd) are not taken over yet. Listen on an address, or serve the application with Kestrel";
-        if (IsHttps)
-            return $"{Name}: HTTPS is not served yet. End it in front of the application (a proxy) and listen on http there, or serve the application with Kestrel";
-        // (Without HTTPS there is no HTTP/3 on Kestrel either, which goes on where HTTP/1.1 is there to fall back on. With no protocol at all it listens, and closes each connection without a word.)
-        if (listen.Protocols is not (HttpProtocols.Http1AndHttp2 or HttpProtocols.Http1AndHttp2AndHttp3))
-            return $"{Name}: Protocols = {listen.Protocols}. An endpoint without HTTPS serves HTTP/1.1 and HTTP/2 both, and cannot be held to one of them yet. Leave Protocols as it is";
+            return [$"{Name}: sockets that are open already (ListenHandle, UseSystemd) are not taken over yet. Listen on an address, or serve the application with Kestrel"];
+        List<string> problems = [];
+        if (listen.Protocols == HttpProtocols.None)
+            problems.Add("Protocols = None. An endpoint that speaks no version of HTTP closes each connection without a word. Say which it speaks, or leave Protocols as it is");
+        if (IsHttps && (listen.Protocols & HttpProtocols.Http3) != 0)
+            problems.Add($"Protocols = {listen.Protocols}. HTTP/3 is not served yet. Leave it out: clients go on in HTTP/2 or HTTP/1.1");
         if (HasMiddleware)
-            return $"{Name}: connection middleware (Use, UseConnectionLogging, UseConnectionHandler) sees a connection's octets, which HttpAsm's workers read themselves. Take it out, or serve the application with Kestrel";
-        return null;
+            problems.Add("connection middleware (Use, UseConnectionLogging, UseConnectionHandler" + (IsHttps ? ", UseHttps a second time" : null) + ") sees a connection's octets, which HttpAsm's workers read themselves. Take it out, or serve the application with Kestrel");
+        if (IsHttps)
+            problems.AddRange(KestrelSettings.Unserved(Https));
+        return problems.Select(problem => $"{Name}: {problem}");
     }
 }

@@ -36,13 +36,13 @@ internal sealed class HttpAsmTransport(HttpAsmServerOptions options, ILogger log
         }
     }
 
-    /// <summary>How many servers of the library's there are.</summary>
-    internal int Servers
+    /// <summary>The library's servers that there are now.</summary>
+    internal NativeServer[] Servers
     {
         get
         {
             lock (_servers)
-                return _servers.Count;
+                return [.. _servers];
         }
     }
 
@@ -66,13 +66,13 @@ internal sealed class HttpAsmTransport(HttpAsmServerOptions options, ILogger log
             throw Refuse($"{endpoint}: ConfigureKestrel adds this endpoint behind a call of ConfigureEndpointDefaults, where the server cannot see what is set for it. Set the defaults in a callback of their own before that "
                 + "one (ConfigureKestrel may be called again), or hand the callback to UseHttpAsm(options => ...), where the same lines work");
         // (Asked for all of them as the server starts. What comes here for the first time is a URL's, or the changed configuration's.)
-        if (watched.Problem() is { } problem)
-            throw Refuse(problem);
+        if (KestrelSettings.Refusal(watched.Problems()) is { } refusal)
+            throw Refusal = refusal;
         var address = (IPEndPoint)endpoint;
         NativeServer server = watched.IsLocalhost ? StartLocalhost(watched, address)
-            : address.Address.Equals(IPAddress.IPv6Any) ? Start(IPAddress.Any, address.Address, address.Port)       // (Kestrel's listener on [::] takes IPv4 clients too)
-            : address.AddressFamily == AddressFamily.InterNetworkV6 ? Start(null, address.Address, address.Port)
-            : Start(address.Address, null, address.Port);
+            : address.Address.Equals(IPAddress.IPv6Any) ? Start(watched, IPAddress.Any, address.Address, address.Port)      // (Kestrel's listener on [::] takes IPv4 clients too)
+            : address.AddressFamily == AddressFamily.InterNetworkV6 ? Start(watched, null, address.Address, address.Port)
+            : Start(watched, address.Address, null, address.Port);
         return new(new Listener(this, server, new IPEndPoint(address.Address, server.Port)));
     }
 
@@ -91,20 +91,21 @@ internal sealed class HttpAsmTransport(HttpAsmServerOptions options, ILogger log
         {
             NativeServer? both = watched.Loopbacks;
             watched.Loopbacks = null;
-            return both ?? Start(null, address.Address, address.Port);
+            return both ?? Start(watched, null, address.Address, address.Port);
         }
         try
         {
-            return watched.Loopbacks = Start(address.Address, IPAddress.IPv6Loopback, address.Port);
+            return watched.Loopbacks = Start(watched, address.Address, IPAddress.IPv6Loopback, address.Port);
         }
         catch (Exception e) when (e is SocketException or AddressInUseException)
         {
             // (One of the two is missing or taken. Whichever it is, each is asked for by itself then, and Kestrel hears of the one that fails, and says which.)
-            return Start(address.Address, null, address.Port);
+            return Start(watched, address.Address, null, address.Port);
         }
     }
 
-    /// <summary>Starts a server, with a dispatcher of its own.</summary>
+    /// <summary>Starts a server, with a dispatcher of its own, and TLS of its own.</summary>
+    /// <param name="watched">The endpoint.</param>
     /// <param name="four">The IPv4 address, or null.</param>
     /// <param name="six">The IPv6 address, or null.</param>
     /// <param name="port">The port.</param>
@@ -112,12 +113,29 @@ internal sealed class HttpAsmTransport(HttpAsmServerOptions options, ILogger log
     /// <exception cref="AddressInUseException">The port is taken.</exception>
     /// <exception cref="SocketException">It cannot listen there otherwise.</exception>
     /// <exception cref="IOException">There is no memory for a server, or no descriptor.</exception>
-    private NativeServer Start(IPAddress? four, IPAddress? six, int port)
+    /// <exception cref="NotSupportedException">The library does not sign with the key of a certificate, or cannot have it.</exception>
+    private NativeServer Start(WatchedEndpoint watched, IPAddress? four, IPAddress? six, int port)
     {
-        NativeServer server = NativeServer.Start(Dispatchers!(), options, four, six, port, logger);
-        lock (_servers)
-            _servers.Add(server);
-        return server;
+        TlsEndpoint? tls = null;
+        try
+        {
+            if (watched.IsHttps)
+                tls = new TlsEndpoint(watched.Name, watched.Https!, watched.Protocols, logger);
+            NativeServer server = NativeServer.Start(Dispatchers!(), options, watched.Protocols, tls, four, six, port, logger);
+            lock (_servers)
+                _servers.Add(server);
+            return server;
+        }
+        catch (NotSupportedException e)
+        {
+            tls?.Dispose();
+            throw Refusal = KestrelSettings.Refusal([$"{watched.Name}: {e.Message.TrimEnd('.')}"], e)!;
+        }
+        catch
+        {
+            tls?.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Refuses an endpoint.</summary>

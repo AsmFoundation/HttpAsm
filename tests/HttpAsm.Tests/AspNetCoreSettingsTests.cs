@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using HttpAsm.AspNetCore.Kestrel;
@@ -68,8 +69,11 @@ public sealed class AspNetCoreSettingsTests
     /// <summary>What an endpoint may ask for and does not get.</summary>
     private static readonly Verdict s_asked = Refused(nameof(WhatIsAskedForIsRefusedByName));
 
-    /// <summary>What is said of HTTPS: an endpoint that has it is refused, and without one nobody reads it.</summary>
-    private static readonly Verdict s_https = Refused(nameof(WhatIsAskedForIsRefusedByName));
+    /// <summary>Where the ways to ask for HTTPS are tried.</summary>
+    private static readonly Verdict s_https = Served($"{nameof(AspNetCoreHttpsTests)}.{nameof(AspNetCoreHttpsTests.ClientsSeeWhatTheySeeOnKestrel)}");
+
+    /// <summary>What an endpoint may ask of its HTTPS and does not get: as an object of the app's own, or a callback that answers each handshake.</summary>
+    private static readonly Verdict s_unread = Refused(nameof(WhatIsAskedForIsRefusedByName));
 
     /// <summary>Every member by which an app says something to Kestrel, how many overloads it has, and what becomes of it.</summary>
     private static readonly (Type Type, string Member, int Overloads, Verdict Verdict)[] s_surface =
@@ -81,7 +85,7 @@ public sealed class AspNetCoreSettingsTests
         (typeof(WebHostBuilderKestrelExtensions), "ConfigureKestrel", 2, s_ways),
         (typeof(WebHostBuilderSocketExtensions), "UseSockets", 2, s_changed),
         (typeof(WebHostBuilderNamedPipeExtensions), "UseNamedPipes", 2, Nothing("Windows' own: elsewhere it does nothing on Kestrel either")),
-        (typeof(WebHostBuilderQuicExtensions), "UseQuic", 2, Nothing("HTTP/3 wants HTTPS, and an endpoint that has it is refused")),
+        (typeof(WebHostBuilderQuicExtensions), "UseQuic", 2, Nothing("an endpoint that asks for HTTP/3 over HTTPS is refused, and nobody else reads QUIC's settings")),
 
         // The options.
         (typeof(KestrelServerOptions), "AddServerHeader", 1, Served(nameof(TheServerSaysItsNameUnlessItIsToldNotTo))),
@@ -144,28 +148,30 @@ public sealed class AspNetCoreSettingsTests
         (typeof(ListenOptions), "IPEndPoint", 1, Nothing("it only tells")),
         (typeof(ListenOptions), "KestrelServerOptions", 1, Nothing("it only tells")),
         (typeof(ListenOptions), "PipeName", 1, Nothing("it only tells")),
-        (typeof(ListenOptions), "Protocols", 1, Refused(nameof(WhatIsAskedForIsRefusedByName), $"{nameof(AspNetCoreEndpointsTests)}.{nameof(AspNetCoreEndpointsTests.ItAnswersOverBothVersionsAndSaysNothingElse)}")),
+        (typeof(ListenOptions), "Protocols", 1, Served($"{nameof(AspNetCoreEndpointsTests)}.{nameof(AspNetCoreEndpointsTests.OneVersionAloneTellsTheOthersClientsAsKestrelDoes)}",
+            $"{nameof(AspNetCoreEndpointsTests)}.{nameof(AspNetCoreEndpointsTests.ItAnswersOverBothVersionsAndSaysNothingElse)}", $"{nameof(AspNetCoreHttpsTests)}.{nameof(AspNetCoreHttpsTests.ClientsSeeWhatTheySeeOnKestrel)}",
+            nameof(WhatIsAskedForIsRefusedByName))),       // (None, and HTTP/3 over HTTPS, are refused)
         (typeof(ListenOptions), "SocketPath", 1, Nothing("it only tells")),
         (typeof(ListenOptions), "ToString", 1, Nothing("it only tells")),
         (typeof(ListenOptions), "Use", 1, s_asked),
         (typeof(ListenOptionsConnectionLoggingExtensions), "UseConnectionLogging", 2, s_asked),
-        (typeof(ListenOptionsHttpsExtensions), "UseHttps", 15, s_https),
+        (typeof(ListenOptionsHttpsExtensions), "UseHttps", 15, Served(s_https.Because[0], nameof(WhatIsAskedForIsRefusedByName))),     // (the five that take an object of the app's own, or a callback for each handshake, are refused)
 
         // HTTPS.
-        (typeof(HttpsConnectionAdapterOptions), "AllowAnyClientCertificate", 1, s_https),
-        (typeof(HttpsConnectionAdapterOptions), "CheckCertificateRevocation", 1, s_https),
-        (typeof(HttpsConnectionAdapterOptions), "ClientCertificateMode", 1, s_https),
-        (typeof(HttpsConnectionAdapterOptions), "ClientCertificateValidation", 1, s_https),
-        (typeof(HttpsConnectionAdapterOptions), "HandshakeTimeout", 1, s_https),
-        (typeof(HttpsConnectionAdapterOptions), "OnAuthenticate", 1, s_https),
+        (typeof(HttpsConnectionAdapterOptions), "AllowAnyClientCertificate", 1, Nothing("clients are asked for no certificate")),
+        (typeof(HttpsConnectionAdapterOptions), "CheckCertificateRevocation", 1, Nothing("clients are asked for no certificate")),
+        (typeof(HttpsConnectionAdapterOptions), "ClientCertificateMode", 1, s_unread),
+        (typeof(HttpsConnectionAdapterOptions), "ClientCertificateValidation", 1, Nothing("clients are asked for no certificate")),
+        (typeof(HttpsConnectionAdapterOptions), "HandshakeTimeout", 1, s_unread),
+        (typeof(HttpsConnectionAdapterOptions), "OnAuthenticate", 1, s_unread),
         (typeof(HttpsConnectionAdapterOptions), "ServerCertificate", 1, s_https),
         (typeof(HttpsConnectionAdapterOptions), "ServerCertificateChain", 1, s_https),
         (typeof(HttpsConnectionAdapterOptions), "ServerCertificateSelector", 1, s_https),
         (typeof(HttpsConnectionAdapterOptions), "SslProtocols", 1, s_https),
-        (typeof(HttpsConnectionAdapterOptions), "TlsClientHelloBytesCallback", 1, s_https),
-        (typeof(TlsHandshakeCallbackOptions), "HandshakeTimeout", 1, s_https),
-        (typeof(TlsHandshakeCallbackOptions), "OnConnection", 1, s_https),
-        (typeof(TlsHandshakeCallbackOptions), "OnConnectionState", 1, s_https),
+        (typeof(HttpsConnectionAdapterOptions), "TlsClientHelloBytesCallback", 1, s_unread),
+        (typeof(TlsHandshakeCallbackOptions), "HandshakeTimeout", 1, s_unread),
+        (typeof(TlsHandshakeCallbackOptions), "OnConnection", 1, s_unread),
+        (typeof(TlsHandshakeCallbackOptions), "OnConnectionState", 1, s_unread),
 
         // The configuration.
         (typeof(KestrelConfigurationLoader), "AnyIPEndpoint", 2, s_ways),
@@ -295,9 +301,11 @@ public sealed class AspNetCoreSettingsTests
     /// <param name="value">The value it has.</param>
     /// <returns>One that Kestrel takes as well: twice as much, for every limit has room above itself.</returns>
     /// <exception cref="NotSupportedException">A setting of a type that no setting had until now: say here what another value of it is.</exception>
-    private static object Another(Type type, object? value) => (value, Nullable.GetUnderlyingType(type) ?? type) switch
+    internal static object Another(Type type, object? value) => (value, Nullable.GetUnderlyingType(type) ?? type) switch
     {
         (bool isSet, _) => !isSet,
+        (SslProtocols versions, _) => versions ^ SslProtocols.Tls12,
+        (ClientCertificateMode mode, _) => mode == ClientCertificateMode.AllowCertificate ? ClientCertificateMode.NoCertificate : ClientCertificateMode.AllowCertificate,
         (int number, _) => number * 2,
         (long number, _) => number * 2,
         (TimeSpan span, _) => span == TimeSpan.MaxValue ? TimeSpan.FromSeconds(30) : span * 2,
@@ -397,11 +405,11 @@ public sealed class AspNetCoreSettingsTests
         string[] lines = Lines(await Assert.ThrowsAsync<NotSupportedException>(() => AspNetCoreApp.StartAsync("httpasm", builder =>
         {
             Set(builder, settings, Another);
-            builder.WebHost.UseUrls("https://*:1111");
+            builder.WebHost.UseUrls("https://*:1111").ConfigureKestrel(options => options.ConfigureHttpsDefaults(https => https.HandshakeTimeout *= 2));
             builder.Services.AddSingleton<IConnectionListenerFactory, NoTransport>();
             builder.WebHost.UseHttpAsm(options => options.ExecutionModel = HttpAsmExecutionModel.Singlethread);
         })));
-        Assert.Equal([.. settings, "ExecutionModel", "https://*:1111", "the transport HttpAsm.Tests.AspNetCoreSettingsTests+NoTransport"],
+        Assert.Equal([.. settings, "ExecutionModel", "https://*:1111: UseHttps: HandshakeTimeout", "the transport HttpAsm.Tests.AspNetCoreSettingsTests+NoTransport"],
             lines.Select(line => line.Split(line.Contains(" = ") ? " = " : ": ")[0]).OrderBy(name => Array.IndexOf(settings, name) is >= 0 and var at ? at : int.MaxValue));
 
         await using AspNetCoreApp app = await AspNetCoreApp.StartAsync("httpasm", builder =>
@@ -421,51 +429,134 @@ public sealed class AspNetCoreSettingsTests
 
     /// <summary>A wish of an endpoint at http://127.0.0.1:1111, in <c>ConfigureKestrel</c>.</summary>
     /// <param name="ask">Asks the endpoint for it.</param>
-    /// <param name="refused">What the line of the refusal begins with.</param>
+    /// <param name="refused">What each line of the refusal begins with.</param>
     /// <returns>The wish.</returns>
-    private static Wish Endpoint(Action<ListenOptions, X509Certificate2, string> ask, string refused) =>
+    private static Wish Endpoint(Action<ListenOptions, X509Certificate2, string> ask, params string[] refused) =>
         new((b, certificate, file) => b.WebHost.ConfigureKestrel(o => o.Listen(IPAddress.Loopback, 1111, listen => ask(listen, certificate, file))), refused);
 
-    /// <summary>What the refusal of HTTPS begins with.</summary>
-    private const string NoHttps = "https://127.0.0.1:1111: HTTPS is not served yet.";
+    /// <summary>A wish of the HTTPS settings of an endpoint at https://127.0.0.1:1111, in <c>ConfigureKestrel</c>.</summary>
+    /// <param name="ask">Asks the settings for it.</param>
+    /// <param name="refused">What the line of the refusal begins with, behind the endpoint's name.</param>
+    /// <returns>The wish.</returns>
+    private static Wish Https(Action<HttpsConnectionAdapterOptions> ask, string refused) => Endpoint((listen, certificate, _) => listen.UseHttps(certificate, ask), $"https://127.0.0.1:1111: UseHttps: {refused}");
+
+    /// <summary>What the refusal of HTTPS settings begins with that nobody can read.</summary>
+    private const string Unread = "https://127.0.0.1:1111: its HTTPS settings are an object of the application's own (UseHttps(HttpsConnectionAdapterOptions)), or a callback that answers each handshake";
 
     /// <summary>What the refusal of connection middleware begins with.</summary>
     private const string NoMiddleware = "http://127.0.0.1:1111: connection middleware (Use, UseConnectionLogging, UseConnectionHandler) sees a connection's octets";
 
+    /// <summary>The same over HTTPS.</summary>
+    private const string NoMiddlewareWithHttps = "https://127.0.0.1:1111: connection middleware (Use, UseConnectionLogging, UseConnectionHandler, UseHttps a second time) sees a connection's octets";
+
     /// <summary>What may be asked for, by name.</summary>
     private static readonly Dictionary<string, Wish> s_wishes = new()
     {
-        ["UseHttps(certificate)"] = Endpoint((listen, certificate, _) => listen.UseHttps(certificate), NoHttps),
-        ["UseHttps(certificate, configure)"] = Endpoint((listen, certificate, _) => listen.UseHttps(certificate, _ => { }), NoHttps),
-        ["UseHttps(file, password)"] = Endpoint((listen, _, file) => listen.UseHttps(file, "secret"), NoHttps),
-        ["UseHttps(file, password, configure)"] = Endpoint((listen, _, file) => listen.UseHttps(file, "secret", _ => { }), NoHttps),
-        ["UseHttps(configure)"] = Endpoint((listen, certificate, _) => listen.UseHttps(https => https.ServerCertificate = certificate), NoHttps),
-        ["UseHttps(options)"] = Endpoint((listen, certificate, _) => listen.UseHttps(new HttpsConnectionAdapterOptions { ServerCertificate = certificate }), NoHttps),
+        ["UseHttps(options)"] = Endpoint((listen, certificate, _) => listen.UseHttps(new HttpsConnectionAdapterOptions { ServerCertificate = certificate }), Unread),
+        ["UseHttps(options), beside others that can be read"] = new((b, certificate, _) => b.WebHost.ConfigureKestrel(o =>
+        {
+            o.Listen(IPAddress.Loopback, 2222, listen => listen.UseHttps(certificate));
+            o.Listen(IPAddress.Loopback, 1111, listen => listen.UseHttps(new HttpsConnectionAdapterOptions { ServerCertificate = certificate }));
+            o.Listen(IPAddress.Loopback, 3333, listen => listen.UseHttps(certificate));
+        }), Unread),
         ["UseHttps(selection callback)"] = Endpoint((listen, certificate, _) =>
-            listen.UseHttps((_, _, _, _) => new(new SslServerAuthenticationOptions { ServerCertificate = certificate }), new object()), NoHttps),
+            listen.UseHttps((_, _, _, _) => new(new SslServerAuthenticationOptions { ServerCertificate = certificate }), new object()), Unread),
+        ["UseHttps(selection callback, timeout)"] = Endpoint((listen, certificate, _) =>
+            listen.UseHttps((_, _, _, _) => new(new SslServerAuthenticationOptions { ServerCertificate = certificate }), new object(), TimeSpan.FromSeconds(5)), Unread),
         ["UseHttps(handshake callback)"] = Endpoint((listen, certificate, _) => listen.UseHttps(new TlsHandshakeCallbackOptions
         {
             OnConnection = _ => new(new SslServerAuthenticationOptions { ServerCertificate = certificate }),
-        }), NoHttps),
-        ["ConfigureHttpsDefaults, UseHttps()"] = new((b, certificate, _) => b.WebHost.ConfigureKestrel(o =>
+        }), Unread),
+        ["a client's certificate"] = Https(https => https.ClientCertificateMode = ClientCertificateMode.RequireCertificate, "ClientCertificateMode = RequireCertificate: it does not count yet; "),
+        ["a time limit for the handshake"] = Https(https => https.HandshakeTimeout = TimeSpan.FromSeconds(3), "HandshakeTimeout = 00:00:03: it does not count yet; "),
+        ["a callback over SslStream's options"] = Https(https => https.OnAuthenticate = (_, _) => { }, "OnAuthenticate = a callback: it does not count yet; "),
+#pragma warning disable CS0618, SYSLIB0039 // (What is obsolete an app may still ask for.)
+        ["a callback over a client's first octets"] = Https(https => https.TlsClientHelloBytesCallback = (_, _) => { }, "TlsClientHelloBytesCallback = a callback: it does not count yet; "),
+        ["TLS 1.1"] = Https(https => https.SslProtocols = SslProtocols.Tls11 | SslProtocols.Tls12, "SslProtocols = Tls11, Tls12: TLS 1.2 and 1.3 are spoken, and no older version"),
+#pragma warning restore CS0618, SYSLIB0039
+        ["HTTP/3 over HTTPS"] = Endpoint((listen, certificate, _) => listen.UseHttps(certificate).Protocols = HttpProtocols.Http1AndHttp2AndHttp3, "https://127.0.0.1:1111: Protocols = Http1AndHttp2AndHttp3. HTTP/3 is not served yet."),
+        ["a client's certificate by defaults, for two URLs"] = new((b, certificate, _) => b.WebHost.UseUrls("http://127.0.0.1:2222", "HTTPS://127.0.0.1:1111", "https://localhost:3333").ConfigureKestrel(o =>
+            o.ConfigureHttpsDefaults(https => (https.ServerCertificate, https.ClientCertificateMode) = (certificate, ClientCertificateMode.AllowCertificate))),
+            "HTTPS://127.0.0.1:1111: UseHttps: ClientCertificateMode = AllowCertificate: ", "https://localhost:3333: UseHttps: ClientCertificateMode = AllowCertificate: "),
+        ["a client's certificate by the configuration's defaults, for a URL"] = new((b, _, _) =>
         {
-            o.ConfigureHttpsDefaults(https => https.ServerCertificate = certificate);
-            o.Listen(IPAddress.Loopback, 1111, listen => listen.UseHttps());
-        }), NoHttps),
-        ["a URL with https"] = new((b, _, _) => b.WebHost.UseUrls("http://127.0.0.1:2222", "HTTPS://127.0.0.1:1111"), "HTTPS://127.0.0.1:1111: HTTPS is not served yet."),
-        ["the setting https_ports"] = new((b, _, _) => b.WebHost.UseSetting("https_ports", "1111"), "https://*:1111: HTTPS is not served yet."),
-        ["https in the configuration"] = new((b, _, file) =>
+            b.WebHost.UseSetting("https_ports", "1111");
+            b.Configuration["Kestrel:EndpointDefaults:ClientCertificateMode"] = "AllowCertificate";
+        }, "https://*:1111: UseHttps: ClientCertificateMode = AllowCertificate: "),
+        ["a client's certificate in the configuration"] = new((b, _, file) =>
         {
             b.Configuration["Kestrel:Endpoints:Web:Url"] = "https://127.0.0.1:1111";
+            b.Configuration["Kestrel:Endpoints:Web:ClientCertificateMode"] = "RequireCertificate";
             b.Configuration["Kestrel:Certificates:Default:Path"] = file;
             b.Configuration["Kestrel:Certificates:Default:Password"] = "secret";
-        }, NoHttps),
-        ["https in the configuration, by the client's name for the server"] = new((b, _, file) =>
+        }, "https://127.0.0.1:1111: UseHttps: ClientCertificateMode = RequireCertificate: "),
+        ["a client's certificate for one name"] = new((b, _, file) =>
         {
             b.Configuration["Kestrel:Endpoints:Web:Url"] = "https://127.0.0.1:1111";
             b.Configuration["Kestrel:Endpoints:Web:Sni:*:Certificate:Path"] = file;
             b.Configuration["Kestrel:Endpoints:Web:Sni:*:Certificate:Password"] = "secret";
-        }, NoHttps),
+            b.Configuration["Kestrel:Endpoints:Web:Sni:a.example.org:ClientCertificateMode"] = "RequireCertificate";
+            b.Configuration["Kestrel:Certificates:Default:Path"] = file;
+            b.Configuration["Kestrel:Certificates:Default:Password"] = "secret";
+        }, "https://127.0.0.1:1111: Sni:a.example.org: ClientCertificateMode = RequireCertificate: "),
+        ["a client's certificate for an endpoint, and so for its names"] = new((b, _, file) =>
+        {
+            b.Configuration["Kestrel:Endpoints:Web:Url"] = "https://127.0.0.1:1111";
+            b.Configuration["Kestrel:Endpoints:Web:ClientCertificateMode"] = "AllowCertificate";
+            b.Configuration["Kestrel:Endpoints:Web:Sni:a.example.org:ClientCertificateMode"] = "NoCertificate";
+            b.Configuration["Kestrel:Endpoints:Web:Sni:b.example.org:Protocols"] = "Http1";
+            b.Configuration["Kestrel:Certificates:Default:Path"] = file;
+            b.Configuration["Kestrel:Certificates:Default:Password"] = "secret";
+        }, "https://127.0.0.1:1111: UseHttps: ClientCertificateMode = AllowCertificate: ", "https://127.0.0.1:1111: Sni:b.example.org: ClientCertificateMode = AllowCertificate: "),
+        ["a key on a curve that TLS does not have"] = Endpoint((listen, _, _) => listen.UseHttps(HttpsCertificates.Alone("koblitz", ECDsa.Create(ECCurve.CreateFromValue("1.3.132.0.10")))),
+            "https://127.0.0.1:1111: The certificate CN=koblitz ("),
+        // (Which of the two has which names nobody can say from outside.)
+        ["names of two endpoints that go by one name"] = new((b, _, file) =>
+        {
+            foreach (string name in new[] { "One", "Two" })
+            {
+                b.Configuration[$"Kestrel:Endpoints:{name}:Url"] = "https://127.0.0.1:0";
+                b.Configuration[$"Kestrel:Endpoints:{name}:Sni:*:Certificate:Path"] = file;
+                b.Configuration[$"Kestrel:Endpoints:{name}:Sni:*:Certificate:Password"] = "secret";
+            }
+        }, "https://127.0.0.1:0: its HTTPS settings are an object of the application's own", "https://127.0.0.1:0: its HTTPS settings are an object of the application's own"),
+        ["Use before HTTPS"] = Endpoint((listen, certificate, _) =>
+        {
+            listen.Use(next => connection => next(connection));
+            listen.UseHttps(certificate);
+        }, NoMiddlewareWithHttps),
+        ["Use behind HTTPS"] = Endpoint((listen, certificate, _) => listen.UseHttps(certificate).Use(next => async connection =>
+        {
+            Assert.NotNull(connection.ConnectionId);
+            await next(connection);
+        }), NoMiddlewareWithHttps),
+        ["Use behind HTTPS that asks for nothing"] = Endpoint((listen, certificate, _) => listen.UseHttps(certificate).Use(next => async connection => await next(connection)), NoMiddlewareWithHttps),
+        ["UseConnectionLogging before HTTPS"] = Endpoint((listen, certificate, _) =>
+        {
+            listen.UseConnectionLogging();
+            listen.UseHttps(certificate);
+        }, NoMiddlewareWithHttps),
+        ["UseConnectionLogging behind HTTPS"] = Endpoint((listen, certificate, _) =>
+        {
+            listen.UseHttps(certificate);
+            listen.UseConnectionLogging();
+        }, NoMiddlewareWithHttps),
+        ["UseHttps twice"] = Endpoint((listen, certificate, _) => listen.UseHttps(certificate).UseHttps(certificate), NoMiddlewareWithHttps),
+        ["UseConnectionLogging behind HTTPS, by a callback for a configured endpoint"] = new((b, certificate, _) =>
+        {
+            b.Configuration["Kestrel:Endpoints:Web:Url"] = "https://127.0.0.1:1111";
+            b.WebHost.ConfigureKestrel((context, o) => o.Configure(context.Configuration.GetSection("Kestrel")).Endpoint("Web", web =>
+            {
+                web.HttpsOptions.ServerCertificate = certificate;
+                web.ListenOptions.UseConnectionLogging();
+            }));
+        }, NoMiddlewareWithHttps),
+        ["everything at once"] = Endpoint((listen, certificate, _) =>
+        {
+            listen.UseConnectionLogging();
+            listen.UseHttps(certificate, https => (https.ClientCertificateMode, https.HandshakeTimeout) = (ClientCertificateMode.DelayCertificate, TimeSpan.FromSeconds(3))).Protocols = HttpProtocols.Http1AndHttp2AndHttp3;
+        }, "https://127.0.0.1:1111: Protocols = Http1AndHttp2AndHttp3.", NoMiddlewareWithHttps, "https://127.0.0.1:1111: UseHttps: ClientCertificateMode = DelayCertificate: ",
+            "https://127.0.0.1:1111: UseHttps: HandshakeTimeout = 00:00:03: "),
         ["ListenUnixSocket"] = new((b, _, _) => b.WebHost.ConfigureKestrel(o => o.ListenUnixSocket("/tmp/an.app.sock")), "http://unix:/tmp/an.app.sock: Unix sockets are not served yet."),
         ["UnixSocketEndpoint"] = new((b, _, _) => b.WebHost.ConfigureKestrel(o => o.Configure().UnixSocketEndpoint("/tmp/an.app.sock")), "http://unix:/tmp/an.app.sock: Unix sockets are not served yet."),
         ["a Unix socket in the configuration"] = new((b, _, _) => b.Configuration["Kestrel:Endpoints:Web:Url"] = "http://unix:/tmp/an.app.sock", "http://unix:/tmp/an.app.sock: Unix sockets are not served yet."),
@@ -489,16 +580,13 @@ public sealed class AspNetCoreSettingsTests
                 Environment.SetEnvironmentVariable("LISTEN_FDS", null);
             }
         }), "http://<file handle>: sockets that are open already (ListenHandle, UseSystemd) are not taken over yet."),
-        ["HTTP/1.1 alone"] = Endpoint((listen, _, _) => listen.Protocols = HttpProtocols.Http1, "http://127.0.0.1:1111: Protocols = Http1."),
-        ["HTTP/2 alone"] = Endpoint((listen, _, _) => listen.Protocols = HttpProtocols.Http2, "http://127.0.0.1:1111: Protocols = Http2."),
-        ["HTTP/3 alone"] = Endpoint((listen, _, _) => listen.Protocols = HttpProtocols.Http3, "http://127.0.0.1:1111: Protocols = Http3."),
-        ["HTTP/1.1 and HTTP/3"] = Endpoint((listen, _, _) => listen.Protocols = HttpProtocols.Http1 | HttpProtocols.Http3, "http://127.0.0.1:1111: Protocols = Http1, Http3."),
         ["no protocol"] = Endpoint((listen, _, _) => listen.Protocols = HttpProtocols.None, "http://127.0.0.1:1111: Protocols = None."),
-        ["a protocol in the configuration"] = new((b, _, _) =>
+        ["no protocol over HTTPS"] = Endpoint((listen, certificate, _) => listen.UseHttps(certificate).Protocols = HttpProtocols.None, "https://127.0.0.1:1111: Protocols = None."),
+        ["no protocol in the configuration"] = new((b, _, _) =>
         {
             b.Configuration["Kestrel:Endpoints:Web:Url"] = "http://127.0.0.1:1111";
-            b.Configuration["Kestrel:Endpoints:Web:Protocols"] = "http2";
-        }, "http://127.0.0.1:1111: Protocols = Http2."),
+            b.Configuration["Kestrel:Endpoints:Web:Protocols"] = "none";
+        }, "http://127.0.0.1:1111: Protocols = None."),
         ["Use"] = Endpoint((listen, _, _) => listen.Use(next => connection => next(connection)), NoMiddleware),
         ["Use, which fails to be made"] = Endpoint((listen, _, _) => listen.Use(_ => throw new TimeZoneNotFoundException("mine")), NoMiddleware),
         ["UseConnectionLogging"] = Endpoint((listen, _, _) => listen.UseConnectionLogging(), NoMiddleware),
@@ -514,17 +602,16 @@ public sealed class AspNetCoreSettingsTests
         ["HTTPS by defaults in ConfigureKestrel"] = new((b, certificate, _) => b.WebHost.ConfigureKestrel(o => o.ConfigureEndpointDefaults(listen => listen.UseHttps(certificate))).UseUrls("http://127.0.0.1:1111"),
             "ConfigureEndpointDefaults, called in ConfigureKestrel, uses UseHttps: hand that callback to UseHttpAsm, or say it for each endpoint."),
         ["middleware by defaults in UseHttpAsm, for a URL"] = new((b, _, _) => b.WebHost.UseUrls("http://127.0.0.1:1111").UseHttpAsm(o => o.ConfigureEndpointDefaults(listen => listen.UseConnectionLogging())), NoMiddleware),
-        ["HTTPS by defaults in UseHttpAsm, for a URL"] = new((b, certificate, _) => b.WebHost.UseUrls("http://127.0.0.1:1111").UseHttpAsm(o => o.ConfigureEndpointDefaults(listen => listen.UseHttps(certificate))), NoHttps),
         ["a transport of the app's own"] = new((b, _, _) => b.Services.AddSingleton<IConnectionListenerFactory, NoTransport>(),
             "the transport HttpAsm.Tests.AspNetCoreSettingsTests+NoTransport: HttpAsm's workers open and read their sockets themselves"),
         ["options that the app made itself"] = new((b, _, _) => b.Services.AddSingleton(Options.Create(new KestrelServerOptions())), "IOptions<KestrelServerOptions> is registered by the application itself"),
         ["the model that is not there yet"] = new((b, _, _) => b.WebHost.UseHttpAsm(o => o.ExecutionModel = HttpAsmExecutionModel.Singlethread), "ExecutionModel = Singlethread: "),
         ["two endpoints, each for something else"] = new((b, _, _) => b.WebHost.ConfigureKestrel(o =>
         {
-            o.ListenAnyIP(1111, listen => listen.Protocols = HttpProtocols.Http1);
+            o.ListenAnyIP(1111, listen => listen.Protocols = HttpProtocols.None);
             o.ListenLocalhost(2222);
             o.ListenLocalhost(3333, listen => listen.UseConnectionLogging());
-        }), "http://[::]:1111: Protocols = Http1.", "http://localhost:3333: connection middleware"),
+        }), "http://[::]:1111: Protocols = None.", "http://localhost:3333: connection middleware"),
     };
 
     /// <summary>The wishes' names.</summary>
@@ -602,7 +689,7 @@ public sealed class AspNetCoreSettingsTests
         await using (AspNetCoreApp app = await AspNetCoreApp.StartAsync(server, builder => builder.WebHost.UseUrls("https://*:1111").ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0))))
             Assert.StartsWith("http://127.0.0.1:", Assert.Single(app.Addresses));
         await using (AspNetCoreApp app = await AspNetCoreApp.StartAsync(server, builder => builder.WebHost.UseUrls("http://127.0.0.1:0").PreferHostingUrls(true).ConfigureKestrel(options =>
-            options.Listen(IPAddress.IPv6Loopback, 1111, listen => listen.UseHttps(https => https.ServerCertificateSelector = (_, _) => null)))))
+            options.Listen(IPAddress.IPv6Loopback, 1111, listen => listen.UseHttps(https => (https.ServerCertificateSelector, https.HandshakeTimeout) = ((_, _) => null, TimeSpan.FromSeconds(3)))))))
             Assert.StartsWith("http://127.0.0.1:", Assert.Single(app.Addresses));
     }
 

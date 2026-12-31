@@ -2,7 +2,8 @@
 
 The server speaks HTTP/2 (RFC 9113) two ways: over TLS when ALPN chooses `h2`, and in the clear with prior
 knowledge - a connection whose first octets are the client preface. RFC 9113 deprecated the HTTP/1.1
-Upgrade to h2c, and HttpAsm does not offer it.
+Upgrade to h2c, and HttpAsm does not offer it. A server may be told to speak
+[one version alone](../../guide/server.md#one-version-alone).
 
 ## The engine
 

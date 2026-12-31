@@ -883,6 +883,12 @@ internal static class ServerIo
     /// posted to them (httpasm_upstream_post) alone; create refuses it beside a handler, ring slots, TLS or QUIC.
     /// </summary>
     public const ushort NoListen = 0x0040;
+
+    /// <summary>HTTPASM_SERVER_HTTP1_ONLY: HTTP/2's preface is answered with a GOAWAY that says HTTP_1_1_REQUIRED. In the clear alone: create refuses it beside a TLS configuration, whose protocols say what is spoken.</summary>
+    public const ushort Http1Only = 0x0080;
+
+    /// <summary>HTTPASM_SERVER_HTTP2_ONLY: an HTTP/1.x request is answered with a 400 that says why. In the clear alone, and never together with <see cref="Http1Only"/>: create refuses both.</summary>
+    public const ushort Http2Only = 0x0100;
 }
 
 /// <summary>httpasm_server_options (httpasm.h): 136 octets since phase G's two pointers joined after M4 step 11b's

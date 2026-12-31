@@ -187,6 +187,76 @@ public sealed unsafe class TlsNamesTests
     }
 
     /// <summary>
+    /// The versions of TLS are those of the configuration that serves the name, whatever the one speaks that the connection
+    /// started with: TLS 1.3 to a hello that offers it, 1.2 to one that does not, or where the name's configuration speaks 1.2
+    /// alone, and protocol_version where the two have none in common. A hello that offers both and is answered in 1.2 is not told
+    /// of a downgrade (our client would end the handshake: RFC 9846 4.2.3), for that configuration speaks nothing higher.
+    /// </summary>
+    /// <remarks>Until 2026-12-31 the version was settled under the first configuration, before the name was asked for: one of TLS 1.2 alone
+    /// for some name answered in 1.3.</remarks>
+    [Fact]
+    [Requirement("RFC6066-3-p13#1", "RFC9846-4.3.1-4#2", "RFC9846-E.2-1#1", "RFC9846-E.2-1#2", "RFC9846-E.2-1#3")]
+    public void SpeaksTheVersionsOfTheConfigurationChosen()
+    {
+        Platform.RequireLinuxX64();
+        (string Name, uint Flags)[] speaks = [("both", 0), ("1.2", TlsEngine.Tls12Only), ("1.3", TlsEngine.Tls13Only)];
+        var seen = new StringBuilder();
+        var expected = new StringBuilder();
+        foreach ((string first, uint firstFlags) in speaks)
+        {
+            foreach ((string name, uint flags) in speaks)
+            {
+                using var chosen = new TlsServerHarness(P384.Key, [P384.Certificate], groups: X25519, flags: flags);
+                nuint memory = (nuint)(2 * 16384) + chosen.Config.OutputMin + 4096;
+                foreach (string offered in new[] { "both", "1.2", "1.3" })
+                {
+                    using var sni = new SniScript { Decide = _ => (0, (nint)chosen.ConfigPointer) };
+                    using var server = new TlsServerHarness(P256.Key, [P256.Certificate], groups: X25519, flags: firstFlags, configure: c => sni.Install(c), memoryLength: memory);
+                    string answer;
+                    if (offered == "1.2")
+                    {
+                        using var client = new Tls12TestClient { ServerName = "x.example" };
+                        TlsServerHarness.Received r = server.Receive(client.Hello());
+                        answer = r.Answer < 0 ? $"alert {r.Event.Alert}" : $"{server.Version():x4}";
+                    }
+                    else
+                    {
+                        // (Its groups name the certificate's curve: TLS 1.2 has no other word for whether a client takes such a key, RFC 8422 5.1.)
+                        using var client = new TlsClientHarness(groups: [TlsEngine.X25519, TlsEngine.Secp384r1], flags: offered == "1.3" ? TlsEngine.Tls13Only : 0, serverName: "x.example");
+                        TlsPump.Seen run = TlsPump.Run(client, server);
+                        Assert.Equal(run.ClientConnected is null, run.ServerConnected is null);
+                        answer = run.ServerConnected is null ? $"alert {run.ServerAlert}" : $"{server.Version():x4}";
+                        if (run.ServerConnected is not null)
+                        {
+                            Assert.Equal(P384.Certificate, client.PeerChain()[0]);
+                        }
+                    }
+
+                    Assert.Equal(["x.example"], sni.Names);
+                    string what = $"from {first} to {name}, offered {offered}: ";
+                    seen.Append(what).Append(answer).Append('\n');
+                    expected.Append(what).Append((name, offered) switch
+                    {
+                        ("both" or "1.3", "both" or "1.3") => "0304",
+                        ("both" or "1.2", "1.2") or ("1.2", "both") => "0303",
+                        _ => "alert 70",
+                    }).Append('\n');
+                }
+            }
+        }
+
+        Assert.Equal(expected.ToString(), seen.ToString());
+
+        // The name is asked for first: a hello of TLS 1.1 to a name that nobody serves hears of the name.
+        using (var nobody = new SniScript { Decide = _ => (112, 0) })
+        using (var server = new TlsServerHarness(P256.Key, [P256.Certificate], groups: X25519, configure: c => nobody.Install(c)))
+        using (var client = new Tls12TestClient { ServerName = "nobody.example", LegacyVersion = 0x0302 })
+        {
+            Tls12ServerTests.Refused(server, client, server.Receive(client.Hello()), 112, "a name before a version");
+        }
+    }
+
+    /// <summary>
     /// The callback's refusals: an alert it answers ends the handshake with that alert, fatal (RFC
     /// 6066 3: unrecognized_name for a name the server does not serve, never as a warning; RFC 9846
     /// 9.2: missing_extension for a server that requires a name and got none); an answer that is
@@ -312,6 +382,9 @@ public sealed unsafe class TlsNamesTests
             ("another name", "a.example", "b.example", false),
             ("the name dropped", "a.example", null, false),
             ("a name added", null, "a.example", false),
+            ("a NUL in the same name", "a.example", "a\0example", false),
+            ("a name that is too long", "a.example", new string('a', 256), false),
+            ("a name that is too long, and none before", null, new string('a', 256), false),
         })
         {
             using var sni = new SniScript();

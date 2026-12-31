@@ -34,7 +34,7 @@ httpasm_server_destroy(server);
 | `refusal_status`, `refusal_retry_after` | 503, none | a full ring's answer over HTTP/1.1 |
 | `tls` | cleartext | HTTPS (see [HTTPS](https.md)) |
 | `quic`, `quic_connections`, `quic_retry_above` | no QUIC | HTTP/3 (see [HTTP/3](http3.md)) |
-| `flags` | - | `HTTPASM_SERVER_URING`, `_IPV4`, `_IPV6`, `_QUIC_RETRY`, `_NO_ALT_SVC` |
+| `flags` | - | `HTTPASM_SERVER_URING`, `_IPV4`, `_IPV6`, `_QUIC_RETRY`, `_NO_ALT_SVC`; `_HTTP1_ONLY`, `_HTTP2_ONLY` ([below](#one-version-alone)) |
 
 An unknown flag, or an option without what it needs, fails `httpasm_server_create` with `-EINVAL` rather than
 be ignored.
@@ -149,6 +149,18 @@ the version has none, or the limits are reached. Push before answering the excha
 
 **Footgun:** naming one family's address listens on that family alone, so a server told 127.0.0.1 never listens on
 IPv6 - name both, or set both flags. `httpasm_server_listening` tells what listens.
+
+## One version alone
+
+Not released yet. A server without TLS speaks HTTP/1.1 and HTTP/2 on its port, for a connection's first octets tell which one its client speaks: HTTP/2's preface (prior
+knowledge), or anything else. With one of two flags it speaks one of them, and tells the other's clients so before it closes:
+
+| Flag | Who comes with the other version |
+|---|---|
+| `HTTPASM_SERVER_HTTP1_ONLY` | HTTP/2's preface gets a GOAWAY frame with `HTTP_1_1_REQUIRED`, which its client reads as what to do instead |
+| `HTTPASM_SERVER_HTTP2_ONLY` | an HTTP/1.x request gets a 400 in HTTP/1.1, whose text says that the server speaks HTTP/2 alone, once its first line is whole; what is neither gets a GOAWAY frame with `PROTOCOL_ERROR` |
+
+Over TLS the configuration's protocols (`alpn`) say which versions are spoken. The two flags are refused beside `tls`, and so are both together.
 
 ## Ports
 

@@ -61,7 +61,10 @@ HTTPASM_QUIC_RETRY_NEVER    equ 0xFFFFFFFF  ; in .quic_retry_above, no flag: nev
 HTTPASM_SERVER_NO_ALT_SVC   equ 0x0010  ; (7d) no Alt-Svc advertisement of HTTP/3 on HTTPS answers (httpasm.h)
 HTTPASM_SERVER_XDP_COPY     equ 0x0020  ; (11b) AF_XDP in copy mode where zero-copy is refused: for tests (httpasm.h)
 HTTPASM_SERVER_NO_LISTEN    equ 0x0040  ; (M5's client, C0) no listener: the workers carry posted upstream requests alone
-HTTPASM_SERVER_FLAGS        equ HTTPASM_SERVER_URING | HTTPASM_SERVER_IPV4 | HTTPASM_SERVER_IPV6 | HTTPASM_SERVER_QUIC_RETRY | HTTPASM_SERVER_NO_ALT_SVC | HTTPASM_SERVER_XDP_COPY | HTTPASM_SERVER_NO_LISTEN ; every flag known
+; One version alone in the clear (httpasm.h). Over TLS the configuration's protocols say it, and neither is taken beside one.
+HTTPASM_SERVER_HTTP1_ONLY   equ 0x0080  ; HTTP/2's preface is answered with a GOAWAY, HTTP_1_1_REQUIRED
+HTTPASM_SERVER_HTTP2_ONLY   equ 0x0100  ; an HTTP/1.x request is answered with a 400 that says why
+HTTPASM_SERVER_FLAGS        equ HTTPASM_SERVER_URING | HTTPASM_SERVER_IPV4 | HTTPASM_SERVER_IPV6 | HTTPASM_SERVER_QUIC_RETRY | HTTPASM_SERVER_NO_ALT_SVC | HTTPASM_SERVER_XDP_COPY | HTTPASM_SERVER_NO_LISTEN | HTTPASM_SERVER_HTTP1_ONLY | HTTPASM_SERVER_HTTP2_ONLY ; every flag known
 ; (M4 step 11b) httpasm_server_xdp_stats's answer: the AF_XDP datapath's counts since the start, every worker's summed.
 struc httpasm_xdp_stats
     .received:          resq 1  ; frames taken from the NIC's rings and handed to QUIC
