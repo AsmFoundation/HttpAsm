@@ -85,6 +85,9 @@
  * there is no room and which ends the connection while the others are out, and a client that leaves then.
  * And (2026-12-31) a server that speaks HTTP/2 alone and a client of HTTP/1.1, who is told so (one_version_steps) or, without
  * memory for the words, is closed.
+ * And (2026-12-31) a server whose program judges its clients' certificates from another thread (judge_steps): one client that is let in, one that is gone by then.
+ * Without memory for the question a client is refused, for nobody could judge it: none is served that nobody asked about, and what the program kept
+ * with a connection comes back once (SCENARIO_JUDGED).
  * And answers whose 256 KiB the servers send from this program's memory (2026-12-30: lend, httpasm_exchange_respond_borrowed), from a handler
  * and from another thread: in a pipeline over HTTP/1.1, over HTTP/2 past their windows, over HTTP/3, the first two over TLS as well, and from the ring, out of their order and
  * to a client that leaves. Whatever fails, each body that a server took is this program's again when that server is gone, told once (SCENARIO_LENT).
@@ -305,8 +308,8 @@ enum { ROLE_OTHERS, ROLE_SCENARIO, ROLES };
  * connection more beside a full one, over HTTP/2 and over HTTP/3; (C4e) 58 with sessions resumed; (C5) 64 with the five
  * through proxies and the one with a pinned connection, and 80 since; 65 with the cookie store; (2026-12-28) 68 with
  * the server that has a ring; (2026-12-30) 74 with the five whose answers are lent and the ring's server for two of them;
- * (2026-12-31) 76 with the server of one version. */
-#define STEPS 80
+ * (2026-12-31) 76 with the server of one version, and 79 with the one whose program judges its clients' certificates: 96 since. */
+#define STEPS 96
 
 /* step: the scenario's step, moved on by its own thread alone (step_enter) and only once the
  * server's threads are done with the step before: every step is one connection, and the next
@@ -1368,6 +1371,12 @@ static uint8_t tls_server_h1_certificate[400], tls_both_certificate[8];
 static const uint8_t tls_server_h1_protocols[] = "\x08http/1.1";
 static const uint8_t tls_both_protocols[] = "\x02h2\x08http/1.1";
 
+/* (2026-12-31) Two for clients' certificates (judge_steps), under the same key and chain: a server's configuration that has each client show one, and leaves
+ * it to the program what it is worth; and a client's that shows the server's own, which nobody reads here. Built by build_tls with the others. */
+static httpasm_tls13_server_config tls_asking_config;
+static httpasm_tls13_client_config tls_showing_config;
+static uint8_t tls_asking_certificate[400], tls_showing_certificate[400];
+
 /* select_h1_once: (C3d step 4) 1 makes the HTTPS server's next accepted connection start under tls_server_h1_config,
  * so its ALPN chooses http/1.1; faults_tls_select takes it back to 0 on the server's worker. Set by tls_adopt_steps
  * before its first request and cleared again after its last (a request a failure kept from dialling leaves it set, and
@@ -1436,7 +1445,7 @@ static int scenario_connect;
  * supervisor). */
 static void connect_seen(int as);
 
-/* build_tls: the key loaded, the ticket key added, the three configurations initialized - and (C3d step 4) the
+/* build_tls: the key loaded, the ticket key added, the three configurations initialized - and (2026-12-31) judge_steps' two, (C3d step 4) the
  * adoption's two (tls_server_h1_config, tls_both_config).
  * Returns 0, or -1 when the library refused one (the program cannot test HTTPS then). */
 static int build_tls(void)
@@ -1483,6 +1492,18 @@ static int build_tls(void)
     if (httpasm_tls13_server_config_init(&tls_server_h1_config, chain, lengths, 1, tls_server_h1_certificate,
                                          sizeof tls_server_h1_certificate) != 0
         || httpasm_tls13_client_config_init(&tls_both_config, NULL, NULL, 0, tls_both_certificate, sizeof tls_both_certificate) != 0)
+        return -1;
+    /* (2026-12-31) judge_steps' pair */
+    tls_asking_config.key = &tls_key;
+    tls_asking_config.random = httpasm_tls_random;
+    tls_asking_config.time = httpasm_tls_time;
+    tls_asking_config.ticket_keys = &tls_ticket_keys;
+    tls_asking_config.flags = HTTPASM_TLS_CLIENT_AUTH_REQUIRE;
+    tls_showing_config.key = &tls_key;
+    tls_showing_config.random = httpasm_tls_random;
+    tls_showing_config.time = httpasm_tls_time;
+    if (httpasm_tls13_server_config_init(&tls_asking_config, chain, lengths, 1, tls_asking_certificate, sizeof tls_asking_certificate) != 0
+        || httpasm_tls13_client_config_init(&tls_showing_config, chain, lengths, 1, tls_showing_certificate, sizeof tls_showing_certificate) != 0)
         return -1;
     return 0;
 }
@@ -4532,6 +4553,10 @@ static int syscalls_fail;
  * (judge). A program would keep such a body for ever, or free it twice. */
 #define SCENARIO_LENT 96
 
+/* SCENARIO_JUDGED: (2026-12-31) scenario's answer when a client was served whose certificate nobody was asked about, or when a state that the program kept with a
+ * connection did not come back, or more than once (judge_steps): a failure (judge). */
+#define SCENARIO_JUDGED 95
+
 /* trust_pem: der as one PEM block labelled label (RFC 7468: base64, 64 characters a line) into
  * out. Returns its length. */
 static size_t trust_pem(char *out, const uint8_t *der, size_t der_length, const char *label)
@@ -4897,15 +4922,142 @@ static int one_version_steps(int answered)
     return heard == (ssize_t)sizeof told - 1 ? 0 : 20;
 }
 
+/* judge_asked: the question that judge_steps' server asked last, until somebody takes it to answer it. */
+static _Atomic(httpasm_tls_question *) judge_asked;
+
+/* judge_over: 1 once the scenario's thread takes no more questions: the server is about to stop. */
+static _Atomic int judge_over;
+
+/* judge_states: how many states judge_steps gave with its answers, less how many came back. */
+static _Atomic long judge_states;
+
+/* judge_answer: lets a client in, with a state for its connection. flags: HTTPASM_TLS_FORGET, HTTPASM_TLS_TICKETS. From any thread; inside the server's question, too. */
+static void judge_answer(httpasm_tls_question *question, uint32_t flags)
+{
+    atomic_fetch_add(&judge_states, 1);
+    if (httpasm_tls_answer(question, 0, flags, &judge_states) != 0)
+        atomic_fetch_sub(&judge_states, 1);
+}
+
+/* judge_later: judge_steps' server's tls_judge, on its worker. The scenario's thread is the one that answers; what it has not taken when the next question comes, or as it takes no more, is
+ * answered here: a client whose connect failed may have shown its certificate all the same, and a question that nobody answers keeps its connection, which would pass for a leak. The
+ * parameters are httpasm_tls_judge_fn's; the question alone is of use here. Returns HTTPASM_TLS_LATER. */
+static int judge_later(void *context, httpasm_tls_question *question, const httpasm_tls13_connection *tls, const httpasm_tls13_server_config *config)
+{
+    (void)context;
+    (void)tls;
+    (void)config;
+    httpasm_tls_question *left = atomic_exchange(&judge_asked, question);
+    if (left != NULL)
+        judge_answer(left, 0);
+    /* (in this order: either this sees that nobody takes any more, or whoever said so finds the question) */
+    if (atomic_load(&judge_over) && (left = atomic_exchange(&judge_asked, NULL)) != NULL)
+        judge_answer(left, 0);
+    return HTTPASM_TLS_LATER;
+}
+
+/* judge_back: its connection_end: a state that was kept with a connection is the program's again. context: nothing; state: what judge_answer gave. */
+static void judge_back(void *context, void *state)
+{
+    (void)context;
+    if (state == (void *)&judge_states)
+        atomic_fetch_sub(&judge_states, 1);
+}
+
+/* judge_take: the next question, waited for for 300 ms at the most. Returns it, or NULL: a failure kept the client out, or the question from being made. */
+static httpasm_tls_question *judge_take(void)
+{
+    for (int ms = 0; ms < 300; ms++) {
+        httpasm_tls_question *question = atomic_exchange(&judge_asked, NULL);
+        if (question != NULL)
+            return question;
+        usleep(1000);
+    }
+    return NULL;
+}
+
+/* judge_steps: (2026-12-31) a server whose program judges the certificates of its clients (options.tls_judge), from the scenario's thread, and two clients that show one: the first is let
+ * in and asks for something, the second has left when its answer comes. Both speak TLS 1.3, where a client's handshake is over before the server's program is asked. answered: as
+ * pipeline_steps has it. Returns 0; 21 when the server could not be created or started, or a client did not get what it came for; or SCENARIO_JUDGED (its words). */
+static int judge_steps(int answered)
+{
+    httpasm_server_options o;
+    memset(&o, 0, sizeof o);
+    o.handler = handler;
+    o.workers = 1;
+    o.flags = scenario_flags;
+    o.address4 = htonl(INADDR_LOOPBACK);
+    o.tls = &tls_asking_config;
+    o.tls_judge = judge_later;
+    o.connection_end = judge_back;
+    atomic_store(&judge_asked, NULL);
+    atomic_store(&judge_over, 0);
+    atomic_store(&judge_states, 0);
+    step_enter("a server whose program judges its clients' certificates: its create and start");
+    int error = 0, result = 0, unasked = 0;
+    httpasm_server *s = httpasm_server_create(&o, &error);
+    if (s == NULL)
+        return 21;
+    if (httpasm_server_start(s) != 0) {
+        httpasm_server_destroy(s);
+        return 21;
+    }
+    httpasm_address at = loopback_address(httpasm_server_port(s));
+    httpasm_tls13_client_options options;
+    memset(&options, 0, sizeof options);
+
+    step_enter("a client whose certificate the program judges, let in");
+    httpasm_client *c = answered ? httpasm_client_connect_tls(&at, 3000, &tls_showing_config, &options, &error) : NULL;
+    if (c != NULL) {
+        httpasm_tls_question *question = judge_take();
+        if (question != NULL)
+            judge_answer(question, HTTPASM_TLS_FORGET | HTTPASM_TLS_TICKETS);
+        int served = client_get(c, "/") == 0;
+        unasked = served && question == NULL;
+        if (!served)
+            result = 21;
+        httpasm_client_close(c);
+    } else if (answered) {
+        result = 21;
+    }
+
+    step_enter("a client whose certificate the program judges, gone by the answer");
+    c = answered ? httpasm_client_connect_tls(&at, 3000, &tls_showing_config, &options, &error) : NULL;
+    if (c != NULL) {
+        httpasm_tls_question *question = judge_take();
+        httpasm_client_close(c);
+        usleep(2000);                           /* (the worker does not hear of it: it reads nothing of a client that is judged) */
+        if (question != NULL)
+            judge_answer(question, 0);
+    } else if (answered) {
+        result = 21;
+    }
+
+    /* What nobody took: a client whose connect failed left it (judge_later). */
+    atomic_store(&judge_over, 1);
+    httpasm_tls_question *left = atomic_exchange(&judge_asked, NULL);
+    if (left != NULL)
+        judge_answer(left, 0);
+    httpasm_server_stop(s);
+    httpasm_server_destroy(s);
+    long states = atomic_load(&judge_states);
+    if (unasked || states != 0) {
+        fprintf(stderr, "faults: %s; %ld states of the program's kept with connections, less those that came back\n",
+                unasked ? "a client was served whose certificate nobody was asked about" : "each client that was served had been judged", states);
+        return SCENARIO_JUDGED;
+    }
+    return result;
+}
+
 /* scenario: both halves, cleartext then HTTPS (HTTPS first when scenario_https_first is set),
  * then the trust stores' step (first when scenario_trust_first is set), (C5) the cookie store's, (2026-12-28) the ring's and (2026-12-31) the one
- * version's, from step 0. Returns 0
+ * version's and the judge's, from step 0. Returns 0
  * when all went whole, else the first failure code (1-4, 12 and 13 the cleartext steps' - 12 the
  * fetches', 13 the online verification's -, 5-8 and 17 the HTTPS steps', 9-11 the trust and CRL
- * stores', 18 the cookie store's, 19 a server's with a ring, 20 one's of one version), as cleartext_steps, https_steps, trust_steps, cookie_steps,
- * pipeline_steps and one_version_steps report them - but
+ * stores', 18 the cookie store's, 19 a server's with a ring, 20 one's of one version, 21 one's whose program judges), as cleartext_steps, https_steps, trust_steps, cookie_steps,
+ * pipeline_steps, one_version_steps and judge_steps report them - but
  * SCENARIO_PARTIAL from the last goes before what came before it, and (M5's client, C4e) SCENARIO_LEAK before all of them
- * when a block the library asked for is left (blocks_left prints which), and (C5) SCENARIO_KEPT and (2026-12-30) SCENARIO_LENT behind that one. */
+ * when a block the library asked for is left (blocks_left prints which), and (C5) SCENARIO_KEPT, (2026-12-30) SCENARIO_LENT and (2026-12-31) SCENARIO_JUDGED behind that one. */
 static int scenario(void)
 {
     step_reset();
@@ -4922,6 +5074,7 @@ static int scenario(void)
     int answered = first == 0 && second == 0;
     int pipelines = pipeline_steps(answered, 0), lent_too = pipeline_steps(answered && pipelines == 0, 1);
     int versions = one_version_steps(answered && pipelines == 0 && lent_too == 0);
+    int judged = judge_steps(answered && pipelines == 0 && lent_too == 0 && versions == 0);
     if (blocks_left() != 0)
         return SCENARIO_LEAK;
     if (atomic_load(&seal_kept) != 0)
@@ -4930,9 +5083,12 @@ static int scenario(void)
         fprintf(stderr, "faults: %ld bodies lent, given back %ld times\n", atomic_load(&lent_taken), atomic_load(&lent_over));
         return SCENARIO_LENT;
     }
+    if (judged == SCENARIO_JUDGED)
+        return SCENARIO_JUDGED;
     if (cookies == SCENARIO_PARTIAL)
         return SCENARIO_PARTIAL;
-    return first != 0 ? first : second != 0 ? second : trusted != 0 ? trusted : cookies != 0 ? cookies : pipelines != 0 ? pipelines : lent_too != 0 ? lent_too : versions;
+    return first != 0 ? first : second != 0 ? second : trusted != 0 ? trusted : cookies != 0 ? cookies : pipelines != 0 ? pipelines : lent_too != 0 ? lent_too
+        : versions != 0 ? versions : judged;
 }
 
 /* ---- 2. System calls: a seccomp filter failing one, with an errno. */
@@ -4960,7 +5116,7 @@ static int fail_syscall(int nr, int err)
  * 1-4: the cleartext step whose API reported the failure, 5-8: the HTTPS step's, 9-10: the trust
  * stores' load and load_system, 11: the CRL store's load, 12: a fetch, 13: an online
  * verification, 14: (M4 step 6b) a QUIC request, 15: (M4 step 9d) the HTTP/3 client's step, 16: (M5's merge of phase G)
- * the upstream client's step, 17: (M5's C1) the upstream client's TLS member's step, 18: (C5) the cookie store, 19: the server with a ring, 20: the one of one version, 100: the filter could not be
+ * the upstream client's step, 17: (M5's C1) the upstream client's TLS member's step, 18: (C5) the cookie store, 19: the server with a ring, 20: the one of one version, 21: the one whose program judges, 100: the filter could not be
  * installed) - the evidence that the injected failures reach
  * the library
  * rather than passing unnoticed. SCENARIO_PARTIAL (99) is never counted: judge fails it. */
@@ -5006,6 +5162,10 @@ static int judge(int status, const struct rusage *usage, char *how, size_t how_s
     }
     if (WEXITSTATUS(status) == SCENARIO_LENT) {
         snprintf(how, how_size, "a lent body was not given back, or more than once (its own line says how many)");
+        return -1;
+    }
+    if (WEXITSTATUS(status) == SCENARIO_JUDGED) {
+        snprintf(how, how_size, "a client was served unjudged, or what was kept with a connection did not come back once (its own line says which)");
         return -1;
     }
     double cpu = (double)(usage->ru_utime.tv_sec + usage->ru_stime.tv_sec) + (usage->ru_utime.tv_usec + usage->ru_stime.tv_usec) / 1e6;
@@ -7021,10 +7181,10 @@ int main(int argc, char **argv)
            "%ld at its send; HTTPS: %ld at create, %ld at start, %ld at the client's TLS connect, %ld at its send; trust "
            "stores: %ld at load, %ld at load_system; CRL stores: %ld at load; fetches: %ld; online verifications: %ld; QUIC "
            "requests: %ld; (M4 step 9d) the HTTP/3 client: %ld; (M5's merge of phase G) the upstream client: %ld; the cookie "
-           "store: %ld; the server with a ring: %ld; the server of one version: %ld; %ld without a filter; the most CPU a child used: %.2f s (the limit is %.1f s)\n",
+           "store: %ld; the server with a ring: %ld; the server of one version: %ld; the server whose program judges: %ld; %ld without a filter; the most CPU a child used: %.2f s (the limit is %.1f s)\n",
            outcomes[0], outcomes[1], outcomes[2], outcomes[3], outcomes[4], outcomes[5], outcomes[6], outcomes[7], outcomes[8],
            outcomes[9], outcomes[10], outcomes[11], outcomes[12], outcomes[13], outcomes[14], outcomes[15], outcomes[16],
-           outcomes[18], outcomes[19], outcomes[20], outcomes[100], child_cpu_most, CHILD_CPU_LIMIT);
+           outcomes[18], outcomes[19], outcomes[20], outcomes[21], outcomes[100], child_cpu_most, CHILD_CPU_LIMIT);
 
     int exhausted = exhaustion_all();
     return failures + syscall_failures + sweep_failures + datapath_failures + exhausted == 0 ? 0 : 1;

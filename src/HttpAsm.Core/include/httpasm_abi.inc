@@ -2842,7 +2842,9 @@ HTTPASM_TLS_EVENT_CONNECTED     equ 1       ; the handshake completed
 HTTPASM_TLS_EVENT_DATA          equ 2       ; application data: .data, .length, inside the input given
 HTTPASM_TLS_EVENT_CLOSED        equ 3       ; the peer's close_notify: it sends nothing more
 HTTPASM_TLS_EVENT_FAILED        equ 4       ; the connection failed: .alert (ours, sent; or the peer's)
-HTTPASM_TLS_EVENT_AUTHENTICATED equ 5       ; the client answered our post-handshake CertificateRequest
+HTTPASM_TLS_EVENT_AUTHENTICATED equ 5       ; a TLS 1.2 client proved its certificate, its handshake not over yet: the
+                                            ; moment to refuse it (httpasm_tls13_abort); or a client answered our
+                                            ; post-handshake CertificateRequest
                                             ; (its chain: httpasm_tls13_peer_certificates; 0 entries: declined)
 HTTPASM_TLS_EVENT_TICKET        equ 6       ; a client's: a NewSessionTicket came; .length is the
                                             ; session's octets httpasm_tls13_session_save writes now

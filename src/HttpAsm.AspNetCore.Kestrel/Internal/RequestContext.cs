@@ -144,6 +144,12 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
     private bool _remoteIsSet;
     /// <summary>The connection's id, once the app has asked for it or set it.</summary>
     private string? _connectionId;
+    /// <summary>What the connection's TLS agreed on, if it has any.</summary>
+    private Handshake _handshake;
+    /// <summary>What the server keeps with the connection (null: nothing, for its client showed no certificate).</summary>
+    private ClientConnection? _client;
+    /// <summary>What the app was told of the connection's TLS (null: it has not asked).</summary>
+    private AppTls? _tls;
     /// <summary>The target that <see cref="_lastPath"/> and <see cref="_lastQuery"/> were made of, as it came. A server is asked
     /// for few targets again and again, so the three strings mostly serve the next request as well.</summary>
     private string _lastTarget = "/";
@@ -218,6 +224,8 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
         }
         LocalIpAddress = _dispatcher.LocalAddress(peer);
         LocalPort = _dispatcher.LocalPort;
+        if (_dispatcher.KeepsClients)
+            _client = ClientConnection.Of(exchange);
         return 0;
     }
 
@@ -401,6 +409,7 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
     /// <summary>What the app failed with, logged: its exception, or the cancellation that it let go.</summary>
     /// <param name="processing">Its task: faulted or cancelled.</param>
     /// <returns>The exception as the app threw it.</returns>
+    /// <exception cref="UnreachableException">The task succeeded: nobody asks about one that did.</exception>
     private Exception FailureOf(Task processing)
     {
         try
@@ -570,6 +579,8 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
         _remoteIsSet = false;
         RemotePort = LocalPort = 0;
         _connectionId = null;
+        _client = null;
+        _tls = null;
         Endpoint = null;
         _statusCode = 200;
         _reasonPhrase = null;
@@ -914,7 +925,8 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
             _ => Encoding.ASCII.GetString(r->Method, (int)r->MethodLength),
         };
         Protocol = r->Version switch { 20 => "HTTP/2", 10 => "HTTP/1.0", _ => "HTTP/1.1" };
-        Scheme = Native.ExchangeTls(_exchange) != 0 ? "https" : "http";
+        _handshake.Read(Native.ExchangeTls(_exchange));
+        Scheme = _handshake.Version != 0 ? "https" : "http";
         var target = new ReadOnlySpan<byte>(r->Target, (int)r->TargetLength);
         // (By the form as well: "a:1" is an authority behind CONNECT. A target with anything but ASCII is made anew each time.)
         if (r->TargetForm != _lastForm || !Ascii.Equals(target, _lastTarget))
@@ -1155,6 +1167,11 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
         get => _connectionId ??= _peer.ToIPAddress() is { } address ? new IPEndPoint(address, _peer.Port).ToString() : string.Empty;
         set => _connectionId = value;
     }
+
+    // ---- ITlsConnectionFeature, ITlsHandshakeFeature, ITlsApplicationProtocolFeature ---------------------------
+
+    /// <summary>What the app is told of its connection's TLS, whatever it made of <see cref="Scheme"/>: made as it asks, one for the request. Null: the connection has none.</summary>
+    internal AppTls? Tls => _tls ??= _handshake.Version == 0 ? null : new AppTls(in _handshake, _client?.Certificate);
 
     // ---- IHttpResponseFeature -----------------------------------------------------------------------------
 

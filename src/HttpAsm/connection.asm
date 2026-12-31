@@ -248,7 +248,8 @@ lru_unlink:
 ; ha_conn_expire: the connection's window ended (its deadline passed); this judges it. The idle
 ; timeout is a window, not a limit on how long a transfer may take:
 ;   - lingering after a closing response (C_DRAINING): the linger is over, close;
-;   - a deferred exchange holds the connection: a new window (the handler decides);
+;   - a deferred exchange holds the connection: a new window (the handler decides). But one that waits for the program's word on its client's
+;     certificate (TC_HELD) is in its handshake still, which has one window whoever takes the time: it closes;
 ;   - nothing in progress is idleness, and closes. That means no output waiting, and HTTP/1.1
 ;     between requests or within a head, or HTTP/2 with no active stream. Octets do not matter
 ;     here: a head's trickle (slowloris) and HTTP/2's control frames (PING) are not progress;
@@ -292,7 +293,7 @@ ha_conn_expire:
     test    dword [rbx + conn.flags], C_DRAINING
     jnz     .close
     cmp     dword [rbx + conn.deferred], 0
-    jne     .keep
+    jne     .deferred
     mov     rsi, [rbx + conn.worker]
     mov     rsi, [rsi + worker.server]
     mov     r12d, [rsi + server.min_rate]
@@ -365,6 +366,12 @@ ha_conn_expire:
 .kept:
     mov     eax, 1
     jmp     .out
+.deferred:
+    mov     rax, [rbx + conn.tls]
+    test    rax, rax
+    jz      .keep
+    test    dword [rax + tlsc.flags], TC_HELD
+    jz      .keep
 .close:
     xor     eax, eax
 .out:
@@ -596,7 +603,8 @@ ha_conn_reap:
 ; first (ha_tls_free) - and (M5's client, C3a) an HTTP/2 upstream connection's block (upx.h2: kept
 ; until here so a routine that closed the connection may still read it until the batch ends), its output wiped
 ; where requests' credentials still stood in it (C5: uh2.secret). A server's connection gives its worker the buffers back
-; that it holds (closed in the middle of a message, or of an answer), rather than free them.
+; that it holds (closed in the middle of a message, or of an answer), rather than free them, and the program what it kept with the
+; connection (options.connection_end), last of all: nobody names the connection any more.
 ; In: rdi = conn. Keeps rbx, rbp, r12-r15.
 global ha_conn_free:function hidden (ha_conn_free.end - ha_conn_free)
 align 16
@@ -615,6 +623,15 @@ ha_conn_free:
     call    ha_output_give                  ; (nothing without one)
     mov     rdi, rbx
     call    ha_ahead_free                   ; (likewise)
+    mov     rsi, [rbx + conn.kept]
+    test    rsi, rsi
+    jz      .record
+    mov     rax, [rbx + conn.worker]
+    mov     rax, [rax + worker.server]
+    cmp     qword [rax + server.connection_end], 0
+    je      .record
+    mov     rdi, [rax + server.connection_end_context]
+    call    [rax + server.connection_end]
     jmp     .record
 .upstream:
     ; An upstream connection's input past HA_UP_MAP_THRESHOLD is a mapping (upstream.asm's

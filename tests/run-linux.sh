@@ -130,8 +130,10 @@ on_linux() {
 echpeer_env=""
 if [ "$runner" != docker ]; then
   # (go: the PATH's, else the newest of a runner's toolcache or /usr/local/go: GOTOOLCHAIN
-  # switches it to the pinned release either way)
-  on_linux "cd '$(lpath "$here/tests/interop/echpeer")' && go=\$(command -v go || ls -d /opt/hostedtoolcache/go/*/x64/bin/go /usr/local/go/bin/go 2>/dev/null | sort -V | tail -1) && [ -n \"\$go\" ] && GOTOOLCHAIN=go1.24.4 CGO_ENABLED=0 \"\$go\" build -trimpath -o '$(lpath "$tools")/echpeer' ." \
+  # switches it to the pinned release either way, which it fetches: three times, as a network's
+  # hiccup is not the code's failure)
+  on_linux "cd '$(lpath "$here/tests/interop/echpeer")' && go=\$(command -v go || ls -d /opt/hostedtoolcache/go/*/x64/bin/go /usr/local/go/bin/go 2>/dev/null | sort -V | tail -1) && [ -n \"\$go\" ] \
+    && for try in 1 2 3; do GOTOOLCHAIN=go1.24.4 CGO_ENABLED=0 \"\$go\" build -trimpath -o '$(lpath "$tools")/echpeer' . && exit 0; sleep 10; done; exit 1" \
     || { echo "run-linux.sh: the ECH interop peer did not build: Go 1.21 or later must be on the Linux side" >&2; exit 2; }
   echpeer_env="HTTPASM_ECHPEER='$(lpath "$tools")/echpeer' HTTPASM_REQUIRE_ECHPEER=1"
   # (4g) OpenSSL 3.5.9, the certificate compression peer: its path is the build's last line

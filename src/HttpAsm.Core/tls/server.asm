@@ -1943,10 +1943,19 @@ ha_tls_server_message:
     or      dword [rbx + httpasm_tls13_connection.flags], TF_PEER_FINISHED
     mov     dword [rbx + httpasm_tls13_connection.state], TS_CONNECTED
     ; the tickets this connection owes (4e, 4.7.1), under our application key now that the
-    ; resumption secret is made: as many as fit, each a fresh PSK
+    ; resumption secret is made: as many as fit, each a fresh PSK. But where the caller judges the client's certificate
+    ; itself they wait for its word (httpasm_tls13_hold_tickets): who comes back with one shows no certificate
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_TICKETS_HELD
+    jz      .tickets_go
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_PEER_CHAIN
+    jz      .tickets_go                     ; (nobody asked for one, or a session goes on)
+    cmp     dword [rbx + httpasm_tls13_connection.peer_count], 0
+    jne     .handshake_over
+.tickets_go:
     call    ha_tls_tickets_send
     test    eax, eax
     jnz     .answer                         ; (the random source failed: internal_error)
+.handshake_over:
     mov     eax, TM_BOUNDARY | TM_CONNECTED
     jmp     .answer
 

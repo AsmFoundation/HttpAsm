@@ -11,6 +11,10 @@ a chain of resumptions does not stretch it.
 client's chain or its SCTs - that validation, so a configuration with a trust store resumes a ticket with a
 certificate behind it only when the issuing handshake validated it.
 
+**A client whose certificate the program judges gets no ticket** unless the program says so (not in 0.1.0-prerelease1). The engine makes tickets as it takes the client's last flight, before anybody could judge, and whoever comes back with
+one shows no certificate: a client that is refused would come in the next time. `httpasm_tls13_hold_tickets` keeps them back and `httpasm_tls13_give_tickets` lets them go. The server does both by itself where it has a `tls_judge`, by the answer's
+`HTTPASM_TLS_TICKETS`.
+
 **Ticket requests** (RFC 9149): a client may ask how many tickets it wants after a full and a resumed
 handshake.
 

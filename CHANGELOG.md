@@ -19,12 +19,32 @@ slowly. On io_uring a test with windows of 400 ms met it in one run of twenty on
 
 A handshake and the request behind it shared one window of `idle_timeout_ms`. A client that needed most of it to shake hands was closed as idle right behind its handshake, before it could ask for anything. With the default of 60 seconds hardly anybody will have met that; with 400 ms a .NET client did, whose first handshake takes about that long on a busy machine. It is so in 0.1.0-prerelease1 ([Idle timeouts are windows](docs/architecture/engine/timers.md#idle-timeouts-are-windows)).
 
+### Added: clients' certificates for ASP.NET Core applications (2026-12-31)
+
+`ClientCertificateMode` (`AllowCertificate`, `RequireCertificate`), `ClientCertificateValidation`, `AllowAnyClientCertificate` and `CheckCertificateRevocation` do what they do on Kestrel: in code and in the configuration, for an endpoint and for one of its names. A request has the certificate in `Connection.ClientCertificate`, and what its connection's TLS agreed on in `ITlsConnectionFeature`,
+`ITlsHandshakeFeature` and `ITlsApplicationProtocolFeature`. The callback runs on the thread pool, and the worker serves its other connections meanwhile. The tests have eleven kinds of clients come to both servers in 22 such settings ([Clients' certificates](docs/guide/aspnetcore.md#clients-certificates), with what differs).
+
+### Added: `tls_judge`, for a server whose program judges its clients' certificates (2026-12-31)
+
+Without a trust store the engine proves that a client holds its certificate's key, and a handler had to look at the certificate with each request, when the connection was made and a ticket for the next one was out. `httpasm_server_options.tls_judge` is asked once for each connection whose client shows a certificate, before anything of its requests is acted on. It says yes, an alert, or
+`HTTPASM_TLS_LATER`, and then `httpasm_tls_answer` says it from any thread ([Judging clients' certificates](docs/guide/https.md#judging-clients-certificates)).
+
+A program may keep something with a connection: by that answer, or by `httpasm_exchange_connection_state` from a request. `connection_end` gives it back once the connection is gone. With `HTTPASM_TLS_FORGET` a connection over TLS 1.3 holds 68 KiB less from its handshake's end on.
+
+For whoever drives the engine without the server: `httpasm_tls13_abort` ends a connection with an alert of the caller's, `httpasm_tls13_hold_tickets` keeps a client's tickets back until it is judged, and `httpasm_tls13_give_tickets` lets them go.
+
+### Changed: a server's engine tells of a TLS 1.2 client's certificate inside the handshake; `httpasm_server_options` has 168 octets (2026-12-31)
+
+`HTTPASM_TLS_EVENT_AUTHENTICATED` meant the answer to `httpasm_tls13_request_certificate` alone. A server's engine says it now as well where a TLS 1.2 client's certificate is there and its signature holds, before the handshake is over: the moment in which that client can be refused. A loop of your own that takes the event for an answer behind the handshake has to look at `httpasm_tls13_version` too; one that passes it over goes on as before.
+
+The options have four new fields at their end. Compile against the new header.
+
 ### Added: HTTPS for ASP.NET Core applications (2026-12-31)
 
 An application asks for it as it does on Kestrel, and finds the same: `UseHttps` with a certificate, a file or a store's, `ConfigureHttpsDefaults`, an `https` URL, the certificates, endpoints and names (`Sni`) of its configuration, a `ServerCertificateSelector`, .NET's development certificate. TLS 1.3 and 1.2 are HttpAsm's own, and the workers make the handshakes. The tests ask both servers for it in 82 ways and have .NET's own client
 compare them ([HTTPS](docs/guide/aspnetcore.md#https), with what differs).
 
-Not there yet, and refused by name as the server starts: clients' certificates, `HandshakeTimeout`, callbacks that answer each handshake, connection middleware on either side of HTTPS.
+Not there yet, and refused by name as the server starts: `HandshakeTimeout`, callbacks that answer each handshake, connection middleware on either side of HTTPS.
 
 ### Added: `HTTPASM_SERVER_HTTP1_ONLY` and `HTTPASM_SERVER_HTTP2_ONLY`, for a server that speaks one version in the clear (2026-12-31)
 

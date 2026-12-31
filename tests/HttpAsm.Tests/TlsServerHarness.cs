@@ -700,7 +700,13 @@ internal sealed unsafe class TlsServerHarness : IDisposable
     /// <returns>The DER certificates, the leaf first (empty when none).</returns>
     /// <exception cref="InvalidDataException">The kept list does not walk (the engine kept what
     /// it should not have).</exception>
-    public List<byte[]> PeerChain()
+    public List<byte[]> PeerChain() => ChainOf(connection);
+
+    /// <summary><see cref="PeerChain"/> of any connection of the engine's: one of a server's own, too.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <returns>The DER certificates, the leaf first (empty when none).</returns>
+    /// <exception cref="InvalidDataException">The kept list does not walk.</exception>
+    internal static List<byte[]> ChainOf(TlsConnection* connection)
     {
         byte* list;
         nuint length;
@@ -770,6 +776,18 @@ internal sealed unsafe class TlsServerHarness : IDisposable
     /// <summary>httpasm_tls13_close.</summary>
     /// <returns>0, or -1.</returns>
     public int Close() => Native.Tls13Close(connection);
+
+    /// <summary>httpasm_tls13_abort: the connection ends with an alert of ours.</summary>
+    /// <param name="alert">The alert.</param>
+    /// <returns>0, or -1: nothing happened.</returns>
+    public int Abort(uint alert) => Native.Tls13Abort(connection, alert);
+
+    /// <summary>httpasm_tls13_hold_tickets: whoever shows a certificate gets no ticket before <see cref="GiveTickets"/>. Before the client's first octet.</summary>
+    public void HoldTickets() => Native.Tls13HoldTickets(connection);
+
+    /// <summary>httpasm_tls13_give_tickets: those that were held back may go.</summary>
+    /// <returns>0, or -1: the connection failed.</returns>
+    public int GiveTickets() => Native.Tls13GiveTickets(connection);
 
     /// <summary>httpasm_tls13_key_update.</summary>
     /// <param name="request">Whether the peer is asked to update too.</param>

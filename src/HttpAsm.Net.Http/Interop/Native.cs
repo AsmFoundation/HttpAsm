@@ -162,7 +162,7 @@ internal unsafe struct HttpAsmClientResponse
 }
 
 /// <summary>
-/// The server's settings (httpasm_server_options, 136 octets), as the workers engine fills them: a server that never
+/// The server's settings (httpasm_server_options, 168 octets), as the workers engine fills them: a server that never
 /// listens (HTTPASM_SERVER_NO_LISTEN) whose workers carry the handler's requests to upstreams. A zero field takes its
 /// default. The ASP.NET Core server's project mirrors the same structure for its own use.
 /// </summary>
@@ -213,6 +213,14 @@ internal unsafe struct HttpAsmServerOptions
     public nint TlsSelect;
     /// <summary>Its context; null.</summary>
     public nint TlsSelectContext;
+    /// <summary>A judge of clients' certificates; null, for this engine has no clients of its own.</summary>
+    public nint TlsJudge;
+    /// <summary>Its context; null.</summary>
+    public nint TlsJudgeContext;
+    /// <summary>Who gets back what is kept with a client's connection; null.</summary>
+    public nint ConnectionEnd;
+    /// <summary>Its context; null.</summary>
+    public nint ConnectionEndContext;
 }
 
 /// <summary>

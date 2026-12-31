@@ -295,7 +295,21 @@ httpasm_server_create:
     ; Refused rather than ignored.
     cmp     qword [r12 + httpasm_server_options.tls_select], 0
     jne     .fail
+    cmp     qword [r12 + httpasm_server_options.tls_judge], 0
+    jne     .fail                           ; (nor would who judges their certificates)
 .options_checked:
+    ; Nobody is asked yet about a certificate that comes over QUIC: a server that asks for some there and has a judge would let everybody in.
+    cmp     qword [r12 + httpasm_server_options.tls_judge], 0
+    je      .judge_checked
+    mov     rcx, [r12 + httpasm_server_options.quic]
+    test    rcx, rcx
+    jz      .judge_checked
+    mov     rcx, [rcx + httpasm_quic_config.tls_server]
+    test    rcx, rcx
+    jz      .judge_checked                  ; (refused for what it is: ha_qd_create)
+    test    dword [rcx + httpasm_tls13_server_config.flags], HTTPASM_TLS_CLIENT_AUTH_REQUEST | HTTPASM_TLS_CLIENT_AUTH_REQUIRE
+    jnz     .fail                           ; (QUIC has no third way to ask: CLIENT_AUTH_POST is refused by the configuration's init, RFC 9001 4.4)
+.judge_checked:
     mov     edi, 1
     mov     esi, server_size
     call    calloc wrt ..plt
@@ -394,6 +408,10 @@ httpasm_server_create:
     mov     [rbx + server.tls_select], rax  ; (phase G) asked per accepted connection (ha_tls_open)
     mov     rax, [r12 + httpasm_server_options.tls_select_context]
     mov     [rbx + server.tls_select_context], rax
+    movdqu  xmm0, [r12 + httpasm_server_options.tls_judge]
+    movdqu  [rbx + server.tls_judge], xmm0  ; (and its context: tls.asm's tls_ask)
+    movdqu  xmm0, [r12 + httpasm_server_options.connection_end]
+    movdqu  [rbx + server.connection_end], xmm0     ; (and its own: ha_conn_free)
     mov     eax, [r12 + httpasm_server_options.workers]
     test    eax, eax
     jnz     .count_set
@@ -1110,11 +1128,21 @@ drain_queues:
     je      .promise
     cmp     dword [r15 + completion.kind], EK_H3_PROMISE
     je      .h3_promise
+    cmp     dword [r15 + completion.kind], EK_TLS
+    je      .judged
     cmp     dword [r15 + completion.kind], EK_H3
     jne     .tcp
     mov     rdi, r15
     call    ha_h3_drop
     jmp     .free_completion
+.judged:
+    ; What the program said of a client's certificate behind the stop: the client is gone, and what the program keeps with the connection goes
+    ; back to it with the zombie.
+    mov     rdi, [r15 + completion.conn]
+    mov     rax, [r15 + tlsq.kept]
+    mov     [rdi + conn.kept], rax
+    dec     dword [rdi + conn.deferred]
+    jmp     .owed
 .h3_promise:
     ; (M4 step 8b) HTTP/3's promise, as HTTP/2's below: its connection a zombie, ha_h3_promised counts the promised
     ; answer owed and detaches its stream, which that answer's ha_h3_drop then frees - reading nothing of the worker.
@@ -2617,6 +2645,7 @@ serve_read:
 ; same order, so a promise goes before any answer posted after it. A TCP exchange's answer (EK_TCP:
 ; HTTP/1.1's, or an HTTP/2 stream's) goes through ha_completion_apply (phase G, merged into M5's
 ; branch on 2026-12-12), whose steps an answer given inside an upstream done() shares.
+; The program's word on a client's certificate comes this way as well (EK_TLS: ha_tls_answered), and its connection goes on with it.
 ;   A connection on which other answers are owed still is driven once the whole batch was applied, for they may be in it: the answers
 ; of an HTTP/2 connection's streams leave in one send. (Until 2026-12-27 each was sent by itself, a system call and a segment an
 ; answer, which is nearly all that a small answer costs.) So do those of requests that an HTTP/1.1 client pipelined and that were handed
@@ -2668,6 +2697,8 @@ handle_completions:
     je      .promise
     cmp     dword [r15 + completion.kind], EK_H3_PROMISE
     je      .h3_promise
+    cmp     dword [r15 + completion.kind], EK_TLS
+    je      .judged
     ; A TCP exchange's answer: ha_completion_apply's steps, its connection driven below.
     mov     r13, [r15 + completion.conn]
     mov     rdi, r15
@@ -2696,6 +2727,13 @@ handle_completions:
     mov     rdi, r13                        ; (on the list or not: a drive with nothing to do costs little)
     call    ha_conn_drive
     jmp     .reversed
+.judged:
+    mov     r13, [r15 + completion.conn]
+    mov     rdi, r15
+    call    ha_tls_answered
+    mov     rdi, r15
+    call    free wrt ..plt
+    jmp     .applied
 .quic:
     mov     rdi, r15
     call    ha_hq_completion                ; (rbx = the worker; the completion stays ours to free)
@@ -3005,6 +3043,13 @@ close_idle:
     jne     .skip
     cmp     qword [r13 + conn.rlen], 0
     jne     .skip
+    mov     rax, [r13 + conn.tls]
+    test    rax, rax
+    jz      .not_judged
+    test    dword [rax + tlsc.flags], TC_HELD
+    jnz     .idle                           ; whose certificate the program is judging is in its handshake still, where everybody is closed; the
+                                            ; program may well take longer for it than the stop has
+.not_judged:
     test    dword [r13 + conn.flags], C_DEFERRED | C_WANT_WRITE | C_SEND_QUEUED
     jnz     .skip                           ; output waits: the socket's (epoll) or the ring's
     cmp     dword [r13 + conn.deferred], 0

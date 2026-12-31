@@ -33,6 +33,8 @@ httpasm_server_destroy(server);
 | `limits` | 65,536-octet heads, 8,192-octet targets, 128 fields | HTTP's head limits (431, 414); and by `limits.flags` whether a target may hold what no URI may ([below](#targets-that-are-no-uris)) |
 | `refusal_status`, `refusal_retry_after` | 503, none | a full ring's answer over HTTP/1.1 |
 | `tls` | cleartext | HTTPS (see [HTTPS](https.md)) |
+| `tls_judge`, `tls_judge_context` | nobody is asked | a function that says which clients may come in, by the certificates that they show ([Judging clients' certificates](https.md#judging-clients-certificates); not in 0.1.0-prerelease1) |
+| `connection_end`, `connection_end_context` | nobody is told | a function that gets back what you kept with a connection, once it is gone ([below](#keeping-something-with-a-connection); not in 0.1.0-prerelease1) |
 | `quic`, `quic_connections`, `quic_retry_above` | no QUIC | HTTP/3 (see [HTTP/3](http3.md)) |
 | `flags` | - | `HTTPASM_SERVER_URING`, `_IPV4`, `_IPV6`, `_QUIC_RETRY`, `_NO_ALT_SVC`; `_HTTP1_ONLY`, `_HTTP2_ONLY` ([below](#one-version-alone)) |
 
@@ -72,6 +74,25 @@ tunnels; answer CONNECT with 501 or 405.
 **An answer to HEAD** sends no body, so `body` may be NULL, but its `length` is sent: give the one that GET's answer would have, or
 `HTTPASM_LENGTH_UNKNOWN`, and nothing is said of it. **Footgun:** 0 is a length too, and tells a client that asks for a file's size that the file is
 empty. A 204 and a 304 send neither body nor length.
+
+## Keeping something with a connection
+
+The requests of a connection come from one client. What it took you some work to find out about it can stay with the connection, and its next requests find it (not in 0.1.0-prerelease1):
+
+```c
+struct client *client = httpasm_exchange_connection_state(exchange, NULL);     /* what is kept; NULL: nothing yet */
+if (client == NULL) {
+    struct client *mine = client_new(exchange);
+    client = httpasm_exchange_connection_state(exchange, mine);                 /* what is kept now */
+    if (client != mine)
+        client_free(mine);                  /* another request of the connection was quicker */
+}
+```
+
+The first state stays for as long as the connection lives. `options.connection_end(options.connection_end_context, state)` gives it back once the connection is gone and none of its requests is open, whatever ended it: on the connection's worker, so be quick there, or on the
+thread that destroys the server. Requests of one HTTP/2 connection may ask at the same moment, each on a thread of its own, and one of them wins. A connection over HTTP/3 keeps nothing yet: the call returns NULL.
+
+**Footgun:** behind a proxy a connection is the proxy's, and carries the requests of many people. What you keep there must not be about one of them.
 
 ## Large answers
 

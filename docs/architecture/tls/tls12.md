@@ -13,7 +13,8 @@ allow: RFC 9325 (as RFC 9852 updates it), RFC 10015 (no finite-field Diffie-Hell
 - **The extended master secret is required** (RFC 7627; RFC 9325 3.5): handshake_failure without it.
 - **signature_algorithms is required** (RFC 9155: no SHA-1).
 - **Client authentication** with TLS 1.2's CertificateRequest: ECDSA, RSA-PSS and PKCS #1 v1.5 under SHA-256 and
-  SHA-384. No EdDSA client keys, whose signature covers the handshake's messages themselves.
+  SHA-384. No EdDSA client keys, whose signature covers the handshake's messages themselves. Where the server's program judges the certificate, it is asked inside the handshake, once the client's signature
+  holds and before its Finished is taken: a client that is refused never has a connection.
 - **Resumption by RFC 5077 tickets alone,** never by session id.
 - **OCSP stapling** in a CertificateStatus, **SCTs** in the ServerHello, the key log's CLIENT_RANDOM lines.
 

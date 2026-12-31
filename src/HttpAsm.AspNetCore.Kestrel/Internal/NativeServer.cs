@@ -57,6 +57,9 @@ internal sealed class NativeServer
     /// <summary>Its TLS, which is this one's to free; null: it has none.</summary>
     internal TlsEndpoint? Tls { get; }
 
+    /// <summary>How many clients' certificates the app is judging now: each answer goes to one of the server's connections, like a request's.</summary>
+    private int Judging => Tls?.Judging ?? 0;
+
     /// <summary>The port that the server listens on: the kernel's choice where 0 was asked for.</summary>
     internal int Port { get; }
 
@@ -121,7 +124,7 @@ internal sealed class NativeServer
         settings.Port = (ushort)port;
         // One version of HTTP alone: TLS says so by its own protocols, and without it the library tells the other's clients. (HTTP/3 needs TLS, so in the clear it is as if nobody had named it: Kestrel goes on so as well.)
         if (tls is not null)
-            settings.Tls = tls.Configuration;
+            tls.Install(ref settings);
         else
             settings.Flags |= (protocols & HttpProtocols.Http1AndHttp2) switch
             {
@@ -139,7 +142,7 @@ internal sealed class NativeServer
             server = Native.ServerCreate(&settings, &error);
             if (server == 0)
                 throw new IOException($"HttpAsm could not make its server: {Errno(-error)}");
-            dispatcher.ListensOn(server, four, six);
+            dispatcher.ListensOn(server, four, six, tls is { AsksClients: true });
             int started = Native.ServerStart(server);
             if (started < 0)
                 throw Failure(-started, new IPEndPoint((six ?? four)!, port));
@@ -204,8 +207,8 @@ internal sealed class NativeServer
     private static string Errno(int errno) => $"{Marshal.GetPInvokeErrorMessage(errno)} (errno {errno})";
 
     /// <summary>
-    /// Stops accepting and waits until every request is over: until its answer has left, for which the library waits up to 5 seconds, and until what goes on behind that is done, the app's OnCompleted callbacks
-    /// and hosting's end of the request. Hosting takes the app's services down next, which those still use. Kestrel's stop is so, for its connections close behind their last request. (Until 2026-12-29 this
+    /// Stops accepting and waits until every request is over, and every client's certificate judged: until its answer has left, for which the library waits up to 5 seconds, and until what goes on behind that is done, the app's OnCompleted
+    /// callbacks and hosting's end of the request. Hosting takes the app's services down next, which those still use. Kestrel's stop is so, for its connections close behind their last request. (Until 2026-12-29 this
     /// one was over with the last answer: an audit that an app wrote behind it met services that were gone, or the end of the process.)
     /// </summary>
     /// <param name="cancellationToken">Ends the waiting for what goes on behind the answers; hosting cancels it once its ShutdownTimeout is over, and a request that never ends holds the stop for so long. The
@@ -225,14 +228,14 @@ internal sealed class NativeServer
                 while (!Dispatcher.JoinTakers(TimeSpan.FromMilliseconds(20)) && !cancellationToken.IsCancellationRequested) { }
             }, CancellationToken.None).ConfigureAwait(false);
             // (Asked again and again: a request that told of its end would do so for all that ever ended, for this one moment in a server's life.)
-            while (Dispatcher.InFlight > 0 && !cancellationToken.IsCancellationRequested)
+            while ((Dispatcher.InFlight > 0 || Judging > 0) && !cancellationToken.IsCancellationRequested)
                 await Task.Delay(2, CancellationToken.None).ConfigureAwait(false);
         }
     }
 
     /// <summary>
-    /// Frees the server, stopped or not, once every request is over. An answer after the free would write freed memory, so a server whose app does not finish a request within 5 seconds (<see cref="Patience"/>) is left
-    /// allocated, and logged. Under ring delivery the takers end first (the stop closed their rings; they take what was left): a taker waiting in the library reads its ring, which the free releases.
+    /// Frees the server, stopped or not, once every request is over and every client's certificate judged. An answer after the free would write freed memory, so a server whose app does not finish one within 5 seconds (<see
+    /// cref="Patience"/>) is left allocated, and logged. Under ring delivery the takers end first (the stop closed their rings; they take what was left): a taker waiting in the library reads its ring, which the free releases.
     /// </summary>
     /// <returns>The end. It never fails.</returns>
     internal Task FreeAsync()
@@ -249,12 +252,12 @@ internal sealed class NativeServer
                 return;
             }
             var clock = Stopwatch.StartNew();
-            while (Dispatcher.InFlight > 0)
+            while (Dispatcher.InFlight > 0 || Judging > 0)
             {
                 if (clock.Elapsed > Patience)
                 {
-                    _logger.LogError("{Count} requests were still running {Seconds} seconds after the stop: the native server is left allocated so their answers cannot write freed memory.", Dispatcher.InFlight,
-                        Patience.TotalSeconds);
+                    _logger.LogError("{Count} requests were still running, and {Clients} clients' certificates were being judged, {Seconds} seconds after the stop: the native server is left allocated so their answers cannot write freed memory.",
+                        Dispatcher.InFlight, Judging, Patience.TotalSeconds);
                     return;
                 }
                 await Task.Delay(10).ConfigureAwait(false);

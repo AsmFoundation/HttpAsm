@@ -11,7 +11,13 @@ namespace HttpAsm.Tests;
 /// A client of an HTTPS endpoint, on one connection: the handshake is .NET's SslStream's, OpenSSL's that is, so that no code of ours judges ours. It asks with the name, the protocols and the versions that a test says,
 /// takes any certificate, and tells what it was shown. What it speaks then is the test's own HTTP/1.1 or HTTP/2.
 /// </summary>
-/// <remarks>Footgun: a handshake is over for a client of TLS 1.3 before the server has seen the client's last words. A server that refuses those is met with the first thing that is read.</remarks>
+/// <remarks>
+/// <para>Footgun: a handshake is over for a client of TLS 1.3 before the server has seen the client's last words. A server that refuses those is met with the first thing that is read.</para>
+/// <para>
+/// Each does its whole handshake unless a test says otherwise. .NET keeps the sessions of a process' clients by the name that they ask for and by their own certificate, and those of its servers by theirs, whatever the endpoint
+/// says beside it: a client of one test's Kestrel went on, at the next test's, with a session of before, and was let in or refused by what the test before had asked for.
+/// </para>
+/// </remarks>
 internal sealed class TlsVisitor : IDisposable
 {
     /// <summary>The socket under it all.</summary>
@@ -50,13 +56,16 @@ internal sealed class TlsVisitor : IDisposable
     /// <param name="name">The name that is asked for ("SNI"); null: none is.</param>
     /// <param name="protocols">The protocols that are offered, in their order, with a space between; empty: none are.</param>
     /// <param name="versions">The versions of TLS; none: 1.2 and 1.3.</param>
-    /// <param name="mine">The client's own certificate, for a server that asks for one; null: there is none.</param>
+    /// <param name="mine">The client's own certificate with those that it sends behind it, for a server that asks for one; null: there is none.</param>
     /// <param name="address">The server's address; null: 127.0.0.1.</param>
+    /// <param name="suite">The one cipher suite that is offered; null: .NET's own choice.</param>
+    /// <param name="resumes">Whether a session of before is offered, of any server that this process has been to by that name, and the server's tickets are kept.</param>
     /// <returns>The connection.</returns>
     /// <exception cref="AuthenticationException">The handshake failed: the server said why, or it said something that is not TLS.</exception>
     /// <exception cref="IOException">The server closed the connection, or it was silent for ten seconds.</exception>
     /// <exception cref="SocketException">Nobody listens there.</exception>
-    public static TlsVisitor Connect(int port, string? name = "localhost", string protocols = "h2 http/1.1", SslProtocols versions = SslProtocols.None, X509Certificate2? mine = null, IPAddress? address = null)
+    public static TlsVisitor Connect(int port, string? name = "localhost", string protocols = "h2 http/1.1", SslProtocols versions = SslProtocols.None, SslStreamCertificateContext? mine = null, IPAddress? address = null,
+        TlsCipherSuite? suite = null, bool resumes = false)
     {
         address ??= IPAddress.Loopback;
         var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true, ReceiveTimeout = 10_000, SendTimeout = 10_000 };
@@ -72,8 +81,12 @@ internal sealed class TlsVisitor : IDisposable
                 TargetHost = name ?? "",
                 EnabledSslProtocols = versions == SslProtocols.None ? SslProtocols.Tls12 | SslProtocols.Tls13 : versions,
                 ApplicationProtocols = protocols.Length == 0 ? null : [.. protocols.Split(' ').Select(static protocol => new SslApplicationProtocol(protocol))],
-                ClientCertificates = mine is null ? null : [mine],
+                ClientCertificateContext = mine,
+#pragma warning disable CA1416 // (Not for Windows, says .NET. These tests are for Linux.)
+                CipherSuitesPolicy = suite is { } one ? new CipherSuitesPolicy([one]) : null,
+#pragma warning restore CA1416
                 CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+                AllowTlsResume = resumes,
                 RemoteCertificateValidationCallback = (_, certificate, chain, _) =>
                 {
                     // (Copies: .NET frees both behind the handshake. What the server sent it leaves in the chain's store, the certificate itself among it.)
@@ -100,14 +113,16 @@ internal sealed class TlsVisitor : IDisposable
     /// <param name="mine">Likewise.</param>
     /// <param name="address">Likewise.</param>
     /// <param name="path">What is asked for.</param>
+    /// <param name="resumes">As <see cref="Connect"/> has it.</param>
     /// <returns>"Tls13 h2 CN=own: 200 ..." with the answer's content; "no handshake"; or "...: closed" where the server ended the connection behind the handshake and answered nothing.</returns>
     /// <exception cref="SocketException">Nobody listens there, or the server was silent for ten seconds.</exception>
-    public static string Visit(int port, string? name = "localhost", string protocols = "h2 http/1.1", SslProtocols versions = SslProtocols.None, X509Certificate2? mine = null, IPAddress? address = null, string path = "/")
+    public static string Visit(int port, string? name = "localhost", string protocols = "h2 http/1.1", SslProtocols versions = SslProtocols.None, SslStreamCertificateContext? mine = null, IPAddress? address = null, string path = "/",
+        bool resumes = false)
     {
         TlsVisitor visitor;
         try
         {
-            visitor = Connect(port, name, protocols, versions, mine, address);
+            visitor = Connect(port, name, protocols, versions, mine, address, resumes: resumes);
         }
         catch (Exception e) when (e is AuthenticationException || IsTheEnd(e))
         {
@@ -165,6 +180,17 @@ internal sealed class TlsVisitor : IDisposable
         IOException { InnerException: SocketException socket } => IsTheEnd(socket),
         _ => failure is IOException,
     };
+
+    /// <summary>What a server said as it ended a connection: TLS' alert, in OpenSSL's words ("unknown ca").</summary>
+    /// <param name="failure">What a client met.</param>
+    /// <returns>The alert; null: the connection ended without one.</returns>
+    public static string? AlertOf(Exception? failure)
+    {
+        for (; failure is not null; failure = failure.InnerException)
+            if (failure.Message.IndexOf("alert ", StringComparison.Ordinal) is >= 0 and int at)
+                return failure.Message[(at + "alert ".Length)..].TrimEnd();
+        return null;
+    }
 
     /// <summary>Closes the connection.</summary>
     public void Dispose()
@@ -257,6 +283,23 @@ internal sealed class HttpsCertificates : IDisposable
     /// <exception cref="ArgumentException">The key is of neither kind that certificates here have.</exception>
     private static X509Certificate2 Make(string name, AsymmetricAlgorithm key, X509Certificate2? issuer, bool isIssuer, string? purpose, params X509Extension[] more)
     {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        return Issue(name, key, issuer, isIssuer, purpose, issuer?.NotBefore ?? now.AddDays(-1), issuer?.NotAfter ?? now.AddDays(29), more);
+    }
+
+    /// <summary>Makes a certificate for a time of its own.</summary>
+    /// <param name="name">Its name, behind "CN=".</param>
+    /// <param name="key">Its key, whose own object is not needed behind this.</param>
+    /// <param name="issuer">Who issues it, with its key on a curve; null: it does so itself.</param>
+    /// <param name="isIssuer">Whether it issues others.</param>
+    /// <param name="purpose">What it says that it is for; null: it says nothing.</param>
+    /// <param name="from">When it begins to be good, not before its issuer's time.</param>
+    /// <param name="to">When it ends, not behind that.</param>
+    /// <param name="more">Further extensions.</param>
+    /// <returns>The certificate, with its key.</returns>
+    /// <exception cref="ArgumentException">The key is of neither kind that certificates here have.</exception>
+    internal static X509Certificate2 Issue(string name, AsymmetricAlgorithm key, X509Certificate2? issuer, bool isIssuer, string? purpose, DateTimeOffset from, DateTimeOffset to, params X509Extension[] more)
+    {
         using (key)
         {
             CertificateRequest request = key switch
@@ -273,35 +316,38 @@ internal sealed class HttpsCertificates : IDisposable
             request.CertificateExtensions.Add(names.Build());
             foreach (X509Extension extension in more)
                 request.CertificateExtensions.Add(extension);
-            DateTimeOffset from = DateTimeOffset.UtcNow.AddDays(-1), to = from.AddDays(30);
             if (issuer is null)
                 return request.CreateSelfSigned(from, to);
-            using X509Certificate2 bare = request.Create(issuer, issuer.NotBefore, issuer.NotAfter, RandomNumberGenerator.GetBytes(8));
+            // (By the generator, for an issuer signs with its own kind of key, whatever the other's is.)
+            using ECDsa signs = issuer.GetECDsaPrivateKey()!;
+            using X509Certificate2 bare = request.Create(issuer.SubjectName, X509SignatureGenerator.CreateForECDsa(signs), from, to, RandomNumberGenerator.GetBytes(8));
             return key is ECDsa mine ? bare.CopyWithPrivateKey(mine) : bare.CopyWithPrivateKey((RSA)key);
         }
     }
 
-    /// <summary>Puts a certificate into this user's own store until the test is done with it, as an administrator does for an app that names one by its subject.</summary>
-    /// <param name="certificate">The certificate, with its key.</param>
+    /// <summary>Puts a certificate into a store of this user's own until the test is done with it, as an administrator does for an app that names one by its subject, or for an issuer that the machine is to trust.</summary>
+    /// <param name="certificate">The certificate, with its key where an app is to serve it.</param>
+    /// <param name="where">Which store.</param>
     /// <returns>Takes it out again.</returns>
-    public static IDisposable Stored(X509Certificate2 certificate)
+    public static IDisposable Stored(X509Certificate2 certificate, StoreName where = StoreName.My)
     {
-        using (var store = new X509Store(StoreName.My, StoreLocation.CurrentUser))
+        using (var store = new X509Store(where, StoreLocation.CurrentUser))
         {
             store.Open(OpenFlags.ReadWrite);
             store.Add(certificate);
         }
-        return new Taking(certificate);
+        return new Taking(certificate, where);
     }
 
-    /// <summary>Takes a certificate out of the store.</summary>
+    /// <summary>Takes a certificate out of a store.</summary>
     /// <param name="certificate">The certificate.</param>
-    private sealed class Taking(X509Certificate2 certificate) : IDisposable
+    /// <param name="where">Which store.</param>
+    private sealed class Taking(X509Certificate2 certificate, StoreName where) : IDisposable
     {
         /// <inheritdoc/>
         public void Dispose()
         {
-            using var store = new X509Store(StoreName.My, StoreLocation.CurrentUser);
+            using var store = new X509Store(where, StoreLocation.CurrentUser);
             store.Open(OpenFlags.ReadWrite);
             store.Remove(certificate);
         }

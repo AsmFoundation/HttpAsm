@@ -1348,7 +1348,9 @@ ha_tls12_server_message:
     mov     rdx, r13
     call    ha_tls_transcript_add
     mov     dword [rbx + httpasm_tls13_connection.state], TS12_WAIT_CCS
-    xor     eax, eax
+    ; Told (AUTHENTICATED) before the client's ChangeCipherSpec and Finished are read, and ours are made: whoever judges the chain
+    ; may refuse it here, inside the handshake (2026-12-31)
+    mov     eax, TM_AUTHENTICATED
     jmp     .answer
 
 .key_exchange:
@@ -1602,7 +1604,8 @@ ha_tls12_server_message:
 ;   (its identity the ticket: the store wins, as TLS 1.3's tickets_send has it). The message is
 ;   owed once announced (3.3), so a ticket that cannot be made - a clock reading 0, no lifetime
 ;   left, no key held, a store that declines or answers past its room - goes as the empty ticket
-;   with a lifetime of 0 (3.3's "zero-length ticket": the client keeps nothing). The message is
+;   with a lifetime of 0 (3.3's "zero-length ticket": the client keeps nothing). So does one that the caller holds back,
+;   of a client that showed a certificate (httpasm_tls13_hold_tickets): it has no other place than this. The message is
 ;   published (what we send); the frame (the state's master secret) is wiped whatever the outcome.
 ;   Footgun: the room at rdi is the caller's to have measured (TE12_TICKET_ROOM) - a store's
 ;   identity is written there before its length is known. Clobbers the caller-saved registers;
@@ -1622,6 +1625,13 @@ ha_tls12_ticket_message:
     push    r14
     sub     rsp, TM2_FRAME
     mov     r12, rdi                        ; the message
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_TICKETS_HELD
+    jz      .given
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_PEER_CHAIN
+    jz      .given                          ; (nobody asked for a certificate, or a session goes on)
+    cmp     dword [rbx + httpasm_tls13_connection.peer_count], 0
+    jne     .empty
+.given:
     call    ha_tls_now
     mov     r13, rax                        ; now (ms)
     test    rax, rax

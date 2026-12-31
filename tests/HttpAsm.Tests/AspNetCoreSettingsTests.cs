@@ -72,6 +72,9 @@ public sealed class AspNetCoreSettingsTests
     /// <summary>Where the ways to ask for HTTPS are tried.</summary>
     private static readonly Verdict s_https = Served($"{nameof(AspNetCoreHttpsTests)}.{nameof(AspNetCoreHttpsTests.ClientsSeeWhatTheySeeOnKestrel)}");
 
+    /// <summary>Where the ways to ask clients for a certificate are tried.</summary>
+    private static readonly Verdict s_clients = Served($"{nameof(AspNetCoreClientCertificatesTests)}.{nameof(AspNetCoreClientCertificatesTests.WhoComesInIsWhoDoesOnKestrel)}");
+
     /// <summary>What an endpoint may ask of its HTTPS and does not get: as an object of the app's own, or a callback that answers each handshake.</summary>
     private static readonly Verdict s_unread = Refused(nameof(WhatIsAskedForIsRefusedByName));
 
@@ -158,10 +161,10 @@ public sealed class AspNetCoreSettingsTests
         (typeof(ListenOptionsHttpsExtensions), "UseHttps", 15, Served(s_https.Because[0], nameof(WhatIsAskedForIsRefusedByName))),     // (the five that take an object of the app's own, or a callback for each handshake, are refused)
 
         // HTTPS.
-        (typeof(HttpsConnectionAdapterOptions), "AllowAnyClientCertificate", 1, Nothing("clients are asked for no certificate")),
-        (typeof(HttpsConnectionAdapterOptions), "CheckCertificateRevocation", 1, Nothing("clients are asked for no certificate")),
-        (typeof(HttpsConnectionAdapterOptions), "ClientCertificateMode", 1, s_unread),
-        (typeof(HttpsConnectionAdapterOptions), "ClientCertificateValidation", 1, Nothing("clients are asked for no certificate")),
+        (typeof(HttpsConnectionAdapterOptions), "AllowAnyClientCertificate", 1, s_clients),
+        (typeof(HttpsConnectionAdapterOptions), "CheckCertificateRevocation", 1, s_clients),
+        (typeof(HttpsConnectionAdapterOptions), "ClientCertificateMode", 1, Served(s_clients.Because[0], nameof(WhatIsAskedForIsRefusedByName))),     // (DelayCertificate is refused)
+        (typeof(HttpsConnectionAdapterOptions), "ClientCertificateValidation", 1, s_clients),
         (typeof(HttpsConnectionAdapterOptions), "HandshakeTimeout", 1, s_unread),
         (typeof(HttpsConnectionAdapterOptions), "OnAuthenticate", 1, s_unread),
         (typeof(HttpsConnectionAdapterOptions), "ServerCertificate", 1, s_https),
@@ -467,7 +470,7 @@ public sealed class AspNetCoreSettingsTests
         {
             OnConnection = _ => new(new SslServerAuthenticationOptions { ServerCertificate = certificate }),
         }), Unread),
-        ["a client's certificate"] = Https(https => https.ClientCertificateMode = ClientCertificateMode.RequireCertificate, "ClientCertificateMode = RequireCertificate: it does not count yet; "),
+        ["a client's certificate, later"] = Https(https => https.ClientCertificateMode = ClientCertificateMode.DelayCertificate, "ClientCertificateMode = DelayCertificate: it does not count yet; "),
         ["a time limit for the handshake"] = Https(https => https.HandshakeTimeout = TimeSpan.FromSeconds(3), "HandshakeTimeout = 00:00:03: it does not count yet; "),
         ["a callback over SslStream's options"] = Https(https => https.OnAuthenticate = (_, _) => { }, "OnAuthenticate = a callback: it does not count yet; "),
 #pragma warning disable CS0618, SYSLIB0039 // (What is obsolete an app may still ask for.)
@@ -475,39 +478,39 @@ public sealed class AspNetCoreSettingsTests
         ["TLS 1.1"] = Https(https => https.SslProtocols = SslProtocols.Tls11 | SslProtocols.Tls12, "SslProtocols = Tls11, Tls12: TLS 1.2 and 1.3 are spoken, and no older version"),
 #pragma warning restore CS0618, SYSLIB0039
         ["HTTP/3 over HTTPS"] = Endpoint((listen, certificate, _) => listen.UseHttps(certificate).Protocols = HttpProtocols.Http1AndHttp2AndHttp3, "https://127.0.0.1:1111: Protocols = Http1AndHttp2AndHttp3. HTTP/3 is not served yet."),
-        ["a client's certificate by defaults, for two URLs"] = new((b, certificate, _) => b.WebHost.UseUrls("http://127.0.0.1:2222", "HTTPS://127.0.0.1:1111", "https://localhost:3333").ConfigureKestrel(o =>
-            o.ConfigureHttpsDefaults(https => (https.ServerCertificate, https.ClientCertificateMode) = (certificate, ClientCertificateMode.AllowCertificate))),
-            "HTTPS://127.0.0.1:1111: UseHttps: ClientCertificateMode = AllowCertificate: ", "https://localhost:3333: UseHttps: ClientCertificateMode = AllowCertificate: "),
-        ["a client's certificate by the configuration's defaults, for a URL"] = new((b, _, _) =>
+        ["a client's certificate, later, by defaults, for two URLs"] = new((b, certificate, _) => b.WebHost.UseUrls("http://127.0.0.1:2222", "HTTPS://127.0.0.1:1111", "https://localhost:3333").ConfigureKestrel(o =>
+            o.ConfigureHttpsDefaults(https => (https.ServerCertificate, https.ClientCertificateMode) = (certificate, ClientCertificateMode.DelayCertificate))),
+            "HTTPS://127.0.0.1:1111: UseHttps: ClientCertificateMode = DelayCertificate: ", "https://localhost:3333: UseHttps: ClientCertificateMode = DelayCertificate: "),
+        ["a client's certificate, later, by the configuration's defaults, for a URL"] = new((b, _, _) =>
         {
             b.WebHost.UseSetting("https_ports", "1111");
-            b.Configuration["Kestrel:EndpointDefaults:ClientCertificateMode"] = "AllowCertificate";
-        }, "https://*:1111: UseHttps: ClientCertificateMode = AllowCertificate: "),
-        ["a client's certificate in the configuration"] = new((b, _, file) =>
+            b.Configuration["Kestrel:EndpointDefaults:ClientCertificateMode"] = "DelayCertificate";
+        }, "https://*:1111: UseHttps: ClientCertificateMode = DelayCertificate: "),
+        ["a client's certificate, later, in the configuration"] = new((b, _, file) =>
         {
             b.Configuration["Kestrel:Endpoints:Web:Url"] = "https://127.0.0.1:1111";
-            b.Configuration["Kestrel:Endpoints:Web:ClientCertificateMode"] = "RequireCertificate";
+            b.Configuration["Kestrel:Endpoints:Web:ClientCertificateMode"] = "DelayCertificate";
             b.Configuration["Kestrel:Certificates:Default:Path"] = file;
             b.Configuration["Kestrel:Certificates:Default:Password"] = "secret";
-        }, "https://127.0.0.1:1111: UseHttps: ClientCertificateMode = RequireCertificate: "),
-        ["a client's certificate for one name"] = new((b, _, file) =>
+        }, "https://127.0.0.1:1111: UseHttps: ClientCertificateMode = DelayCertificate: "),
+        ["a client's certificate, later, for one name"] = new((b, _, file) =>
         {
             b.Configuration["Kestrel:Endpoints:Web:Url"] = "https://127.0.0.1:1111";
             b.Configuration["Kestrel:Endpoints:Web:Sni:*:Certificate:Path"] = file;
             b.Configuration["Kestrel:Endpoints:Web:Sni:*:Certificate:Password"] = "secret";
-            b.Configuration["Kestrel:Endpoints:Web:Sni:a.example.org:ClientCertificateMode"] = "RequireCertificate";
+            b.Configuration["Kestrel:Endpoints:Web:Sni:a.example.org:ClientCertificateMode"] = "DelayCertificate";
             b.Configuration["Kestrel:Certificates:Default:Path"] = file;
             b.Configuration["Kestrel:Certificates:Default:Password"] = "secret";
-        }, "https://127.0.0.1:1111: Sni:a.example.org: ClientCertificateMode = RequireCertificate: "),
-        ["a client's certificate for an endpoint, and so for its names"] = new((b, _, file) =>
+        }, "https://127.0.0.1:1111: Sni:a.example.org: ClientCertificateMode = DelayCertificate: "),
+        ["a client's certificate, later, for an endpoint, and so for its names"] = new((b, _, file) =>
         {
             b.Configuration["Kestrel:Endpoints:Web:Url"] = "https://127.0.0.1:1111";
-            b.Configuration["Kestrel:Endpoints:Web:ClientCertificateMode"] = "AllowCertificate";
+            b.Configuration["Kestrel:Endpoints:Web:ClientCertificateMode"] = "DelayCertificate";
             b.Configuration["Kestrel:Endpoints:Web:Sni:a.example.org:ClientCertificateMode"] = "NoCertificate";
             b.Configuration["Kestrel:Endpoints:Web:Sni:b.example.org:Protocols"] = "Http1";
             b.Configuration["Kestrel:Certificates:Default:Path"] = file;
             b.Configuration["Kestrel:Certificates:Default:Password"] = "secret";
-        }, "https://127.0.0.1:1111: UseHttps: ClientCertificateMode = AllowCertificate: ", "https://127.0.0.1:1111: Sni:b.example.org: ClientCertificateMode = AllowCertificate: "),
+        }, "https://127.0.0.1:1111: UseHttps: ClientCertificateMode = DelayCertificate: ", "https://127.0.0.1:1111: Sni:b.example.org: ClientCertificateMode = DelayCertificate: "),
         ["a key on a curve that TLS does not have"] = Endpoint((listen, _, _) => listen.UseHttps(HttpsCertificates.Alone("koblitz", ECDsa.Create(ECCurve.CreateFromValue("1.3.132.0.10")))),
             "https://127.0.0.1:1111: The certificate CN=koblitz ("),
         // (Which of the two has which names nobody can say from outside.)
@@ -841,18 +844,23 @@ public sealed class AspNetCoreSettingsTests
     /// that a later Kestrel brings has to come onto it.
     /// </summary>
     /// <param name="http2">Over HTTP/2, or HTTP/1.1.</param>
+    /// <param name="https">Over HTTPS, or in the clear.</param>
     /// <returns>The test.</returns>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ARequestHasKestrelsFeaturesOrTheyAreMissedByName(bool http2)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task ARequestHasKestrelsFeaturesOrTheyAreMissedByName(bool http2, bool https)
     {
         Platform.RequireLinuxX64();
+        using X509Certificate2 certificate = HttpsCertificates.Alone("own", ECDsa.Create(ECCurve.NamedCurves.nistP256));
         var features = new Dictionary<string, string[]>();
         foreach (string server in new[] { "kestrel", "httpasm" })
         {
-            await using AspNetCoreApp app = await AspNetCoreApp.StartAsync(server, builder => builder.WebHost.UseUrls("http://127.0.0.1:0").ConfigureKestrel(options =>
+            await using AspNetCoreApp app = await AspNetCoreApp.StartAsync(server, builder => builder.WebHost.UseUrls($"http{(https ? "s" : "")}://127.0.0.1:0").ConfigureKestrel(options =>
             {
+                options.ConfigureHttpsDefaults(settings => settings.ServerCertificate = certificate);
                 if (server == "kestrel" && http2)
                     options.ConfigureEndpointDefaults(listen => listen.Protocols = HttpProtocols.Http2);
             }), app => app.Run(context =>
@@ -861,7 +869,9 @@ public sealed class AspNetCoreSettingsTests
                 context.Response.ContentLength = 0;
                 return Task.CompletedTask;
             }));
-            if (http2)
+            if (https)
+                Assert.StartsWith($"Tls13 {(http2 ? "h2" : "http/1.1")} CN=own: 200 ", TlsVisitor.Visit(new Uri(app.Addresses.Single()).Port, protocols: http2 ? "h2" : "http/1.1"));
+            else if (http2)
             {
                 using var client = new H2Connection(new Uri(app.Addresses.Single()).Port);
                 client.SendRequest(1);
@@ -870,7 +880,10 @@ public sealed class AspNetCoreSettingsTests
             else
                 Assert.Equal(200, Ask(app, "GET / HTTP/1.1\r\nHost: test\r\n\r\n").Status);
         }
-        Assert.Equal(string.Join(", ", s_missed.Where(missed => http2 ? missed.OverHttp2 : missed.OverHttp1).Select(missed => missed.Feature)), string.Join(", ", features["kestrel"].Except(features["httpasm"])));
+        // (Over HTTPS there is one more: .NET's own stream, for who looks further than the features do. The library's TLS has none.)
+        Assert.Equal(string.Join(", ", s_missed.Where(missed => http2 ? missed.OverHttp2 : missed.OverHttp1).Select(missed => missed.Feature).Concat(https ? ["ISslStreamFeature"] : []).Order(StringComparer.Ordinal)),
+            string.Join(", ", features["kestrel"].Except(features["httpasm"])));
+        Assert.Equal(https, features["httpasm"].Contains(nameof(ITlsConnectionFeature)) && features["httpasm"].Contains("ITlsHandshakeFeature") && features["httpasm"].Contains("ITlsApplicationProtocolFeature"));
         Assert.Equal("", string.Join(", ", features["httpasm"].Except(features["kestrel"])));
     }
 

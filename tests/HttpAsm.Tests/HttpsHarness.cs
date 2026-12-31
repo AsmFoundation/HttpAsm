@@ -543,15 +543,16 @@ internal sealed unsafe class HttpsWire : IDisposable
     /// a CertificateRequest is then declined (an empty Certificate).</param>
     /// <param name="flags">HTTPASM_TLS_CLIENT_* configuration flags.</param>
     /// <param name="serverName">The server_name sent (null: none).</param>
+    /// <param name="behind">Certificates to send behind the credential's own (null: none).</param>
     /// <exception cref="InvalidOperationException">The engine refused the configuration or the
     /// start (its answers in the message).</exception>
     /// <exception cref="SocketException">The connection was refused.</exception>
     public HttpsWire(int port, IReadOnlyList<string>? protocols = null, TlsTickets? world = null, byte[]? session = null, bool early = false,
-        TlsInteropTests.Credential? credential = null, uint flags = 0, string? serverName = "localhost")
+        TlsInteropTests.Credential? credential = null, uint flags = 0, string? serverName = "localhost", IReadOnlyList<byte[]>? behind = null)
     {
         alpn = protocols is { Count: > 0 } ? new NativeOctets(Protocols.List([.. protocols])) : null;
         NativeOctets? list = alpn;
-        Tls = new TlsClientHarness(credential?.Key, credential is null ? null : [credential.Certificate], flags: flags, libraryRandom: true,
+        Tls = new TlsClientHarness(credential?.Key, credential is null ? null : [credential.Certificate, .. behind ?? []], flags: flags, libraryRandom: true,
             configure: c =>
             {
                 world?.ClientSettings()(c);
@@ -582,6 +583,10 @@ internal sealed unsafe class HttpsWire : IDisposable
 
     /// <summary>Every receive call's answer, in order (the calls that found no whole record left out).</summary>
     public List<TlsServerHarness.Received> Events { get; } = [];
+
+    /// <summary>The sessions that the server's tickets gave (httpasm_tls13_session_save), in order: each is to be had until the next record alone, so they are kept as they come. Empty without a
+    /// tickets' world, whose clock a client needs to save one.</summary>
+    public List<byte[]> Sessions { get; } = [];
 
     /// <summary>Every octet sent to the socket, in order: a replay's source.</summary>
     public List<byte> Sent { get; } = [];
@@ -780,6 +785,14 @@ internal sealed unsafe class HttpsWire : IDisposable
     /// <summary>Our FIN (TCP's half close), with or without our close_notify before it.</summary>
     public void ShutdownSend() => socket.Shutdown(SocketShutdown.Send);
 
+    /// <summary>A reset instead of a close (SO_LINGER 0): the server's next read or write of it fails. Nothing more can be done with the socket then.</summary>
+    public void Abort()
+    {
+        socket.LingerState = new LingerOption(true, 0);
+        socket.Close();
+        Ended = true;
+    }
+
     /// <summary>Whether the server closed or reset within a time without anything more coming:
     /// the octets that came are opened all the same.</summary>
     /// <param name="timeoutMs">The most it waits.</param>
@@ -817,6 +830,12 @@ internal sealed unsafe class HttpsWire : IDisposable
                 case TlsEngine.EventClosed:
                     PeerClosed = true;
                     break;
+                case TlsEngine.EventTicket:
+                    KeepSessions((int)r.Event.Length);
+                    break;
+                case TlsEngine.EventConnected when (r.Event.Flags & TlsEngine.EventSession) != 0:
+                    KeepSessions(1);                    // (TLS 1.2's, whose ticket came inside the handshake)
+                    break;
                 case TlsEngine.EventFailed:
                     Alert = r.Event.Alert;
                     AlertFromPeer = (r.Event.Flags & TlsEngine.EventPeer) != 0;
@@ -830,6 +849,19 @@ internal sealed unsafe class HttpsWire : IDisposable
             }
 
             pending.RemoveRange(0, (int)r.Answer);
+        }
+    }
+
+    /// <summary>Saves the sessions of the record that was opened last into <see cref="Sessions"/>.</summary>
+    /// <param name="count">How many tickets it brought.</param>
+    private void KeepSessions(int count)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            if (Tls.SessionSave((nuint)i) is { } session)
+            {
+                Sessions.Add(session);
+            }
         }
     }
 

@@ -891,9 +891,9 @@ internal static class ServerIo
     public const ushort Http2Only = 0x0100;
 }
 
-/// <summary>httpasm_server_options (httpasm.h): 136 octets since phase G's two pointers joined after M4 step 11b's
-/// xdp_ifindex and its padding (120 then, 112 from 6b's QUIC fields; the merge into M5's branch, 2026-12-12); zero
-/// fields take their defaults.</summary>
+/// <summary>httpasm_server_options (httpasm.h): 168 octets since the judge of clients' certificates and the connection's end
+/// (2026-12-31); 136 from phase G's two pointers on, which joined after M4 step 11b's xdp_ifindex and its padding (120
+/// then, 112 from 6b's QUIC fields; the merge into M5's branch, 2026-12-12); zero fields take their defaults.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct ServerOptions
 {
@@ -981,6 +981,19 @@ internal unsafe struct ServerOptions
 
     /// <summary>(Phase G) <see cref="TlsSelect"/>'s first argument.</summary>
     public nint TlsSelectContext;
+
+    /// <summary>httpasm_tls_judge_fn: who judges the certificates that clients show, asked once a connection on its worker; 0: nobody is asked.
+    /// Only with <see cref="Tls"/>. A question that it leaves open (HTTPASM_TLS_LATER) has to be answered before the server is destroyed.</summary>
+    public nint TlsJudge;
+
+    /// <summary><see cref="TlsJudge"/>'s first argument.</summary>
+    public nint TlsJudgeContext;
+
+    /// <summary>httpasm_connection_end_fn: gets back what the program kept with a connection, once it is gone; 0: nobody.</summary>
+    public nint ConnectionEnd;
+
+    /// <summary><see cref="ConnectionEnd"/>'s first argument.</summary>
+    public nint ConnectionEndContext;
 }
 
 /// <summary>The constants of httpasm.h that the tests use.</summary>

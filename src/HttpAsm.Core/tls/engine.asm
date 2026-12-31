@@ -60,6 +60,7 @@ extern httpasm_tls13_export                  ; (M2 step 6: httpasm_tls13_exporte
 extern httpasm_tls13_key_update_read
 extern ha_tls_server_message
 extern ha_tls_client_message
+extern ha_tls_tickets_send                  ; (tls/ticket.asm: those that httpasm_tls13_give_tickets lets go)
 extern httpasm_tls12_record_length          ; (M3 step 9: TLS 1.2's records, tls/record12.asm)
 extern httpasm_tls12_open
 extern httpasm_tls12_seal
@@ -2307,6 +2308,83 @@ httpasm_tls13_close:
 .end:
 
 ; -----------------------------------------------------------------------------
+; int httpasm_tls13_abort(httpasm_tls13_connection *c, uint32_t alert)
+;   Fails the connection with an alert of the caller's (2026-12-31): one who judges what the engine does not, a client's certificate above all.
+;   As a failure of the engine's own (ha_tls_fail): the alert is queued, fatal, under the write key if there is one; the secrets are forgotten; every
+;   later call answers FAILED with this alert. After our close_notify nothing goes any more (6.1), and on a QUIC connection neither (RFC 9001 4.8):
+;   its caller closes with CRYPTO_ERROR and the alert. Returns 0, or -1 for a connection that failed already, and for a number that is no error
+;   alert: 0 is close_notify (httpasm_tls13_close), and an alert has one octet; nothing changed then. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global httpasm_tls13_abort:function (httpasm_tls13_abort.end - httpasm_tls13_abort)
+align 16
+httpasm_tls13_abort:
+    push    rbx                             ; (aligned for the call)
+    mov     rbx, rdi
+    mov     eax, -1
+    cmp     dword [rbx + httpasm_tls13_connection.state], TS_FAILED
+    je      .done
+    lea     ecx, [rsi - 1]
+    cmp     ecx, 255
+    jae     .done
+    call    ha_tls_fail
+    xor     eax, eax
+.done:
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; void httpasm_tls13_hold_tickets(httpasm_tls13_connection *c)
+;   (2026-12-31) A server's connection, right behind its init: its client gets no ticket where it shows a certificate, until
+;   httpasm_tls13_give_tickets. The engine makes the tickets as it takes the client's last flight, before anybody could judge that certificate;
+;   and whoever comes back with one shows none, so it would let in the next time who is refused this time. A client that shows none gets its
+;   tickets as ever, and so does one that comes back with a ticket: that one was given. A leaf: clobbers nothing.
+; -----------------------------------------------------------------------------
+global httpasm_tls13_hold_tickets:function (httpasm_tls13_hold_tickets.end - httpasm_tls13_hold_tickets)
+align 16
+httpasm_tls13_hold_tickets:
+    or      byte [rdi + httpasm_tls13_connection.tls12], T2_TICKETS_HELD
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; int httpasm_tls13_give_tickets(httpasm_tls13_connection *c)
+;   Ends httpasm_tls13_hold_tickets: over TLS 1.3 with its handshake done, the tickets that are owed are queued now (ha_tls_tickets_send: as many as
+;   the output takes); before that they go when they are due, TLS 1.2's with the handshake's end. A TLS 1.2 client whose handshake is over
+;   has its empty one (tls/server12.asm's ha_tls12_ticket_message): it gets none any more, nor does anybody after our close_notify.
+;   Returns 0, with nothing held too; or -1 for a connection that failed, by now or here (the random source: internal_error, as at any draw).
+;   Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global httpasm_tls13_give_tickets:function (httpasm_tls13_give_tickets.end - httpasm_tls13_give_tickets)
+align 16
+httpasm_tls13_give_tickets:
+    push    rbx                             ; (aligned for the calls)
+    mov     rbx, rdi
+    mov     eax, -1
+    cmp     dword [rbx + httpasm_tls13_connection.state], TS_FAILED
+    je      .done
+    xor     eax, eax
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_TICKETS_HELD
+    jz      .done
+    and     byte [rbx + httpasm_tls13_connection.tls12], ~T2_TICKETS_HELD
+    cmp     dword [rbx + httpasm_tls13_connection.state], TS_CONNECTED
+    jne     .done
+    test    byte [rbx + httpasm_tls13_connection.tls12], T2_ON
+    jnz     .done
+    test    dword [rbx + httpasm_tls13_connection.flags], TF_CLOSED
+    jnz     .done
+    call    ha_tls_tickets_send             ; (nothing is owed any more where they went with the handshake)
+    test    eax, eax
+    jz      .done
+    mov     esi, HTTPASM_TLS_ALERT_INTERNAL_ERROR
+    call    ha_tls_fail
+    mov     eax, -1
+.done:
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; int httpasm_tls13_key_update(httpasm_tls13_connection *c, int request)
 ;   Queues our KeyUpdate (request nonzero: update_requested, unless our last request is still
 ;   unanswered: ha_tls_key_update_send) and moves to our next write key. Returns 0, or -1 before
@@ -2442,6 +2520,18 @@ httpasm_tls13_peer_certificates:
 .count:
     mov     eax, [rdi + httpasm_tls13_connection.peer_count]
 .done:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_tls_forget_chain: nobody reads the peer's certificates any more: httpasm_tls13_peer_certificates answers -1 again, and what kept the connection from
+;   settling is gone (ha_tls_settle). Whether the engine validated them is still told (httpasm_tls13_peer_verified).
+;   In: rdi = a server's connection, connected: before that its tickets still need the leaf (tls/ticket.asm). A leaf: clobbers nothing.
+; -----------------------------------------------------------------------------
+global ha_tls_forget_chain:function hidden (ha_tls_forget_chain.end - ha_tls_forget_chain)
+align 16
+ha_tls_forget_chain:
+    and     dword [rdi + httpasm_tls13_connection.flags], ~TF_PEER_CHAIN
     ret
 .end:
 

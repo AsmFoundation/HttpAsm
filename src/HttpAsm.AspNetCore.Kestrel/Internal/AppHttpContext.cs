@@ -4,11 +4,13 @@ using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using System.Runtime.CompilerServices;
 using System.Security.Claims;
+using Microsoft.AspNetCore.Connections.Features;
 using Microsoft.AspNetCore.Hosting.Server.Abstractions;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Http.Features.Authentication;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.AspNetCore.Server.Kestrel.Core.Features;
 
 namespace HttpAsm.AspNetCore.Kestrel.Internal;
 
@@ -58,7 +60,7 @@ internal sealed class AppHttpContext<TContext> : HttpContext, IFeatureCollection
     IRouteValuesFeature, IHttpRequestLifetimeFeature, IHttpConnectionFeature, IHttpBodyControlFeature
     where TContext : notnull
 {
-    /// <summary>The features of the server's own, for who goes through all of them.</summary>
+    /// <summary>The features of the server's own, for who goes through all of them. (Those of the connection's TLS are left out, as on Kestrel: there they are the connection's, and a request has them where somebody asks for one.)</summary>
     private static readonly Type[] s_own =
     [
         typeof(IHttpRequestFeature), typeof(IHttpResponseFeature), typeof(IHttpResponseBodyFeature),
@@ -255,11 +257,11 @@ internal sealed class AppHttpContext<TContext> : HttpContext, IFeatureCollection
         }
     }
 
-    /// <summary>The server's own feature of a type. Asked some ten times a request, so it is nine comparisons of a pointer and not a search through a
+    /// <summary>The server's own feature of a type. Asked some ten times a request, so it is a few comparisons of a pointer and not a search through a
     /// list, those first that every request asks for. Footgun: a feature that joins one of the three classes joins this, <see cref="s_own"/> and
     /// <see cref="Get{TFeature}"/>, or the app never finds it.</summary>
     /// <param name="key">A feature's interface type.</param>
-    /// <returns>The object of the three that has it, or null.</returns>
+    /// <returns>The object of the three that has it, or what is told of the connection's TLS; null where there is none.</returns>
     private object? Own(Type key)
     {
         if (key == typeof(IEndpointFeature) || key == typeof(IRouteValuesFeature) || key == typeof(IHttpRequestLifetimeFeature)
@@ -269,6 +271,8 @@ internal sealed class AppHttpContext<TContext> : HttpContext, IFeatureCollection
             return _response;
         if (key == typeof(IHttpRequestFeature) || key == typeof(IHttpRequestBodyDetectionFeature))
             return _request;
+        if (key == typeof(ITlsConnectionFeature) || key == typeof(ITlsHandshakeFeature) || key == typeof(ITlsApplicationProtocolFeature))
+            return State.Tls;
         return null;
     }
 

@@ -18,7 +18,7 @@ A server's `idle_timeout_ms` (60 seconds by default) is a window for each TCP co
   request stopped arriving is answered 408 (Request Timeout) and reset; one whose answer stopped leaving -
   its window never opened - is reset with CANCEL.
 - **A deferred exchange holds its connection open:** the program decides.
-- **A TLS handshake counts as a request head.**
+- **A TLS handshake counts as a request head.** The time that a program takes to judge the client's certificate is part of it.
 
 New windows start at a request head (HTTP/1.1's body, an HTTP/2 request), at an answer queued, and behind a TLS
 handshake: a client that needed most of one for its handshake has a whole one for its first request.

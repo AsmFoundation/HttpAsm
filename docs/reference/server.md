@@ -2,7 +2,7 @@
 
 The server (Linux): one worker thread per core, each with its own listening socket (SO\_REUSEPORT), io\_uring ring (or epoll, where io\_uring is refused or not wanted), and connections. Handlers run on the worker that read the request.
 
-**In this section:** [`httpasm_server`](#httpasm_server) · [`httpasm_exchange`](#httpasm_exchange) · [`httpasm_handler`](#httpasm_handler) · [`httpasm_tls_select_fn`](#httpasm_tls_select_fn) · [`httpasm_server_options`](#httpasm_server_options) · [`httpasm_ring_take`](#httpasm_ring_take) · [`httpasm_server_workers`](#httpasm_server_workers) · [`httpasm_server_create`](#httpasm_server_create) · [`httpasm_server_start`](#httpasm_server_start) · [`httpasm_server_port`](#httpasm_server_port) · [`httpasm_server_io`](#httpasm_server_io) · [`httpasm_server_listening`](#httpasm_server_listening) · [`httpasm_xdp_stats`](#httpasm_xdp_stats) · [`httpasm_server_xdp_stats`](#httpasm_server_xdp_stats) · [`httpasm_server_stop`](#httpasm_server_stop) · [`httpasm_server_destroy`](#httpasm_server_destroy) · [`httpasm_exchange_request`](#httpasm_exchange_request) · [`httpasm_exchange_body`](#httpasm_exchange_body) · [`httpasm_exchange_trailers`](#httpasm_exchange_trailers) · [`httpasm_exchange_defer`](#httpasm_exchange_defer) · [`httpasm_exchange_respond`](#httpasm_exchange_respond) · [`httpasm_exchange_respond_borrowed`](#httpasm_exchange_respond_borrowed) · [`httpasm_exchange_refuse`](#httpasm_exchange_refuse) · [`httpasm_exchange_push`](#httpasm_exchange_push) · [`httpasm_exchange_tls`](#httpasm_exchange_tls) · [`httpasm_exchange_peer`](#httpasm_exchange_peer)
+**In this section:** [`httpasm_server`](#httpasm_server) · [`httpasm_exchange`](#httpasm_exchange) · [`httpasm_handler`](#httpasm_handler) · [`httpasm_tls_select_fn`](#httpasm_tls_select_fn) · [`httpasm_tls_question`](#httpasm_tls_question) · [`httpasm_tls_judge_fn`](#httpasm_tls_judge_fn) · [`httpasm_connection_end_fn`](#httpasm_connection_end_fn) · [`httpasm_server_options`](#httpasm_server_options) · [`httpasm_tls_answer`](#httpasm_tls_answer) · [`httpasm_ring_take`](#httpasm_ring_take) · [`httpasm_server_workers`](#httpasm_server_workers) · [`httpasm_server_create`](#httpasm_server_create) · [`httpasm_server_start`](#httpasm_server_start) · [`httpasm_server_port`](#httpasm_server_port) · [`httpasm_server_io`](#httpasm_server_io) · [`httpasm_server_listening`](#httpasm_server_listening) · [`httpasm_xdp_stats`](#httpasm_xdp_stats) · [`httpasm_server_xdp_stats`](#httpasm_server_xdp_stats) · [`httpasm_server_stop`](#httpasm_server_stop) · [`httpasm_server_destroy`](#httpasm_server_destroy) · [`httpasm_exchange_request`](#httpasm_exchange_request) · [`httpasm_exchange_body`](#httpasm_exchange_body) · [`httpasm_exchange_trailers`](#httpasm_exchange_trailers) · [`httpasm_exchange_defer`](#httpasm_exchange_defer) · [`httpasm_exchange_respond`](#httpasm_exchange_respond) · [`httpasm_exchange_respond_borrowed`](#httpasm_exchange_respond_borrowed) · [`httpasm_exchange_refuse`](#httpasm_exchange_refuse) · [`httpasm_exchange_push`](#httpasm_exchange_push) · [`httpasm_exchange_tls`](#httpasm_exchange_tls) · [`httpasm_exchange_connection_state`](#httpasm_exchange_connection_state) · [`httpasm_exchange_peer`](#httpasm_exchange_peer)
 
 > [!NOTE]
 > The declarations and their comments below are `httpasm.h`'s own. A label such as `(M4 step 6a)` names the
@@ -61,16 +61,73 @@ typedef const httpasm_tls13_server_config *(*httpasm_tls_select_fn)(void *contex
                                                                     const httpasm_address *peer);
 ```
 
+<a id="httpasm_tls_question"></a>
+
+### `httpasm_tls_question`
+
+```c
+/* What a server asks its program about a client's certificate (httpasm_tls_judge_fn), from the question
+ * until httpasm_tls_answer; opaque. */
+typedef struct httpasm_tls_question httpasm_tls_question;
+```
+
+<a id="httpasm_tls_judge_fn"></a>
+
+### `httpasm_tls_judge_fn`
+
+```c
+/* The options' tls_judge: asked once about each client that showed a certificate, before anything else
+ * that it says is acted on. The engine has checked by then that the client holds the certificate's key,
+ * and with a trust store in the configuration that the store vouches for the chain. What is left is the
+ * program's: without a trust store all of it - issuers, dates, revocation -, and with one who may come in.
+ * Over TLS 1.2 the question comes inside the handshake, which fails where the client is refused; over TLS
+ * 1.3 the client has finished its side by then, and learns of a refusal as it reads.
+ *   tls: the connection: its certificates (httpasm_tls13_peer_certificates), the name that it asked for
+ *   (httpasm_tls13_server_name), and what else httpasm_exchange_tls tells. config: the configuration that
+ *   serves it, which its SNI callback may have chosen. Both may be read until the question is answered.
+ * Returns 0: the client may go on. 1 to 255: it is refused, and this is the alert that it gets
+ * (HTTPASM_TLS_ALERT_UNKNOWN_CA, _BAD_CERTIFICATE, _CERTIFICATE_EXPIRED, _CERTIFICATE_REVOKED, ...); a
+ * larger number refuses it with internal_error. HTTPASM_TLS_LATER: httpasm_tls_answer says it, once, from
+ * any thread. Until then nothing is read from the client, and the worker serves the others.
+ * Called on the connection's worker, by every worker at once: ask a revocation list, a name server or a
+ * database on a thread of your own. The client's wait counts against its handshake's window
+ * (idle_timeout_ms), whoever takes the time: behind that its connection is closed, as it is by a stop of
+ * the server, and the answer has to come all the same. (A stop waits for it as for a deferred exchange's.)
+ * Nobody is asked about a client that showed no certificate - HTTPASM_TLS_CLIENT_AUTH_REQUIRE refuses it
+ * by itself, with _REQUEST its requests come, and httpasm_tls13_peer_certificates answers 0 or -1 -, nor
+ * about one that comes back with a session ticket, which shows none: httpasm_tls13_resumed says so, with the
+ * hash of the certificate behind it. So a client that was judged gets tickets only by an answer with
+ * HTTPASM_TLS_TICKETS; one that is let in by a returned 0 shows its certificate the next time too, and is
+ * judged again. Footgun: servers that share ticket keys take each other's word for it.
+ * Not over QUIC yet: create refuses a judge beside a QUIC configuration that asks for certificates. */
+typedef int (*httpasm_tls_judge_fn)(void *context, httpasm_tls_question *question,
+                                    const httpasm_tls13_connection *tls,
+                                    const httpasm_tls13_server_config *config);
+#define HTTPASM_TLS_LATER           (-1)
+```
+
+<a id="httpasm_connection_end_fn"></a>
+
+### `httpasm_connection_end_fn`
+
+```c
+/* The options' connection_end: a connection is gone that the program kept a state with
+ * (httpasm_tls_answer, httpasm_exchange_connection_state), and nobody names it any more: the state is the
+ * program's alone. Once for each, whatever ended the connection, on its worker - or on the thread that
+ * destroys the server, for one whose last answer came behind the stop. */
+typedef void (*httpasm_connection_end_fn)(void *context, void *state);
+```
+
 <a id="httpasm_server_options"></a>
 
 ### `httpasm_server_options`
 
 ```c
-/* The server's settings (136 octets: 120 through M4's xdp_ifindex and its padding, phase G's two
- * pointers after). A zero field takes its default. (M4 step 6a: the IPv4-only bind_address became
+/* The server's settings (168 octets: 120 through M4's xdp_ifindex and its padding, phase G's two
+ * pointers, and four of 2026-12-31 after). A zero field takes its default. (M4 step 6a: the IPv4-only bind_address became
  * address4 beside address6 and scope_id - which families listen is HTTPASM_SERVER_IPV4's rule,
- * below; 6b: quic and its two limits; 11b: xdp_ifindex; phase G's tls_select and its context last,
- * since the merge of 2026-12-12.) */
+ * below; 6b: quic and its two limits; 11b: xdp_ifindex; phase G's tls_select and its context since the merge of
+ * 2026-12-12, tls_judge and connection_end with theirs last.) */
 typedef struct httpasm_server_options {
     httpasm_handler handler;    /* one of handler and ring_slots, exactly */
     void *context;              /* passed to the handler */
@@ -219,7 +276,43 @@ typedef struct httpasm_server_options {
      * 2026-12-12 (the 4 octets of padding after xdp_ifindex keep it 8-aligned). */
     httpasm_tls_select_fn tls_select;
     void *tls_select_context;   /* its first argument */
+    /* (2026-12-31) Who judges the certificates that clients show (httpasm_tls_judge_fn). NULL: nobody is
+     * asked, and a handler that cares looks at httpasm_tls13_peer_certificates itself, with each request.
+     * Only with tls: create refuses it on a cleartext server (-EINVAL). */
+    httpasm_tls_judge_fn tls_judge;
+    void *tls_judge_context;    /* its first argument */
+    /* (2026-12-31) Gives back what the program kept with a connection (httpasm_connection_end_fn). NULL:
+     * nobody hears that a connection is gone. */
+    httpasm_connection_end_fn connection_end;
+    void *connection_end_context; /* its first argument */
 } httpasm_server_options;
+```
+
+<a id="httpasm_tls_answer"></a>
+
+### `httpasm_tls_answer`
+
+```c
+/* Says what the program thinks of a client's certificate, where its tls_judge returned HTTPASM_TLS_LATER:
+ * from any thread, once - inside the callback too, by which it can say more than yes or no at once.
+ *   alert: 0: the client may go on; 1 to 255: it is refused with this alert (httpasm_tls_judge_fn).
+ *   flags: 0, or of these: HTTPASM_TLS_FORGET: the program needs the certificates no more. Over TLS 1.3 the
+ *     connection gives its handshake's memory back then, 68 KiB with the usual limits, while without the flag
+ *     it holds that for its certificates as long as it lives; httpasm_tls13_peer_certificates answers -1
+ *     afterwards.
+ *     HTTPASM_TLS_TICKETS: the client gets session tickets, as the configuration has them. It comes back
+ *     sooner with one, and unasked: until the ticket ends (ticket_lifetime) it is let in, whatever became
+ *     of its certificate meanwhile.
+ *   state: what the program keeps with the connection from here on, or NULL: each of its requests finds it
+ *     (httpasm_exchange_connection_state), and connection_end gives it back as the connection goes, also
+ *     where the client was refused, or had gone before the answer came.
+ * Returns 0; or -EINVAL for an alert above 255 or a flag that this library does not know, and the question
+ * is open still. It never lacks memory: the answer's came with the question.
+ * Footgun: every question has to be answered before httpasm_server_destroy, as every deferred exchange
+ * has: an answer after it uses freed memory, and one that never comes leaks its connection's. */
+int httpasm_tls_answer(httpasm_tls_question *question, uint32_t alert, uint32_t flags, void *state);
+#define HTTPASM_TLS_FORGET          1
+#define HTTPASM_TLS_TICKETS         2
 ```
 
 <a id="httpasm_ring_take"></a>
@@ -438,7 +531,8 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
 ```c
 /* A server with these options, not started. NULL on failure, with *error = -EINVAL (not exactly one
  * of handler and ring_slots, ring_slots not a power of two from 16 to 65536, a refusal_status that is
- * neither 0 nor 400-599, a TLS configuration init has not filled, (phase G) a tls_select without tls,
+ * neither 0 nor 400-599, a TLS configuration init has not filled, (phase G) a tls_select without tls, a
+ * tls_judge without tls or beside a QUIC configuration that asks for certificates,
  * (6a) a flag this library does not know, HTTPASM_SERVER_HTTP1_ONLY or _HTTP2_ONLY beside tls or both together, or (6b) a QUIC configuration options.quic says create
  * refuses - (7c) one offering "h3" with too few unidirectional streams or too little credit for them
  * among it), -ENOMEM, or -EMFILE/-ENFILE (no descriptor left for a worker's eventfd); error may be
@@ -644,10 +738,10 @@ int httpasm_exchange_respond(httpasm_exchange *exchange, uint16_t status,
  * a rule, or than 1 KiB where another thread answers and the copy would need memory of its own; and over HTTP/1.1, where the
  * handler itself answers, one shorter than 8 KiB, or than 128 KiB while the client's next request waits already.
  * The same arguments, results and refusals as httpasm_exchange_respond, and:
- * - 0: done(context) is called, exactly once, when nothing reads the body any more: it left whole (over HTTP/3: the client has
- *   it whole), or its client is gone, or the server ends. That may be before this function returns, on this thread - a body that
- *   is copied, or not sent at all (HEAD, 1xx, 204, 304) - and else is on the connection's worker, between two of its turns, or
- *   on the thread that calls httpasm_server_destroy.
+ * - 0: done(context) is called, exactly once, when nothing reads the body any more: it left whole (over TLS: in records, of which
+ *   the last may leave a moment later; over HTTP/3: the client has it whole), or its client is gone, or the server ends. That may
+ *   be before this function returns, on this thread - a body that is copied, or not sent at all (HEAD, 1xx, 204, 304) - and else is
+ *   on the connection's worker, between two of its turns, or on the thread that calls httpasm_server_destroy.
  * - Any other result: done() is never called, and the body is the caller's still, as nothing was sent: answer again.
  * - done NULL: the uint32_t that context points to becomes 1 instead (whoever reads the 1 may free or change the body), for a
  *   runtime whose code no worker should wait for. context NULL as well: nobody wants to know, the body being there for good.
@@ -750,6 +844,21 @@ httpasm_exchange *httpasm_exchange_push(httpasm_exchange *exchange, const httpas
  * too). Footgun: read only - a handler that sends, receives, updates keys or wipes through it
  * breaks the connection's records under the server. */
 const httpasm_tls13_connection *httpasm_exchange_tls(const httpasm_exchange *exchange);
+```
+
+<a id="httpasm_exchange_connection_state"></a>
+
+### `httpasm_exchange_connection_state`
+
+```c
+/* What the program keeps with the exchange's connection: the state that httpasm_tls_answer gave it, or
+ * that a call of this one did. With a NULL state it only tells: NULL where nothing is kept. Else the state
+ * is kept if nothing is yet, for as long as the connection lives - it cannot be changed or taken back -,
+ * and connection_end returns it to the program. Of several requests that come here at once one wins.
+ * Returns what is kept now: whoever gets another than its own state has to let go of its own.
+ * From any thread, while the exchange is: before its answer is given. NULL over QUIC (HTTP/3,
+ * hq-interop), where nothing is kept yet. */
+void *httpasm_exchange_connection_state(httpasm_exchange *exchange, void *state);
 ```
 
 <a id="httpasm_exchange_peer"></a>

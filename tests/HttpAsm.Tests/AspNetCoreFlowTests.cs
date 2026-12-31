@@ -307,7 +307,7 @@ public sealed class AspNetCoreFlowTests
 
     /// <summary>Puts something back at the end of a test.</summary>
     /// <param name="back">Does it.</param>
-    private sealed class Restore(Action back) : IDisposable
+    internal sealed class Restore(Action back) : IDisposable
     {
         /// <inheritdoc/>
         public void Dispose() => back();

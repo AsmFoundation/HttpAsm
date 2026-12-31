@@ -70,8 +70,8 @@ internal sealed unsafe class TlsConfiguration : IDisposable
             _config->SniContext = context;
             _config->Alpn = block + alpnAt;
             _config->AlpnLength = WriteProtocols(protocols, new Span<byte>(block + alpnAt, AlpnRoom));
-            // (A client that showed a certificate shows it again with each connection, for it is judged with each. One that goes on with a session shows none.)
-            if (clients is ClientCertificateMode.NoCertificate)
+            // (A client that shows a certificate shows it again with each connection, for it is judged with each: it gets no ticket (ClientCertificates). One that shows none, and may, goes on with its session, as on Kestrel.)
+            if (clients is not ClientCertificateMode.RequireCertificate)
             {
                 _config->TicketKeys = _ticketKeys = block + ticketsAt;
                 RenewTickets();

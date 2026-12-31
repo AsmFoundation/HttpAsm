@@ -275,6 +275,12 @@ struc server
     ; (httpasm_tls_select_fn), asked by ha_tls_open as each connection is accepted; 0: .tls for all
     .tls_select:        resq 1
     .tls_select_context: resq 1
+    ; (2026-12-31) Who judges a client's certificate (httpasm_tls_judge_fn: tls.asm's tls_ask; 0: nobody is asked), and who gets back what the
+    ; program keeps with a connection (httpasm_connection_end_fn: ha_conn_free; 0: nobody)
+    .tls_judge:         resq 1
+    .tls_judge_context: resq 1
+    .connection_end:    resq 1
+    .connection_end_context: resq 1
     ; (M5's client, C0) The next worker a post goes to (httpasm_upstream_post): a counter every
     ; poster increments with lock xadd, taken modulo the workers - requests spread over them in turn.
     .post_next:         resq 1
@@ -352,6 +358,9 @@ EK_H3_PROMISE       equ 4       ; (M4 step 8b) HTTP/3's, as EK_H2_PROMISE: .conn
                                 ; h3stream (its .parent the request stream it goes on). The worker adds the
                                 ; PUSH_PROMISE to that stream's frames (h3.asm's ha_h3_promised), or refuses the
                                 ; push (the promised stream then detached); drain_queues detaches it at destroy
+EK_TLS              equ 5       ; (2026-12-31) a completion's kind alone: what the program said of a client's certificate (struc tlsq, whose first
+                                ; part the completion is). Its connection had waited for it as for a deferred exchange's answer: C_DEFERRED,
+                                ; conn.deferred
 
 X_IDLE              equ 0       ; no request
 X_IN_HANDLER        equ 1       ; the handler runs: respond writes straight into the output
@@ -441,6 +450,9 @@ struc conn
                                 ; client had pipelined behind it (struc ahead, in a buffer of the worker's); 0: none
     .loan:              resq 1  ; HTTP/1.1: an answer's content that is sent from the program's own memory, behind all that the output holds (struc
                                 ; loan; C_LOAN says so too); 0: none. An HTTP/2 stream has its own
+    .kept:              resq 1  ; what the program keeps with the connection (httpasm_tls_answer, httpasm_exchange_connection_state), or 0. Written once: by
+                                ; the worker before the first request, or by a compare-exchange of the threads that have one. The program gets it back
+                                ; as the memory goes (server.connection_end)
     ; Phase G: the client's address as accept4 gave it (httpasm_exchange_peer; the server's
     ; tls_select, before the handshake), all zero on an upstream connection (it has a member).
     ; (2026-12-18, one address type everywhere: an httpasm_address, either family whole - the 8
@@ -808,6 +820,8 @@ TC_FAILED           equ 0x04    ; the engine failed: its alert goes out, then th
 TC_CLOSING          equ 0x08    ; our close_notify is queued (the connection closes after it)
 TC_PEER_CLOSED      equ 0x10    ; the peer's close_notify came: it sends nothing more
 TC_EARLY            equ 0x20    ; the plaintext .pt holds is 0-RTT data
+TC_ASKED            equ 0x40    ; the program was asked about the client's certificate (tls_ask): once in a connection's life
+TC_HELD             equ 0x80    ; and has not said yet what it thinks of it: no record is taken until then
 
 ; -----------------------------------------------------------------------------
 ; The C ABI's client (client.asm; httpasm_client): one connection, blocking, one thread at a time - HTTP/1.1
@@ -886,6 +900,15 @@ struc completion
                                 ; drops an answer has to end its loan (ha_loan_over)
 endstruc
     times -(completion_size + HA_ANSWER_HEAD > HA_SPARE) db 0       ; worker.spare holds one and its head
+
+; A question to the program about a client's certificate (tls.asm's tls_ask): a block of malloc's, with the place for the answer in it, so that an answer
+; asks nobody for memory. The program has it until httpasm_tls_answer, which posts it; the worker frees it then.
+struc tlsq
+    .posted:            resb completion_size    ; .kind EK_TLS, .conn the connection; the rest 0
+    .alert:             resd 1  ; the answer: 0, or the alert by which the connection ends
+    .flags:             resd 1  ; HTTPASM_TLS_FORGET, HTTPASM_TLS_TICKETS
+    .kept:              resq 1  ; what the program keeps with the connection (conn.kept), or 0
+endstruc
 
 ; An answer's content that is sent from the program's own memory (loan.asm): a block of malloc's, made by the thread that answers. It hangs on the posted
 ; answer (completion.loan), then on the connection or the stream, and last on the worker's list of those that are over, which tells the program and frees it.
@@ -1704,6 +1727,7 @@ extern ha_conn_release      ; (rdi = conn): a zombie whose answer came: onto the
 extern ha_conn_respond      ; (rdi = conn, esi = status, rdx = fields, ecx = count, r8 = body, r9 = len, [rsp+8] = 1 to close, else
                             ;   the body's loan or 0)
 extern ha_lru_touch         ; (rdi = conn): the deadline moves to now + idle, to the list's tail
+extern ha_tls_answered      ; (rdi = a struc tlsq): what the program said of a client's certificate, on its connection's worker
 extern ha_conn_expire       ; (rdi = conn) -> eax 1 kept (a new window), 0 to close: its deadline passed
 extern ha_conn_way          ; (rdi = conn) -> rax octets its peer's kernel has, edx 1 more on their way, ecx ms since it let some through
 extern ha_set_interest      ; (rdi = conn): the events waited for follow the connection's flags

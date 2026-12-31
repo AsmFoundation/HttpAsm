@@ -154,6 +154,8 @@ T2_OFFERED          equ 32      ; a client's: our hellos offer TLS 1.2 beside 1.
 T2_SESSION          equ 64      ; a client's: the session offered is a TLS 1.2 one (its ticket in
                                 ; session_ticket, RFC 5077 3.4; its master secret in .psk): a
                                 ; ServerHello echoing our session id resumes it
+T2_TICKETS_HELD     equ 128     ; a server's, of either version: a client that shows a certificate gets no ticket
+                                ; before httpasm_tls13_give_tickets (httpasm_tls13_hold_tickets)
 
 ; -----------------------------------------------------------------------------
 ; A session (4e): what httpasm_tls13_session_save writes and httpasm_tls13_client_init takes,
@@ -631,7 +633,7 @@ TE_SESSION_TICKET_MAX equ 4096  ; a ticket a client keeps, at most (4e): a large
 TM_BOUNDARY         equ 1       ; the message must end its record (a key change, 5.1; or a
                                 ; HelloRetryRequest sent: nothing may follow a ClientHello)
 TM_CONNECTED        equ 2       ; the handshake completed with this message
-TM_AUTHENTICATED    equ 4       ; a post-handshake authentication completed with this message
+TM_AUTHENTICATED    equ 4       ; a post-handshake authentication completed with this message, or a TLS 1.2 client proved its certificate with it
 TM_TICKET           equ 8       ; a client's: a NewSessionTicket came, kept in .tickets for the
                                 ; TICKET event (whose length is the count .tickets_pending holds)
 TM_RENEGOTIATION    equ 16      ; (M3 step 9) a TLS 1.2 renegotiation request refused - a server's

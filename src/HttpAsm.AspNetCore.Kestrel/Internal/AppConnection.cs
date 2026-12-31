@@ -32,17 +32,24 @@ internal sealed class AppConnection<TContext>(AppHttpContext<TContext> context) 
     /// <inheritdoc/>
     public override int LocalPort { get => Feature.LocalPort; set => Feature.LocalPort = value; }
 
-    // (Certificates and a close that the app asks for are .NET's own to say, until the server has HTTPS and streams.)
+    /// <summary>
+    /// The feature that knows the client's certificate: the app's own where it put one, one that a header of a proxy's was read into say, else the server's. Without TLS there is none, and one is made that knows nobody: from the
+    /// first question on, as .NET's own class has it, the request's features tell of it.
+    /// </summary>
+    private ITlsConnectionFeature Tls => context.Get<ITlsConnectionFeature>() ?? context.Made<ITlsConnectionFeature>(new TlsConnectionFeature());
 
-    /// <inheritdoc/>
-    public override X509Certificate2? ClientCertificate { get => context.DotNets.Connection.ClientCertificate; set => context.DotNets.Connection.ClientCertificate = value; }
+    /// <summary>The certificate that the client showed, or that the app put in its place for this request; null: none. Without TLS an app may set one as well.</summary>
+    /// <exception cref="ObjectDisposedException">The request is over.</exception>
+    public override X509Certificate2? ClientCertificate { get => Tls.ClientCertificate; set => Tls.ClientCertificate = value; }
 
-    /// <summary>The client's certificate; the server has none to give yet.</summary>
-    /// <param name="cancellationToken">For the feature that has it.</param>
-    /// <returns>The certificate, or null.</returns>
+    /// <summary>The client's certificate, by the same feature.</summary>
+    /// <param name="cancellationToken">For an app's own feature. The server's has nothing to wait for.</param>
+    /// <returns>The certificate; null: none.</returns>
     /// <exception cref="ObjectDisposedException">The request is over.</exception>
     public override Task<X509Certificate2?> GetClientCertificateAsync(CancellationToken cancellationToken = default) =>
-        context.DotNets.Connection.GetClientCertificateAsync(cancellationToken);
+        Tls.GetClientCertificateAsync(cancellationToken);
+
+    // (A close that the app asks for is .NET's own to say, until the server has streams.)
 
     /// <summary>Asks for the connection to close behind this answer, by .NET's own way: a Connection header in the answer, which the library leaves out as yet.</summary>
     /// <exception cref="ObjectDisposedException">The request is over.</exception>

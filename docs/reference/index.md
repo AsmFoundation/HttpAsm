@@ -1,7 +1,7 @@
 # Reference
 
 The C ABI of `libhttpasm.so`, section by section, as `httpasm.h` declares it: every function, structure and callback
-with its contract - what it takes, what it returns, what it refuses, its footguns - in the header's own words. 564 functions and 160 types in 65 sections.
+with its contract - what it takes, what it returns, what it refuses, its footguns - in the header's own words. 569 functions and 163 types in 65 sections.
 
 > [!NOTE]
 > **A prerelease.** The ABI's version is 0 (`httpasm_abi_version`) until 0.1.0 is released, and any version before may
@@ -48,7 +48,7 @@ with its contract - what it takes, what it returns, what it refuses, its footgun
 
 | Section | Declares |
 |---|---|
-| [The server](server.md) | 20 functions, 6 types |
+| [The server](server.md) | 22 functions, 9 types |
 | [The client](client.md) | 14 functions, 2 types |
 | [SOCKS](socks.md) | 2 functions, 1 type |
 | [Upstreams](upstreams.md) | 22 functions, 16 types |
@@ -68,7 +68,7 @@ with its contract - what it takes, what it returns, what it refuses, its footgun
 |---|---|
 | [TLS 1.3: key schedule and records](tls13-records.md) | 10 functions, 1 type |
 | [TLS 1.2: records and key schedule](tls12-records.md) | 17 functions, 2 types |
-| [The TLS engine](tls-engine.md) | 24 functions, 17 types |
+| [The TLS engine](tls-engine.md) | 27 functions, 17 types |
 | [TLS: QUIC's mode](tls-quic.md) | 9 functions, no type |
 | [TLS: the engines' validation](tls-validation.md) | 11 functions, no type |
 | [HPKE](hpke.md) | 8 functions, 2 types |

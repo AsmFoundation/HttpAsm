@@ -2,7 +2,7 @@
 
 The TLS 1.3 engine (RFC 9846): a server's and a client's handshake and records, sans-I/O. Bytes in (httpasm\_tls13\_receive, one record a call, opened in place), bytes out (the connection's output span, drained by the caller: httpasm\_tls13\_output and \_output\_done). Memory, randomness and time are the caller's: a configuration shared by connections, each connection's state and spans in memory the caller gives, randomness through a callback. A client connection starts with httpasm\_tls13\_client\_init, a server's with httpasm\_tls13\_server\_init; every other call takes either.
 
-**In this section:** [`httpasm_tls_ech_key`](#httpasm_tls_ech_key) · [`httpasm_tls_ech_config_params`](#httpasm_tls_ech_config_params) · [`httpasm_tls_ech_config_make`](#httpasm_tls_ech_config_make) · [`httpasm_tls_random_fn`](#httpasm_tls_random_fn) · [`httpasm_tls_random`](#httpasm_tls_random) · [`httpasm_tls_time_fn`](#httpasm_tls_time_fn) · [`httpasm_tls_time`](#httpasm_tls_time) · [`httpasm_tls13_ticket_keys`](#httpasm_tls13_ticket_keys) · [`httpasm_tls13_ticket_keys_add`](#httpasm_tls13_ticket_keys_add) · [`httpasm_tls13_ticket_state`](#httpasm_tls13_ticket_state) · [`httpasm_tls_ticket_store_fn`](#httpasm_tls_ticket_store_fn) · [`httpasm_tls_ticket_take_fn`](#httpasm_tls_ticket_take_fn) · [`httpasm_tls13_replay`](#httpasm_tls13_replay) · [`httpasm_tls13_replay_init`](#httpasm_tls13_replay_init) · [`httpasm_tls13_replay_check`](#httpasm_tls13_replay_check) · [`httpasm_tls13_binder`](#httpasm_tls13_binder) · [`httpasm_tls_sni_fn`](#httpasm_tls_sni_fn) · [`httpasm_tls_keylog_fn`](#httpasm_tls_keylog_fn) · [`httpasm_tls_delegation`](#httpasm_tls_delegation) · [`httpasm_tls_delegated_credential_make`](#httpasm_tls_delegated_credential_make) · [`httpasm_tls13_server_config`](#httpasm_tls13_server_config) · [`httpasm_tls13_client_config`](#httpasm_tls13_client_config) · [`httpasm_tls13_client_options`](#httpasm_tls13_client_options) · [`httpasm_tls13_event`](#httpasm_tls13_event) · [`httpasm_tls13_connection`](#httpasm_tls13_connection) · [`httpasm_tls13_server_config_init`](#httpasm_tls13_server_config_init) · [`httpasm_tls13_server_init`](#httpasm_tls13_server_init) · [`httpasm_tls13_client_config_init`](#httpasm_tls13_client_config_init) · [`httpasm_tls13_client_init`](#httpasm_tls13_client_init) · [`httpasm_tls13_receive`](#httpasm_tls13_receive) · [`httpasm_tls13_output`](#httpasm_tls13_output) · [`httpasm_tls13_output_done`](#httpasm_tls13_output_done) · [`httpasm_tls13_send`](#httpasm_tls13_send) · [`httpasm_tls13_send_to`](#httpasm_tls13_send_to) · [`httpasm_tls13_close`](#httpasm_tls13_close) · [`httpasm_tls13_key_update`](#httpasm_tls13_key_update) · [`httpasm_tls13_request_certificate`](#httpasm_tls13_request_certificate) · [`httpasm_tls13_negotiated`](#httpasm_tls13_negotiated) · [`httpasm_tls13_version`](#httpasm_tls13_version) · [`httpasm_tls13_peer_certificates`](#httpasm_tls13_peer_certificates) · [`httpasm_tls_server_end_point`](#httpasm_tls_server_end_point)
+**In this section:** [`httpasm_tls_ech_key`](#httpasm_tls_ech_key) · [`httpasm_tls_ech_config_params`](#httpasm_tls_ech_config_params) · [`httpasm_tls_ech_config_make`](#httpasm_tls_ech_config_make) · [`httpasm_tls_random_fn`](#httpasm_tls_random_fn) · [`httpasm_tls_random`](#httpasm_tls_random) · [`httpasm_tls_time_fn`](#httpasm_tls_time_fn) · [`httpasm_tls_time`](#httpasm_tls_time) · [`httpasm_tls13_ticket_keys`](#httpasm_tls13_ticket_keys) · [`httpasm_tls13_ticket_keys_add`](#httpasm_tls13_ticket_keys_add) · [`httpasm_tls13_ticket_state`](#httpasm_tls13_ticket_state) · [`httpasm_tls_ticket_store_fn`](#httpasm_tls_ticket_store_fn) · [`httpasm_tls_ticket_take_fn`](#httpasm_tls_ticket_take_fn) · [`httpasm_tls13_replay`](#httpasm_tls13_replay) · [`httpasm_tls13_replay_init`](#httpasm_tls13_replay_init) · [`httpasm_tls13_replay_check`](#httpasm_tls13_replay_check) · [`httpasm_tls13_binder`](#httpasm_tls13_binder) · [`httpasm_tls_sni_fn`](#httpasm_tls_sni_fn) · [`httpasm_tls_keylog_fn`](#httpasm_tls_keylog_fn) · [`httpasm_tls_delegation`](#httpasm_tls_delegation) · [`httpasm_tls_delegated_credential_make`](#httpasm_tls_delegated_credential_make) · [`httpasm_tls13_server_config`](#httpasm_tls13_server_config) · [`httpasm_tls13_client_config`](#httpasm_tls13_client_config) · [`httpasm_tls13_client_options`](#httpasm_tls13_client_options) · [`httpasm_tls13_event`](#httpasm_tls13_event) · [`httpasm_tls13_connection`](#httpasm_tls13_connection) · [`httpasm_tls13_server_config_init`](#httpasm_tls13_server_config_init) · [`httpasm_tls13_server_init`](#httpasm_tls13_server_init) · [`httpasm_tls13_client_config_init`](#httpasm_tls13_client_config_init) · [`httpasm_tls13_client_init`](#httpasm_tls13_client_init) · [`httpasm_tls13_receive`](#httpasm_tls13_receive) · [`httpasm_tls13_output`](#httpasm_tls13_output) · [`httpasm_tls13_output_done`](#httpasm_tls13_output_done) · [`httpasm_tls13_send`](#httpasm_tls13_send) · [`httpasm_tls13_send_to`](#httpasm_tls13_send_to) · [`httpasm_tls13_close`](#httpasm_tls13_close) · [`httpasm_tls13_abort`](#httpasm_tls13_abort) · [`httpasm_tls13_hold_tickets`](#httpasm_tls13_hold_tickets) · [`httpasm_tls13_give_tickets`](#httpasm_tls13_give_tickets) · [`httpasm_tls13_key_update`](#httpasm_tls13_key_update) · [`httpasm_tls13_request_certificate`](#httpasm_tls13_request_certificate) · [`httpasm_tls13_negotiated`](#httpasm_tls13_negotiated) · [`httpasm_tls13_version`](#httpasm_tls13_version) · [`httpasm_tls13_peer_certificates`](#httpasm_tls13_peer_certificates) · [`httpasm_tls_server_end_point`](#httpasm_tls_server_end_point)
 
 > [!NOTE]
 > The declarations and their comments below are `httpasm.h`'s own. A label such as `(M4 step 6a)` names the
@@ -362,7 +362,11 @@ int64_t httpasm_tls_ech_config_make(uint8_t *out, size_t capacity,
 #define HTTPASM_TLS_EVENT_DATA      2   /* application data: event->data, ->length, in the input */
 #define HTTPASM_TLS_EVENT_CLOSED    3   /* the peer's close_notify: it sends nothing more */
 #define HTTPASM_TLS_EVENT_FAILED    4   /* the connection failed: event->alert */
-#define HTTPASM_TLS_EVENT_AUTHENTICATED 5   /* the client answered our post-handshake
+#define HTTPASM_TLS_EVENT_AUTHENTICATED 5   /* a server's: a TLS 1.2 client's certificate is there and
+                                         * its signature holds, the handshake not over yet: the moment
+                                         * to refuse it (httpasm_tls13_abort), before the record behind
+                                         * it is given to the engine. (A TLS 1.3 client's comes with
+                                         * CONNECTED.) Or the client answered our post-handshake
                                          * CertificateRequest (httpasm_tls13_request_certificate):
                                          * its chain is httpasm_tls13_peer_certificates' (0
                                          * entries: it declined) */
@@ -1425,6 +1429,47 @@ int64_t httpasm_tls13_send_to(httpasm_tls13_connection *c, const uint8_t *data, 
  * failure is reported by httpasm_tls13_receive alone). Returns 0, or -1 when the connection
  * cannot (failed, already closed, or the output is full). */
 int httpasm_tls13_close(httpasm_tls13_connection *c);
+```
+
+<a id="httpasm_tls13_abort"></a>
+
+### `httpasm_tls13_abort`
+
+```c
+/* Ends the connection with an error alert of the caller's (HTTPASM_TLS_ALERT_*, 1 to 255), as the
+ * engine ends one by itself: for what the engine leaves to its caller, a client's certificate above
+ * all. The alert is queued (send the output, then close), the keys are gone, and every later call
+ * answers HTTPASM_TLS_EVENT_FAILED with it. After httpasm_tls13_close nothing is queued, for nothing
+ * may follow a close_notify; nor on a QUIC connection, whose caller closes it with 0x0100 + the alert.
+ * Returns 0, or -1 where nothing happened: the connection had failed already, or the number is no
+ * error alert (0 is close_notify's). */
+int httpasm_tls13_abort(httpasm_tls13_connection *c, uint32_t alert);
+```
+
+<a id="httpasm_tls13_hold_tickets"></a>
+
+### `httpasm_tls13_hold_tickets`
+
+```c
+/* For a server that judges its clients' certificates itself: called right behind httpasm_tls13_server_init,
+ * it keeps the session tickets back from a client that shows a certificate, until httpasm_tls13_give_tickets.
+ * Without it they are in the same output as the handshake's end, before anybody could judge: a client that
+ * is refused then has them, and whoever comes back with a ticket shows no certificate and is let in
+ * (httpasm_tls13_resumed tells of it). A client that shows none, and one that comes with a ticket, get theirs
+ * as ever. The server of this library does it by itself where it has a tls_judge. */
+void httpasm_tls13_hold_tickets(httpasm_tls13_connection *c);
+```
+
+<a id="httpasm_tls13_give_tickets"></a>
+
+### `httpasm_tls13_give_tickets`
+
+```c
+/* The client may have its tickets (httpasm_tls13_hold_tickets). Over TLS 1.3 call it once you have judged the
+ * certificate, behind CONNECTED: they are queued now, send the output. Over TLS 1.2 their one place is inside
+ * the handshake: call it at HTTPASM_TLS_EVENT_AUTHENTICATED, or the client gets an empty one and never any
+ * other. Returns 0, also where nothing was held; -1 for a connection that failed. */
+int httpasm_tls13_give_tickets(httpasm_tls13_connection *c);
 ```
 
 <a id="httpasm_tls13_key_update"></a>

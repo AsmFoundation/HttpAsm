@@ -693,6 +693,11 @@ internal sealed unsafe class TlsClientHarness : IDisposable
     /// <returns>0, or -1.</returns>
     public int Close() => Native.Tls13Close(connection);
 
+    /// <summary>httpasm_tls13_abort: the connection ends with an alert of ours, as where a server's certificate is not to be trusted.</summary>
+    /// <param name="alert">The alert.</param>
+    /// <returns>0, or -1: nothing happened.</returns>
+    public int Abort(uint alert) => Native.Tls13Abort(connection, alert);
+
     /// <summary>httpasm_tls13_key_update.</summary>
     /// <param name="request">Whether the server is asked to update too.</param>
     /// <returns>0, or -1.</returns>

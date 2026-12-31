@@ -69,10 +69,11 @@ internal static class KestrelSettings
         new("WaitForDataBeforeAllocatingBuffer", o => o.WaitForDataBeforeAllocatingBuffer, "a connection has a buffer while there is something in it"),
     ];
 
-    /// <summary>What is not served of an endpoint's HTTPS settings, but for its TLS versions (<see cref="Unserved(HttpsChoice?)"/>).</summary>
+    /// <summary>What is not served of an endpoint's HTTPS settings, but for its TLS versions (<see cref="Unserved(HttpsChoice?)"/>). Of ClientCertificateMode one value is not, and the others read as nothing here.</summary>
     private static readonly Setting<HttpsConnectionAdapterOptions>[] s_https =
     [
-        new("ClientCertificateMode", o => o.ClientCertificateMode, "clients are not asked for a certificate"),
+        new("ClientCertificateMode", o => o.ClientCertificateMode is ClientCertificateMode.DelayCertificate ? ClientCertificateMode.DelayCertificate : null,
+            "a client is asked for its certificate in its handshake (AllowCertificate, RequireCertificate), and never later"),
         new("HandshakeTimeout", o => o.HandshakeTimeout, "a handshake that nothing moves on ends after 60 seconds"),
         new("OnAuthenticate", o => new Callback(o.OnAuthenticate), "the library makes its handshakes itself, and has no SslServerAuthenticationOptions"),
 #pragma warning disable CS0618 // (.NET 11 has another way for it, and refuses this one no more than Kestrel does.)

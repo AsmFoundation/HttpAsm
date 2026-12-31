@@ -51,7 +51,7 @@ builder.WebHost.ConfigureKestrel(options =>
 builder.WebHost.UseHttpAsm();
 ```
 
-**What the server cannot do yet it refuses as it starts,** all of it at once and by name. A limit that does not count, or a client's certificate that nobody asks for, would be worse:
+**What the server cannot do yet it refuses as it starts,** all of it at once and by name. A limit that does not count, or a callback that nobody asks, would be worse:
 
 ```text
 HttpAsm does not start: the application asks for what the server cannot do yet, and nothing is left out without a word.
@@ -64,9 +64,10 @@ HttpAsm does not start: the application asks for what the server cannot do yet, 
 | endpoints over IPv4 and IPv6, `localhost`, every address, any free port, as many as there are; in code, in the configuration, by URLs; a configuration that changes | as on Kestrel |
 | `ConfigureEndpointDefaults`, `ConfigureHttpsDefaults`, and `EndpointDefaults` in the configuration | as on Kestrel, with one footgun below |
 | HTTPS, with certificates from code, files and stores, by name and by a callback | as on Kestrel: [HTTPS](#https) |
+| Clients' certificates, asked for in the handshake | as on Kestrel: [Clients' certificates](#clients-certificates) |
 | `Limits.MaxRequestBodySize`, `AddServerHeader`, `AllowSynchronousIO` | as on Kestrel; the server's name is `HttpAsm` |
 | `Protocols` | as on Kestrel, one version alone too. But an endpoint without HTTPS that names both, as every endpoint does by itself, answers HTTP/2 (with prior knowledge) beside HTTP/1.1, where Kestrel's answers HTTP/1.1 alone |
-| HTTP/3, clients' certificates, Unix sockets, sockets from systemd (`UseSystemd`, `ListenHandle`) | refused |
+| HTTP/3, Unix sockets, sockets from systemd (`UseSystemd`, `ListenHandle`) | refused |
 | connection middleware (`Use`, `UseConnectionLogging`, `UseConnectionHandler`), a transport of the application's own | refused: the workers read the connections themselves |
 | every other limit and switch, and what `UseSockets` can set | refused once it is changed. One that is left alone is [the server's own](../architecture/http/limits.md), near Kestrel's and not the same |
 
@@ -103,6 +104,15 @@ start fails as it does there. The TLS is [HttpAsm's own](../architecture/tls/ind
 The tests ask both servers for it in eighty-two ways, and .NET's own client has to see the same of each: the certificate with those behind it, the version of TLS, the protocol, the answer, or the same end. When the configuration names another certificate, that endpoint opens anew, as on Kestrel; what a callback names may
 change any time.
 
+Footgun, on Kestrel and here: an application whose configuration names a certificate's file may stand still for good as it starts, once in some thousand starts. Kestrel reads the configuration for both, and as it begins to watch such a file two of its threads may wait for each other
+([a known fault](https://github.com/dotnet/aspnetcore/issues/70027), seen up to ASP.NET Core 10.0.16). Where a renewed file need not be taken up by itself, a switch in the application's project keeps Kestrel from watching:
+
+```xml
+<ItemGroup>
+  <RuntimeHostConfigurationOption Include="Microsoft.AspNetCore.Server.Kestrel.DisableCertificateFileWatching" Value="true" />
+</ItemGroup>
+```
+
 What differs:
 
 - **TLS 1.3 and TLS 1.2, and nothing older.** `SslProtocols` that name 1.1 or 1.0 are refused. TLS 1.2 is spoken [as today's documents want it](../architecture/tls/tls12.md#what-is-spoken): with ECDHE, an AEAD cipher and the extended master secret. A client that has no TLS 1.3 and lacks one of them (OpenSSL has the last since 1.1.0, of August 2016) gets `handshake_failure`, where Kestrel goes by the system's OpenSSL.
@@ -112,9 +122,38 @@ What differs:
 - **No OCSP answer is stapled.** Kestrel asks a certificate's issuer for one where the certificate says whom to ask.
 - **A name that nobody has** ends the handshake with TLS' own word for it, `unrecognized_name`; on Kestrel the connection closes.
 - **Tickets are the server's own:** a client that comes back within two hours goes on with its session, whichever worker it comes to. Another process, or the same after a restart, does not know them, and makes a whole handshake.
-- **The application hears that its request is safe** (`Request.IsHttps`), and not yet by which version and cipher: `ITlsHandshakeFeature` and `ITlsConnectionFeature` are not there.
+- **`ITlsHandshakeFeature.HostName` is always the name that the client asked for.** Kestrel tells it where a callback or `Sni` chooses the certificate, and "" elsewhere. This feature, `ITlsConnectionFeature` and `ITlsApplicationProtocolFeature` may be kept beyond the request. `ISslStreamFeature` is not there, for there is no `SslStream`.
 
-Not served yet, and refused by name: clients' certificates (`ClientCertificateMode`), `HandshakeTimeout` (a handshake that nothing moves on ends after 60 seconds), `OnAuthenticate`, `TlsClientHelloBytesCallback`, settings that are an object of the application's own (`UseHttps(HttpsConnectionAdapterOptions)`; set them in a
+### Clients' certificates
+
+An endpoint asks its clients for one as on Kestrel, by `ClientCertificateMode`: in `UseHttps`, in `ConfigureHttpsDefaults`, or in the configuration, for an endpoint and for a name below `Sni`.
+
+```csharp
+builder.WebHost.ConfigureKestrel(options => options.ConfigureHttpsDefaults(https =>
+{
+    https.ClientCertificateMode = ClientCertificateMode.RequireCertificate;
+    https.ClientCertificateValidation = (certificate, chain, errors) =>
+    {
+        // Clients of ours have certificates of our own root, which the machine does not know.
+        chain!.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+        chain.ChainPolicy.CustomTrustStore.Add(ourRoot);
+        return chain.Build(certificate);
+    };
+}));
+```
+
+Without a callback a client comes in whose certificate the machine trusts, and whose time and purpose are in order. With one the callback decides alone, and `AllowAnyClientCertificate` takes everybody's. It runs on the thread pool in each execution model: it may ask a database, and nobody but its client waits for it. A request has the
+certificate in `HttpContext.Connection.ClientCertificate`, all requests of a connection the same object. The tests have eleven kinds of clients come to both servers in 22 such settings, over TLS 1.3 and 1.2, and compare who comes in, what the callback is asked, to the last flag of its chain, and what a request is told.
+
+What differs:
+
+- **A client that is refused is told why:** `unknown_ca`, `certificate_expired`, `certificate_revoked` or `bad_certificate`, by the first thing that is wrong with its chain, and `certificate_unknown` where nothing is and the callback says no. On Linux Kestrel closes the connection without a word.
+- **Each connection is judged by all that the client sent.** So such a client makes a whole handshake each time; one that shows no certificate, where it may, goes on with its session. Kestrel resumes the sessions of the others as well, and they hold a client's own certificate alone. The callback above lets a client in there that sends the
+  issuer between its certificate and the root, and refuses it on its next connection.
+- **What an application sets in `Connection.ClientCertificate`** counts for that request, as `UseCertificateForwarding` means it. On Kestrel the connection's later requests find it as well, and behind a proxy those may be another client's.
+- **`DelayCertificate` is refused:** a client is asked in its handshake, or not at all.
+
+Not served yet, and refused by name: `HandshakeTimeout` (a handshake that nothing moves on ends after 60 seconds), `OnAuthenticate`, `TlsClientHelloBytesCallback`, settings that are an object of the application's own (`UseHttps(HttpsConnectionAdapterOptions)`; set them in a
 callback, `UseHttps(https => ...)`), callbacks that answer each handshake (`TlsHandshakeCallbackOptions`, `ServerOptionsSelectionCallback`), and connection middleware on either side of HTTPS.
 
 ## Where the app's code runs

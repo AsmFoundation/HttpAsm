@@ -13,7 +13,7 @@
 HTTPASM_ABI_VERSION equ 0
 
 ; -----------------------------------------------------------------------------
-; httpasm_server_options (httpasm.h): 136 octets. Zero fields take their defaults.
+; httpasm_server_options (httpasm.h): 168 octets. Zero fields take their defaults.
 ; -----------------------------------------------------------------------------
 struc httpasm_server_options
     .handler:           resq 1  ; void (*)(void *context, httpasm_exchange *exchange)
@@ -48,7 +48,17 @@ struc httpasm_server_options
                                 ; client's address, either family (0 from it: .tls); 0: .tls for every
                                 ; connection. Needs .tls
     .tls_select_context: resq 1 ; its first argument
+    ; (2026-12-31) Who judges the certificates that clients show, and who gets back what is kept with a connection (httpasm.h)
+    .tls_judge:         resq 1  ; int (*)(void *context, httpasm_tls_question *question, const httpasm_tls13_connection *tls,
+                                ; const httpasm_tls13_server_config *config): 0, an alert, or HTTPASM_TLS_LATER. Needs .tls
+    .tls_judge_context: resq 1  ; its first argument
+    .connection_end:    resq 1  ; void (*)(void *context, void *state), as such a connection is gone
+    .connection_end_context: resq 1 ; its first argument
 endstruc
+
+HTTPASM_TLS_LATER           equ -1      ; from .tls_judge: httpasm_tls_answer says it
+HTTPASM_TLS_FORGET          equ 1       ; httpasm_tls_answer's flags: the certificates are needed no more
+HTTPASM_TLS_TICKETS         equ 2       ; the client gets session tickets, with which it comes back unasked
 
 ; httpasm_server_options.flags
 HTTPASM_SERVER_URING        equ 0x0001  ; io_uring per worker, epoll where refused (default: epoll, measured; httpasm.h)
@@ -371,6 +381,9 @@ extern httpasm_tls13_send            ; int64_t (connection, data, length): octet
 extern httpasm_tls13_send_to         ; int64_t (connection, data, length, out, capacity, size_t *written):
                                      ;   send's records into the caller's buffer, behind an empty output
 extern httpasm_tls13_close           ; int (connection): 0, -1
+extern httpasm_tls13_abort           ; int (connection, alert 1 to 255): 0, -1
+extern httpasm_tls13_hold_tickets    ; void (a server's connection, right behind its init)
+extern httpasm_tls13_give_tickets    ; int (connection): 0, -1
 extern httpasm_tls13_key_update      ; int (connection, request): 0, -1
 extern httpasm_tls13_request_certificate ; int (connection): 0, -1 (post-handshake authentication)
 extern httpasm_tls13_negotiated      ; int (connection, *suite, *group, *scheme): 0, 1, 2, -1
@@ -553,6 +566,8 @@ extern httpasm_exchange_refuse      ; int (exchange, status, retry_after): 4xx/5
 extern httpasm_exchange_push        ; httpasm_exchange * (exchange, promised): server push (M4 step 8), or 0
 extern httpasm_exchange_tls         ; const httpasm_tls13_connection * (exchange): HTTPS's state, or 0
 extern httpasm_exchange_peer        ; int (exchange, httpasm_address *peer): the client's (phase G)
+extern httpasm_exchange_connection_state ; void * (exchange, void *state): what the program keeps with the connection
+extern httpasm_tls_answer           ; int (httpasm_tls_question *, uint32_t alert, uint32_t flags, void *state): 0, -EINVAL
 extern httpasm_client_connect       ; httpasm_client * (const httpasm_address *, timeout_ms, int *error)
 extern httpasm_client_create        ; httpasm_client * (void): not connected yet (M5's client, C5)
 extern httpasm_client_open          ; int (client, const httpasm_address *, timeout_ms, config or 0, options)

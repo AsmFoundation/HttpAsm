@@ -31,6 +31,9 @@ HelloRetryRequest. The groups:
   or requires (`_REQUIRE`: certificate_required without one); the client's CertificateVerify is checked against
   its leaf's key, and the chain is the caller's to judge - or the engine's, with a trust store in the
   configuration.
+- **The server's program judges a client's certificate** where it has a `tls_judge` ([how](../../guide/https.md#judging-clients-certificates); not in 0.1.0-prerelease1).
+  The certificate comes in the flight that ends the handshake, so the client takes itself for connected before anybody has looked. The server reads nothing more from it until the program has spoken, and what a refused client
+  hears first is the alert. The wait is a deferred exchange's: the worker serves its other connections, a connection that closes meanwhile keeps its memory until the answer is there, and the answer comes by the worker's own queue.
 - **Post-handshake authentication** (RFC 9846 4.7.2): a server configured with `_POST` keeps room for a chain
   and asks only later, with `httpasm_tls13_request_certificate`, of a client that offered
   post_handshake_auth - for a server that authenticates some resources only.

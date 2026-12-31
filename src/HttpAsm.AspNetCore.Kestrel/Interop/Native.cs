@@ -120,8 +120,8 @@ internal struct HttpAsmH1Limits
     public uint Flags;
 }
 
-/// <summary>The server's settings (httpasm_server_options, 136 octets since phase G's two pointers joined after M4 step
-/// 11b's xdp_ifindex at their merge into M5's branch, 2026-12-12; 120 then, 112 from 6b's QUIC fields); a zero field
+/// <summary>The server's settings (httpasm_server_options, 168 octets since the judge of clients' certificates and the connection's
+/// end, 2026-12-31; 136 from phase G's two pointers on, which joined after M4 step 11b's xdp_ifindex, 2026-12-12); a zero field
 /// takes its default.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct NativeServerOptions
@@ -183,6 +183,15 @@ internal unsafe struct NativeServerOptions
     public void* TlsSelect;
     /// <summary>(Phase G) <see cref="TlsSelect"/>'s first argument; null here.</summary>
     public void* TlsSelectContext;
+    /// <summary>httpasm_tls_judge_fn: asked on a worker about each client that showed a certificate, before anything else that it says is
+    /// acted on. Null: nobody is asked. The library refuses one without <see cref="Tls"/>.</summary>
+    public delegate* unmanaged[Cdecl]<void*, nint, nint, nint, int> TlsJudge;
+    /// <summary><see cref="TlsJudge"/>'s first argument.</summary>
+    public void* TlsJudgeContext;
+    /// <summary>httpasm_connection_end_fn: gets back what the program keeps with a connection, on its worker, once it is gone. Null: nobody does.</summary>
+    public delegate* unmanaged[Cdecl]<void*, nint, void> ConnectionEnd;
+    /// <summary><see cref="ConnectionEnd"/>'s first argument.</summary>
+    public void* ConnectionEndContext;
 }
 
 /// <summary>
@@ -270,6 +279,16 @@ internal static unsafe partial class Native
 
     /// <summary>What <see cref="HttpAsmTlsServerConfig.Sni"/> ends a handshake with (TLS' alerts): a name that is not served, and a failure of the server's own.</summary>
     internal const int AlertUnrecognizedName = 112, AlertInternalError = 80;
+
+    /// <summary>What a client is told whose certificate is refused (RFC 9846 6.2): something is wrong with it; its issuer took it back; its time is over, or has not come; whatever else speaks against it; nobody here knows who
+    /// issued it.</summary>
+    internal const int AlertBadCertificate = 42, AlertCertificateRevoked = 44, AlertCertificateExpired = 45, AlertCertificateUnknown = 46, AlertUnknownCa = 48;
+
+    /// <summary>HTTPASM_TLS_LATER: the judge's word that <see cref="TlsAnswer"/> will say it.</summary>
+    internal const int TlsLater = -1;
+
+    /// <summary>HTTPASM_TLS_FORGET, of <see cref="TlsAnswer"/>: the client's certificates are read, and over TLS 1.3 its connection gives back the 20 KiB that it would hold them in for as long as it lives.</summary>
+    internal const uint TlsForget = 1;
 
     /// <summary>HTTPASM_H1_RAW_TARGETS, of <see cref="HttpAsmH1Limits.Flags"/>: a target may hold every visible ASCII character but '#', and a '%' that
     /// begins no escape, whatever the version. Without it the library answers such a request with 400, before any app sees it.</summary>
@@ -454,6 +473,71 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_exchange_tls")]
     [SuppressGCTransition]
     internal static partial nint ExchangeTls(nint exchange);
+
+    /// <summary>
+    /// What the program keeps with the exchange's connection: what <see cref="TlsAnswer"/> gave it, or a call of this. <see cref="NativeServerOptions.ConnectionEnd"/> gets it back once the connection is gone and no request
+    /// of it is open.
+    /// </summary>
+    /// <param name="exchange">The exchange, unanswered.</param>
+    /// <param name="state">0: only to look; else kept, if nothing is yet.</param>
+    /// <returns>What is kept now; 0: nothing.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_exchange_connection_state")]
+    [SuppressGCTransition]
+    internal static partial nint ExchangeConnectionState(nint exchange, nint state);
+
+    /// <summary>A connection's version of TLS, once it is settled.</summary>
+    /// <param name="tls">The connection's TLS (<see cref="ExchangeTls"/>).</param>
+    /// <returns>0x0304 (1.3), 0x0303 (1.2), or 0.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_version")]
+    [SuppressGCTransition]
+    internal static partial int TlsVersion(nint tls);
+
+    /// <summary>What a connection's handshake chose.</summary>
+    /// <param name="tls">The connection's TLS.</param>
+    /// <param name="suite">The cipher suite, by its number.</param>
+    /// <param name="group">The group of the key exchange; null: nobody asks.</param>
+    /// <param name="scheme">The signature's scheme; likewise.</param>
+    /// <returns>How far the handshake is: 2 behind its end.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_negotiated")]
+    [SuppressGCTransition]
+    internal static partial int TlsNegotiated(nint tls, uint* suite, uint* group, uint* scheme);
+
+    /// <summary>The name that a connection's client asked for ("SNI"), as it came.</summary>
+    /// <param name="tls">The connection's TLS.</param>
+    /// <param name="name">Its octets, which are the connection's memory.</param>
+    /// <returns>How many, 255 at the most; 0: it asked for none.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_server_name")]
+    [SuppressGCTransition]
+    internal static partial nuint TlsServerName(nint tls, byte** name);
+
+    /// <summary>The protocol that a connection's handshake agreed on (ALPN), of those that its configuration names.</summary>
+    /// <param name="tls">The connection's TLS.</param>
+    /// <param name="protocol">Its octets, which are the configuration's memory; null: nobody asks.</param>
+    /// <returns>How many; 0: the client offered none.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_alpn")]
+    [SuppressGCTransition]
+    internal static partial nuint TlsAlpn(nint tls, byte** protocol);
+
+    /// <summary>The certificates that a connection's client showed, for who judges them.</summary>
+    /// <param name="tls">The connection's TLS.</param>
+    /// <param name="list">They, the client's own first, as TLS 1.3 has them in its Certificate message (RFC 9846 4.5.1): each behind its length in three octets, and behind each its extensions behind theirs in two.</param>
+    /// <param name="length">The octets of all.</param>
+    /// <returns>How many certificates.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_peer_certificates")]
+    [SuppressGCTransition]
+    internal static partial int TlsPeerCertificates(nint tls, byte** list, nuint* length);
+
+    /// <summary>
+    /// Says what becomes of a client whose certificate the server asked about (<see cref="NativeServerOptions.TlsJudge"/>), once, from any thread; its worker is woken for it. Footgun: every question has to be
+    /// answered before <see cref="ServerDestroy"/>, whatever became of its client.
+    /// </summary>
+    /// <param name="question">The question, over behind this.</param>
+    /// <param name="alert">0: the client may go on; else it is refused with this alert.</param>
+    /// <param name="flags">0, or <see cref="TlsForget"/>. (The library's other one lets a client come back with a ticket and without its certificate, unasked: no app of Kestrel's expects such a one.)</param>
+    /// <param name="state">What is kept with the connection from here on (<see cref="ExchangeConnectionState"/>); 0: nothing.</param>
+    /// <returns>0; -EINVAL for an alert or a flag that is none, and the question is open still.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls_answer")]
+    internal static partial int TlsAnswer(nint question, uint alert, uint flags, nint state);
 
     /// <summary>Prepares a private key for the library's signatures.</summary>
     /// <param name="key">Where the prepared key goes: <see cref="StructPrivateKey"/>'s octets, a secret from here on.</param>

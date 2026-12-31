@@ -2402,6 +2402,24 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_tls13_close")]
     internal static partial int Tls13Close(TlsConnection* connection);
 
+    /// <summary>int httpasm_tls13_abort(connection, alert): fails the connection with an alert of the caller's.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="alert">The alert, 1 to 255.</param>
+    /// <returns>0, or -1: it had failed already, or the number is no error alert; nothing happened then.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_abort")]
+    internal static partial int Tls13Abort(TlsConnection* connection, uint alert);
+
+    /// <summary>void httpasm_tls13_hold_tickets(connection): a client that shows a certificate gets no session ticket until <see cref="Tls13GiveTickets"/>.</summary>
+    /// <param name="connection">A server's connection, right behind its init.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_hold_tickets")]
+    internal static partial void Tls13HoldTickets(TlsConnection* connection);
+
+    /// <summary>int httpasm_tls13_give_tickets(connection): the tickets that were held back may go.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <returns>0, also where nothing was held; -1 for a connection that failed.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_give_tickets")]
+    internal static partial int Tls13GiveTickets(TlsConnection* connection);
+
     /// <summary>int httpasm_tls13_key_update(connection, request).</summary>
     /// <param name="connection">The connection.</param>
     /// <param name="request">Nonzero: update_requested.</param>
@@ -3716,6 +3734,32 @@ internal static unsafe partial class Native
     /// <returns>The engine's connection (read only), or 0.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_exchange_tls")]
     internal static partial nint ExchangeTls(nint exchange);
+
+    /// <summary>int httpasm_tls_answer(httpasm_tls_question *question, uint32_t alert, uint32_t flags, void *state): what the program thinks of a client's
+    /// certificate, from any thread, once.</summary>
+    /// <param name="question">The question, as <see cref="ServerOptions.TlsJudge"/> got it.</param>
+    /// <param name="alert">0: the client may go on; 1 to 255: it is refused with this alert.</param>
+    /// <param name="flags"><see cref="TlsForget"/>, <see cref="TlsTicketsToo"/>, or 0.</param>
+    /// <param name="state">What the program keeps with the connection, or 0.</param>
+    /// <returns>0; -EINVAL for an alert above 255 or an unknown flag: the question is open still.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls_answer")]
+    internal static partial int TlsAnswer(nint question, uint alert, uint flags, nint state);
+
+    /// <summary>HTTPASM_TLS_LATER: a judge's answer comes by <see cref="TlsAnswer"/>.</summary>
+    internal const int TlsLater = -1;
+
+    /// <summary>HTTPASM_TLS_FORGET: the certificates are needed no more, and a TLS 1.3 connection gives their memory back.</summary>
+    internal const uint TlsForget = 1;
+
+    /// <summary>HTTPASM_TLS_TICKETS: the client gets session tickets, with which it comes back unasked.</summary>
+    internal const uint TlsTicketsToo = 2;
+
+    /// <summary>void *httpasm_exchange_connection_state(httpasm_exchange *exchange, void *state): what the program keeps with the exchange's connection.</summary>
+    /// <param name="exchange">The exchange, not answered yet.</param>
+    /// <param name="state">What to keep if nothing is kept yet; 0: only tell.</param>
+    /// <returns>What is kept now, or 0; 0 over QUIC.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_exchange_connection_state")]
+    internal static partial nint ExchangeConnectionState(nint exchange, nint state);
 
     /// <summary>int httpasm_exchange_peer(const httpasm_exchange *exchange, httpasm_address *peer) (phase G; an IPv4
     /// address and port, -EAFNOSUPPORT for an IPv6 client, until 2026-12-18): the client the exchange's connection came

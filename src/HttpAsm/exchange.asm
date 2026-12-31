@@ -63,6 +63,30 @@ httpasm_exchange_tls:
 .end:
 
 ; -----------------------------------------------------------------------------
+; void *httpasm_exchange_connection_state(httpasm_exchange *exchange, void *state)
+;   (2026-12-31) What the program keeps with the exchange's connection (conn.kept), from any thread while the exchange is: with a NULL state, it as it is; else
+;   the state is kept if there is none yet, by a compare-exchange, for requests of one connection may come here at once. The first stays for the
+;   connection's life. Returns what is kept now: the caller's, or that of whoever came first. A connection over QUIC keeps nothing yet: NULL.
+; -----------------------------------------------------------------------------
+global httpasm_exchange_connection_state:function (httpasm_exchange_connection_state.end - httpasm_exchange_connection_state)
+align 16
+httpasm_exchange_connection_state:
+    xor     eax, eax
+    cmp     dword [rdi + exchange.kind], EK_QUIC
+    jae     .out                            ; a qconn's layout is not a conn's
+    mov     rdi, [rdi + exchange.conn]
+    test    rsi, rsi
+    jz      .as_it_is
+    lock cmpxchg [rdi + conn.kept], rsi     ; (rax: 0 where ours is kept, else the one that is)
+    cmovz   rax, rsi
+.out:
+    ret
+.as_it_is:
+    mov     rax, [rdi + conn.kept]
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; int httpasm_exchange_peer(const httpasm_exchange *exchange, httpasm_address *peer)
 ;   (Phase G) The client the exchange's connection came from, as accept4 reported it when the
 ;   connection was accepted (accept_all keeps it in conn.peer): the same for every request of

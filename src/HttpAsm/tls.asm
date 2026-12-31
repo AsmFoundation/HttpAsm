@@ -29,12 +29,16 @@
 ; (RFC 8470): tlsc.early_end marks the input's octets that came early, moved down as messages
 ; leave the input (ha_tls_consumed). A closing response sends close_notify before the FIN; the
 ; peer's close_notify ends the input as a FIN does; a failure sends its alert and closes.
+; (2026-12-31) A client's certificate may be judged by the program (options.tls_judge: tls_ask). The connection waits for its word as for a
+; deferred exchange's answer - nothing is read, nothing is handled, a close keeps its memory -, but within its handshake's window.
 ; =============================================================================
 default rel
 %include "httpasm.inc"
 %include "internal/driver.inc"
 
 extern httpasm_tls13_alpn                ; (the rest of the engine's: httpasm.inc)
+extern ha_tls_forget_chain               ; engine.asm: (rdi = a connected server's connection), clobbers nothing
+extern ha_notify_worker
 extern ha_tls_alpn_find                  ; names.asm: (rdi, edx = a well-formed ALPN list, rsi = an entry) -> rax its place, or 0
 
 section .rodata
@@ -111,6 +115,13 @@ ha_tls_open:
     mov     [r13 + tlsc.memory], r14
     mov     [r13 + tlsc.memory_octets], r15
     mov     [rbx + conn.tls], r13
+    mov     rax, [rbx + conn.worker]
+    mov     rax, [rax + worker.server]
+    cmp     qword [rax + server.tls_judge], 0
+    je      .opened
+    mov     rdi, r13                        ; who judges certificates also says who gets a ticket for the next time: a client that is refused
+    call    httpasm_tls13_hold_tickets      ; must not have one (tls_ask)
+.opened:
     xor     eax, eax
     jmp     .out
 .refused:
@@ -311,6 +322,195 @@ tls_choose:
     ret
 
 ; -----------------------------------------------------------------------------
+; tls_ask: a client showed a certificate, and proved that it holds its key: the program is asked what it thinks of it (options.tls_judge), once, before
+;   anything more of the client's is read. Over TLS 1.2 that is inside the handshake, whose last messages are not taken yet (the engine's
+;   AUTHENTICATED); over TLS 1.3 right behind it (CONNECTED), for the certificate comes with the client's last flight.
+;   Nobody is asked where the server has nobody to ask, about a client that showed none, and about a session that goes on: a client gets the ticket
+;   for one by the program's word alone (HTTPASM_TLS_TICKETS), so where the call itself says yes there is none.
+;   The connection waits before the program hears of the question: it may answer from another thread before this one is back. Its answer comes
+;   through the worker's queue in any case (httpasm_tls_answer; ha_tls_answered), unless the call itself says it.
+;   Without memory for the question the client is refused: nobody could judge it.
+;   In: rbx = conn, r12 = its tlsc. Called from a frame aligned at 16. Out: eax = 0: go on; 1: take nothing more, for the word is still to come
+;   (TC_HELD), or the client was refused (TC_FAILED). Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+tls_ask:
+    mov     rax, [rbx + conn.worker]
+    mov     rax, [rax + worker.server]
+    cmp     qword [rax + server.tls_judge], 0
+    je      .nobody
+    test    dword [r12 + tlsc.flags], TC_ASKED
+    jnz     .nobody                         ; (inside a TLS 1.2 handshake, which is over now)
+    push    r13                             ; (aligned for the calls)
+    mov     rdi, r12
+    xor     esi, esi
+    xor     edx, edx
+    call    httpasm_tls13_peer_certificates
+    test    eax, eax
+    jle     .accepted                       ; none asked for, or none shown
+    or      dword [r12 + tlsc.flags], TC_ASKED
+    mov     edi, 1
+    mov     esi, tlsq_size
+    call    calloc wrt ..plt
+    mov     esi, HTTPASM_TLS_ALERT_INTERNAL_ERROR
+    test    rax, rax
+    jz      .refused
+    mov     r13, rax
+    mov     dword [r13 + tlsq.posted + completion.kind], EK_TLS
+    mov     [r13 + tlsq.posted + completion.conn], rbx
+    or      dword [rbx + conn.flags], C_DEFERRED
+    inc     dword [rbx + conn.deferred]
+    or      dword [r12 + tlsc.flags], TC_HELD
+    mov     rax, [rbx + conn.worker]
+    mov     rax, [rax + worker.server]
+    mov     rdi, [rax + server.tls_judge_context]
+    mov     rsi, r13
+    mov     rdx, r12
+    mov     rcx, [r12 + httpasm_tls13_connection.config]
+    call    [rax + server.tls_judge]
+    test    eax, eax
+    js      .waits
+    ; It said so at once, and nobody else has the question.
+    and     dword [rbx + conn.flags], ~C_DEFERRED
+    dec     dword [rbx + conn.deferred]
+    and     dword [r12 + tlsc.flags], ~TC_HELD
+    mov     rdi, r13
+    mov     r13d, eax
+    call    free wrt ..plt
+    test    r13d, r13d
+    jz      .accepted
+    mov     esi, r13d
+.refused:
+    mov     rdi, r12
+    call    tls_refuse
+.waits:
+    pop     r13
+    mov     eax, 1
+    ret
+.accepted:
+    pop     r13
+.nobody:
+    xor     eax, eax
+    ret
+
+; tls_refuse: the connection fails with an alert of the program's (TC_FAILED: the drive sends it and closes). A number that is no alert is internal_error's: a
+; client that was refused does not come in because the program misspoke. In: rdi = the tlsc, esi = the alert. Called from a frame aligned at 16.
+; Clobbers the caller-saved registers.
+align 16
+tls_refuse:
+    push    rdi                             ; (aligned for the call)
+    or      dword [rdi + tlsc.flags], TC_FAILED
+    call    httpasm_tls13_abort
+    test    eax, eax
+    jz      .out
+    mov     rdi, [rsp]
+    mov     esi, HTTPASM_TLS_ALERT_INTERNAL_ERROR
+    call    httpasm_tls13_abort
+.out:
+    pop     rdi
+    ret
+
+; -----------------------------------------------------------------------------
+; ha_tls_answered: what the program said of a client's certificate came to its connection's worker (handle_completions, which drives the connection
+;   behind this and frees the question). What the program keeps with the connection is the connection's from here on, whatever became of its client,
+;   so that connection_end gives it back in any case. A client that went meanwhile left a zombie, which goes now. A refused one's alert waits for the
+;   drive. One that may go on has a whole window for what it says next: the program's time is not its own. Over TLS 1.3 its handshake is over, so
+;   its protocol is chosen here, and an HTTP/2 client gets our SETTINGS with the drive: until now it has heard nothing of HTTP's.
+;   In: rdi = the question (struc tlsq). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_tls_answered:function hidden (ha_tls_answered.end - ha_tls_answered)
+align 16
+ha_tls_answered:
+    push    rbx
+    push    r12
+    push    r13                             ; three pushes: aligned for the calls
+    mov     r13, rdi
+    mov     rbx, [r13 + tlsq.posted + completion.conn]
+    mov     rax, [r13 + tlsq.kept]
+    mov     [rbx + conn.kept], rax
+    dec     dword [rbx + conn.deferred]
+    test    dword [rbx + conn.flags], C_ZOMBIE
+    jnz     .gone
+    mov     r12, [rbx + conn.tls]
+    and     dword [rbx + conn.flags], ~(C_DEFERRED | C_HELD)
+    and     dword [r12 + tlsc.flags], ~TC_HELD
+    mov     esi, [r13 + tlsq.alert]
+    test    esi, esi
+    jnz     .refused
+    test    dword [r13 + tlsq.flags], HTTPASM_TLS_TICKETS
+    jz      .tickets_done
+    mov     rdi, r12
+    call    httpasm_tls13_give_tickets
+    test    eax, eax
+    jnz     .failed                         ; (the random source: the connection failed with it)
+.tickets_done:
+    mov     rdi, r12
+    call    httpasm_tls13_version
+    cmp     eax, 0x0303
+    je      .goes_on                        ; TLS 1.2, whose handshake is not over: its ticket needs the certificates still, and such a connection never settles
+    test    dword [r13 + tlsq.flags], HTTPASM_TLS_FORGET
+    jz      .open
+    mov     rdi, r12
+    call    ha_tls_forget_chain
+.open:
+    call    tls_choose
+.goes_on:
+    mov     rdi, rbx
+    call    ha_lru_touch
+    jmp     .out
+.refused:
+    mov     rdi, r12
+    call    tls_refuse
+    jmp     .out
+.failed:
+    or      dword [r12 + tlsc.flags], TC_FAILED
+    jmp     .out
+.gone:
+    mov     rsi, [rbx + conn.worker]
+    dec     qword [rsi + worker.zombies]
+    mov     rdi, rbx
+    call    ha_conn_release                 ; (the only answer that was owed on it: no request came before this one)
+.out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; int httpasm_tls_answer(httpasm_tls_question *question, uint32_t alert, uint32_t flags, void *state)
+;   What the program thinks of a client's certificate (httpasm.h), from any thread, once: posted to the connection's worker as an exchange's answer is, in the
+;   question's own memory. Returns 0; -EINVAL for an alert above 255 or an unknown flag, the question open as before. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global httpasm_tls_answer:function (httpasm_tls_answer.end - httpasm_tls_answer)
+align 16
+httpasm_tls_answer:
+    cmp     esi, 255
+    ja      .invalid
+    test    edx, ~(HTTPASM_TLS_FORGET | HTTPASM_TLS_TICKETS)
+    jnz     .invalid
+    mov     [rdi + tlsq.alert], esi
+    mov     [rdi + tlsq.flags], edx
+    mov     [rdi + tlsq.kept], rcx
+    mov     rdx, rdi                        ; the completion: the question's start
+    mov     rdi, [rdi + tlsq.posted + completion.conn]
+    mov     rdi, [rdi + conn.worker]
+.push:
+    mov     rax, [rdi + worker.queue]
+    mov     [rdx + completion.next], rax
+    lock cmpxchg [rdi + worker.queue], rdx
+    jnz     .push
+    sub     rsp, 8                          ; (aligned for the call)
+    call    ha_notify_worker
+    add     rsp, 8
+    xor     eax, eax
+    ret
+.invalid:
+    mov     eax, -EINVAL
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_tls_read: plaintext into the input's room, as a recv would put it there: first the rest of
 ;   the last record (tlsc.pt), then the records tin holds, one at a time (httpasm_tls13_receive,
 ;   opened in place), until the input is full, tin holds no whole record (the partial one moves
@@ -323,7 +523,8 @@ tls_choose:
 ;   end. A record whose plaintext would pass the input's room is taken whole all the same: its
 ;   rest waits in tlsc.pt (in tin, which is not compacted while it does). The input is borrowed for the first plaintext
 ;   there is (a handshake's records bring none); without memory for it the connection ends, since
-;   what its peer said can never be read: C_CLOSE_AFTER, its close_notify first.
+;   what its peer said can never be read: C_CLOSE_AFTER, its close_notify first. A client's certificate stops it until the program has judged it
+;   (tls_ask): the records behind it stay where they are.
 ;   In: rdi = conn (with its TLS layer). Out: eax = 1 when something moved (octets copied, the
 ;   protocol chosen, the peer's end, a failure, a renegotiation's connection error), 0 when
 ;   nothing could. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
@@ -374,7 +575,7 @@ ha_tls_read:
     and     dword [r12 + tlsc.flags], ~TC_EARLY
     jmp     .plaintext
 .record:
-    test    dword [r12 + tlsc.flags], TC_FAILED | TC_PEER_CLOSED
+    test    dword [r12 + tlsc.flags], TC_FAILED | TC_PEER_CLOSED | TC_HELD
     jnz     .done                           ; nothing more is taken (after close_notify, records
                                             ; are not read: RFC 9846 6.1)
     mov     rsi, [r12 + tlsc.tin]
@@ -399,7 +600,9 @@ ha_tls_read:
     je      .connected
     cmp     eax, HTTPASM_TLS_EVENT_CLOSED
     je      .closed
-    ; NONE: a handshake message, a KeyUpdate, ...; AUTHENTICATED (no request is made here). (M3
+    cmp     eax, HTTPASM_TLS_EVENT_AUTHENTICATED
+    je      .authenticated
+    ; NONE: a handshake message, a KeyUpdate, .... (M3
     ; step 9d) A renegotiation the engine refused (a TLS 1.2 ClientHello after the handshake: its
     ; warning no_renegotiation queued) is HTTP/2's connection error (RFC 9113 9.2.1: PROTOCOL_ERROR):
     ; the GOAWAY, or a silent close before HTTP/2 began, and no record after it is read. Under
@@ -425,17 +628,32 @@ ha_tls_read:
     mov     rax, [rsp + R_EVENT + httpasm_tls13_event.length]
     mov     [r12 + tlsc.pt_len], rax
     jmp     .plaintext
+.authenticated:
+    ; TLS 1.2's client proved its certificate, inside the handshake. (After one nobody asks for a certificate here.)
+    call    tls_ask
+    test    eax, eax
+    jz      .record
+    jmp     .judged
 .connected:
     test    dword [r12 + tlsc.flags], TC_OPEN
     jnz     .shaken                         ; chosen at the early data already
-    call    tls_choose
     mov     dword [rsp + R_MOVED], 1
+    call    tls_ask                         ; TLS 1.3: the certificate came in the flight that ended the handshake
+    test    eax, eax
+    jnz     .judged                         ; (chosen once the program lets the client in: ha_tls_answered, which begins the window as well)
+    call    tls_choose
 .shaken:
     ; A handshake is as a request's head, and behind it a new window begins too: for what the client asks next. (Until 2026-12-31 that had what the handshake
     ; left of the one window, and a client that had needed most of it was closed as idle right behind its Finished.)
     mov     rdi, rbx
     call    ha_lru_touch
     jmp     .record
+.judged:
+    ; Held, or refused. Where nothing is behind the record that was taken last, the buffer goes back meanwhile (ha_tls_rest).
+    mov     rax, [r12 + tlsc.tin_off]
+    cmp     rax, [r12 + tlsc.tin_len]
+    je      .empty
+    jmp     .done
 .closed:
     or      dword [r12 + tlsc.flags], TC_PEER_CLOSED
     mov     dword [rsp + R_MOVED], 1

@@ -52,13 +52,18 @@ internal abstract unsafe class Dispatcher
     /// <summary>Whether the server listens on every address of both families. Kestrel has one socket for the two then, and an IPv4 client's address is an IPv6 one there (::ffff:203.0.113.7): so an app is told here as well.</summary>
     public bool MapsIPv4 { get; private set; }
 
+    /// <summary>Whether the server keeps something with its connections, so that each request looks for it (<see cref="ClientConnection"/>): where clients are asked for a certificate.</summary>
+    public bool KeepsClients { get; private set; }
+
     /// <summary>Says where the requests will come from. Called before the server starts, or its first ones would not know.</summary>
     /// <param name="server">The native server, made and not started.</param>
     /// <param name="four">The IPv4 address that it listens on, as it was asked for; null: none.</param>
     /// <param name="six">The IPv6 address, likewise.</param>
-    public void ListensOn(nint server, IPAddress? four, IPAddress? six)
+    /// <param name="keepsClients">Whether it keeps something with its connections.</param>
+    public void ListensOn(nint server, IPAddress? four, IPAddress? six, bool keepsClients)
     {
         _server = server;
+        KeepsClients = keepsClients;
         _four = IPAddress.Any.Equals(four) ? null : four;
         _six = IPAddress.IPv6Any.Equals(six) ? null : six;
         MapsIPv4 = IPAddress.Any.Equals(four) && IPAddress.IPv6Any.Equals(six);

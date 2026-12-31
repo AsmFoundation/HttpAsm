@@ -63,6 +63,8 @@ internal sealed unsafe class TlsEndpoint : IDisposable
     private readonly List<TlsConfiguration> _all = [];
     /// <summary>Has the tickets' keys renewed.</summary>
     private readonly Timer _renewal;
+    /// <summary>Who judges the certificates that clients show; null: none of them is asked for one.</summary>
+    private readonly ClientCertificates? _clients;
     /// <summary>This, where the library finds it; not allocated where nobody is asked.</summary>
     private GCHandle _handle;
 
@@ -114,11 +116,29 @@ internal sealed unsafe class TlsEndpoint : IDisposable
             Free();
             throw;
         }
+        if (https.Names?.Any(static name => Asks(name.Settings)) ?? Asks(https.Settings))
+            _clients = new ClientCertificates(name, https.Settings, logger);
         _renewal = new Timer(static state => ((TlsEndpoint)state!).RenewTickets(), this, s_renewal, s_renewal);
     }
 
-    /// <summary>What the server is made with.</summary>
-    internal HttpAsmTlsServerConfig* Configuration => _first.Pointer;
+    /// <summary>Whether clients are asked for a certificate, each or those that ask for one of the configuration's names. Requests look for what is kept with their connection then (<see cref="ClientConnection"/>).</summary>
+    internal bool AsksClients => _clients is not null;
+
+    /// <summary>How many clients' certificates are being judged now (<see cref="ClientCertificates.Open"/>).</summary>
+    internal int Judging => _clients?.Open ?? 0;
+
+    /// <summary>Has a server serve with it.</summary>
+    /// <param name="settings">The server's settings, before it is made.</param>
+    internal void Install(ref NativeServerOptions settings)
+    {
+        settings.Tls = _first.Pointer;
+        _clients?.Install(ref settings);
+    }
+
+    /// <summary>Whether settings have clients asked for a certificate.</summary>
+    /// <param name="settings">The settings, all of which the server can do.</param>
+    /// <returns>Whether they do.</returns>
+    private static bool Asks(HttpsConnectionAdapterOptions settings) => settings.ClientCertificateMode is ClientCertificateMode.AllowCertificate or ClientCertificateMode.RequireCertificate;
 
     /// <summary>How many configurations there are: the one that connections start with, one for each of the configuration's names, and one for each certificate that a callback has named. For tests.</summary>
     internal int Configurations
@@ -290,6 +310,7 @@ internal sealed unsafe class TlsEndpoint : IDisposable
     public void Dispose()
     {
         _renewal.Dispose();
+        _clients?.Dispose();
         Free();
     }
 
