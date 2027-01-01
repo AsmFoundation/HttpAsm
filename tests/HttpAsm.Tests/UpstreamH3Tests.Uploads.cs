@@ -1072,9 +1072,9 @@ public sealed unsafe partial class UpstreamH3Tests
                 }
             }
 
+            port.AssertNoFailure();                                         // (first: what follows is not to be had without a port)
             Assert.Equal(gone, stops is not null);
             Assert.True(stops?.Join(10_000) ?? true, "the stop never ended");
-            port.AssertNoFailure();
             if (!gone && !last && !server.Ended(0) && port.LongestMs >= 20)
             {
                 return false;

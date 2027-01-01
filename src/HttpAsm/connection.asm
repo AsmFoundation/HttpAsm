@@ -200,16 +200,17 @@ ha_set_interest:
 ;   - a content has to keep a pace (RUDY): server.body_rate octets a second since it began, all of them taken together, once the grace is over; or, where there is no such
 ;     rate, .min_rate in each window of .idle_ms, judged when it ends. Who keeps it is never cut, however long it takes (RFC9112-9.5-4); who does not gets a 408 as well;
 ;   - an answer whose socket is full has to be taken at a pace (a slow read holds its memory). With a rate, what was taken of it has the time that it takes at that rate, and
-;     the next piece of it a time of its own (ha_answer_ms). Without one, .min_rate has to be kept in each window of .idle_ms. What was taken is what left since the socket was full,
-;     or what the client's kernel acknowledged since then, whichever is more. For ours takes octets in lumps, a third of its buffer at once, up to
-;     1.3 MiB, and whoever needs longer than a window for one of them had moved nothing. (Until 2026-12-27 it was cut: at 500,000 octets a second and a window of a second, 2,000
+;     the next piece of it a time of its own (ha_answer_ms). Without one, .min_rate has to be kept in each window of .idle_ms. What was taken is what the client's kernel
+;     acknowledged, and what left says nothing of that. Ours takes octets in lumps, a third of its buffer at once, up to 1.3 MiB, so whoever needs longer than a window for one of them
+;     had moved nothing. (Until 2026-12-27 it was cut: at 500,000 octets a second and a window of a second, 2,000
 ;     times the pace it must keep. And until 2026-12-31 where nothing was on its way just when the kernel was asked, in the middle of its answer: LoanTests' slow reader, one run in twenty beside
-;     busy loops.) Who is too slow is cut off by a reset: what our kernel still has for it goes at once then, and the client does not take the end for the answer's.
+;     busy loops.) And ours takes octets of which the client takes none: 1 MB within a tick as it makes the send buffer larger, which at 240 octets a second would be more than an hour
+;     (WhoStopsTakingAnAnswerHasTheTimeThatItEarned), and some more whenever another answer is written behind the one that waits, which was another window for each such lump (until 2027-01-01;
+;     WhatTheServersKernelTakesEarnsNoWindow). So what left counts only where the kernel does not say what the client's has.
+;     Who is too slow is cut off by a reset: what our kernel still has for it goes at once then, and the client does not take the end for the answer's.
 ;     Where a rate decides, the first look only asks what the client's kernel has. It comes at the next tick (server.look_ms), and the time counts from there. So nobody is held to octets that it took
 ;     and nobody counted, even if the worker was busy elsewhere for longer than the grace. (As it was written first, on 2027-01-01, the first look came behind the grace, and judged: a client that took 500,000 octets a
-;     second of the 200,000 asked for was cut behind the first of them: TimeLimitsTests.WhoTakesAnAnswerAtThePaceHasAllOfIt.) And what left counts only where the kernel does not say what the client's
-;     has. It has more room as well when it makes the send buffer larger, 1 MB within a tick, and at 240 octets a second that would be more than an hour for a client that takes nothing
-;     (WhoStopsTakingAnAnswerHasTheTimeThatItEarned);
+;     second of the 200,000 asked for was cut behind the first of them: TimeLimitsTests.WhoTakesAnAnswerAtThePaceHasAllOfIt.);
 ;   - over HTTP/2 ha_h2_expire has the rest: its streams, a field block, a PING. While the socket is full the connection is not read, and their time stands
 ;     still; in a handshake nobody asks for it. They are looked at once that is over (H2F_UNSEEN).
 ;   In: rdi = conn (open, and nowhere in the wheel: ha_wheel_turn). Out: eax = in how many ms at the latest it has to be looked at again; any number where it is closed now.
@@ -350,13 +351,12 @@ ha_conn_expire:
     sub     rax, r14
     jg      .again
     mov     rdi, rbx
-    call    ha_conn_way
+    call    ha_conn_way                     ; rax = what the client's kernel has
     mov     rcx, rax
     sub     rcx, [rbx + conn.acked]
     mov     [rbx + conn.acked], rax
-    mov     rax, [rbx + conn.moved]
-    cmp     rcx, rax
-    cmovb   rcx, rax
+    test    rax, rax
+    cmovz   rcx, [rbx + conn.moved]         ; (as above)
     call    .enough
     jb      .too_slow
     mov     rdi, rbx

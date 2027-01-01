@@ -12,6 +12,8 @@ namespace HttpAsm.Tests;
 /// ephemeral range (32768 and up), and so do the QUIC servers of every test that runs beside this one, in this process or another: once
 /// in some thousands of tests one of them had an origin's number, and answered its client (HearsAnAltsvcFrameOfItsOrigin, on both
 /// backends at once - each was the other's stranger -, 2026-12-23). These numbers lie below that range.
+/// A UDP side that no number was chosen for has one of these too, since 2027-01-01. In the kernel's range it is not only a server's port that others remember: a QUIC server goes on for
+/// seconds sending to a client that has gone, and the next socket that the kernel gives that number has its packets (a probe that nobody was to dial had been, twice in one run on CI).
 /// </summary>
 internal static class OriginPorts
 {
@@ -98,6 +100,37 @@ internal static class OriginPorts
         }
 
         throw new TimeoutException($"port {port} still let clients in five seconds after its listener was closed");
+    }
+
+    /// <summary>A UDP socket on a loopback address.</summary>
+    /// <param name="port">Its port; 0: one of these, to which no other test's datagrams go.</param>
+    /// <param name="ipv6">On ::1 instead of 127.0.0.1.</param>
+    /// <param name="room">Its receive buffer, octets; 0: the kernel's own.</param>
+    /// <returns>It, bound.</returns>
+    /// <exception cref="SocketException">The port is taken, or no port of two hundred would do.</exception>
+    public static Socket Udp(int port = 0, bool ipv6 = false, int room = 0)
+    {
+        if (port == 0)
+        {
+            return Bind(free => Udp(free, ipv6, room));
+        }
+
+        var socket = new Socket(ipv6 ? AddressFamily.InterNetworkV6 : AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        try
+        {
+            if (room > 0)
+            {
+                socket.ReceiveBufferSize = room;
+            }
+
+            socket.Bind(new IPEndPoint(ipv6 ? IPAddress.IPv6Loopback : IPAddress.Loopback, port));
+            return socket;
+        }
+        catch (SocketException)
+        {
+            socket.Dispose();
+            throw;
+        }
     }
 
     /// <summary>A port nothing holds at this moment, over TCP or UDP: for a server that makes its own sockets from a number. No other
@@ -357,24 +390,14 @@ internal sealed class UdpProbe : IDisposable
     private bool closed;
 
     /// <summary>Binds and reads.</summary>
-    /// <param name="port">The port (0: one the kernel chooses).</param>
+    /// <param name="port">The port (0: one that nobody else sends to, <see cref="OriginPorts"/>).</param>
     /// <param name="answers">Answer each datagram with one octet.</param>
     /// <param name="ipv6">On ::1 instead of 127.0.0.1.</param>
     /// <exception cref="SocketException">The port is taken.</exception>
     public UdpProbe(int port = 0, bool answers = false, bool ipv6 = false)
     {
         this.answers = answers;
-        socket = new Socket(ipv6 ? AddressFamily.InterNetworkV6 : AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-        try
-        {
-            socket.Bind(new IPEndPoint(ipv6 ? IPAddress.IPv6Loopback : IPAddress.Loopback, port));
-        }
-        catch (SocketException)
-        {
-            socket.Dispose();
-            throw;
-        }
-
+        socket = OriginPorts.Udp(port, ipv6);
         Port = ((IPEndPoint)socket.LocalEndPoint!).Port;
         marker = new Socket(socket.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
         Task.Factory.StartNew(Read, TaskCreationOptions.LongRunning);

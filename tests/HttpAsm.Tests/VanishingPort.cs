@@ -8,7 +8,8 @@ namespace HttpAsm.Tests;
 /// (M5's client, C5) A server's UDP port that is nobody's for some milliseconds whenever a test asks. It stands between one client and the server and passes their datagrams on. Asked to vanish, it passes the server's next one to the client, closes
 /// its socket right behind that, and has the same port again a little later: what the client answers meanwhile the kernel refuses (ICMP), as if the server's process were gone.
 /// </summary>
-/// <remarks>Footgun: the port may be taken by somebody else while it is nobody's. It is asked for again for two seconds then, and <see cref="AssertNoFailure"/> says so when that was not enough.</remarks>
+/// <remarks>Footgun: the port may be taken by somebody else while it is nobody's. It is asked for again for two seconds then, and <see cref="AssertNoFailure"/> says so when that was not enough: ask it first, for whatever else a test finds follows from that. The number is one that the kernel
+/// gives nobody by itself (<see cref="OriginPorts"/>). (Until 2027-01-01 it was the kernel's, which has 28,000 of them for every socket of every test beside this one.)</remarks>
 internal sealed class VanishingPort : IDisposable
 {
     /// <summary>The socket that is connected to the server.</summary>
@@ -44,7 +45,7 @@ internal sealed class VanishingPort : IDisposable
     public VanishingPort(int server)
     {
         far.Connect(IPAddress.Loopback, server);
-        near = Bound(0);
+        near = OriginPorts.Udp(room: 1 << 22);
         Port = ((IPEndPoint)near.LocalEndPoint!).Port;
         thread = new Thread(Run) { IsBackground = true, Name = "vanishing-port" };
         thread.Start();
@@ -107,28 +108,21 @@ internal sealed class VanishingPort : IDisposable
         returned.Dispose();
     }
 
-    /// <summary>A socket at a port of the loopback address.</summary>
-    /// <param name="port">The port; 0: any.</param>
+    /// <summary>A socket at the port again, which was nobody's for a while.</summary>
+    /// <param name="port">The port.</param>
     /// <returns>The socket.</returns>
     /// <exception cref="SocketException">The port is somebody's, and was for two seconds.</exception>
     private static Socket Bound(int port)
     {
         for (var clock = Stopwatch.StartNew(); ; Thread.Sleep(1))
         {
-            var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp) { ReceiveBufferSize = 1 << 22 };
             try
             {
-                socket.Bind(new IPEndPoint(IPAddress.Loopback, port));
-                return socket;
+                return OriginPorts.Udp(port, room: 1 << 22);
             }
             catch (SocketException) when (clock.ElapsedMilliseconds < 2_000)
             {
-                socket.Dispose();
-            }
-            catch (SocketException)
-            {
-                socket.Dispose();
-                throw;
+                // somebody's still
             }
         }
     }

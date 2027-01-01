@@ -407,7 +407,8 @@ public sealed partial class TimeLimitsTests
     /// <summary>
     /// Whatever comes behind an answer which its client does not take begins no new time for that: neither requests, however many of them are answered meanwhile, here one every 200 ms for four times as long as that client has, nor a content that gets no further.
     /// </summary>
-    /// <remarks>Judged by windows such an answer has two of them: in the first one its client's kernel takes what it has room for. The content comes in the second one then, and its octets are not the answer's.</remarks>
+    /// <remarks>Judged by windows such an answer has two of them: in the first one its client's kernel takes what it has room for. The content comes in the second one then, and its octets are not the answer's, nor are those that the server's own kernel takes as the
+    /// second answer is written: none with Linux 6.12, 7,904 with 7.0 (<see cref="WhatTheServersKernelTakesEarnsNoWindow"/>).</remarks>
     /// <param name="behind">How many requests.</param>
     /// <param name="content">How much of a content comes behind them; 0: none does.</param>
     /// <param name="paced">Whether answers have a rate; else they are judged by windows.</param>

@@ -59,7 +59,7 @@ internal sealed unsafe class RawH3Origin : IDisposable
     /// FIN.</param>
     /// <param name="protocols">The protocols the server's TLS chooses from (null: "h3").</param>
     /// <param name="ipv6">Listen on ::1 instead of 127.0.0.1.</param>
-    /// <param name="port">(C4c) The UDP port, a TCP side's own (0: one the kernel chooses).</param>
+    /// <param name="port">(C4c) The UDP port, a TCP side's own (0: one that nobody else sends to, <see cref="OriginPorts"/>).</param>
     /// <param name="streams">The streams a connection has room for (config.streams).</param>
     /// <param name="tls">(C4c) Changes the server's TLS configuration before it is initialized (null: as it is).</param>
     /// <param name="credential">(C4c) Its key and certificate (null: the tests' P-256).</param>
@@ -73,20 +73,7 @@ internal sealed unsafe class RawH3Origin : IDisposable
         TlsInteropTests.Credential? credential = null, uint[]? versions = null, uint flight = 0)
     {
         // The port first: a test that finds it taken makes another origin, and nothing here was made for this one yet.
-        socket = new Socket(ipv6 ? AddressFamily.InterNetworkV6 : AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp)
-        {
-            ReceiveBufferSize = 1 << 22,
-        };
-        try
-        {
-            socket.Bind(new IPEndPoint(ipv6 ? IPAddress.IPv6Loopback : IPAddress.Loopback, port));
-        }
-        catch (SocketException)
-        {
-            socket.Dispose();
-            throw;
-        }
-
+        socket = OriginPorts.Udp(port, ipv6, 1 << 22);
         this.answer = answer;
         Settings = settings;
         this.connected = connected;

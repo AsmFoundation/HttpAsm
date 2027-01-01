@@ -78,6 +78,9 @@ public sealed partial class TimeLimitsTests
         /// <summary>When "/busy" had the worker last (<see cref="Environment.TickCount64"/>); 0: not yet.</summary>
         private long _busyFrom, _busyUntil;
 
+        /// <summary>How often the large content was lent.</summary>
+        private int _lent;
+
         /// <summary>Makes and starts it.</summary>
         /// <param name="over">What its client speaks.</param>
         /// <param name="times">How long that has.</param>
@@ -98,6 +101,7 @@ public sealed partial class TimeLimitsTests
 
                 if (x.Target == "/large")
                 {
+                    Interlocked.Increment(ref _lent);                       // (before it is: it may be given back within the call)
                     Assert.Equal(0, Lent.Answer(x.Pointer));
                 }
                 else if (x.Target is "/before" or "/some" or "/long")
@@ -127,11 +131,11 @@ public sealed partial class TimeLimitsTests
         /// <returns>The ms.</returns>
         public long HeldUp(long from, long until) => Volatile.Read(ref _busyFrom) == 0 ? 0 : Math.Max(0, Math.Min(until, Volatile.Read(ref _busyUntil)) - Math.Max(from, Volatile.Read(ref _busyFrom)));
 
-        /// <summary>Ends the server, and holds it to giving back what it was lent, once, if it had it.</summary>
+        /// <summary>Ends the server, and holds it to giving back what it was lent, once for each time. (A test that times something tries it again on a busy machine, and asks again with that.)</summary>
         public void Dispose()
         {
             _server.Dispose();
-            Assert.InRange(Lent.Done, 0, 1);
+            Assert.Equal(Volatile.Read(ref _lent), Lent.Done);
             Lent.Dispose();
         }
     }

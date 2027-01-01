@@ -30,6 +30,10 @@ is recorded in docs/DESIGN.md, its decision log first.
 
 A handler that takes long holds its worker up, and a machine may stand still. What the worker's clients sent meanwhile lay unread, and whoever's time was over by then was closed: of 150 clients that had paid what they owed while a server with limits of half a second stood still for a second and a half, 86 were. Such time is none of the clients' now. It is so in 0.1.0-prerelease1, where the limit is a minute and hardly any server stands still for so long ([A worker that is held up](docs/architecture/engine/timers.md#a-worker-that-is-held-up)).
 
+### Fixed: what a server's own socket takes of an answer is not its client's progress any more (2027-01-01)
+
+Without a rate of its own an answer that waits for its client has to move by `min_data_rate` octets a second in each window of `idle_timeout_ms`. What the server's socket took counted for that, and a socket takes more as its buffer grows, or as another answer is written behind the one that waits. So a client that took nothing could get another window, in 0.1.0-prerelease1 too. Now what the client's kernel acknowledged counts, over HTTP/1.1 and HTTP/2, in the clear and over TLS.
+
 ### Added: an HTTP/3 server waits for its clients as for those over TCP, and no longer (2027-01-01)
 
 `times`, `idle_timeout_ms` and `min_data_rate` count over HTTP/3 too. 0.1.0-prerelease1 has no such rule there: a client that sent a PING now and then kept its connection, its requests and its answers for as long as it liked, and one that vanished in its handshake kept its place for good where the configuration had no `max_idle_timeout`. Each request is judged by itself ([HTTP/3: each request by itself](docs/architecture/engine/timers.md#http3-each-request-by-itself)).

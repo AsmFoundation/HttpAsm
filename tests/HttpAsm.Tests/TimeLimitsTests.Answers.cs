@@ -67,6 +67,46 @@ public sealed partial class TimeLimitsTests
     }
 
     /// <summary>
+    /// What the server's own kernel takes of an answer its client has not taken: that kernel has more room as well when it makes its buffer larger, and some when another answer is written behind the one that waits. Where no rate is set, and a client is judged by windows, that is no reason for
+    /// another one, however much it is.
+    /// </summary>
+    /// <param name="over">The version.</param>
+    /// <remarks>
+    /// The server's socket keeps some KiB for its client at first (<see cref="OwnSocket.Narrow"/>). In the second window, in which the client's kernel takes nothing any more, it has room for some hundred KiB at once, where 6,000 octets were enough for a window. (Until 2027-01-01 the client had a third one by that.
+    /// What showed it was <see cref="WhatComesBehindAnAnswerThatWaitsBeginsNothingAnew"/>, on GitHub's runners alone: their Linux 7.0 takes 7,904 octets as the next answer is written, where 6.12 takes none.)
+    /// </remarks>
+    [Theory]
+    [InlineData(LentOver.Http1)]
+    [InlineData(LentOver.Http1Tls)]
+    [InlineData(LentOver.Http2)]
+    [InlineData(LentOver.Http2Tls)]
+    public void WhatTheServersKernelTakesEarnsNoWindow(LentOver over)
+    {
+        Platform.RequireLinuxX64();
+        const int window = 600, lump = 100_000;
+        using var server = new Creditor(over, new() { KeepAliveMs = None }, windowMs: window, windowRate: 10_000);
+        TakesJust(2 * window, () =>
+        {
+            using var client = new LoanWire(server.Port, over is LentOver.Http1Tls or LentOver.Http2Tls, receiveBuffer: 16_384, http2: over is LentOver.Http2 or LentOver.Http2Tls);
+            int socket = -1;
+            Assert.True(SpinWait.SpinUntil(() => (socket = OwnSocket.Find(client.LocalPort, server.Port)) >= 0, 20_000), "the server never took the connection");
+            OwnSocket.Narrow(socket);
+            long began = Environment.TickCount64;
+            Ask(client, over, "/long");
+            Pause.AtLeast(window + (window / 2));
+            if (OwnSocket.Waits(socket, client.LocalPort) is not { } before)
+            {
+                return long.MaxValue;                                       // (held up for so long that the second window is over, and the connection with it: this attempt shows nothing)
+            }
+
+            OwnSocket.Widen(socket);
+            Assert.True(SpinWait.SpinUntil(() => OwnSocket.Waits(socket, client.LocalPort) is not { } now || now >= before + lump, 20_000), "the server's kernel took no more than before");
+            Assert.True(EndsUnread(client), "a client that reads nothing holds its answer");
+            return Environment.TickCount64 - began;
+        });
+    }
+
+    /// <summary>
     /// The octets that are left count as well where TLS has sealed the last of them, and waits for the socket's room with its records: nothing is left of the content itself then, which is the program's again where it was lent, and its client has not got all of it.
     /// </summary>
     /// <param name="lends">Whether the content was lent; else the server had a copy of it.</param>
