@@ -140,7 +140,7 @@ public sealed class AspNetCoreLentTests(AspNetCoreHttp3Tests.Certificates certif
         }
         Assert.Equal(0, shared);
         Assert.True(reader.Read().AsSpan().SequenceEqual(Lent.Octets(Huge, 1)), "the slow client's answer was written over");
-        host.AssertAllBack();
+        reader.AssertAllBack();
     }
 
     /// <summary>A client that leaves in the middle of its answer keeps nothing of the app's: the buffer comes back without it. So it does where the client has taken its time before, and the timer has looked in vain.</summary>
@@ -185,7 +185,7 @@ public sealed class AspNetCoreLentTests(AspNetCoreHttp3Tests.Certificates certif
         {
             reader.Refuse();
             Assert.True(reader.Ask("/short").AsSpan().SequenceEqual(Lent.Octets(100_000, 10)), "the next answer was not its own");
-            host.AssertAllBack();
+            reader.AssertAllBack();
             reader.Begin("/");
         }
     }
@@ -445,7 +445,7 @@ public sealed class AspNetCoreLentTests(AspNetCoreHttp3Tests.Certificates certif
             Assert.Equal(0, host.Server.LentBuffers);
         }
         Assert.True(visitor.Ask("GET", "/").Body.AsSpan().SequenceEqual(Lent.Octets(200_000, 6)));
-        host.AssertAllBack();
+        host.AssertAllBack(visitor);
     }
 
     /// <summary>
@@ -560,6 +560,9 @@ public sealed class AspNetCoreLentTests(AspNetCoreHttp3Tests.Certificates certif
             return _overQuic.Ask("GET", path).Body;
         }
 
+        /// <summary>Stays, and has what was lent come back (<see cref="Host.AssertAllBack"/>).</summary>
+        public void AssertAllBack() => _host.AssertAllBack(_overQuic);
+
         /// <summary>Leaves in the middle: a reset over TCP, and over HTTP/3 a close.</summary>
         public void Leave()
         {
@@ -583,8 +586,17 @@ public sealed class AspNetCoreLentTests(AspNetCoreHttp3Tests.Certificates certif
     private sealed record Host(WebApplication App, int Port, HttpAsmServer Server, bool IsOverQuic) : IAsyncDisposable
     {
         /// <summary>Every buffer that was lent comes back by itself, within a second or two of the last answer: the timer looks for them.</summary>
-        public void AssertAllBack()
+        /// <param name="visitor">
+        /// A client over HTTP/3 that stays, which then runs meanwhile; null: there is none. Over QUIC an answer is the server's until its last packet is acknowledged, for it may have to be sent again. Where that packet came alone a client says so up to
+        /// 25 ms later, and the tests' own client does nothing while nobody runs it: until 2027-01-01 the buffer of such an answer stayed out for as long as the test waited for it, once in some hundred runs.
+        /// </param>
+        public void AssertAllBack(Http3Visitor? visitor = null)
         {
+            if (visitor is not null)
+            {
+                visitor.Wire.Quic.Pump(() => Server.LentBuffers == 0, 10_000, "the last buffer that was lent");
+                return;
+            }
             var clock = Stopwatch.StartNew();
             Assert.True(SpinWait.SpinUntil(() => Server.LentBuffers == 0, 10_000), $"{Server.LentBuffers} buffers were still out after {clock.ElapsedMilliseconds} ms");
         }

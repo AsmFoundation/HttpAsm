@@ -40,9 +40,10 @@ public sealed class Http3AloneTests
             Assert.Equal($"/{i}", Ask(port, $"/{i}"));
         }
 
+        (string[] own, uint io) = (SocketsAt(port), server.Io);
         server.Stop();
         Assert.Equal(0u, server.Listening);
-        Assert.Empty(BoundTo("/proc/net/udp", port));
+        AwaitGone(own, port, io);
         Assert.Equal(0, server.Start());
         Assert.Equal((uint)ServerIo.Ipv4, server.Listening);
         // (Another test's socket may have been given the port meanwhile: the server goes elsewhere then, as with port 0 it may.)
@@ -134,31 +135,37 @@ public sealed class Http3AloneTests
     {
         Platform.RequireLinuxX64();
         using var quic = new QuicServerConfig(protocols: H3Client.Alpn);
-        using var first = new TestServer(x => x.Respond(200, "first"), workers: 1, edit: quic.Alone());
-        TestServer.OptionsEdit there = (ref ServerOptions o) => o.Port = (ushort)first.Port, over = quic.Options();
-        TestServer Second() => new(x => x.Respond(200, "second"), workers: 1, edit: alone ? quic.Alone(there) : (ref ServerOptions o) =>
+        for (int attempt = 1; ; attempt++)
         {
-            over(ref o);
-            there(ref o);
-        });
-        Assert.Equal($"httpasm_server_start: {Eaddrinuse}", Assert.Throws<InvalidOperationException>(Second).Message);
-        Assert.Equal("first", Ask(first.Port, "/"));
+            using var first = new TestServer(x => x.Respond(200, "first"), workers: 1, edit: quic.Alone());
+            int port = first.Port;
+            TestServer.OptionsEdit there = (ref ServerOptions o) => o.Port = (ushort)port, over = quic.Options();
+            TestServer Second() => new(x => x.Respond(200, "second"), workers: 1, edit: alone ? quic.Alone(there) : (ref ServerOptions o) =>
+            {
+                over(ref o);
+                there(ref o);
+            });
+            Assert.Equal($"httpasm_server_start: {Eaddrinuse}", Assert.Throws<InvalidOperationException>(Second).Message);
+            Assert.Equal("first", Ask(port, "/"));
 
-        int port = first.Port;
-        first.Stop();
-        using var other = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-        try
-        {
-            other.Bind(new IPEndPoint(IPAddress.Loopback, port));
-        }
-        catch (SocketException)
-        {
-            // another test's already: the server has to go elsewhere all the same
-        }
+            (string[] own, uint io) = (SocketsAt(port), first.Io);
+            first.Stop();
+            AwaitGone(own, port, io);
+            using var other = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            try
+            {
+                other.Bind(new IPEndPoint(IPAddress.Loopback, port));
+            }
+            catch (SocketException) when (attempt < 6)
+            {
+                continue;                                               // another test's by now, which may give it back before the server asks: another server, at another port
+            }
 
-        Assert.Equal(0, first.Start());
-        Assert.NotEqual(port, first.Port);
-        Assert.Equal("first", Ask(first.Port, "/"));
+            Assert.Equal(0, first.Start());
+            Assert.NotEqual(port, first.Port);
+            Assert.Equal("first", Ask(first.Port, "/"));
+            return;
+        }
     }
 
     /// <summary>An address that this machine does not have fails the start, of either family, with nothing open and no port chosen.</summary>
@@ -269,6 +276,24 @@ public sealed class Http3AloneTests
         H3Answer answer = client.Exchange(H3Client.Request("GET", path));
         Assert.Equal(200, answer.Code);
         return Encoding.UTF8.GetString(answer.Body);
+    }
+
+    /// <summary>The sockets that are at a port of 127.0.0.1's or of every address, by their inodes: whose they are is known while their server runs, for nobody shares its port.</summary>
+    /// <param name="port">The port.</param>
+    /// <returns>One inode for each.</returns>
+    private static string[] SocketsAt(int port) => [.. SocketTable.At("/proc/net/udp", port).Select(static s => s[9])];
+
+    /// <summary>
+    /// Waits until a stopped server's sockets are gone. Under epoll they have to be when the stop returns. Under io_uring the kernel holds them until it has taken the rings down, which it does by itself a moment later: no datagram comes to them by then,
+    /// and the library's own start knows them, but for anybody else the port is taken. (CI, 2027-01-01: a test that asked at once was told so in six of its jobs.)
+    /// </summary>
+    /// <param name="sockets">Their inodes, from <see cref="SocketsAt"/> before the stop.</param>
+    /// <param name="port">Their port, where another test's may be by now: those do not count.</param>
+    /// <param name="io">What the server ran on (<see cref="TestServer.Io"/>), from before the stop.</param>
+    private static void AwaitGone(string[] sockets, int port, uint io)
+    {
+        bool Gone() => !SocketsAt(port).Intersect(sockets).Any();
+        Assert.True(io == ServerIo.Epoll ? Gone() : SpinWait.SpinUntil(Gone, 10_000), $"the stopped server's sockets are still at port {port}: {UdpHolders.Of(port)}");
     }
 
     /// <summary>The addresses that the sockets at a port are bound to, as the kernel's table prints them, in order.</summary>

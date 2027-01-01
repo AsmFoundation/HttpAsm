@@ -630,8 +630,9 @@ public sealed class AspNetCoreHttp3Tests(AspNetCoreHttp3Tests.Certificates certi
             Assert.Equal((size, 200, "application/octet-stream", size.ToString()), (size, answer.Code, answer.Field("content-type"), answer.Field("content-length")));
             Assert.True(content.AsSpan().SequenceEqual(answer.Body), $"{size} octets came back as {answer.Body.Length}, or others");
         }
+        // (The client runs meanwhile. The answer is the server's until its last packet is acknowledged, and where that one came alone a client says so up to 25 ms later, if it runs then.)
         if (Ours(app) is { } ours)
-            Assert.True(SpinWait.SpinUntil(() => ours.LentBuffers == 0, 10_000), $"{ours.LentBuffers} buffers are still out");
+            visitor.Wire.Quic.Pump(() => ours.LentBuffers == 0, 10_000, "the last buffer of an answer");
     }
 
     /// <summary>
