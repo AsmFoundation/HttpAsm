@@ -31,16 +31,10 @@ internal static class KestrelSettings
     /// <summary>What is not served of the server's options and limits.</summary>
     private static readonly Setting<KestrelServerOptions>[] s_options =
     [
-        new("Limits.KeepAliveTimeout", o => o.Limits.KeepAliveTimeout, "a connection that nothing happens on closes after 60 seconds"),
-        new("Limits.RequestHeadersTimeout", o => o.Limits.RequestHeadersTimeout, "a request's head has 60 seconds"),
         new("Limits.MaxConcurrentConnections", o => o.Limits.MaxConcurrentConnections, "connections are not limited; HttpAsmServerOptions.Admission limits requests"),
         new("Limits.MaxConcurrentUpgradedConnections", o => o.Limits.MaxConcurrentUpgradedConnections, "no connection is upgraded yet"),
         new("Limits.MaxRequestBufferSize", o => o.Limits.MaxRequestBufferSize, "a request's body is read whole, up to MaxRequestBodySize"),
         new("Limits.MaxResponseBufferSize", o => o.Limits.MaxResponseBufferSize, "an answer is kept whole until the application is done with it"),
-        new("Limits.MinRequestBodyDataRate", o => Rate(o.Limits.MinRequestBodyDataRate), "a body that moves by less than 240 octets a second over a minute ends its connection"),
-        new("Limits.MinResponseDataRate", o => Rate(o.Limits.MinResponseDataRate), "an answer that moves by less than 240 octets a second over a minute ends its connection"),
-        new("Limits.Http2.KeepAlivePingDelay", o => o.Limits.Http2.KeepAlivePingDelay, "the server sends no pings"),
-        new("Limits.Http2.KeepAlivePingTimeout", o => o.Limits.Http2.KeepAlivePingTimeout, "the server sends no pings"),
     ];
 
     /// <summary>What is not served of the options of Kestrel's sockets (<c>UseSockets</c>): the library has sockets of its own.</summary>
@@ -74,7 +68,6 @@ internal static class KestrelSettings
     [
         new("ClientCertificateMode", o => o.ClientCertificateMode is ClientCertificateMode.DelayCertificate ? ClientCertificateMode.DelayCertificate : null,
             "a client is asked for its certificate in its handshake (AllowCertificate, RequireCertificate), and never later"),
-        new("HandshakeTimeout", o => o.HandshakeTimeout, "a handshake that nothing moves on ends after 60 seconds"),
         new("OnAuthenticate", o => new Callback(o.OnAuthenticate), "the library makes its handshakes itself, and has no SslServerAuthenticationOptions"),
 #pragma warning disable CS0618 // (.NET 11 has another way for it, and refuses this one no more than Kestrel does.)
         new("TlsClientHelloBytesCallback", o => new Callback(o.TlsClientHelloBytesCallback), "HttpAsm's workers read a client's first octets themselves"),
@@ -89,12 +82,6 @@ internal static class KestrelSettings
         /// <returns>"a callback".</returns>
         public override string ToString() => "a callback";
     }
-
-    /// <summary>A rate, likewise: two that say the same are two objects.</summary>
-    /// <param name="rate">The rate; null: none is asked for.</param>
-    /// <returns>It in words; null for none.</returns>
-    private static string? Rate(MinDataRate? rate) =>
-        rate is null ? null : string.Create(CultureInfo.InvariantCulture, $"{rate.BytesPerSecond} bytes a second, behind {rate.GracePeriod}");
 
     /// <summary>The settings that an app has changed and that would not count.</summary>
     /// <typeparam name="TOptions">The class that has them.</typeparam>
@@ -124,6 +111,9 @@ internal static class KestrelSettings
                 $"Limits.MaxRequestHeaderCount = {options.Limits.MaxRequestHeaderCount}: a request may have {Native.MostFields:N0} headers at the most. Say so many, or that they have no more octets than that, all of them together (MaxRequestHeadersTotalSize)"));
         if (options.Limits.Http2.HeaderTableSize > Native.MostTable)
             changed = changed.Append(string.Create(CultureInfo.InvariantCulture, $"Limits.Http2.HeaderTableSize = {options.Limits.Http2.HeaderTableSize}: the table may have {Native.MostTable:N0} octets at the most"));
+        foreach ((string name, MinDataRate? rate) in new[] { (nameof(KestrelServerLimits.MinRequestBodyDataRate), options.Limits.MinRequestBodyDataRate), (nameof(KestrelServerLimits.MinResponseDataRate), options.Limits.MinResponseDataRate) })
+            if (rate is { BytesPerSecond: < 1 })
+                changed = changed.Append(string.Create(CultureInfo.InvariantCulture, $"Limits.{name} = {rate.BytesPerSecond} bytes a second: the workers count whole bytes. Say 1 or more, or null for no limit"));
         return options.ExecutionModel is HttpAsmExecutionModel.Inlined or HttpAsmExecutionModel.SinglethreadDecoupled
             ? changed
             : changed.Prepend($"ExecutionModel = {options.ExecutionModel}: it needs the workers to run what an application posts to them, which the library cannot do yet. Choose Inlined or SinglethreadDecoupled");

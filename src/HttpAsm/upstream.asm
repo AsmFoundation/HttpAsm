@@ -24,8 +24,8 @@
 ;     member's rest (upstream.down_until), plain 8-octet stores and loads.
 ;   - Every open upstream connection has exactly one timer, on the worker's min-heap
 ;     (worker.uheap, keyed by conn.deadline): the dial, the response's head, a body's next
-;     octets, or the kept-alive idle close. The deadline list cannot hold them: it stays ordered
-;     only because all of its entries use the server's one idle timeout.
+;     octets, or the kept-alive idle close. They are not in the wheel of the server's own connections (clock.asm), whose
+;     times may end 64 ms late: what a program waits for here ends to the ms.
 ;   - The codecs are the core's, as the blocking client uses them (client.asm): the request
 ;     writer, the response parser, the chunked decoder, the trailer parser. The response is read
 ;     with the same rules, made resumable: a state per step (US_*), advanced as octets arrive.

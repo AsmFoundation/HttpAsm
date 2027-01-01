@@ -421,8 +421,8 @@ tls_refuse:
 ; ha_tls_answered: what the program said of a client's certificate came to its connection's worker (handle_completions, which drives the connection
 ;   behind this and frees the question). What the program keeps with the connection is the connection's from here on, whatever became of its client,
 ;   so that connection_end gives it back in any case. A client that went meanwhile left a zombie, which goes now. A refused one's alert waits for the
-;   drive. One that may go on has a whole window for what it says next: the program's time is not its own. Over TLS 1.3 its handshake is over, so
-;   its protocol is chosen here, and an HTTP/2 client gets our SETTINGS with the drive: until now it has heard nothing of HTTP's.
+;   drive. One that may go on has all of its time for what it says next: the program's is not its own. Over TLS 1.2 that is the handshake's last flight. Over TLS 1.3 its handshake is
+;   over, so its protocol is chosen here, and an HTTP/2 client gets our SETTINGS with the drive: until now it has heard nothing of HTTP's.
 ;   In: rdi = the question (struc tlsq). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_tls_answered:function hidden (ha_tls_answered.end - ha_tls_answered)
@@ -454,16 +454,20 @@ ha_tls_answered:
     mov     rdi, r12
     call    httpasm_tls13_version
     cmp     eax, 0x0303
-    je      .goes_on                        ; TLS 1.2, whose handshake is not over: its ticket needs the certificates still, and such a connection never settles
+    je      .handshake                      ; TLS 1.2, whose handshake is not over: its ticket needs the certificates still, and such a connection never settles
     test    dword [r13 + tlsq.flags], HTTPASM_TLS_FORGET
     jz      .open
     mov     rdi, r12
     call    ha_tls_forget_chain
 .open:
     call    tls_choose
-.goes_on:
     mov     rdi, rbx
-    call    ha_lru_touch
+    call    ha_clock_goes_on
+    jmp     .out
+.handshake:
+    mov     rdi, rbx
+    mov     esi, CK_HANDSHAKE
+    call    ha_clock_set
     jmp     .out
 .refused:
     mov     rdi, r12
@@ -576,6 +580,7 @@ ha_tls_read:
     mov     [r12 + tlsc.pt], rsi
     sub     [r12 + tlsc.pt_len], r13
     add     [rbx + conn.rlen], r13
+    INPUT_PROGRESS rbx, r13                 ; (counted here, where it is known how many octets the records hold)
     mov     dword [rsp + R_MOVED], 1
     test    dword [r12 + tlsc.flags], TC_EARLY
     jz      .plaintext
@@ -651,13 +656,13 @@ ha_tls_read:
     mov     dword [rsp + R_MOVED], 1
     call    tls_ask                         ; TLS 1.3: the certificate came in the flight that ended the handshake
     test    eax, eax
-    jnz     .judged                         ; (chosen once the program lets the client in: ha_tls_answered, which begins the window as well)
+    jnz     .judged                         ; (chosen once the program lets the client in: ha_tls_answered, which has the time go on as well)
     call    tls_choose
 .shaken:
-    ; A handshake is as a request's head, and behind it a new window begins too: for what the client asks next. (Until 2026-12-31 that had what the handshake
+    ; The handshake has a time of its own, and so has what follows it: the client's first request, or what it began in 0-RTT data. (Until 2026-12-31 that had what the handshake
     ; left of the one window, and a client that had needed most of it was closed as idle right behind its Finished.)
     mov     rdi, rbx
-    call    ha_lru_touch
+    call    ha_clock_goes_on
     jmp     .record
 .judged:
     ; Held, or refused. Where nothing is behind the record that was taken last, the buffer goes back meanwhile (ha_tls_rest).
@@ -1033,7 +1038,7 @@ ha_tls_flush:
     test    rax, rax
     js      .send_error
     add     [r12 + tlsc.tout_sent], rax
-    add     [rbx + conn.progress], rax      ; octets that left: a transfer's progress
+    add     [rbx + conn.moved], rax         ; octets that left: an answer's progress
     add     r13, rax
     mov     rax, [r12 + tlsc.tout_sent]
     cmp     rax, [r12 + tlsc.tout_len]
@@ -1052,9 +1057,8 @@ ha_tls_flush:
     cmp     rax, -EAGAIN
     jne     .failed
 .full:
-    or      dword [rbx + conn.flags], C_WANT_WRITE
     mov     rdi, rbx
-    call    ha_set_interest
+    call    ha_conn_full
     xor     eax, eax
     jmp     .out
 .sent:
@@ -1072,7 +1076,8 @@ ha_tls_flush:
 .plain_done:
     mov     rdi, rbx
     call    ha_output_give                  ; sent (or never to be: dropped)
-    and     dword [rbx + conn.flags], ~C_WANT_WRITE
+    mov     rdi, rbx
+    call    ha_conn_drained
     test    dword [rbx + conn.flags], C_CLOSE_AFTER
     jz      .interest
     test    dword [r12 + tlsc.flags], TC_FAILED | TC_CLOSING
@@ -1098,13 +1103,13 @@ ha_tls_flush:
     mov     eax, SYS_shutdown
     syscall
     ; the linger, as ha_conn_flush's: read and discard until the peer closes or it ends
-    mov     rsi, [rbx + conn.worker]
-    mov     rax, [rsi + worker.now_ms]
-    add     rax, HA_LINGER_MS
-    mov     [rbx + conn.deadline], rax
+    mov     rdi, rbx
+    mov     esi, CK_LINGER
+    call    ha_clock_set
     jmp     .interest
 .waiting:
-    and     dword [rbx + conn.flags], ~C_WANT_WRITE
+    mov     rdi, rbx                        ; the socket has all that there is for it: the rest waits for the engine, that is for the client's part of the handshake, whose clock runs
+    call    ha_conn_drained
 .interest:
     mov     rdi, rbx
     call    ha_set_interest

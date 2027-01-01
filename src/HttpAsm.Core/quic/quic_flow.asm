@@ -106,6 +106,7 @@ ha_quic_sendable:
 .octets:
     cmp     rcx, [r12 + ha_quic_stream.send_limit]
     jb      .list
+    HQ_SHUT
     mov     rax, [r12 + ha_quic_stream.send_limit]
     inc     rax
     cmp     rax, [r12 + ha_quic_stream.blocked_at]
@@ -839,6 +840,7 @@ ha_quic_flow_out:
     cmp     rax, [r12 + ha_quic_stream.send_limit]
     jb      .connection_waits
     ; Its own limit: STREAM_DATA_BLOCKED (once at it), out of the list until MAX_STREAM_DATA.
+    HQ_SHUT
     mov     rax, [r12 + ha_quic_stream.send_limit]
     inc     rax
     cmp     rax, [r12 + ha_quic_stream.blocked_at]
@@ -1849,6 +1851,7 @@ ha_quic_peer_limits:
     mov     [r12 + ha_quic_stream.send_limit], rdx
     push    rcx
     sub     rsp, 8
+    HQ_OPENED
     call    ha_quic_sendable
     add     rsp, 8
     pop     rcx

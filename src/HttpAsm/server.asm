@@ -1,6 +1,6 @@
 ; =============================================================================
 ; server.asm - the server's life (create, start, stop, destroy) and its workers' event loop:
-; accepting, reading, flushing, idle deadlines, completions of deferred exchanges, and a
+; accepting, reading, flushing, clients that are too slow (clock.asm), completions of deferred exchanges, and a
 ; graceful stop.
 ;
 ; One worker per core (the CPUs this process may run on, unless told otherwise). Each worker
@@ -9,7 +9,7 @@
 ; thread. Since M4 step 6a a worker has one listener per address family the server listens on -
 ; IPv4 on the options' address4, IPv6 (IPV6_V6ONLY) on address6, each family its own SO_REUSEPORT
 ; group on the one port (httpasm.h, HTTPASM_SERVER_IPV4's rule decides which). A worker sleeps
-; until an event arrives or the earliest idle deadline is due; with no connection it waits without
+; until an event arrives or the next connection is to be looked at; with no connection it waits without
 ; a timeout at all. Nothing ticks, but for the last buffers of a worker that has nothing to do any more: it wakes
 ; for them once a second until they are gone, twice at the most (buffers.asm).
 ;
@@ -107,11 +107,10 @@ monotonic_ms:
     mov     edi, CLOCK_MONOTONIC_COARSE
     mov     rsi, rsp
     call    clock_gettime wrt ..plt
-    mov     rax, [rsp + 8]                  ; nanoseconds
-    xor     edx, edx
-    mov     ecx, 1000000
-    div     rcx
-    mov     rcx, rax
+    mov     ecx, [rsp + 8]                  ; nanoseconds, below 10^9
+    mov     eax, 0x431BDE83                 ; (2^50 / 10^6, rounded up: for a number of 32 bits this is the division by 10^6, exactly, and a tenth of its cycles)
+    imul    rcx, rax
+    shr     rcx, 50
     imul    rax, [rsp], 1000
     add     rax, rcx
     add     rsp, 24
@@ -289,9 +288,29 @@ httpasm_server_create:
     cmp     ecx, HTTPASM_HPACK_MAX_LIMIT
     ja      .fail
 .h2_table_checked:
-    test    dword [r12 + httpasm_server_options.h2 + httpasm_h2_limits.flags], ~HTTPASM_H2_PLAIN_FIELDS
+    test    dword [r12 + httpasm_server_options.h2 + httpasm_h2_limits.flags], ~(HTTPASM_H2_PLAIN_FIELDS | HTTPASM_H2_PING_IS_ACTIVITY)
     jnz     .fail
-    cmp     qword [r12 + httpasm_server_options.h2 + httpasm_h2_limits.reserved], 0
+    ; Nobody waits for the sign of life that no PING asked for.
+    cmp     dword [r12 + httpasm_server_options.h2 + httpasm_h2_limits.ping_delay_ms], 0
+    jne     .pings_checked
+    cmp     dword [r12 + httpasm_server_options.h2 + httpasm_h2_limits.ping_timeout_ms], 0
+    jne     .fail
+.pings_checked:
+    ; (2027-01-01) A rate has a grace: a client would be cut before its first octet could come without one. And where there is none to keep, a grace would count for nothing.
+%macro RATE_CHECKED 2                       ; the fields of the rate and of its grace
+    mov     ecx, [r12 + httpasm_server_options.times + httpasm_server_times.%1]
+    mov     edx, [r12 + httpasm_server_options.times + httpasm_server_times.%2]
+    inc     ecx                             ; 0: no limit; 1: no rate
+    cmp     ecx, 2
+    sbb     ecx, ecx                        ; -1: it has no grace, else 0
+    cmp     edx, 1
+    sbb     edx, edx                        ; -1: none was given, else 0
+    cmp     ecx, edx
+    jne     .fail
+%endmacro
+    RATE_CHECKED body_rate, body_grace_ms
+    RATE_CHECKED answer_rate, answer_grace_ms
+    cmp     dword [r12 + httpasm_server_options.times + httpasm_server_times.reserved], 0
     jne     .fail
     ; (M4 step 11b) AF_XDP carries QUIC's datagrams alone: an interface without a QUIC configuration has nothing to
     ; carry, and copy mode's test flag without an interface asks for nothing - each a caller's mistake, refused.
@@ -373,6 +392,60 @@ httpasm_server_create:
     test    eax, eax
     cmovz   eax, ecx
     mov     [rbx + server.min_rate], eax
+    ; How long a client is waited for, by what for (server.clock_ms): the times of the options (checked above), or the idle timeout in the place of a zero; and a tick more. Each is looked at when it is
+    ; over (server.look_ms).
+    mov     edx, [rbx + server.idle_ms]
+%macro CLOCK_KEPT 1                         ; the clock, whose ms are in eax; clobbers esi. (Where a tick more is more than 32 bits hold, 49 days, it has no end; HTTPASM_NO_LIMIT has none as it is.)
+    add     eax, HA_TICK_MS
+    sbb     esi, esi
+    or      eax, esi
+    times -(HTTPASM_NO_LIMIT != 0xFFFFFFFF) db 0
+    mov     [rbx + server.clock_ms + %1 * 4], eax
+    mov     [rbx + server.look_ms + %1 * 4], eax
+%endmacro
+%macro TIME_KEPT 2                          ; the field, and the clock
+    mov     eax, [r12 + httpasm_server_options.times + httpasm_server_times.%1]
+    test    eax, eax
+    cmovz   eax, edx
+    CLOCK_KEPT %2
+%endmacro
+    TIME_KEPT handshake_ms, CK_HANDSHAKE
+    TIME_KEPT keep_alive_ms, CK_IDLE
+    TIME_KEPT head_ms, CK_HEAD
+    mov     dword [rbx + server.clock_ms + CK_LINGER * 4], HA_LINGER_MS
+    mov     dword [rbx + server.look_ms + CK_LINGER * 4], HA_LINGER_MS
+    ; A content's and an answer's: the grace of their rate; the window that they are judged by where they have none; and no limit where there is none to the rate.
+%macro RATE_KEPT 4                          ; the fields of the rate and of its grace, the clock, and the server's own field for the rate
+    mov     ecx, [r12 + httpasm_server_options.times + httpasm_server_times.%1]
+    mov     [rbx + server.%4], ecx
+    mov     eax, [r12 + httpasm_server_options.times + httpasm_server_times.%2]
+    test    eax, eax
+    cmovz   eax, edx
+    cmp     ecx, HTTPASM_NO_LIMIT
+    cmove   eax, ecx
+    CLOCK_KEPT %3
+%endmacro
+    RATE_KEPT body_rate, body_grace_ms, CK_BODY, body_rate
+    RATE_KEPT answer_rate, answer_grace_ms, CK_ANSWER, answer_rate
+    ; What a client takes of an answer nobody tells until our kernel is asked. Where a rate decides, that is done at the very next tick, and its time counts from there (ha_conn_expire).
+    lea     eax, [rcx - 1]
+    cmp     eax, HTTPASM_NO_LIMIT - 1
+    jae     .no_rate                        ; (0 and HTTPASM_NO_LIMIT, which is the last of all numbers)
+    mov     dword [rbx + server.look_ms + CK_ANSWER * 4], 1
+.no_rate:
+    ; Over QUIC nobody has to be asked: what a client takes it acknowledges, to us. And no clock there has to say when it is looked at, for a connection with a request is, each time that the
+    ; shortest of them may have run out (.quic_look_ms).
+    mov     eax, [rbx + server.clock_ms + CK_IDLE * 4]
+    times -(CK_HEAD != CK_IDLE + 1 || CK_ANSWER != CK_IDLE + 3) db 0
+    mov     ecx, CK_HEAD
+.shortest:
+    mov     edx, [rbx + server.clock_ms + rcx * 4]
+    cmp     edx, eax
+    cmovb   eax, edx
+    inc     ecx
+    cmp     ecx, CK_ANSWER
+    jbe     .shortest
+    mov     [rbx + server.quic_look_ms], eax
     mov     eax, [r12 + httpasm_server_options.address4]
     mov     [rbx + server.address4], eax
     mov     rcx, [r12 + httpasm_server_options.address6]
@@ -450,6 +523,13 @@ httpasm_server_create:
     mov     [rbx + server.h2 + httpasm_h2_limits.max_frame], eax
     mov     eax, [r12 + httpasm_server_options.h2 + httpasm_h2_limits.flags]
     mov     [rbx + server.h2 + httpasm_h2_limits.flags], eax
+    mov     eax, [r12 + httpasm_server_options.h2 + httpasm_h2_limits.ping_delay_ms]
+    mov     [rbx + server.h2 + httpasm_h2_limits.ping_delay_ms], eax        ; (0: no PINGs)
+    mov     eax, [r12 + httpasm_server_options.h2 + httpasm_h2_limits.ping_timeout_ms]
+    mov     ecx, HA_DEFAULT_PING_MS
+    test    eax, eax
+    cmovz   eax, ecx
+    mov     [rbx + server.h2 + httpasm_h2_limits.ping_timeout_ms], eax
     mov     edi, [r12 + httpasm_server_options.h2 + httpasm_h2_limits.table]
     mov     eax, HA_H2_TABLE
     test    edi, edi
@@ -2447,8 +2527,14 @@ accept_all:
     call    ha_uring_pending                ; conn.pad stays 0: nothing armed yet
 .joined:
     inc     qword [rbx + worker.conn_count]
+    ; Its client is waited for from here on: for a handshake, or for the first request.
+    mov     qword [r14 + conn.tick], -1     ; (it is open, and nowhere in the wheel yet)
     mov     rdi, r14
-    call    ha_lru_touch
+    mov     esi, CK_IDLE
+    mov     eax, CK_HANDSHAKE
+    cmp     qword [r14 + conn.tls], 0
+    cmovne  esi, eax
+    call    ha_clock_set
     jmp     .next
 .free_conn:
     mov     rdi, r14
@@ -2590,8 +2676,7 @@ read_ready:
     jz      .eof
     js      .close
     mov     rcx, [r13 + conn.tls]
-    add     [rcx + tlsc.tin_len], rax
-    INPUT_PROGRESS r13, rax                 ; (a body's records count, as its octets do)
+    add     [rcx + tlsc.tin_len], rax       ; (what the records hold counts, once they are opened: ha_tls_read)
     jmp     .noted
 .tls_again:
     mov     rax, [r13 + conn.tls]
@@ -3035,8 +3120,7 @@ ha_completion_apply:
 align 16
 refresh_clock:
     sub     rsp, 24
-    call    monotonic_ms
-    mov     [rbx + worker.now_ms], rax
+    call    read_clock
     mov     edi, CLOCK_REALTIME_COARSE
     mov     rsi, rsp
     call    clock_gettime wrt ..plt
@@ -3053,6 +3137,43 @@ refresh_clock:
     call    ha_qd_now
 .out:
     add     rsp, 24
+    ret
+
+; -----------------------------------------------------------------------------
+; read_clock: the worker's monotonic now, and its clients' time (worker.clients_ms). That stands still while the worker is held up: whoever had it, a handler of the program's or the machine, which gave it no
+;   processor or stood still itself, had it in the place of its clients. They have sent what they owe meanwhile, and nobody has read it: a turn reads for HA_EVENTS of them, and by the machine's time
+;   the others would be late before their turn comes.
+;   - A turn counts for a tick at the most. So a program whose every handler takes 100 ms has its clients' time pass more slowly, and never stops it: who holds a connection and does nothing is found out all the
+;     same.
+;   - A wait that is over more than a tick behind its end counts up to a tick before that end, so that nobody's time is over as the worker comes back, which may find no event for a start (a process that was
+;     stopped and goes on has EINTR from its wait): the next one finds what came. But for a tick at the least, or a worker that is late each time would never get there.
+;     (ASP.NET Core's Kestrel leaves such time out where it judges a pace, for the same reason: TimeoutControl, "the result of server resource starvation".)
+;   Called behind every wait (refresh_clock) and before the next one. In: rbx = worker (.now_ms: when this was done last; .due_ms: the same, or the end of the wait that began then). Clobbers every caller-saved
+;   register. Called with rsp 16-byte aligned.
+; -----------------------------------------------------------------------------
+align 16
+read_clock:
+    sub     rsp, 8
+    call    monotonic_ms
+    add     rsp, 8
+    mov     rcx, [rbx + worker.due_ms]
+    lea     rdx, [rcx + HA_TICK_MS]
+    cmp     rax, rdx
+    jbe     .in_time                        ; (a wait is over long before its end, as a rule)
+    sub     rcx, [rbx + worker.now_ms]      ; how long the wait was to be; 0: this was a turn
+    sub     rcx, HA_TICK_MS
+    mov     edx, HA_TICK_MS
+    cmp     rcx, rdx
+    cmovl   rcx, rdx                        ; (signed: how much of it counts)
+    add     rcx, [rbx + worker.now_ms]
+    mov     rdx, rax
+    sub     rdx, rcx
+    add     [rbx + worker.held_ms], rdx     ; and the rest does not
+.in_time:
+    mov     [rbx + worker.now_ms], rax
+    mov     [rbx + worker.due_ms], rax
+    sub     rax, [rbx + worker.held_ms]
+    mov     [rbx + worker.clients_ms], rax
     ret
 
 ; -----------------------------------------------------------------------------
@@ -3159,17 +3280,21 @@ begin_stop:
 ; RFC9113-6.8-18), so its client opens nothing new; a later call closes it once its streams are
 ; done and the PING has come back, the round trip after which no request of the client's can
 ; still be on its way. Called only while the worker is stopping.
-;   In: rbx = worker. Keeps rbx, rbp, r12-r15 (r13, r14 saved here).
+;   Each open connection is in the wheel (clock.asm), so it goes through that slot by slot. One that the notice moves into an earlier slot is not seen again, and one that it moves
+; into a later one is, to no effect.
+;   In: rbx = worker. Keeps rbx, rbp, r12-r15 (r13-r15 saved here).
 align 16
 close_idle:
     push    r13
     push    r14
-    sub     rsp, 8                          ; aligned for the calls below
-    mov     r13, [rbx + worker.lru_head]
+    push    r15                             ; three pushes: aligned for the calls below
+    xor     r15d, r15d                      ; the slot
+.slot:
+    mov     r13, [rbx + worker.wheel + r15 * 8]
 .next:
     test    r13, r13
-    jz      .out
-    mov     r14, [r13 + conn.lru_next]      ; the close unlinks r13
+    jz      .slot_done
+    mov     r14, [r13 + conn.wheel_next]    ; the close unlinks r13
     cmp     dword [r13 + conn.state], CS_HEAD
     jne     .skip
     cmp     qword [r13 + conn.rlen], 0
@@ -3207,8 +3332,11 @@ close_idle:
 .advance:
     mov     r13, r14
     jmp     .next
-.out:
-    add     rsp, 8
+.slot_done:
+    inc     r15d
+    cmp     r15d, HA_WHEEL_SLOTS
+    jb      .slot
+    pop     r15
     pop     r14
     pop     r13
     ret
@@ -3245,7 +3373,15 @@ worker_main:
     cmc
     sbb     rax, rax
     mov     [rbx + worker.sched_at], rax    ; 0, or -1
+    mov     rax, -2 * HA_TICK_MS
+    mov     [rbx + worker.due_ms], rax      ; (later than any moment: nobody held up a worker that did not run)
+    mov     qword [rbx + worker.held_ms], 0
     call    refresh_clock
+    ; The wheel turns from now on, with nobody in it: a worker that ends has closed every connection.
+    mov     rax, [rbx + worker.clients_ms]
+    shr     rax, HA_TICK_BITS
+    mov     [rbx + worker.wheel_at], rax
+    mov     qword [rbx + worker.wheel_first], -1
     cmp     dword [rbx + worker.uring], 0
     je      .wait
     ; io_uring: the listeners' and the eventfd's polls, armed once here and again after each
@@ -3292,32 +3428,26 @@ worker_main:
     mov     rdi, rbx
     call    ha_loans_tell
 .loans_told:
-    ; The timeout: the earliest deadline - of the list, or of the upstream timers and ticks
-    ; (upstream.asm: they keep their own heap, their timeouts not being the server's idle one) -
+    call    read_clock                      ; how long the turn took, and when the wait begins
+    ; The timeout: the next connection that is to be looked at (the wheel: clock.asm), or the earliest of the upstream timers and ticks
+    ; (upstream.asm: they keep their own heap, and are kept to the ms) -
     ; or none at all; a resting listener's return (pause_accept); while stopping, the grace's
     ; end too.
     mov     rdi, rbx
     call    ha_up_deadline                  ; rax = monotonic ms, or -1 (keeps rbx, rbp, r12-r15)
-    mov     rdx, -1
+    mov     r13, -1
     cmp     rax, -1
-    je      .list
-    mov     rdx, rax
-    sub     rdx, [rbx + worker.now_ms]
-    jns     .list
-    xor     edx, edx
-.list:
-    mov     rax, [rbx + worker.lru_head]
-    test    rax, rax
-    jz      .no_deadline
-    mov     rax, [rax + conn.deadline]
-    sub     rax, [rbx + worker.now_ms]
-    jns     .list_left
-    xor     eax, eax
-.list_left:
+    je      .wheel
+    mov     r13, rax
+    sub     r13, [rbx + worker.now_ms]
+    jns     .wheel
+    xor     r13d, r13d
+.wheel:
+    mov     rdi, rbx
+    call    ha_wheel_wait                   ; rax = ms, or -1
+    mov     rdx, r13
     cmp     rax, rdx
-    jae     .no_deadline                    ; (unsigned: none, -1, is later than any)
-    mov     rdx, rax
-.no_deadline:
+    cmovb   rdx, rax                        ; (unsigned: none, -1, is later than any)
     mov     rax, [rbx + worker.accept_resume]
     test    rax, rax
     jz      .accepting
@@ -3394,6 +3524,9 @@ worker_main:
     je      .timeout_ok
     mov     edx, 0x7FFFFFFF
 .timeout_ok:
+    ; Who comes back from the wait later than that was held up (read_clock). (Without a timeout nobody is waited for; its lower half, 49 days, does as well as any.)
+    mov     eax, edx
+    add     [rbx + worker.due_ms], rax
     ; (M5's client, C4g) Under SCHED_BATCH a wait is timed now and then: whether the worker is woken late.
     cmp     dword [rbx + worker.policy], SCHED_BATCH
     jne     .announce
@@ -3578,6 +3711,17 @@ worker_main:
     jae     .quic_earliest
     mov     r13, rax
 .quic_earliest:
+    ; Who comes back later than that was held up, as at .timeout_ok, which knew of no timer of QUIC's. (n / 1000, by a multiplication: exact for every n.)
+    cmp     r13, -1
+    je      .quic_due
+    mov     rax, r13
+    shr     rax, 3
+    mov     rcx, 0x20C49BA5E353F7CF
+    mul     rcx
+    shr     rdx, 4
+    add     rdx, [rbx + worker.now_ms]
+    mov     [rbx + worker.due_ms], rdx
+.quic_due:
     cmp     dword [rbx + worker.uring], 0
     jne     .quic_uring_wait
     cmp     dword [rbx + worker.no_pwait2], 0
@@ -3850,24 +3994,10 @@ worker_main:
     cmp     rax, [rbx + worker.now_ms]
     ja      .expire
     call    resume_accept
-    ; Deadlines: each connection whose window ended is judged (ha_conn_expire): a deferred
-    ; exchange, or a transfer that kept min_data_rate, gets another window (to the list's tail
-    ; with a future deadline, so the loop ends at it at the latest); anything else closes.
+    ; The connections that are to be looked at by now are judged (ha_conn_expire, by way of the wheel): whose client owes something for longer than it may, those end.
 .expire:
-    mov     r13, [rbx + worker.lru_head]
-    test    r13, r13
-    jz      .expired
-    mov     rax, [r13 + conn.deadline]
-    cmp     rax, [rbx + worker.now_ms]
-    ja      .expired
-    mov     rdi, r13
-    call    ha_conn_expire
-    test    eax, eax
-    jnz     .expire                         ; kept (a new window), or closed by its flush: not due
-    mov     rdi, r13
-    call    ha_conn_close
-    jmp     .expire
-.expired:
+    mov     rdi, rbx
+    call    ha_wheel_turn
     ; The upstream side's turn (upstream.asm): failures found inside httpasm_exchange_send, the
     ; timers that are due, and the pools whose tick came.
     mov     rdi, rbx
@@ -3895,9 +4025,11 @@ worker_main:
     cmp     rax, [rbx + worker.stop_deadline]
     jb      .reap
 .force:                                     ; the grace is over: close everything left
-    mov     rdi, [rbx + worker.lru_head]
-    test    rdi, rdi
+    mov     rdi, rbx
+    call    ha_wheel_any
+    test    rax, rax
     jz      .forced
+    mov     rdi, rax
     call    ha_conn_close
     jmp     .force
 .forced:

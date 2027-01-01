@@ -929,7 +929,7 @@ ha_uring_conn:
     jnz     .out
     test    r13, r13
     js      .send_error
-    add     [rbx + conn.progress], r13      ; octets that left: a transfer's progress
+    add     [rbx + conn.moved], r13         ; octets that left: an answer's progress
     mov     rax, [rbx + conn.tls]
     test    rax, rax
     jnz     .send_tls
@@ -981,8 +981,9 @@ ha_uring_conn:
     call    ha_conn_flush                   ; queues the SEND again
     jmp     .out
 .send_full:
-    or      dword [rbx + conn.flags], C_WANT_WRITE
-    jmp     .rearm                          ; ha_interest_mask: writable, not readable
+    mov     rdi, rbx
+    call    ha_conn_full                    ; (ha_interest_mask: writable, not readable)
+    jmp     .out
 
     ; ---- RECV
 .recv:
@@ -998,11 +999,11 @@ ha_uring_conn:
     test    rax, rax
     jnz     .recv_tls
     add     [rbx + conn.rlen], r13
+    INPUT_PROGRESS rbx, r13                 ; a body's octets keep it alive, a head's do not
     jmp     .received
 .recv_tls:
-    add     [rax + tlsc.tin_len], r13       ; HTTPS: records, taken in by ha_conn_drive
+    add     [rax + tlsc.tin_len], r13       ; HTTPS: records, taken in by ha_conn_drive, which counts what they hold (ha_tls_read)
 .received:
-    INPUT_PROGRESS rbx, r13                 ; a body's octets keep it alive, a head's do not
     mov     rdi, rbx
     call    ha_conn_drive
     jmp     .rearm

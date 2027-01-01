@@ -242,6 +242,9 @@ internal sealed class HttpsCertificates : IDisposable
         File.WriteAllText(In("own.key"), own.ExportPkcs8PrivateKeyPem());
         File.WriteAllText(In("leaf.key"), leaf.ExportPkcs8PrivateKeyPem());
         File.WriteAllText(In("sealed.key"), own.ExportEncryptedPkcs8PrivateKeyPem(Password, new PbeParameters(PbeEncryptionAlgorithm.Aes256Cbc, HashAlgorithmName.SHA256, 1000)));
+        // .NET reads what a certificate is for when that is first asked, into the object itself, and who asks meanwhile may find nothing there. Of a dozen apps that start at once with the same one, one was told now and then that it is for no server.
+        foreach (X509Certificate2 certificate in new[] { Own, Other, ForClients, Large, Root, Middle, Leaf })
+            _ = certificate.Extensions.OfType<X509EnhancedKeyUsageExtension>().Sum(static purpose => purpose.EnhancedKeyUsages.Count);
     }
 
     /// <summary>The folder with the files.</summary>

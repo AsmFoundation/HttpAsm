@@ -14,10 +14,11 @@
 - **One server per port.** Another process's SO_REUSEPORT socket on the port, under the same user, joins the group and
   takes a share of the connections or datagrams. A second HttpAsm server fails to start there with QUIC, and shares the
   port over TCP alone ([Ports](server.md#ports)).
-- **A short `idle_timeout_ms` cuts clients that read slowly, however steadily.** They are seen to read only when their
+- **A short `idle_timeout_ms` cuts clients that read slowly, however steadily,** and so does a short `times.answer_grace_ms` with a
+  high `times.answer_rate`. They are seen to read only when their
   kernel says that there is room again, which may take nearly all of their receive buffer
   ([what moved](../architecture/engine/timers.md#what-moved)). The default of 60 seconds leaves them time; a second or two
-  may not. Over HTTP/3 no client is cut for being slow yet ([HTTP/3](http3.md#footguns)).
+  may not. Over HTTP/3, where 0.1.0-prerelease1 cuts nobody, it is the client's window that opens in such lumps.
 - **On Linux 6.14 to 7.2, io_uring's rings are charged to `RLIMIT_MEMLOCK`,** and a worker past it silently runs on
   epoll: check `httpasm_server_io`.
 - **The thread that started a server on io_uring can meet an `EINTR` without a signal** some tens of milliseconds after the
@@ -66,8 +67,9 @@
 - **A stream never consumed to its end, or never finished, keeps its slot** - and a slot of the peer's is a stream it
   may not open.
 - **An idle connection stays only by sending** (`httpasm_quic_ping`), never by calling more often.
-- **A server without an idle timeout keeps whoever vanished:** `params.max_idle_timeout` 0 is none, in a handshake too, and
-  each such client holds one of `quic_connections` for good. `idle_timeout_ms` is TCP's alone.
+- **QUIC's idle timeout ends requests too:** with a `params.max_idle_timeout` a connection ends over which nothing goes for so long, though the program is
+  still working on its request. A server finds who vanished without one, by [`times`](server.md#how-long-a-client-is-waited-for). But not in 0.1.0-prerelease1: there 0 is none, in a handshake too, and
+  each client that is gone holds one of `quic_connections` for good.
 - **A datagram queued for a larger path that the connection left is dropped unsent.**
 - **`httpasm_quic_open_ct` leaves the plaintext 4 octets past the packet number's start,** not where
   `httpasm_quic_open` leaves it.

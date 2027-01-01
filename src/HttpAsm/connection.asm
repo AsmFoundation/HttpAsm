@@ -188,198 +188,286 @@ ha_set_interest:
 .end:
 
 ; -----------------------------------------------------------------------------
-; ha_lru_touch: a new window: the connection's deadline becomes now + the idle timeout, its
-; progress starts over from 0 (ha_conn_expire judges the window by it), and it moves to the
-; worker's list's tail (the list stays ordered by deadline: every touch uses the same timeout).
-;   In: rdi = conn. Clobbers rax, rcx, rdx, rsi.
-; -----------------------------------------------------------------------------
-global ha_lru_touch:function hidden (ha_lru_touch.end - ha_lru_touch)
-align 16
-ha_lru_touch:
-    mov     rsi, [rdi + conn.worker]
-    mov     rax, [rsi + worker.server]
-    mov     rax, [rax + server.idle_ms]
-    add     rax, [rsi + worker.now_ms]
-    mov     [rdi + conn.deadline], rax
-    mov     qword [rdi + conn.progress], 0
-    call    lru_unlink
-    mov     rax, [rsi + worker.lru_tail]    ; append
-    mov     [rdi + conn.lru_prev], rax
-    mov     qword [rdi + conn.lru_next], 0
-    test    rax, rax
-    jz      .first
-    mov     [rax + conn.lru_next], rdi
-    jmp     .tail
-.first:
-    mov     [rsi + worker.lru_head], rdi
-.tail:
-    mov     [rsi + worker.lru_tail], rdi
-    ret
-.end:
-
-; lru_unlink: takes rdi (conn) out of rsi's (worker) list, if it is in it. Clobbers rax, rcx.
-align 16
-lru_unlink:
-    mov     rax, [rdi + conn.lru_prev]
-    mov     rcx, [rdi + conn.lru_next]
-    test    rax, rax
-    jz      .no_prev
-    mov     [rax + conn.lru_next], rcx
-    jmp     .prev_done
-.no_prev:
-    cmp     [rsi + worker.lru_head], rdi
-    jne     .prev_done                      ; not in the list at all
-    mov     [rsi + worker.lru_head], rcx
-.prev_done:
-    test    rcx, rcx
-    jz      .no_next
-    mov     [rcx + conn.lru_prev], rax
-    jmp     .next_done
-.no_next:
-    cmp     [rsi + worker.lru_tail], rdi
-    jne     .next_done
-    mov     [rsi + worker.lru_tail], rax
-.next_done:
-    mov     qword [rdi + conn.lru_prev], 0
-    mov     qword [rdi + conn.lru_next], 0
-    ret
-
-; -----------------------------------------------------------------------------
-; ha_conn_expire: the connection's window ended (its deadline passed); this judges it. The idle
-; timeout is a window, not a limit on how long a transfer may take:
-;   - lingering after a closing response (C_DRAINING): the linger is over, close;
-;   - a deferred exchange holds the connection: a new window (the handler decides). But one that waits for the program's word on its client's
-;     certificate (TC_HELD) is in its handshake still, which has one window whoever takes the time: it closes;
-;   - nothing in progress is idleness, and closes. That means no output waiting, and HTTP/1.1
-;     between requests or within a head, or HTTP/2 with no active stream. Octets do not matter
-;     here: a head's trickle (slowloris) and HTTP/2's control frames (PING) are not progress;
-;   - a transfer in progress (output waiting, an HTTP/1.1 body arriving, an HTTP/2 stream
-;     active) gets a new window when it moved at least min_rate octets a second over the window
-;     that ended: conn.progress x 1000 >= idle_ms x min_rate. Below that it closes (RUDY, slow
-;     reads). At or above it, a transfer outlives any number of windows (RFC9112-9.5-4);
-;   - octets on their way to the client are a transfer too, whatever this side has left to do, and
-;     conn.progress does not tell how they come along: it counts what our kernel took, which it does
-;     in lumps, a third of the send buffer at once, up to 1.3 MiB. A client that reads steadily, but
-;     takes longer than a window for such a lump, had moved nothing. (Until 2026-12-27 it was cut: at
-;     500,000 octets a second and a window of a second, 2,000 times the pace it must keep; and one
-;     whose answer our kernel had whole passed for idle.) So the kernel is asked what the client's has
-;     acknowledged since it was last asked (ha_conn_way), once a window, and that much counts as well.
-;     The last question lies a window back at the least, so whoever kept the pace passes; one that
-;     moved before its last window alone passes once, and is cut at the next one's end;
-;   - nothing on its way is idleness only where nothing waits here either. A client that takes the last of
-;     what our kernel had right before the question leaves it empty until this side sends again, and under
-;     io_uring a SEND that is queued already goes with the next submission, behind this. (Until 2026-12-31 it
-;     was cut, in the middle of its answer: LoanTests' slow reader, one run in twenty beside busy loops.)
-;     What it has taken since the last question decides then, as it does while octets are on their way;
-;   - an HTTP/2 connection that is kept has every stream judged on its own (ha_h2_sweep
-;     answers 408 or resets the stuck ones), so other streams' traffic cannot hide one.
-;   The verdict is reached before the streams are judged: the sweep may queue a 408, and an
-;   answer queued starts a new window (ha_h2_respond touches), zeroing the progress the verdict
-;   needs. Only a connection that is kept is swept; one that closes takes its streams with it.
-;   What the sweep queued is flushed here (see .keep): the expiry runs between events, and no
-;   other flush of the connection's follows it.
-;   In: rdi = conn (its deadline passed). Out: eax = 1 when it is no longer due: kept with a new
-;   window (ha_lru_touch: a future deadline, the list's tail), or closed already, off the list,
-;   by the flush of the sweep's answers (a failed send); 0 when the caller should close it.
-;   Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
+; ha_conn_expire: the judge of a connection's time: its tick of the wheel has come (clock.asm). What its client owes now, and since when, says the clock that runs:
+;   - a handshake has its time as a whole, whoever was waited for in it, the program's word on the client's certificate included (TC_HELD); so has the client's end
+;     behind our last word. Then the connection closes;
+;   - while the program has the request of an HTTP/1.1 connection its client owes nothing;
+;   - the next request. Without one a connection idles, and closes, with no word in HTTP/1.1 and a GOAWAY in HTTP/2 (ha_conn_close). Nothing that is no request is
+;     activity, be it an empty line or a PING. But what left last may still be on its way to the client. Our kernel takes an answer in one go that a slow one reads for
+;     minutes, and who reads does not idle. So the kernel is asked what the client's has acknowledged since it was last asked (ha_conn_way), once in such a time: one call, which no request
+;     pays for. While more is on its way, and the client took enough of it, its time begins again. (Until 2026-12-27 whose answer our kernel had whole passed for idle.);
+;   - the rest of a head has its time as a whole, however it trickles in (slowloris). Behind it goes a 408 (RFC 9110 15.5.9), and the connection closes;
+;   - a content has to keep a pace (RUDY): server.body_rate octets a second since it began, all of them taken together, once the grace is over; or, where there is no such
+;     rate, .min_rate in each window of .idle_ms, judged when it ends. Who keeps it is never cut, however long it takes (RFC9112-9.5-4); who does not gets a 408 as well;
+;   - an answer whose socket is full has to be taken at a pace (a slow read holds its memory). With a rate, what was taken of it has the time that it takes at that rate, and
+;     the next piece of it a time of its own (ha_answer_ms). Without one, .min_rate has to be kept in each window of .idle_ms. What was taken is what left since the socket was full,
+;     or what the client's kernel acknowledged since then, whichever is more. For ours takes octets in lumps, a third of its buffer at once, up to
+;     1.3 MiB, and whoever needs longer than a window for one of them had moved nothing. (Until 2026-12-27 it was cut: at 500,000 octets a second and a window of a second, 2,000
+;     times the pace it must keep. And until 2026-12-31 where nothing was on its way just when the kernel was asked, in the middle of its answer: LoanTests' slow reader, one run in twenty beside
+;     busy loops.) Who is too slow is cut off by a reset: what our kernel still has for it goes at once then, and the client does not take the end for the answer's.
+;     Where a rate decides, the first look only asks what the client's kernel has. It comes at the next tick (server.look_ms), and the time counts from there. So nobody is held to octets that it took
+;     and nobody counted, even if the worker was busy elsewhere for longer than the grace. (As it was written first, on 2027-01-01, the first look came behind the grace, and judged: a client that took 500,000 octets a
+;     second of the 200,000 asked for was cut behind the first of them: TimeLimitsTests.WhoTakesAnAnswerAtThePaceHasAllOfIt.) And what left counts only where the kernel does not say what the client's
+;     has. It has more room as well when it makes the send buffer larger, 1 MB within a tick, and at 240 octets a second that would be more than an hour for a client that takes nothing
+;     (WhoStopsTakingAnAnswerHasTheTimeThatItEarned);
+;   - over HTTP/2 ha_h2_expire has the rest: its streams, a field block, a PING. While the socket is full the connection is not read, and their time stands
+;     still; in a handshake nobody asks for it. They are looked at once that is over (H2F_UNSEEN).
+;   In: rdi = conn (open, and nowhere in the wheel: ha_wheel_turn). Out: eax = in how many ms at the latest it has to be looked at again; any number where it is closed now.
+;   What this had to say was sent, or is with io_uring: it runs between events, and no other flush of the connection's comes behind it. Clobbers every caller-saved register. Keeps rbx,
+;   rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_conn_expire:function hidden (ha_conn_expire.end - ha_conn_expire)
 align 16
 ha_conn_expire:
     push    rbx
-    push    r12                             ; what the window needed, in thousandths of octets
-    push    r13                             ; 1: what moved here was enough. (Three pushes: aligned for the calls)
+    push    r12
+    push    r13
+    push    r14
+    push    r15                             ; five pushes: aligned for the calls
     mov     rbx, rdi
-    test    dword [rbx + conn.flags], C_DRAINING
-    jnz     .close
-    cmp     dword [rbx + conn.deferred], 0
-    jne     .deferred
-    mov     rsi, [rbx + conn.worker]
-    mov     rsi, [rsi + worker.server]
-    mov     r12d, [rsi + server.min_rate]
-    imul    r12, [rsi + server.idle_ms]
-    xor     r13d, r13d
-    mov     rax, [rbx + conn.wlen]
-    cmp     rax, [rbx + conn.wsent]
-    jne     .transfer                       ; output waiting: its pace decides
-    test    dword [rbx + conn.flags], C_LOAN
-    jnz     .transfer                       ; (and so with lent content behind it)
+    mov     rax, [rbx + conn.worker]
+    mov     r13, [rax + worker.server]
+    mov     r14, [rax + worker.clients_ms]
+    sub     r14, [rbx + conn.since]         ; how long its clock has run
+    mov     r12d, [rbx + conn.clock]
+    mov     r15d, HTTPASM_NO_LIMIT          ; nobody has asked for another look yet
+    cmp     r12d, CK_ANSWER
+    je      .answer
+    ja      .apart
+    test    dword [rbx + conn.flags], C_WANT_WRITE | C_SEND_QUEUED
+    jnz     .queued
     mov     rax, [rbx + conn.h2]
-    test    rax, rax
-    jz      .http1                          ; (or a folded state: no stream, and conn.state says between requests)
-    cmp     dword [rax + h2.stream_count], 0
-    jne     .transfer
-    jmp     .ask                            ; HTTP/2 with no active stream: idle, but for what is on its way
-.http1:
-    mov     ecx, [rbx + conn.state]
-    sub     ecx, CS_BODY_LENGTH
-    cmp     ecx, CS_TRAILERS - CS_BODY_LENGTH
-    ja      .ask                            ; between requests, or within a head: likewise
-.transfer:
-    imul    rax, [rbx + conn.progress], 1000
-    cmp     rax, r12
-    setae   r13b
-.ask:
-    ; Asked where the count above is enough as well: the next window's end needs to know where this one ended.
+    or      rax, [rbx + conn.h2_folded]
+    jnz     .h2
+    cmp     dword [rbx + conn.deferred], 0
+    jne     .out                            ; the program has its request
+    cmp     r12d, CK_BODY
+    je      .content
+    jmp     .whole
+.apart:
+    call    .unseen                         ; a handshake, or the linger
+.whole:
+    ; One time for all of it.
+    mov     eax, [r13 + server.clock_ms + r12 * 4]
+    cmp     eax, HTTPASM_NO_LIMIT
+    je      .out
+    sub     rax, r14
+    jg      .again
+    cmp     r12d, CK_HEAD
+    je      .too_late
+    cmp     r12d, CK_IDLE
+    jne     .close
     mov     rdi, rbx
     call    ha_conn_way                     ; rax = what the client's kernel has, edx = 1 where that is not all
     mov     rcx, rax
     sub     rcx, [rbx + conn.acked]
     mov     [rbx + conn.acked], rax
-    test    r13d, r13d
-    jnz     .keep
     test    edx, edx
-    jnz     .taken
-    test    dword [rbx + conn.flags], C_WANT_WRITE | C_SEND_QUEUED
-    jz      .close                          ; nothing is on its way, nor waits for the socket: idle, or a body that came too slowly
-.taken:
-    imul    rcx, rcx, 1000
-    cmp     rcx, r12
+    jz      .close
+    call    .enough
     jb      .close
-.keep:
-%ifndef HTTPASM_H1_ONLY
-    cmp     qword [rbx + conn.h2], 0
-    je      .new_window
+    mov     esi, CK_IDLE
+.anew:
     mov     rdi, rbx
-    call    ha_h2_sweep                     ; each stream on its own, now the verdict is in
-    mov     rax, [rbx + conn.h2]
-    test    dword [rax + h2.flags], H2F_CLOSING
-    jnz     .close                          ; a connection error meanwhile: it is ending anyway
-    mov     rdi, rbx
-    call    ha_lru_touch                    ; the new window first: what the flush sends is its progress
-    ; What the sweep answered (a stuck request's 408, a stuck answer's RST_STREAM) is in the
-    ; output, and must go now: the expiry runs between events, so no flush of this connection's
-    ; follows it. Without this one the 408 waited for the connection's next activity, and on a
-    ; connection with none it left only behind the closing GOAWAY, a window later, its octets
-    ; never counted as the progress that would have kept the connection (Http2FrameTests.
-    ; DecodesTheRestOfAHeadWhoseStreamTheSweepEnded, 2026-11-26). Under io_uring the flush
-    ; queues a SEND for the next submission. A send that fails closes the connection
-    ; (ha_conn_go_on returns 1): it has left the deadline list then, all the caller needs, so
-    ; the answer is 1 either way.
-    mov     rdi, rbx
-    call    ha_conn_go_on
-    jmp     .kept
-.new_window:
-%endif
-    mov     rdi, rbx
-    call    ha_lru_touch
-.kept:
-    mov     eax, 1
+    call    ha_clock_start                  ; (which has it looked at in time)
     jmp     .out
-.deferred:
-    mov     rax, [rbx + conn.tls]
-    test    rax, rax
-    jz      .keep
-    test    dword [rax + tlsc.flags], TC_HELD
-    jz      .keep
-.close:
-    xor     eax, eax
+.again:
+    ; In rax ms (more than 0), unless somebody asked for an earlier look. (A rate may leave more of them than a number of 32 bits holds.)
+    mov     ecx, r15d
+    cmp     rax, rcx
+    cmova   rax, rcx
+    mov     r15d, eax
 .out:
+    mov     eax, r15d
+    pop     r15
+    pop     r14
     pop     r13
     pop     r12
     pop     rbx
     ret
+
+.queued:
+    ; Output waits, and no clock runs for it: io_uring has it, whose completions come with the next wait. One runs from here on, and the completion that finds nothing left
+    ; stops it.
+    call    .unseen
+    mov     esi, CK_ANSWER
+    jmp     .anew
+
+.content:
+    mov     ecx, [r13 + server.body_rate]
+    cmp     ecx, HTTPASM_NO_LIMIT
+    je      .out
+    test    ecx, ecx
+    jz      .content_window
+    mov     rax, [rbx + conn.moved]
+    mov     rdi, r13
+    call    ha_content_ms
+    sub     rax, r14
+    jg      .again
+    jmp     .too_late
+.content_window:
+    mov     eax, [r13 + server.clock_ms + CK_BODY * 4]
+    sub     rax, r14
+    jg      .again
+    mov     eax, [r13 + server.min_rate]
+    imul    rax, r14                        ; what the window needed, in thousandths of octets
+    imul    rcx, [rbx + conn.moved], 1000
+    cmp     rcx, rax
+    jb      .too_late
+    mov     esi, CK_BODY
+    jmp     .anew                           ; another window
+
+.answer:
+    call    .unseen
+    mov     ecx, [r13 + server.answer_rate]
+    cmp     ecx, HTTPASM_NO_LIMIT
+    je      .out
+    test    ecx, ecx
+    jz      .answer_window
+    mov     rdi, rbx
+    call    ha_conn_way                     ; rax = what the client's kernel has
+    cmp     dword [rbx + conn.asked], 0
+    jne     .answer_asked
+    ; The first look since the socket was full. What the client took until now nobody knows, so its time begins here, and what it takes is counted from here on.
+    mov     dword [rbx + conn.asked], 1
+    mov     [rbx + conn.acked], rax
+    add     [rbx + conn.since], r14         ; (now)
+    xor     r14d, r14d
+.answer_asked:
+    mov     r9, rax
+    sub     r9, [rbx + conn.acked]          ; the octets that were taken
+    test    rax, rax
+    cmovz   r9, [rbx + conn.moved]          ; (a kernel that does not say: then it is what ours had room for)
+    call    .waiting                        ; rax = what waits (r9 stays)
+    mov     rsi, r9
+    mov     rdi, r13
+    call    ha_answer_ms
+    sub     rax, r14
+    jg      .again
+    jmp     .too_slow
+.answer_window:
+    mov     eax, [r13 + server.clock_ms + CK_ANSWER * 4]
+    sub     rax, r14
+    jg      .again
+    mov     rdi, rbx
+    call    ha_conn_way
+    mov     rcx, rax
+    sub     rcx, [rbx + conn.acked]
+    mov     [rbx + conn.acked], rax
+    mov     rax, [rbx + conn.moved]
+    cmp     rcx, rax
+    cmovb   rcx, rax
+    call    .enough
+    jb      .too_slow
+    mov     rdi, rbx
+    mov     esi, CK_ANSWER
+    call    ha_clock_set                    ; another window (which has it looked at in time)
+    jmp     .out
+.h2:
+    mov     rdi, rbx
+    call    ha_h2_expire                    ; eax = the ms until it wants to look again, edx = 1 where no request is under way
+    cmp     eax, r15d
+    cmovb   r15d, eax
+    test    edx, edx
+    jnz     .whole                          ; (its clock is CK_IDLE: without a request nothing else runs on such a connection)
+    jmp     .out
+
+.too_late:
+    cmp     dword [rbx + conn.proto], HA_PROTO_H1
+    jne     .close                          ; what came may be the beginning of HTTP/2's preface: no word of HTTP/1.1's would reach whoever sent it
+    ; (The record is this request's own, even where its head is not whole: a head's clock starts behind the parser, which clears it before it reads. So a HEAD that was answered before it does not take this
+    ; answer's content away.)
+    mov     rdi, rbx
+    mov     esi, 408
+    call    error_response
+    mov     rdi, rbx
+    call    ha_conn_flush                   ; (and behind it the linger, whose clock it starts)
+    jmp     .out
+.too_slow:
+    mov     rdi, rbx
+    call    conn_reset
+    jmp     .out
+.close:
+    mov     rdi, rbx
+    call    ha_conn_close
+    jmp     .out
+
+; .unseen: nobody looks at the streams of an HTTP/2 connection now, nor whether a PING is due: whoever lets their time go on has that done then. A local call. Clobbers rax.
+.unseen:
+    H2_STATE_KEPT rax, rbx
+    jz      .unseen_by_none
+    or      dword [rax + h2.flags], H2F_UNSEEN
+.unseen_by_none:
+    ret
+
+; .enough: whether a client took its answer fast enough, by the octets that it took while its clock ran. A local call.
+;   In: rcx = the octets. Out: CF set where they are too few. Clobbers rax, rcx.
+.enough:
+    mov     eax, [r13 + server.answer_rate]
+    test    eax, eax
+    jnz     .paced
+    mov     eax, [r13 + server.min_rate]
+.paced:
+    cmp     eax, HTTPASM_NO_LIMIT
+    je      .any                            ; (equal: CF is clear)
+    imul    rax, r14
+    imul    rcx, rcx, 1000
+    cmp     rcx, rax
+.any:
+    ret
+
+; .waiting: the octets of a connection's answers that wait for its socket: what the output and the TLS layer hold, and the content that was lent behind them, over HTTP/2 as far as the windows let it
+;   go. (What they hold back waits for those: ha_h2_expire.) A local call.
+;   In: rbx = conn. Out: rax = the octets. Clobbers rdx, rsi, rdi, r8.
+.waiting:
+    mov     rax, [rbx + conn.wlen]
+    sub     rax, [rbx + conn.wsent]
+    mov     rdx, [rbx + conn.loan]
+    test    rdx, rdx
+    jz      .not_lent
+    add     rax, [rdx + loan.left]
+.not_lent:
+    mov     rdx, [rbx + conn.tls]
+    test    rdx, rdx
+    jz      .in_clear
+    add     rax, [rdx + tlsc.tout_len]
+    sub     rax, [rdx + tlsc.tout_sent]
+.in_clear:
+    test    dword [rbx + conn.flags], C_H2_LOANS
+    jz      .counted
+    mov     rsi, [rbx + conn.h2]
+    add     rsi, h2.lent
+    mov     rdi, [rsi + h2links.next]
+.lent:
+    cmp     rdi, rsi
+    je      .counted
+    mov     r8, [rdi + h2stream.loan]
+    add     rax, [r8 + loan.left]
+    mov     rdi, [rdi + h2stream.waits + h2links.next]
+    jmp     .lent
+.counted:
+    ret
 .end:
+
+; -----------------------------------------------------------------------------
+; conn_reset: a connection whose client does not take its answer closes with a reset (SO_LINGER, no time). What our kernel still has for it, up to some MiB, goes at once then, where it
+;   would be offered for minutes more behind an ordinary close; and the client learns that the answer was cut off, whatever framing that has.
+;   In: rdi = conn. Clobbers every caller-saved register.
+; -----------------------------------------------------------------------------
+align 16
+conn_reset:
+    push    rdi
+    push    qword 1                         ; struct linger: on, and 0 s (two pushes of 8 octets: rsp is 8 past a 16-octet boundary for the system call, which does not mind)
+    mov     edi, [rdi + conn.fd]
+    mov     esi, SOL_SOCKET
+    mov     edx, SO_LINGER
+    mov     r10, rsp
+    mov     r8d, 8
+    mov     eax, SYS_setsockopt
+    syscall                                 ; (an open TCP socket refuses none of this)
+    pop     rax
+    pop     rdi
+    jmp     ha_conn_close                   ; (a tail call)
 
 ; -----------------------------------------------------------------------------
 ; ha_conn_way: what our kernel knows of a connection's octets on their way to its peer (TCP_INFO). A
@@ -477,9 +565,8 @@ ha_conn_close:
     mov     rbx, rdi
     test    dword [rbx + conn.flags], C_ZOMBIE | C_CLOSED
     jnz     .out                            ; already closed
-    mov     rsi, [rbx + conn.worker]
     mov     rdi, rbx
-    call    lru_unlink
+    call    ha_wheel_leave
     mov     rsi, [rbx + conn.worker]
     dec     qword [rsi + worker.conn_count]
     ; HTTP/2: a GOAWAY before the close (RFC 9113 6.8), whoever closes and why: the idle
@@ -543,15 +630,15 @@ ha_conn_close:
 ; ha_conn_release: puts a connection whose descriptor is closed on its worker's closed list
 ; (C_CLOSED), for ha_conn_reap to free after the event batch. Used by ha_conn_close, and for a
 ; zombie once its deferred response arrived (nothing else will reference it then).
-;   In: rdi = conn (out of the deadline list already). Clobbers rax, rsi.
+;   In: rdi = conn (out of the wheel already). Clobbers rax, rsi.
 ; -----------------------------------------------------------------------------
 global ha_conn_release:function hidden (ha_conn_release.end - ha_conn_release)
 align 16
 ha_conn_release:
     or      dword [rdi + conn.flags], C_CLOSED
     mov     rsi, [rdi + conn.worker]
-    mov     rax, [rsi + worker.closed]      ; the list reuses lru_next: the connection left the
-    mov     [rdi + conn.lru_next], rax      ; deadline list when it closed
+    mov     rax, [rsi + worker.closed]      ; the list reuses wheel_next: the connection left the
+    mov     [rdi + conn.wheel_next], rax    ; wheel when it closed
     mov     [rsi + worker.closed], rdi
     ret
 .end:
@@ -577,7 +664,7 @@ ha_conn_reap:
     mov     rbx, [r12 + worker.closed]
     test    rbx, rbx
     jz      .done
-    mov     rax, [rbx + conn.lru_next]
+    mov     rax, [rbx + conn.wheel_next]
     mov     [r12 + worker.closed], rax
     cmp     dword [r12 + worker.uring], 0
     je      .free
@@ -586,7 +673,7 @@ ha_conn_reap:
     jne     .free                           ; counted for a ring that is gone
     cmp     dword [rbx + conn.uops], 0
     je      .free
-    mov     [rbx + conn.lru_next], r13      ; still named by the ring: kept
+    mov     [rbx + conn.wheel_next], r13    ; still named by the ring: kept
     mov     r13, rbx
     jmp     .next
 .free:
@@ -695,6 +782,7 @@ ha_conn_free:
 ;   plaintext sealed into records, close_notify before the FIN (tls.asm).
 ;   Lent content leaves behind the output, from where it lies: over HTTP/1.1 (C_LOAN) by loan_flush, over HTTP/2 (C_H2_LOANS) by
 ;   h2.asm's ha_h2_loans_send, which makes DATA frames of it.
+;   Here the clocks change that wait for the client (clock.asm): while the socket is full an answer's runs (ha_conn_full), and once all is out that of what comes next (ha_conn_drained).
 ;   Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_conn_flush:function hidden (ha_conn_flush.end - ha_conn_flush)
@@ -724,7 +812,7 @@ ha_conn_flush:
     test    rax, rax
     js      .send_error
     add     [rbx + conn.wsent], rax
-    add     [rbx + conn.progress], rax      ; octets that left: a transfer's progress
+    add     [rbx + conn.moved], rax         ; octets that left: an answer's progress
     jmp     .send
 .send_error:
     cmp     rax, -EINTR
@@ -732,15 +820,15 @@ ha_conn_flush:
     cmp     rax, -EAGAIN
     jne     .failed
 .full:
-    or      dword [rbx + conn.flags], C_WANT_WRITE
     mov     rdi, rbx
-    call    ha_set_interest
+    call    ha_conn_full
     xor     eax, eax
     jmp     .out
 .sent:
     mov     rdi, rbx
     call    ha_output_give
-    and     dword [rbx + conn.flags], ~C_WANT_WRITE
+    mov     rdi, rbx
+    call    ha_conn_drained
     test    dword [rbx + conn.flags], C_CLOSE_AFTER
     jz      .interest
     test    dword [rbx + conn.flags], C_PEER_DONE
@@ -751,12 +839,10 @@ ha_conn_flush:
     mov     esi, SHUT_WR
     mov     eax, SYS_shutdown
     syscall
-    ; The linger: the deadline moves up to now + HA_LINGER_MS (the list may hold it a little
-    ; longer than that, behind older deadlines; the peer's close usually comes first).
-    mov     rsi, [rbx + conn.worker]
-    mov     rax, [rsi + worker.now_ms]
-    add     rax, HA_LINGER_MS
-    mov     [rbx + conn.deadline], rax
+    ; The linger: HA_LINGER_MS for the peer's close, which usually comes first.
+    mov     rdi, rbx
+    mov     esi, CK_LINGER
+    call    ha_clock_set
 .interest:
     mov     rdi, rbx
     call    ha_set_interest
@@ -849,7 +935,7 @@ loan_flush:
     syscall
     test    rax, rax
     js      .refused
-    add     [rbx + conn.progress], rax
+    add     [rbx + conn.moved], rax
     sub     r12, rax
     call    ha_loan_sent
     test    eax, eax
@@ -1645,7 +1731,7 @@ ha_conn_process:
     mov     rdi, rbx
     call    ha_h2_detect
     test    eax, eax
-    js      .out                            ; a prefix of the preface: wait for more
+    js      .need_more                      ; a prefix of the preface: wait for more
     jz      .is_h1
     test    dword [r13 + server.flags], HTTPASM_SERVER_HTTP1_ONLY
     jnz     .only_h1                        ; an HTTP/2 client, whatever stands behind the preface's first line
@@ -1715,19 +1801,13 @@ ha_conn_process:
     add     rcx, rax
     mov     [rbx + conn.body_end], rcx
     mov     dword [rbx + conn.state], CS_BODY_LENGTH
-    jmp     .body_window
+    jmp     .loop
 .start_chunked:
     mov     [rbx + conn.body_end], rax
     pxor    xmm0, xmm0
     movdqu  [rbx + conn.chunked], xmm0
     movdqu  [rbx + conn.chunked + 16], xmm0
     mov     dword [rbx + conn.state], CS_BODY_CHUNKED
-.body_window:
-    ; The head is whole: its body gets a window of its own (ha_lru_touch), so a body that
-    ; starts late in the head's window is judged on its own pace (ha_conn_expire), not on
-    ; whatever was left of the head's.
-    mov     rdi, rbx
-    call    ha_lru_touch
     jmp     .loop
 .head_refused:
     neg     rax                             ; the status to answer
@@ -1853,6 +1933,7 @@ ha_conn_process:
     mov     dword [rbx + conn.state], CS_READY
     jmp     .loop
 .length_short:
+    call    .owed
     mov     rdi, rbx
     call    send_continue
     mov     rdi, rbx
@@ -2183,6 +2264,42 @@ ha_conn_process:
     bt      r8d, ecx
 .not_followed:
     ret
+; .owed: the message is not whole, so its client owes the rest: the clock for that runs from here on, unless it does already. What comes whole in one read, as nearly every request does, starts
+; none. A content that is behind a head begins as that ends, however late in the head's time that is, and has the octets that came with it counted. Nothing of this while an earlier answer waits for the
+; client, or the handshake lasts: what runs then is not to be touched, and what follows it knows that a content has begun (ha_clock_goes_on). A local call. Clobbers every caller-saved register.
+.owed:
+    cmp     dword [rbx + conn.clock], CK_ANSWER
+    jae     .owed_runs
+    mov     esi, CK_BODY
+    cmp     dword [rbx + conn.state], CS_HEAD
+    jne     .owed_known
+    ; A head begins with its first octet. The empty lines that may stand in front of it (RFC 9112 2.2) are no part of it: a client that sends nothing else idles.
+    mov     rax, [rbx + conn.rbuf]
+    mov     rcx, [rbx + conn.rlen]
+.owed_line:
+    cmp     byte [rax], 13
+    je      .owed_empty
+    cmp     byte [rax], 10
+    jne     .owed_head
+.owed_empty:
+    inc     rax
+    dec     rcx
+    jnz     .owed_line
+    ret
+.owed_head:
+    mov     esi, CK_HEAD
+.owed_known:
+    cmp     [rbx + conn.clock], esi
+    je      .owed_runs
+    mov     rdi, rbx
+    call    ha_clock_start
+    cmp     dword [rbx + conn.state], CS_HEAD
+    je      .owed_runs
+    mov     rax, [rbx + conn.rlen]
+    sub     rax, [rbx + conn.head_length]
+    mov     [rbx + conn.moved], rax
+.owed_runs:
+    ret
 
 .h2:
     ; An HTTP/2 connection: the engine takes the input (h2.asm), with the same contract.
@@ -2191,6 +2308,7 @@ ha_conn_process:
     jmp     .return
 
 .need_more:
+    call    .owed
     ; The input is full and the message is not complete: grow it (the parsers refuse heads over
     ; their limit with 431 before this grows without end).
     mov     rax, [rbx + conn.rlen]
@@ -2400,10 +2518,10 @@ ha_ahead_free:
 
 ; -----------------------------------------------------------------------------
 ; ha_conn_finish: the current message is answered. Its octets leave the input (what follows
-; moves to the front), the head parser starts over, and the deadline moves on: the next request
-; gets a full timeout. A request that does not persist the connection was answered with a
+; moves to the front), the head parser starts over, and so does the clock of the next
+; request. A request that does not persist the connection was answered with a
 ; closing response (C_CLOSE_AFTER), so nothing more is parsed; where the connection lingers behind one
-; already (C_DRAINING: ha_ahead_answered), its deadline is the linger's end, and stays. HTTPS: the 0-RTT mark moves down
+; already (C_DRAINING: ha_ahead_answered), its clock is the linger's, and stays. HTTPS: the 0-RTT mark moves down
 ; with the octets that left (ha_tls_consumed), so a later request is judged by its own start.
 ;   In: rdi = conn. Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -2431,11 +2549,8 @@ ha_conn_finish:
     mov     dword [rbx + conn.state], CS_HEAD
     mov     dword [rbx + conn.exchange + exchange.state], X_IDLE
     mov     dword [rbx + conn.exchange + exchange.trailer_count], 0
-    test    dword [rbx + conn.flags], C_DRAINING
-    jnz     .lingers
     mov     rdi, rbx
-    call    ha_lru_touch
-.lingers:
+    mov     esi, CK_IDLE
     pop     rbx
-    ret
+    jmp     ha_clock_start                  ; (a tail call)
 .end:

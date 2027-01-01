@@ -86,6 +86,16 @@ public sealed class AspNetCoreSettingsTests
     private static readonly Verdict s_http2 = Served($"{nameof(AspNetCoreHttp2Tests)}.{nameof(AspNetCoreHttp2Tests.AConnectionBeginsWithTheAppsNumbers)}", $"{nameof(AspNetCoreHttp2Tests)}.{nameof(AspNetCoreHttp2Tests.AnUploadGoesThroughWhateverTheWindows)}",
         $"{nameof(AspNetCoreHttp2Tests)}.{nameof(AspNetCoreHttp2Tests.AFrameMayHaveSoMuch)}");
 
+    /// <summary>Where a client has as long as the app says, over TCP; at an endpoint with HTTP/3 another time than Kestrel's is refused.</summary>
+    private static readonly Verdict s_times = Served($"{nameof(AspNetCoreTimesTests)}.{nameof(AspNetCoreTimesTests.EachLimitIsForWhatItSays)}", $"{nameof(AspNetCoreTimesTests)}.{nameof(AspNetCoreTimesTests.WhatHasNoLimitIsWaitedFor)}",
+        $"{nameof(AspNetCoreTimesTests)}.{nameof(AspNetCoreTimesTests.TheLibraryIsToldAllOfIt)}", nameof(WhatIsAskedForIsRefusedByName));
+
+    /// <summary>Where a silent client is asked whether it is there.</summary>
+    private static readonly Verdict s_pings = Served($"{nameof(AspNetCoreTimesTests)}.{nameof(AspNetCoreTimesTests.ASilentClientIsAskedWhetherItIsThere)}", $"{nameof(AspNetCoreTimesTests)}.{nameof(AspNetCoreTimesTests.TheLibraryIsToldAllOfIt)}");
+
+    /// <summary>A rate: as <see cref="s_times"/>, and one of less than a byte a second is refused.</summary>
+    private static readonly Verdict s_rates = Served([.. s_times.Because, nameof(ARateIsOneByteASecondAtTheLeast)]);
+
     /// <summary>How many streams a client may have over QUIC: as many as the app says, within the library's bounds.</summary>
     private static readonly Verdict s_streams = Served($"{nameof(AspNetCoreHttp3Tests)}.{nameof(AspNetCoreHttp3Tests.AClientMayHaveAsManyRequestsAsTheAppSays)}", nameof(WhatIsAskedForIsRefusedByName));
 
@@ -131,7 +141,7 @@ public sealed class AspNetCoreSettingsTests
         // The limits.
         (typeof(KestrelServerLimits), "Http2", 1, Nothing("its limits are below")),
         (typeof(KestrelServerLimits), "Http3", 1, Nothing("its limits are below")),
-        (typeof(KestrelServerLimits), "KeepAliveTimeout", 1, s_changed),
+        (typeof(KestrelServerLimits), "KeepAliveTimeout", 1, s_times),
         (typeof(KestrelServerLimits), "MaxConcurrentConnections", 1, s_changed),
         (typeof(KestrelServerLimits), "MaxConcurrentUpgradedConnections", 1, s_changed),
         (typeof(KestrelServerLimits), "MaxRequestBodySize", 1, Served(nameof(ABodyMayBeAsLongAsOnKestrel))),
@@ -140,20 +150,20 @@ public sealed class AspNetCoreSettingsTests
         (typeof(KestrelServerLimits), "MaxRequestHeadersTotalSize", 1, s_head),
         (typeof(KestrelServerLimits), "MaxRequestLineSize", 1, s_head),
         (typeof(KestrelServerLimits), "MaxResponseBufferSize", 1, s_changed),
-        (typeof(KestrelServerLimits), "MinRequestBodyDataRate", 1, s_changed),
-        (typeof(KestrelServerLimits), "MinResponseDataRate", 1, s_changed),
-        (typeof(KestrelServerLimits), "RequestHeadersTimeout", 1, s_changed),
+        (typeof(KestrelServerLimits), "MinRequestBodyDataRate", 1, s_rates),
+        (typeof(KestrelServerLimits), "MinResponseDataRate", 1, s_rates),
+        (typeof(KestrelServerLimits), "RequestHeadersTimeout", 1, s_times),
         (typeof(Http2Limits), "HeaderTableSize", 1, Served($"{nameof(AspNetCoreHttp2Tests)}.{nameof(AspNetCoreHttp2Tests.AClientsTableMayHaveSoMuch)}", nameof(AllOfThemAreNamedAtOnceAndDefaultsAreNoChange))),     // (above 16 MiB it is refused)
         (typeof(Http2Limits), "InitialConnectionWindowSize", 1, s_http2),
         (typeof(Http2Limits), "InitialStreamWindowSize", 1, s_http2),
-        (typeof(Http2Limits), "KeepAlivePingDelay", 1, s_changed),
-        (typeof(Http2Limits), "KeepAlivePingTimeout", 1, s_changed),
+        (typeof(Http2Limits), "KeepAlivePingDelay", 1, s_pings),
+        (typeof(Http2Limits), "KeepAlivePingTimeout", 1, s_pings),
         (typeof(Http2Limits), "MaxFrameSize", 1, s_http2),
         (typeof(Http2Limits), "MaxRequestHeaderFieldSize", 1, Served($"{nameof(AspNetCoreRequestRulesTests)}.{nameof(AspNetCoreRequestRulesTests.ANameOrAValueMayHaveSoMuch)}")),
         (typeof(Http2Limits), "MaxStreamsPerConnection", 1, Served($"{nameof(AspNetCoreHttp2Tests)}.{nameof(AspNetCoreHttp2Tests.SoManyRequestsAtOnceAndNoMore)}")),
         (typeof(Http3Limits), "MaxRequestHeaderFieldSize", 1, Served($"{nameof(AspNetCoreRequestRulesTests)}.{nameof(AspNetCoreRequestRulesTests.ANameOrAValueMayHaveSoMuch)}")),
-        (typeof(MinDataRate), "BytesPerSecond", 1, s_changed),
-        (typeof(MinDataRate), "GracePeriod", 1, s_changed),
+        (typeof(MinDataRate), "BytesPerSecond", 1, s_rates),
+        (typeof(MinDataRate), "GracePeriod", 1, s_rates),
         (typeof(MinDataRate), "ToString", 1, Nothing("it only tells")),
 
         // An endpoint.
@@ -179,7 +189,7 @@ public sealed class AspNetCoreSettingsTests
         (typeof(HttpsConnectionAdapterOptions), "CheckCertificateRevocation", 1, s_clients),
         (typeof(HttpsConnectionAdapterOptions), "ClientCertificateMode", 1, Served(s_clients.Because[0], nameof(WhatIsAskedForIsRefusedByName))),     // (DelayCertificate is refused)
         (typeof(HttpsConnectionAdapterOptions), "ClientCertificateValidation", 1, s_clients),
-        (typeof(HttpsConnectionAdapterOptions), "HandshakeTimeout", 1, s_unread),
+        (typeof(HttpsConnectionAdapterOptions), "HandshakeTimeout", 1, s_times),
         (typeof(HttpsConnectionAdapterOptions), "OnAuthenticate", 1, s_unread),
         (typeof(HttpsConnectionAdapterOptions), "ServerCertificate", 1, s_https),
         (typeof(HttpsConnectionAdapterOptions), "ServerCertificateChain", 1, s_https),
@@ -335,7 +345,6 @@ public sealed class AspNetCoreSettingsTests
         (int number, _) => number * 2,
         (long number, _) => number * 2,
         (TimeSpan span, _) => span == TimeSpan.MaxValue ? TimeSpan.FromSeconds(30) : span * 2,
-        (MinDataRate rate, _) => new MinDataRate(rate.BytesPerSecond * 2, rate.GracePeriod),
         (null, { } number) when number == typeof(long) => 100L,
         // A callback that gives nothing.
         (_, { } callback) when callback.IsSubclassOf(typeof(Delegate)) => Expression.Lambda(callback, Expression.Default(callback.GetMethod("Invoke")!.ReturnType),
@@ -394,7 +403,6 @@ public sealed class AspNetCoreSettingsTests
         string shown = set switch
         {
             Delegate => "a callback",
-            MinDataRate rate => $"{rate.BytesPerSecond} bytes a second, behind {rate.GracePeriod}",
             _ => set!.ToString()!,
         };
         Assert.StartsWith($"{setting} = {shown}: it does not count yet; ", line);
@@ -408,8 +416,6 @@ public sealed class AspNetCoreSettingsTests
     [Theory]
     [InlineData("Limits.MaxRequestBufferSize")]
     [InlineData("Limits.MaxResponseBufferSize")]
-    [InlineData("Limits.MinRequestBodyDataRate")]
-    [InlineData("Limits.MinResponseDataRate")]
     [InlineData("UseSockets: MaxReadBufferSize")]
     [InlineData("UseSockets: MaxWriteBufferSize")]
     [InlineData("UseQuic: MaxReadBufferSize")]
@@ -419,6 +425,25 @@ public sealed class AspNetCoreSettingsTests
         Platform.RequireLinuxX64();
         string line = Assert.Single(Lines(await Assert.ThrowsAsync<NotSupportedException>(() => AspNetCoreApp.StartAsync("httpasm", builder => Set(builder, [setting], (_, _) => null)))));
         Assert.StartsWith($"{setting} = null: it does not count yet; ", line);
+    }
+
+    /// <summary>The library counts whole octets: a pace of less than one a second would be none, or more than the app asked for, and is refused; one is taken.</summary>
+    /// <param name="setting">Which of the two rates.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("Limits.MinRequestBodyDataRate")]
+    [InlineData("Limits.MinResponseDataRate")]
+    public async Task ARateIsOneByteASecondAtTheLeast(string setting)
+    {
+        Platform.RequireLinuxX64();
+        string line = Assert.Single(Lines(await Assert.ThrowsAsync<NotSupportedException>(() => AspNetCoreApp.StartAsync("httpasm", builder => Set(builder, [setting], (_, _) => new MinDataRate(0.5, TimeSpan.FromSeconds(5)))))));
+        Assert.StartsWith($"{setting} = 0.5 bytes a second: the workers count whole bytes", line);
+        await using AspNetCoreApp app = await AspNetCoreApp.StartAsync("httpasm", builder =>
+        {
+            builder.WebHost.UseUrls("http://127.0.0.1:0");
+            Set(builder, [setting], (_, _) => new MinDataRate(1, TimeSpan.FromSeconds(5)));
+        }, Hello);
+        Assert.Equal("hello", Ask(app, "GET / HTTP/1.1\r\nHost: test\r\n\r\n").Text);
     }
 
     /// <summary>
@@ -431,13 +456,13 @@ public sealed class AspNetCoreSettingsTests
     {
         Platform.RequireLinuxX64();
         string[] settings = [.. Refusals.Select(row => row.Data)];
-        Assert.Equal(23, settings.Length);
+        Assert.Equal(17, settings.Length);
         string[] lines = Lines(await Assert.ThrowsAsync<NotSupportedException>(() => AspNetCoreApp.StartAsync("httpasm", builder =>
         {
             Set(builder, settings, Another);
             builder.WebHost.UseUrls("https://*:1111").ConfigureKestrel(options =>
             {
-                options.ConfigureHttpsDefaults(https => https.HandshakeTimeout *= 2);
+                options.ConfigureHttpsDefaults(https => https.OnAuthenticate = (_, _) => { });
                 options.Limits.MaxRequestHeaderCount = options.Limits.MaxRequestHeadersTotalSize = 65_537;
                 options.Limits.Http2.HeaderTableSize = 16_777_217;
             });
@@ -448,14 +473,14 @@ public sealed class AspNetCoreSettingsTests
 #pragma warning restore CA2252
             builder.WebHost.UseHttpAsm(options => options.ExecutionModel = HttpAsmExecutionModel.Singlethread);
         })));
-        Assert.Equal([.. settings, "ExecutionModel", "Limits.Http2.HeaderTableSize", "Limits.MaxRequestHeaderCount", "UseQuic: MaxUnidirectionalStreamCount", "https://*:1111: UseHttps: HandshakeTimeout", "the transport HttpAsm.Tests.AspNetCoreSettingsTests+NoTransport",
+        Assert.Equal([.. settings, "ExecutionModel", "Limits.Http2.HeaderTableSize", "Limits.MaxRequestHeaderCount", "UseQuic: MaxUnidirectionalStreamCount", "https://*:1111: UseHttps: OnAuthenticate", "the transport HttpAsm.Tests.AspNetCoreSettingsTests+NoTransport",
             "the transport HttpAsm.Tests.AspNetCoreSettingsTests+NoTransportOverQuic"],
             lines.Select(line => line.Split(line.Contains(" = ") ? " = " : ": ")[0]).OrderBy(name => Array.IndexOf(settings, name) is >= 0 and var at ? at : int.MaxValue).ThenBy(name => Array.IndexOf(settings, name) >= 0 ? "" : name, StringComparer.Ordinal));
 
         await using AspNetCoreApp app = await AspNetCoreApp.StartAsync("httpasm", builder =>
         {
             builder.WebHost.UseUrls("http://127.0.0.1:0");
-            Set(builder, settings, (_, value) => value is MinDataRate rate ? new MinDataRate(rate.BytesPerSecond, rate.GracePeriod) : value);
+            Set(builder, settings, (_, value) => value);
         });
         Assert.Single(app.Addresses);
     }
@@ -508,7 +533,6 @@ public sealed class AspNetCoreSettingsTests
             OnConnection = _ => new(new SslServerAuthenticationOptions { ServerCertificate = certificate }),
         }), Unread),
         ["a client's certificate, later"] = Https(https => https.ClientCertificateMode = ClientCertificateMode.DelayCertificate, "ClientCertificateMode = DelayCertificate: it does not count yet; "),
-        ["a time limit for the handshake"] = Https(https => https.HandshakeTimeout = TimeSpan.FromSeconds(3), "HandshakeTimeout = 00:00:03: it does not count yet; "),
         ["a callback over SslStream's options"] = Https(https => https.OnAuthenticate = (_, _) => { }, "OnAuthenticate = a callback: it does not count yet; "),
 #pragma warning disable CS0618, SYSLIB0039 // (What is obsolete an app may still ask for.)
         ["a callback over a client's first octets"] = Https(https => https.TlsClientHelloBytesCallback = (_, _) => { }, "TlsClientHelloBytesCallback = a callback: it does not count yet; "),
@@ -630,9 +654,9 @@ public sealed class AspNetCoreSettingsTests
         ["everything at once"] = Endpoint((listen, certificate, _) =>
         {
             listen.UseConnectionLogging();
-            listen.UseHttps(certificate, https => (https.ClientCertificateMode, https.HandshakeTimeout) = (ClientCertificateMode.DelayCertificate, TimeSpan.FromSeconds(3))).Protocols = HttpProtocols.Http1AndHttp2AndHttp3;
+            listen.UseHttps(certificate, https => (https.ClientCertificateMode, https.OnAuthenticate) = (ClientCertificateMode.DelayCertificate, (_, _) => { })).Protocols = HttpProtocols.Http1AndHttp2AndHttp3;
         }, NoMiddlewareWithHttps, "https://127.0.0.1:1111: UseHttps: ClientCertificateMode = DelayCertificate: ",
-            "https://127.0.0.1:1111: UseHttps: HandshakeTimeout = 00:00:03: "),
+            "https://127.0.0.1:1111: UseHttps: OnAuthenticate = a callback: "),
         ["ListenUnixSocket"] = new((b, _, _) => b.WebHost.ConfigureKestrel(o => o.ListenUnixSocket("/tmp/an.app.sock")), "http://unix:/tmp/an.app.sock: Unix sockets are not served yet."),
         ["UnixSocketEndpoint"] = new((b, _, _) => b.WebHost.ConfigureKestrel(o => o.Configure().UnixSocketEndpoint("/tmp/an.app.sock")), "http://unix:/tmp/an.app.sock: Unix sockets are not served yet."),
         ["a Unix socket in the configuration"] = new((b, _, _) => b.Configuration["Kestrel:Endpoints:Web:Url"] = "http://unix:/tmp/an.app.sock", "http://unix:/tmp/an.app.sock: Unix sockets are not served yet."),
@@ -772,7 +796,7 @@ public sealed class AspNetCoreSettingsTests
         await using (AspNetCoreApp app = await AspNetCoreApp.StartAsync(server, builder => builder.WebHost.UseUrls("https://*:1111").ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0))))
             Assert.StartsWith("http://127.0.0.1:", Assert.Single(app.Addresses));
         await using (AspNetCoreApp app = await AspNetCoreApp.StartAsync(server, builder => builder.WebHost.UseUrls("http://127.0.0.1:0").PreferHostingUrls(true).ConfigureKestrel(options =>
-            options.Listen(IPAddress.IPv6Loopback, 1111, listen => listen.UseHttps(https => (https.ServerCertificateSelector, https.HandshakeTimeout) = ((_, _) => null, TimeSpan.FromSeconds(3)))))))
+            options.Listen(IPAddress.IPv6Loopback, 1111, listen => listen.UseHttps(https => (https.ServerCertificateSelector, https.OnAuthenticate) = ((_, _) => null, (_, _) => { }))))))
             Assert.StartsWith("http://127.0.0.1:", Assert.Single(app.Addresses));
         // (Nor what stands before HTTP/3 at an endpoint in the clear, which has none though it names it.)
         foreach (HttpProtocols protocols in new[] { HttpProtocols.Http1AndHttp2, HttpProtocols.Http1AndHttp2AndHttp3 })

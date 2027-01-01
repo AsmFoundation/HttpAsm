@@ -47,7 +47,8 @@
 ;     by four ids per compare, or where there are many by an index (h2_slot);
 ;   - output past HA_OUTPUT_HIGH stops the input (the same back-pressure as HTTP/1.1), so a
 ;     peer that does not read cannot make PING, SETTINGS or reset answers pile up
-;     (CVE-2019-9512, 9514, 9515).
+;     (CVE-2019-9512, 9514, 9515);
+;   - a client is waited for only so long, for each stream by itself: its content, its window, a field block that began, a sign of life (ha_h2_expire).
 ;
 ; Memory: the connection's state (this file's h2, with both HPACK tables) is one block; each
 ; stream is one block plus its request's fields (one block), trailers, body and pending output.
@@ -69,6 +70,7 @@ section .rodata
 s_preface:          db "PRI * HTTP/2.0", 13, 10, 13, 10, "SM", 13, 10, 13, 10
 s_stop_ping:        db "HAstop!", 0 ; the graceful stop's PING payload (8 octets): its ACK
                                     ; is the round trip ha_h2_notice waits for
+s_alive_ping:       db "HAalive", 0 ; and that of the PING behind a long silence (ha_h2_expire)
 s_status:           db ":status"
 s_date:             db "date"
 s_content_length:   db "content-length"
@@ -77,6 +79,18 @@ s_content_type:     db "content-type"   ; the server's own answers explain thems
 s_text_plain:       db "text/plain"     ; plain text (h2_error_response)
 
 section .text
+
+; H2_CLOCK reg, scratch: the connection's own time, by which its streams' clocks run (h2stream.moved_since, h2.block_since): its worker's, without how long the socket was full,
+; for nothing is read from the client then. It stands still as long as that lasts.
+;   In: rbx = conn (conn.h2 set). Out: reg = ms, of which only differences say anything, and scratch = conn.h2. Clobbers the flags.
+%macro H2_CLOCK 2
+    mov     %2, [rbx + conn.worker]
+    mov     %1, [%2 + worker.clients_ms]
+    mov     %2, [rbx + conn.h2]
+    cmp     qword [%2 + h2.still], 0
+    cmovne  %1, [%2 + h2.still]
+    sub     %1, [%2 + h2.stood]
+%endmacro
 
 ; -----------------------------------------------------------------------------
 ; ha_h2_detect: whether a connection's first octets are HTTP/2's client preface (RFC 9113 3.4).
@@ -866,7 +880,9 @@ h2_free_stream:
 ; h2_waits: a stream's content waits, and its own window would let some of it go: the stream goes to the end of one of the connection's two lists of such (h2.held, h2.lent),
 ; unless it is there. So whatever lets content go - a WINDOW_UPDATE, the socket - finds those that it is for, however many streams the client has open. Until 2027-01-01 it looked at
 ; every one: with 99 others open, an update by one octet cost 11 times what a PING does for as many octets (tests/native/floods.c, dribble-behind).
-;   In: rdi = stream, rax = the list. Clobbers rcx and the flags.
+;   (2027-01-01) Its own time stands still while it is there: its window is open, so its client owes it nothing. All who wait here wait for the connection's window together, whose clock starts
+; with the first of them.
+;   In: rbx = conn, rdi = stream, rax = the list. Clobbers rax, rcx and the flags.
 ; -----------------------------------------------------------------------------
 align 16
 h2_waits:
@@ -877,12 +893,19 @@ h2_waits:
     mov     [rdi + h2stream.waits + h2links.previous], rcx
     mov     [rcx + h2links.next], rdi
     mov     [rax + h2links.previous], rdi
+    H2_CLOCK rax, rcx                       ; (rcx = h2 from here on)
+    sub     [rdi + h2stream.moved_since], rax       ; (how long it ran until now, negative)
+    inc     dword [rcx + h2.waiting]
+    cmp     dword [rcx + h2.waiting], 1
+    jne     .there
+    sub     [rcx + h2.window_waited], rax
 .there:
     ret
 
 ; -----------------------------------------------------------------------------
-; h2_waits_no_more: a stream leaves the list that it is in, if it is in one: its content went, or its own window is shut, or it ends.
-;   In: rdi = stream. Clobbers rax, rcx and the flags.
+; h2_waits_no_more: a stream leaves the list that it is in, if it is in one: its content went, or its own window is shut, or it ends. Its own time goes on from where it stood, and with the
+; last one the clock of the connection's window stops.
+;   In: rbx = conn, rdi = stream. Clobbers rax, rcx and the flags.
 ; -----------------------------------------------------------------------------
 align 16
 h2_waits_no_more:
@@ -893,13 +916,39 @@ h2_waits_no_more:
     mov     [rcx + h2links.next], rax
     mov     [rax + h2links.previous], rcx
     mov     qword [rdi + h2stream.waits + h2links.next], 0
+    H2_CLOCK rax, rcx
+    add     [rdi + h2stream.moved_since], rax
+    dec     dword [rcx + h2.waiting]
+    jnz     .out
+    add     [rcx + h2.window_waited], rax
 .out:
     ret
+
+; -----------------------------------------------------------------------------
+; h2_due: a clock of a kind starts on the connection, a stream's or a field block's: it is looked at before the earliest moment at which that may end.
+;   In: rbx = conn, esi = CK_*. Clobbers rax, rcx, rdx, rsi, rdi and the flags.
+; h2_answer_waits: an answer's content does not go at once: from here on its client is waited for, and the clock of the stream runs, until it waits for the connection's window (h2_waits).
+;   In: rbx = conn, rdi = stream (answered, in neither list), rax = the octets of its content that went already. Clobbers the same.
+; -----------------------------------------------------------------------------
+align 16
+h2_answer_waits:
+    mov     [rdi + h2stream.moved], rax     ; (what was there is how much of its request came)
+    H2_CLOCK rax, rcx
+    mov     [rdi + h2stream.moved_since], rax
+    mov     esi, CK_ANSWER
+h2_due:
+    mov     rax, [rbx + conn.worker]
+    mov     rax, [rax + worker.server]
+    mov     esi, [rax + server.clock_ms + rsi * 4]
+    mov     rdi, rbx
+    jmp     ha_due_by                       ; (a tail call)
 
 ; -----------------------------------------------------------------------------
 ; h2_close: a stream leaves the active set, and is remembered with how it closed. A stream
 ; whose handler still holds its exchange (deferred, or running now) is detached instead of
 ; freed (HSF_CANCELLED): its owner frees it when the handler returns or the answer comes.
+;   (2027-01-01) Behind the last one the next request is waited for, from here on. Before, each request that came began a new time for the whole connection, and with each its streams were judged
+; once the last time was so long ago.
 ;   In: rbx = conn, r12 = h2, rdi = stream, esi = H2C_*. Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 align 16
@@ -915,8 +964,17 @@ h2_close:
     js      .removed                        ; not active (closed before)
     ; (M4 step 8) A promised stream gives its room back: one more push may be promised.
     test    dword [r13 + h2stream.flags], HSF_PUSHED
-    jz      .removed
+    jz      .own
     dec     dword [r12 + h2.pushes]
+.own:
+    cmp     dword [r12 + h2.stream_count], 0
+    jne     .removed
+    times -(CK_IDLE != 0) db 0
+    xor     esi, esi
+    mov     [r12 + h2.window_waited], rsi   ; no answer waits any more: what the next ones have to wait for is counted from nothing
+    mov     [r12 + h2.window_taken], rsi
+    mov     rdi, rbx
+    call    ha_clock_start
 .removed:
     test    dword [r13 + h2stream.flags], HSF_DEFERRED | HSF_IN_HANDLER
     jz      .free
@@ -930,127 +988,285 @@ h2_close:
     ret
 
 ; -----------------------------------------------------------------------------
-; h2_touch: a request head was accepted: activity, so the connection starts a new window
-; (ha_lru_touch). A connection kept busy this way never reaches its deadline, where its streams
-; would be judged (ha_conn_expire), so they are judged here as well, once a window
-; (ha_h2_sweep, when the last sweep is an idle timeout old). Otherwise a client could hold up
-; to 100 streams of half-sent uploads behind a trickle of real requests.
-;   The stream whose head was just accepted is not touched by the sweep: its window began when
-;   it opened (h2_new_stream), moments ago.
-;   In: rbx = conn, r12 = h2. Clobbers every caller-saved register.
+; ha_h2_expire: what the judge of a connection's time (ha_conn_expire) asks of HTTP/2, where each request has a stream of its own and so a time of its own. Who is too slow with one loses that one:
+;   a client that holds up a hundred streams behind a trickle of real requests is found out as soon as one that has a single one.
+;   - Is the client there at all? Where the server asks for that (httpasm_h2_limits.ping_delay_ms) it sends a PING behind so long a silence, and with no sign of life behind it the
+;     connection ends (INTERNAL_ERROR, as Kestrel's). Any frame is one.
+;   - A field block that began has the time of a head, all of it together. Nothing else may come on the connection before it ends (RFC 9113 6.10), so it is the connection that ends then, too.
+;   - A request's content has to keep a pace, as HTTP/1.1's has (ha_conn_expire). Too slow (RUDY), it is answered 408 (RFC 9110 15.5.9), and reset with NO_ERROR, since its request never ended.
+;   - An answer whose stream's window is shut has to be taken at a pace: too slow (a client that never opens it holds the answer's memory), the stream is reset with CANCEL. It is judged by its own
+;     octets, and by the time in which nothing else held it back.
+;   - Answers that the connection's window holds back wait for it together, in turn, the last one for all that are before it. So whatever content the client lets through counts for all of
+;     them, and where it is too little all of them are reset. Content alone: by everything that leaves, a window that stays shut would be paid for with small answers that need none
+;     (LoanTests.EndsAStreamWhoseConnectionsWindowStaysShut); and by each stream's own octets a slow client that asks for a hundred things at once would lose the last ones.
+;   - How fast the socket takes them is the connection's business (ha_conn_expire), and all of this time stands still while it is full.
+;   - Streams that the program holds, or its handler, are theirs to finish.
+;   In: rdi = conn (it speaks HTTP/2, folded or not; its handshake is over, and nothing of its output waits; none whose last GOAWAY is written, for that one lingers).
+;   Out: eax = the ms until it has to be looked at again; edx = 1 where no request is under way on it, so that the time until the next one counts, else 0. Where there was
+;   something to say - a PING, an answer, a reset, a GOAWAY - that has been sent, and the connection may be closed by it: then these are 1 and 0.
+;   Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
+global ha_h2_expire:function hidden (ha_h2_expire.end - ha_h2_expire)
 align 16
-h2_touch:
-    sub     rsp, 8
-    mov     rax, [rbx + conn.worker]
-    mov     rcx, [rax + worker.now_ms]
-    sub     rcx, [r12 + h2.swept]           ; how long ago the streams were last judged
-    mov     rax, [rax + worker.server]
-    cmp     rcx, [rax + server.idle_ms]
-    jb      .touch
-    mov     rdi, rbx
-    call    ha_h2_sweep
-.touch:
-    mov     rdi, rbx
-    call    ha_lru_touch
-    add     rsp, 8
-    ret
-
-; -----------------------------------------------------------------------------
-; ha_h2_sweep: every active stream judged on its own progress, as ha_conn_expire judges the
-; connection: h2stream.moved counts the stream's DATA in either direction (its request's body
-; arriving, its answer leaving as its window opens) since .moved_since. A stream whose window
-; is an idle timeout old starts a new one if it moved at least min_rate octets a second over
-; it; one below that is stuck:
-;   - its request stopped arriving (RUDY over HTTP/2): no answer has begun, so it is answered
-;     408 (Request Timeout, RFC 9110 15.5.9), and reset with NO_ERROR since its request never
-;     ended (an early answer, h2_error_response);
-;   - its answer stopped leaving (the client never opens its window: a slow read holding the
-;     answer's memory): reset with CANCEL. Not where both windows are open and lent content waits for the socket alone, as the connection's
-;     other streams do: that pace is the connection's (ha_conn_expire).
-; Streams a handler holds (deferred, or its handler running) are the handler's to finish.
-;   In: rdi = conn (HTTP/2). Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
-; -----------------------------------------------------------------------------
-global ha_h2_sweep:function hidden (ha_h2_sweep.end - ha_h2_sweep)
-align 16
-ha_h2_sweep:
+ha_h2_expire:
     push    rbx
+    push    rbp
     push    r12
     push    r13
     push    r14
-    push    r15                             ; five pushes: rsp aligned for the calls
+    push    r15
+    sub     rsp, 8                          ; six pushes + 8: aligned for the calls
     mov     rbx, rdi
     mov     r12, [rbx + conn.h2]
-    test    dword [r12 + h2.flags], H2F_CLOSING
-    jnz     .out
+    test    r12, r12
+    jnz     .unfolded
+    mov     r12, [rbx + conn.h2_folded]     ; (as H2_STATE_KEPT: this one speaks HTTP/2)
+    sub     r12, h2.send_window - h2folded.kept
+.unfolded:
     mov     rax, [rbx + conn.worker]
-    mov     r15, [rax + worker.now_ms]
-    mov     [r12 + h2.swept], r15
-    xor     r13d, r13d                      ; the slot
-.stream:
-    cmp     r13d, [r12 + h2.stream_count]
-    jae     .out
-    mov     r14, [r12 + h2.streams_at]
-    mov     r14, [r14 + r13 * 8]
-    test    dword [r14 + h2stream.flags], HSF_DEFERRED | HSF_IN_HANDLER
-    jnz     .next
-    mov     rcx, r15
-    sub     rcx, [r14 + h2stream.moved_since]   ; its window's age
-    mov     rax, [rbx + conn.worker]
-    mov     rax, [rax + worker.server]
-    cmp     rcx, [rax + server.idle_ms]
-    jb      .next                           ; younger than a window: not judged yet
-    mov     eax, [rax + server.min_rate]
-    imul    rax, rcx                        ; what its window needed, in thousandths of octets
-    imul    rdx, [r14 + h2stream.moved], 1000
-    cmp     rdx, rax
-    jb      .stuck
-.keeps:
-    mov     qword [r14 + h2stream.moved], 0 ; it kept the pace: a new window
-    mov     [r14 + h2stream.moved_since], r15
-.next:
-    inc     r13d
-    jmp     .stream
-.stuck:
-    cmp     qword [r14 + h2stream.loan], 0
-    je      .judge
-    cmp     qword [r12 + h2.send_window], 0
-    jle     .judge
-    cmp     qword [r14 + h2stream.send_window], 0
-    jg      .keeps
-.judge:
-    test    dword [r14 + h2stream.flags], HSF_ANSWERED
-    jnz     .cancel
-    mov     rdi, r14
-    mov     esi, 408
-    call    h2_error_response
-    jmp     .judged
-.cancel:
-    mov     edi, [r14 + h2stream.id]
+    mov     r13, [rax + worker.server]
+    mov     r14, [rax + worker.clients_ms]
+    mov     r15d, HTTPASM_NO_LIMIT          ; nobody has asked for another look yet
+
+    mov     eax, [r13 + server.h2 + httpasm_h2_limits.ping_delay_ms]
+    test    eax, eax
+    jz      .there
+    mov     rcx, [r12 + h2.ping_at]
+    test    rcx, rcx
+    jnz     .asked
+    add     rax, [r12 + h2.heard]
+    add     rax, HA_TICK_MS                 ; (as every clock has one more: server.clock_ms)
+    sub     rax, r14
+    jg      .not_silent_yet
+    mov     [r12 + h2.ping_at], r14
+    mov     edi, H2_PING
+    xor     esi, esi
+    xor     edx, edx
+    lea     rcx, [rel s_alive_ping]
+    mov     r8d, 8
+    call    h2_control_frame
+    test    eax, eax
+    jz      .there
+    jmp     .judged                         ; (no memory for it: the connection ends)
+.asked:
+    mov     eax, [r13 + server.h2 + httpasm_h2_limits.ping_timeout_ms]
+    cmp     eax, HTTPASM_NO_LIMIT
+    je      .there
+    lea     rax, [rax + rcx + HA_TICK_MS]
+    sub     rax, r14
+    jle     .given_up
+.not_silent_yet:
+    call    .within
+.there:
+    cmp     qword [rbx + conn.h2], 0
+    je      .idle                           ; folded: no stream is open, and no field block
+    sub     r14, [r12 + h2.stood]           ; from here on in the connection's own time (H2_CLOCK), which goes, for nothing of the output waits
+
+    cmp     dword [r12 + h2.block_stream], 0
+    je      .streams
+    mov     eax, [r13 + server.clock_ms + CK_HEAD * 4]
+    cmp     eax, HTTPASM_NO_LIMIT
+    je      .streams
+    add     rax, [r12 + h2.block_since]
+    sub     rax, r14
+    jle     .given_up
+    call    .within
+.streams:
+    cmp     dword [r12 + h2.waiting], 0
+    je      .each
+    ; Somebody waits for the connection's window, for the output is empty, and all who do for one and the same.
+    mov     ecx, [r13 + server.answer_rate]
+    cmp     ecx, HTTPASM_NO_LIMIT
+    je      .each
+    mov     r9, r14
+    add     r9, [r12 + h2.window_waited]    ; how long they have waited
+    mov     eax, [r13 + server.clock_ms + CK_ANSWER * 4]
+    test    ecx, ecx
+    jz      .window_by_windows
+    xor     r10d, r10d
+    lea     rdx, [r12 + h2.held]
+    call    .left_in
+    lea     rdx, [r12 + h2.lent]
+    call    .left_in
+    mov     rax, r10
+    mov     rsi, [r12 + h2.window_taken]
+    mov     rdi, r13
+    call    ha_answer_ms
+    sub     rax, r9
+    jg      .window_later
+.window_shut:
+    ; Each of them leaves its list with this, and the one behind it is the first.
+    mov     rdi, [r12 + h2.held + h2links.next]
+    lea     rax, [r12 + h2.held]
+    cmp     rdi, rax
+    jne     .window_lost
+    mov     rdi, [r12 + h2.lent + h2links.next]
+    lea     rax, [r12 + h2.lent]
+    cmp     rdi, rax
+    je      .each
+.window_lost:
+    mov     edi, [rdi + h2stream.id]
     mov     esi, H2_CANCEL
     call    h2_stream_error
-.judged:
-    ; The stream may have left the active set, the last one taking its slot: the slot is
-    ; judged again unless it still holds this stream (a 408 whose DATA waits for window: its
-    ; window starts over, so it is not judged twice).
     test    dword [r12 + h2.flags], H2F_CLOSING
-    jnz     .out
-    cmp     r13d, [r12 + h2.stream_count]
-    jae     .out
+    jz      .window_shut
+    jmp     .judged                         ; (no memory for the reset: the connection ends)
+.window_by_windows:
+    ; No rate is set: .min_rate in each window of eax ms.
+    sub     rax, r9
+    jg      .window_later
+    mov     eax, [r13 + server.min_rate]
+    imul    rax, r9                         ; what the window needed, in thousandths of octets
+    imul    rcx, [r12 + h2.window_taken], 1000
+    cmp     rcx, rax
+    jb      .window_shut
+    mov     qword [r12 + h2.window_taken], 0
+    mov     rax, r14
+    neg     rax
+    mov     [r12 + h2.window_waited], rax
+    jmp     .streams                        ; a new one: once more, for its end
+.window_later:
+    call    .within
+.each:
+    xor     ebp, ebp                        ; the slot
+.stream:
+    cmp     ebp, [r12 + h2.stream_count]
+    jae     .judged
     mov     rax, [r12 + h2.streams_at]
-    cmp     [rax + r13 * 8], r14
-    jne     .stream
-    mov     qword [r14 + h2stream.moved], 0
-    mov     [r14 + h2stream.moved_since], r15
-    inc     r13d
+    mov     r8, [rax + rbp * 8]
+    mov     edx, [r8 + h2stream.flags]
+    test    edx, HSF_DEFERRED | HSF_IN_HANDLER
+    jnz     .next
+    mov     eax, [r8 + h2stream.id]
+    cmp     eax, [r12 + h2.block_stream]
+    jne     .begun
+    cmp     dword [r12 + h2.block_kind], H2K_REQUEST
+    je      .next                           ; its head is under way: judged above, and it has no content yet
+.begun:
+    mov     r9, r14
+    sub     r9, [r8 + h2stream.moved_since] ; how long its clock has run
+    mov     rdi, r13
+    test    edx, HSF_ANSWERED
+    jnz     .answer
+    mov     eax, [r13 + server.clock_ms + CK_BODY * 4]
+    mov     ecx, [r13 + server.body_rate]
+    test    ecx, ecx
+    jz      .window
+    cmp     ecx, HTTPASM_NO_LIMIT
+    je      .next
+    mov     rax, [r8 + h2stream.moved]
+    call    ha_content_ms
+    jmp     .allowed
+.answer:
+    mov     ecx, [r13 + server.answer_rate]
+    cmp     ecx, HTTPASM_NO_LIMIT
+    je      .next
+    mov     eax, [r13 + server.clock_ms + CK_ANSWER * 4]
+    cmp     qword [r8 + h2stream.waits + h2links.next], 0
+    jne     .later                          ; its time stands still. Nobody says when it goes on, so it is looked at again as if it did now
+    test    ecx, ecx
+    jz      .window
+    call    .within                         ; (nor does anybody say when it comes to wait for the connection's window, whose clock starts then: one look in each grace sees both in time)
+    call    .left
+    mov     rsi, [r8 + h2stream.moved]
+    call    ha_answer_ms
+.allowed:
+    sub     rax, r9
+    jle     .stuck
+.later:
+    call    .within
+.next:
+    inc     ebp
     jmp     .stream
+.window:
+    ; No rate is set: .min_rate in each window of rax ms.
+    sub     rax, r9
+    jg      .later
+    mov     eax, [r13 + server.min_rate]
+    imul    rax, r9                         ; what the window needed, in thousandths of octets
+    imul    rcx, [r8 + h2stream.moved], 1000
+    cmp     rcx, rax
+    jb      .stuck
+    mov     qword [r8 + h2stream.moved], 0
+    mov     [r8 + h2stream.moved_since], r14
+    jmp     .stream                         ; a new one: once more, for its end
+.stuck:
+    test    dword [r8 + h2stream.flags], HSF_ANSWERED
+    jnz     .cancel
+    mov     rdi, r8
+    mov     esi, 408
+    call    h2_error_response
+    jmp     .cut
+.cancel:
+    mov     edi, [r8 + h2stream.id]
+    mov     esi, H2_CANCEL
+    call    h2_stream_error
+.cut:
+    ; It left, and the last one has its slot now; or its 408 waits for a window, with a clock of its own since just now. Either way this slot is looked at once more.
+    test    dword [r12 + h2.flags], H2F_CLOSING
+    jz      .stream
+    jmp     .judged                         ; (no memory for the reset: the connection ends)
+.given_up:
+    mov     edi, H2_INTERNAL_ERROR
+    call    h2_connection_error
+.judged:
+    mov     ecx, [r12 + h2.stream_count]
+    or      ecx, [r12 + h2.block_stream]
+    xor     edx, edx
+    cmp     ecx, 1
+    adc     edx, 0                          ; 1 where there is neither
+    jmp     .said
+.idle:
+    mov     edx, 1
+.said:
+    ; The output was empty: what is in it now was written here. (Without memory for a GOAWAY there is nothing, and the connection ends all the same.)
+    mov     eax, [rbx + conn.flags]
+    and     eax, C_CLOSE_AFTER
+    or      rax, [rbx + conn.wlen]
+    jnz     .send
+    mov     eax, r15d
 .out:
+    add     rsp, 8
     pop     r15
     pop     r14
     pop     r13
     pop     r12
+    pop     rbp
     pop     rbx
     ret
+.send:
+    mov     rdi, rbx
+    call    ha_conn_go_on
+    mov     eax, 1                          ; what this look has changed the next one sees, which comes at once
+    xor     edx, edx
+    jmp     .out
+
+; .within: the connection has to be looked at again in rax ms (more than 0) at the latest. A local call. Clobbers the flags.
+.within:
+    cmp     rax, r15
+    cmovb   r15, rax
+    ret
+
+; .left: what is left to send of an answer's content, of its copy or of what was lent. A local call. In: r8 = stream. Out: rax = the octets. Clobbers rsi and the flags.
+; .left_in: the same of all who are in one of the connection's two lists, added to r10. In: rdx = the list. Clobbers rax, rsi, r8 and the flags.
+.left:
+    mov     rax, [r8 + h2stream.out_length]
+    sub     rax, [r8 + h2stream.out_sent]
+    mov     rsi, [r8 + h2stream.loan]
+    test    rsi, rsi
+    jz      .copied
+    mov     rax, [rsi + loan.left]
+.copied:
+    ret
+.left_in:
+    mov     r8, rdx
+.left_next:
+    mov     r8, [r8 + h2links.next]         ; (a stream's links are at its front)
+    cmp     r8, rdx
+    je      .copied
+    call    .left
+    add     r10, rax
+    jmp     .left_next
 .end:
 
 ; -----------------------------------------------------------------------------
@@ -1323,10 +1539,19 @@ ha_h2_start:
     mov     dword [r12 + h2.next_push], 2
     mov     dword [r12 + h2.state], H2S_PREFACE
     mov     qword [r12 + h2.glitch_tokens], HA_H2_GLITCH_BURST * 1000  ; the whole burst
-    mov     rax, [rbx + conn.worker]
-    mov     rax, [rax + worker.now_ms]
+    mov     rcx, [rbx + conn.worker]
+    mov     rax, [rcx + worker.now_ms]
     mov     [r12 + h2.glitch_time], rax
-    mov     [r12 + h2.swept], rax           ; no stream to judge for a window
+    ; The first request is waited for from here on; and its client is asked for a sign of life where it says nothing for so long. (Its silence begins with what stands in the input now, the preface
+    ; at the least: h2.heard is written as that is read, before anybody asks for it.)
+    mov     rdi, rbx
+    mov     esi, CK_IDLE
+    call    ha_clock_start
+    mov     esi, [r14 + server.h2 + httpasm_h2_limits.ping_delay_ms]
+    test    esi, esi
+    jz      .no_pings
+    call    ha_due_by
+.no_pings:
 
     ; SETTINGS: 6-octet entries, big-endian: five at the most.
     mov     r8, rsp                         ; where the next one goes
@@ -1616,9 +1841,7 @@ ha_h2_process:
     call    .compact
 .finish:
     ; Frames arriving are not activity by themselves: PING, SETTINGS, WINDOW_UPDATE and PRIORITY
-    ; would keep an idle connection forever. A request head accepted and an answer queued start
-    ; a new window (h2_touch, ha_h2_respond); DATA counts as progress (h2_data); the window's
-    ; end judges the rest (ha_conn_expire).
+    ; would keep an idle connection forever (but for PINGs, where the server wants it so: h2_ping). They are a sign of life and no more (h2.heard).
     ; The peer said GOAWAY: once no stream is active, the connection closes, with a GOAWAY of
     ; this side's first (RFC9113-6.8-7: a receiver done with the connection still says GOAWAY).
     ; It goes into the output here, before the flush half-closes the socket after it: written
@@ -1642,11 +1865,20 @@ ha_h2_process:
     pop     rbx
     ret
 ; .compact: the consumed octets leave the input (a local routine: called with rsp 8 below the
-; aligned frame, it calls only ha_tls_consumed, a leaf that needs no alignment), the HTTPS 0-RTT
+; aligned frame, it calls only ha_tls_consumed and ha_h2_heard, which need no alignment), the HTTPS 0-RTT
 ; mark moved down with them.
 .compact:
     test    r13, r13
     jz      .compacted
+    mov     rax, [rbx + conn.worker]
+    mov     rax, [rax + worker.clients_ms]
+    mov     [r12 + h2.heard], rax           ; whole frames came, or the preface: its client is there
+    cmp     qword [r12 + h2.ping_at], 0
+    je      .not_asked
+    mov     rdi, rbx
+    mov     rdx, r12
+    call    ha_h2_heard
+.not_asked:
     mov     rdi, rbx
     mov     rsi, r13
     call    ha_tls_consumed                 ; (clobbers rax, rcx)
@@ -1891,6 +2123,8 @@ h2_settings:
 ; -----------------------------------------------------------------------------
 ; h2_ping: PING (RFC 9113 6.7): answered with an ACK carrying the same 8 octets. An ACK of the
 ; graceful stop's own PING marks the notice acknowledged (H2F_NOTICE_ACKED).
+;   Where the server takes them for use (HTTPASM_H2_PING_IS_ACTIVITY), one begins the time anew that an idle connection has, and the ACK of one of ours does as well: as on Kestrel, so a
+; client that pings keeps its connection for as long as it likes, and so does every client that the server pings.
 ;   In: rbx = conn, r12 = h2. Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 align 16
@@ -1900,6 +2134,14 @@ h2_ping:
     jne     .protocol_error
     cmp     dword [r12 + h2.frame_length], 8
     jne     .frame_size_error
+    mov     rax, [rbx + conn.worker]
+    mov     rax, [rax + worker.server]
+    test    dword [rax + server.h2 + httpasm_h2_limits.flags], HTTPASM_H2_PING_IS_ACTIVITY
+    jz      .no_activity
+    mov     rdi, rbx
+    mov     esi, CK_IDLE
+    call    ha_clock_start
+.no_activity:
     test    dword [r12 + h2.frame_flags], H2_FLAG_ACK
     jnz     .ack
     mov     edi, H2_PING
@@ -1910,9 +2152,9 @@ h2_ping:
     call    h2_control_frame                ; (without memory for it the connection ends)
     jmp     .out
 .ack:
-    ; The only PING this side sends is a graceful stop's (ha_h2_notice). Its ACK, after the
-    ; notice, is the round trip the stop waits for; any other ACK is ignored (RFC 9113 6.7
-    ; leaves unsolicited ACKs without effect).
+    ; The graceful stop's PING (ha_h2_notice): its ACK, after the
+    ; notice, is the round trip the stop waits for. Any other ACK is ignored (RFC 9113 6.7
+    ; leaves unsolicited ACKs without effect), that of the PING behind a silence too: it is a frame, and no more is asked for (ha_h2_expire).
     test    dword [r12 + h2.flags], H2F_NOTICE
     jz      .out
     mov     rax, [r12 + h2.frame_payload]
@@ -2223,6 +2465,10 @@ h2_headers:
     mov     [r12 + h2.block_flags], r15d
     mov     dword [r12 + h2.block_frames], 0
     mov     qword [r12 + h2.block_length], 0
+    H2_CLOCK rax, rcx
+    mov     [r12 + h2.block_since], rax     ; its client owes the rest from here on
+    mov     esi, CK_HEAD
+    call    h2_due
     call    h2_block_append
     jmp     .out
 .stream_closed:
@@ -2374,8 +2620,6 @@ h2_new_stream:
     mov     [rax + h2stream.id], r13d
     mov     [rax + h2stream.conn], rbx
     mov     rdx, [rbx + conn.worker]
-    mov     rcx, [rdx + worker.now_ms]
-    mov     [rax + h2stream.moved_since], rcx   ; its first window starts now (ha_h2_sweep)
     mov     ecx, [r12 + h2.peer_window]
     mov     [rax + h2stream.send_window], rcx
     mov     rdx, [rdx + worker.server]
@@ -2492,7 +2736,6 @@ h2_block_done:
     call    h2_keep_head                    ; into the stream's own memory, cookies joined
     test    eax, eax
     jnz     .internal_error
-    call    h2_touch                        ; a request: activity, a new window (and a sweep)
     test    dword [rsp + B_FLAGS], H2_FLAG_END_STREAM
     jz      .body_follows
     or      dword [r13 + h2stream.flags], HSF_END_RECEIVED
@@ -2505,6 +2748,10 @@ h2_block_done:
     call    h2_dispatch
     jmp     .out
 .body_follows:
+    H2_CLOCK rax, rcx
+    mov     [r13 + h2stream.moved_since], rax   ; its client owes the content from here on (.moved is 0 since the stream was made)
+    mov     esi, CK_BODY
+    call    h2_due
     ; A declared body past max_body: 413 now, then RST_STREAM(NO_ERROR) (RFC 9113 8.1).
     test    dword [r13 + h2stream.request + httpasm_request.flags], HTTPASM_REQUEST_CONTENT_LENGTH
     jz      .continue_check
@@ -2688,13 +2935,12 @@ h2_data:
     ja      .stream_flow_control_error
     sub     [r13 + h2stream.recv_window], rax
     add     [r13 + h2stream.recv_unacked], rax
-    add     [rbx + conn.progress], rax      ; a body arriving: the connection's progress
-    add     [r13 + h2stream.moved], rax     ; and the stream's own (ha_h2_sweep)
     ; Onto the body, within max_body (413 beyond, RFC 9110 15.5.14).
     mov     rax, [r13 + h2stream.body_length]
     add     rax, r15
     test    dword [r13 + h2stream.flags], HSF_ANSWERED
     jnz     .unread                         ; (M4 step 8c) answered early: the rest is taken unread
+    add     [r13 + h2stream.moved], r15     ; its pace is judged by this (ha_h2_expire): by content, and not by padding
     mov     rcx, [rbx + conn.worker]
     mov     rcx, [rcx + worker.server]
     cmp     rax, [rcx + server.max_body]
@@ -3526,10 +3772,6 @@ ha_h2_respond:
     jmp     .continuation
 .headers_sent:
     or      dword [r13 + h2stream.flags], HSF_HEADERS_SENT | HSF_ANSWERED
-    ; An answer queued starts a new window for the connection, as HTTP/1.1's ha_conn_finish
-    ; does: however late in the last window it came, a slow client has a whole one to take it.
-    mov     rdi, rbx
-    call    ha_lru_touch                    ; keeps r13-r15
     test    r15d, r15d
     jz      .body
     or      dword [r13 + h2stream.flags], HSF_END_SENT
@@ -3553,6 +3795,9 @@ ha_h2_respond:
     jmp     .out
 .lent:
     mov     [r13 + h2stream.loan], rax
+    mov     rdi, r13
+    xor     eax, eax                        ; (nothing of it went)
+    call    h2_answer_waits
     mov     rdi, r13
     call    h2_loans_wait
     xor     eax, eax
@@ -3648,8 +3893,9 @@ h2_send_out:
     sub     [r12 + h2.send_window], r14
     sub     [r13 + h2stream.send_window], r14
     add     [r13 + h2stream.out_sent], r14
-    add     [r13 + h2stream.moved], r14     ; the answer moving: the stream's progress (its
-    jmp     .frame                          ; window opening; the socket's pace is the conn's)
+    add     [r13 + h2stream.moved], r14     ; the answer moves: what its client is judged by once its window is shut (ha_h2_expire),
+    add     [r12 + h2.window_taken], r14    ; and what it is where the connection's is
+    jmp     .frame
 .ended:
     test    r15, r15
     jnz     .borrowed_done
@@ -3663,20 +3909,12 @@ h2_send_out:
     xor     eax, eax
     jmp     .out
 .waiting:
-    ; Held back by its own window, whatever the connection's: its own WINDOW_UPDATE or a SETTINGS change lets it go on, and nothing else has to look at it. Or by the connection's alone:
-    ; then it is among those that a WINDOW_UPDATE on stream 0 is for, and stays where it was there if it has had its turn already (h2_resume_held).
-    mov     rdi, r13
-    cmp     qword [r13 + h2stream.send_window], 0
-    jle     .own_window
-    lea     rax, [r12 + h2.held]
-    call    h2_waits
-    jmp     .listed
-.own_window:
-    call    h2_waits_no_more
-.listed:
     test    r15, r15
-    jz      .kept
-    ; The caller's body: what is left goes into the block made for it (ha_h2_respond).
+    jz      .waits_on
+    ; The answer begins to wait here. The caller's body: what is left goes into the block made for it (ha_h2_respond).
+    mov     rdi, r13
+    mov     rax, [r13 + h2stream.out_sent]
+    call    h2_answer_waits
     mov     rdi, r15
     mov     rsi, [r13 + h2stream.out]
     add     rsi, [r13 + h2stream.out_sent]
@@ -3685,6 +3923,17 @@ h2_send_out:
     rep     movsb
     mov     [r13 + h2stream.out_length], r14
     mov     qword [r13 + h2stream.out_sent], 0
+.waits_on:
+    ; Held back by its own window, whatever the connection's: its own WINDOW_UPDATE or a SETTINGS change lets it go on, and nothing else has to look at it. Or by the connection's alone:
+    ; then it is among those that a WINDOW_UPDATE on stream 0 is for, and stays where it was there if it has had its turn already (h2_resume_held).
+    mov     rdi, r13
+    cmp     qword [r13 + h2stream.send_window], 0
+    jle     .own_window
+    lea     rax, [r12 + h2.held]
+    call    h2_waits
+    jmp     .kept
+.own_window:
+    call    h2_waits_no_more
 .kept:
     xor     eax, eax
 .out:
@@ -3730,7 +3979,7 @@ h2_loans_go:
 ; -----------------------------------------------------------------------------
 ; h2_loan_next: the next frame of lent content that the windows let go. The streams that have some take turns, so that a large answer does not hold up the others: the first one leaves the
 ; list, and who makes the frame puts it behind the others again if more of it may go (h2_loan_goes).
-;   In: r12 = h2, rdx = the most octets of content that the frame may have. Out: rdi = the stream, or 0: none may send now; rsi = the octets of its content. Clobbers rax, rcx.
+;   In: rbx = conn, r12 = h2, rdx = the most octets of content that the frame may have. Out: rdi = the stream, or 0: none may send now; rsi = the octets of its content. Clobbers rax, rcx.
 ; -----------------------------------------------------------------------------
 align 16
 h2_loan_next:
@@ -3756,13 +4005,14 @@ h2_loan_next:
 ; -----------------------------------------------------------------------------
 ; h2_loan_goes: so many octets of a stream's lent content go: out of what is left of it, and out of both windows. Where more of it may go, it waits behind the others.
 ; (The answer moves, which is what the stream is judged by, as in h2_send_out.)
-;   In: r12 = h2, rdi = stream (.loan set, in no list), rsi = the octets. Clobbers rax, rcx and the flags.
+;   In: rbx = conn, r12 = h2, rdi = stream (.loan set, in no list), rsi = the octets. Clobbers rax, rcx and the flags.
 ; -----------------------------------------------------------------------------
 align 16
 h2_loan_goes:
     mov     rax, [rdi + h2stream.loan]
     add     [rax + loan.body], rsi
     sub     [r12 + h2.send_window], rsi
+    add     [r12 + h2.window_taken], rsi
     add     [rdi + h2stream.moved], rsi
     sub     [rdi + h2stream.send_window], rsi
     jz      .last                           ; its own window holds the rest back, if there is one (it was not less: the octets are no more than it let go): h2_loans_wait says why it is in no list
@@ -3777,7 +4027,7 @@ h2_loan_goes:
 
 ; -----------------------------------------------------------------------------
 ; h2_loan_back: so many octets of a stream's lent content have not gone after all: they are left of it again, and of both windows, and it is the first one's turn.
-;   In: r12 = h2, rdi = stream (.loan set), rsi = the octets. Clobbers rax, rcx and the flags.
+;   In: rbx = conn, r12 = h2, rdi = stream (.loan set), rsi = the octets. Clobbers rax, rcx and the flags.
 ; -----------------------------------------------------------------------------
 align 16
 h2_loan_back:
@@ -3785,6 +4035,7 @@ h2_loan_back:
     sub     [rax + loan.body], rsi
     add     [rax + loan.left], rsi
     add     [r12 + h2.send_window], rsi
+    sub     [r12 + h2.window_taken], rsi
     add     [rdi + h2stream.send_window], rsi
     sub     [rdi + h2stream.moved], rsi
     call    h2_waits_no_more                ; (it may wait behind the others for what it had beyond this)
@@ -3969,7 +4220,7 @@ ha_h2_loans_send:
     syscall
     test    rax, rax
     js      .refused
-    add     [rbx + conn.progress], rax      ; octets that left: a transfer's progress
+    add     [rbx + conn.moved], rax         ; octets that left: an answer's progress
     sub     [rsp + LS_SHARE], rax
     cmp     rax, rbp
     jne     .full
@@ -4749,9 +5000,6 @@ h2_promise:
     add     dword [r12 + h2.next_push], 2
     mov     eax, [r12 + h2.peer_window]
     mov     [r14 + h2stream.send_window], rax
-    mov     rax, [rbx + conn.worker]
-    mov     rax, [rax + worker.now_ms]
-    mov     [r14 + h2stream.moved_since], rax   ; its first window starts now (ha_h2_sweep)
     mov     rdi, r14
     call    h2_enter
     inc     dword [r12 + h2.pushes]

@@ -62,7 +62,7 @@ the connection's socket with the worker's UDP sockets and a QUIC connection per 
 
 - [Workers](workers.md): one per CPU, the loop's turn, handlers and rings, deferral, the stop.
 - [epoll and io_uring](backends.md): the two backends, which is the default and why.
-- [Timers and timeouts](timers.md): the idle windows, the minimum data rate, QUIC's timer heap.
+- [Timers and timeouts](timers.md): what a client owes and how long it has, the wheel of TCP's deadlines, QUIC's timer heap.
 - [The client](client.md): HTTP/1.1, HTTPS and HTTP/3 from the calling thread.
 - [The upstream client](upstream.md): HTTP/1.1, HTTP/2 and HTTP/3 on the workers, posted from any thread.
 - [Proxies and tunnels](tunnels.md): that client behind an HTTP proxy or a SOCKS server.

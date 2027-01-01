@@ -964,7 +964,8 @@ public sealed unsafe partial class QuicStreamEdgeTests
     /// the real server let the client's streams take 100 octets; in 0-RTT the client writes 300 with the FIN on stream 0
     /// (100 go), resets stream 4 (ended: nothing to raise) and writes 10 on unidirectional stream 2. A forged server -
     /// the real one's early-data context, so it accepts the ticket's 0-RTT - answers with 1,000 for those streams: once
-    /// the handshake is done the client sends stream 0's other 200 octets with the FIN.
+    /// the handshake is done the client sends stream 0's other 200 octets with the FIN. They waited at the stream's limit until that
+    /// answer, for 20 ms, and no longer.
     /// </summary>
     [Fact]
     public void RaisesIts0RttStreamsToTheServersLargerLimits()
@@ -990,8 +991,11 @@ public sealed unsafe partial class QuicStreamEdgeTests
             (0x07, TlsQuic.Varint(1 << 18)), (0x08, TlsQuic.Varint(100)), (0x09, TlsQuic.Varint(3)));
         using var fake = new ForgedServer(world, parameters, context: context, maxEarlyData: 16384);
         Assert.Equal(0, Native.Tls13QuicVersion(fake.Tls.ConnectionPointer, QuicApi.V1));
+        link.Now += 20_000;
+        Assert.Equal(20_000UL, QuicLoss.ShutFor((byte*)link.Client.Tls, 0, link.Now));
         link.Client.Receive(fake.Answer(flight, odcid, link.Client.Scid), link.Now);
         Assert.Equal(QuicApi.EfResumed | QuicApi.EfEarly, Assert.Single(link.Client.Events, e => e.Kind == QuicApi.EventConnected).Flags);
+        Assert.Equal(20_000UL, QuicLoss.ShutFor((byte*)link.Client.Tls, 0, link.Now + 5_000));
         link.Capture();
         Assert.Contains(Frames(link, link.Client.Send(link.Now)),
             f => f.Type == 0x0f && f.V1 == 0 && f.V2 == 100 && f.Data?.Length == 200);

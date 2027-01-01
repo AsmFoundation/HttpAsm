@@ -925,23 +925,58 @@ internal struct H2Limits
     /// <summary>Octets of HPACK's table, for each direction (0: 4,096); <see cref="NoTable"/>: none.</summary>
     public uint Table;
 
-    /// <summary><see cref="PlainFields"/>, or 0.</summary>
+    /// <summary><see cref="PlainFields"/> and <see cref="PingIsActivity"/>, or 0.</summary>
     public uint Flags;
 
-    /// <summary>0: the library refuses anything else, in either of the two.</summary>
-    public uint Reserved0;
+    /// <summary>Behind so many milliseconds without a frame of the client's the server sends a PING; 0: never.</summary>
+    public uint PingDelayMs;
 
-    /// <summary>The other one.</summary>
-    public uint Reserved1;
+    /// <summary>And so long the client has for a frame then (0: 20,000); <see cref="ServerTimes.NoLimit"/>: nothing comes of its silence. Refused without a <see cref="PingDelayMs"/>.</summary>
+    public uint PingTimeoutMs;
 
     /// <summary>HTTPASM_H2_NO_TABLE: <see cref="Table"/>'s word for none, for 0 is the default's.</summary>
     public const uint NoTable = 0xFFFFFFFF;
 
     /// <summary>HTTPASM_H2_PLAIN_FIELDS: an answer's fields never go into the table.</summary>
     public const uint PlainFields = 1;
+
+    /// <summary>HTTPASM_H2_PING_IS_ACTIVITY: a PING begins an idle connection's time anew, and so does the ACK to one of the server's own.</summary>
+    public const uint PingIsActivity = 2;
 }
 
-/// <summary>httpasm_server_options (httpasm.h): 216 octets since HTTP/2's own limits and 184 since those on a part of a head (both 2027-01-01); 168 since the judge of clients' certificates and the connection's end
+/// <summary>httpasm_server_times (httpasm.h): how long a server's clients are waited for, by what for, over TCP and over QUIC, 32 octets; zero fields go by <see cref="ServerOptions.IdleTimeoutMs"/>.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct ServerTimes
+{
+    /// <summary>TLS's handshake, and QUIC's with it, all of it.</summary>
+    public uint HandshakeMs;
+
+    /// <summary>The next request's first octet; over HTTP/2 and HTTP/3 for as long as no request is open.</summary>
+    public uint KeepAliveMs;
+
+    /// <summary>The rest of a head, from its first octet on; over HTTP/2 of a field block that takes more than one frame, and over HTTP/3 the type of a unidirectional stream as well.</summary>
+    public uint HeadMs;
+
+    /// <summary>Octets a second that a content has to bring, all of it taken together (0: <see cref="ServerOptions.MinDataRate"/>, in each window of the idle timeout); <see cref="NoLimit"/>: none.</summary>
+    public uint BodyRate;
+
+    /// <summary>With a rate: for so long nobody judges a content. Refused without one, and missing with one.</summary>
+    public uint BodyGraceMs;
+
+    /// <summary>Octets a second at which a client has to take an answer that waits for it; as <see cref="BodyRate"/>.</summary>
+    public uint AnswerRate;
+
+    /// <summary>With a rate: the least time that the next piece of an answer has.</summary>
+    public uint AnswerGraceMs;
+
+    /// <summary>0: the library refuses anything else.</summary>
+    public uint Reserved;
+
+    /// <summary>HTTPASM_NO_LIMIT: for as long as it takes.</summary>
+    public const uint NoLimit = 0xFFFFFFFF;
+}
+
+/// <summary>httpasm_server_options (httpasm.h): 248 octets since the clients' times, 216 since HTTP/2's own limits and 184 since those on a part of a head (all 2027-01-01); 168 since the judge of clients' certificates and the connection's end
 /// (2026-12-31); 136 from phase G's two pointers on, which joined after M4 step 11b's xdp_ifindex and its padding (120
 /// then, 112 from 6b's QUIC fields; the merge into M5's branch, 2026-12-12); zero fields take their defaults.</summary>
 [StructLayout(LayoutKind.Sequential)]
@@ -960,7 +995,7 @@ internal unsafe struct ServerOptions
     /// <summary>Worker threads.</summary>
     public uint Workers;
 
-    /// <summary>The idle and request-head timeout.</summary>
+    /// <summary>How long a client is waited for where <see cref="Times"/> says nothing.</summary>
     public uint IdleTimeoutMs;
 
     /// <summary>(M4 step 6a) The IPv4 address to listen on, network byte order (0: 0.0.0.0); whether IPv4
@@ -977,7 +1012,7 @@ internal unsafe struct ServerOptions
     /// <summary>The heads' limits.</summary>
     public H1Limits Limits;
 
-    /// <summary>Octets a second a transfer must keep to outlive the idle timeout (0: 240).</summary>
+    /// <summary>Octets a second a transfer must keep in each window of the idle timeout, where <see cref="Times"/> has no rate for it (0: 240).</summary>
     public uint MinDataRate;
 
     /// <summary>(M4 step 6a) <see cref="Address6"/>'s interface index, which a link-local address needs;
@@ -1047,6 +1082,9 @@ internal unsafe struct ServerOptions
 
     /// <summary>HTTP/2's own limits.</summary>
     public H2Limits Http2;
+
+    /// <summary>How long clients are waited for.</summary>
+    public ServerTimes Times;
 }
 
 /// <summary>The constants of httpasm.h that the tests use.</summary>

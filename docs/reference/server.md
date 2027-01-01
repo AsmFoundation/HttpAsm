@@ -2,7 +2,7 @@
 
 The server (Linux): one worker thread per core, each with its own listening socket (SO\_REUSEPORT), io\_uring ring (or epoll, where io\_uring is refused or not wanted), and connections. Handlers run on the worker that read the request.
 
-**In this section:** [`httpasm_server`](#httpasm_server) · [`httpasm_exchange`](#httpasm_exchange) · [`httpasm_handler`](#httpasm_handler) · [`httpasm_tls_select_fn`](#httpasm_tls_select_fn) · [`httpasm_tls_question`](#httpasm_tls_question) · [`httpasm_tls_judge_fn`](#httpasm_tls_judge_fn) · [`httpasm_connection_end_fn`](#httpasm_connection_end_fn) · [`httpasm_h2_limits`](#httpasm_h2_limits) · [`httpasm_server_options`](#httpasm_server_options) · [`httpasm_tls_answer`](#httpasm_tls_answer) · [`httpasm_ring_take`](#httpasm_ring_take) · [`httpasm_server_workers`](#httpasm_server_workers) · [`httpasm_server_create`](#httpasm_server_create) · [`httpasm_server_start`](#httpasm_server_start) · [`httpasm_server_port`](#httpasm_server_port) · [`httpasm_server_io`](#httpasm_server_io) · [`httpasm_server_listening`](#httpasm_server_listening) · [`httpasm_xdp_stats`](#httpasm_xdp_stats) · [`httpasm_server_xdp_stats`](#httpasm_server_xdp_stats) · [`httpasm_server_stop`](#httpasm_server_stop) · [`httpasm_server_destroy`](#httpasm_server_destroy) · [`httpasm_exchange_request`](#httpasm_exchange_request) · [`httpasm_exchange_body`](#httpasm_exchange_body) · [`httpasm_exchange_trailers`](#httpasm_exchange_trailers) · [`httpasm_exchange_defer`](#httpasm_exchange_defer) · [`httpasm_exchange_respond`](#httpasm_exchange_respond) · [`httpasm_exchange_respond_borrowed`](#httpasm_exchange_respond_borrowed) · [`httpasm_exchange_refuse`](#httpasm_exchange_refuse) · [`httpasm_exchange_push`](#httpasm_exchange_push) · [`httpasm_exchange_tls`](#httpasm_exchange_tls) · [`httpasm_exchange_connection_state`](#httpasm_exchange_connection_state) · [`httpasm_exchange_peer`](#httpasm_exchange_peer) · [`httpasm_exchange_local`](#httpasm_exchange_local)
+**In this section:** [`httpasm_server`](#httpasm_server) · [`httpasm_exchange`](#httpasm_exchange) · [`httpasm_handler`](#httpasm_handler) · [`httpasm_tls_select_fn`](#httpasm_tls_select_fn) · [`httpasm_tls_question`](#httpasm_tls_question) · [`httpasm_tls_judge_fn`](#httpasm_tls_judge_fn) · [`httpasm_connection_end_fn`](#httpasm_connection_end_fn) · [`httpasm_h2_limits`](#httpasm_h2_limits) · [`httpasm_server_times`](#httpasm_server_times) · [`httpasm_server_options`](#httpasm_server_options) · [`httpasm_tls_answer`](#httpasm_tls_answer) · [`httpasm_ring_take`](#httpasm_ring_take) · [`httpasm_server_workers`](#httpasm_server_workers) · [`httpasm_server_create`](#httpasm_server_create) · [`httpasm_server_start`](#httpasm_server_start) · [`httpasm_server_port`](#httpasm_server_port) · [`httpasm_server_io`](#httpasm_server_io) · [`httpasm_server_listening`](#httpasm_server_listening) · [`httpasm_xdp_stats`](#httpasm_xdp_stats) · [`httpasm_server_xdp_stats`](#httpasm_server_xdp_stats) · [`httpasm_server_stop`](#httpasm_server_stop) · [`httpasm_server_destroy`](#httpasm_server_destroy) · [`httpasm_exchange_request`](#httpasm_exchange_request) · [`httpasm_exchange_body`](#httpasm_exchange_body) · [`httpasm_exchange_trailers`](#httpasm_exchange_trailers) · [`httpasm_exchange_defer`](#httpasm_exchange_defer) · [`httpasm_exchange_respond`](#httpasm_exchange_respond) · [`httpasm_exchange_respond_borrowed`](#httpasm_exchange_respond_borrowed) · [`httpasm_exchange_refuse`](#httpasm_exchange_refuse) · [`httpasm_exchange_push`](#httpasm_exchange_push) · [`httpasm_exchange_tls`](#httpasm_exchange_tls) · [`httpasm_exchange_connection_state`](#httpasm_exchange_connection_state) · [`httpasm_exchange_peer`](#httpasm_exchange_peer) · [`httpasm_exchange_local`](#httpasm_exchange_local)
 
 > [!NOTE]
 > The declarations and their comments below are `httpasm.h`'s own. A label such as `(M4 step 6a)` names the
@@ -93,8 +93,8 @@ typedef struct httpasm_tls_question httpasm_tls_question;
  * any thread. Until then nothing is read from the client, and the worker serves the others. (HTTP/3's
  * requests are read, and those that are whole wait.)
  * Called on the connection's worker, by every worker at once: ask a revocation list, a name server or a
- * database on a thread of your own. The client's wait counts against its handshake's window
- * (idle_timeout_ms; over QUIC the connection's own idle timeout), whoever takes the time: behind that its
+ * database on a thread of your own. The client's wait counts against its handshake's time
+ * (times.handshake_ms; over QUIC the connection's own idle timeout), whoever takes it: behind that its
  * connection is closed, as it is by a stop of the server, and the answer has to come all the same. (A stop
  * waits for it as for a deferred exchange's.)
  * Nobody is asked about a client that showed no certificate - HTTPASM_TLS_CLIENT_AUTH_REQUIRE refuses it
@@ -152,7 +152,12 @@ typedef struct httpasm_h2_limits {
                                    HTTPASM_H2_NO_TABLE: none in either direction. A client has HTTP/2's 4096 until it has seen the
                                    SETTINGS, whatever is said here (RFC 9113 4.3.1) */
     uint32_t flags;             /* HTTPASM_H2_*, or 0. Any other: -EINVAL */
-    uint32_t reserved[2];       /* 0, or -EINVAL */
+    uint32_t ping_delay_ms;     /* a client that has said nothing for so long, no frame of any kind, is sent a PING: one that is
+                                   gone without a word - its machine lost power, its network changed - is found out while a request
+                                   of its is under way, where nobody would wait for it otherwise. 0: none is sent */
+    uint32_t ping_timeout_ms;   /* then it has so long for a frame, the PING's ACK or any other, or the connection ends (GOAWAY with
+                                   INTERNAL_ERROR); default 20000. HTTPASM_NO_LIMIT: it is asked, and nothing comes of it. Only
+                                   with a ping_delay_ms, or -EINVAL */
 } httpasm_h2_limits;
 ```
 
@@ -161,6 +166,41 @@ typedef struct httpasm_h2_limits {
 #define HTTPASM_H2_PLAIN_FIELDS 1       /* httpasm_h2_limits.flags: an answer's fields are written out each time and none goes into the
                                            table, so that nobody who sees the answers' lengths can tell from them whether two had
                                            the same field (CRIME's kind of guess). Answers are longer for it */
+#define HTTPASM_H2_PING_IS_ACTIVITY 2   /* httpasm_h2_limits.flags: a PING begins the time anew that an idle connection has
+                                           (times.keep_alive_ms), as on ASP.NET Core's Kestrel. Footgun: a client then keeps an idle
+                                           connection for as long as it likes, for 17 octets a time; and so does the ACK to one of
+                                           the server's own: with a ping_delay_ms below keep_alive_ms no idle connection whose client
+                                           is there ever closes */
+```
+
+<a id="httpasm_server_times"></a>
+
+### `httpasm_server_times`
+
+```c
+/* How long a server's clients are waited for, by what for (32 octets; 2027-01-01). A zero field takes its default, which
+ * goes by idle_timeout_ms; HTTPASM_NO_LIMIT waits for as long as it takes. "Timeouts", below, says what comes of each, and how exactly. */
+typedef struct httpasm_server_times {
+    uint32_t handshake_ms;      /* TLS's handshake, and QUIC's with it, from a connection's beginning on, all of it: default idle_timeout_ms */
+    uint32_t keep_alive_ms;     /* the next request's first octet, from a connection's beginning or its last answer on; HTTP/2 and HTTP/3: for
+                                   as long as no request is open. Default idle_timeout_ms */
+    uint32_t head_ms;           /* the rest of a head, from its first octet on; HTTP/2: of a field block that takes more than one
+                                   frame; HTTP/3: the type of a unidirectional stream as well. Default idle_timeout_ms */
+    uint32_t body_rate;         /* octets a second that a request's content has to bring, all of it taken together since it began.
+                                   Default: min_data_rate, in each window of idle_timeout_ms */
+    uint32_t body_grace_ms;     /* with a body_rate: for so long nobody judges a content that has just begun. 0 without one (and
+                                   with HTTPASM_NO_LIMIT): a rate without a grace, or a grace without a rate, is -EINVAL */
+    uint32_t answer_rate;       /* octets a second at which a client has to take an answer that waits for it. Default: min_data_rate,
+                                   in each window of idle_timeout_ms */
+    uint32_t answer_grace_ms;   /* with an answer_rate: the least time that it has for the next piece of one, however small that is.
+                                   As body_grace_ms, 0 without a rate and not with one */
+    uint32_t reserved;          /* 0, or -EINVAL */
+} httpasm_server_times;
+```
+
+```c
+#define HTTPASM_NO_LIMIT        0xFFFFFFFFu /* httpasm_server_times, httpasm_h2_limits.ping_timeout_ms: for as long as it takes. Footgun: a client
+                                           that does nothing then holds its connection for good, and all that the server keeps for it */
 ```
 
 <a id="httpasm_server_options"></a>
@@ -168,19 +208,18 @@ typedef struct httpasm_h2_limits {
 ### `httpasm_server_options`
 
 ```c
-/* The server's settings (216 octets: 120 through M4's xdp_ifindex and its padding, phase G's two
- * pointers, four of 2026-12-31 after, the limits' four of 2027-01-01, and HTTP/2's own). A zero field takes its default. (M4 step 6a: the IPv4-only bind_address became
+/* The server's settings (248 octets: 120 through M4's xdp_ifindex and its padding, phase G's two
+ * pointers, four of 2026-12-31 after, the limits' four of 2027-01-01, HTTP/2's own, and the clients' times). A zero field takes its default. (M4 step 6a: the IPv4-only bind_address became
  * address4 beside address6 and scope_id - which families listen is HTTPASM_SERVER_IPV4's rule,
  * below; 6b: quic and its two limits; 11b: xdp_ifindex; phase G's tls_select and its context since the merge of
- * 2026-12-12, tls_judge and connection_end with theirs, and h2 last.) */
+ * 2026-12-12, tls_judge and connection_end with theirs, h2, and times last.) */
 typedef struct httpasm_server_options {
     httpasm_handler handler;    /* one of handler and ring_slots, exactly */
     void *context;              /* passed to the handler */
     uint64_t max_body;          /* request bodies past this get 413; default 1 MiB */
     uint32_t workers;           /* worker threads; default: the CPUs this process may run on */
-    uint32_t idle_timeout_ms;   /* a connection idle, or a request head not complete, this long
-                                   is closed; default 60000 (see min_data_rate). TCP's alone: a QUIC
-                                   connection goes by quic->params.max_idle_timeout */
+    uint32_t idle_timeout_ms;   /* how long a client is waited for where times says nothing; default
+                                   60000 (see Timeouts, below) */
     uint32_t address4;          /* (6a) the IPv4 address to listen on, network byte order (0:
                                    0.0.0.0); whether IPv4 listens: HTTPASM_SERVER_IPV4 */
     uint16_t port;              /* 0: any free port (httpasm_server_port tells which); every
@@ -204,9 +243,9 @@ typedef struct httpasm_server_options {
     uint16_t flags;             /* HTTPASM_SERVER_* */
     httpasm_h1_limits limits;   /* the heads' limits; and by their flags, for every version, whether a target may hold
                                    what no URI may (HTTPASM_H1_RAW_TARGETS). Any other flag there: -EINVAL */
-    uint32_t min_data_rate;     /* octets a second a transfer must keep to outlive the idle
-                                   timeout; default 240 (ASP.NET Core Kestrel's); HTTP/1.1's and
-                                   HTTP/2's (see Timeouts, below) */
+    uint32_t min_data_rate;     /* octets a second a transfer must keep in each window of
+                                   idle_timeout_ms, where times has no rate for it; default 240
+                                   (ASP.NET Core Kestrel's; see Timeouts, below) */
     uint32_t scope_id;          /* (6a) address6's interface index, which a link-local address
                                    (fe80::/10) needs; 0 otherwise */
     /* HTTPS (M2 step 5): every connection speaks TLS 1.3 under this configuration, initialized
@@ -225,8 +264,7 @@ typedef struct httpasm_server_options {
      * tickets, key log) run on every worker thread at once: they must be thread-safe
      * (httpasm_tls_random and httpasm_tls_time are). 0-RTT is the configuration's choice
      * (max_early_data); the requests that came in it carry HTTPASM_REQUEST_EARLY_DATA.
-     * A handshake counts as a request head against idle_timeout_ms (slowloris): behind it a new
-     * window begins. A TLS failure closes the connection after its alert. */
+     * A handshake has a time of its own (times.handshake_ms). A TLS failure closes the connection after its alert. */
     const httpasm_tls13_server_config *tls;
     /* Ring delivery, instead of a handler (the ASP.NET Core server's SinglethreadDecoupled,
      * measured in its P0): a power of two from 16 to 65536. Every
@@ -263,9 +301,10 @@ typedef struct httpasm_server_options {
      * reset key and - for Retry -
      * token key set, and cid_length 0 or 8 (the steering program reads 8-octet IDs); kept by pointer
      * and left as it is while the server runs, its steer, steer_shift and worker left 0: each start
-     * copies it per worker and steers each copy's IDs to that worker. Footgun: a client that vanishes
-     * keeps its place among quic_connections until params.max_idle_timeout ends its connection, in the
-     * middle of its handshake too: with 0, none, for good. NULL: TCP alone - and then
+     * copies it per worker and steers each copy's IDs to that worker. params.max_idle_timeout may stay 0,
+     * none: a client that vanished is found by its times (Timeouts, below), in the middle of its handshake
+     * too. Footgun: with one, QUIC ends a connection over which nothing goes for so long, and the request
+     * with it that the program is still working on. NULL: TCP alone - and then
      * QUIC's options (HTTPASM_SERVER_QUIC_RETRY, quic_connections, quic_retry_above) must be 0:
      * create refuses them (-EINVAL), as it refuses a flag it does not know. */
     const httpasm_quic_config *quic;
@@ -333,6 +372,8 @@ typedef struct httpasm_server_options {
     void *connection_end_context; /* its first argument */
     /* (2027-01-01) HTTP/2's own limits, for its connections over TLS and in the clear. */
     httpasm_h2_limits h2;
+    /* (2027-01-01) How long clients are waited for, by what for. */
+    httpasm_server_times times;
 } httpasm_server_options;
 ```
 
@@ -389,29 +430,42 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
 ```
 
 ```c
-/* Timeouts. idle_timeout_ms is a window, judged when it ends:
- * - A connection with nothing in progress closes: HTTP/1.1 between requests or within a request
- *   head (a head must be whole within one window: slowloris), HTTP/2 with no active stream.
- *   Control frames are no activity: an HTTP/2 connection that only PINGs closes, with GOAWAY.
- * - A transfer in progress - a request body arriving, an answer being sent - gets another
- *   window when it moved at least min_data_rate octets a second over the one that ended; below
- *   that the connection closes (slow-POST/RUDY, slow reads: a client that holds an answer's
- *   memory by reading it a few octets at a time). So a large transfer takes as long as it
- *   needs, at any pace a real client keeps. An answer is in progress until the client's kernel
- *   has all of it, though this side may have nothing more to do for it, and what that one took in
- *   the window counts as what ours took does: ours takes megabytes at once, and then none for a while.
- * - An HTTP/2 stream is judged on its own too, so busy connections cannot hide stuck streams: one
- *   whose request stopped arriving is answered 408 and reset; one whose answer stopped leaving
- *   (its window never opened) is reset with CANCEL.
- * - A deferred exchange (httpasm_exchange_defer) holds its connection open: the handler decides.
- * Footgun: HTTP/3 has none of these rules yet. A QUIC connection ends when nothing came for its
- * max_idle_timeout, and a PING is something: a client that sends one now and then, or an octet of a
- * head or a body, holds its connection, its streams and what they keep for as long as it likes. How
- * much that is, max_body, quic_connections and params.initial_max_streams_bidi say.
+/* Timeouts. A server waits for a client for one thing at a time, and each has its time (the options' times, or idle_timeout_ms):
+ * - TLS's handshake, all of it, whoever has the word in it. Then the connection closes.
+ * - The next request (keep_alive_ms). Then an HTTP/1.1 connection closes without a word, and an HTTP/2 one with a GOAWAY; an HTTP/3 one behind
+ *   a GOAWAY, once its client has acknowledged that, or two seconds later. What is no request
+ *   is no activity: not an empty line, and not a PING (but for HTTPASM_H2_PING_IS_ACTIVITY). While the last answer is still on its way
+ *   to the client's kernel, and that one takes it, the client is no idle one, though this side has nothing more to do for it.
+ * - A head, all of it, however it trickles in (slowloris). Then it is answered 408 (RFC 9110 15.5.9), and the connection closes; an
+ *   HTTP/2 one with a GOAWAY, INTERNAL_ERROR, for nothing else may come on it before its field block ends.
+ * - A content has to keep a pace (a slow POST, RUDY), or it is answered 408 as well, and the connection closes. With times.body_rate that is the mean
+ *   since it began, judged from body_grace_ms on.
+ * - An answer that waits for its client, because the socket is full, has to be taken at a pace (a slow
+ *   read holds the answer's memory), or the connection is reset. With times.answer_rate what the client took has the time that so much takes at it; and for the
+ *   next piece, 64 KiB at the most, the client has as long as that takes, and answer_grace_ms at the least. So nobody is cut who takes an answer as fast
+ *   as that, and who stops in the middle of a large one is, soon: at 240 octets a second after four and a half minutes and the time that it had earned.
+ *   What the client took is what its kernel acknowledged: ours takes megabytes at once, and then none for a while.
+ * Without a rate of its own a transfer has windows of idle_timeout_ms, judged as each ends: who moved min_data_rate octets a second over it gets
+ * another. By a rate or without one, a large transfer takes as long as it needs, at any pace that a real client keeps.
+ * An HTTP/2 stream is judged on its own, so a busy connection hides no stuck stream: one whose content is too slow is answered 408 and
+ * reset, and one whose client does not open its window at the pace of an answer is reset with CANCEL. Those that the window of the whole connection holds
+ * back wait for it together: content that the client lets through for any of them counts for all, and where it is too little all of them are
+ * reset. ping_delay_ms finds a client that is gone while its request is under way.
+ * An HTTP/3 request is judged on its own from its head on: where that gets no further, or a content is too slow, it is answered 408 and the rest is
+ * not read; an answer that its client does not take is reset with H3_REQUEST_CANCELLED. What the client takes it acknowledges, to the server itself:
+ * whatever it takes of any answer counts for each that was given before, and an answer that waits at its own stream's limit is judged by its own octets
+ * as well. A unidirectional stream that has not said its type in the time of a head is not read any more. Of hq-interop's the handshake and the next
+ * request are waited for so, and nothing else.
+ * A deferred exchange (httpasm_exchange_defer) holds its connection open: the handler decides, and no clock runs.
+ * No client is cut before its time is over, and hardly later: up to 128 ms, and up to 192 where an answer over TCP has a rate, for which the time
+ * counts from the first look at it on. What a worker is held up for, by a handler that takes long or by a machine that stands still, is none
+ * of its clients' time, for nobody reads what they send meanwhile: a turn of the worker's counts for 64 ms of it at the most.
+ * (Until 2027-01-01 HTTP/3 had none of these rules: a client that sent a PING now and then held its connection, its streams and what they keep for as
+ * long as it liked.)
  * Footgun: a program that reads slowly is seen to read only when its kernel says that there is
  * room again, and that may take nearly all of its receive buffer: on Linux, over loopback, 127,000
  * octets of the 128 KiB that it has at first, for a packet's memory is free once its last octet was
- * read, and packets have up to 64 KiB there. One that needs longer than a window for so much is cut,
+ * read, and packets have up to 64 KiB there. One that needs longer for so much than a window, or than the next piece's time, is cut,
  * however steady it is. The default window of a minute leaves it time; one of a second or two may not. */
 ```
 
@@ -505,8 +559,8 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
                                               * connection's (8.1.3); needs quic->token_key */
 /* options.quic_retry_above's word for never (2026-12-30; until then 0 said it). For a server whose clients are known - behind a
  * proxy, say - and that would rather spare them the round trip in a rush. Footgun: anybody who can send it 1,200 octets from an
- * invented address takes one of a worker's places then, and keeps it until quic->params.max_idle_timeout; quic_connections of
- * them keep every other client out. Needs no token key. */
+ * invented address takes one of a worker's places then, and keeps it for as long as a handshake may take (times.handshake_ms);
+ * quic_connections of them keep every other client out. Needs no token key. */
 #define HTTPASM_QUIC_RETRY_NEVER    0xFFFFFFFFu
 ```
 
@@ -807,8 +861,8 @@ int httpasm_exchange_respond(httpasm_exchange *exchange, uint16_t status,
  * what is sent again may differ from what was sent. Footgun: the exchange's own memory is not the caller's to lend: the
  * request's body and fields are gone once it is answered, so an echo is httpasm_exchange_respond's. Footgun: done() runs on a
  * worker, whose connections all wait for it: it must not block, nor call httpasm_server_stop or httpasm_server_destroy; it may
- * answer other exchanges, lending again. Footgun: a slow client keeps the body for as long as it reads, which min_data_rate and
- * idle_timeout_ms bound as they do every answer. */
+ * answer other exchanges, lending again. Footgun: a slow client keeps the body for as long as it reads, which times.answer_rate bounds, or
+ * min_data_rate and idle_timeout_ms, as they do every answer. */
 int httpasm_exchange_respond_borrowed(httpasm_exchange *exchange, uint16_t status,
                                       const httpasm_field *fields, uint32_t count, const uint8_t *body,
                                       size_t length, void (*done)(void *context), void *context);

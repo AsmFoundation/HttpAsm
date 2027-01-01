@@ -10,6 +10,50 @@ is recorded in docs/DESIGN.md, its decision log first.
 
 ## [Unreleased]
 
+### Added: how long clients are waited for, as an application says it to Kestrel (2027-01-01)
+
+`Limits.KeepAliveTimeout`, `RequestHeadersTimeout`, `MinRequestBodyDataRate` and `MinResponseDataRate`, `KeepAlivePingDelay` and `KeepAlivePingTimeout` of `Limits.Http2`, and an HTTPS endpoint's `HandshakeTimeout` count as on Kestrel, over HTTP/1.1, HTTP/2 and HTTP/3, and so do their defaults. The server refused to start where one was changed. The tests have clients that each owe one thing come to both servers ([How long clients are waited for](docs/guide/aspnetcore.md#how-long-clients-are-waited-for), with what differs).
+
+| A client over TCP has | 0.1.0-prerelease1 | Now, as on Kestrel |
+|---|---|---|
+| for the next request | 60 seconds | 130 seconds; over HTTP/2 its PINGs begin them anew |
+| for the rest of a request's head | 60 seconds | 30 seconds, then 408 |
+| for its content | 240 octets a second in each minute | 240 a second since it began, judged after 5 seconds, then 408 |
+| to read an answer | 240 octets a second in each minute | the time that 64 KiB take at 240 a second, and what it has earned before |
+| for TLS's handshake | no HTTPS | 10 seconds |
+
+### Added: `httpasm_server_times`, a time for each thing that a server waits for, and PINGs over HTTP/2 (2027-01-01)
+
+`httpasm_server_options.times` has a time for TLS's handshake, for the next request and for the rest of a head, and a rate with its grace for contents and for answers; `HTTPASM_NO_LIMIT` is none. 0 is what was: `idle_timeout_ms` and `min_data_rate`. `h2.ping_delay_ms` and `h2.ping_timeout_ms` find an HTTP/2 client that is gone while its request is under way, and `HTTPASM_H2_PING_IS_ACTIVITY` has a client's PINGs keep its idle connection ([How long a client is waited for](docs/guide/server.md#how-long-a-client-is-waited-for)).
+
+### Fixed: a server that was held up no longer cuts the clients who sent in time (2027-01-01)
+
+A handler that takes long holds its worker up, and a machine may stand still. What the worker's clients sent meanwhile lay unread, and whoever's time was over by then was closed: of 150 clients that had paid what they owed while a server with limits of half a second stood still for a second and a half, 86 were. Such time is none of the clients' now. It is so in 0.1.0-prerelease1, where the limit is a minute and hardly any server stands still for so long ([A worker that is held up](docs/architecture/engine/timers.md#a-worker-that-is-held-up)).
+
+### Added: an HTTP/3 server waits for its clients as for those over TCP, and no longer (2027-01-01)
+
+`times`, `idle_timeout_ms` and `min_data_rate` count over HTTP/3 too. 0.1.0-prerelease1 has no such rule there: a client that sent a PING now and then kept its connection, its requests and its answers for as long as it liked, and one that vanished in its handshake kept its place for good where the configuration had no `max_idle_timeout`. Each request is judged by itself ([HTTP/3: each request by itself](docs/architecture/engine/timers.md#http3-each-request-by-itself)).
+
+| A client over HTTP/3 whose time is over for | gets |
+|---|---|
+| the handshake | its connection closed |
+| the next request | a GOAWAY, and its connection closed once it has that, or two seconds later |
+| a head, a content | 408, and the rest is not read; the connection goes on |
+| an answer | that request reset (H3_REQUEST_CANCELLED) |
+
+`params.max_idle_timeout` is not needed any more to find out who is gone, and ends a request too on which the program works for longer. The ASP.NET Core server sets none now, as Kestrel: with its 60 seconds a request that took the application longer than that lost its connection.
+
+### Changed: what a client is told whose time is over (2027-01-01)
+
+| | 0.1.0-prerelease1 | Now |
+|---|---|---|
+| a head over HTTP/1.1 that is not complete in time, a content that is too slow | the connection closes | 408, then the connection closes |
+| an answer that the client does not take | the connection closes, and what the kernel had of the answer still goes | the connection is reset |
+| a field block over HTTP/2 that never ends | GOAWAY with NO_ERROR, then the connection closes | GOAWAY with INTERNAL_ERROR, then it closes |
+| answers that the window of a whole HTTP/2 connection holds back | each has to move by itself | what the client takes of any counts for all of them |
+
+`httpasm_server_options` has 248 octets, and `httpasm_h2_limits.reserved` is gone: compile against the new header.
+
 ### Fixed: HTTP/3 on x86-64 processors without POPCNT (2027-01-01)
 
 HttpAsm runs on any x86-64 processor, its pages say. Over HTTP/3 it did not: one instruction on the way of every datagram that a server or a client sends came with x86-64-v2, and a processor without it ended the process there, with "Illegal instruction", at the first request. A Core 2 is such a processor, and so is the one that a virtual machine has with KVM's generic model `kvm64`. HTTP/1.1 and HTTP/2 were not concerned. It is so in 0.1.0-prerelease1.

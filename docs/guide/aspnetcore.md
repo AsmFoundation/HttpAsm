@@ -55,7 +55,7 @@ builder.WebHost.UseHttpAsm();
 
 ```text
 HttpAsm does not start: the application asks for what the server cannot do yet, and nothing is left out without a word.
-- Limits.KeepAliveTimeout = 00:05:00: it does not count yet; a connection that nothing happens on closes after 60 seconds.
+- Limits.MaxConcurrentConnections = 1000: it does not count yet; connections are not limited; HttpAsmServerOptions.Admission limits requests.
 - http://unix:/run/shop.sock: Unix sockets are not served yet. Listen on an address, or serve the application with Kestrel.
 ```
 
@@ -68,6 +68,7 @@ HttpAsm does not start: the application asks for what the server cannot do yet, 
 | `Limits.MaxRequestBodySize`, `AddServerHeader`, `AllowSynchronousIO` | as on Kestrel; the server's name is `HttpAsm` |
 | `Limits.MaxRequestLineSize`, `MaxRequestHeadersTotalSize` and `MaxRequestHeaderCount`; `MaxRequestHeaderFieldSize` of `Limits.Http2` and `Limits.Http3` | as on Kestrel, to the octet: [What a request's head may have](#what-a-requests-head-may-have) |
 | `Limits.Http2`'s `MaxStreamsPerConnection`, `InitialStreamWindowSize`, `InitialConnectionWindowSize`, `MaxFrameSize` and `HeaderTableSize`; `AllowResponseHeaderCompression` | as on Kestrel: [HTTP/2's numbers](#http2s-numbers) |
+| `Limits.KeepAliveTimeout`, `RequestHeadersTimeout`, `MinRequestBodyDataRate` and `MinResponseDataRate`; `KeepAlivePingDelay` and `KeepAlivePingTimeout` of `Limits.Http2`; `HandshakeTimeout` of HTTPS | as on Kestrel: [How long clients are waited for](#how-long-clients-are-waited-for) |
 | `AllowHostHeaderOverride`, `AllowAlternateSchemes`, `DisableStringReuse`, `RequestHeaderEncodingSelector`, `ResponseHeaderEncodingSelector` | as on Kestrel |
 | `Protocols` | as on Kestrel, one version alone too. But an endpoint without HTTPS that names both, as every endpoint does by itself, answers HTTP/2 (with prior knowledge) beside HTTP/1.1, where Kestrel's answers HTTP/1.1 alone |
 | HTTP/3, and how much a client may have open (`UseQuic`) | as on Kestrel: [HTTP/3](#http3) |
@@ -130,6 +131,44 @@ What differs:
 - **A client that sends too far ahead on one request loses that request.** On Kestrel it loses the connection, and every other request on it.
 - **The windows do not limit what the server holds.** It reads a content whole before the app runs, and makes room for more as it comes. So one connection can have it hold `MaxStreamsPerConnection` times `MaxRequestBodySize`: with both as they are, 3 GB. Lower the latter where strangers can send.
 - **A table has 16 MiB at the most.** Where `HeaderTableSize` says more the start is refused.
+
+## How long clients are waited for
+
+This is about the next version (not released yet). 0.1.0-prerelease1 waits a minute for everything, and no application can change that.
+
+A client that does nothing holds its connection, and memory with it. So each thing that it owes has its time, by Kestrel's names and with Kestrel's defaults:
+
+| `Limits.` | By itself | It is the time for | Then |
+|---|---|---|---|
+| `KeepAliveTimeout` | 130 seconds | the next request. Over HTTP/2 a client's PINGs begin it anew, and it counts while no request is open | the connection closes |
+| `RequestHeadersTimeout` | 30 seconds | the rest of a request's head | 408, and the connection closes; over HTTP/2 without an answer; over HTTP/3 it goes on |
+| `MinRequestBodyDataRate` | 240 octets a second, and 5 seconds in which nobody asks | a request's content | 408, and the connection closes; over HTTP/2 and HTTP/3 that request alone ends |
+| `MinResponseDataRate` | 240 octets a second, 5 seconds at the least | reading the answer | the connection is reset; over HTTP/2 that request, where it is the request's window that is shut; over HTTP/3 always that request alone |
+| `Http2.KeepAlivePingDelay`, `Http2.KeepAlivePingTimeout` | never; 20 seconds | a sign of life. Behind so much silence a client over HTTP/2 is asked for one, and then it has so long | the connection ends |
+
+An HTTPS endpoint's `HandshakeTimeout`, 10 seconds by itself, is the time for TLS's handshake, and for QUIC's.
+
+`Timeout.InfiniteTimeSpan` is no limit, and neither is a rate that is `null`. (Kestrel's own documentation says so too. But in .NET 10 and 11 an infinite `KeepAliveTimeout` or `RequestHeadersTimeout` has Kestrel close each connection within a second:
+[a known fault](https://github.com/dotnet/aspnetcore/issues/69692).)
+
+With a debugger attached nobody is cut for being slow, as on Kestrel. Only a handshake has its time all the same. The debugger has to be there when the server starts: one that is attached later finds the limits in force, where Kestrel looks for one each time.
+
+The tests have clients that each owe one thing - a handshake, the first request or the next, the rest of a head or of a content, to read an answer, to open its window - come to both servers, in the clear, over TLS and over HTTP/3. With a limit for that one thing alone each has to be cut, not before its time, and told the same; with limits for
+all the others it has to be waited for.
+
+What differs:
+
+- **The times are exact to a fifth of a second.** Kestrel looks at its connections once a second and adds a second to each limit, so a client has up to two seconds more there. On both nobody is cut too early.
+- **While the server is held up, no time passes for its clients,** whatever they owe. Kestrel does so for the two rates alone: after a long standstill it closes idle connections and those with half a head, though the rest may lie unread in their sockets.
+- **Over HTTP/2 and HTTP/3 a request loses itself and not its neighbours.** Where a client does not read one answer, Kestrel ends the connection, with all its requests. Here that one is reset; where it is the whole connection's window that is shut, those that wait for it are.
+- **A client whose content is too slow over HTTP/2 or HTTP/3 is told 408,** and over HTTP/3 one whose head gets no further too. Kestrel resets that request without an answer; up to ASP.NET Core 10.0.15, and in 11.0.0, it ended the connection. And each request is judged by itself here, where Kestrel leaves a slow one alone as long as all together are fast enough.
+- **Who stops in the middle of a large answer is cut sooner.** By `MinResponseDataRate` a client has the time that the next 64 KiB take, which is four and a half minutes at 240 octets a second. Kestrel gives it the time for all that the application wrote at once: eleven and a half hours for 10 MB.
+- **`HandshakeTimeout` counts over HTTP/3 as well.** Kestrel's QUIC gives a handshake ten seconds there, whatever the application says.
+
+Footguns, on both:
+
+- **With a `KeepAlivePingDelay` below `KeepAliveTimeout`** no idle connection over HTTP/2 whose client is there ever closes, for its answers to the server's PINGs begin the time anew.
+- **With an infinite `KeepAliveTimeout`** nobody finds out that an idle client is gone. Its connection stays for good, and over HTTP/3 its place among those that a worker may hold.
 
 ## HTTPS
 
@@ -206,7 +245,7 @@ What differs:
 - **What an application sets in `Connection.ClientCertificate`** counts for that request, as `UseCertificateForwarding` means it. On Kestrel the connection's later requests find it as well, and behind a proxy those may be another client's.
 - **`DelayCertificate` is refused:** a client is asked in its handshake, or not at all.
 
-Not served yet, and refused by name: `HandshakeTimeout` (a handshake that nothing moves on ends after 60 seconds), `OnAuthenticate`, `TlsClientHelloBytesCallback`, settings that are an object of the application's own (`UseHttps(HttpsConnectionAdapterOptions)`; set them in a
+Not served yet, and refused by name: `OnAuthenticate`, `TlsClientHelloBytesCallback`, settings that are an object of the application's own (`UseHttps(HttpsConnectionAdapterOptions)`; set them in a
 callback, `UseHttps(https => ...)`), callbacks that answer each handshake (`TlsHandshakeCallbackOptions`, `ServerOptionsSelectionCallback`), and connection middleware on either side of HTTPS.
 
 ## HTTP/3
@@ -224,7 +263,7 @@ builder.WebHost.ConfigureKestrel(options => options.ListenAnyIP(443, listen =>
 builder.WebHost.UseHttpAsm();
 ```
 
-QUIC is [HttpAsm's own](../architecture/quic/index.md), as TLS is: there is no `libmsquic` to install. What holds for the other versions holds for this one: the certificates, names and callbacks, clients' certificates, the limits, the execution models. The tests ask both servers for it in 36 ways, and compare
+QUIC is [HttpAsm's own](../architecture/quic/index.md), as TLS is: there is no `libmsquic` to install. What holds for the other versions holds for this one: the certificates, names and callbacks, clients' certificates, the limits, [how long clients are waited for](#how-long-clients-are-waited-for), the execution models. The tests ask both servers for it in 36 ways, and compare
 who is served, by which certificate, and what the servers log.
 
 - **Let UDP through.** HTTP/3 has the endpoint's port over UDP. Open it in the firewall, and publish it from a container beside TCP's (`-p 443:443 -p 443:443/udp`). Where it is shut nobody hears of it: clients go on in HTTP/2.
@@ -250,7 +289,6 @@ What differs:
 - **What TLS agreed on is told as over TCP.** Kestrel has no `ITlsHandshakeFeature` and no `ITlsApplicationProtocolFeature` over HTTP/3.
 - **`IHttpRequestBodyDetectionFeature.CanHaveBody` is false** where a request ends with its headers. Kestrel says true for every one over HTTP/3.
 - **What is no text gets 400,** as over HTTP/2: a header's value that is no UTF-8, a zero in the path. Kestrel resets that request's stream. The connection goes on, on both.
-- **Nobody is cut for being slow yet** over HTTP/3. A client may be silent for 60 seconds; [what else bounds it](http3.md#footguns).
 
 ## Where the app's code runs
 

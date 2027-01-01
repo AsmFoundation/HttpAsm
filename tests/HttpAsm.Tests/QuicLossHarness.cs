@@ -397,6 +397,31 @@ internal static unsafe class QuicLoss
         return 0;
     }
 
+    /// <summary>A stream's .shut_since and .shut_for (conn.inc).</summary>
+    private const int ShutSinceAt = 0x120, ShutForAt = 0x128;
+
+    /// <summary>For how long octets of a stream have waited at the peer's limit for it, read white-box: what ha_quic_shut tells an HTTP/3 server's judge, and no program.</summary>
+    /// <param name="c">The connection's memory.</param>
+    /// <param name="stream">The stream.</param>
+    /// <param name="now">Now, the connection's clock (microseconds).</param>
+    /// <returns>The microseconds; 0 when no slot has the stream.</returns>
+    public static ulong ShutFor(byte* c, ulong stream, ulong now)
+    {
+        byte* streams = *(byte**)(c + StreamsAt);
+        uint slots = *(uint*)(c + SlotCountAt);
+        for (uint i = 0; streams is not null && i < slots; i++)
+        {
+            byte* s = streams + ((nint)i << 9);
+            if (*(ulong*)(s + StreamIdAt) == stream && *(uint*)(s + StreamStateAt) != 0)
+            {
+                ulong since = *(ulong*)(s + ShutSinceAt);
+                return *(ulong*)(s + ShutForAt) + (since == 0 ? 0 : now - since);
+            }
+        }
+
+        return 0;
+    }
+
     /// <summary>(M5's client, C4g) The octets of a stream the peer acknowledged behind the first ones it has not, read white-box.</summary>
     /// <param name="c">The connection's memory.</param>
     /// <param name="stream">The stream.</param>

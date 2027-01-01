@@ -33,9 +33,10 @@ at the limit it still waits at, and the peer's acknowledgment restarts both time
 limit, the frames stop. With no idle timeout at all (neither side announced one) nothing ends the connection,
 and nothing is said again.
 
-**Footgun:** a server needs one. In a handshake it goes by its own alone, and no other limit ends a handshake that
-its client left in the middle: with `max_idle_timeout` 0 such a client keeps its place among `quic_connections` for
-good.
+**Footgun:** whoever drives QUIC itself as a server needs one, or a clock of its own. In a handshake a connection goes by its own side's alone,
+and the core has no other limit that ends a handshake which its client left in the middle. HttpAsm's server has
+[that clock](../engine/timers.md#http3-each-request-by-itself), but not in 0.1.0-prerelease1: there such a client keeps its place among
+`quic_connections` for good where `max_idle_timeout` is 0.
 
 ## The last packet number
 

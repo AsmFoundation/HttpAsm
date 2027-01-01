@@ -10,7 +10,8 @@
  * sweeping failures through the server (faults.c) sees the client end.
  *
  * Use: qp_setup() once (it builds the configurations; 0 or -1), then qp_server_config() for the options and qp_get() or
- * qp_h3() for each request. Single-threaded on the client's side (the static buffers).
+ * qp_h3() for each request. (2027-01-01) Or qp_visit() for a connection that stays, several of them side by side, whose streams are the program's to write (struct qp_visitor).
+ * Single-threaded on the client's side (the static buffers).
  */
 #ifndef HTTPASM_QUIC_PEER_H
 #define HTTPASM_QUIC_PEER_H
@@ -621,6 +622,122 @@ out_free:
     free(memory);
     free(c);
     return result;
+}
+
+/* qp_visitor: (2027-01-01) a client's connection that stays, for the programs that hold several at once. What it says on its streams is the program's to write (httpasm_quic_stream_write, which reads the octets until they are
+ * acknowledged); what came of it is counted here, as qp_turn takes it. */
+struct qp_visitor {
+    int fd;
+    struct sockaddr_in server;
+    httpasm_quic_connection *quic;
+    uint8_t *memory;            /* the connection's */
+    httpasm_quic_path path;
+    int open;                   /* its handshake is over */
+    int answered;               /* streams whose end came */
+    int resets;                 /* streams that the server reset, */
+    uint64_t reset;             /* the last of them with this code */
+    int over;                   /* its connection ended, */
+    uint64_t closed;            /* with this code */
+};
+
+/* qp_turn: what a visitor has to send is sent, and what comes is taken, consumed and acknowledged.
+ *   v   the client
+ *   ms  how long it waits for something to come, at the most; its own timers may end that. */
+__attribute__((unused))     /* (this and the next three: most programs make one request on a connection) */
+static void qp_turn(struct qp_visitor *v, long ms)
+{
+    static uint8_t in[65536];
+    httpasm_quic_event events[64];
+    qp_send(v->fd, v->quic, (const struct sockaddr *)&v->server, sizeof v->server);
+    uint64_t now = qp_now(), deadline = httpasm_quic_deadline(v->quic), most = now + (uint64_t)ms * 1000;
+    struct pollfd p = { .fd = v->fd, .events = POLLIN };
+    poll(&p, 1, deadline <= now ? 0 : (int)(((deadline < most ? deadline : most) - now + 999) / 1000));
+    for (;;) {
+        ssize_t n = recv(v->fd, in, sizeof in, MSG_DONTWAIT);
+        if (n <= 0 && qp_now() < httpasm_quic_deadline(v->quic))
+            break;
+        int64_t count = n > 0 ? httpasm_quic_receive(v->quic, in, (size_t)n, &v->path, 0, qp_now(), events, sizeof events / sizeof events[0])
+                              : httpasm_quic_expire(v->quic, qp_now(), events, sizeof events / sizeof events[0]);
+        v->over |= count < 0;
+        for (int64_t i = 0; i < count; i++) {
+            const httpasm_quic_event *e = &events[i];
+            if (e->kind == HTTPASM_QUIC_EVENT_CONNECTED) {
+                v->open = 1;
+            } else if (e->kind == HTTPASM_QUIC_EVENT_CLOSED) {
+                v->over = 1;
+                v->closed = e->a;
+            } else if (e->kind == HTTPASM_QUIC_EVENT_STREAM) {
+                if (e->length > 0)
+                    (void)httpasm_quic_stream_consumed(v->quic, e->a, e->length);
+                v->answered += (e->flags & HTTPASM_QUIC_EF_FIN) != 0;
+            } else if (e->kind == HTTPASM_QUIC_EVENT_STREAM_RESET) {
+                v->resets++;
+                v->reset = e->b;
+            }
+        }
+        if (n <= 0)
+            break;
+    }
+    qp_send(v->fd, v->quic, (const struct sockaddr *)&v->server, sizeof v->server);
+}
+
+/* qp_until: turns until something is so of a visitor, or its connection is over, or the time is.
+ *   v   the client
+ *   so  one of its counts
+ *   ms  how long at the most.
+ * Returns the count: 0 where it did not come to it. */
+__attribute__((unused))
+static int qp_until(struct qp_visitor *v, const int *so, long ms)
+{
+    for (uint64_t end = qp_now() + (uint64_t)ms * 1000; !*so && !v->over && qp_now() < end;)
+        qp_turn(v, 100);
+    return *so;
+}
+
+/* qp_leave: a visitor goes, without a word to its server, and what it held is free again. (Of one that qp_visit refused as well.)
+ *   v  the client. */
+__attribute__((unused))
+static void qp_leave(struct qp_visitor *v)
+{
+    if (v->fd >= 0)
+        close(v->fd);
+    if (v->quic != NULL)
+        httpasm_quic_wipe(v->quic);
+    free(v->quic);
+    free(v->memory);
+    memset(v, 0, sizeof *v);
+    v->fd = -1;
+}
+
+/* qp_visit: a visitor's connection to 127.0.0.1, whose handshake is over when this returns.
+ *   v     where it goes; qp_leave lets go of it again
+ *   as    what it speaks: qp_client (hq-interop), qp_client_h3, or one made from them; read for as long as the connection is there
+ *   port  the server's
+ *   ms    how long the handshake may take.
+ * Returns 0, or -1: nothing is held then. */
+__attribute__((unused))
+static int qp_visit(struct qp_visitor *v, const httpasm_quic_config *as, uint16_t port, long ms)
+{
+    struct sockaddr_in local;
+    socklen_t length = sizeof local;
+    memset(v, 0, sizeof *v);
+    v->server = (struct sockaddr_in){ .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    v->fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    v->quic = aligned_alloc(16, sizeof *v->quic);
+    v->memory = malloc(as->memory);
+    if (v->quic != NULL)
+        memset(v->quic, 0, sizeof *v->quic);    /* (so that it may be wiped, whatever fails from here on) */
+    if (v->fd >= 0 && v->quic != NULL && v->memory != NULL && connect(v->fd, (struct sockaddr *)&v->server, sizeof v->server) == 0 && getsockname(v->fd, (struct sockaddr *)&local, &length) == 0) {
+        v->path.local.family = v->path.remote.family = AF_INET;
+        v->path.local.port = ntohs(local.sin_port);
+        v->path.remote.port = port;
+        memcpy(v->path.local.address, &v->server.sin_addr, sizeof v->server.sin_addr);
+        memcpy(v->path.remote.address, &v->server.sin_addr, sizeof v->server.sin_addr);
+        if (httpasm_quic_connect(v->quic, as, v->memory, as->memory, &v->path, NULL, qp_now()) == 0 && qp_until(v, &v->open, ms))
+            return 0;
+    }
+    qp_leave(v);
+    return -1;
 }
 
 #endif

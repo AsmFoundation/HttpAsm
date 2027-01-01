@@ -97,7 +97,7 @@ hq_find:
     ret
 
 ; -----------------------------------------------------------------------------
-; hq_unlink: a stream leaves the connection's list (its memory stays).
+; hq_unlink: a stream leaves the connection's list (its memory stays). Behind the last one the next request is waited for.
 ;   In: r13 = the connection, rdi = the stream. A leaf: clobbers rax, rcx, rdx.
 ; -----------------------------------------------------------------------------
 align 16
@@ -117,6 +117,10 @@ hq_unlink:
     mov     [rax + hqstream.prev], rcx
 .counted:
     dec     dword [rdx + hqconn.count]
+    mov     rax, [r13 + qconn.worker]
+    mov     rax, [rax + worker.quic]
+    mov     rax, [rax + quicw.clients]
+    mov     [rdx + hqconn.idle_since], rax
     mov     qword [rdi + hqstream.next], 0
     mov     qword [rdi + hqstream.prev], 0
     ret
@@ -759,6 +763,30 @@ ha_hq_busy:
     ret
 .idle:
     xor     eax, eax
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_hq_expire: what the judge of a connection's time (qd_judge) asks of hq-interop: only an idle client is late here. This protocol is there for the QUIC interop runner's tests, where the
+; client and the server are both the tester's own, so a request that stays half-told, and an answer that nobody takes, last as long as their connection.
+;   In: rbx = the worker, r13 = the connection (its app open). Out: rax = the ms until it has to be looked at again, edx = 1 where it has to close. Clobbers rcx.
+; -----------------------------------------------------------------------------
+global ha_hq_expire:function hidden (ha_hq_expire.end - ha_hq_expire)
+align 16
+ha_hq_expire:
+    mov     rcx, [r13 + qconn.app]
+    cmp     dword [rcx + hqconn.count], 0
+    jne     .busy
+    mov     rax, [rcx + hqconn.idle_since]
+    call    ha_qd_idles
+    xor     edx, edx
+    cmp     rax, 1
+    adc     edx, 0                          ; 1 where nothing is left
+    ret
+.busy:
+    mov     rax, [rbx + worker.server]
+    mov     eax, [rax + server.clock_ms + CK_IDLE * 4]  ; (whenever the last of them leaves, its client has so long from there)
+    xor     edx, edx
     ret
 .end:
 

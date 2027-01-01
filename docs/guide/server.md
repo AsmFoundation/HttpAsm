@@ -28,8 +28,9 @@ httpasm_server_destroy(server);
 | `address4`, `address6`, `scope_id`, `flags` | both families, unspecified addresses | which families listen and on what (below) |
 | `workers` | one per CPU the process may run on | the worker threads |
 | `max_body` | 1 MiB | a request body past it is answered 413 |
-| `idle_timeout_ms` | 60,000 | an HTTP/1.1 or HTTP/2 connection idle, or a head not complete, this long is closed (HTTP/3: `params.max_idle_timeout`, see [HTTP/3](http3.md)) |
-| `min_data_rate` | 240 octets a second | an HTTP/1.1 or HTTP/2 transfer slower than this is closed at its window's end |
+| `idle_timeout_ms` | 60,000 | how long a client is waited for, whatever for, where `times` says nothing else (in 0.1.0-prerelease1 over HTTP/1.1 and HTTP/2 alone: [HTTP/3](http3.md#footguns)) |
+| `min_data_rate` | 240 octets a second | a transfer that moved less in such a time is given up, where `times` has no rate for it (likewise) |
+| `times` | `idle_timeout_ms` and `min_data_rate` for everything | a time for each thing that a client is waited for ([below](#how-long-a-client-is-waited-for); not in 0.1.0-prerelease1) |
 | `limits` | 65,536-octet heads, 8,192-octet targets, 128 fields | HTTP's head limits (431, 414), of which [a request's parts](#limits-for-the-parts-of-a-head) may have their own; and by `limits.flags` whether a target may hold what no URI may ([below](#targets-that-are-no-uris)) |
 | `h2` | 100 requests at once, windows of 256 KiB and 16 MiB, frames of 16 KiB, tables of 4 KiB | what one HTTP/2 connection may take ([below](#http2s-limits); not in 0.1.0-prerelease1) |
 | `refusal_status`, `refusal_retry_after` | 503, none | a full ring's answer over HTTP/1.1 |
@@ -124,7 +125,7 @@ request; and over HTTP/1.1, where the handler itself answers, below 8 KiB, or be
   It may answer other requests.
 - **The request's own memory is not yours to lend.** Its body and its fields are gone once it is answered, so echo them with
   `httpasm_exchange_respond`.
-- **A slow client keeps the body for as long as it reads.** `min_data_rate` and `idle_timeout_ms` bound that, as they do for every answer.
+- **A slow client keeps the body for as long as it reads.** `times.answer_rate` bounds that, or `min_data_rate` and `idle_timeout_ms`, as they do for every answer.
 
 ## Targets that are no URIs
 
@@ -182,6 +183,8 @@ options.h2.stream_window = 1 << 20;         /* how far ahead it may send one req
 options.h2.connection_window = 16 << 20;    /* and all of them together */
 options.h2.max_frame = 65536;               /* the largest frame */
 options.h2.table = 16384;                   /* what HPACK keeps of earlier heads */
+options.h2.ping_delay_ms = 30000;           /* a client that was silent for so long is asked whether it is there */
+options.h2.ping_timeout_ms = 10000;         /* and given up where it says nothing for so much longer */
 ```
 
 - `max_streams` (default 100) may be any number up to 2^31 - 1. One request more gets `REFUSED_STREAM`, and its client may send it again. Each that is open holds 2 KiB at the least, and its content.
@@ -190,11 +193,53 @@ options.h2.table = 16384;                   /* what HPACK keeps of earlier heads
 - `max_frame` (16,384, and no less) is also what a connection's input grows to, for a frame is read whole.
 - `table` (4,096) is for both directions, and the server uses 4,096 of it at the most for its own. `HTTPASM_H2_NO_TABLE` has none. With `HTTPASM_H2_PLAIN_FIELDS` in `h2.flags` the answers alone keep out of it: for those whose length must
   tell nobody what is in them.
+- `ping_delay_ms` (none) and `ping_timeout_ms` (20,000) find a client that is gone without a word, because its machine lost power or its network changed, while its request is under way. Nobody waits for it then, for it is your program's turn. It gets a PING, and any frame
+  of its own is an answer.
 
 A number that the protocol does not allow fails `httpasm_server_create` with `-EINVAL`.
 
 **Footgun:** with many thousands of streams, a client that changes its own window has the server look at each of them. So that counts against its budget of
 [glitches](../architecture/http/limits.md#http2), which ends the connection of one that does it again and again.
+
+## How long a client is waited for
+
+A client that does nothing, or next to nothing, holds its connection and all that the server keeps for it. So the server waits for each thing for a time. By itself that is a minute for everything (`idle_timeout_ms`), and for a transfer another one as long as it moves `min_data_rate` octets a second. Each
+thing can have its own (not in 0.1.0-prerelease1):
+
+```c
+options.times.handshake_ms = 10000;         /* TLS's handshake, all of it */
+options.times.keep_alive_ms = 130000;       /* the next request */
+options.times.head_ms = 30000;              /* the rest of a head, from its first octet on */
+options.times.body_rate = 240;              /* octets a second that a content has to bring, on the mean since it began, */
+options.times.body_grace_ms = 5000;         /* and for so long nobody asks */
+options.times.answer_rate = 240;            /* octets a second at which a client has to take an answer that waits for it, */
+options.times.answer_grace_ms = 5000;       /* and the least time that it has for the next piece of one */
+```
+
+These are the numbers of ASP.NET Core's Kestrel, and the ASP.NET Core server sets them. What a client meets whose time is over:
+
+| It owes | HTTP/1.1 | HTTP/2 | HTTP/3 |
+|---|---|---|---|
+| the handshake | the connection closes | the same | the same |
+| the next request | the connection closes | a GOAWAY, and the connection closes. While a request is open nobody waits for another | the same, but that it closes once the client has the GOAWAY, or two seconds later |
+| the rest of a head | 408, and the connection closes | a GOAWAY (`INTERNAL_ERROR`), and the connection closes, for nothing else may come before the head's end | 408, and the connection goes on |
+| a content | 408, and the connection closes | 408, and the connection goes on | the same |
+| to read its answer | the connection is reset | the same where its socket is full. Where the window of that one request is shut, the request is reset (`CANCEL`), and where the whole connection's is, all that wait for it | that request is reset (`H3_REQUEST_CANCELLED`) |
+
+- **While the request is with your program no clock runs,** however long it takes. `h2.ping_delay_ms` ([above](#http2s-limits)) finds out meanwhile whether the client is there.
+- **Nobody is cut too early,** and hardly too late: by 192 milliseconds at the most.
+- **While a handler of yours holds its worker up no time passes** for the worker's other clients. What they send meanwhile lies unread, and nobody is late for that. So it is too when the whole process stands still, in a debugger say.
+- **How an answer's rate counts:** what the client took has the time that so much takes at the rate, and the next 64 KiB have as long as they take, or the grace. So at 240 octets a second a client that stops in the middle of an answer is cut after four and a half minutes, however large the answer is, and one
+  that took it faster before has that time on top. Over HTTP/3 what a client takes of any answer counts for each that it was given before ([each request by itself](../architecture/engine/timers.md#http3-each-request-by-itself)).
+- **`HTTPASM_NO_LIMIT`** waits for as long as it takes. Footgun: a client that does nothing holds its connection for good then.
+
+Footguns:
+
+- **A rate and its grace come together.** One without the other fails `httpasm_server_create` with `-EINVAL`.
+- **A PING is no request.** A client that sends one now and then loses its idle connection all the same. gRPC's clients expect otherwise: `HTTPASM_H2_PING_IS_ACTIVITY` in `h2.flags` has it count, as on Kestrel. A `ping_delay_ms` below `keep_alive_ms` then keeps each idle connection whose client is there, for good: its answers
+  to the server's own PINGs count as well.
+- **A high rate with a short grace cuts clients that read slowly, however steadily.** They are seen to read only when their kernel says that there is room again, which may take nearly all of their receive buffer: 127,000 octets on Linux at first ([what moved](../architecture/engine/timers.md#what-moved)).
+- **QUIC has an idle timeout of its own besides,** which is none unless you name one (`quic->params.max_idle_timeout`). It ends a connection over which nothing goes for so long, and with it a request that your program is still working on. To find out who is gone you need it no more.
 
 ## Rings
 

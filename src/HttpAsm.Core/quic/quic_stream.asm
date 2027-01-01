@@ -1793,6 +1793,46 @@ ha_quic_stop_in:
 .end:
 
 ; -----------------------------------------------------------------------------
+; ha_quic_shut - for how long octets of a stream of ours have waited at its own limit, all of it together: the peer got what that limit let
+; through, and its reader did not ask for more. Nothing of this is time that the connection's credit, the path or another stream took.
+;   (For our server's judge, ha_h3_expire, who asks about each answer that is not taken whole.)
+;   In: rdi the connection, rsi the stream's ID, rdx now (us, not before the last call's). Out: rax = us; 0 for a stream that ended. Clobbers
+;   rcx, rdx, r8, r9.
+; -----------------------------------------------------------------------------
+global ha_quic_shut:function hidden (ha_quic_shut.end - ha_quic_shut)
+align 16
+ha_quic_shut:
+    push    rbx
+    push    rdx
+    mov     rbx, rdi
+    call    ha_quic_stream_find
+    pop     rdx
+    pop     rbx
+    test    rax, rax
+    jz      .out
+    mov     rcx, [rax + ha_quic_stream.shut_since]
+    mov     rax, [rax + ha_quic_stream.shut_for]
+    test    rcx, rcx
+    jz      .out
+    add     rax, rdx
+    sub     rax, rcx
+.out:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_clock - what time it is, for whoever is about to write to a stream behind a pause. Writing says no time, and octets that find their stream's window shut wait there from
+; the time that the connection knows (HQ_SHUT): without this from its last packet on, which came before the program began to think, and its client would have to answer for that.
+;   In: rdi the connection, rsi now (us, not before the last call's). Clobbers nothing.
+; -----------------------------------------------------------------------------
+global ha_quic_clock:function hidden (ha_quic_clock.end - ha_quic_clock)
+align 16
+ha_quic_clock:
+    mov     [rdi + ha_quic_conn.now], rsi
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_quic_max_stream_data_in - MAX_STREAM_DATA (19.10): the stream's send limit raised; one that
 ; does not raise it ignored (4.1-9). A stream that waited on it goes back to its send list.
 ; ha_quic_max_data_in - MAX_DATA (19.9), for the connection alike.
@@ -1822,6 +1862,7 @@ ha_quic_max_stream_data_in:
     cmp     rax, [r12 + ha_quic_stream.send_limit]
     jbe     .done
     mov     [r12 + ha_quic_stream.send_limit], rax
+    HQ_OPENED
     call    ha_quic_sendable
 .done:
     xor     eax, eax

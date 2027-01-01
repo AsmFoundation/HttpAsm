@@ -121,6 +121,7 @@ internal sealed class NativeServer
         }
         settings.Limits = HeadLimits(options.Limits);
         settings.Http2 = LimitsOfHttp2(options);
+        settings.Times = TimesOf(options.Limits, Debugger.IsAttached);
         settings.Port = (ushort)port;
         // One version of HTTP alone: TLS says so by its own protocols, and without it the library tells the other's clients. (HTTP/3 needs TLS, so in the clear it is as if nobody had named it: Kestrel goes on so as well.)
         if (tls is not null)
@@ -198,6 +199,7 @@ internal sealed class NativeServer
     internal static HttpAsmH2Limits LimitsOfHttp2(KestrelServerOptions options)
     {
         Http2Limits limits = options.Limits.Http2;
+        uint delay = Milliseconds(limits.KeepAlivePingDelay);
         return new HttpAsmH2Limits
         {
             MaxStreams = (uint)limits.MaxStreamsPerConnection,
@@ -206,9 +208,48 @@ internal sealed class NativeServer
             MaxFrame = (uint)limits.MaxFrameSize,
             // (None is a word of its own there: a zero takes the library's default.)
             Table = limits.HeaderTableSize == 0 ? Native.H2NoTable : (uint)limits.HeaderTableSize,
-            Flags = options.AllowResponseHeaderCompression ? 0 : Native.H2PlainFields,
+            // A client's PING keeps an idle connection, as on Kestrel: gRPC's clients send them for that alone.
+            Flags = Native.H2PingIsActivity | (options.AllowResponseHeaderCompression ? 0 : Native.H2PlainFields),
+            // (By Kestrel's default no PING is ever sent, and then nobody waits for a sign of life: the library refuses a time for that alone.)
+            PingDelayMs = delay == Native.NoLimit ? 0 : delay,
+            PingTimeoutMs = delay == Native.NoLimit ? 0 : Milliseconds(limits.KeepAlivePingTimeout),
         };
     }
+
+    /// <summary>
+    /// How long clients are waited for, as Kestrel's limits say it, but for the handshake, whose time is the endpoint's (<see cref="TlsEndpoint.Install"/>). All of them are said, the defaults as well, for Kestrel's are not the library's: the library by itself has one window
+    /// of a minute for everything.
+    /// </summary>
+    /// <param name="limits">The app's limits.</param>
+    /// <param name="isDebugged">Whether a debugger is attached to this process as the server starts. Then nobody is cut for being slow, as on Kestrel: whoever stands at a breakpoint may be holding the client as well. Footgun: Kestrel asks at each look and the library is told once, so a
+    /// debugger that comes later finds the app's limits in force.</param>
+    /// <returns>The library's. A rate of less than one octet a second comes out as one: the server is not started with such, and <see cref="KestrelSettings"/> says so.</returns>
+    internal static HttpAsmServerTimes TimesOf(KestrelServerLimits limits, bool isDebugged = false)
+    {
+        if (isDebugged)
+            return new HttpAsmServerTimes { KeepAliveMs = Native.NoLimit, HeadMs = Native.NoLimit, BodyRate = Native.NoLimit, AnswerRate = Native.NoLimit };    // (the four that Kestrel names; a handshake has its time all the same)
+        (uint bodyRate, uint bodyGrace) = RateOf(limits.MinRequestBodyDataRate);
+        (uint answerRate, uint answerGrace) = RateOf(limits.MinResponseDataRate);
+        return new HttpAsmServerTimes
+        {
+            KeepAliveMs = Milliseconds(limits.KeepAliveTimeout),
+            HeadMs = Milliseconds(limits.RequestHeadersTimeout),
+            BodyRate = bodyRate,
+            BodyGraceMs = bodyGrace,
+            AnswerRate = answerRate,
+            AnswerGraceMs = answerGrace,
+        };
+
+        // The library counts whole octets: a fraction is left to the client. What is more than it can say no client keeps.
+        static (uint Rate, uint Grace) RateOf(MinDataRate? rate) =>
+            rate is null ? (Native.NoLimit, 0) : ((uint)Math.Clamp(Math.Floor(rate.BytesPerSecond), 1, Native.NoLimit - 1), Milliseconds(rate.GracePeriod));
+    }
+
+    /// <summary>A time of Kestrel's as the library takes it: in milliseconds, one at the least, for 0 is the library's word for its own default.</summary>
+    /// <param name="time">The time, more than none; <see cref="Timeout.InfiniteTimeSpan"/>, or <see cref="TimeSpan.MaxValue"/>, which Kestrel makes of that: no limit.</param>
+    /// <returns>The milliseconds; <see cref="Native.NoLimit"/> for no limit, and for seven weeks and more, which the library cannot count.</returns>
+    internal static uint Milliseconds(TimeSpan time) =>
+        time == Timeout.InfiniteTimeSpan || time.TotalMilliseconds > Native.NoLimit - 1 ? Native.NoLimit : (uint)Math.Max(1, Math.Ceiling(time.TotalMilliseconds));
 
     /// <summary>Asks the kernel for a port in the ordinary way, and gives it back: it says no where anybody listens there.</summary>
     /// <param name="address">The address; null: none.</param>

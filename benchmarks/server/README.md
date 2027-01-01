@@ -47,6 +47,8 @@ What it costs not to ask, from 170 measurements of `aspnetcore.sh` over the host
   has to know how alike two processors are.) Its measure is the hardware counters of the server's own threads. What else runs on the
   machine makes a turn dearer and never cheaper, so a side's figure is the mean of its cheapest quarter of turns; the median of
   the rounds' own ratios stands beside it. Put one library on both sides first: what those differ by is the machine's.
+  With more `--connections` at once than a listener's backlog has room for, 4,096, let a turn last 1.5 seconds (`--turn 1.5`). Whoever found the queue full is connected a second later,
+  and an h2load (1.64) whose clients are connected only once its time is over has them ask on for ever: two fresh servers in ten met that in a turn of one second, whatever the library.
 - **`h3client.c`** is the clients over HTTP/3, on the library's own QUIC client: some that ask once and wait, and visitors that connect, ask
   once and leave.
 - **`ringserve.c`** is a server whose answers all come from another thread: ring delivery, and one thread for each worker that takes the

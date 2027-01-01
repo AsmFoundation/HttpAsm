@@ -72,10 +72,12 @@ public sealed class Http2LimitsTests
     [InlineData("table", 0xFFFFFFFEu, false)]
     [InlineData("table", H2Limits.NoTable, true)]
     [InlineData("flags", H2Limits.PlainFields, true)]
-    [InlineData("flags", 2u, false)]
+    [InlineData("flags", H2Limits.PingIsActivity, true)]
+    [InlineData("flags", 4u, false)]
     [InlineData("flags", 0x80000001u, false)]
-    [InlineData("reserved", 1u, false)]
-    [InlineData("the other reserved", 1u, false)]
+    [InlineData("ping delay", 1u, true)]
+    [InlineData("ping delay", 0xFFFFFFFFu, true)]
+    [InlineData("ping timeout alone", 1u, false)]
     public unsafe void AServerIsMadeOfWhatHttp2CanSay(string what, uint value, bool fits)
     {
         Platform.RequireLinuxX64();
@@ -88,8 +90,8 @@ public sealed class Http2LimitsTests
             case "frame": limits.MaxFrame = value; break;
             case "table": limits.Table = value; break;
             case "flags": limits.Flags = value; break;
-            case "reserved": limits.Reserved0 = value; break;
-            default: limits.Reserved1 = value; break;
+            case "ping delay": limits.PingDelayMs = value; break;
+            default: limits.PingTimeoutMs = value; break;
         }
 
         var options = new ServerOptions { RingSlots = 16, Address4 = 0x0100007F, Workers = 1, Http2 = limits };

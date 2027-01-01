@@ -21,10 +21,12 @@ public sealed class ServerTests
     public void OptionsMatchTheLibrary()
     {
         Platform.RequireLinuxX64();
-        Assert.Equal(216, Unsafe.SizeOf<ServerOptions>());         // (6a: address6; 6b: quic and its limits; 11b: xdp_ifindex; phase G: tls_select; 2026-12-31: tls_judge and connection_end, each with its context; 2027-01-01: the limits on a part of a head, and HTTP/2's own)
+        Assert.Equal(248, Unsafe.SizeOf<ServerOptions>());         // (6a: address6; 6b: quic and its limits; 11b: xdp_ifindex; phase G: tls_select; 2026-12-31: tls_judge and connection_end, each with its context; 2027-01-01: the limits on a part of a head, HTTP/2's own, and the clients' times)
         Assert.Equal((uint)Unsafe.SizeOf<ServerOptions>(), Native.StructSize(7));
         Assert.Equal(32, Unsafe.SizeOf<H2Limits>());
         Assert.Equal((uint)Unsafe.SizeOf<H2Limits>(), Native.StructSize(122));
+        Assert.Equal(32, Unsafe.SizeOf<ServerTimes>());
+        Assert.Equal((uint)Unsafe.SizeOf<ServerTimes>(), Native.StructSize(123));
     }
 
     /// <summary>A server without a handler is refused at creation, with -EINVAL.</summary>
@@ -865,10 +867,11 @@ public sealed class ServerTests
     }
 
     /// <summary>
-    /// Connections idle past the timeout are closed, and so are heads that never complete (a
-    /// slow-loris client cannot hold a connection by trickling octets), without an answer (an
-    /// error response to the incomplete request is the server's option; it closes silently). A
-    /// connection that keeps sending requests gets a full timeout after each.
+    /// Connections idle past the timeout are closed without a word, and so are, behind a 408, heads
+    /// that never complete (a slow-loris client cannot hold a connection by trickling octets; an
+    /// error response to the incomplete request is the server's option, and tells a client whose
+    /// head was lost on the way what became of it). A connection that keeps sending requests gets a
+    /// full timeout after each.
     /// </summary>
     [Fact]
     [Requirement("RFC9112-9.5-2#1", "RFC9112-9.5-2#2", "RFC9112-9.5-3", "RFC9112-8-1")]
@@ -890,6 +893,8 @@ public sealed class ServerTests
         }
 
         Assert.True(idle.ServerClosed());
+        RawResponse late = slow.ReadResponse();
+        Assert.Equal((408, "close"), (late.Status, late.Field("connection")));
         Assert.True(slow.ServerClosed());
         Assert.InRange(clock.ElapsedMilliseconds, 950, 10_000);
         Assert.True(busy.QuietFor(50));     // 2.5 s in, past the timeout, and still open
@@ -1238,8 +1243,8 @@ public sealed class ServerTests
 
     /// <summary>
     /// min_data_rate is the server's to choose. The upload the default rate keeps
-    /// (<see cref="TakesBodiesLongerThanTheIdleTimeout"/>: about 0.6 MB/s) is cut after its
-    /// first window when the server asks for 10 MB/s.
+    /// (<see cref="TakesBodiesLongerThanTheIdleTimeout"/>: about 0.6 MB/s) is answered 408 after its
+    /// first window when the server asks for 10 MB/s, and its connection ends.
     /// </summary>
     [Fact]
     [Requirement("RFC9112-9.5-3")]
@@ -1252,23 +1257,23 @@ public sealed class ServerTests
         var clock = Stopwatch.StartNew();
 
         c.Send("POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 2097152\r\n\r\n");
-        bool cut = false;
-        for (int i = 0; i < 64 && !cut; i++)
+        for (int i = 0; i < 63 && c.QuietFor(25); i++)              // (one piece is missing: it is never whole)
         {
-            Pause.AtLeast(25);
-            cut = !TrySend(c, Encoding.Latin1.GetString(piece));
+            c.Send(piece);
         }
 
-        Assert.True(cut || c.ServerClosed(1000), $"the upload was kept for {clock.ElapsedMilliseconds} ms");
-        Assert.InRange(clock.ElapsedMilliseconds, 250, 2000);
+        RawResponse late = c.ReadResponse();
+        Assert.Equal((408, "close"), (late.Status, late.Field("connection")));
+        Assert.InRange(clock.ElapsedMilliseconds, 300, 2000);
+        Assert.True(c.ServerClosed());
     }
 
     /// <summary>
     /// Slow requests are cut at the idle timeout. A head trickled an octet at a time
     /// (slowloris) makes no progress: a head must be whole within the timeout. A body sent below
     /// min_data_rate (RUDY: 200 octets a second against 240) is not progress enough to earn
-    /// another window. Each connection is closed within a few timeouts while its client is
-    /// still sending.
+    /// another window. Each is answered 408 (RFC 9110 15.5.9) within a few timeouts while its
+    /// client is still sending, and its connection ends.
     /// </summary>
     /// <param name="attack">"slowloris" or "rudy".</param>
     [Theory]
@@ -1281,22 +1286,19 @@ public sealed class ServerTests
         using var server = new TestServer(x => x.Respond(200, "ok"), idleMs: 300, maxBody: 1 << 20);
         using var c = new RawConnection(server.Port, timeoutMs: 5000);
         var clock = Stopwatch.StartNew();
-        bool closed = false;
-        if (attack == "rudy")
-        {
-            c.Send("POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 100000\r\n\r\n");
-        }
+        c.Send(attack == "rudy" ? "POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 100000\r\n\r\n" : "G");
 
         // Slowloris: "Gxxx..." never ends its request-line, an octet every 50 ms. RUDY: 10
-        // octets of body every 50 ms. Either way the client keeps going for 4 s unless cut.
-        for (int i = 0; i < 80 && !closed; i++)
+        // octets of body every 50 ms. Either way the client keeps going for 4 s unless told.
+        for (int i = 0; i < 80 && c.QuietFor(50); i++)
         {
-            closed = !TrySend(c, attack == "rudy" ? "0123456789" : i == 0 ? "G" : "x");
-            Pause.AtLeast(50);
+            c.Send(attack == "rudy" ? "0123456789" : "x");
         }
 
-        Assert.True(closed || c.ServerClosed(1000), $"{attack}: still open after {clock.ElapsedMilliseconds} ms");
-        Assert.InRange(clock.ElapsedMilliseconds, 250, 3000);
+        RawResponse late = c.ReadResponse();
+        Assert.Equal((408, "close"), (late.Status, late.Field("connection")));
+        Assert.InRange(clock.ElapsedMilliseconds, 300, 3000);
+        Assert.True(c.ServerClosed());
     }
 
     /// <summary>

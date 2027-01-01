@@ -47,7 +47,7 @@ three things:
 | `many-updates` | WINDOW_UPDATE on each of 10,000 open streams in turn, where the server allows so many | Served |
 | `many-walks` | `settings-walks` with 10,000 streams open | Cut |
 
-Beside the floods, the HTTP/2 suite holds the slower attacks to the idle window's rules: a connection that
+Beside the floods, the HTTP/2 suite holds the slower attacks to the server's [times](../architecture/engine/timers.md): a connection that
 only pings is closed, and a stream stuck behind real requests is answered 408.
 
 ## Request smuggling
@@ -80,5 +80,5 @@ carries a token, for none of them holds. The same flood on a server that is told
 ## Also held
 
 The HTTP/1.1 parser's differential fuzzer compares every input with llhttp and picohttpparser (see
-[Fuzzing](fuzzing.md)), and the server's slow-client rules for HTTP/1.1 and HTTP/2 (the idle window and the minimum
+[Fuzzing](fuzzing.md)), and the server's slow-client rules for HTTP/1.1 and HTTP/2 (a time for each thing that a client owes, and a minimum
 data rate) are described in [Limits, floods and timeouts](../architecture/http/limits.md).

@@ -34,6 +34,8 @@
  *  11. and still a connection that idles is closed in time, and a client that reads nothing is cut in time (3 and 4).
  *   None of the ends by time comes a window later: nobody is given time for what nobody said. A machine that stands still makes such an end late and never early, so each run is made up to four times, and once in time is enough. And the question has to
  *   have been asked in every run, or nothing was tried.
+ * And all of it once more where answers have a rate and a grace (httpasm_server_times, 2027-01-01) in the place of windows. There what the client's kernel acknowledged counts alone, for ours has room as well when it makes its send buffer larger; but
+ * where that is not said, what ours had room for is all that anybody knows, and has to keep a client that reads on.
  *
  * Each run is a child process of its own (a filter stays for its threads' lives), given 30 s, and all of them go at once: windows are waited for, not worked for.
  *
@@ -82,6 +84,8 @@ enum {
     KEPT = 50,                  /* ms: how long a connection is kept behind a content whose answer came first */
     LUMP_PIECE = 16384,         /* what a client takes at a time for whom the server's kernel seldom makes room, */
     LUMP_US = 40000,            /* and how often: its own kernel says that there is room again every 127,000 octets, which is within a window */
+    FAST_RATE = 4000000,        /* octets a second that an answer has to be taken at, where it has a rate: half of what the client that reads on takes, and a megabyte of more send buffer is a quarter of a second */
+    SLOW_RATE = 200000,         /* and for those who take lumps: half of what they take. What is acknowledged is said there */
     TCP_INFO_NR = 11,           /* TCP_INFO (linux/tcp.h, which does not go with netinet/tcp.h) */
     UNACKED = 24,               /* where its answer has tcpi_unacked, */
     NOTSENT = 144,              /* and tcpi_notsent_bytes: the two that say whether anything is on its way */
@@ -239,6 +243,7 @@ static void say_nothing(void)
 /* ---- The server, and a worker for the client's requests: one and the same. */
 
 static httpasm_server *server;
+static uint32_t rate;                           /* octets a second that its answers have to be taken at, with a grace of a window; 0: by windows */
 static uint8_t *content;                        /* LONG octets: an answer's, and a request's */
 static httpasm_exchange *_Atomic unanswered[TRIES * 2]; /* what the server will never answer, */
 static _Atomic int unanswered_count;            /* so many of them (they are let go at the end, so that the server can stop) */
@@ -676,7 +681,8 @@ static void started(int uring)
         fail("no memory");
     memset(content, 'x', LONG);
     int error = 0;
-    httpasm_server_options options = { .handler = handler, .workers = 2, .idle_timeout_ms = WINDOW, .address4 = htonl(INADDR_LOOPBACK), .flags = uring ? HTTPASM_SERVER_URING : 0 };
+    httpasm_server_options options = { .handler = handler, .workers = 2, .idle_timeout_ms = WINDOW, .address4 = htonl(INADDR_LOOPBACK), .flags = uring ? HTTPASM_SERVER_URING : 0,
+                                       .times = { .answer_rate = rate, .answer_grace_ms = rate != 0 ? WINDOW : 0 } };
     server = httpasm_server_create(&options, &error);
     if (server == NULL || (error = httpasm_server_start(server)) != 0)
         fail("no server: %d", error);
@@ -757,14 +763,16 @@ static void body(int uring)
         httpasm_upstream_destroy(requests[i].to);
 }
 
-/* main: the six runs, beside one another. Returns 0 when all held. */
+/* main: the three kernels, by windows and by a rate, on both backends, beside one another. Returns 0 when all held. */
 int main(void)
 {
-    static const char *const names[] = { "a kernel that refuses the question, epoll", "a kernel that refuses the question, io_uring", "a kernel that answers as gVisor's, epoll", "a kernel that answers as gVisor's, io_uring",
-        "a client that has just taken all, epoll", "a client that has just taken all, io_uring" };
-    enum { RUNS = sizeof names / sizeof names[0] };
+    static const char *const kernels[] = { "a kernel that refuses the question", "a kernel that answers as gVisor's", "a client that has just taken all" };
+    enum { RUNS = 4 * sizeof kernels / sizeof kernels[0] };
+    static char names[RUNS][80];
     pid_t children[RUNS];
     int failed = 0;
+    for (int i = 0; i < RUNS; i++)
+        snprintf(names[i], sizeof names[i], "%s, by %s, %s", kernels[i / 4], i % 4 < 2 ? "windows" : "a rate", i % 2 == 0 ? "epoll" : "io_uring");
     printf("untold: windows over a kernel that does not say what moved\n");
     fflush(stdout);                             /* a child must not inherit unwritten output */
     for (int i = 0; i < RUNS; i++) {
@@ -772,7 +780,8 @@ int main(void)
         if (children[i] == 0) {
             alarm(RUN_SECONDS);
             running = names[i];
-            kernel = i / 2;
+            kernel = i / 4;
+            rate = i % 4 < 2 ? 0 : kernel == EMPTIED ? SLOW_RATE : FAST_RATE;
             (kernel == EMPTIED ? body_emptied : body)(i % 2);
             exit(0);
         }

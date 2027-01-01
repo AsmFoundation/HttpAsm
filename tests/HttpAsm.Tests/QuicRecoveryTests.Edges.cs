@@ -430,6 +430,42 @@ public sealed unsafe partial class QuicRecoveryTests
     }
 
     /// <summary>
+    /// A retirement that went twice may be acknowledged twice, for its first packet may have been late and not lost (quic_cid.asm's
+    /// ha_quic_ids_acked): the second acknowledgment finds the ID forgotten already, and takes no other retirement for
+    /// acknowledged. As above the client retires sequence 0, and the PTO's probe carries that again. Both packets are
+    /// acknowledged, the second while the retirements of 1 and 2 are in flight; and these go again once their own time is over.
+    /// (Met by chance beside busy processors on 2027-01-01: the coverage's listing had said that it cannot be.)
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-5.1.2-6#1")]
+    public void TakesASecondAcknowledgmentOfARetirementForNothing()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        (QuicLink link, QuicSide server, QuicSide client) = Connected(world);
+        using (server)
+        using (client)
+        using (link)
+        {
+            QuicEndpoint c = link.Client;
+            Forge(link, NewId(4, 1, 0x64));
+            ulong first = Assert.Single(Carrying(Opened(link, Drain(link)), 0x19));
+            link.Now = QuicLoss.Timer(c);
+            c.Expire(link.Now);
+            ulong again = Assert.Single(Carrying(Opened(link, Drain(link)), 0x19));
+            Forge(link, Ack(first));
+            Forge(link, NewId(5, 3, 0x65));
+            Assert.Equal([1UL, 2UL], Retired(Opened(link, Drain(link))));
+            Forge(link, Ack(again));
+            Assert.Empty(Retired(Opened(link, Drain(link))));
+            link.Now = QuicLoss.Timer(c);
+            c.Expire(link.Now);
+            Assert.Equal([1UL, 2UL], Retired(Opened(link, Drain(link))));
+            QuicLoss.AssertCounts(c);
+        }
+    }
+
+    /// <summary>
     /// Lost octets stay owed when the rest of the stream is acknowledged (quic_flow.asm's ha_quic_stream_acked: a stream
     /// settles - every octet sent taken for acknowledged - only with nothing in flight and nothing waiting in its recovery
     /// window): a stream's first 1,000 octets go, then 50 ms on its next 2,000 in two packets. The forged server

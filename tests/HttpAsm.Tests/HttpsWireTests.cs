@@ -1108,6 +1108,83 @@ public sealed class HttpsWireTests
     }
 
     /// <summary>
+    /// The beginning of a head that came in 0-RTT data starts no clock of its own while the handshake lasts, which has all of its time: a client that never finishes is closed when that is over, with no word of HTTP's. For one that does, the head's time
+    /// begins there, and behind that comes its 408.
+    /// </summary>
+    /// <param name="finishes">Whether its Finished comes, behind more than a head's time.</param>
+    /// <exception cref="Xunit.Sdk.XunitException">What came, or when, is not what it ought to be.</exception>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AHeadThatBeganEarlyHasItsTimeBehindTheHandshake(bool finishes)
+    {
+        Platform.RequireLinuxX64();
+        const int shakes = 2_000, head = 500;
+        (TlsTickets world, HttpsConfig config) = EarlyConfig(Http11);
+        using (world)
+        using (config)
+        {
+            using var server = new TestServer(Early, workers: 1, tls: config, edit: static (ref ServerOptions options) => options.Times =
+                new() { HandshakeMs = shakes, KeepAliveMs = ServerTimes.NoLimit, HeadMs = head });
+            byte[] session = FirstSession(server.Port, world, Http11);
+            long began = Environment.TickCount64;
+            using var wire = new HttpsWire(server.Port, Http11, world, session, early: true) { AutoFlush = false };
+            wire.Flush();
+            Assert.Equal(18, wire.Write("GET / HTTP/1.1\r\nHo"));
+            Assert.True(wire.Pump(static w => w.ConnectedFlags is not null));
+            Assert.True((wire.ConnectedFlags & TlsEngine.EventEarlyAccepted) != 0);
+            if (finishes)
+            {
+                Pause.AtLeast((int)(began + (2 * head) - Environment.TickCount64));
+                Assert.False(wire.Pump(static w => w.Ended || w.Plain.Count > 0, 1), "its head was judged in the handshake");
+                wire.AutoFlush = true;
+                began = Environment.TickCount64;
+            }
+
+            Assert.True(wire.Pump(static w => w.Ended, 20_000), "still open");
+            long took = Environment.TickCount64 - began;
+            Assert.True(took >= (finishes ? head : shakes), $"closed after {took} ms");
+            Assert.Null(wire.Alert);
+            Assert.Equal(finishes ? "408" : "", string.Concat(HttpsPlain.Responses(wire.Plain).Select(static answer => answer.Status.ToString(System.Globalization.CultureInfo.InvariantCulture))));
+        }
+    }
+
+    /// <summary>
+    /// A request that came in 0-RTT data, and was answered long before the handshake's end, changes nothing about the handshake's time: who has its answer and never finishes is closed when that is over, though a client that did finish might keep its connection for as long as it likes.
+    /// </summary>
+    /// <param name="over2">Whether it speaks HTTP/2.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WhoHasItsAnswerEarlyOwesTheHandshakeStill(bool over2)
+    {
+        Platform.RequireLinuxX64();
+        const int shakes = 1_500;
+        string[] protocols = over2 ? Http2 : Http11;
+        (TlsTickets world, HttpsConfig config) = EarlyConfig(protocols);
+        using (world)
+        using (config)
+        {
+            using var server = new TestServer(Early, workers: 1, tls: config, edit: static (ref ServerOptions options) => options.Times = new() { HandshakeMs = shakes, KeepAliveMs = ServerTimes.NoLimit });
+            byte[] session = FirstSession(server.Port, world, protocols);
+            long began = Environment.TickCount64;
+            using var wire = new HttpsWire(server.Port, protocols, world, session, early: true) { AutoFlush = false };
+            wire.Flush();
+            using var encoder = new HpackTable(4096);
+            byte[] asks = over2 ? HttpsPlain.Get(encoder, 1, "/?n=9") : System.Text.Encoding.ASCII.GetBytes(Get(9));
+            Assert.Equal(asks.Length, wire.Write(asks));
+            bool Answered(HttpsWire w) => over2
+                ? HttpsPlain.Frames(w.Plain).Any(static frame => frame.Stream == 1 && frame.Type == H2Connection.Data && (frame.Flags & H2Connection.EndStream) != 0)
+                : HttpsPlain.Responses(w.Plain).Count > 0;
+            Assert.True(wire.Pump(w => w.ConnectedFlags is not null && Answered(w)), "no answer came");
+            Assert.True((wire.ConnectedFlags & TlsEngine.EventEarlyAccepted) != 0);
+            Assert.True(wire.Pump(static w => w.Ended, 20_000), "still open");
+            long took = Environment.TickCount64 - began;
+            Assert.True(took >= shakes, $"closed after {took} ms");
+        }
+    }
+
+    /// <summary>
     /// A handshake kept busy with records that do not move it (M2 step 6d, from tlsfuzzer's
     /// change_cipher_spec scripts): after its ClientHello the client sends a change_cipher_spec
     /// record every 100 ms - each dropped, as RFC 9846 5 asks of one between the first ClientHello

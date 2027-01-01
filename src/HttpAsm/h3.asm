@@ -68,6 +68,10 @@
 ; the client's CANCEL_PUSH (an ID no PUSH_PROMISE named, or past MAX_PUSH_ID: H3_ID_ERROR), its STOP_SENDING on a push
 ; stream, and its GOAWAY (every push at or past its ID rejected) end the push stream likewise, its answer dropped.
 ;
+; How long a client is waited for (2027-01-01; clock.asm has the rules, quic_driver.asm's qd_judge looks at the connections; the time is the clients', quicw.clients). Each stream has a time of its own, as over HTTP/2, and one thing
+; at a time that its client owes: the rest of the head, the content, and that it takes the answer (h3stream.since). Nothing is done for a request that comes whole, and for an answer a few
+; stores. ha_h3_expire, which comes by while a connection has a request, and once its client has asked for nothing for too long, has the rules.
+;
 ; Lifetimes. A request stream lives until both sides are over - its request read (FIN, reset, or its reading stopped)
 ; and our side done (the answer's FIN acknowledged, or our side reset) - and while an answer is owed by another thread
 ; (deferred: detached, H3Q_CANCELLED, when the stream ends first; freed when the answer comes). (8b) A push stream lives
@@ -630,6 +634,7 @@ ha_h3_event:
     cmp     rax, [r12 + h3conn.goaway_end]
     jb      .out
     or      dword [r12 + h3conn.flags], H3C_GOAWAY_ACKED
+    mov     qword [r13 + qconn.look], 0     ; an idle client knows that it has to go: its connection need not wait for more (ha_h3_expire; a stop comes by in every turn)
     jmp     .out
 .critical:
     mov     edi, HTTPASM_H3_CLOSED_CRITICAL_STREAM
@@ -654,6 +659,12 @@ ha_h3_event:
     call    h3_request_stopped
     jmp     .out
 .acked:
+    ; What its client took, which every answer under way on the connection is judged by (ha_h3_expire).
+    mov     rax, [r15 + httpasm_quic_event.b]
+    mov     rcx, rax
+    sub     rcx, [r14 + h3stream.acked]
+    mov     [r14 + h3stream.acked], rax
+    add     [r12 + h3conn.taken], rcx
     ; (M4 step 8b) A request stream's PUSH_PROMISE chunk acknowledged whole is freed, and the frames that waited for it
     ; written (one such write at a time: h3_promise_flush) - or, when it was refused (no segment free, the 100 Continue
     ; holding one), tried again.
@@ -717,7 +728,7 @@ h3_find:
 
 ; -----------------------------------------------------------------------------
 ; h3_unlink: a request stream - (M4 step 8b) or a push stream - leaves the connection's list (its memory stays); a push
-; stream's slot among HA_H3_PUSHES is free from then on, detached or freed.
+; stream's slot among HA_H3_PUSHES is free from then on, detached or freed. Behind the last one the client's next request is waited for.
 ;   In: r12 = the state, rdi = the stream (on the list: a second unlink would take the list's head with it). A leaf:
 ;   clobbers rax, rcx.
 ; -----------------------------------------------------------------------------
@@ -741,6 +752,11 @@ h3_unlink:
     jz      .uncounted
     dec     dword [r12 + h3conn.pushes]
 .uncounted:
+    mov     rax, [rdi + h3stream.conn]
+    mov     rax, [rax + qconn.worker]
+    mov     rax, [rax + worker.quic]
+    mov     rax, [rax + quicw.clients]
+    mov     [r12 + h3conn.idle_since], rax
     mov     qword [rdi + h3stream.next], 0
     mov     qword [rdi + h3stream.prev], 0
     ret
@@ -819,7 +835,7 @@ h3_settle:
 ; h3_request_data: octets on a request stream (a STREAM event): a new stream is opened by its first event (the core
 ; reports a stream's first octets first, and the engine forgets a stream only once nothing more can come on it), its
 ; octets read up to the first refusal, its FIN taken; then 100 (Continue) if it is owed, and the stream settled.
-;   In: r12 = the state, r13 = the connection, r15 = the event. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved
+;   In: rbx = the worker, r12 = the state, r13 = the connection, r15 = the event. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved
 ;   registers.
 ; -----------------------------------------------------------------------------
 align 16
@@ -854,6 +870,7 @@ h3_request_data:
     test    dword [r15 + httpasm_quic_event.flags], HTTPASM_QUIC_EF_FIN
     jnz     .end
     call    h3_continue_owed
+    call    h3_awaited
     jmp     .settle
 .end:
     call    h3_request_end
@@ -871,12 +888,54 @@ h3_request_data:
     ret
 
 ; -----------------------------------------------------------------------------
+; h3_awaited: a request stream's octets were taken, and it is not over: its client is waited for the rest, of the head, or once there is one of the content. The first time that it is so the
+; time of either begins. (Only then is there anything to keep: a request that comes whole never gets here.)
+;   In: rbx = the worker, r14 = the stream. A leaf: clobbers rax, rcx.
+; -----------------------------------------------------------------------------
+align 16
+h3_awaited:
+    mov     eax, [r14 + h3stream.flags]
+    test    eax, H3Q_HEADERS
+    jz      .head
+    test    eax, H3Q_CONTENT
+    jnz     .out
+    or      dword [r14 + h3stream.flags], H3Q_CONTENT
+    jmp     .begins
+.head:
+    cmp     qword [r14 + h3stream.since], 0
+    jne     .out
+.begins:
+    mov     rcx, [rbx + worker.quic]
+    mov     rax, [rcx + quicw.clients]
+    mov     [r14 + h3stream.since], rax
+.out:
+    ret
+
+; -----------------------------------------------------------------------------
+; h3_looked_at: the connection is looked at from now on as one is that has a request: each time that the shortest of a request's times may have run out (server.quic_look_ms; ha_h3_expire says so
+; itself from then on).
+;   In: rbx = the worker, r13 = the connection. A leaf: clobbers rax, rcx.
+; -----------------------------------------------------------------------------
+align 16
+h3_looked_at:
+    mov     rcx, [rbx + worker.server]
+    mov     eax, [rcx + server.quic_look_ms]
+    imul    rax, rax, 1000
+    mov     rcx, [rbx + worker.quic]
+    add     rax, [rcx + quicw.now]
+    cmp     rax, [r13 + qconn.look]
+    jae     .out                            ; (it has a request already, nearly always)
+    mov     [r13 + qconn.look], rax
+.out:
+    ret
+
+; -----------------------------------------------------------------------------
 ; h3_open_stream: a new request stream's state, on the connection's list, its reader at the stream's first octet, and
 ; the connection's next request ID past it (what a stop's GOAWAY names). Refused unread - both sides of the stream reset
 ; and stopped with H3_REQUEST_REJECTED (nothing was processed: the client may send it again, RFC9114-4.1.1-3), its
 ; section cancelled for the peer's encoder (RFC 9204 4.4.2), by its ID alone - when the stream is at or past a GOAWAY
 ; the server sent (RFC9114-5.2-2#1, #2: it keeps cancelling the requests that come), or when there is no memory for it.
-;   In: r12 = the state, r13 = the connection, r15 = the event (its stream's first). Out: rax = the stream, or 0.
+;   In: rbx = the worker, r12 = the state, r13 = the connection, r15 = the event (its stream's first). Out: rax = the stream, or 0.
 ;   Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
@@ -910,6 +969,7 @@ h3_open_stream:
 .first:
     mov     [r12 + h3conn.streams], r14
     inc     dword [r12 + h3conn.count]
+    call    h3_looked_at
     mov     rax, r14
     jmp     .out
 .refused:
@@ -2062,6 +2122,22 @@ h3_answer:
     call    h3_promises_dropped
 .written:
     or      dword [r14 + h3stream.flags], H3Q_ANSWERED
+    ; From here on its client is waited for to take it: so many octets, in the time that what it takes on the whole connection from now on is worth (ha_h3_expire).
+    mov     rcx, [r13 + qconn.worker]
+    mov     rcx, [rcx + worker.quic]
+    mov     rax, [rcx + quicw.clients]
+    mov     [r14 + h3stream.since], rax
+    mov     rdx, [rcx + quicw.now]
+    sub     rdx, rax
+    mov     [r14 + h3stream.shut_held], rdx
+    mov     rax, [r12 + h3conn.taken]
+    mov     [r14 + h3stream.counted], rax
+    xor     eax, eax
+    cmp     qword [rsp + A_LOAN], 0
+    cmovne  rax, [rsp + A_LENGTH]           ; (what was lent goes behind the block; of a copy the block has all)
+    add     rax, rbp
+    add     rax, [r14 + h3stream.sent]
+    mov     [r14 + h3stream.length], rax
     test    dword [r14 + h3stream.flags], H3Q_FIN_RECEIVED
     jnz     .pend
     mov     edx, HTTPASM_H3_NO_ERROR
@@ -2379,6 +2455,11 @@ ha_h3_completion:
     ; stream now rather than at the end - nothing differs: mutation testing's CM4 of step 7c, equivalent.)
     test    dword [r13 + qconn.flags], QF_ZOMBIE | QF_ENDED
     jnz     .zombie
+    ; (2027-01-01) The program had the request for as long as it liked, and the core may have heard no time since it came. If the answer finds its stream's window shut, it waits from now on.
+    mov     rdi, [r13 + qconn.quic]
+    mov     rax, [rbx + worker.quic]
+    mov     rsi, [rax + quicw.now]
+    call    ha_quic_clock
     mov     r12, [r13 + qconn.app]
     mov     dword [r14 + h3stream.exchange + exchange.state], X_RESPONDED
     cmp     dword [r15 + completion.status], 0
@@ -2905,16 +2986,20 @@ h3_push_cancel:
     ret
 
 ; -----------------------------------------------------------------------------
+; h3_answer_end: a request's answer is given up, for its client does not take it (ha_h3_expire): "When a server abandons a response after partial processing, it SHOULD abort its response stream
+; with the error code H3_REQUEST_CANCELLED" (RFC9114-4.1.1-4#2). The same as a push stream's, one body with two names. The stream is freed when this returns: its request was read whole, or its
+; reading stopped, before it could be answered.
 ; h3_push_end: a push stream's side ends unfinished: reset with H3_REQUEST_CANCELLED unless it is over already (the core
 ; refuses a side reset or acknowledged whole) - the abort RFC9114-7.2.3-2#2 asks of a server for a push the client
 ; cancelled, and 7.2.3-3's for one the server cancels; it also gives the stream's slot back, the push stream having
 ; been opened at its promise (a stream that carried nothing yet is reset untyped, which the client tolerates:
 ; RFC9114-6.2-10) - then as h3_request_stopped: its answer's block freed, detached when another thread owes its answer
 ; (dropped when it comes), else settled.
-;   In: r12 = the state, r13 = the connection, r14 = the push stream (on the list). Keeps rbx, rbp, r12-r15. Clobbers
+;   In: r12 = the state, r13 = the connection, r14 = the stream (on the list). Keeps rbx, rbp, r12-r15. Clobbers
 ;   the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
+h3_answer_end:
 h3_push_end:
     sub     rsp, 8
     test    dword [r14 + h3stream.flags], H3Q_DONE_SENDING
@@ -3295,7 +3380,7 @@ h3_uni_free:
 ; connection error (H3_CLOSED_CRITICAL_STREAM), any other's frees it (one that ended before its type too,
 ; RFC9114-6.2-10). A reader's error is a connection error, as no memory for the stream is (its type unknown, it may be
 ; the control stream).
-;   In: r12 = the state, r13 = the connection, r15 = the event. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved
+;   In: rbx = the worker, r12 = the state, r13 = the connection, r15 = the event. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved
 ;   registers.
 ; -----------------------------------------------------------------------------
 UD_EVENT    equ 0       ; httpasm_h3_event (48)
@@ -3326,6 +3411,11 @@ h3_uni_data:
     mov     rax, [r12 + h3conn.unis]
     mov     [r14 + h3uni.next], rax
     mov     [r12 + h3conn.unis], r14
+    ; Its type has the time of a request's head to come, whether the connection has a request or not.
+    mov     rax, [rbx + worker.quic]
+    mov     rax, [rax + quicw.clients]
+    mov     [r14 + h3uni.since], rax
+    call    h3_looked_at
     jmp     .input
 .known:
     mov     r14, rax
@@ -3415,6 +3505,26 @@ h3_uni_data:
     ret
 
 ; -----------------------------------------------------------------------------
+; h3_uni_refuse: one of the peer's unidirectional streams is of no use here, for its type is none of ours, or does not come (ha_h3_expire): its reading is aborted with
+; H3_STREAM_CREATION_ERROR (RFC9114-6.2-7#1, #2), and the stream forgotten.
+;   In: r12 = the state, r13 = the connection, r14 = the stream, freed when this returns. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+h3_uni_refuse:
+    sub     rsp, 8
+    mov     rdi, [r13 + qconn.quic]
+    mov     rsi, [r14 + h3uni.id]
+    mov     edx, HTTPASM_H3_STREAM_CREATION_ERROR
+    call    httpasm_quic_stream_stop
+    mov     rdi, r14
+    call    h3_uni_free
+    ; (The pend, as h3_fail's: both callers run where the driver pends the connection anyway, in its event path - mutation testing's UT7 of step 7c, equivalent - and under its judge.)
+    mov     rdi, r13
+    call    ha_qd_pend
+    add     rsp, 8
+    ret
+
+; -----------------------------------------------------------------------------
 ; h3_uni_type: one of the peer's unidirectional streams said its type. The control stream and each QPACK stream may
 ; come once (RFC9114-6.2.1-2#3, RFC9204-4.2-3#2: a second is a connection error, H3_STREAM_CREATION_ERROR); any other
 ; type - unknown, or reserved (RFC 9114 6.2.3) - is no error (6.2-7#3): its reading is aborted with
@@ -3436,17 +3546,8 @@ h3_uni_type:
     lea     rax, [r12 + h3conn.peer_decoder]
     cmp     rsi, HTTPASM_H3_STREAM_QPACK_DECODER
     je      .critical
-    mov     rdi, [r13 + qconn.quic]
-    mov     rsi, [r14 + h3uni.id]
-    mov     edx, HTTPASM_H3_STREAM_CREATION_ERROR
-    call    httpasm_quic_stream_stop
-    mov     rdi, r14
-    call    h3_uni_free
-    mov     rdi, r13
-    call    ha_qd_pend
+    call    h3_uni_refuse
     mov     eax, 1
-    ; (The pend, as h3_fail's: h3_uni_type runs in the driver's event path, after which the driver pends the
-    ; connection anyway - mutation testing's UT7 of step 7c, equivalent.)
     jmp     .out
 .critical:
     cmp     qword [rax], -1
@@ -3953,6 +4054,235 @@ ha_h3_busy:
     xor     eax, eax
 .out:
     ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_h3_expire: what the judge of a connection's time (qd_judge) asks of HTTP/3, where each request has a stream of its own and so a time of its own. Who is too slow with one loses that one:
+;   - A request's head has the time of a head, from its stream's first octets on; its content, from the head's end on, has to keep a pace, as over TCP. Who is too slow with either is answered
+;     408 (RFC 9110 15.5.9), and the rest of it is not read.
+;   - An answer has to be taken at a pace, too, or its stream is reset (h3_answer_end). What a client takes it acknowledges, and the acknowledgments come to us, so nobody has to ask a kernel;
+;     but nobody holds back a second request because the first one's answer is still under way, either. So an answer is judged by what its client took of all answers since this one was given:
+;     who asks for a hundred things at once over a slow line has the last one late, and is not slow for that. (Not by a clock that all of them share: a client that asks for small things without a
+;     pause, over a long way, has something on its way all the time and never much of it, and would be slow in the end.)
+;   - An answer that waits at its own stream's limit is held back by that stream's reader alone, whatever else the client takes meanwhile. So for the time that it waits there it is judged by its
+;     own octets as well, or a client could keep a hundred answers in our memory and read one. (That time is the core's, by the machine's clock. So what the worker was held up since the answer was
+;     given goes off it, wherever in it that was: a client may have that much more, and never less.)
+;   - Streams that the program holds are the program's to finish.
+;   - A unidirectional stream says its type in the time of a head, or is not read.
+;   - Where no stream is left the client has the time for its next request (ha_qd_idles). Behind that it is told (GOAWAY: RFC 9114 5.2, so that it knows that a request which crosses this was
+;     not taken, and may send it again), and the connection closes once it knows, or HA_LINGER_MS later. The handshake's time is over first, and a stop has its own rules (ha_qd_settle).
+;   In: rbx = the worker, r13 = the connection (its HTTP/3 state open). Out: rax = the ms until it has to be looked at again, at least 1; edx = 1 where it has to close, else 0. Keeps rbx, rbp,
+;   r12-r15. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+EX_SHUT     equ 0       ; what ha_quic_shut said
+EX_NEXT     equ 0       ; the next unidirectional stream, while one is freed
+EX_HELD     equ 8       ; for how long the worker was held up until now, all in all, us
+EX_FRAME    equ 24      ; four pushes and 24: rsp aligned for the calls
+
+global ha_h3_expire:function hidden (ha_h3_expire.end - ha_h3_expire)
+align 16
+ha_h3_expire:
+    push    rbp
+    push    r12
+    push    r14
+    push    r15
+    sub     rsp, EX_FRAME
+    mov     r12, [r13 + qconn.app]
+    mov     r15d, HTTPASM_NO_LIMIT          ; nobody has asked for another look yet
+    test    dword [r12 + h3conn.flags], H3C_FAILED
+    jnz     .said                           ; it closes: nobody is waited for any more
+    mov     rax, [rbx + worker.quic]
+    mov     rbp, [rax + quicw.clients]
+    mov     rax, [rax + quicw.now]
+    sub     rax, rbp
+    mov     [rsp + EX_HELD], rax
+.streams:
+    mov     r14, [r12 + h3conn.streams]
+.stream:
+    test    r14, r14
+    jz      .unis
+    mov     rdi, [rbx + worker.server]
+    mov     rax, rbp
+    sub     rax, [r14 + h3stream.since]
+    call    .ms                             ; r9 = how long its client has been waited for
+    mov     eax, [r14 + h3stream.flags]
+    test    eax, H3Q_FIN_RECEIVED
+    jnz     .whole
+    test    eax, H3Q_HEADERS
+    jnz     .content
+    mov     eax, [rdi + server.clock_ms + CK_HEAD * 4]
+    cmp     eax, HTTPASM_NO_LIMIT
+    je      .next
+    sub     rax, r9
+    jg      .later
+.late:
+    mov     esi, 408
+    call    h3_refusal
+    test    dword [r12 + h3conn.flags], H3C_FAILED
+    jnz     .said                           ; (no memory to tell the client's encoder that its section is not read)
+    mov     rdi, r14
+    call    h3_settle                       ; (over already where the 408 could not go, for want of memory: reset)
+    jmp     .streams                        ; whatever that changed, the list is there from its front
+.content:
+    cmp     dword [rdi + server.body_rate], HTTPASM_NO_LIMIT
+    je      .next
+    mov     rdx, [r14 + h3stream.body_length]
+    sub     rdx, [r14 + h3stream.counted]
+    mov     esi, CK_BODY
+    call    ha_pace
+    test    rax, rax
+    jz      .late
+    test    edx, edx
+    jz      .later
+    mov     [r14 + h3stream.since], rbp     ; the next window
+    mov     rcx, [r14 + h3stream.body_length]
+    mov     [r14 + h3stream.counted], rcx
+.later:
+    cmp     rax, r15
+    cmovb   r15, rax
+.next:
+    mov     r14, [r14 + h3stream.next]
+    jmp     .stream
+.whole:
+    test    eax, H3Q_ANSWERED
+    jz      .next                           ; the program has it, or its client is not let in yet
+    cmp     dword [rdi + server.answer_rate], HTTPASM_NO_LIMIT
+    je      .next
+    mov     rdx, [r12 + h3conn.taken]
+    sub     rdx, [r14 + h3stream.counted]
+    call    .taken
+    test    rax, rax
+    jz      .untaken
+    test    edx, edx
+    jz      .by_itself
+    mov     [r14 + h3stream.since], rbp     ; the next window
+    mov     rcx, [r12 + h3conn.taken]
+    mov     [r14 + h3stream.counted], rcx
+.by_itself:
+    cmp     rax, r15
+    cmovb   r15, rax
+    mov     rdi, [r13 + qconn.quic]
+    mov     rsi, [r14 + h3stream.id]
+    mov     rdx, [rsp + EX_HELD]
+    add     rdx, rbp                        ; (the machine's now)
+    call    ha_quic_shut
+    mov     [rsp + EX_SHUT], rax
+    sub     rax, [r14 + h3stream.shut_before]
+    add     rax, [r14 + h3stream.shut_held]
+    xor     edx, edx
+    sub     rax, [rsp + EX_HELD]
+    cmovs   rax, rdx                        ; (it was not shut for all of that time)
+    call    .ms
+    mov     rdi, [rbx + worker.server]
+    mov     rdx, [r14 + h3stream.acked]
+    sub     rdx, [r14 + h3stream.shut_acked]
+    call    .taken
+    test    rax, rax
+    jz      .untaken
+    test    edx, edx
+    jz      .later
+    mov     rcx, [rsp + EX_SHUT]            ; the next window of this time
+    mov     [r14 + h3stream.shut_before], rcx
+    mov     rcx, [rsp + EX_HELD]
+    mov     [r14 + h3stream.shut_held], rcx
+    mov     rcx, [r14 + h3stream.acked]
+    mov     [r14 + h3stream.shut_acked], rcx
+    jmp     .later
+.untaken:
+    test    dword [r14 + h3stream.flags], H3Q_PUSHED
+    jnz     .push
+    call    h3_answer_end
+    jmp     .streams
+.push:
+    mov     rdi, r14
+    call    h3_push_cancel
+    jmp     .streams
+
+.unis:
+    mov     r14, [r12 + h3conn.unis]
+.uni:
+    test    r14, r14
+    jz      .idle
+    cmp     qword [r14 + h3uni.type], -1
+    jne     .next_uni
+    mov     rax, rbp
+    sub     rax, [r14 + h3uni.since]
+    call    .ms
+    mov     rdi, [rbx + worker.server]
+    mov     eax, [rdi + server.clock_ms + CK_HEAD * 4]
+    cmp     eax, HTTPASM_NO_LIMIT
+    je      .next_uni
+    sub     rax, r9
+    jle     .untyped
+    cmp     rax, r15
+    cmovb   r15, rax
+.next_uni:
+    mov     r14, [r14 + h3uni.next]
+    jmp     .uni
+.untyped:
+    mov     rax, [r14 + h3uni.next]
+    mov     [rsp + EX_NEXT], rax
+    call    h3_uni_refuse
+    mov     r14, [rsp + EX_NEXT]
+    jmp     .uni
+
+.idle:
+    mov     rdi, [rbx + worker.server]
+    mov     eax, [rdi + server.quic_look_ms]
+    cmp     dword [r12 + h3conn.count], 0
+    jne     .sooner                         ; whatever a client is waited for next, it is looked at in time
+    test    dword [r13 + qconn.flags], QF_HANDSHAKE | QF_HELD
+    jnz     .said
+    cmp     dword [rbx + worker.stopping], 0
+    jne     .said
+    mov     rax, [r12 + h3conn.idle_since]
+    test    dword [r12 + h3conn.flags], H3C_STOPPING
+    jnz     .leaves
+    call    ha_qd_idles
+    test    rax, rax
+    jnz     .sooner
+    call    ha_h3_goaway
+    mov     rax, rbp
+    mov     [r12 + h3conn.idle_since], rax  ; from here on the time that the GOAWAY has
+.leaves:
+    test    dword [r12 + h3conn.flags], H3C_GOAWAY_ACKED
+    jnz     .close
+    neg     rax
+    add     rax, rbp
+    call    .ms
+    mov     eax, HA_LINGER_MS
+    sub     rax, r9
+    jle     .close
+.sooner:
+    cmp     rax, r15
+    cmovb   r15, rax
+.said:
+    xor     edx, edx
+.out:
+    mov     rax, r15
+    add     rsp, EX_FRAME
+    pop     r15
+    pop     r14
+    pop     r12
+    pop     rbp
+    ret
+.close:
+    mov     edx, 1
+    jmp     .out
+
+; .ms: in: rax = us. Out: r9 = the ms that are over by then. A local call. Clobbers rax, rcx, rdx and the flags.
+; .taken: ha_pace for the stream's answer. In: rdi, r9 and rdx as its. Out: as its. Clobbers the same.
+.ms:
+    xor     edx, edx
+    mov     ecx, 1000
+    div     rcx
+    mov     r9, rax
+    ret
+.taken:
+    mov     rax, [r14 + h3stream.length]
+    sub     rax, [r14 + h3stream.acked]
+    mov     esi, CK_ANSWER
+    jmp     ha_pace                         ; (a tail call)
 .end:
 
 ; -----------------------------------------------------------------------------

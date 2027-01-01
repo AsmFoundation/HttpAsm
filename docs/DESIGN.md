@@ -265,24 +265,27 @@ Open, not decided yet:
   - **Idle:** event-based, with no ticks and no spinning. A worker sleeps in the kernel until a
     completion arrives or its nearest timer falls due. Busy polling is an opt-in for latency
     (Linux 6.13's IRQ suspension polls while busy and returns to interrupts when idle).
-  - **Timeouts** (phase H, 2026-11-26): the idle timeout is a window, judged when it ends
-    (`ha_conn_expire`). Each window gets a verdict:
-    - **Nothing in progress:** the connection closes. That covers HTTP/1.1 between requests or
-      within a head (slowloris), and HTTP/2 with no active stream and nothing to send. PINGs
-      and other control frames are not activity.
-    - **A transfer in progress:** it gets another window if it moved at least
-      `min_data_rate` octets a second (default 240, Kestrel's). That covers a body arriving or
-      an answer leaving, so a transfer takes as long as it needs (RFC 9112 9.5), while
-      RUDY-style slow bodies and slow reads close.
-    - **HTTP/2 streams** are also judged one by one (`ha_h2_sweep`): one whose request stopped
-      gets 408 (Request Timeout), and one whose answer stopped is reset with CANCEL.
+  - **Timeouts** (phase H, 2026-11-26; a clock for what the client owes since 2027-01-01,
+    `clock.asm`): a client over TCP owes one thing at a time, and each has its time
+    (`httpasm_server_times`, or `idle_timeout_ms` for all). The judge is `ha_conn_expire`:
+    - **The handshake, the next request, the rest of a head:** one time for all of it, and no
+      octet begins it again (slowloris). PINGs and other control frames are not activity. A head
+      that is late gets 408, in HTTP/2 a GOAWAY.
+    - **A content** has to keep a pace (RUDY), or it gets 408 as well.
+    - **An answer whose socket is full** has to be taken at a pace (slow reads), or the
+      connection is reset. Nothing else counts meanwhile.
+    - The pace is a rate, as Kestrel's, or `min_data_rate` octets a second (default 240, also
+      Kestrel's) in each window of `idle_timeout_ms`. So a transfer takes as long as it needs (RFC 9112 9.5).
+    - **HTTP/2 streams** have a clock each (`ha_h2_expire`): one whose content is too slow
+      gets 408, and one whose window stays shut is reset with CANCEL. Who waits for the
+      connection's window waits with all others that do.
     - **A deferred answer** holds its connection: the handler decides.
 
     Counting octets costs one add per send or read. Since 2026-12-27 what the client's kernel
-    acknowledged counts as well, asked of ours at a window's end (`ha_conn_way`), and an answer
-    is in progress until the client's kernel has it whole: ours takes megabytes at once, and then
-    none for a while. New windows start at a request head (HTTP/1.1's body; HTTP/2's request) and
-    at an answer queued.
+    acknowledged counts as well, asked of ours when the judge looks (`ha_conn_way`), and a client
+    does not idle before its kernel has the last answer whole: ours takes megabytes at once, and
+    then none for a while. A clock that starts is three stores; the connection stands in its worker's wheel
+    (1,024 slots of 64 ms) and is looked at there, late by a slot at the most.
   - **Async answers:** a handler may park a request and complete it from any thread, which wakes
     the owning worker with an event. In .NET, an `await` resumes on the same worker.
 - **Kernel baseline:**
@@ -10733,6 +10736,45 @@ holds such a decoder against one that was never told: the same fields and the sa
 
 *Different, and written in the guide:* a client that sends past a stream's window loses the stream here and the connection on Kestrel (RFC 9113 6.9.1 allows both); a table has 16 MiB at the most; and the windows do not limit what the server holds as long as it reads a content whole. Kestrel also announces SETTINGS_ENABLE_CONNECT_PROTOCOL, which comes with WebSockets. Known and open: `KeepAlivePingDelay` and `KeepAlivePingTimeout`, which come with the time limits.
 
+**How long clients are waited for** (2027-01-01; the seventh step, on the same word of the owner's):
+
+*One window for everything, where Kestrel has a limit for each thing.* `idle_timeout_ms` was the time for a handshake, for the next request, for the rest of a head, and the window by which a transfer's pace was judged. Kestrel gives a client 10 seconds for the first, 130 for the second, 30 for the third, and has two rates with a grace each. `httpasm_server_times` has them now, a zero being what was, and the ASP.NET Core server passes on what an application says to Kestrel: `KeepAliveTimeout`, `RequestHeadersTimeout`, `MinRequestBodyDataRate`, `MinResponseDataRate` and `HandshakeTimeout`, and HTTP/2's PINGs with them (`h2.ping_delay_ms`, `ping_timeout_ms`, `HTTPASM_H2_PING_IS_ACTIVITY`). All of it over TCP at first, and then over HTTP/3 (below).
+
+*A list in the order of its ends holds only one length of time.* Every request moved its connection to the end of its worker's list, which touched two others' records. With several lengths such a list is out of order. Now a clock that starts says what the client owes and since when, three stores, and nobody is told when it ends. The connection stands in a wheel of 1,024 slots of 64 ms and is looked at when its slot comes; whoever starts a clock makes sure of one thing, that this look is not too late for it, and with an ordinary client it never is. So a request touches the wheel once in half a minute, and no record but its own. The rules stand in one place, `ha_conn_expire`, and for what goes side by side over HTTP/2 in `ha_h2_expire`. Nobody is cut before its time, by construction: the judge compares the clock itself.
+
+*What that costs:* a request takes no more than before. Of the cycles that it took with the library of the step before, 0.98 over HTTP/1.1, 0.96 with 16 in flight, 0.99 over 10,000 connections, 1.00 over TLS, 0.99 over HTTP/2 with 32 streams and 0.98 with one, 0.98 for a visit over HTTP/3, where the same library against itself lies between 0.99 and 1.01; over HTTP/1.1 it has 2,210 instructions where it had 2,215, and over HTTP/2 3,693 where it had 3,743. A connection holds as much memory as before.
+(One core of the lab's Xeon E5-2690 v2, both servers in turn on the same processor: `cycles.py`, 32 rounds, 16 for the 10,000, and `memory.py`.)
+
+*What a client owes is one thing.* While the socket is full nothing is read from it, so it could do nothing but take its answer; then that clock runs alone, and what comes next has all of its time once the answer is out. Before, a client that took an answer slowly and steadily might have had a second left for its next head.
+
+*An answer's rate, by pieces.* Kestrel gives a client as long as everything takes that the application wrote at once, at the rate, and at the least the grace. By that rule a client that asks for 100 MB and reads none of them holds them for five days at 240 octets a second. What the client took has earned its time here as well, without a bound; the next 64 KiB have as long as they take, or the grace. (Kestrel is as strict where an application writes in pieces of that size, as it does with files.)
+
+*Octets that nobody had counted.* The first version looked at a full socket when the grace was over, asked there for the first time what the client's kernel had, and judged by that. But the kernel says how much it is by now, and not since when. So a client that took 500,000 octets a second, where 200,000 were asked for, was cut behind its first second, whenever this side's own socket had made no room by then. No test knew it. The gate of the marks did: three branches of that look had never run. Now the first look comes at the wheel's next tick and only asks, and the client's time counts from there. The test for that one found the opposite fault beside it: what this side's socket took was counted for the client as well, and a socket takes more when the kernel makes its send buffer larger, 1.07 MB within the first 64 ms, while the client read nothing. In a window that is one window more. At a rate of 240 octets a second it is worth 74 minutes. So with a rate what the client's kernel acknowledged counts, and nothing else where the kernel says it.
+
+*Over HTTP/2 the last of a hundred waits for the others.* The first version judged each answer that waits for a window by its own octets. Copied answers leave in the order in which they came, so a slow client that asks for a hundred small things at once would have lost the last ones, while it took the others as fast as it has to. So the connection's window has a clock of its own, which all who wait for it share: content that the client lets through for any counts for all, and where that is too little all of them are reset. The connection goes on.
+
+*A question that was answered, and not asked again.* A client that had been asked by PING, and answered, was asked the next time only when the time for the first answer would have been over, 20 seconds by default and not one: the look in the wheel stood there. Found by a run beside busy loops. A sign of life now makes sure of the look behind the next silence (`ha_h2_heard`).
+
+*Found on the way:* the source that Kestrel's tag shows is not what was shipped. ASP.NET Core 10.0.16 and 11.0.1 judge each request's content over HTTP/2 and HTTP/3 by itself and reset the slow one; the tag `v10.0.16` of `dotnet/aspnetcore` still ends the connection, for a servicing release is built from `dotnet/dotnet`, where its tag has the change. The tests, which ask the server that runs, said so. And where an application says `Timeout.InfiniteTimeSpan`, Kestrel ends each connection within a second (dotnet/aspnetcore 69692, mended for .NET 12), and fails each handshake; here it is no limit.
+
+*The time of a worker that is held up is nobody's.* Kestrel does not count "extra time between ticks" where it judges a pace, since "overly long tick intervals are the result of server resource starvation" (its `TimeoutControl`). Looking for what we do there found that we did nothing. A worker that a handler had held up for a second, with 150 clients that paid meanwhile what they owed and had half a second for it, read 64 of them in its first turn and cut the other 86 at that turn's end, their requests unread in their sockets. On io_uring, which hears of all at once, it was the client of that very handler: its next request's time had begun with the turn, and was over 4 ms behind the answer. Now the worker's clients have a clock of their own (`worker.clients_ms`, `read_clock`): a turn counts for a tick of 64 ms at the most, and a wait that ends late counts up to a tick before its end. That is a second look at the clock in each turn, 7 ns on the lab's Xeon E5-2690 v2. And since a turn may have lasted a tick before a clock started in it, each has a tick more than it was given: nobody is cut too early, even by a millisecond, and nobody later than 128 ms. Without the last rule, a server whose process was stopped and goes on would still have cut whoever's tick came first: its `epoll_wait` ends with EINTR, as if nobody had sent anything (`tests/native/standstill`: 86 of 150 over epoll, 96 over io_uring, before).
+
+*A debugger.* Kestrel enforces none of the four limits while one is attached. An application that is started under one tells the library so, and nobody is cut for being slow; Kestrel also notices one that comes later, and here nobody asks again. Our workers are no threads of .NET's, and go on serving while a debugger holds the application, so there is less to forgive.
+
+*Different, and written in the guide:* exact to 128 ms, or 192 for an answer's pace, where Kestrel gives up to two seconds more; the time in which the server is held up counts for nothing at all here, and there for everything but the two rates; an answer that nobody takes costs its own request over HTTP/2 and not the connection; a slow content is told 408 there; an answer's pace by pieces of 64 KiB; a request is judged by itself, where Kestrel looks at the slow ones only once all together are too slow.
+
+*Over HTTP/3* there was nothing to extend: `idle_ms` and `min_rate` had never been read there ("Left, on the owner's word", 2026-12-28). Kestrel was measured first, by a client of the tests' own that owes one thing at a time: a late head or content has its stream stopped and reset (0x10b, 0x10c), an answer that nobody takes ends the connection (0x102), an idle client gets a GOAWAY and 0x100, and a handshake has the ten seconds of .NET's QUIC whatever the application says. Here a late request is told 408 as over the other versions, and an answer loses itself.
+
+*Who looks, and when.* A QUIC connection has a place in its worker's heap already, whose key moves with nearly every packet. So the look at what its client owes is one more time beside the core's own, and the earlier of the two is the key. Nobody who begins to wait has to say so: a connection that has a request is looked at each time that the shortest of a request's times may have run out (`server.quic_look_ms`), and the looks that find nobody late cost a walk over its streams every few seconds.
+
+*By whose octets an answer is judged.* By its own alone, the last of a hundred answers over a slow line would be given up, for QUIC sends them in turn. The second version had one clock for the connection, running while anything was unacknowledged. A client 250 ms away that asks for 500 octets every 50 ms has something on its way for as long as it goes on, and never more than a few KB: it was cut behind its first second, at a tenth of the rate (`WhoIsFarAwayIsNotSlow`). Now each answer has its own clock, from when it was given, and what the client acknowledges of any counts for it. That let in the next one: a client that leaves a large answer at its stream's window, and reads small ones beside it, would have kept a hundred of the former for good. So the core counts for how long a stream's own limit has held octets back (`ha_quic_shut`), and for that time an answer is judged by its own octets too.
+
+*The clients' time over QUIC* is the same clock as over TCP, to the microsecond (`quicw.clients`): a turn counts for a tick of it at the most, and a wait that ends late up to a tick before its end. The core keeps the machine's clock, for its timers are about the network. So what it says of a shut window has the hold-ups taken off.
+
+*QUIC's own idle timeout* is gone from the ASP.NET Core server, as Kestrel has it: nothing goes over a connection whose request an application works on for longer than a minute, and both ends would have given it up. A client that is gone is found by what it owes.
+
+*What changes for a server that says nothing of it:* 408 before the close where a head or a content is late, which was a close without a word; a reset where nobody takes an answer, which was a close behind which the kernel went on sending; a GOAWAY with `INTERNAL_ERROR` for a field block that never ends, where it was `NO_ERROR`.
+
 **M5's client: the `HttpClient` handler** (designed 2026-12-12 with the owner, one round of four
 questions shown as pages, after the owner's "All of M5 here, client first"; built before the
 server's next phases). A `System.Net.Http.HttpMessageHandler` whose connections, TLS, QUIC and
@@ -15412,13 +15454,13 @@ Lesson: a judge that gives up says what it saw, for a failure that comes once le
 
 *Left, on the owner's word: a QUIC handshake has no limit of its own.* TLS's over TCP counts against `idle_timeout_ms`, as a request's head does. Over QUIC the configuration's `max_idle_timeout` is all there is: each datagram of the client's begins it anew, and 0 is none. Measured with `idle_timeout_ms` at one second: the next client
 was still refused 20 s behind one datagram of a hello, and 20 s behind a client that had been served and fell silent, while with a `max_idle_timeout` of two seconds it was served after 3.1 and 2.0. The pages had promised `idle_timeout_ms` for every connection, and two of them that a client past the cap is dropped; they say what is so
-now. The lead would count a QUIC handshake against `idle_timeout_ms` as well.
+now. The lead would count a QUIC handshake against `idle_timeout_ms` as well. (Done on 2027-01-01, with a time of its own: "How long clients are waited for", section 7.)
 
 *Left, on the owner's word: HTTP/3 has none of the server's rules for slow clients.* "Timeouts are windows" was decided on 2026-11-26 for HTTP/1.1 and HTTP/2, and milestone 4 left it out for HTTP/3 without a word: `idle_ms` and `min_rate` are read in `connection.asm` and `h2.asm` alone, and the pages promised them for every transfer.
 Measured with a window of 300 ms: a head that never ends, a content of an octet every 50 ms and a connection that only PINGs were all there after ten seconds, where over HTTP/2 each ends within two (`Http2FrameTests`). An answer of 1 MiB of which the client took 16 KiB was there after forty, past the idle timeout of both sides: a
 sender that flow control holds keeps its connection by itself (RFC 9000 4.1). What one client holds so is bounded by `max_body`, `initial_max_streams_bidi` and `quic_connections`; for how long, by nothing. The pages, `httpasm.h` and the footguns say so since that day. To build it: a window for each connection in the driver's heap
 beside QUIC's own deadlines, judged as over HTTP/2 stream by stream (408 for a request that stopped arriving, a reset for an answer that nobody takes, GOAWAY for a connection that only PINGs), and the octets counted where streams are read and answers acknowledged. That is on every request's way, so it is measured before it is kept. It
-belongs with the server's .NET side, whose limits (Kestrel's) ask for the same.
+belongs with the server's .NET side, whose limits (Kestrel's) ask for the same. (Built on 2027-01-01 with those: "How long clients are waited for", section 7. Nothing is on every request's way but a few stores.)
 
 *Left, for C6 and on the owner's word:* what the records above name under "Left"; the questions for the owner are written down as pages. Next: C6, parity.
 

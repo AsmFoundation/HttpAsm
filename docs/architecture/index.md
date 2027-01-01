@@ -81,8 +81,8 @@ A server delivers its requests in one of two ways, chosen when it is created:
   due: no ticks, no spinning.
 - **Answers now, or later from any thread.** A handler answers at once, or defers the request and answers it
   from any thread, which wakes the owning worker.
-- **Timeouts are windows** judged when they end, over HTTP/1.1 and HTTP/2: a connection that did nothing closes, a
-  transfer too slow closes, a transfer that moves gets another window (see [Timers and timeouts](engine/timers.md)).
+- **Each thing that a client is waited for has its time,** over HTTP/1.1 and HTTP/2: a handshake, the next request, the rest of
+  a head, a content, that it takes its answer. A transfer that keeps its pace takes as long as it needs (see [Timers and timeouts](engine/timers.md)).
 
 ## The kernel
 

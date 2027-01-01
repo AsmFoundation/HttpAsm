@@ -373,6 +373,72 @@ public sealed class TlsJudgeTests
     }
 
     /// <summary>
+    /// Over TLS 1.2 a client is judged before its last flight is over. Where it holds the end of that back, its ChangeCipherSpec and its Finished, it has a whole window for them behind the program's word, as for anything that it says next; and who never sends them is closed then, without a word.
+    /// </summary>
+    /// <param name="finishes">Whether it sends them: as long behind the program's word as the program needed for that, which is together more than a window.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WhoIsLetInHasAWholeWindowForItsFinished(bool finishes)
+    {
+        Platform.RequireLinuxX64();
+        const int Window = 1_500, Wait = 900;
+        using HttpsConfig config = Config(Tls12, TlsEngine.ClientAuthRequire);
+        using var judge = new TlsJudge { Verdict = _ => Native.TlsLater };
+        var served = new ConcurrentQueue<string>();
+        using TestServer server = Server(config, judge, served, idleMs: Window);
+        for (int attempt = 1; ; attempt++)
+        {
+            var clock = Stopwatch.StartNew();
+            using var client = new Visitor(server.Port);
+            client.Wire.Flush();
+            client.Wire.AutoFlush = false;
+            Assert.True(client.Wire.Pump(static wire => wire.Tls.Queued > 0), "the server's flight did not come");
+            byte[] flight = client.Wire.Tls.TakeOutput();
+            int held = 0;
+            while (flight[held] != 20)                                      // (ChangeCipherSpec's record; each has its length behind its type and its version)
+            {
+                held += 5 + ((flight[held + 3] << 8) | flight[held + 4]);
+            }
+
+            client.Wire.SendRaw(flight.AsSpan(0, held));
+            Assert.True(SpinWait.SpinUntil(() => judge.Questions.Count == attempt, 20_000), "nobody was judged");
+            TlsJudge.Question question = judge.Next();
+            Pause.AtLeast(Wait);
+            long judged = clock.ElapsedMilliseconds;
+            Assert.Equal(0, question.Answer());
+            clock.Restart();
+            client.Wire.AutoFlush = true;
+            if (finishes)
+            {
+                Pause.AtLeast(Wait);
+                client.Wire.SendRaw(flight.AsSpan(held));
+                bool connected = client.Wire.Handshake();
+                long waited = clock.ElapsedMilliseconds;
+                if (attempt < 6 && (judged > Window - 200 || waited > Window - 200))
+                {
+                    continue;                                               // (this machine needed so long for one of them)
+                }
+
+                Assert.True(connected, $"no connection: judged after {judged} ms, and the Finished {waited} ms behind it");
+                client.Visit("/in-time");
+                return;
+            }
+
+            Assert.True(client.Wire.PumpToEnd(20_000), "still open");
+            long took = clock.ElapsedMilliseconds;
+            Assert.Null(client.Wire.Alert);
+            Assert.True(took >= Window - 5, $"{took} ms, and it had {Window}");     // (two clocks, one of them exact to 4 ms)
+            if (took <= Window + 250)
+            {
+                return;
+            }
+
+            Assert.True(attempt < 6, $"{took} ms at the last, and it had {Window}");
+        }
+    }
+
+    /// <summary>
     /// A stop closes a client that is being judged at once, as it closes every handshake. For the program's word it waits as for a deferred exchange's answer, up to its grace of five seconds. A word that comes later is taken when the server serves
     /// again, or as it is destroyed, and what it gives to keep comes back then.
     /// </summary>

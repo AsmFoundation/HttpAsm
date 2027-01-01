@@ -548,7 +548,7 @@ public sealed partial class LoanTests
     }
 
     /// <summary>
-    /// What our kernel took of a lent content is progress, as with a copied one: a client that takes nothing of it has it for the first timeout and for another one, however much it must take in each (min_data_rate), and no longer.
+    /// A client that takes nothing of a lent answer holds the program's memory for one timeout from when its socket was full, or for two where some of it still found room in the first one, and no longer.
     /// </summary>
     /// <param name="over">The version.</param>
     [Theory]
@@ -556,7 +556,7 @@ public sealed partial class LoanTests
     [InlineData(LentOver.Http1Tls)]
     [InlineData(LentOver.Http2)]
     [InlineData(LentOver.Http2Tls)]
-    public void CountsWhatLeftAsProgress(LentOver over)
+    public void LetsGoOfAnAnswerThatNobodyTakes(LentOver over)
     {
         Platform.RequireLinuxX64();
         const uint idle = 1_000;
@@ -578,7 +578,7 @@ public sealed partial class LoanTests
 
             Assert.True(lent.IsOver(20_000), "a client that takes nothing holds the content");
             double held = Stopwatch.GetElapsedTime(asked).TotalMilliseconds;
-            Assert.True(held > 1.9 * idle, $"it was taken back after {held:F0} ms, with timeouts of {idle}");
+            Assert.True(held >= idle, $"it was taken back after {held:F0} ms, with timeouts of {idle}");
         }
 
         lent.AssertOver();
@@ -982,6 +982,7 @@ public sealed partial class LoanTests
     /// </summary>
     /// <param name="over">HTTP/2, in the clear or over TLS.</param>
     /// <returns>The test.</returns>
+    /// <exception cref="IOException">The connection ended before all was answered: the test fails by it.</exception>
     /// <remarks>On io_uring the output leaves when the turn ends, and lent content before that (<c>ha_h2_loans_send</c>'s sendmsg): it must not go past an output that the ring has already.</remarks>
     [Theory]
     [InlineData(LentOver.Http2)]

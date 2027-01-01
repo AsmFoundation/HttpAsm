@@ -43,7 +43,7 @@ to speak HTTP/3.
 | `config.cc`, `config.slow_start` | CUBIC with HyStart++ | the default measured best across 216 simulated networks |
 | `config.flight` | 256 packets | paths whose bandwidth times round trip passes what 256 datagrams carry (about 30 Mbit/s at 80 ms) |
 | `HTTPASM_QUIC_CF_RESUME` | off | Careful Resume: returning clients start near the rate they had |
-| `params.max_idle_timeout` | none: yours to set | always (30,000 ms, say): it ends the connection of a client that vanished. Without it such a client keeps its place among `quic_connections` for good, in the middle of its handshake too |
+| `params.max_idle_timeout` | none: yours to set | hardly ever: who is gone is found by [the times that clients have](server.md#how-long-a-client-is-waited-for), and this one ends a connection as well whose request your program works on for longer. But in 0.1.0-prerelease1 always (30,000 ms, say): nothing else there ends the connection of a client that vanished, which keeps its place among `quic_connections` for good, in the middle of its handshake too |
 | `params.initial_max_data` | none: yours to set | it bounds what a connection may hold when packets are lost: up to that and a quarter more, from the heap, for as long as a gap is open |
 | `config.window_most` | 0: a stream's receive window stays as `params` gave it | clients far away that upload: the window doubles, up to this, while the client waits for it (the library's clients set 16 MiB for what they download) |
 | `config.room` | the heap | that memory's source: a pool of your own, or a budget over all connections (answer NULL and the packet is dropped, for the client to send again) |
@@ -71,12 +71,12 @@ In the next version (not released yet) also what HTTP/1.1 and HTTP/2 had before 
   on many systems as installed. What finds no room is dropped, and its sender slows down. That is enough for a client uploading alone. With
   eight at once a busy server took 474 uploads of 1 MiB a second with all it asks for, and 328 with 208 KiB:
   `sysctl -w net.core.rmem_max=4194304` where clients upload over HTTP/3.
-- **Without a `token_key` the server cannot ask for proof of an address.** A first packet needs no secret: 1,024 of them from invented addresses, 1.2 MB in all, fill a worker, and it refuses every client until `params.max_idle_timeout` has
-  ended theirs. Give the configuration the key, and draw a new one with each start if you have nowhere to keep it: only clients that come back with an older token pay a round trip then.
-- **A slow client is not cut yet.** `idle_timeout_ms` and `min_data_rate` are for HTTP/1.1 and HTTP/2: over HTTP/3 a client
+- **Without a `token_key` the server cannot ask for proof of an address.** A first packet needs no secret: 1,024 of them from invented addresses, 1.2 MB in all, fill a worker, and it refuses every client until the time that a handshake has
+  is over for them (`times.handshake_ms`, a minute by itself; in 0.1.0-prerelease1 `params.max_idle_timeout`). Give the configuration the key, and draw a new one with each start if you have nowhere to keep it: only clients that come back with an older token pay a round trip then.
+- **0.1.0-prerelease1 cuts no slow client over HTTP/3.** `idle_timeout_ms` and `min_data_rate` are for HTTP/1.1 and HTTP/2 there: a client
   that sends a PING now and then keeps its connection and its streams for as long as it likes, whatever it has sent or
   read of them. `quic_connections`, `initial_max_streams_bidi`, `max_body` and the size of your answers bound what it
-  holds ([Limits](../architecture/http/limits.md#connections)).
+  holds ([Limits](../architecture/http/limits.md#connections)). The next version (not released yet) waits for it [as over the other two](server.md#how-long-a-client-is-waited-for).
 - **One server per port:** another program's SO_REUSEPORT UDP socket on the port, under the same user, joins the group
   and takes a share of the datagrams. It need not name the port: a UDP socket that has the option set and asks for any
   port (a bind to 0) may be given your server's, for Linux does not pass over ports that are held so. In programs that

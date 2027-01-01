@@ -112,6 +112,9 @@ One run of the scenario is a whole life, through the public API as any caller dr
    it seals a large content: each of its requests must be answered all the same.
    And an HTTP/2 connection with more requests open than it has places for by itself, on a server that allows so many: where a larger table of them gets no memory, that
    connection ends with INTERNAL_ERROR, behind every answer that came before, and the next one is served. One that did get it gives it back while it idles.
+   And three HTTP/2 clients whose time is over just when the server gets no memory to say so, for a PING, a 408 or a reset: each connection ends without a word, and the
+   next one is served. A judge that went on as if it had told them would keep them for good. Over HTTP/3 a late request for which there is no 408 is reset, and its client
+   idles from then on, as any other; where there is no memory either to tell the client's encoder that a section was not read, its connection ends.
 
 The sweep table holds 83 system-call failures over 33 system calls, among them `socket`, `bind`,
 `listen`, `accept4`, `epoll_ctl`, `epoll_wait`, `epoll_pwait2`, `io_uring_setup`, `recvmmsg`, `sendmmsg`,

@@ -197,11 +197,11 @@ public sealed class AspNetCoreHttp2Tests(AspNetCoreHttp3Tests.Certificates certi
     {
         var options = new KestrelServerOptions();
         HttpAsmH2Limits own = NativeServer.LimitsOfHttp2(options);
-        Assert.Equal((100u, 786_432u, 1_048_576u, 16_384u, 4_096u, 0u, 0ul), (own.MaxStreams, own.StreamWindow, own.ConnectionWindow, own.MaxFrame, own.Table, own.Flags, own.Reserved));
+        Assert.Equal((100u, 786_432u, 1_048_576u, 16_384u, 4_096u, H2Limits.PingIsActivity, 0u, 0u), (own.MaxStreams, own.StreamWindow, own.ConnectionWindow, own.MaxFrame, own.Table, own.Flags, own.PingDelayMs, own.PingTimeoutMs));
         options.AllowResponseHeaderCompression = false;
         options.Limits.Http2.HeaderTableSize = 0;
         HttpAsmH2Limits none = NativeServer.LimitsOfHttp2(options);
-        Assert.Equal((H2Limits.NoTable, H2Limits.PlainFields), (none.Table, none.Flags));
+        Assert.Equal((H2Limits.NoTable, H2Limits.PlainFields | H2Limits.PingIsActivity), (none.Table, none.Flags));
     }
 
     // ---- how many requests at once ---------------------------------------------------------------------------

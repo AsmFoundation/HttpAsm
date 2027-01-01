@@ -10,7 +10,7 @@
 ; and every connection it accepted.
 ; Nothing is shared between workers but the server's read-only settings, so no request takes a
 ; lock. Workers sleep in epoll_wait (or io_uring_enter) until an event arrives or the nearest
-; idle deadline is due: no tick, no spin.
+; clock of a connection's ends: no tick, no spin.
 ; =============================================================================
 %ifndef HTTPASM_DRIVER_INC
 %define HTTPASM_DRIVER_INC
@@ -64,6 +64,7 @@ SOCK_CLOEXEC        equ 0x80000
 SOL_SOCKET          equ 1
 SO_REUSEADDR        equ 2
 SO_REUSEPORT        equ 15
+SO_LINGER           equ 13
 IPPROTO_TCP         equ 6
 TCP_NODELAY         equ 1
 EPOLLIN             equ 0x001
@@ -150,10 +151,25 @@ HA_LOAN_TURN        equ 1048576     ; a connection that has sent so much of a lo
 HA_GATHER_FRAMES    equ 64          ; HTTP/2 in the clear: so many DATA frames of lent content, 1 MiB of it, are one sendmsg at the most (struc gather)
 HA_GATHER_LEAST     equ 1024        ; HTTP/2 over TLS: a record that has a frame already gets no other one with less content than this
 HA_DEFAULT_MAX_BODY equ 1048576     ; request body limit: 413 beyond
-HA_DEFAULT_IDLE_MS  equ 60000       ; idle and request-head timeout
+HA_DEFAULT_IDLE_MS  equ 60000       ; how long each thing is waited for that has no time of its own (httpasm_server_options.idle_timeout_ms)
 HA_DEFAULT_MIN_RATE equ 240         ; octets a second a transfer keeps to earn another idle window
                                     ; (ha_conn_expire; ASP.NET Core Kestrel's MinRequestBodyDataRate)
 HA_LINGER_MS        equ 2000        ; after a closing response: read and discard this long, then close
+; (2027-01-01) The clocks of a server's TCP connections (clock.asm). One runs at a time on each, by what its client is waited for. (Over QUIC the first five say which of the
+; server's times is meant: many run there side by side, ha_h3_expire.)
+CK_IDLE             equ 0           ; for the next request: since the last answer, or since the connection began. Over HTTP/2: while no stream is open
+CK_HEAD             equ 1           ; for the rest of a request's head, once its first octet came (HTTP/1.1's; of HTTP/2 the preface's alone)
+CK_BODY             equ 2           ; for a request's content (HTTP/1.1's)
+CK_ANSWER           equ 3           ; to take what this side has for it: the socket is full
+CK_HANDSHAKE        equ 4           ; for TLS's handshake, whoever has the word in it. Nothing else starts before it is over,
+CK_LINGER           equ 5           ; and nothing any more behind our last word: for the client's end, HA_LINGER_MS
+CK_KINDS            equ 6
+HA_TICK_BITS        equ 6           ; the wheel's tick, 64 ms: so much later than it ought to be a connection is looked at, at the most, and never earlier. And so much of a worker's turn counts for its clients, at
+                                    ; the most (read_clock), which each clock has on top of its time (server.clock_ms)
+HA_TICK_MS          equ 1 << HA_TICK_BITS
+HA_WHEEL_SLOTS      equ 1024        ; its slots, one for each tick: a round is 65.5 s. A power of two
+HA_DEFAULT_PING_MS  equ 20000       ; HTTP/2: how long a client has for a sign of life behind the server's PING (httpasm_h2_limits.ping_timeout_ms; Kestrel's)
+HA_ANSWER_PIECE     equ 65536       ; an answer that has a rate is judged by pieces of so many octets at the most (ha_answer_ms): as Kestrel's are, which writes a file so
 HA_LINGER_READS     equ 16          ; (M5's client, C5) and so many reads of such a socket in one turn of its worker (server.asm),
 HA_LINGER_READ      equ 65536       ; each of so many octets at the most, which the kernel throws away itself (MSG_TRUNC)
 HA_STOP_GRACE_MS    equ 5000        ; httpasm_server_stop waits this long for in-flight exchanges
@@ -216,6 +232,15 @@ struc server
     .flags:             resd 1  ; HTTPASM_SERVER_* from the options
     .min_rate:          resd 1  ; octets a second (options.min_data_rate, or HA_DEFAULT_MIN_RATE)
     .pad:               resd 1  ; keeps .limits 8-octet aligned
+    ; (2027-01-01) The time that each thing has (httpasm_server_times, with .idle_ms in the place of zeros): ms by CK_*, or HTTPASM_NO_LIMIT. A content's and an
+    ; answer's is the grace where they have a rate, and the window that they are judged by where they have none. Each with a tick more than was asked for: a clock that starts in a turn starts with
+    ; the turn, whose clock was read before its work, and so up to a tick too early (but the linger's, for which that is nothing).
+    .clock_ms:          resd CK_KINDS
+    .look_ms:           resd CK_KINDS           ; in how many ms a clock that starts has the connection looked at: as .clock_ms, but for an answer that has a rate (conn.asked)
+    .body_rate:         resd 1  ; octets a second that a content has to keep, all of it taken together; 0: .min_rate, in each window; HTTPASM_NO_LIMIT: none
+    .answer_rate:       resd 1  ; and what an answer has to
+    .quic_look_ms:      resd 1  ; over QUIC a connection that has a request is looked at so often, at the least: the shortest time that anything of a request's has (clock.asm)
+    .quic_pad:          resd 1  ; keeps .limits 8-octet aligned
     .limits:            resb httpasm_h1_limits_size
     .tls:               resq 1  ; HTTPS: the options' TLS server configuration, or 0 (tls.asm)
     ; How complete requests reach the caller: one handler call each (HA_DELIVER_HANDLER), or,
@@ -421,11 +446,15 @@ struc conn
     .head_length:       resq 1
     .body_end:          resq 1  ; the end of the body decoded so far (chunked), or of the body
     .message_end:       resq 1  ; the end of the whole message, once complete
-    .deadline:          resq 1  ; monotonic ms when the idle or head timeout closes it
-    .progress:          resq 1  ; octets a transfer moved since the deadline was set: sent, and
-                                ; request body received (ha_conn_expire judges them)
-    .lru_prev:          resq 1  ; the worker's list, oldest deadline first
-    .lru_next:          resq 1
+    ; (2027-01-01) The clock that runs on a server's connection, and its place in the wheel that brings it before its judge in time (clock.asm)
+    .deadline:                  ; (an upstream connection's, which has neither: monotonic ms, its timer on the worker's upstream heap)
+    .since:             resq 1  ; monotonic ms: since when .clock runs
+    .moved:             resq 1  ; the octets that came of a content, or left of an answer, since then (ha_conn_expire judges by them)
+    .wheel_next:        resq 1  ; the next connection in the same slot; of a closed one: on the worker's list of those (worker.closed)
+    .wheel_from:        resq 1  ; where the pointer to this one stands: in the slot, or in the one before it; 0: it is in no slot
+    .tick:              resq 1  ; the tick at which it is looked at; -1: it is new, or before its judge; 0: closed, and never looked at again
+    .clock:             resd 1  ; CK_*
+    .asked:             resd 1  ; CK_ANSWER, with a rate: 1 once our kernel was asked what the client's has (.acked), which the first look does; .since is then
     .fields:            resq 1  ; httpasm_field[max_fields]; a server's connection has them at the start of the buffer
                                 ; that its first HA_BUFFER_INITIAL octets of input lie in, and gives that buffer back by
                                 ; this pointer: 0 without an input, and with one that HTTP/2 took (its records are the
@@ -519,7 +548,7 @@ C_SEND_QUEUED       equ 0x0400
 C_FIN_SEEN          equ 0x0800
 ; Phase G (upstream.asm): this connection is one the worker opened to an upstream, not one it
 ; accepted. Its block is a conn followed by a upx (struc upx, below); conn.state holds its US_*
-; state, conn.deadline its timer (the worker's upstream heap, not the deadline list: its
+; state, conn.deadline its timer (the worker's upstream heap, not the wheel: its
 ; timeouts are the upstream's, not the server's idle one), conn.fields the response's records.
 ; The dispatchers send its events to ha_up_event, and ha_interest_mask gives its events from its
 ; state; the generic close, reap and free apply to it unchanged.
@@ -553,17 +582,18 @@ CS_BODY_CHUNKED     equ 2       ; decoding a chunked body
 CS_TRAILERS         equ 3       ; reading the chunked body's trailer section
 CS_READY            equ 4       ; the message is complete: the handler may run
 
-; INPUT_PROGRESS conn, octets: request octets just read count as progress (conn.progress, judged
+; INPUT_PROGRESS conn, octets: request octets just read count as progress (conn.moved, judged
 ; by ha_conn_expire) while the connection reads an HTTP/1.1 body (CS_BODY_LENGTH,
-; CS_BODY_CHUNKED, CS_TRAILERS). A head's octets do not: a head must be whole within one idle
-; window, however it trickles in (slowloris). An HTTP/2 connection stays CS_HEAD here; h2_data
-; counts its DATA. Clobbers ecx and the flags.
+; CS_BODY_CHUNKED, CS_TRAILERS). A head's octets do not: a head has its time as a
+; whole, however it trickles in (slowloris). An HTTP/2 connection stays CS_HEAD here; h2_data
+; counts its DATA. Over TLS it is what the records hold that counts (ha_tls_read), and not the records: an
+; octet in each would pass for 22 of them. Clobbers ecx and the flags.
 %macro INPUT_PROGRESS 2
     mov     ecx, [%1 + conn.state]
     sub     ecx, CS_BODY_LENGTH
     cmp     ecx, CS_TRAILERS - CS_BODY_LENGTH
     ja      %%not_a_body
-    add     [%1 + conn.progress], %2
+    add     [%1 + conn.moved], %2
 %%not_a_body:
 %endmacro
 
@@ -602,12 +632,19 @@ struc worker
                                 ; pointers), published into the ring at the turn's end
     .batch_count:       resq 1  ; how many (low dword)
     .ring:              resq 1  ; HA_DELIVER_RING: this worker's ring (struc ring), else 0
-    .lru_head:          resq 1  ; the connection whose deadline comes first
-    .lru_tail:          resq 1
+    ; (2027-01-01) The wheel (clock.asm): every open connection of a server's stands in it, in the slot of the tick at which it is to be looked at (.wheel)
+    .wheel_at:          resq 1  ; the last tick whose slot was looked at
+    .wheel_first:       resq 1  ; nobody is to be looked at before this tick; -1: nobody is there; 0: that has to be found out first (ha_wheel_wait)
+    .wheel_due:         resq 1  ; the connections that this turn has still to judge, linked as in a slot; 0 between two turns
+    .wheel_marks:       resq HA_WHEEL_SLOTS / 64        ; a bit for each slot that has somebody
     .conn_count:        resq 1
-    .now_ms:            resq 1  ; monotonic, refreshed after every wait
+    .now_ms:            resq 1  ; monotonic, read behind every wait and at each turn's end
+    ; (2027-01-01) The clients' time, by which they are waited for (clock.asm): as .now_ms, but that it stood still while the worker was held up.
+    .clients_ms:        resq 1
+    .held_ms:           resq 1  ; for how long that was, all in all
+    .due_ms:            resq 1  ; by when the clock is to be read again (in .now_ms' time) by a worker that nobody holds up: as it was read last, or the end of the wait that began then
     .stop_deadline:     resq 1  ; monotonic ms when stopping forces the remaining connections closed
-    .closed:            resq 1  ; connections closed during this batch, linked by conn.lru_next
+    .closed:            resq 1  ; connections closed during this batch, linked by conn.wheel_next
     .zombies:           resq 1  ; closed connections whose deferred answer has not come yet: a
                                 ; stopping worker waits for them too (within the grace)
     ; HTTP/2 scratch, allocated on the worker's first HTTP/2 connection and shared by all of
@@ -739,9 +776,11 @@ struc worker
     ; inside an upstream's done() where malloc has nothing for it (exchange.asm's .spare). ha_completion_apply takes it before that
     ; call returns, on this worker, so one is enough; and it is no block of malloc's, which completion.lent says.
     .spare:             resb HA_SPARE
-    ; The DATA frames of lent content that are being made (h2.asm). Last, for it is as large as nearly all that a turn touches together, and is needed for lent content alone: in the middle it
+    ; The DATA frames of lent content that are being made (h2.asm). At the end, for it is as large as nearly all that a turn touches together, and is needed for lent content alone: in the middle it
     ; would put a page between them.
     .gather:            resb gather_size
+    ; The wheel's slots: the first connection of each, or 0. Here for the same reason: a turn touches one of them at the most.
+    .wheel:             resq HA_WHEEL_SLOTS
     ; (M4 step 6b) A whole number of cache lines, the workers' array 64-aligned (httpasm_server_create):
     ; each worker starts a line of its own, so every qword field is 8-aligned in every worker - the
     ; size was 1,100 octets until then, which left the odd workers' qwords 4 off: LeakSanitizer could
@@ -1032,7 +1071,15 @@ struc h2
     .promises:          resq 1  ; the streams the running handler promised, newest first (linked by
                                 ; h2stream.promised), settled when it returns (h2_dispatch); else 0
     .resting:           resd 1  ; H2R_*
-    .spare:             resd 1
+    .waiting:           resd 1  ; (2027-01-01) how many streams are in .held and .lent
+    ; (2027-01-01) The time of the connection's streams (H2_CLOCK, h2.asm): it stands still while the socket is full, for nothing is read from the client then
+    .still:             resq 1  ; monotonic ms: since when it stands; 0: it goes
+    .stood:             resq 1  ; ms: how long it has stood in all
+    .block_since:       resq 1  ; in it: when the field block began that is open (.block_stream)
+    ; (2027-01-01) The clock of the connection's window, for which all who are in .held or .lent wait together, in turn: how long that was, and what the client let through meanwhile, for any
+    ; of them (ha_h2_expire). Its runs are added up until no stream is open (h2_close): whoever lets an octet through from time to time would begin one after the other.
+    .window_waited:     resq 1  ; ms of the connection's own time. While somebody waits, less the time at which that began: with the time now it is how long they have waited (h2_waits)
+    .window_taken:      resq 1  ; the content octets that went, whoever waited or not
     ; (2027-01-01) The streams whose content waits and whose own window would let some go (struc h2links; h2_waits). Whoever may let something go looks here, and never at
     ; all that the client has open.
     .held:              resb h2links_size   ; copied content, which the connection's window holds back: .send_window is 0 or less where somebody is here (but within h2_resume_held)
@@ -1044,7 +1091,8 @@ struc h2
     .opened:            resq 1  ; streams the peer opened (rapid-reset accounting)
     .glitch_tokens:     resq 1  ; the glitch budget left, in thousandths of a glitch (h2_glitch)
     .glitch_time:       resq 1  ; monotonic ms the budget was last refilled to
-    .swept:             resq 1  ; monotonic ms the streams were last judged (ha_h2_sweep)
+    .heard:             resq 1  ; monotonic ms: when the client's last frame came, whatever it was (ha_h2_expire asks for one behind a long silence)
+    .ping_at:           resq 1  ; monotonic ms: when it was asked for one; 0: nothing is asked of it
     .state:             resd 1  ; H2S_*
     .flags:             resd 1  ; H2F_*
     .last_stream:       resd 1  ; the highest stream id the peer opened
@@ -1122,6 +1170,8 @@ H2F_NOTICE          equ 0x04    ; a graceful stop's first GOAWAY (last stream 2^
 H2F_NOTICE_ACKED    equ 0x08    ; the PING sent after that GOAWAY came back: everything the client
                                 ; sent before it saw the notice has arrived (RFC 9113 6.8's round
                                 ; trip), so an idle connection may now close with the final GOAWAY
+H2F_UNSEEN          equ 0x10    ; (2027-01-01) the connection's judge came while its output waited, or its handshake lasted, and left its streams alone: they are
+                                ; looked at once their time goes on (ha_clock_goes_on)
 H2F_ADVERTISED      equ 0x20    ; (M4 step 7d) a final answer on this connection carried an Alt-Svc - the
                                 ; server's HTTP/3 advertisement or the handler's own: the next ones go without
                                 ; the server's (ha_h2_respond)
@@ -1156,8 +1206,10 @@ struc h2stream
     .head:              resq 1  ; the request's fields and their strings, a block of their own; 0: they lie behind the stream, in its own
     .tail:              resq 1  ; the trailers' fields and strings, one block, or 0
     .conn:              resq 1
-    .moved:             resq 1  ; DATA octets in either direction since .moved_since (ha_h2_sweep)
-    .moved_since:       resq 1  ; monotonic ms the stream's current window began
+    .moved:             resq 1  ; DATA octets since .moved_since: of its request's content those that came, of its answer's those that left (ha_h2_expire)
+    .moved_since:       resq 1  ; since when its client is waited for, with a content, or with a window of this stream's: in the connection's own time (H2_CLOCK). While it is in
+                                ; h2.held or h2.lent that time stands still, for there it is the connection's window that it waits for, or the socket: then
+                                ; this is how long it ran until then, as a negative number (h2_waits). While the program has the request it says nothing
     ; (M4 step 8) A stream this side promised (HSF_PUSHED):
     .promised:          resq 1  ; promised by the running handler: the next of h2.promises' list (0 at
                                 ; its end) - read once, when the handler returns
@@ -1426,6 +1478,8 @@ struc quicw
     .table_key:         resq 2  ; SipHash-1-3's key, drawn at each start (client IDs are attacker-chosen)
     .heap:              resb qheap_size     ; the timer heap (timers.asm)
     .now:               resq 1  ; CLOCK_MONOTONIC in microseconds, refreshed after every wait
+    .clients:           resq 1  ; (2027-01-01) the clients' time as it was then, us: worker.clients_ms, of which a turn counts for a tick at the most. What a client owes is
+                                ; waited for by this one, and everything else, timers of ours among it, goes by .now
     .pending:           resq 1  ; connections with something to send this turn (qconn.pending_next)
     .all:               resq 1  ; every connection the worker holds (qconn.all_next), zombies not
     .strays:            resq 1  ; datagrams other workers handed over (a lock-free stack of struc stray)
@@ -1502,6 +1556,8 @@ struc qconn
     .lent_octets:       resq 1  ; that buffer's octets, as ha_buffer_take said them
     .kept:              resq 1  ; (2026-12-31) what the program keeps with the connection, as conn.kept: written once, by its word on the client's
                                 ; certificate or by the first request that gives something; or 0. server.connection_end gets it back
+    .look:              resq 1  ; (2027-01-01) when its judge has to come (qd_judge), us: what its client owes may be late by then. UINT64_MAX: nobody waits for anything
+    .since:             resq 1  ; since when its handshake is waited for, by the clients' time (quicw.clients); and once that is over, since when it was
     .ids:               resb QCONN_IDS * QCONN_ID
 endstruc
 QCONN_SIZE          equ (qconn_size + 63) / 64 * 64     ; the core's connection follows, 64-aligned
@@ -1534,6 +1590,7 @@ struc hqconn
     .streams:           resq 1  ; the streams with a request in progress or an answer unacknowledged
     .count:             resd 1
     .pad:               resd 1
+    .idle_since:        resq 1  ; when the last of them left, by the clients' time; or 0 (qconn.since counts then)
 endstruc
 
 struc hqstream
@@ -1639,6 +1696,8 @@ struc h3conn
                                 ; waits for a segment (H3C_GOAWAY_WAITING)
     .held:              resd 1  ; .hold's octets
     .opening_length:    resd 1  ; .opening's octets
+    .idle_since:        resq 1  ; (2027-01-01) when the last stream left .streams, by the clients' time, or 0 (qconn.since counts then); and, once our GOAWAY went to an idle client, when that was
+    .taken:             resq 1  ; the octets of all answers that the client acknowledged: what each of them is judged by, from when it was given (h3stream.counted)
     .hold:              resb H3_HOLD    ; the peer's decoder-stream instruction not whole yet (our encoder's input)
     .opening:           resb H3_OPENING ; our control stream's octets: its type and SETTINGS, which the core reads until
                                 ; they are acknowledged (the control stream never ends: RFC9114-6.2.1-2#4)
@@ -1668,6 +1727,7 @@ struc h3uni
     .next:              resq 1
     .id:                resq 1
     .type:              resq 1  ; HTTPASM_H3_STREAM_* once its type came, -1 before
+    .since:             resq 1  ; when its first octets came, us
     .reader:            resb HTTPASM_H3_READER_SIZE
 endstruc
 
@@ -1717,6 +1777,15 @@ struc h3stream
     .loan:              resq 1  ; the answer's content where it is the program's own memory (struc loan): a write of its own, with the FIN,
                                 ; behind .answer's, and the core's to read until the FIN is acknowledged or our side is reset, which
                                 ; ends the stream, and the loan with it (h3_free); or 0
+    ; (2027-01-01) What its client is waited for with (ha_h3_expire), one thing at a time: the rest of the head, from the stream's first octets on; the content, from the
+    ; head's end on (H3Q_CONTENT); and, once it is answered, that it takes the answer, from when that was given.
+    .since:             resq 1  ; since when it is, by the clients' time (quicw.clients); 0: nothing was asked for yet (a request that comes whole never is)
+    .counted:           resq 1  ; what had come or gone by then: of a content its octets (0, or what a window before had); of an answer h3conn.taken
+    .acked:             resq 1  ; the octets of ours that the client acknowledged on this stream, from its first on
+    .length:            resq 1  ; and those that there are in all, once it is answered: up to the FIN
+    .shut_before:       resq 1  ; where no rate is set, and an answer's own limit holds it back: what ha_quic_shut said as its last window began, us
+    .shut_acked:        resq 1  ; and .acked as it was then; both 0 in the first one, and where there is a rate
+    .shut_held:         resq 1  ; for how long the worker had been held up by then, or by when the answer was given, us: ha_quic_shut knows nothing of that
     .path:              resb httpasm_quic_path_size     ; (2026-12-31) our address and the client's as its request went to the program
                                 ; (httpasm_exchange_local, _peer): a connection may move, and its program's threads ask when they like. A promised
                                 ; request has those of the one that it was promised on
@@ -1756,6 +1825,7 @@ H3Q_ANSWER_WAITING  equ 0x40000 ; (M4 step 8c) the answer is made (.answer, .ans
                                 ; closing connection's and the answer was lost
 H3Q_LOAN_BEHIND     equ 0x80000 ; ... and it has no FIN: the lent content (.loan) goes behind it, the next write
 H3Q_HELD            equ 0x100000    ; (2026-12-31) the request is whole, and waits for the program's word on its client's certificate (QF_HELD)
+H3Q_CONTENT         equ 0x200000    ; (2027-01-01) its head is over, and .since is the content's time
 
 ; ---- functions shared between the driver's files ----
 extern ha_date_format       ; (rdi = 32-octet buffer) -> the current IMF-fixdate, rax = its second
@@ -1774,12 +1844,30 @@ extern ha_conn_respond      ; (rdi = conn, esi = status, rdx = fields, ecx = cou
                             ;   the body's loan or 0)
 extern ha_head_judge        ; (rdi = a decoded head's httpasm_hpack_output, rsi = its httpasm_request, rdx = the server, r9d = the version's limit for one
                             ;   name or value, or 0) -> eax 0, or the status that refuses it: 414, 431
-extern ha_lru_touch         ; (rdi = conn): the deadline moves to now + idle, to the list's tail
+; The time that a server's TCP connections have (clock.asm):
+extern ha_clock_start       ; (rdi = conn, esi = CK_*): its client is waited for something else from now on; nothing while the handshake or the linger lasts
+extern ha_clock_set         ; (rdi = conn, esi = CK_*): the same, whatever runs. Both keep rdi
+extern ha_clock_goes_on     ; (rdi = conn): a handshake is over, or an answer out: the clock of what comes next
+extern ha_h2_heard          ; (rdi = conn, rdx = its struct h2): its client's silence begins now, and a PING that waited for an answer is forgotten
+extern ha_due_by            ; (rdi = conn, esi = ms, 1 at the least): it is looked at in so many at the latest; keeps rdi
+extern ha_conn_full         ; (rdi = conn): its socket takes no more now: C_WANT_WRITE, an answer's clock, and the interest in room
+extern ha_conn_drained      ; (rdi = conn): nothing of its output waits any more
+extern ha_answer_ms         ; (rdi = server, rsi = octets taken, rax = octets left) -> rax: the ms that an answer's client has in all, by server.answer_rate
+extern ha_content_ms        ; (rdi = server, rax = octets that came) -> rax: and that a request's content has, by .body_rate
+extern ha_pace              ; (rdi = server, esi = CK_BODY or CK_ANSWER, r9 = ms that it ran, rdx = octets in that time, rax = octets left) -> rax: the ms that are left of its time, or
+                            ;   0: too slow; edx 1: a new window begins
+extern ha_wheel_leave       ; (rdi = conn): out of the wheel for good
+extern ha_wheel_turn        ; (rdi = worker): those whose tick came are judged
+extern ha_wheel_wait        ; (rdi = worker) -> rax: the ms until the next one, or -1
+extern ha_wheel_any         ; (rdi = worker) -> rax: some connection of its own, or 0
 extern ha_tls_answered      ; (rdi = a struc tlsq): what the program said of a client's certificate, on its connection's worker
 extern ha_qd_judged         ; (rdi = a struc tlsq): the same of a client over QUIC; on the worker, or behind its end
 extern ha_qd_gone           ; (rdi = a qconn that nobody names any more): what the program kept with it goes back, then its memory
 extern ha_h3_let_in         ; (rbx = worker, r13 = qconn): its requests that waited for the program's word go to the handler
-extern ha_conn_expire       ; (rdi = conn) -> eax 1 kept (a new window), 0 to close: its deadline passed
+extern ha_h3_expire         ; (rbx = worker, r13 = qconn) -> rax = the ms until it has to be looked at again, edx 1: it has to close
+extern ha_hq_expire         ; (rbx = worker, r13 = qconn) -> the same of hq-interop, where nothing but an idle client is late
+extern ha_qd_idles          ; (rbx = worker, r13 = qconn, rax = when its last stream left, us, or 0) -> rax = the ms that its client has for a new one, or 0: none
+extern ha_conn_expire       ; (rdi = conn) -> eax: the ms until it has to be looked at again, unless it is closed: what its client has owed for too long
 extern ha_conn_way          ; (rdi = conn) -> rax octets its peer's kernel has, edx 1 more on their way, ecx ms since it let some through
 extern ha_set_interest      ; (rdi = conn): the events waited for follow the connection's flags
 extern ha_collect           ; (rdi = worker, rsi = exchange, deferred): ring delivery - it joins the
@@ -1839,6 +1927,8 @@ extern ha_quic_accept_lent  ; (the core's: httpasm_quic_accept, rdx = the memory
 extern ha_quic_handshake_over   ; (the core's: rdi = connection) -> rax = its handshake's memory, wiped, once it needs it no more; 0: it does
 extern ha_quic_tickets      ; (the core's: rdi = connection) -> eax = 0, or -1: the tickets that TLS held back go to the client now
 extern ha_quic_path_now     ; (the core's: rdi = connection, rsi = an httpasm_quic_path): the path that it is on, into that
+extern ha_quic_shut         ; (the core's: rdi = connection, rsi = a stream's ID, rdx = now, us) -> rax = for how long octets have waited there at the stream's own limit, us
+extern ha_quic_clock        ; (the core's: rdi = connection, rsi = now, us): before something is written to it behind a pause
 extern ha_h2_detect         ; (rdi = conn) -> eax 1 HTTP/2's preface, 0 HTTP/1.1, -1 too few octets to tell,
                             ;   2 an HTTP/2 preface broken after its first line (close silently)
 extern ha_h2_start          ; (rdi = conn) -> eax 0 or -ENOMEM: the connection speaks HTTP/2 from now on
@@ -1862,7 +1952,7 @@ extern ha_h3_promised       ; (rdi = completion): an HTTP/3 promise posted from 
 extern ha_h2_free           ; (rdi = conn): frees the HTTP/2 state; deferred streams are detached
 extern ha_h2_goodbye        ; (rdi = conn): GOAWAY(NO_ERROR) and one best-effort send, before a close
 extern ha_h2_notice         ; (rdi = conn) -> eax 1 if closed: a graceful stop's GOAWAY(2^31 - 1), flushed
-extern ha_h2_sweep          ; (rdi = conn): every stream judged on its own progress; stuck ones 408 or reset
+extern ha_h2_expire         ; (rdi = conn) -> eax ms until the next look, edx 1: it idles: its streams, each on its own, an open field block, the server's PING
 extern ha_h2_renegotiation  ; (rdi = conn): (M3 step 9d) a TLS renegotiation came - RFC 9113 9.2.1's connection
                             ;   error: GOAWAY(PROTOCOL_ERROR), or a close with nothing said before HTTP/2 began
 extern ha_check_fields      ; (rdi = fields, esi = count, edx = HA_CHECK_*) -> eax 0 or HTTPASM_ERROR_*

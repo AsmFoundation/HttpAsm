@@ -142,13 +142,37 @@ internal struct HttpAsmH2Limits
     public uint MaxFrame;
     /// <summary>Octets of HPACK's table, for each direction; default 4096, <see cref="Native.MostTable"/> at the most, or the library refuses to make the server. Footgun: 0 is the default, and <see cref="Native.H2NoTable"/> is none.</summary>
     public uint Table;
-    /// <summary><see cref="Native.H2PlainFields"/>, or 0.</summary>
+    /// <summary><see cref="Native.H2PlainFields"/> and <see cref="Native.H2PingIsActivity"/>, or 0.</summary>
     public uint Flags;
-    /// <summary>0.</summary>
-    public ulong Reserved;
+    /// <summary>Behind so many milliseconds without a frame of the client's the server sends it a PING; 0: never.</summary>
+    public uint PingDelayMs;
+    /// <summary>And so long the client has for a frame then, or its connection ends; default 20000, <see cref="Native.NoLimit"/>: nothing comes of its silence. Without a <see cref="PingDelayMs"/> the library refuses to make the server.</summary>
+    public uint PingTimeoutMs;
 }
 
-/// <summary>The server's settings (httpasm_server_options, 216 octets since HTTP/2's own limits and 184 since those on a part of a head, both 2027-01-01; 168 since the
+/// <summary>How long clients are waited for, by what for (httpasm_server_times, 32 octets), over TCP and over QUIC. A zero goes by <see cref="NativeServerOptions.IdleTimeoutMs"/>, and <see cref="Native.NoLimit"/> waits for as long as it takes.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct HttpAsmServerTimes
+{
+    /// <summary>TLS's handshake, and QUIC's with it, all of it, in milliseconds.</summary>
+    public uint HandshakeMs;
+    /// <summary>The next request's first octet; over HTTP/2 and HTTP/3 for as long as no request is open.</summary>
+    public uint KeepAliveMs;
+    /// <summary>The rest of a head, from its first octet on; over HTTP/2 of a field block that takes more than one frame, and over HTTP/3 the type of a unidirectional stream as well.</summary>
+    public uint HeadMs;
+    /// <summary>Octets a second that a request's content has to bring, all of it taken together since it began.</summary>
+    public uint BodyRate;
+    /// <summary>With a rate: for so many milliseconds nobody judges it. Footgun: a rate without a grace, or a grace without a rate, and the library refuses to make the server; with <see cref="Native.NoLimit"/> there is no grace.</summary>
+    public uint BodyGraceMs;
+    /// <summary>Octets a second at which a client has to take an answer that waits for it.</summary>
+    public uint AnswerRate;
+    /// <summary>With a rate: the least time that the client has for the next piece of one. As with <see cref="BodyGraceMs"/>, both or neither.</summary>
+    public uint AnswerGraceMs;
+    /// <summary>0.</summary>
+    public uint Reserved;
+}
+
+/// <summary>The server's settings (httpasm_server_options, 248 octets since the clients' times, 216 since HTTP/2's own limits and 184 since those on a part of a head, all 2027-01-01; 168 since the
 /// judge of clients' certificates and the connection's end, 2026-12-31; 136 from phase G's two pointers on, which joined after M4
 /// step 11b's xdp_ifindex, 2026-12-12); a zero field takes its default.</summary>
 [StructLayout(LayoutKind.Sequential)]
@@ -163,7 +187,7 @@ internal unsafe struct NativeServerOptions
     public ulong MaxBody;
     /// <summary>Worker threads; default: the CPUs the process may run on.</summary>
     public uint Workers;
-    /// <summary>The idle window in milliseconds; default 60000.</summary>
+    /// <summary>How long a client is waited for where <see cref="Times"/> says nothing, in milliseconds; default 60000.</summary>
     public uint IdleTimeoutMs;
     /// <summary>The IPv4 address, network byte order; 0 is 0.0.0.0. (M4 step 6a: which families listen is
     /// HTTPASM_SERVER_IPV4's rule - <see cref="Native.ServerIpv4"/>.)</summary>
@@ -174,7 +198,7 @@ internal unsafe struct NativeServerOptions
     public ushort Flags;
     /// <summary>The heads' limits.</summary>
     public HttpAsmH1Limits Limits;
-    /// <summary>Octets a second a transfer must keep; default 240.</summary>
+    /// <summary>Octets a second a transfer must keep in each window of <see cref="IdleTimeoutMs"/>, where <see cref="Times"/> has no rate for it; default 240.</summary>
     public uint MinDataRate;
     /// <summary>(M4 step 6a) <see cref="Address6"/>'s interface index, for a link-local address; 0 otherwise.</summary>
     public uint ScopeId;
@@ -222,6 +246,8 @@ internal unsafe struct NativeServerOptions
     public void* ConnectionEndContext;
     /// <summary>HTTP/2's own limits.</summary>
     public HttpAsmH2Limits Http2;
+    /// <summary>How long clients are waited for.</summary>
+    public HttpAsmServerTimes Times;
 }
 
 /// <summary>
@@ -408,6 +434,12 @@ internal static unsafe partial class Native
 
     /// <summary>HTTPASM_H2_PLAIN_FIELDS: an answer's fields are written out each time, and nobody can tell from its length what was in the one before.</summary>
     internal const uint H2PlainFields = 1;
+
+    /// <summary>HTTPASM_H2_PING_IS_ACTIVITY: a PING begins an idle connection's time anew, the ACK to one of the server's own as well. Kestrel's rule, by which a client can hold an idle connection for as long as it likes.</summary>
+    internal const uint H2PingIsActivity = 2;
+
+    /// <summary>HTTPASM_NO_LIMIT: for as long as it takes (<see cref="HttpAsmServerTimes"/>, <see cref="HttpAsmH2Limits.PingTimeoutMs"/>).</summary>
+    internal const uint NoLimit = 0xFFFFFFFF;
 
     /// <summary>HTTPASM_REQUEST_* flags the server reads.</summary>
     internal const uint RequestKeepAlive = 0x0001, RequestContentLength = 0x0002, RequestChunked = 0x0004,

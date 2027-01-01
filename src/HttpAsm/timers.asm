@@ -3,9 +3,9 @@
 ; worker's QUIC connections ordered by their deadline (httpasm_quic_deadline: microseconds on CLOCK_MONOTONIC), so
 ; the worker's wait ends at the earliest one and each turn expires exactly the connections whose time came.
 ;
-; Why a heap: the HTTP/1.1 and HTTP/2 connections share one idle timeout, so their deadlines arrive in the order they
-; were set and a list kept in that order stays sorted (worker.lru_head). A QUIC connection's next deadline is anything
-; from a pacer's microseconds to an idle timeout's minutes, and it moves at nearly every call: only a priority queue
+; Why a heap: what an HTTP/1.1 or HTTP/2 connection is waited for takes from some tenths of a second to minutes, and nobody minds
+; 64 ms more, so those stand in a wheel (clock.asm). A QUIC connection's next deadline is anything
+; from a pacer's microseconds to an idle timeout's minutes, it is kept to the microsecond, and it moves at nearly every call: only a priority queue
 ; keeps the earliest at hand without a walk. Four children per node instead of two: half the levels, and a node's
 ; children sit side by side in the array, so a sift down reads four keys a level where a binary heap reads two keys
 ; on twice as many levels (the d-ary heap's known trade, d = 4 the usual best for timer loads that move keys more

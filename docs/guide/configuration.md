@@ -37,7 +37,7 @@ while other threads run, since every tier computes the same results. See [CPU ti
     client used. Where a container has several addresses, name the one that clients come to.
   - QUIC's datagrams do not go in trains that the kernel cuts, and carry no ECN mark.
   - Nobody says what the other side's kernel has. A peer is seen to move only when our own socket has room again, so
-    `idle_timeout_ms` and `response_timeout_ms` need time for all that a socket holds at the slowest pace you expect. And
+    `idle_timeout_ms`, `times.answer_grace_ms` and `response_timeout_ms` need time for all that a socket holds at the slowest pace you expect. And
     an HTTP/2 connection that carried requests' contents waits for its server's close when the client ends it, unless it
     sent no more than 12,000 octets.
 - **Thread stacks:** a few calls need deep stacks - RSA signing about 48 KiB, loading a private key about 90 KiB, a

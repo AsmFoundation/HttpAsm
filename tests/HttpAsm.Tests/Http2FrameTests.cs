@@ -913,14 +913,18 @@ public sealed class Http2FrameTests
     /// A request that never finishes arriving is cut at the idle timeout. These are a field
     /// block trickled one empty CONTINUATION at a time (slowloris over HTTP/2), and a body sent
     /// below min_data_rate (RUDY: 20 octets a second). Neither is progress, so the connection
-    /// closes with GOAWAY(NO_ERROR) within a few timeouts while the client is still sending.
+    /// closes within a few timeouts while the client is still sending. The block holds up
+    /// everything that the client might still have to say, so its client is at fault:
+    /// INTERNAL_ERROR, as Kestrel says it. The body's stream alone is answered 408, and the
+    /// connection idles from then on, which is no fault: NO_ERROR.
     /// </summary>
     /// <param name="attack">"slow-headers" or "slow-body".</param>
+    /// <param name="says">The GOAWAY's error code.</param>
     [Theory]
-    [InlineData("slow-headers")]
-    [InlineData("slow-body")]
+    [InlineData("slow-headers", InternalError)]
+    [InlineData("slow-body", NoError)]
     [Requirement("RFC9113-9.1-5", "RFC9113-10.5-6#1")]
-    public void CutsSlowRequests(string attack)
+    public void CutsSlowRequests(string attack, uint says)
     {
         Platform.RequireLinuxX64();
         using var server = NewServer(idleMs: 300);
@@ -941,6 +945,7 @@ public sealed class Http2FrameTests
 
         uint? code = null;
         bool closed = false;
+        var heard = new List<H2Frame>();
         for (int i = 0; i < 60 && code is null && !closed; i++)
         {
             try
@@ -961,6 +966,7 @@ public sealed class Http2FrameTests
 
             foreach (H2Frame frame in c.FramesWithin(50))
             {
+                heard.Add(frame);
                 if (frame.Type == GoAway)
                 {
                     code = BinaryPrimitives.ReadUInt32BigEndian(frame.Payload.AsSpan(4));
@@ -968,8 +974,13 @@ public sealed class Http2FrameTests
             }
         }
 
-        Assert.Equal(NoError, code);
+        Assert.Equal(says, code);
         Assert.InRange(clock.ElapsedMilliseconds, 250, 2000);
+        if (attack == "slow-body")
+        {
+            Assert.Equal("408", c.Decoded[1].First(f => f.Name == ":status").Value);
+            Assert.Equal(NoError, BinaryPrimitives.ReadUInt32BigEndian(Assert.Single(heard, f => f is { Type: RstStream, Stream: 1 }).Payload));   // (it may stop sending: the answer is there)
+        }
     }
 
     /// <summary>
@@ -2439,64 +2450,55 @@ public sealed class Http2FrameTests
     }
 
     /// <summary>
-    /// A stream whose request head is still arriving (HEADERS without END_HEADERS, the
-    /// CONTINUATION late) is judged by the stuck-stream sweep like any other: it moved nothing
-    /// in a whole window, so it is answered 408 and ended (RST_STREAM NO_ERROR) with its head
-    /// incomplete. The connection's window is kept meanwhile by another stream's answer, 512 KiB
-    /// of /big (all its window allows; the client may send nothing else, not even a
-    /// WINDOW_UPDATE, between a field block's frames: RFC9113-4.3-10). When the head's
-    /// CONTINUATION then comes, its block is still decoded and only then dropped, its stream
-    /// gone, so the HPACK tables stay in step (RFC9113-4.3-11): the next request's cookie, an
-    /// index into the dynamic entry the late block added, comes out whole.
+    /// An upload's time is over while the field block of its trailers is under way (HEADERS
+    /// without END_HEADERS, the CONTINUATION late): the stream is answered 408 and ended
+    /// (RST_STREAM NO_ERROR), and the connection goes on, for the block began later and has
+    /// time left. When the CONTINUATION then comes, the block is still decoded and only then
+    /// dropped, its stream gone, so the HPACK tables stay in step (RFC9113-4.3-11): the next
+    /// request's cookie, an index into the dynamic entry that the late block added, comes out
+    /// whole.
     /// </summary>
     /// <remarks>
-    /// The window is 512 KiB, under HA_OUTPUT_HIGH (1 MiB): an answer queued past that stops
-    /// the connection's frame processing until the output drains (back-pressure), which kept
-    /// the late head's HEADERS unread, its stream not even opened, while all 8 MiB went out
-    /// (measured under gdb: the sweep ran every window and had nothing to judge).
+    /// Until 2027-01-01 a request's head under way was judged as a stream as well, and this test
+    /// had that. Its block is the connection's business alone now, which nothing else can pass
+    /// (RFC9113-4.3-10): <see cref="CutsSlowRequests"/> has it.
     /// </remarks>
     [Fact]
     [Requirement("RFC9113-4.3-11", "RFC9113-4.3-10")]
-    public void DecodesTheRestOfAHeadWhoseStreamTheSweepEnded()
+    public void DecodesTheRestOfTrailersWhoseStreamEnded()
     {
         Platform.RequireLinuxX64();
-        const string Cookie = "late-entry-from-the-swept-head";     // 20 octets or more: indexed
-        using var server = NewServer(idleMs: 400);
-        using var c = new H2Connection(server.Port, true, (4, 512u << 10));
-        c.SendU32(WindowUpdate, 0, 0x7FFFFFFF - 65535);
-        // /big (512 KiB go, the rest waits) and the late head's start (it stops there) in one
-        // send: handled in one turn, both streams begin at the same instant of the server's
-        // clock, so the head's stream is a whole window old at the connection's first deadline,
-        // when the window's progress (the 512 KiB) earns the connection another and the sweep
-        // judges the streams. Sent apart, the head came a turn later, was a moment too young at
-        // that sweep, and nothing kept the connection past the next deadline.
-        byte[] big = c.RequestBlock("GET", "/big");
-        byte[] block = c.RequestBlock("GET", "/cookie", ("cookie", Cookie));
-        c.SendFrames((Headers, EndHeaders | EndStream, 1, big), (Headers, EndStream, 3, block[..4]));
+        const string Cookie = "late-entry-from-the-trailers";       // 20 octets or more: indexed
+        const int Window = 1_000;
+        using var server = NewServer(idleMs: Window);
+        using var c = new H2Connection(server.Port);
+        c.SendRequest(1, endStream: false, "POST", "/echo");
+        Pause.AtLeast(Window / 2);                                   // the block begins half a window behind its stream, and has so much left when that ends
+        byte[] block = c.Block(("cookie", Cookie));
+        c.SendFrame(Headers, EndStream, 1, block.AsSpan(0, 4));
 
-        var clock = Stopwatch.StartNew();
         bool answered = false, ended = false;
-        while (clock.ElapsedMilliseconds < 3000 && !(answered && ended) && c.ReadFrame() is H2Frame frame)
+        while (!(answered && ended) && c.ReadFrame() is H2Frame frame)
         {
-            answered |= frame.Stream == 3 && frame.Type == Headers;
-            ended |= frame.Stream == 3 && frame.Type == RstStream;
+            answered |= frame is { Stream: 1, Type: Headers };
+            ended |= frame is { Stream: 1, Type: RstStream };
         }
 
-        Assert.True(answered, "the stuck stream was answered 408");
-        Assert.Equal("408", c.Decoded[3].Single(f => f.Name == ":status").Value);
-        Assert.True(ended, "and ended");
-        c.SendFrame(Continuation, EndHeaders, 3, block.AsSpan(4)); // the rest of the head, too late
-        c.SendRequest(5, path: "/cookie", extra: ("cookie", Cookie));
+        Assert.True(answered && ended, $"answered: {answered}, ended: {ended}");
+        Assert.Equal("408", c.Decoded[1].Single(f => f.Name == ":status").Value);
+        c.SendFrame(Continuation, EndHeaders, 1, block.AsSpan(4));  // the rest of the block, too late
+        c.SendRequest(3, path: "/cookie", extra: ("cookie", Cookie));
 
-        Assert.Equal(Cookie + "|1", Encoding.ASCII.GetString(c.ReadResponse(5).Body));
+        Assert.Equal(Cookie + "|1", Encoding.ASCII.GetString(c.ReadResponse(3).Body));
     }
 
     /// <summary>
     /// A connection error found while an answer is still on its way out: the server writes
     /// GOAWAY behind what it holds and serves nothing more, and the connection is to close once
     /// that output is sent (RFC9113-5.4.1-2#2). A client that does not read would hold it open
-    /// on that promise; the window's end closes it instead, even though the window moved (the
-    /// output's first octets went), because a connection that is ending earns no other. The
+    /// on that promise; the window's end closes it instead, with a reset, which takes back
+    /// what the server's kernel still had for it: the client finds what its own kernel took, 16
+    /// KiB or so, and no end of the answers. The
     /// error must be found with output still waiting, which back-pressure normally prevents (no
     /// frame is handled while the output holds more than HA_OUTPUT_HIGH, and none is read
     /// while it waits for the socket). So the three frames come in one send and are handled
@@ -2509,9 +2511,7 @@ public sealed class Http2FrameTests
     /// machine the buffer grew past 3 MB, took both answers whole, and the test failed:
     /// autotuning can reach tcp_wmem's 4 MB.) The client, with a 16 KiB receive buffer, reads
     /// nothing for two seconds, five of the server's 400 ms windows (one second once let a
-    /// late sweep miss the close in one run of 30); the server closes at its window's end; then
-    /// the client finds /a
-    /// whole, /b cut short, and the end.
+    /// late sweep miss the close in one run of 30), and the server has closed by then.
     /// </summary>
     [Fact]
     [Requirement("RFC9113-5.4.1-2#2")]
@@ -2529,19 +2529,13 @@ public sealed class Http2FrameTests
         Pause.AtLeast(2000);                                         // nothing read: the deadline closes it
 
         long received = 0;
-        try
+        while (c.ReadFrame() is H2Frame frame)
         {
-            while (c.ReadFrame() is H2Frame frame)
-            {
-                received += frame.Type == Data ? frame.Payload.Length : 0;
-            }
-        }
-        catch (SocketException e) when (e.SocketErrorCode == SocketError.ConnectionReset)
-        {
-            // The close reset what the client had not read: as good an end as a FIN.
+            received += frame.Type == Data ? frame.Payload.Length : 0;
         }
 
-        Assert.InRange(received, a.Length + 1, a.Length + b.Length - 1);
+        Assert.True(c.WasReset);
+        Assert.InRange(received, 1, a.Length + b.Length - 1);
     }
 
     /// <summary>

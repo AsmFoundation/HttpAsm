@@ -33,7 +33,7 @@ waits without a timeout at all. Nothing ticks. A turn:
    `sendmmsg` per family.
 7. **Memory:** once a second, while there is any, buffers that no connection needed since go back to the allocator, and HTTP/2 connections that were quiet since are
    folded (see [A server's buffers](../memory-and-threads.md#a-servers-buffers)): a bounded number of each a turn.
-8. **Deadlines:** each TCP connection whose window ended is judged (see [Timers and timeouts](timers.md)).
+8. **Deadlines:** each TCP connection whose time may be over is judged (see [Timers and timeouts](timers.md)).
 
 ## Read, serve, send
 

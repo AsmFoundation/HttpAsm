@@ -190,6 +190,10 @@
  *      (2027-01-01) And an HTTP/2 connection with more requests open than it has places for by itself, on a server whose limits allow them: without memory for more
  *      places it ends with INTERNAL_ERROR, behind every answer that came before, and the next connection is served (streams_check, on both backends). A promise of the server's that finds no
  *      place is not made, and its connection goes on. And without a random number there is no such server.
+ *      (2027-01-01) And three HTTP/2 clients whose time is over just when their server gets no memory for a PING, for a 408 or for a reset (late_check, on both backends): what it cannot say it
+ *      does not say, and each connection ends all the same. A judge that went on as if it had said it would hold such a client for good. The same over HTTP/3 (late_h3_child), where a request that is
+ *      too slow loses its stream and nothing else: one for which there is no 408 is reset, and its client idles from then on; where there is no memory either to tell the client's encoder that a
+ *      section was not read, its connection ends; and who idles is told so, for which no memory is needed.
  *
  * Exit status: 0 when every child ended by itself and the exhaustion checks held; 1 with the
  * failing ones listed. "faults exhaustion" (M4 step 6a) runs part 3 alone, in seconds: the quick
@@ -197,7 +201,7 @@
  * NAME" runs one entry of part 4 whole and "faults lasting NAME" one call of part 2, by the names
  * the reports print: a mutation run's judges of one datapath's failures; "faults gso", "faults
  * eagain", "faults defer-nomem" and (M5's client, C5) "faults no-option", "faults one-train" and
- * "faults seal", and (2027-01-01) "faults streams" run part 5's checks one by one.
+ * "faults seal", and (2027-01-01) "faults streams" and "faults late" run part 5's checks one by one.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -720,6 +724,20 @@ static long blocks_left(void)
     return left;
 }
 
+/* late_nomem, late_refused: (2027-01-01) while the first is set, no thread but the scenario's own gets any memory (late_child), and how often one was refused. */
+static _Atomic int late_nomem;
+static _Atomic long late_refused;
+
+/* late_refuses: whether the allocation at hand is one of those: counted then, and errno set. */
+static int late_refuses(void)
+{
+    if (main_thread || !atomic_load(&late_nomem))
+        return 0;
+    atomic_fetch_add(&late_refused, 1);
+    errno = ENOMEM;
+    return 1;
+}
+
 /* guarded: what to ask the C library for so that a guard fits behind n octets: n itself where that is past what a size can say, which no allocator has either. */
 static size_t guarded(size_t n)
 {
@@ -732,6 +750,8 @@ static size_t guarded(size_t n)
  * the library is followed until it is freed (blocks), with a guard behind it. */
 void *malloc(size_t n)
 {
+    if (late_refuses())
+        return NULL;
     if (n == SEAL_BUFFER && seal_counts != NULL) {
         atomic_fetch_add(&seal_counts[atomic_load(&step)], 1);
         if (seal_nomem) {
@@ -762,6 +782,8 @@ static _Atomic uintptr_t places_held;
 
 void *calloc(size_t count, size_t n)
 {
+    if (late_refuses())
+        return NULL;
     if (n == PLACE_OCTETS && count != 0 && count == atomic_load(&refused_places)) {
         atomic_fetch_add(&places_refused, 1);
         errno = ENOMEM;
@@ -783,6 +805,8 @@ void *calloc(size_t count, size_t n)
 
 void *realloc(void *p, size_t n)
 {
+    if (late_refuses())
+        return NULL;
     if (!fails(__builtin_return_address(0))) {
         size_t before = 0;
         uintptr_t site = block_gone(p, &before);
@@ -7329,6 +7353,248 @@ static int streams_check(uint16_t flags, const char *backend)
     return 0;
 }
 
+/* (2027-01-01) ---- HTTP/2 clients whose time is over while there is no memory to tell them so. */
+
+/* LATE_REST_MS: how long late_child's server has nothing to do before it gets no more memory. Its worker looks for spare buffers once a second (HA_BUFFER_REST_MS) and gives back at the second
+ * look what nobody had needed since the first, so whatever it has to say from then on needs a new one. LATE_MS: how long its clients are waited for, from when they connect, and LATE_PING_MS behind
+ * how much silence one is asked for a sign of life: later, for all of them are silent, and the PING for which there is no memory would end the other two before their own time is looked at. */
+enum { LATE_REST_MS = 2500, LATE_MS = 4500, LATE_PING_MS = 6500 };
+
+/* late_owed: what the three clients of late_child's owe: a sign of life, the rest of a content, and the connection's window, for which an answer waits whose stream has its own. */
+static const char *const late_owed[] = { "a sign of life", "a content", "a window" };
+
+/* late_client: connects one of them, which does everything up to what it owes.
+ *   port  the server's; owed  which of late_owed. Returns the connection, or -1 (printed). */
+static int late_client(uint16_t port, int owed)
+{
+    static const char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    static const unsigned char wide[] = { 0, 4, 0, 0x10, 0, 0 };                                    /* SETTINGS_INITIAL_WINDOW_SIZE: 1 MiB, past /big's 256 KiB */
+    static const unsigned char post[] = { 0x83, 0x86, 0x84, 0x41, 1, 'a' };                         /* POST / of "a" */
+    static const unsigned char big[] = { 0x82, 0x86, 0x04, 4, '/', 'b', 'i', 'g', 0x41, 1, 'a' };   /* GET /big */
+    unsigned char out[128];
+    size_t length = sizeof preface - 1;
+    memcpy(out, preface, length);
+    put_frame_into(out, &length, 4, 0, 0, wide, sizeof wide);
+    if (owed == 1) {
+        put_frame_into(out, &length, 1, 0x04, 1, post, sizeof post);                                /* HEADERS, whole, and no END_STREAM */
+        put_frame_into(out, &length, 0, 0, 1, "some", 4);
+    } else if (owed == 2) {
+        put_frame_into(out, &length, 1, 0x05, 1, big, sizeof big);
+    }
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    if (fd < 0 || connect(fd, (struct sockaddr *)&to, sizeof to) != 0 || send(fd, out, length, MSG_NOSIGNAL) != (ssize_t)length) {
+        fprintf(stderr, "faults: late clients: the one that owes %s has no connection (%s)\n", late_owed[owed], strerror(errno));
+        if (fd >= 0)
+            close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* late_child: late_check's child: a server with a time for each of the three, which gets no memory from before that time is over until they are gone; then it serves the next client. Does not return:
+ * exits 0 when each connection ended without a word and every block came back, else 1 (printed).
+ *   flags  the server's: its backend. */
+static void late_child(uint16_t flags)
+{
+    enum { CLIENTS = sizeof late_owed / sizeof late_owed[0] };
+    static char in[1 << 17];
+    httpasm_server_options o;
+    memset(&o, 0, sizeof o);
+    o.handler = handler;
+    o.workers = 1;
+    o.flags = flags;
+    o.address4 = htonl(INADDR_LOOPBACK);
+    o.h2.ping_delay_ms = LATE_PING_MS;
+    o.times.keep_alive_ms = HTTPASM_NO_LIMIT;
+    o.times.body_rate = o.times.answer_rate = 1000000000;       /* (a pace that nobody keeps: the grace is the time) */
+    o.times.body_grace_ms = o.times.answer_grace_ms = LATE_MS;
+    blocks_reset();
+    int error = 0, failed = 1;
+    httpasm_server *s = httpasm_server_create(&o, &error);
+    if (s != NULL && httpasm_server_start(s) == 0) {
+        uint16_t port = httpasm_server_port(s);
+        int fds[CLIENTS];
+        failed = 0;
+        for (int i = 0; i < CLIENTS; i++) {
+            fds[i] = late_client(port, i);
+            failed |= fds[i] < 0;
+        }
+        usleep(LATE_REST_MS * 1000);
+        for (int i = 0; i < CLIENTS && !failed; i++) {
+            ssize_t got;
+            while ((got = recv(fds[i], in, sizeof in, MSG_DONTWAIT)) > 0)
+                ;                               /* its SETTINGS, and what the windows let through of the answer */
+            if (got == 0 || errno != EAGAIN) {
+                fprintf(stderr, "faults: late clients: the one that owes %s was closed before its time\n", late_owed[i]);
+                failed = 1;
+            }
+        }
+        atomic_store(&late_nomem, 1);
+        for (int i = 0; i < CLIENTS && !failed; i++) {
+            struct pollfd p = { .fd = fds[i], .events = POLLIN };
+            ssize_t got = poll(&p, 1, 4 * LATE_MS) == 1 ? recv(fds[i], in, sizeof in, 0) : -1;
+            if (got != 0) {
+                fprintf(stderr, "faults: late clients: the one that owes %s %s without memory (%ld refused)\n", late_owed[i], got > 0 ? "was told so" : "stays", atomic_load(&late_refused));
+                failed = 1;
+            }
+        }
+        atomic_store(&late_nomem, 0);
+        if (!failed && atomic_load(&late_refused) < CLIENTS) {
+            fprintf(stderr, "faults: late clients: %ld blocks refused, not one at least for each of %d\n", atomic_load(&late_refused), CLIENTS);
+            failed = 1;
+        }
+        for (int i = 0; i < CLIENTS; i++)
+            if (fds[i] >= 0)
+                close(fds[i]);
+        static const char next[] = "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
+        if (exchange_raw(port, next, sizeof next - 1) <= 0) {
+            fprintf(stderr, "faults: late clients: nobody is served behind them\n");
+            failed = 1;
+        }
+        httpasm_server_stop(s);
+    } else {
+        fprintf(stderr, "faults: late clients: no server (%d)\n", error);
+    }
+    if (s != NULL)
+        httpasm_server_destroy(s);
+    exit(failed || blocks_left() != 0);
+}
+
+/* LATE_H3_MS: how long the clients of late_h3_child are waited for, whatever they owe. (Nothing here is kept for later as over TCP: each answer has a block of its own.) LATE_H3_CLIENTS: how many they are. */
+enum { LATE_H3_MS = 2000, LATE_H3_CLIENTS = 3 };
+
+/* late_h3_owed: what they owe. */
+static const char *const late_h3_owed[LATE_H3_CLIENTS] = { "the rest of a head", "the rest of a head, and a content", "its next request" };
+
+/* late_h3_client: one of them connects and does everything up to what it owes.
+ *   v  where it goes; port  the server's; owed  which of late_h3_owed. Returns 0, or -1 (printed). */
+static int late_h3_client(struct qp_visitor *v, uint16_t port, int owed)
+{
+    static const uint8_t begun[] = { 0x01, 0x20 };      /* HEADERS, of 32 octets */
+    static uint8_t head[256];                           /* POST / with a content of four octets */
+    size_t length = qp_h3_head(head, "/", 4);
+    if (qp_visit(v, &qp_client_h3, port, 10000) != 0) {
+        fprintf(stderr, "faults: late clients over HTTP/3: the one that owes %s has no connection\n", late_h3_owed[owed]);
+        return -1;
+    }
+    int64_t control = httpasm_quic_stream_open(v->quic, 1), encoder = httpasm_quic_stream_open(v->quic, 1);
+    int refused = httpasm_quic_stream_write(v->quic, (uint64_t)control, qp_h3_control, sizeof qp_h3_control, 0)
+                | httpasm_quic_stream_write(v->quic, (uint64_t)encoder, qp_h3_encoder_first, sizeof qp_h3_encoder_first, 0)
+                | httpasm_quic_stream_write(v->quic, (uint64_t)encoder, qp_h3_encoder_rest, sizeof qp_h3_encoder_rest, 0);
+    if (owed <= 1)
+        refused |= httpasm_quic_stream_write(v->quic, (uint64_t)httpasm_quic_stream_open(v->quic, 0), begun, sizeof begun, 0);
+    if (owed == 1)
+        refused |= httpasm_quic_stream_write(v->quic, (uint64_t)httpasm_quic_stream_open(v->quic, 0), head, length, 0);
+    if (refused)
+        fprintf(stderr, "faults: late clients over HTTP/3: the one that owes %s could not say what it does not owe\n", late_h3_owed[owed]);
+    return refused ? -1 : 0;
+}
+
+/* late_h3_child: late_check's child over HTTP/3: a server with one time for everything, which gets no memory from before that time is over until its clients know; then it serves the next one. Does not return: exits 0
+ * when each lost what it has to lose, and no more, and every block came back, else 1 (printed).
+ *   - The rest of a head: its request is reset (H3_INTERNAL_ERROR), for there is no 408. What the client's encoder has to know goes into the block that the server keeps for that since the encoder's first instruction. So
+ *     the connection goes on, and has no request: its client idles, and once its time is over again the connection closes as any idle one does.
+ *   - The same, and a content on a second request: that one finds the block gone, and the connection ends (H3_INTERNAL_ERROR), or the encoder would wait for that word for good.
+ *   - The next request: the connection closes as it always does. A GOAWAY has room of its own.
+ *   flags  the server's: its backend. */
+static void late_h3_child(uint16_t flags)
+{
+    enum { NO_ERROR = 0x100, INTERNAL_ERROR = 0x102 };
+    static struct qp_visitor clients[LATE_H3_CLIENTS];
+    static uint8_t body[256];
+    struct qp_visitor *head = &clients[0], *both = &clients[1], *idle = &clients[2];
+    httpasm_server_options o;
+    memset(&o, 0, sizeof o);
+    o.handler = handler;
+    o.workers = 1;
+    o.flags = flags;
+    o.address4 = htonl(INADDR_LOOPBACK);
+    o.quic = qp_server_config();
+    o.times.keep_alive_ms = o.times.head_ms = o.times.body_grace_ms = LATE_H3_MS;
+    o.times.body_rate = 1000000000;             /* (a pace that nobody keeps: the grace is the time) */
+    blocks_reset();
+    int error = 0, failed = 1;
+    httpasm_server *s = httpasm_server_create(&o, &error);
+    if (s != NULL && httpasm_server_start(s) == 0) {
+        uint16_t port = httpasm_server_port(s);
+        int there = 0;
+        failed = 0;
+        for (; there < LATE_H3_CLIENTS && !failed; there++)
+            failed = late_h3_client(&clients[there], port, there) != 0;
+        for (uint64_t end = qp_now() + 200000; qp_now() < end && !failed;)      /* (what they said has come, and what they were told is acknowledged) */
+            for (int i = 0; i < there; i++)
+                qp_turn(&clients[i], 5);
+        for (int i = 0; i < there && !failed; i++)
+            if (clients[i].resets != 0 || clients[i].over) {
+                fprintf(stderr, "faults: late clients over HTTP/3: the one that owes %s lost something before its time\n", late_h3_owed[i]);
+                failed = 1;
+            }
+        atomic_store(&late_nomem, 1);
+        for (uint64_t end = qp_now() + 4000 * LATE_H3_MS; qp_now() < end && !failed && !(head->resets && both->over && idle->over);)
+            for (int i = 0; i < there; i++)
+                qp_turn(&clients[i], 5);
+        atomic_store(&late_nomem, 0);
+        if (!failed && (head->resets != 1 || head->reset != INTERNAL_ERROR || head->over || !both->over || both->closed != INTERNAL_ERROR || !idle->over || idle->closed != NO_ERROR)) {
+            for (int i = 0; i < there; i++)
+                fprintf(stderr, "faults: late clients over HTTP/3: without memory the one that owes %s had %d streams reset (%#lx), and its connection %s (%#lx)\n", late_h3_owed[i], clients[i].resets,
+                        (unsigned long)clients[i].reset, clients[i].over ? "ended" : "went on", (unsigned long)clients[i].closed);
+            failed = 1;
+        }
+        if (!failed && atomic_load(&late_refused) < 4) {       /* three times a 408, and once the decoder's word */
+            fprintf(stderr, "faults: late clients over HTTP/3: %ld blocks refused, not four at least\n", atomic_load(&late_refused));
+            failed = 1;
+        }
+        if (!failed && (!qp_until(head, &head->over, 4 * LATE_H3_MS) || head->closed != NO_ERROR)) {
+            fprintf(stderr, "faults: late clients over HTTP/3: whose request was reset without a 408 does not idle: its connection %s (%#lx)\n", head->over ? "ended" : "stays", (unsigned long)head->closed);
+            failed = 1;
+        }
+        for (int i = 0; i < there; i++)
+            qp_leave(&clients[i]);
+        if (qp_h3(0, port, "/", NULL, 0, body, sizeof body, 10000, NULL, 0) < 0) {
+            fprintf(stderr, "faults: late clients over HTTP/3: nobody is served behind them\n");
+            failed = 1;
+        }
+        httpasm_server_stop(s);
+    } else {
+        fprintf(stderr, "faults: late clients over HTTP/3: no server (%d)\n", error);
+    }
+    if (s != NULL)
+        httpasm_server_destroy(s);
+    exit(failed || blocks_left() != 0);
+}
+
+/* late_check: part 5's check of clients whose time is over while there is no memory to tell them so, on one backend.
+ *   child           late_child or late_h3_child: all of it, in a process of its own
+ *   over, held      for the report: what they speak, and what held then
+ *   flags, backend  the server's flag for it, and its name for the report. Returns 0 when it held, else -1 (printed). */
+static int late_check(void (*child)(uint16_t), const char *over, const char *held, uint16_t flags, const char *backend)
+{
+    fflush(NULL);                               /* the child ends with exit(): see spawn */
+    pid_t pid = fork();
+    if (pid == 0) {
+        signal(SIGALRM, hung_dump);
+        alarm(60);
+        child(flags);
+    }
+    int status = 0;
+    if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "faults: late clients over %s (%s): FAILED (status 0x%x)\n", over, backend, status);
+        return -1;
+    }
+    printf("faults: late clients over %s (%s): %s, and the next one was served\n", over, backend, held);
+    return 0;
+}
+
+/* late_checks: late_check over HTTP/2 and over HTTP/3, on both backends. Returns how many did not hold. */
+static int late_checks(void)
+{
+    static const char two[] = "without memory for a PING, a 408 or a reset each connection ended without a word";
+    static const char three[] = "without memory for a 408 a request was reset and its client idled, and without any for its encoder's news its connection ended";
+    return (late_check(late_child, "HTTP/2", two, 0, "epoll") != 0) + (late_check(late_child, "HTTP/2", two, HTTPASM_SERVER_URING, "io_uring") != 0)
+         + (late_check(late_h3_child, "HTTP/3", three, 0, "epoll") != 0) + (late_check(late_h3_child, "HTTP/3", three, HTTPASM_SERVER_URING, "io_uring") != 0);
+}
+
 int main(int argc, char **argv)
 {
     int failures = 0;
@@ -7529,6 +7795,8 @@ int main(int argc, char **argv)
         return seal_check() == 0 ? 0 : 1;      /* (M5's client, C5) part 5's check of the clients' buffers alone */
     if (argc == 2 && strcmp(argv[1], "streams") == 0)
         return streams_check(0, "epoll") + streams_check(HTTPASM_SERVER_URING, "io_uring") == 0 ? 0 : 1;    /* (2027-01-01) part 5's check of many streams alone */
+    if (argc == 2 && strcmp(argv[1], "late") == 0)
+        return late_checks() == 0 ? 0 : 1;          /* (2027-01-01) part 5's check of late clients alone */
     if (argc == 2 && strcmp(argv[1], "exhaustion") == 0)
         return exhaustion_all() == 0 ? 0 : 1;      /* faults exhaustion: part 3 alone (seconds, not minutes) */
     if ((argc == 2 || argc == 3) && strcmp(argv[1], "sites") == 0) {
@@ -7609,10 +7877,11 @@ int main(int argc, char **argv)
     }
     /* 5. (M4 step 6b) The datapath's own rules under the conditions they answer: a route that cannot segment,
      * a full send buffer, a deferred answer refused for memory; (M5's client, C5) clients without memory for whole records; (2027-01-01) an HTTP/2 connection without memory
-     * for more streams. */
+     * for more streams, and a server without memory to tell its clients that their time is over. */
     int datapath_failures = (datapath_check(ROUTE_CANNOT, 0) != 0) + (datapath_check(ROUTE_CANNOT, 1) != 0)
                           + (datapath_check(KERNEL_CANNOT, 0) != 0) + (datapath_check(ONE_TRAIN, 0) != 0)
-                          + (defer_check() != 0) + (seal_check() != 0) + (streams_check(0, "epoll") != 0) + (streams_check(HTTPASM_SERVER_URING, "io_uring") != 0);
+                          + (defer_check() != 0) + (seal_check() != 0) + (streams_check(0, "epoll") != 0) + (streams_check(HTTPASM_SERVER_URING, "io_uring") != 0)
+                          + late_checks();
 
     printf("faults: the children's scenarios: %ld whole, %ld refused at create, %ld at start, %ld at the client's connect, "
            "%ld at its send; HTTPS: %ld at create, %ld at start, %ld at the client's TLS connect, %ld at its send; trust "

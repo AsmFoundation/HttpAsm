@@ -5,7 +5,7 @@ using HttpAsm.AspNetCore.Kestrel.Interop;
 namespace HttpAsm.AspNetCore.Kestrel.Internal;
 
 /// <summary>
-/// How an endpoint's connections over QUIC behave, which carry HTTP/3: what a client may have open and on its way at once, how long it may say nothing, and two keys of the server's own.
+/// How an endpoint's connections over QUIC behave, which carry HTTP/3: what a client may have open and on its way at once, and two keys of the server's own.
 /// </summary>
 /// <remarks>
 /// <para>The keys are new with each start. One seals the proofs of their addresses that clients bring back, where many come at once (a Retry), or with their next connection; the other lets a client know that the server which
@@ -57,15 +57,15 @@ internal sealed unsafe class QuicConfiguration : IDisposable
         CryptographicOperations.ZeroMemory(token);
         _config->Flags = Native.QuicServer;
         _config->TlsServer = tls.Pointer;
-        // As over TCP: a connection that nothing happens on is over after a minute, a client may send 16 MiB on it that nobody has read yet, and 256 KiB of them for one request.
-        _config->MaxIdleTimeout = 60_000;
+        // As on Kestrel QUIC has no idle timeout of this side's: it would end a connection without a word, whose client waits in silence for an answer that takes the app longer. Whom nobody need wait for any longer the
+        // limits say (NativeServer.TimesOf), and a client may have a timeout of its own. As over TCP a client may send 16 MiB on a connection that nobody has read yet, and 256 KiB of them for one request.
         _config->MaxData = 16 << 20;
         _config->MaxStreamDataBidiRemote = 256 << 10;
         _config->MaxStreamDataUni = 64 << 10;
         _config->MaxStreamsBidi = (ulong)requests;
         _config->MaxStreamsUni = (ulong)Math.Max(OwnStreams, streams);
         // (Each by its number in RFC 9000 18.2, as they stand above. What is not said counts as none.)
-        _config->Present = 1ul << 0x01 | 1ul << 0x04 | 1ul << 0x06 | 1ul << 0x07 | 1ul << 0x08 | 1ul << 0x09;
+        _config->Present = 1ul << 0x04 | 1ul << 0x06 | 1ul << 0x07 | 1ul << 0x08 | 1ul << 0x09;
         _config->FirstVersion = Native.QuicVersion1;
         _config->SecondVersion = Native.QuicVersion2;
         _config->Random = Native.FunctionOf("httpasm_tls_random");

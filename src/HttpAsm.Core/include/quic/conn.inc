@@ -287,8 +287,36 @@ struc ha_quic_stream
                                     ; any place in it - while it is not the list's first: the first one's says nothing
     .credit_at:         resq 1      ; (C4h) when the last MAX_STREAM_DATA for half a window consumed went (us; 0: none
                                     ; yet, longer ago than two round trips): the next is timed from it (ha_quic_window_next)
-    .pad5a:             resb 512 - 256 - 16 - 4 - 4 - 8 ; (the slot is 512 octets: HA_QUIC_STREAM_SHIFT)
+    ; (2027-01-01) How long its octets wait at .send_limit, for a peer whose reader does not take them: what our server counts against a client
+    ; that leaves an answer where it is (ha_quic_shut). Everything else that holds a stream back holds all of them back.
+    .shut_since:        resq 1      ; since when some do (us), or 0: none does now
+    .shut_for:          resq 1      ; and how long some did before that, all of it together (us)
+    .pad5a:             resb 512 - 256 - 16 - 4 - 4 - 8 - 8 - 8 ; (the slot is 512 octets: HA_QUIC_STREAM_SHIFT)
 endstruc
+
+; -----------------------------------------------------------------------------
+; HQ_SHUT: octets of a stream wait at its own limit, from now on, unless they did already.
+; HQ_OPENED: its limit was raised, and none waits there any more.
+;   In: rbx = the connection (its .now: the last call's that said one. Writing says none: ha_quic_clock), r12 = the stream. Clobber rax, HQ_OPENED rcx as well, and the flags.
+; -----------------------------------------------------------------------------
+%macro HQ_SHUT 0
+    cmp     qword [r12 + ha_quic_stream.shut_since], 0
+    jne     %%known
+    mov     rax, [rbx + ha_quic_conn.now]
+    mov     [r12 + ha_quic_stream.shut_since], rax
+%%known:
+%endmacro
+
+%macro HQ_OPENED 0
+    mov     rcx, [r12 + ha_quic_stream.shut_since]
+    test    rcx, rcx
+    jz      %%open
+    mov     rax, [rbx + ha_quic_conn.now]
+    sub     rax, rcx
+    add     [r12 + ha_quic_stream.shut_for], rax
+    mov     qword [r12 + ha_quic_stream.shut_since], 0
+%%open:
+%endmacro
 HA_QUIC_WINDOW_MOST equ 1 << 30     ; (C4h) config.window_most at most: a GiB a round trip
 HA_QUIC_STREAM_SHIFT equ 9          ; a stream slot's octets, as a shift (quic_stream.asm's checks hold
                                     ; ha_quic_stream_size to it): every slot index multiplies by it

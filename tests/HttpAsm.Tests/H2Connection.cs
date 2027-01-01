@@ -89,6 +89,9 @@ internal sealed class H2Connection : IDisposable
     /// <summary>How many GOAWAY frames the server sent.</summary>
     public int GoAwayCount { get; private set; }
 
+    /// <summary>Whether the connection's end, which <see cref="ReadFrame"/> tells by null, was a reset: the server took back what was still on its way, and the octets that came may stop anywhere.</summary>
+    public bool WasReset { get; private set; }
+
     /// <summary>
     /// Whether <see cref="ReadFrame"/> answers the server's PINGs with an ACK at once, as a
     /// compliant client must (RFC 9113 6.7). True by default; a test that holds the answer back
@@ -1063,6 +1066,7 @@ internal sealed class H2Connection : IDisposable
             }
             catch (SocketException e) when (e.SocketErrorCode == SocketError.ConnectionReset)
             {
+                WasReset = true;
                 return false;
             }
             catch (IOException e) when (e.InnerException is SocketException inner)
@@ -1070,6 +1074,7 @@ internal sealed class H2Connection : IDisposable
                 // (A stream wraps what a socket says; this class' callers know the socket's own words.)
                 if (inner.SocketErrorCode == SocketError.ConnectionReset)
                 {
+                    WasReset = true;
                     return false;
                 }
 

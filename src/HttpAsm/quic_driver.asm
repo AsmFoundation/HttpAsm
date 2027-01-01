@@ -45,8 +45,14 @@
 ; A client's certificate (2026-12-31). Where the server has someone to judge them (options.tls_judge) the program is asked as the handshake ends (qd_ask),
 ; before the application opens. Until its word comes the connection goes on - the client's SETTINGS and QPACK are taken, its packets acknowledged -, but
 ; no request reaches the program: those that are whole wait on their streams (h3_dispatch, ha_h3_let_in). A refused client's connection closes with
-; its alert as RFC 9001 4.8 has it, CRYPTO_ERROR. There is no window for the program's time but the connection's own idle timeout, and a stop closes such a
-; connection as one that is idle: nobody is served yet.
+; its alert as RFC 9001 4.8 has it, CRYPTO_ERROR. The program's time for that is part of the handshake's, and a stop closes such a connection as one that is idle: nobody is
+; served yet.
+;
+; What a client is waited for (2027-01-01; clock.asm has the rules, which are TCP's, and the time is the clients': quicw.clients). A connection is looked at when something may be late (qconn.look,
+; qd_judge): the handshake, the next
+; request, and what the application says of each stream (ha_h3_expire). It is a time of the heap's like the core's own, and the earlier of the two is the key; so an early look costs the core a
+; question, for each of its timers looks at the clock itself, and nobody has a second heap. Nobody who starts to wait has to say so: a connection that has a request is looked at each time that
+; the shortest of a request's times may have run out (server.quic_look_ms), and an idle one once its time is over.
 ;
 ; The stop (ha_qd_stop): no new connections; a connection with no exchange in progress is closed at once
 ; (CONNECTION_CLOSE, NO_ERROR); the others when their exchanges end, or at the grace's end (ha_qd_force); a closing
@@ -76,6 +82,8 @@ extern ha_h3_goaway                         ; (the stop: GOAWAY first)
 extern ha_h3_context                        ; (create: HTTP/3's settings as the 0-RTT context)
 extern ha_notify_worker
 extern httpasm_tls13_alpn                   ; (c, &name): the protocol ALPN chose, its octets
+
+    times -(HTTPASM_NO_LIMIT != 0xFFFFFFFF) db 0    ; (the largest number of ms there is: no time is longer)
 
 extern ha_tls_forget_chain                  ; engine.asm: (rdi = a connected server's TLS connection), clobbers nothing
 
@@ -939,7 +947,9 @@ ha_qd_start:
 ; -----------------------------------------------------------------------------
 ; ha_qd_now: the worker's QUIC clock read again: CLOCK_MONOTONIC in microseconds (the vDSO's, no system call; the
 ; coarse clock the TCP side reads ticks in milliseconds, too coarse for pacing and acknowledgment delays).
-;   In: rbx = the worker (with QUIC). Out: rax = now (also in quicw.now). Clobbers the caller-saved registers.
+; And the clients' time with it: as now, without the time for which the worker had been held up before this turn (worker.held_ms), and a tick behind the turn's start at the most, for that is all
+; that read_clock will count of a turn that takes longer. So it never goes back.
+;   In: rbx = the worker (with QUIC; its .now_ms and .held_ms as read_clock left them). Out: rax = now (also in quicw.now; the clients' in quicw.clients). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global ha_qd_now:function hidden (ha_qd_now.end - ha_qd_now)
 align 16
@@ -956,6 +966,14 @@ ha_qd_now:
     add     rax, rcx
     mov     rcx, [rbx + worker.quic]
     mov     [rcx + quicw.now], rax
+    mov     rdx, [rbx + worker.now_ms]
+    add     rdx, HA_TICK_MS
+    imul    rdx, rdx, 1000
+    cmp     rdx, rax
+    cmova   rdx, rax
+    imul    r8, [rbx + worker.held_ms], 1000
+    sub     rdx, r8
+    mov     [rcx + quicw.clients], rdx
     add     rsp, 24
     ret
 .end:
@@ -1385,6 +1403,7 @@ qd_new:
     mov     [rax + qconn.quic], rcx
     mov     dword [rax + qconn.heap_index], HA_HEAP_NONE
     mov     qword [rax + qconn.deadline], -1
+    mov     qword [rax + qconn.look], -1
     mov     rcx, [rsp + 8]
     mov     [rax + qconn.lent], rcx
     mov     rcx, [rsp + 16]
@@ -1555,6 +1574,16 @@ qd_start_connection:
     or      dword [r13 + qconn.flags], QF_HANDSHAKE
     inc     dword [r12 + quicw.handshakes]
     mov     rax, [rbx + worker.server]
+    ; From here on its handshake is waited for. (Looked at once the shortest of all times is over: who is through by then has all of the next one.)
+    mov     rcx, [r12 + quicw.clients]
+    mov     [r13 + qconn.since], rcx
+    mov     edx, [rax + server.clock_ms + CK_HANDSHAKE * 4]
+    mov     esi, [rax + server.quic_look_ms]
+    cmp     edx, esi
+    cmova   edx, esi
+    imul    rdx, rdx, 1000
+    add     rdx, [r12 + quicw.now]
+    mov     [r13 + qconn.look], rdx
     cmp     qword [rax + server.tls_judge], 0
     je      .tickets_told
     mov     rdi, [r13 + qconn.quic]         ; (its TLS connection is its first member) Who judges certificates also says who gets a ticket for the next time.
@@ -1871,9 +1900,14 @@ qd_events:
     call    qd_remove
 .opened:
     cmp     qword [r13 + qconn.app], 0
-    jne     .event                          ; (open since its early data: a session that goes on, about whose client nobody is asked)
+    jne     .through                        ; (open since its early data: a session that goes on, about whose client nobody is asked)
     call    qd_ask
     call    qd_open_application             ; (none for a client that was refused: it closes)
+.through:
+    test    dword [r13 + qconn.flags], QF_HELD
+    jnz     .event                          ; (not over before the program's word is there: ha_qd_judged)
+    mov     rax, [r12 + quicw.clients]
+    mov     [r13 + qconn.since], rax
     jmp     .event
 .closed:
     or      dword [r13 + qconn.flags], QF_ENDED
@@ -2009,6 +2043,8 @@ ha_qd_judged:
     jz      .let_in
     call    qd_lent_back
 .let_in:
+    mov     rax, [r12 + quicw.clients]
+    mov     [r13 + qconn.since], rax        ; its handshake is over now, and its next request waited for
     cmp     qword [r13 + qconn.app], 0
     je      .sent                           ; (none could open: the connection closes)
     call    ha_h3_let_in                    ; (HTTP/3's: a held connection opens no other, qd_open_application)
@@ -2116,7 +2152,7 @@ qd_open_application:
 
 ; -----------------------------------------------------------------------------
 ; qd_send: a connection sends until it has nothing due - each burst written into a slot of the send area and made a
-; message - then its next deadline goes into the heap. A connection the core says is CLOSED ends; so does one that
+; message - then its next deadline goes into the heap, the core's or when its judge has to come. A connection the core says is CLOSED ends; so does one that
 ; closes while the worker stops (its close went out: a stopping server waits out no closing period), and one started
 ; and closed at once (QF_DISCARD).
 ;   In: rbx = the worker, r12 = its quicw, r13 = the connection (off the send list). Keeps rbx, rbp, r12-r15. Clobbers
@@ -2161,7 +2197,9 @@ qd_send:
 .deadline:
     mov     rdi, [r13 + qconn.quic]
     call    httpasm_quic_deadline
-    mov     rdx, rax
+    mov     rdx, [r13 + qconn.look]
+    cmp     rax, rdx
+    cmovb   rdx, rax                        ; the core's, or its judge's
     lea     rdi, [r12 + quicw.heap]
     mov     rsi, r13
     call    ha_heap_set
@@ -2288,7 +2326,7 @@ ha_qd_gone:
 ; -----------------------------------------------------------------------------
 ; ha_qd_input: a turn's QUIC input, after its events (worker_main's .events_done): the clock read again, the datagrams
 ; other workers handed over, then every timer that came due - each connection out of the heap, expired, its events
-; taken, on the send list. It runs before the turn's ring delivery, so a request either completes (a stray's, a
+; taken, what its client owes judged where that is due, on the send list. It runs before the turn's ring delivery, so a request either completes (a stray's, a
 ; timer's events that waited for room) is published with the turn's; and before its answers, so a stream an answer
 ; writes is the one these left.
 ;   In: rbx = the worker (with QUIC). Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
@@ -2315,6 +2353,11 @@ ha_qd_input:
     mov     rsi, r13
     call    ha_heap_remove                  ; out until its send pass puts it back (this file's header)
     call    qd_expire
+    mov     rax, [r12 + quicw.now]
+    cmp     [r13 + qconn.look], rax
+    ja      .judged
+    call    qd_judge                        ; (what came in this turn is read: who is late only because its worker was busy has all of it counted)
+.judged:
     call    qd_pend
     jmp     .timers
 .out:
@@ -2397,7 +2440,92 @@ ha_qd_timeout:
 .end:
 
 ; -----------------------------------------------------------------------------
-; qd_close: a connection the driver closes (the stop's): an HTTP/3 connection with H3_NO_ERROR as the application's
+; qd_judge: what a connection's client has owed for too long. The handshake, with the program's word on the client's certificate in it (QF_HELD), has server.clock_ms's CK_HANDSHAKE; the rest
+; is the application's to say: each stream its own time, and an idle client the one until its next request (ha_h3_expire, ha_hq_expire). A connection whose time is over closes as one of a stop
+; does (qd_close), and nothing new is dispatched on it.
+;   One that closes already has no time: the core's closing period ends it.
+;   In: rbx = the worker, r12 = its quicw, r13 = the connection (its events taken). Out: qconn.look says when to come again. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+qd_judge:
+    push    r14                             ; (aligned for the calls)
+    mov     qword [r13 + qconn.look], -1
+    test    dword [r13 + qconn.flags], QF_ENDED | QF_CLOSING
+    jnz     .out
+    mov     rcx, [rbx + worker.server]
+    mov     r14d, HTTPASM_NO_LIMIT          ; nobody has asked for another look yet
+    test    dword [r13 + qconn.flags], QF_HANDSHAKE | QF_HELD
+    jz      .application
+    mov     r14d, [rcx + server.quic_look_ms]   ; it may be over at any moment
+    mov     r8d, [rcx + server.clock_ms + CK_HANDSHAKE * 4]
+    cmp     r8d, HTTPASM_NO_LIMIT
+    je      .application
+    mov     rax, [r12 + quicw.clients]
+    sub     rax, [r13 + qconn.since]
+    xor     edx, edx
+    mov     ecx, 1000
+    div     rcx
+    sub     r8, rax
+    jle     .close
+    cmp     r8, r14
+    cmovb   r14, r8
+.application:
+    cmp     qword [r13 + qconn.app], 0
+    je      .later                          ; none yet (or none that could open: that connection closes)
+    cmp     dword [r13 + qconn.app_kind], QA_H3
+    je      .h3
+    call    ha_hq_expire
+    jmp     .said
+.h3:
+    call    ha_h3_expire
+.said:
+    test    edx, edx
+    jnz     .close
+    cmp     rax, r14
+    cmovb   r14, rax
+.later:
+    imul    r14, r14, 1000                  ; (HTTPASM_NO_LIMIT as well: then it is looked at in 49 days)
+    add     r14, [r12 + quicw.now]          ; (the clients' time never goes faster than this: nobody is late before)
+    mov     [r13 + qconn.look], r14
+.out:
+    pop     r14
+    ret
+.close:
+    or      dword [r13 + qconn.flags], QF_CLOSING
+    call    qd_close
+    jmp     .out
+
+; -----------------------------------------------------------------------------
+; ha_qd_idles: what is left of the time that an idle client has for its next request (server.clock_ms's CK_IDLE): since its last stream left, or since its handshake was over.
+;   In: rbx = the worker, r13 = the connection, rax = when its last stream left (by the clients' time, us), or 0. Out: rax = ms, or 0: it is over. Clobbers rcx, rdx and the flags.
+; -----------------------------------------------------------------------------
+global ha_qd_idles:function hidden (ha_qd_idles.end - ha_qd_idles)
+align 16
+ha_qd_idles:
+    mov     rcx, [r13 + qconn.since]
+    cmp     rax, rcx
+    cmovb   rax, rcx
+    mov     rcx, [rbx + worker.quic]
+    mov     rcx, [rcx + quicw.clients]
+    sub     rcx, rax
+    mov     rax, rcx
+    xor     edx, edx
+    mov     ecx, 1000
+    div     rcx
+    mov     rcx, rax
+    mov     rdx, [rbx + worker.server]
+    mov     eax, [rdx + server.clock_ms + CK_IDLE * 4]
+    cmp     eax, HTTPASM_NO_LIMIT
+    je      .out
+    sub     rax, rcx
+    jns     .out
+    xor     eax, eax
+.out:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; qd_close: a connection the driver closes (the stop's, or its judge's): an HTTP/3 connection with H3_NO_ERROR as the application's
 ; error (RFC9114-5.2-11#2: a graceful shutdown ends so; M4 step 7c), any other with QUIC's NO_ERROR.
 ;   In: r13 = the connection. Out: eax the core's answer (-1 when closing already: its close goes out anyway). Clobbers
 ;   the caller-saved registers.

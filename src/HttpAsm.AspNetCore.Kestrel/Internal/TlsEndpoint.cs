@@ -68,6 +68,8 @@ internal sealed unsafe class TlsEndpoint : IDisposable
 
     /// <summary>Whether clients over TCP are not told that there is HTTP/3.</summary>
     private readonly bool _hidesHttp3;
+    /// <summary>How long a client has for its handshake, over QUIC as over TCP. (On Kestrel over TCP alone: its QUIC is .NET's, which has ten seconds whatever the app says.) One time for the endpoint, whatever name a client asks for, as on Kestrel.</summary>
+    private readonly TimeSpan _handshakeTimeout;
     /// <summary>All configurations that were made, to be freed. Under its own lock: workers add what the callback names.</summary>
     private readonly List<TlsConfiguration> _all = [];
     /// <summary>Has the tickets' keys renewed.</summary>
@@ -91,6 +93,7 @@ internal sealed unsafe class TlsEndpoint : IDisposable
         _logger = logger;
         _selector = https.Settings.ServerCertificateSelector;
         _hidesHttp3 = hidesHttp3;
+        _handshakeTimeout = https.Settings.HandshakeTimeout;
         try
         {
             if ((protocols & HttpProtocols.Http1AndHttp2) != 0)
@@ -125,6 +128,7 @@ internal sealed unsafe class TlsEndpoint : IDisposable
     {
         if (_overTcp is not null)
             settings.Tls = _overTcp.First.Pointer;
+        settings.Times.HandshakeMs = NativeServer.Milliseconds(_handshakeTimeout);
         if (_quic is not null)
         {
             settings.Quic = _quic.Pointer;

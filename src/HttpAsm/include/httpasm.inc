@@ -22,26 +22,44 @@ struc httpasm_h2_limits
     .max_frame:         resd 1  ; a frame's octets, its header not counted (SETTINGS_MAX_FRAME_SIZE): 16384, the default, to 16777215
     .table:             resd 1  ; HPACK's table, for each direction (SETTINGS_HEADER_TABLE_SIZE); default 4096, 16 MiB at the most; HTTPASM_H2_NO_TABLE: none
     .flags:             resd 1  ; HTTPASM_H2_*
-    .reserved:          resd 2  ; 0
+    .ping_delay_ms:     resd 1  ; behind so long a silence of the client's it is sent a PING; 0: none is
+    .ping_timeout_ms:   resd 1  ; and then it has so long for any frame, or the connection ends; default 20000
 endstruc
 
 HTTPASM_H2_NO_TABLE         equ 0xFFFFFFFF  ; .table: HPACK keeps nothing from one head to the next
 HTTPASM_H2_PLAIN_FIELDS     equ 1       ; .flags: an answer's fields are written out each time, none by what a head before it had
+HTTPASM_H2_PING_IS_ACTIVITY equ 2       ; .flags: a PING, and the ACK to one of ours, begins an idle connection's time anew
 
 ; -----------------------------------------------------------------------------
-; httpasm_server_options (httpasm.h): 216 octets. Zero fields take their defaults.
+; httpasm_server_times (httpasm.h): how long clients are waited for, by what for (32 octets). Zero fields take their defaults, which go by .idle_timeout_ms.
+; -----------------------------------------------------------------------------
+struc httpasm_server_times
+    .handshake_ms:      resd 1  ; TLS's handshake, and QUIC's with it, all of it
+    .keep_alive_ms:     resd 1  ; the next request's first octet; HTTP/2 and HTTP/3: for as long as no request is open
+    .head_ms:           resd 1  ; the rest of a head; HTTP/2: of a field block; HTTP/3: the type of a unidirectional stream as well
+    .body_rate:         resd 1  ; octets a second that a content has to bring; default: .min_data_rate, in each window of .idle_timeout_ms
+    .body_grace_ms:     resd 1  ; with a rate: from when on it is judged. 0 without one, and not with one
+    .answer_rate:       resd 1  ; octets a second at which an answer that waits has to be taken; the same default
+    .answer_grace_ms:   resd 1  ; with a rate: the least time that its next piece has
+    .reserved:          resd 1  ; 0
+endstruc
+
+HTTPASM_NO_LIMIT            equ 0xFFFFFFFF  ; in any of them but a grace, and in httpasm_h2_limits.ping_timeout_ms: for as long as it takes
+
+; -----------------------------------------------------------------------------
+; httpasm_server_options (httpasm.h): 248 octets. Zero fields take their defaults.
 ; -----------------------------------------------------------------------------
 struc httpasm_server_options
     .handler:           resq 1  ; void (*)(void *context, httpasm_exchange *exchange)
     .context:           resq 1
     .max_body:          resq 1  ; request bodies past this get 413; default 1 MiB
     .workers:           resd 1  ; worker threads; default: the CPUs this process may run on
-    .idle_timeout_ms:   resd 1  ; idle and request-head timeout; default 60000
+    .idle_timeout_ms:   resd 1  ; how long a client is waited for where .times says nothing; default 60000
     .address4:          resd 1  ; (6a) IPv4 in network order; 0 = 0.0.0.0 (HTTPASM_SERVER_IPV4's rule)
     .port:              resw 1  ; 0: any free port (httpasm_server_port tells which), every family's
     .flags:             resw 1  ; HTTPASM_SERVER_*
     .limits:            resb httpasm_h1_limits_size
-    .min_data_rate:     resd 1  ; octets a second a transfer keeps to outlive idle_timeout_ms; default 240
+    .min_data_rate:     resd 1  ; octets a second a transfer keeps in each window of .idle_timeout_ms, where .times has no rate for it; default 240
     .scope_id:          resd 1  ; (6a) address6's interface index (a link-local address's), else 0
     .tls:               resq 1  ; HTTPS (M2 step 5): const httpasm_tls13_server_config *, or 0 for cleartext
     ; How requests reach the caller (httpasm.h): exactly one of .handler and .ring_slots.
@@ -71,6 +89,7 @@ struc httpasm_server_options
     .connection_end:    resq 1  ; void (*)(void *context, void *state), as such a connection is gone
     .connection_end_context: resq 1 ; its first argument
     .h2:                resb httpasm_h2_limits_size ; (2027-01-01) HTTP/2's own limits
+    .times:             resb httpasm_server_times_size ; (2027-01-01) how long clients are waited for
 endstruc
 
 HTTPASM_TLS_LATER           equ -1      ; from .tls_judge: httpasm_tls_answer says it

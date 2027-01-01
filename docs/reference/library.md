@@ -60,6 +60,6 @@ uint32_t httpasm_abi_version(void);
  * 105 httpasm_alt_svc (C4c), 106 httpasm_decoder_io, 110 httpasm_redirect, 111 httpasm_cookie_request,
  * 112 httpasm_cookie, 113 httpasm_cookies_options, 114 httpasm_md5_ctx, 115 httpasm_challenge,
  * 116 httpasm_auth_param, 117 httpasm_digest_request, 118 httpasm_upstream_proxy, 119 httpasm_socks (C5),
- * 122 httpasm_h2_limits (2027-01-01); 0 for any other value. */
+ * 122 httpasm_h2_limits, 123 httpasm_server_times (2027-01-01); 0 for any other value. */
 uint32_t httpasm_struct_size(uint32_t which);
 ```

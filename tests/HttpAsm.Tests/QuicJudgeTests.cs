@@ -106,6 +106,88 @@ public sealed class QuicJudgeTests
     }
 
     /// <summary>
+    /// The program's time for its word is a part of the handshake's (httpasm_server_times), and the client's own another: half of it here. A client that is judged for longer than the rest is closed, and none of its requests is served; but not sooner than that, however little time one has that idles, for
+    /// nobody expects it to ask for anything yet. A word that comes behind that is taken, and what it gives to keep comes back.
+    /// </summary>
+    /// <param name="asks">Whether the client has asked for something already.</param>
+    [Theory]
+    [Trait("Heap", "checked")]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TheHandshakesTimeCountsTheWait(bool asks)
+    {
+        Platform.RequireLinuxX64();
+        const int handshake = 900;
+        using QuicServerConfig quic = Config(TlsEngine.ClientAuthRequire);
+        using var judge = new TlsJudge { Verdict = _ => Native.TlsLater };
+        var served = new ConcurrentQueue<string>();
+        using TestServer server = Server(quic, judge, served, times: new() { HandshakeMs = handshake, KeepAliveMs = handshake / 9 });
+        for (int attempt = 1; ; attempt++)
+        {
+            var clock = Stopwatch.StartNew();
+            using var client = new Visitor(server.Port);
+            client.Wire.Quic.Flush();
+            Pause.AtLeast(handshake / 2);
+            Assert.True(client.Wire.Connect());
+            if (asks)
+            {
+                client.Ask("/never");
+            }
+
+            QuicSeen closed = client.Wire.AwaitClose(20_000);
+            long took = clock.ElapsedMilliseconds + Debtor.Moment;
+            Assert.True(took >= handshake, $"{took} ms, and it had {handshake}");
+            Assert.Equal(((ulong)H3Codes.NoError, QuicApi.EfPeer | QuicApi.EfApplication), (closed.A, closed.Flags));
+            Assert.Equal(attempt - 1, judge.Ended.Count);
+            Assert.Equal(0, judge.Next().Answer(state: 9));
+            Assert.Equal(Enumerable.Repeat((nint)9, attempt), judge.EndedStates(attempt));
+            Assert.Empty(served);
+            if (took <= handshake + 250)
+            {
+                return;
+            }
+
+            Assert.True(attempt < 8, $"{took} ms at the last, and it had {handshake}");
+        }
+    }
+
+    /// <summary>Whoever is let in has all of an idle client's time for what it asks next: the program's time was not its own, and here it was more than that, some of it on the worker itself. Behind it the connection closes.</summary>
+    [Fact]
+    public void WhoIsLetInHasAWholeTime()
+    {
+        Platform.RequireLinuxX64();
+        const int keepAlive = 500;
+        using QuicServerConfig quic = Config(TlsEngine.ClientAuthRequire);
+        using var judge = new TlsJudge
+        {
+            Verdict = static _ =>
+            {
+                Pause.AtLeast(300);
+                return Native.TlsLater;
+            },
+        };
+        var served = new ConcurrentQueue<string>();
+        using TestServer server = Server(quic, judge, served, times: new() { HandshakeMs = 20_000, KeepAliveMs = keepAlive });
+        long best = long.MaxValue;
+        for (int left = 8; left > 0 && best > keepAlive + 250; left--)
+        {
+            using var client = new Visitor(server.Port);
+            Assert.True(client.Wire.Connect());
+            TlsJudge.Question question = judge.Next();
+            client.Wire.Quic.Run(2 * keepAlive);
+            Assert.Null(client.Wire.Closed);
+            var clock = Stopwatch.StartNew();
+            Assert.Equal(0, question.Answer());
+            Assert.Equal((ulong)H3Codes.NoError, client.Wire.AwaitClose(20_000).A);
+            long took = clock.ElapsedMilliseconds + Debtor.Moment;
+            Assert.True(took >= keepAlive, $"{took} ms, and it had {keepAlive}");
+            best = Math.Min(best, took);
+        }
+
+        Assert.True(best <= keepAlive + 250, $"{best} ms at the best, and it had {keepAlive}");
+    }
+
+    /// <summary>
     /// What a client sends in one datagram with the end of its handshake, its first requests as a rule, is served behind the program's word on its certificate alone, however soon that comes: whoever is refused has none of it served,
     /// though the worker reads it in the same go.
     /// </summary>
@@ -1352,13 +1434,21 @@ public sealed class QuicJudgeTests
     /// <param name="judge">The judge.</param>
     /// <param name="served">Gets each path as it is served.</param>
     /// <param name="workers">How many workers.</param>
+    /// <param name="times">How long its clients are waited for (default: the library's own times).</param>
     /// <returns>The server.</returns>
-    private static TestServer Server(QuicServerConfig quic, TlsJudge judge, ConcurrentQueue<string> served, uint workers = 1) =>
-        new(x =>
+    private static TestServer Server(QuicServerConfig quic, TlsJudge judge, ConcurrentQueue<string> served, uint workers = 1, ServerTimes times = default)
+    {
+        TestServer.OptionsEdit judged = With(quic, judge);
+        return new(x =>
         {
             served.Enqueue(x.Target);
             x.Respond(200, x.Target);
-        }, workers, edit: With(quic, judge));
+        }, workers, edit: (ref ServerOptions o) =>
+        {
+            judged(ref o);
+            o.Times = times;
+        });
+    }
 
     /// <summary>Asks for two things on a connection of either protocol.</summary>
     /// <param name="client">The client.</param>
