@@ -22,6 +22,9 @@
  *     no other, and an authority holds nothing of that kind;
  *   - a raw target changes nothing else: with an 'x' in the place of each such character, the
  *     first rule reads the same head, every other octet of the request and its fields alike.
+ * (2027-01-01) And with a limit for the request-line and one for the field lines (max_line, max_section), each an octet
+ * below what the head has there, just that, or an octet above: what is too long by a model of its own (lengths)
+ * is refused for that and nothing else, and all else has the outcome that it has without them - at once and in pieces.
  * A broken requirement aborts with its reason (FUZZ_CHECK), which libFuzzer reports as a crash.
  */
 #include "fuzz.h"
@@ -37,15 +40,63 @@ typedef struct parse {
 } parse;
 
 /* parse_once: parses buf[0..len) from a fresh scan_from (or the one in p->scan when resume is
- * nonzero), into a zeroed outcome, so unwritten parts compare equal between parses. raw: 1 for
- * raw targets; without them no limits are given at all, which is a caller's shortest way. */
-static void parse_once(parse *p, const uint8_t *buf, size_t len, int resume, int raw)
+ * nonzero), into a zeroed outcome, so unwritten parts compare equal between parses. limits: as the parser
+ * takes them; NULL: none are given, which is a caller's shortest way. */
+static void parse_once(parse *p, const uint8_t *buf, size_t len, int resume, const httpasm_h1_limits *limits)
 {
-    static const httpasm_h1_limits limits = { .flags = HTTPASM_H1_RAW_TARGETS };
     size_t scan = resume ? p->scan : 0;
     memset(p, 0, sizeof *p);
     p->scan = scan;
-    p->result = httpasm_h1_parse_request(buf, len, &p->scan, raw ? &limits : NULL, &p->request, p->fields);
+    p->result = httpasm_h1_parse_request(buf, len, &p->scan, limits, &p->request, p->fields);
+}
+
+/* parse_in_reads: the same outcome as a connection's reads would give it: the input comes in up to five of them, cut
+ * where hash says, each parse resuming from the scan_from that the last one left, up to the first that is no "more". Returns how many
+ * reads there are, 0 for an input too short to cut (*p is unchanged then); *first is where the first cut is. */
+static size_t parse_in_reads(parse *p, const uint8_t *buf, size_t size, uint64_t hash, const httpasm_h1_limits *limits, size_t *first)
+{
+    size_t cuts[4], count = fuzz_cuts(hash, size, cuts, 4), k;
+    if (count == 0)
+        return 0;
+    *first = cuts[0];
+    parse_once(p, buf, cuts[0], 0, limits);
+    for (k = 1; p->result == 0 && k < count; k++)
+        parse_once(p, buf, cuts[k], 1, limits);
+    if (p->result == 0)
+        parse_once(p, buf, size, 1, limits);
+    return count + 1;
+}
+
+/* lengths: the two parts of a head that have a limit of their own, found here apart from the library: *line, the request-line's octets with
+ * its LF, and *section, the field lines'. What counts ends with the head's empty line, which is not the field lines', or with the first LF that
+ * has no CR before it, where a parse ends too; else with the input, whose last two octets may still become the empty line. A line without an LF is an octet
+ * longer than what there is of it; but of one octet alone nothing is known, for it may be the CR of an empty line, which comes before the head. */
+static void lengths(const uint8_t *buf, size_t size, size_t *line, size_t *section)
+{
+    size_t start = 0, end;
+    while (size - start >= 2 && buf[start] == '\r' && buf[start + 1] == '\n')
+        start += 2;
+    *line = 0;
+    for (end = start; end < size; end++) {
+        if (buf[end] != '\n')
+            continue;
+        if (*line == 0)
+            *line = end + 1 - start;
+        if (end == start || buf[end - 1] != '\r' || (end - start >= 3 && buf[end - 2] == '\n' && buf[end - 3] == '\r')) {
+            end++;
+            break;
+        }
+    }
+    if (*line == 0 && end - start > 1)
+        *line = end - start + 1;
+    *section = end - start > *line + 2 ? end - start - *line - 2 : 0;
+}
+
+/* near: a limit that may be met: a length less one, the length itself or one more, as choice says; never 0, which would be none. */
+static uint32_t near(size_t length, uint64_t choice)
+{
+    size_t limit = length + choice % 3;
+    return limit > 1 ? (uint32_t)(limit - 1) : 1;
 }
 
 /* refused_target: the target of a head that was refused for it, found here apart from the library:
@@ -148,31 +199,28 @@ static int same_parse(const parse *a, const parse *b)
 /* LLVMFuzzerTestOneInput: libFuzzer's entry, once per input. Always returns 0. */
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
-    static parse first[2], now[2], split, plain;
+    static const httpasm_h1_limits raw_targets = { .flags = HTTPASM_H1_RAW_TARGETS };
+    static parse first[2], now[2], split, plain, limited;
     if (size > FUZZ_MAX)
         return 0;
     uint64_t hash = fuzz_hash(data, size);
+    size_t line, section, cut = 0, reads;
+    lengths(data, size, &line, &section);
+    const httpasm_h1_limits both = { .flags = HTTPASM_H1_RAW_TARGETS, .max_line = near(line, hash >> 32), .max_section = near(section, hash >> 40) };
     for (size_t t = 0; t < FUZZ_TIERS; t++) {
         httpasm_cpu_limit(fuzz_caps[t]);
         uint8_t *buf = fuzz_place(data, size);
         for (int raw = 0; raw < 2; raw++) {
-            parse_once(&now[raw], buf, size, 0, raw);
+            const httpasm_h1_limits *limits = raw ? &raw_targets : NULL;
+            parse_once(&now[raw], buf, size, 0, limits);
             check_parse(&now[raw], buf, size, raw);
 
-            /* Resumption: the input arrives in up to four reads (cut where the input's hash says),
-             * each parse resuming from the scan_from the last one left, as a connection's partial
-             * reads would; the first complete answer, or the whole input's, must be the one-shot
-             * result. */
-            size_t cuts[4], count = fuzz_cuts(hash, size, cuts, 4), k = 0;
-            if (count != 0) {
-                parse_once(&split, buf, cuts[0], 0, raw);
-                for (k = 1; split.result == 0 && k < count; k++)
-                    parse_once(&split, buf, cuts[k], 1, raw);
-                if (split.result == 0)
-                    parse_once(&split, buf, size, 1, raw);
+            /* Resumption: the first complete answer, or the whole input's, must be the one-shot result. */
+            reads = parse_in_reads(&split, buf, size, hash, limits, &cut);
+            if (reads != 0) {
                 check_parse(&split, buf, size, raw);
-                FUZZ_CHECK(same_parse(&now[raw], &split), "raw %d in %zu reads (first cut at %zu): %lld, whole: %lld", raw, count + 1,
-                           cuts[0], (long long)split.result, (long long)now[raw].result);
+                FUZZ_CHECK(same_parse(&now[raw], &split), "raw %d in %zu reads (first cut at %zu): %lld, whole: %lld", raw, reads,
+                           cut, (long long)split.result, (long long)now[raw].result);
             }
 
             if (t == 0)
@@ -187,6 +235,24 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             FUZZ_CHECK(same_parse(&now[0], &now[1]) && now[0].scan == now[1].scan, "%lld (error %u), with raw targets %lld (error %u)",
                        (long long)now[0].result, now[0].request.error, (long long)now[1].result, now[1].request.error);
 
+        /* The two lengths: past a limit it is refused for that, the line first; within both it is what it is without them. */
+        uint16_t why = line > both.max_line ? HTTPASM_ERROR_LINE_TOO_LONG : section > both.max_section ? HTTPASM_ERROR_HEAD_TOO_LARGE : 0;
+        parse_once(&limited, buf, size, 0, &both);
+        reads = parse_in_reads(&split, buf, size, hash, &both, &cut);
+        if (reads == 0)
+            split = limited;
+        for (int whole = 0; whole < 2; whole++) {
+            const parse *p = whole ? &limited : &split;
+            if (why != 0)
+                FUZZ_CHECK(p->request.error == why && p->result == (why == HTTPASM_ERROR_LINE_TOO_LONG ? -414 : -431) && p->scan == 0,
+                           "line %zu of %u, field lines %zu of %u, whole %d (first cut at %zu): %lld (error %u)", line, both.max_line, section,
+                           both.max_section, whole, cut, (long long)p->result, p->request.error);
+            else
+                FUZZ_CHECK(same_parse(&now[1], p), "line %zu of %u, field lines %zu of %u, whole %d (first cut at %zu): %lld (error %u), without limits %lld",
+                           line, both.max_line, section, both.max_section, whole, cut, (long long)p->result, p->request.error,
+                           (long long)now[1].result);
+        }
+
         /* A raw target stands for itself: an 'x' in the place of each character that makes it one,
          * where it lies, leaves a head that the first rule reads in the same way. */
         if (now[1].result > 0 && (now[1].request.flags & HTTPASM_REQUEST_RAW_TARGET)) {
@@ -198,7 +264,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 else if (target[i] == '%' || fuzz_raw_octet(target[i]))
                     target[i] = 'x';
             }
-            parse_once(&plain, buf, size, 0, 0);
+            parse_once(&plain, buf, size, 0, NULL);
             plain.request.flags |= HTTPASM_REQUEST_RAW_TARGET;
             FUZZ_CHECK(same_parse(&now[1], &plain), "a raw target: %lld; with letters in its place: %lld (error %u)",
                        (long long)now[1].result, (long long)plain.result, plain.request.error);

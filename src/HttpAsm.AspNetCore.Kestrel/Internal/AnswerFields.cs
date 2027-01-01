@@ -25,6 +25,8 @@ internal sealed unsafe class AnswerFields
 
     /// <summary>Whether an answer that names no Server gets the one of <see cref="ServerName"/>.</summary>
     private readonly bool _addsServer;
+    /// <summary>The app's ResponseHeaderEncodingSelector (null: it has none). What it says of a name it may say otherwise of the next answer's, so the records fit no other answer where there is one.</summary>
+    private readonly Func<string, Encoding?>? _encodings;
     /// <summary>The records, and behind them the names and values that they point at. Pinned for good, so that the pointers hold
     /// from one answer to the next.</summary>
     private byte[] _memory = GC.AllocateUninitializedArray<byte>(Kept, pinned: true);
@@ -38,7 +40,12 @@ internal sealed unsafe class AnswerFields
 
     /// <summary>No records yet.</summary>
     /// <param name="addsServer">Whether an answer that names no Server gets the server's own.</param>
-    internal AnswerFields(bool addsServer) => _addsServer = addsServer;
+    /// <param name="encodings">The app's ResponseHeaderEncodingSelector: by a header's name the encoding of its values, or null for ASCII; null: it has none.</param>
+    internal AnswerFields(bool addsServer, Func<string, Encoding?>? encodings = null)
+    {
+        _addsServer = addsServer;
+        _encodings = encodings;
+    }
 
     /// <summary>The records, <see cref="Count"/> of them, good until the next <see cref="Write"/>.</summary>
     internal HttpAsmField* Records => (HttpAsmField*)Unsafe.AsPointer(ref _memory[0]);
@@ -74,7 +81,7 @@ internal sealed unsafe class AnswerFields
     {
         int count = 0;
         long octets = 0;
-        bool hasServer = false, single = names.Length <= _names.Length;
+        bool hasServer = false, single = names.Length <= _names.Length && _encodings is null;
         for (int i = 0; i < names.Length; i++)
         {
             string name = names[i];
@@ -84,11 +91,12 @@ internal sealed unsafe class AnswerFields
             if (IsDropped(name, multiplexed))
                 continue;
             hasServer |= Same(name, "Server");
+            Encoding encoding = EncodingOf(name);
             for (int k = 0; k < several; k++)
                 if (values[i][k] is { } value)
                 {
                     count++;
-                    octets += name.Length + (long)Trimmed(value).Length;
+                    octets += name.Length + (long)encoding.GetByteCount(Trimmed(value));
                 }
         }
         bool addsServer = _addsServer && !hasServer;
@@ -111,17 +119,18 @@ internal sealed unsafe class AnswerFields
             if (single)
                 (_names[i], _values[i]) = (name, null);
             int several = values[i].Count;
+            Encoding encoding = dropped ? Encoding.Latin1 : EncodingOf(name);
             for (int k = 0; k < several; k++)
             {
                 string? value = values[i][k];
                 if (single)
                     _values[i] = value;         // (read once: what a record says and what it is remembered by are one string)
                 if (value is not null && !dropped)
-                    text = Put(record++, last, name, Trimmed(value), text, end);
+                    text = Put(record++, last, name, Trimmed(value), encoding, text, end);
             }
         }
         if (addsServer)
-            Put(record++, last, "Server", ServerName, text, end);
+            Put(record++, last, "Server", ServerName, Encoding.Latin1, text, end);
         if (record != last)
             throw Changed();
         Count = (uint)count;
@@ -147,26 +156,33 @@ internal sealed unsafe class AnswerFields
     /// <returns>What is sent.</returns>
     private static ReadOnlySpan<char> Trimmed(string value) => value.AsSpan().Trim(" \t");
 
-    /// <summary>One record and its octets: the name and the value as Latin-1, for a header's string has one octet in each
-    /// char.</summary>
+    /// <summary>What a name's values are encoded in: what the app's selector says, or Latin-1, which is ASCII here, for a value with anything else is refused where it is set (<see cref="ResponseHeaders"/>).</summary>
+    /// <param name="name">The name.</param>
+    /// <returns>The encoding.</returns>
+    private Encoding EncodingOf(string name) => _encodings?.Invoke(name) ?? Encoding.Latin1;
+
+    /// <summary>One record and its octets: the name, which has one in each char, and the value in its encoding.</summary>
     /// <param name="record">The record.</param>
     /// <param name="last">Where the records end.</param>
     /// <param name="name">The name.</param>
     /// <param name="value">The value.</param>
+    /// <param name="encoding">Its encoding.</param>
     /// <param name="text">Where the octets go.</param>
     /// <param name="end">Where the room for them ends.</param>
     /// <returns>Where the next ones go.</returns>
     /// <exception cref="InvalidOperationException">There is no room for it (<see cref="Changed"/>).</exception>
-    private static byte* Put(HttpAsmField* record, HttpAsmField* last, string name, ReadOnlySpan<char> value, byte* text, byte* end)
+    private static byte* Put(HttpAsmField* record, HttpAsmField* last, string name, ReadOnlySpan<char> value, Encoding encoding, byte* text, byte* end)
     {
-        if (record >= last || name.Length + (long)value.Length > end - text)
+        if (record >= last || name.Length > end - text)
             throw Changed();
         record->Name = text;
         record->NameLength = (uint)Encoding.Latin1.GetBytes(name, new Span<byte>(text, name.Length));
         text += name.Length;
+        if (!encoding.TryGetBytes(value, new Span<byte>(text, checked((int)(end - text))), out int octets))
+            throw Changed();
         record->Value = text;
-        record->ValueLength = (uint)Encoding.Latin1.GetBytes(value, new Span<byte>(text, value.Length));
-        text += value.Length;
+        record->ValueLength = (uint)octets;
+        text += octets;
         record->Id = 0;
         record->Flags = 0;
         record->Reserved = 0;

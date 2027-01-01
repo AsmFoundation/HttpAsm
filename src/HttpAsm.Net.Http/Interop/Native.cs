@@ -84,7 +84,7 @@ internal unsafe struct HttpAsmRequest
     public ulong Connection;
 }
 
-/// <summary>What one HTTP/1.1 head may take (httpasm_h1_limits, 16 octets); a zero field takes its default. The
+/// <summary>What one HTTP/1.1 head may take (httpasm_h1_limits, 32 octets); a zero field takes its default. The
 /// workers engine's server options carry one (<see cref="HttpAsmServerOptions.Limits"/>), left zero.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal struct HttpAsmH1Limits
@@ -97,6 +97,14 @@ internal struct HttpAsmH1Limits
     public uint MaxFields;
     /// <summary>(C5) HTTPASM_H1_JOIN_FOLDS, for whoever reads a trailer section by itself (httpasm_h1_parse_trailers); 0 here: a server's options have no use for it.</summary>
     public uint Flags;
+    /// <summary>A server's: the octets of a request-line, its CRLF counted; 0: no limit but <see cref="MaxTarget"/>'s.</summary>
+    public uint MaxLine;
+    /// <summary>A server's: the octets of a request's field lines together; 0: no limit but <see cref="MaxHead"/>'s.</summary>
+    public uint MaxSection;
+    /// <summary>A server's, over HTTP/2: the octets of one name or value; 0: no limit but <see cref="MaxHead"/>'s.</summary>
+    public uint MaxHttp2Field;
+    /// <summary>The same over HTTP/3.</summary>
+    public uint MaxHttp3Field;
 }
 
 /// <summary>
@@ -162,7 +170,7 @@ internal unsafe struct HttpAsmClientResponse
 }
 
 /// <summary>
-/// The server's settings (httpasm_server_options, 168 octets), as the workers engine fills them: a server that never
+/// The server's settings (httpasm_server_options, 184 octets), as the workers engine fills them: a server that never
 /// listens (HTTPASM_SERVER_NO_LISTEN) whose workers carry the handler's requests to upstreams. A zero field takes its
 /// default. The ASP.NET Core server's project mirrors the same structure for its own use.
 /// </summary>

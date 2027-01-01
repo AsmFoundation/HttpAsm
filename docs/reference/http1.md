@@ -25,6 +25,7 @@ HTTP/1.1 (RFC 9112), sans-I/O
  *   < 0  -status (400, 414, 417, 431, 501 or 505): answer with that status and close the
  *        connection. request->error names the rule. *scan_from is reset to 0.
  * limits may be NULL (every default); fields must hold limits->max_fields records (default 128).
+ * How a head is cut into pieces changes nothing about its outcome.
  * Lines must end in CRLF (a bare LF is refused). A Transfer-Encoding with Content-Length, in an
  * HTTP/1.0 message, or whose final coding is not chunked is refused. Codings other than chunked
  * answer 501 for now. A target holds a URI's characters, unless limits->flags says

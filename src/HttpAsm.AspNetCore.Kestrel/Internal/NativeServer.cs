@@ -119,9 +119,7 @@ internal sealed class NativeServer
             settings.ScopeId = (uint)six.ScopeId;
             settings.Flags |= Native.ServerIpv6;
         }
-        // Browsers send characters that no URI may hold (fetch("/search?tags=a|b")), and Kestrel answers such a request: an application that moves over
-        // from it finds the same. (The library's own default is 400, for its other callers put a target into a URI or a page as it is.)
-        settings.Limits.Flags = Native.H1RawTargets;
+        settings.Limits = HeadLimits(options.Limits);
         settings.Port = (ushort)port;
         // One version of HTTP alone: TLS says so by its own protocols, and without it the library tells the other's clients. (HTTP/3 needs TLS, so in the clear it is as if nobody had named it: Kestrel goes on so as well.)
         if (tls is not null)
@@ -160,6 +158,34 @@ internal sealed class NativeServer
         if (dispatcher.Delivery == NativeDelivery.Ring)
             dispatcher.StartTakers(server);
         return new NativeServer(server, handle, dispatcher, tls, logger);
+    }
+
+    /// <summary>
+    /// What a request's head may take, as Kestrel's limits say it: the request line, all header lines together, how many of them, and over HTTP/2 and HTTP/3 a single name or value. The library's own limits for a head as a whole, and for a
+    /// target, are set to what none within these reaches.
+    /// </summary>
+    /// <param name="limits">The app's limits.</param>
+    /// <returns>The library's. Its number of header lines may be more than the library takes (<see cref="Native.MostFields"/>): the server is not started with such, and <see cref="KestrelSettings"/> says so.</returns>
+    internal static HttpAsmH1Limits HeadLimits(KestrelServerLimits limits)
+    {
+        uint line = (uint)limits.MaxRequestLineSize, section = (uint)limits.MaxRequestHeadersTotalSize;
+        // (The shortest header has an octet, so there is no room for more of them than for octets: a limit that leaves their number open asks for no more records than that.)
+        uint fields = Math.Min((uint)limits.MaxRequestHeaderCount, section);
+        // Over HTTP/1.1 a head is its line, its header lines and the empty line, and some empty lines that a client may send before it, which the library counts as well. Over HTTP/2 and HTTP/3 it counts 32 octets on top for each field.
+        ulong head = Math.Max((ulong)line + section + 2 + 1_024, section + 32UL * fields);
+        return new HttpAsmH1Limits
+        {
+            MaxHead = (uint)Math.Min(head, uint.MaxValue),
+            MaxTarget = line,
+            MaxFields = fields,
+            MaxLine = line,
+            MaxSection = section,
+            MaxHttp2Field = (uint)limits.Http2.MaxRequestHeaderFieldSize,
+            MaxHttp3Field = (uint)limits.Http3.MaxRequestHeaderFieldSize,
+            // Browsers send characters that no URI may hold (fetch("/search?tags=a|b")), and Kestrel answers such a request: an application that moves over
+            // from it finds the same. (The library's own default is 400, for its other callers put a target into a URI or a page as it is.)
+            Flags = Native.H1RawTargets,
+        };
     }
 
     /// <summary>Asks the kernel for a port in the ordinary way, and gives it back: it says no where anybody listens there.</summary>

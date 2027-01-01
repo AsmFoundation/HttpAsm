@@ -626,6 +626,7 @@ public sealed class AspNetCoreSideBySideTests
             else
                 builder.WebHost.UseHttpAsm(options =>
                 {
+                    options.AllowHostHeaderOverride = true;     // (as above)
                     options.Listen(IPAddress.Loopback, 0);
                     Three(options);
                     options.Workers = 2;

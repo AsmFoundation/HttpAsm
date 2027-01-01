@@ -9,6 +9,7 @@ using HttpAsm.AspNetCore.Kestrel.Interop;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Primitives;
 using KestrelNative = HttpAsm.AspNetCore.Kestrel.Interop.Native;
@@ -337,16 +338,17 @@ public sealed class AspNetCoreHeadersTests
 
     /// <summary>
     /// Host is one string for all requests that name the same one, and another's as soon as one does; it comes of :authority
-    /// where no line has it, and of the first line that does otherwise.
+    /// where no line has it, and of the first line that does otherwise. With DisableStringReuse each request has one of its own.
     /// </summary>
     [Fact]
     public void HostIsOneStringForAllThatNameIt()
     {
         var headers = new RequestHeaders();
+        RequestRules rules = s_rules;
         string First(string host, bool authority = false)
         {
             headers.Reset();
-            Load(headers, authority ? [("X-A", "a")] : [("X-A", "a"), ("Host", host)], authority ? host : "other.example");
+            Load(headers, authority ? [("X-A", "a")] : [("X-A", "a"), ("Host", host)], authority ? host : "other.example", rules);
             string? told = headers["Host"];
             Assert.Equal(host, told);
             Assert.Same(told, (string?)headers["host"]);
@@ -359,6 +361,81 @@ public sealed class AspNetCoreHeadersTests
         Assert.NotSame(one, First("Example.org"));
         string far = new('h', 300);
         Assert.NotSame(First(far), First(far));     // (too long to rest in a pooled context)
+        rules = new RequestRules(new KestrelServerOptions { DisableStringReuse = true });
+        Assert.NotSame(First("example.org"), First("example.org"));
+    }
+
+    /// <summary>
+    /// Where the app names encodings, an answer's records have each value in the one of its name, several octets for a letter where that is so, and are made anew for each answer, for the app may name another next time. And what changes between the
+    /// two looks at a header, the encoding of its value here or its name, makes no record that is longer than its room.
+    /// </summary>
+    [Fact]
+    public unsafe void TheRecordsAreInTheEncodingsThatTheAppNames()
+    {
+        var random = new Random(3);
+        Encoding?[] encodings = [null, Encoding.Latin1, Encoding.UTF8, Encoding.BigEndianUnicode, Encoding.UTF32];
+        Dictionary<string, Encoding?> named = [];
+        var fields = new AnswerFields(addsServer: false, name => named[name]);
+        int longer = 0;
+        for (int answer = 0; answer < 2_000; answer++)
+        {
+            string[] names = [.. Enumerable.Range(0, random.Next(1, 6)).Select(static i => $"X-{i}")];
+            named = names.ToDictionary(static name => name, _ => Pick(random, encodings));
+            StringValues[] values = [.. names.Select(name => named[name] is null ? "plain" : named[name] == Encoding.Latin1 ? " caf\u00e9\t" : Pick(random, ["\u6771\u4eac", "\ud83d\ude00", "", new string('\u00e9', random.Next(2_000))]))];
+            Assert.False(fields.Are(names, values));
+            fields.Write(names, values, multiplexed: random.Next(2) == 0);
+            Assert.False(fields.Are(names, values));
+            Assert.Equal((uint)names.Length, fields.Count);
+            for (int i = 0; i < names.Length; i++)
+            {
+                HttpAsmField record = fields.Records[i];
+                byte[] expected = (named[names[i]] ?? Encoding.ASCII).GetBytes(values[i].ToString().Trim(' ', '\t'));
+                longer += expected.Length > values[i].ToString().Length ? 1 : 0;
+                Assert.Equal(names[i], Encoding.ASCII.GetString(record.Name, (int)record.NameLength));
+                Assert.Equal(expected, new ReadOnlySpan<byte>(record.Value, (int)record.ValueLength).ToArray());
+            }
+        }
+        Assert.True(longer > 1_000, $"{longer} values had more octets than letters");
+
+        bool second = false;
+        var other = new AnswerFields(addsServer: false, _ => (second = !second) ? Encoding.Latin1 : Encoding.UTF32);
+        Assert.Throws<InvalidOperationException>(() => other.Write(["X-A"], [new string('a', 3_000)], multiplexed: false));
+        Assert.Throws<InvalidOperationException>(() => other.Write(["X-A", "X-B", "X-C"], ["a", "a", "a"], multiplexed: false));       // (1, 4 and 1 octets, and then 4, 1 and 4)
+
+        string[] renamed = ["X-A", "X-B"];
+        int asked = 0;
+        var third = new AnswerFields(addsServer: false, _ =>
+        {
+            if (++asked == 2)                   // (the last thing that the first look asks)
+                renamed[0] = new string('n', 5_000);
+            return Encoding.Latin1;
+        });
+        Assert.Throws<InvalidOperationException>(() => third.Write(renamed, ["a", "a"], multiplexed: false));
+        Assert.Equal(3, asked);                 // (and once more for the name that has grown, before there was room to find)
+    }
+
+    /// <summary>
+    /// Where the app names an encoding for a header of its answer, that name takes any value without a control character, and every other name takes ASCII alone, as by itself.
+    /// </summary>
+    [Fact]
+    public void AnAnswersHeaderTakesWhatItsEncodingHas()
+    {
+        var headers = new ResponseHeaders(static name => name.StartsWith("X-Any", StringComparison.OrdinalIgnoreCase) ? Encoding.UTF8 : null);
+        foreach (string text in new[] { "caf\u00e9", "\u6771\u4eac", "a\tb", "\u0080", "" })
+        {
+            headers["X-Any-1"] = text;
+            headers.Append("x-any-2", text);
+            Assert.Equal(text, (string?)headers["X-Any-1"]);
+        }
+        foreach (string text in new[] { "a\nb", "a\rb", "\0", "\u007f", "\u00e9\n", "\u001f" })
+        {
+            string letter = $"0x{(int)text.First(static c => c is < ' ' or '\u007f'):X4}";
+            Assert.Equal($"Invalid non-ASCII or control character in header: {letter}", Assert.Throws<InvalidOperationException>(() => headers["X-Any-1"] = text).Message);
+            Assert.Throws<InvalidOperationException>(() => headers["X-Any-1"] = new StringValues(["good", text]));
+        }
+        Assert.Equal("Invalid non-ASCII or control character in header: 0x00E9", Assert.Throws<InvalidOperationException>(() => headers["X-Other"] = "caf\u00e9").Message);
+        Assert.Throws<InvalidOperationException>(() => headers["X-Any\u00e9"] = "a");             // (a name is a name)
+        Assert.Throws<InvalidOperationException>(() => headers.Next()["X-Other"] = "caf\u00e9");      // (the next answer's headers go by the same selector)
     }
 
     /// <summary>
@@ -730,6 +807,9 @@ public sealed class AspNetCoreHeadersTests
     /// <returns>The name.</returns>
     private static string Cased(Random random, string name) => random.Next(3) switch { 0 => name.ToLowerInvariant(), 1 => name.ToUpperInvariant(), _ => name };
 
+    /// <summary>The rules of an app that has changed no option.</summary>
+    private static readonly RequestRules s_rules = new(new KestrelServerOptions());
+
     /// <summary>
     /// Has the headers take over a request as the worker hands one over - records and octets in memory that is not .NET's, a
     /// value of no octets without an address, Host with its id - and overwrites and frees that memory at once.
@@ -737,7 +817,8 @@ public sealed class AspNetCoreHeadersTests
     /// <param name="headers">The headers.</param>
     /// <param name="lines">The field lines.</param>
     /// <param name="authority">What the request names as its authority, or null.</param>
-    private static unsafe void Load(RequestHeaders headers, List<(string Name, string Value)> lines, string? authority)
+    /// <param name="rules">What an app's options say; null: what they say by themselves.</param>
+    private static unsafe void Load(RequestHeaders headers, List<(string Name, string Value)> lines, string? authority, RequestRules? rules = null)
     {
         int octets = lines.Sum(line => line.Name.Length + Encoding.UTF8.GetByteCount(line.Value)) + Encoding.UTF8.GetByteCount(authority ?? "");
         int size = lines.Count * sizeof(HttpAsmField) + octets + 1;
@@ -771,7 +852,7 @@ public sealed class AspNetCoreHeadersTests
             request.Authority = Put(authority, out uint authorityLength);
             request.AuthorityLength = authorityLength;
         }
-        Assert.True(headers.Load(&request));
+        Assert.Equal(RequestFault.None, headers.Load(&request, rules ?? s_rules));
         new Span<byte>(memory, size).Fill(0xEE);
         NativeMemory.Free(memory);
     }

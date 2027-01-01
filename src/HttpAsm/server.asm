@@ -257,6 +257,10 @@ httpasm_server_create:
     ; request's it would read what the proxy before it read in another way.
     test    dword [r12 + httpasm_server_options.limits + httpasm_h1_limits.flags], ~HTTPASM_H1_RAW_TARGETS
     jnz     .fail
+    ; Each of a head's fields has a record, and there is room for as many as a head may have in every buffer: a number beyond any head's is a mistake,
+    ; and its room would not fit into the arithmetic.
+    cmp     dword [r12 + httpasm_server_options.limits + httpasm_h1_limits.max_fields], HA_MOST_FIELDS
+    ja      .fail
     ; (M4 step 11b) AF_XDP carries QUIC's datagrams alone: an interface without a QUIC configuration has nothing to
     ; carry, and copy mode's test flag without an interface asks for nothing - each a caller's mistake, refused.
     cmp     dword [r12 + httpasm_server_options.xdp_ifindex], 0
@@ -386,10 +390,11 @@ httpasm_server_create:
     mov     dword [rbx + server.xdp_map], -1
     mov     dword [rbx + server.xdp_prog], -1
     mov     dword [rbx + server.xdp_link], -1
-    mov     rax, [r12 + httpasm_server_options.limits]
-    mov     [rbx + server.limits], rax
-    mov     rax, [r12 + httpasm_server_options.limits + 8]
-    mov     [rbx + server.limits + 8], rax
+    movdqu  xmm0, [r12 + httpasm_server_options.limits]
+    movdqu  [rbx + server.limits], xmm0
+    movdqu  xmm0, [r12 + httpasm_server_options.limits + 16]
+    movdqu  [rbx + server.limits + 16], xmm0
+    times -(httpasm_h1_limits_size != 32) db 0      ; (these two moves are all of it)
     mov     rax, [r12 + httpasm_server_options.tls]
     mov     [rbx + server.tls], rax         ; kept by pointer: it outlives the server (httpasm.h)
     ; The delivery (checked above: exactly one way given), and a full ring's answer.

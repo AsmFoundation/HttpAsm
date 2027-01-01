@@ -13,7 +13,7 @@
 HTTPASM_ABI_VERSION equ 0
 
 ; -----------------------------------------------------------------------------
-; httpasm_server_options (httpasm.h): 168 octets. Zero fields take their defaults.
+; httpasm_server_options (httpasm.h): 184 octets. Zero fields take their defaults.
 ; -----------------------------------------------------------------------------
 struc httpasm_server_options
     .handler:           resq 1  ; void (*)(void *context, httpasm_exchange *exchange)

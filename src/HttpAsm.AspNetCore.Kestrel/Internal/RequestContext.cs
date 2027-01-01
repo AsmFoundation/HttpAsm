@@ -48,6 +48,8 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
 
     /// <summary>The dispatcher this context belongs to: the app, the options, the pool.</summary>
     private readonly Dispatcher<TContext> _dispatcher;
+    /// <summary>What the app's options say of hosts, schemes, strings and encodings (the dispatcher's).</summary>
+    private readonly RequestRules _rules;
     /// <summary>The exchange being served; 0 between requests.</summary>
     private nint _exchange;
     /// <summary>The lane that the request began on, which counts it.</summary>
@@ -104,7 +106,7 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
     /// <summary>The dictionary that the app put in their place (null: none).</summary>
     private IHeaderDictionary? _replacedHeaders;
     /// <summary>The answer's headers.</summary>
-    private ResponseHeaders _responseHeaders = new();
+    private ResponseHeaders _responseHeaders;
     /// <summary>Whether the app has these.</summary>
     private bool _responseHeadersGiven;
     /// <summary>The same as the library takes them, the last answer's until the next one's differ.</summary>
@@ -183,7 +185,9 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
     public RequestContext(Dispatcher<TContext> dispatcher)
     {
         _dispatcher = dispatcher;
-        _fields = new AnswerFields(dispatcher.Options.AddServerHeader);
+        _rules = dispatcher.Rules;
+        _responseHeaders = new ResponseHeaders(_rules.AnswerEncoding);
+        _fields = new AnswerFields(dispatcher.Options.AddServerHeader, _rules.AnswerEncoding);
         _finishLater = () => Resume(_dispatcher.Finishes);
         _completeLater = () => Resume(_dispatcher.Completes);
         Rest();                                 // (a new context starts as Reset leaves a returned one)
@@ -197,9 +201,9 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
     /// </summary>
     /// <param name="exchange">The exchange the handler was given, or that the ring held.</param>
     /// <param name="lane">The calling thread's lane, which has counted the request in.</param>
-    /// <returns>0, or the status of an error for a request that no app may get: 400 where what it says is no text, for its path has a zero in it, or a header is neither ASCII nor UTF-8; 413 where it has a body
-    /// and none may have one (a MaxRequestBodySize of 0, which is the library's word for a default). Then the caller answers it, and nothing but <see cref="Reset"/> may be called of this context.</returns>
-    public int Bind(nint exchange, Lane lane)
+    /// <returns><see cref="RequestFault.None"/>, or why no app may get the request. Then the caller answers it, and nothing but <see cref="Reset"/> may be called of this context.</returns>
+    /// <remarks>An exception of the app's own RequestHeaderEncodingSelector goes to the caller: the request is that one's to answer, and this context no good any more.</remarks>
+    public RequestFault Bind(nint exchange, Lane lane)
     {
         _exchange = exchange;
         _lane = lane;
@@ -208,14 +212,16 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
         Volatile.Write(ref _writable, true);    // (so that another thread that sees this sees an empty buffer too)
         AllowSynchronousIO = _dispatcher.Options.AllowSynchronousIO;        // (with each request: an app may change it while it runs)
         HttpAsmRequest* request = Native.ExchangeRequest(exchange);
-        if (!ReadRequestLine(request) || !_requestHeaders.Load(request))
-            return StatusCodes.Status400BadRequest;
+        if (ReadRequestLine(request) is var line and not RequestFault.None)
+            return line;
+        if (_requestHeaders.Load(request, _rules) is var headers and not RequestFault.None)
+            return headers;
         nuint length;
         byte* octets = Native.ExchangeBody(exchange, &length);
         if (length != 0)
         {
             if (_dispatcher.Options.Limits.MaxRequestBodySize == 0)
-                return StatusCodes.Status413PayloadTooLarge;
+                return RequestFault.Content;
             _received = new RequestBody(octets, length, this);
         }
         // Content-Length above zero, chunked framing, or octets that the worker read: an HTTP/2 request may send DATA
@@ -232,7 +238,7 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
         LocalPort = _dispatcher.LocalPort;
         if (_dispatcher.KeepsClients)
             _client = ClientConnection.Of(exchange);
-        return 0;
+        return RequestFault.None;
     }
 
     /// <summary>
@@ -912,8 +918,8 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
     /// strings (routing and hosting read them for every request).
     /// </summary>
     /// <param name="r">The request, in the worker's memory.</param>
-    /// <returns>False when no app may get its path (<see cref="RequestTarget.Split"/>).</returns>
-    private bool ReadRequestLine(HttpAsmRequest* r)
+    /// <returns>Why no app may get the request: its path (<see cref="RequestTarget.Split"/>) or its :scheme; or <see cref="RequestFault.None"/>.</returns>
+    private RequestFault ReadRequestLine(HttpAsmRequest* r)
     {
         _head = r->MethodId == 2;
         _multiplexed = r->Version >= 20;
@@ -934,23 +940,31 @@ internal sealed unsafe class RequestContext<TContext> : IHttpBodyControlFeature,
         Protocol = r->Version switch { 20 => "HTTP/2", 30 => "HTTP/3", 10 => "HTTP/1.0", _ => "HTTP/1.1" };
         _handshake.Read(Native.ExchangeTls(_exchange));
         Scheme = _handshake.Version != 0 ? "https" : "http";
+        // (CONNECT has no :scheme, and HTTP/1.1 none of its own: a target's that is a whole URI changes nothing, as on Kestrel.)
+        if (_multiplexed && r->SchemeLength != 0 && !Ascii.EqualsIgnoreCase(new ReadOnlySpan<byte>(r->Scheme, (int)r->SchemeLength), Scheme))
+        {
+            string other = Encoding.Latin1.GetString(r->Scheme, (int)r->SchemeLength);
+            if (!_rules.TakesAnyScheme || !Uri.CheckSchemeName(other))
+                return RequestFault.OtherScheme;
+            Scheme = other;
+        }
         var target = new ReadOnlySpan<byte>(r->Target, (int)r->TargetLength);
         // (By the form as well: "a:1" is an authority behind CONNECT. A target with anything but ASCII is made anew each time.)
-        if (r->TargetForm != _lastForm || !Ascii.Equals(target, _lastTarget))
+        if (r->TargetForm != _lastForm || !_rules.KeepsStrings || !Ascii.Equals(target, _lastTarget))
         {
             _lastForm = r->TargetForm;
             _lastTarget = Encoding.Latin1.GetString(target);
             if (!RequestTarget.Split(target, _lastForm, _lastTarget, out _lastPath, out _lastQuery))
             {
                 _lastTarget = string.Empty;     // (no request has this one: so the same path is judged again, and refused again)
-                return false;
+                return RequestFault.ZeroInPath;
             }
         }
         RawTarget = _lastTarget;
         Path = _lastPath;
         QueryString = _lastQuery;
         PathBase = string.Empty;
-        return true;
+        return RequestFault.None;
     }
 
     // ---- what the app's HttpContext finds here -------------------------------------------------------

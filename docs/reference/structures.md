@@ -197,6 +197,8 @@ typedef struct httpasm_request {
                                                    takes (HTTP/2's SETTINGS_MAX_HEADER_LIST_SIZE,
                                                    HTTP/3's SETTINGS_MAX_FIELD_SECTION_SIZE; an
                                                    upstream's: httpasm_upstream_field_limit) */
+/* (2027-01-01) A request again, by httpasm_h1_limits.max_line. */
+#define HTTPASM_ERROR_LINE_TOO_LONG         44  /* 414: the request-line as a whole */
 /* (M5's client, C5) HTTP authentication: why no answer to a challenge was made, or what a server
  * failed to prove. */
 #define HTTPASM_ERROR_AUTH_CHALLENGE        60  /* no Digest challenge that can be answered: another
@@ -454,14 +456,31 @@ typedef struct httpasm_h1_chunked {
 ### `httpasm_h1_limits`
 
 ```c
-/* What one HTTP/1.1 head may take (16 octets). A zero field takes its default. */
+/* What one HTTP/1.1 head may take (32 octets, 16 until 2027-01-01). A zero field takes its default. */
 typedef struct httpasm_h1_limits {
     uint32_t max_head;          /* the head's octets; default 65536 (431 beyond) */
     uint32_t max_target;        /* the request-target's octets; default 8192 (414 beyond) */
-    uint32_t max_fields;        /* field lines; the fields array holds this many; default 128 */
+    uint32_t max_fields;        /* field lines (431 beyond); the fields array holds this many; default 128. HTTP/2 and HTTP/3: fields,
+                                   the pseudo-fields among them. A server's options: 65536 at the most, for each of its
+                                   connections has 32 octets for each while it has input (-EINVAL beyond) */
     uint32_t flags;             /* HTTPASM_H1_RAW_TARGETS for a request (httpasm_h1_parse_request, a server's options),
                                    HTTPASM_H1_JOIN_FOLDS for a trailer section (httpasm_h1_parse_trailers), or 0. Each
                                    reads its own alone; httpasm_server_create refuses any but the first (-EINVAL) */
+    /* (2027-01-01) Limits for a part of a request's head, beside those for all of it: httpasm_h1_parse_request's and
+     * a server's alone. 0: no such limit. A request that passes one of the first two is refused as soon as that much of
+     * it came, whole or not, and whatever else is wrong with it. Footgun: max_head and max_target stay in force beside
+     * them, so who allows a longer line or more field lines here raises those too. */
+    uint32_t max_line;          /* the request-line's octets, its CRLF counted (414 beyond). HTTP/2 and HTTP/3 have no such
+                                   line: the octets of the method, the scheme, the authority and the path together */
+    uint32_t max_section;       /* the octets of all field lines together, their CRLFs counted and the empty line's not (431
+                                   beyond); in a server the trailer section has what the head's left of it. HTTP/2 and
+                                   HTTP/3: those of all names and values, without the 32 a field that RFC 9113 6.5.2 adds
+                                   (max_head counts them), of the head and, by themselves, of the trailer section; and what
+                                   the server announces to clients (SETTINGS_MAX_HEADER_LIST_SIZE,
+                                   _MAX_FIELD_SECTION_SIZE) is then this and not max_head */
+    uint32_t max_h2_field;      /* a server's, over HTTP/2: the octets of one name, or of one value, in the head or in the
+                                   trailer section (431 beyond) */
+    uint32_t max_h3_field;      /* the same over HTTP/3 */
 } httpasm_h1_limits;
 ```
 

@@ -30,7 +30,7 @@ httpasm_server_destroy(server);
 | `max_body` | 1 MiB | a request body past it is answered 413 |
 | `idle_timeout_ms` | 60,000 | an HTTP/1.1 or HTTP/2 connection idle, or a head not complete, this long is closed (HTTP/3: `params.max_idle_timeout`, see [HTTP/3](http3.md)) |
 | `min_data_rate` | 240 octets a second | an HTTP/1.1 or HTTP/2 transfer slower than this is closed at its window's end |
-| `limits` | 65,536-octet heads, 8,192-octet targets, 128 fields | HTTP's head limits (431, 414); and by `limits.flags` whether a target may hold what no URI may ([below](#targets-that-are-no-uris)) |
+| `limits` | 65,536-octet heads, 8,192-octet targets, 128 fields | HTTP's head limits (431, 414), of which [a request's parts](#limits-for-the-parts-of-a-head) may have their own; and by `limits.flags` whether a target may hold what no URI may ([below](#targets-that-are-no-uris)) |
 | `refusal_status`, `refusal_retry_after` | 503, none | a full ring's answer over HTTP/1.1 |
 | `tls` | cleartext | HTTPS (see [HTTPS](https.md)) |
 | `tls_judge`, `tls_judge_context` | nobody is asked | a function that says which clients may come in, by the certificates that they show ([Judging clients' certificates](https.md#judging-clients-certificates); not in 0.1.0-prerelease1) |
@@ -145,6 +145,31 @@ the characters. And `\` is no `/` here, but may be one to whatever opens a file 
 
 **Passing one on:** `httpasm_proxy_handler` sends it to the upstream as it came. A request that you send or post
 yourself needs `HTTPASM_REQUEST_RAW_TARGET` in its own flags; without, it is refused, and nothing is sent.
+
+## Limits for the parts of a head
+
+By itself a server limits a head as a whole (`max_head`), its target and the number of its fields. Its parts can have
+limits of their own (not in 0.1.0-prerelease1), as they have on Kestrel, and the ASP.NET Core server sets them so:
+
+```c
+options.limits.max_line = 16384;        /* the request line: 414 past it */
+options.limits.max_section = 32768;     /* all field lines together: 431 past it */
+options.limits.max_fields = 100;        /* how many of them: 431 past it */
+options.limits.max_target = 16384;      /* this and max_head stay in force beside them */
+options.limits.max_head = 16384 + 32768 + 1024;
+```
+
+- `max_line` counts the request line with its CRLF. HTTP/2 and HTTP/3 have no such line: there it is the method, the
+  scheme, the authority and the path together.
+- `max_section` counts the field lines with their CRLFs, and not the empty line. A chunked body's trailers have what
+  the head left of it. Over HTTP/2 and HTTP/3 it counts all names and values, and clients are told of it.
+- `max_h2_field` and `max_h3_field` limit one name, or one value, over that version.
+
+0, the default, is no such limit. A request that passes `max_line` or `max_section` is refused as soon as so much of it
+has come, and how the network cuts it into pieces changes nothing about its answer.
+
+**Footgun:** a server that raises `max_line` alone still refuses a target past 8,192 octets and a head past 65,536. Over
+HTTP/2 and HTTP/3 `max_head` counts 32 octets more for each field, so leave room for them.
 
 ## Rings
 

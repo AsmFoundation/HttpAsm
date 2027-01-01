@@ -993,6 +993,8 @@ h2_window_update:
 ; MAX_HEADER_LIST_SIZE; the table and frame sizes stay at their defaults, so they are not
 ; sent; ENABLE_PUSH is a client's setting) and a WINDOW_UPDATE raising the connection's
 ; receive window to HA_H2_CONNECTION_WINDOW.
+;   MAX_HEADER_LIST_SIZE is max_head, or max_section where that is set. The RFC has a client count 32 octets more for each field than we do: one that
+;   stays within it is sure to be let in.
 ;   In: rdi = conn. Out: eax = 0, or -ENOMEM. Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 global ha_h2_start:function hidden (ha_h2_start.end - ha_h2_start)
@@ -1081,8 +1083,10 @@ ha_h2_start:
     mov     eax, HA_H2_WINDOW
     bswap   eax
     mov     [rsp + 8], eax
-    mov     word [rsp + 12], 0x0600         ; MAX_HEADER_LIST_SIZE (6): max_head
-    mov     eax, r15d
+    mov     word [rsp + 12], 0x0600         ; MAX_HEADER_LIST_SIZE (6)
+    mov     eax, [r14 + server.limits + httpasm_h1_limits.max_section]
+    test    eax, eax
+    cmovz   eax, r15d
     bswap   eax
     mov     [rsp + 14], eax
     mov     edi, H2_SETTINGS
@@ -2162,6 +2166,15 @@ h2_block_done:
     je      .expectation_failed
     test    eax, eax
     jnz     .bad_request                    ; 400, then the reset (h2_bad_request)
+    lea     rdi, [rsp + B_OUTPUT]
+    lea     rsi, [r13 + h2stream.request]
+    mov     rdx, [rbx + conn.worker]
+    mov     rdx, [rdx + worker.server]
+    mov     r9d, [rdx + server.limits + httpasm_h1_limits.max_h2_field]
+    call    ha_head_judge
+    mov     esi, eax
+    test    eax, eax
+    jnz     .refusal                        ; 414, 431
     test    dword [rsp + B_FLAGS], H2B_EARLY
     jz      .not_early
     or      dword [r13 + h2stream.request + httpasm_request.flags], HTTPASM_REQUEST_EARLY_DATA
@@ -2210,6 +2223,14 @@ h2_block_done:
     test    eax, eax
     jnz     .malformed
     lea     rdi, [rsp + B_OUTPUT]
+    lea     rsi, [r13 + h2stream.request]
+    mov     rdx, [rbx + conn.worker]
+    mov     rdx, [rdx + worker.server]
+    mov     r9d, [rdx + server.limits + httpasm_h1_limits.max_h2_field]
+    call    ha_head_judge
+    test    eax, eax
+    jnz     .trailers_too_large
+    lea     rdi, [rsp + B_OUTPUT]
     mov     rsi, r13
     call    h2_keep_tail
     test    eax, eax
@@ -2220,7 +2241,7 @@ h2_block_done:
     jmp     .out
 
 .trailers_too_large:
-    ; (M4 step 8c) A trailer section past max_head on a stream answered early (413, 417, 431 went out before the
+    ; (M4 step 8c) A trailer section past a limit on a stream answered early (413, 414, 417, 431 went out before the
     ; request ended: HSF_ANSWERED - nothing is dispatched before END_STREAM, so an answered stream still reading is
     ; an early one) is not answered 431 again: a second final HEADERS breaks RFC 9113 8.1, and the second answer's
     ; body replaced the first's waiting copy, which was lost - the leak LeakSanitizer found at the end of 8c's

@@ -33,7 +33,7 @@ The rules by section of RFC 9113 - h2spec's 146 cases exercise them all:
 | SETTINGS_MAX_CONCURRENT_STREAMS | 100 (REFUSED_STREAM past it) |
 | SETTINGS_INITIAL_WINDOW_SIZE | 262,144 octets a stream |
 | The connection's receive window | 16 MiB (a WINDOW_UPDATE at the start) |
-| SETTINGS_MAX_HEADER_LIST_SIZE | the server's `max_head`, 65,536 by default (431 past it) |
+| SETTINGS_MAX_HEADER_LIST_SIZE | the server's `max_head`, 65,536 by default (431 past it), or its `max_section` where it has one (not in 0.1.0-prerelease1; see [Limits](limits.md#requests)) |
 | SETTINGS_HEADER_TABLE_SIZE | 4,096 (the default, so not sent) |
 | SETTINGS_MAX_FRAME_SIZE | 16,384 (the default, so not sent) |
 

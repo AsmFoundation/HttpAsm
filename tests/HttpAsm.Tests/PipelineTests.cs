@@ -522,15 +522,20 @@ public sealed class PipelineTests
     /// <param name="maxHead">max_head (0: the default).</param>
     /// <param name="maxTarget">max_target.</param>
     /// <param name="maxFields">max_fields.</param>
+    /// <param name="maxLine">max_line.</param>
+    /// <param name="maxSection">max_section.</param>
     /// <param name="status">The refusal.</param>
     [Theory]
-    [InlineData(300u, 0u, 0u, 431)]
-    [InlineData(0u, 100u, 0u, 414)]
-    [InlineData(0u, 0u, 5u, 431)]
-    public void HoldsTheServersLimitsForEachRequest(uint maxHead, uint maxTarget, uint maxFields, int status)
+    [InlineData(300u, 0u, 0u, 0u, 0u, 431)]
+    [InlineData(0u, 100u, 0u, 0u, 0u, 414)]
+    [InlineData(0u, 0u, 5u, 0u, 0u, 431)]
+    [InlineData(0u, 0u, 0u, 106u, 0u, 414)]
+    [InlineData(0u, 0u, 0u, 0u, 33u, 431)]
+    public void HoldsTheServersLimitsForEachRequest(uint maxHead, uint maxTarget, uint maxFields, uint maxLine, uint maxSection, int status)
     {
         Platform.RequireLinuxX64();
-        using var server = DeliveryServer.Ringed(16, edit: (ref ServerOptions o) => o.Limits = new H1Limits { MaxHead = maxHead, MaxTarget = maxTarget, MaxFields = maxFields });
+        using var server = DeliveryServer.Ringed(16,
+            edit: (ref ServerOptions o) => o.Limits = new H1Limits { MaxHead = maxHead, MaxTarget = maxTarget, MaxFields = maxFields, MaxLine = maxLine, MaxSection = maxSection });
         using var c = new RawConnection(server.Port);
         var allowed = new Asked("GET", "/" + new string('a', 90), "A: 1\r\nB: 2\r\nC: 3\r\nD: 4\r\n");
         var over = new Asked("GET", "/" + new string('a', 200), "A: 1\r\nB: 2\r\nC: 3\r\nD: 4\r\nE: 5\r\nF: " + new string('f', 100) + "\r\n");

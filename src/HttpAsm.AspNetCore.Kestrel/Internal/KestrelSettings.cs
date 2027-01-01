@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Security.Authentication;
 using System.Text;
+using HttpAsm.AspNetCore.Kestrel.Interop;
 using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
@@ -30,19 +31,12 @@ internal static class KestrelSettings
     /// <summary>What is not served of the server's options and limits.</summary>
     private static readonly Setting<KestrelServerOptions>[] s_options =
     [
-        new("AllowAlternateSchemes", o => o.AllowAlternateSchemes, "a request's scheme is its connection's, whatever :scheme says"),
         new("AllowResponseHeaderCompression", o => o.AllowResponseHeaderCompression, "HTTP/2 answers compress their headers"),
-        new("DisableStringReuse", o => o.DisableStringReuse, "a host and a path that come again and again are the same strings"),
-        new("RequestHeaderEncodingSelector", o => new Callback(o.RequestHeaderEncodingSelector), "request headers are read as UTF-8"),
-        new("ResponseHeaderEncodingSelector", o => new Callback(o.ResponseHeaderEncodingSelector), "answers' headers are written in one way"),
         new("Limits.KeepAliveTimeout", o => o.Limits.KeepAliveTimeout, "a connection that nothing happens on closes after 60 seconds"),
         new("Limits.RequestHeadersTimeout", o => o.Limits.RequestHeadersTimeout, "a request's head has 60 seconds"),
         new("Limits.MaxConcurrentConnections", o => o.Limits.MaxConcurrentConnections, "connections are not limited; HttpAsmServerOptions.Admission limits requests"),
         new("Limits.MaxConcurrentUpgradedConnections", o => o.Limits.MaxConcurrentUpgradedConnections, "no connection is upgraded yet"),
         new("Limits.MaxRequestBufferSize", o => o.Limits.MaxRequestBufferSize, "a request's body is read whole, up to MaxRequestBodySize"),
-        new("Limits.MaxRequestHeaderCount", o => o.Limits.MaxRequestHeaderCount, "a request may have 128 headers"),
-        new("Limits.MaxRequestHeadersTotalSize", o => o.Limits.MaxRequestHeadersTotalSize, "a request's head may have 65,536 octets"),
-        new("Limits.MaxRequestLineSize", o => o.Limits.MaxRequestLineSize, "a request's target may have 8,192 octets"),
         new("Limits.MaxResponseBufferSize", o => o.Limits.MaxResponseBufferSize, "an answer is kept whole until the application is done with it"),
         new("Limits.MinRequestBodyDataRate", o => Rate(o.Limits.MinRequestBodyDataRate), "a body that moves by less than 240 octets a second over a minute ends its connection"),
         new("Limits.MinResponseDataRate", o => Rate(o.Limits.MinResponseDataRate), "an answer that moves by less than 240 octets a second over a minute ends its connection"),
@@ -52,9 +46,7 @@ internal static class KestrelSettings
         new("Limits.Http2.KeepAlivePingDelay", o => o.Limits.Http2.KeepAlivePingDelay, "the server sends no pings"),
         new("Limits.Http2.KeepAlivePingTimeout", o => o.Limits.Http2.KeepAlivePingTimeout, "the server sends no pings"),
         new("Limits.Http2.MaxFrameSize", o => o.Limits.Http2.MaxFrameSize, "a frame may have 16,384 octets"),
-        new("Limits.Http2.MaxRequestHeaderFieldSize", o => o.Limits.Http2.MaxRequestHeaderFieldSize, "a request's head may have 65,536 octets"),
         new("Limits.Http2.MaxStreamsPerConnection", o => o.Limits.Http2.MaxStreamsPerConnection, "a connection may have 100 streams"),
-        new("Limits.Http3.MaxRequestHeaderFieldSize", o => o.Limits.Http3.MaxRequestHeaderFieldSize, "a request's head may have 65,536 octets"),
     ];
 
     /// <summary>What is not served of the options of Kestrel's sockets (<c>UseSockets</c>): the library has sockets of its own.</summary>
@@ -133,6 +125,9 @@ internal static class KestrelSettings
     internal static IEnumerable<string> Unserved(HttpAsmServerOptions options)
     {
         IEnumerable<string> changed = Changed(s_options, options, new KestrelServerOptions(), string.Empty);
+        if (NativeServer.HeadLimits(options.Limits).MaxFields > Native.MostFields)
+            changed = changed.Append(string.Create(CultureInfo.InvariantCulture,
+                $"Limits.MaxRequestHeaderCount = {options.Limits.MaxRequestHeaderCount}: a request may have {Native.MostFields:N0} headers at the most. Say so many, or that they have no more octets than that, all of them together (MaxRequestHeadersTotalSize)"));
         return options.ExecutionModel is HttpAsmExecutionModel.Inlined or HttpAsmExecutionModel.SinglethreadDecoupled
             ? changed
             : changed.Prepend($"ExecutionModel = {options.ExecutionModel}: it needs the workers to run what an application posts to them, which the library cannot do yet. Choose Inlined or SinglethreadDecoupled");

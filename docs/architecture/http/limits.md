@@ -9,11 +9,19 @@ its protocol says. The defaults, and what happens past them:
 |---|---|---|
 | A request head (HTTP/1.1), a field section (HTTP/2's list size, HTTP/3's SETTINGS_MAX_FIELD_SECTION_SIZE) | 65,536 octets (`limits.max_head`) | 431 |
 | A request target | 8,192 octets (`limits.max_target`) | 414 |
-| Field lines | 128 (`limits.max_fields`) | 431 |
+| Field lines | 128 (`limits.max_fields`; a server takes 65,536 at the most, for each of its connections has 32 octets for each while it has input) | 431 |
+| A request line; over HTTP/2 and HTTP/3 the method, the scheme, the authority and the path | none of its own (`limits.max_line`; not in 0.1.0-prerelease1) | 414 |
+| All field lines together, the trailer section's among them over HTTP/1.1; over HTTP/2 and HTTP/3 all names and values | none of its own (`limits.max_section`; not in 0.1.0-prerelease1) | 431 |
+| One name or one value over HTTP/2, and over HTTP/3 | none of its own (`limits.max_h2_field`, `limits.max_h3_field`; not in 0.1.0-prerelease1) | 431 |
 | A request body | 1 MiB (`options.max_body`) | 413 |
 | HTTP/3: a HEADERS frame | twice `max_head` | 431, the frame unread |
 
 The body is read whole before the handler runs, on every version: streaming bodies are not built yet.
+
+The last three are Kestrel's way to bound a head, by its parts, and the ASP.NET Core server sets them. A request
+that passes `max_line` or `max_section` is refused as soon as that much of it has come, whole or not, and whatever
+else is wrong with it: how the network cuts a head into pieces changes nothing about its answer. `max_head` and
+`max_target` stay in force beside them, so a server that allows a longer line raises those too.
 
 ## Connections
 

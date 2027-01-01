@@ -120,6 +120,7 @@ HA_BUFFER_CLASSES   equ 5           ; the sizes a worker keeps: 16 KiB, 64, 256,
                                     ; to the allocator as soon as nothing is in it
 HA_BUFFER_EXTRA     equ 4096        ; ... that room, where the server's max_fields do not need more: 128 fields' records
     times -(HA_H1_DEFAULT_MAX_FIELDS * httpasm_field_size > HA_BUFFER_EXTRA) db 0
+HA_MOST_FIELDS      equ 65536       ; the most that a server's max_fields may say: 2 MiB of records in every buffer (httpasm_server_create refuses more)
 HA_BUFFER_REST_MS   equ 1000        ; buffers that no connection needed for so long go back to the allocator
 HA_BUFFER_TRIM      equ 4194304     ; so many octets of them in one turn of the worker, or the one buffer that passes it: a quarter
                                     ; of a millisecond for the pages, while its connections wait
@@ -214,7 +215,7 @@ struc server
     .stop:              resd 1  ; set by httpasm_server_stop; workers read it when woken
     .flags:             resd 1  ; HTTPASM_SERVER_* from the options
     .min_rate:          resd 1  ; octets a second (options.min_data_rate, or HA_DEFAULT_MIN_RATE)
-    .pad:               resd 1  ; keeps .limits 8-octet aligned (copied as two qwords)
+    .pad:               resd 1  ; keeps .limits 8-octet aligned
     .limits:            resb httpasm_h1_limits_size
     .tls:               resq 1  ; HTTPS: the options' TLS server configuration, or 0 (tls.asm)
     ; How complete requests reach the caller: one handler call each (HA_DELIVER_HANDLER), or,
@@ -1739,6 +1740,8 @@ extern ha_conn_reap         ; (rdi = worker): frees the connections closed since
 extern ha_conn_release      ; (rdi = conn): a zombie whose answer came: onto the closed list
 extern ha_conn_respond      ; (rdi = conn, esi = status, rdx = fields, ecx = count, r8 = body, r9 = len, [rsp+8] = 1 to close, else
                             ;   the body's loan or 0)
+extern ha_head_judge        ; (rdi = a decoded head's httpasm_hpack_output, rsi = its httpasm_request, rdx = the server, r9d = the version's limit for one
+                            ;   name or value, or 0) -> eax 0, or the status that refuses it: 414, 431
 extern ha_lru_touch         ; (rdi = conn): the deadline moves to now + idle, to the list's tail
 extern ha_tls_answered      ; (rdi = a struc tlsq): what the program said of a client's certificate, on its connection's worker
 extern ha_qd_judged         ; (rdi = a struc tlsq): the same of a client over QUIC; on the worker, or behind its end

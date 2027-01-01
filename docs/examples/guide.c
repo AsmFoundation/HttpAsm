@@ -133,6 +133,14 @@ uint32_t server_4(httpasm_server_options options)
     return options.limits.flags;
 }
 
+/* The server, "Limits for the parts of a head": the options of the page's first block. */
+uint32_t server_5(httpasm_server_options options);
+uint32_t server_5(httpasm_server_options options)
+{
+#include "server-5.inc"
+    return options.limits.max_line;
+}
+
 /* CPU tiers, of the architecture's pages: whole by itself. */
 int cpu_tiers_1(void);
 int cpu_tiers_1(void)

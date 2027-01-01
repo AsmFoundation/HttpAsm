@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Collections.Frozen;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Unicode;
@@ -23,7 +24,8 @@ namespace HttpAsm.AspNetCore.Kestrel.Internal;
 /// request's once the answer has left, and headers are read behind that: by an OnCompleted callback, and by hosting when it
 /// logs the finished request.</para>
 /// <para>A value is UTF-8, as on Kestrel, and a request with one that is not never reaches the app. (Until 2026-12-28 each octet was a letter
-/// of its own, Latin-1's: a name with an accent, as a proxy sends it that has logged somebody in, read "Zo\u00c3\u00ab" for "Zo\u00eb".)</para>
+/// of its own, Latin-1's: a name with an accent, as a proxy sends it that has logged somebody in, read "Zo\u00c3\u00ab" for "Zo\u00eb".) Where the app has a
+/// RequestHeaderEncodingSelector every value is made a string before the app runs, in the encoding that this names: what is none of that encoding has to be known before.</para>
 /// <para>There is one for each request, and it ends with it (<see cref="Next"/>): an app that keeps the collection finds nothing in it then.
 /// Only its arrays are used again. (On Kestrel it is used again itself, and has a later request's headers.)</para>
 /// </remarks>
@@ -65,9 +67,23 @@ internal sealed unsafe class RequestHeaders : IHeaderDictionary
     /// <summary>What Host was the last time that this object made a string of it. Nearly every request of a server names the
     /// same host, and hosting's own middleware reads it for each.</summary>
     private string? _host;
+    /// <summary>Whether it may be the next request's too (<see cref="RequestRules.KeepsStrings"/>).</summary>
+    private bool _keepsHost;
     /// <summary>All the lines in a dictionary of the framework's, from the first call on that needs more than names looked up
     /// (null: none yet).</summary>
     private HeaderDictionary? _all;
+
+    /// <summary>The names that Kestrel gives to an app's RequestHeaderEncodingSelector as the RFCs write them, however the client wrote them: HTTP/2 and HTTP/3 have small letters alone, and a selector asks for
+    /// "Cookie". Any other name is given to it as it came. (Kestrel 10's list: its HttpRequestHeaders.Append.)</summary>
+    private static readonly FrozenSet<string> s_known = FrozenSet.ToFrozenSet(
+        [
+            HeaderNames.Accept, HeaderNames.AcceptCharset, HeaderNames.AcceptEncoding, HeaderNames.AcceptLanguage, HeaderNames.AccessControlRequestHeaders, HeaderNames.AccessControlRequestMethod, HeaderNames.Authorization,
+            HeaderNames.Baggage, HeaderNames.CacheControl, HeaderNames.Connection, HeaderNames.ContentLength, HeaderNames.ContentType, HeaderNames.Cookie, HeaderNames.CorrelationContext, HeaderNames.Date, HeaderNames.Expect,
+            HeaderNames.From, HeaderNames.GrpcAcceptEncoding, HeaderNames.GrpcEncoding, HeaderNames.GrpcTimeout, HeaderNames.Host, HeaderNames.IfMatch, HeaderNames.IfModifiedSince, HeaderNames.IfNoneMatch, HeaderNames.IfRange,
+            HeaderNames.IfUnmodifiedSince, HeaderNames.KeepAlive, HeaderNames.MaxForwards, HeaderNames.Origin, HeaderNames.Pragma, HeaderNames.ProxyAuthorization, HeaderNames.Range, HeaderNames.Referer, HeaderNames.RequestId,
+            HeaderNames.TE, HeaderNames.TraceParent, HeaderNames.TraceState, HeaderNames.TransferEncoding, HeaderNames.Translate, HeaderNames.Upgrade, HeaderNames.UpgradeInsecureRequests, HeaderNames.UserAgent, HeaderNames.Via,
+            HeaderNames.Warning,
+        ], StringComparer.OrdinalIgnoreCase);
 
     /// <summary>The headers of a context's first request, none yet, with the room that most heads need.</summary>
     internal RequestHeaders() : this(new byte[1024], new Line[16], new string?[16], null)
@@ -89,15 +105,17 @@ internal sealed unsafe class RequestHeaders : IHeaderDictionary
 
     /// <summary>
     /// Takes over a new request's field lines, by copying them. Host is made of :authority where no line has it, which is how
-    /// HTTP/2 names the host (as Kestrel maps it); and it is the target's where the target is a whole URI, whatever the line
-    /// says (RFC 9112 3.2.2): a proxy in front goes by the target, and an app that went by the line instead could be told
+    /// HTTP/2 names the host (as Kestrel maps it). Where an HTTP/1.1 request's target names a host as well, the two have to be one (RFC 9112 3.2.2): a proxy in front goes by the target, and an app that went by the line could be told
     /// another host than the one that the proxy let the request through for.
     /// </summary>
     /// <param name="request">The request, in the worker's memory; not read after this returns.</param>
-    /// <returns>False when a value is no text, neither ASCII nor UTF-8: the request is to be answered with 400, as Kestrel answers it, for no app can be
-    /// told what the client sent there.</returns>
-    internal bool Load(HttpAsmRequest* request)
+    /// <param name="rules">What the app's options say of hosts, strings and encodings.</param>
+    /// <returns>What is wrong with them, and then no app gets the request: <see cref="RequestFault.Unreadable"/>, for no app can be told what the client sent there, or <see cref="RequestFault.TwoHosts"/>.
+    /// <see cref="RequestFault.None"/>: nothing.</returns>
+    /// <remarks>An exception of the app's RequestHeaderEncodingSelector goes to the caller.</remarks>
+    internal RequestFault Load(HttpAsmRequest* request, RequestRules rules)
     {
+        _keepsHost = rules.KeepsStrings;
         int count = (int)request->FieldCount;
         HttpAsmField* fields = request->Fields;
         if (_lines.Length <= count)             // (one more than the request has: Host's)
@@ -124,10 +142,14 @@ internal sealed unsafe class RequestHeaders : IHeaderDictionary
                 if (field->Id == Native.FieldHost && _hostLine < 0)
                 {
                     _hostLine = i;
-                    if (request->TargetForm == RequestTarget.Absolute)
+                    if (request->TargetForm is RequestTarget.Absolute or RequestTarget.Authority && request->Version < 20 && !IsHostOfTarget(request, new ReadOnlySpan<byte>(value, (int)valueLength)))
                     {
-                        value = request->Authority;
-                        valueLength = request->AuthorityLength;
+                        if (!rules.GoesByTarget || request->TargetForm != RequestTarget.Absolute)
+                            return RequestFault.TwoHosts;
+                        // In the form that .NET's Uri has it in, for an app on Kestrel is told that one: small letters, and no port that is the scheme's own.
+                        Put(ref _lines[i], copy, ref at, field->Name, (int)field->NameLength, request->Authority, WithoutOwnPort(request, new ReadOnlySpan<byte>(request->Authority, (int)request->AuthorityLength)).Length);
+                        Ascii.ToLowerInPlace(new Span<byte>(copy + _lines[i].Value, _lines[i].ValueLength), out _);
+                        continue;
                     }
                 }
                 Put(ref _lines[i], copy, ref at, field->Name, (int)field->NameLength, value, (int)valueLength);
@@ -140,11 +162,13 @@ internal sealed unsafe class RequestHeaders : IHeaderDictionary
             }
         }
         _count = count;
+        if (rules.RequestEncoding is { } encodings)
+            return ReadAll(encodings);
         // All of them in one pass, 16 octets at a time. (A value's end and the next one's beginning cannot make a letter together that neither has:
         // a name stands between them, and names are ASCII, for the library lets no other through.)
         ReadOnlySpan<byte> all = _octets.AsSpan(0, at);
         _isAscii = Ascii.IsValid(all);
-        return _isAscii || Utf8.IsValid(all);
+        return _isAscii || Utf8.IsValid(all) ? RequestFault.None : RequestFault.Unreadable;
 
         // One line's name and value, copied to where the last one's ended. (As spans: a value of no octets may have no
         // address either.)
@@ -159,6 +183,61 @@ internal sealed unsafe class RequestHeaders : IHeaderDictionary
             new ReadOnlySpan<byte>(value, valueLength).CopyTo(new Span<byte>(copy + at, valueLength));
             at += valueLength;
         }
+    }
+
+    /// <summary>
+    /// Whether an HTTP/1.1 request's Host line says the same host as its target. Where the target is a whole URI: whatever the case of its letters, and with the port that is the scheme's own or without one. CONNECT's target is a host and
+    /// a port: the line says the same, or the host alone, as RFC 9110 9.3.6 has it in its example.
+    /// </summary>
+    /// <param name="request">The request, whose target has a host.</param>
+    /// <param name="line">The line's value, a valid one or empty, for the library lets no other through.</param>
+    /// <returns>False: the request names two hosts.</returns>
+    /// <remarks>Kestrel takes a host in the line that has other letters than small ones for another than a whole URI's, and CONNECT's without the port too.</remarks>
+    private static bool IsHostOfTarget(HttpAsmRequest* request, ReadOnlySpan<byte> line)
+    {
+        var target = new ReadOnlySpan<byte>(request->Authority, (int)request->AuthorityLength);
+        return request->TargetForm == RequestTarget.Authority
+            ? Ascii.EqualsIgnoreCase(line, target) || Ascii.EqualsIgnoreCase(line, target[..target.LastIndexOf((byte)':')])
+            : Ascii.EqualsIgnoreCase(WithoutOwnPort(request, line), WithoutOwnPort(request, target));
+    }
+
+    /// <summary>A host without the port that its target's scheme has by itself, which says nothing: "http://a" and "http://a:80" are one.</summary>
+    /// <param name="request">The request, whose target is a whole URI.</param>
+    /// <param name="host">The host, with a port or without.</param>
+    /// <returns>Its beginning, or all of it.</returns>
+    private static ReadOnlySpan<byte> WithoutOwnPort(HttpAsmRequest* request, ReadOnlySpan<byte> host)
+    {
+        var scheme = new ReadOnlySpan<byte>(request->Scheme, (int)request->SchemeLength);
+        ReadOnlySpan<byte> port = Ascii.EqualsIgnoreCase(scheme, "http"u8) ? ":80"u8 : Ascii.EqualsIgnoreCase(scheme, "https"u8) ? ":443"u8 : [];
+        return !port.IsEmpty && host.EndsWith(port) ? host[..^port.Length] : host;
+    }
+
+    /// <summary>Makes a string of every value, each in the encoding that the app's selector names for it: UTF-8 where it names none.</summary>
+    /// <param name="encodings">The selector, which is asked once for each line.</param>
+    /// <returns><see cref="RequestFault.Unreadable"/> where a value is none of its encoding, or has a zero or a line's end in it, which no header has; else <see cref="RequestFault.None"/>.</returns>
+    private RequestFault ReadAll(Func<string, Encoding?> encodings)
+    {
+        for (int i = 0; i < _count; i++)
+        {
+            string name = Encoding.ASCII.GetString(Name(_lines[i]));
+            ReadOnlySpan<byte> value = _octets.AsSpan(_lines[i].Value, _lines[i].ValueLength);
+            Encoding? encoding = encodings(s_known.TryGetValue(name, out string? known) ? known : name);
+            if (encoding is null && !Utf8.IsValid(value))
+                return RequestFault.Unreadable;
+            string text;
+            try
+            {
+                text = (encoding ?? Encoding.UTF8).GetString(value);
+            }
+            catch (DecoderFallbackException)    // (an encoding that is made to throw, rather than to put a question mark)
+            {
+                return RequestFault.Unreadable;
+            }
+            if (text.AsSpan().ContainsAny('\r', '\n', '\0'))
+                return RequestFault.Unreadable;
+            _texts[i] = text;
+        }
+        return RequestFault.None;
     }
 
     /// <summary>Forgets the request, but for its host's name and for as much room as most heads need.</summary>
@@ -216,7 +295,7 @@ internal sealed unsafe class RequestHeaders : IHeaderDictionary
         else
         {
             text = Read(octets);
-            _host = text.Length <= KeptHost ? text : null;
+            _host = _keepsHost && text.Length <= KeptHost ? text : null;
         }
         return _texts[index] = text;
     }

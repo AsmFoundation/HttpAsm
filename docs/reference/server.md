@@ -129,8 +129,8 @@ typedef void (*httpasm_connection_end_fn)(void *context, void *state);
 ### `httpasm_server_options`
 
 ```c
-/* The server's settings (168 octets: 120 through M4's xdp_ifindex and its padding, phase G's two
- * pointers, and four of 2026-12-31 after). A zero field takes its default. (M4 step 6a: the IPv4-only bind_address became
+/* The server's settings (184 octets: 120 through M4's xdp_ifindex and its padding, phase G's two
+ * pointers, four of 2026-12-31 after, and the limits' four of 2027-01-01). A zero field takes its default. (M4 step 6a: the IPv4-only bind_address became
  * address4 beside address6 and scope_id - which families listen is HTTPASM_SERVER_IPV4's rule,
  * below; 6b: quic and its two limits; 11b: xdp_ifindex; phase G's tls_select and its context since the merge of
  * 2026-12-12, tls_judge and connection_end with theirs last.) */

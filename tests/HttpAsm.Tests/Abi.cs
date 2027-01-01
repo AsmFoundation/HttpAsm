@@ -93,7 +93,7 @@ internal unsafe struct HttpRequest
     public ulong Connection;
 }
 
-/// <summary>httpasm_h1_limits (httpasm.h): 16 octets; zero fields take the defaults.</summary>
+/// <summary>httpasm_h1_limits (httpasm.h): 32 octets since the limits on a part of a request's head (2027-01-01), 16 before; zero fields take the defaults.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal struct H1Limits
 {
@@ -108,6 +108,18 @@ internal struct H1Limits
 
     /// <summary>A trailer section's: <see cref="Abi.JoinFolds"/>; a request's and a server's: <see cref="Abi.RawTargets"/>; or 0.</summary>
     public uint Flags;
+
+    /// <summary>A request's and a server's: the request-line's octets, its CRLF counted (414 beyond); over HTTP/2 and HTTP/3 those of the method, the scheme, the authority and the path. 0: no such limit.</summary>
+    public uint MaxLine;
+
+    /// <summary>Likewise the field lines' octets together, their CRLFs counted (431 beyond); over HTTP/2 and HTTP/3 those of all names and values.</summary>
+    public uint MaxSection;
+
+    /// <summary>A server's, over HTTP/2: the octets of one name, or of one value (431 beyond).</summary>
+    public uint MaxHttp2Field;
+
+    /// <summary>The same over HTTP/3.</summary>
+    public uint MaxHttp3Field;
 }
 
 /// <summary>httpasm_response (httpasm.h): what a server answers, 48 octets; Flags is in and out.</summary>
@@ -894,7 +906,7 @@ internal static class ServerIo
     public const ushort Http3Only = 0x0200;
 }
 
-/// <summary>httpasm_server_options (httpasm.h): 168 octets since the judge of clients' certificates and the connection's end
+/// <summary>httpasm_server_options (httpasm.h): 184 octets since the limits on a part of a head (2027-01-01); 168 since the judge of clients' certificates and the connection's end
 /// (2026-12-31); 136 from phase G's two pointers on, which joined after M4 step 11b's xdp_ifindex and its padding (120
 /// then, 112 from 6b's QUIC fields; the merge into M5's branch, 2026-12-12); zero fields take their defaults.</summary>
 [StructLayout(LayoutKind.Sequential)]
@@ -1453,6 +1465,9 @@ public enum ParseError
 
     /// <summary>(M5's client, C5) A request that was not sent: its fields come to more than its server said that it takes.</summary>
     PeerFieldLimit = 43,
+
+    /// <summary>A request-line longer than <see cref="H1Limits.MaxLine"/>: 414.</summary>
+    LineTooLong = 44,
 }
 
 /// <summary>

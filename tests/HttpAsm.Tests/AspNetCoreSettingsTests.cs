@@ -79,6 +79,9 @@ public sealed class AspNetCoreSettingsTests
     /// <summary>Where the ways to ask for HTTP/3 are tried.</summary>
     private static readonly Verdict s_http3 = Served($"{nameof(AspNetCoreHttp3Tests)}.{nameof(AspNetCoreHttp3Tests.ClientsFindWhatTheAppAsksFor)}");
 
+    /// <summary>Where the limits on a request's head are held to the octet. (Of its headers there may be 65,536 at the most, and an app that wants more is told so.)</summary>
+    private static readonly Verdict s_head = Served($"{nameof(AspNetCoreRequestRulesTests)}.{nameof(AspNetCoreRequestRulesTests.AHeadMayHaveWhatItMayOnKestrel)}", $"{nameof(AspNetCoreRequestRulesTests)}.{nameof(AspNetCoreRequestRulesTests.AHeadOfTheLaterVersionsToo)}", $"{nameof(AspNetCoreRequestRulesTests)}.{nameof(AspNetCoreRequestRulesTests.TheLimitsMayBeLarge)}");
+
     /// <summary>How many streams a client may have over QUIC: as many as the app says, within the library's bounds.</summary>
     private static readonly Verdict s_streams = Served($"{nameof(AspNetCoreHttp3Tests)}.{nameof(AspNetCoreHttp3Tests.AClientMayHaveAsManyRequestsAsTheAppSays)}", nameof(WhatIsAskedForIsRefusedByName));
 
@@ -99,8 +102,8 @@ public sealed class AspNetCoreSettingsTests
 
         // The options.
         (typeof(KestrelServerOptions), "AddServerHeader", 1, Served(nameof(TheServerSaysItsNameUnlessItIsToldNotTo))),
-        (typeof(KestrelServerOptions), "AllowAlternateSchemes", 1, s_changed),
-        (typeof(KestrelServerOptions), "AllowHostHeaderOverride", 1, Served($"{nameof(AspNetCoreSideBySideTests)}.{nameof(AspNetCoreSideBySideTests.AnswersAsKestrelDoes)}")),   // (true. By itself Kestrel answers 400: the guide says so)
+        (typeof(KestrelServerOptions), "AllowAlternateSchemes", 1, Served($"{nameof(AspNetCoreRequestRulesTests)}.{nameof(AspNetCoreRequestRulesTests.ASchemeIsTheConnectionsOrAnyThatTheAppLetsIn)}")),
+        (typeof(KestrelServerOptions), "AllowHostHeaderOverride", 1, Served($"{nameof(AspNetCoreRequestRulesTests)}.{nameof(AspNetCoreRequestRulesTests.TwoHostsAreOneOrTheRequestIsRefused)}")),
         (typeof(KestrelServerOptions), "AllowResponseHeaderCompression", 1, s_changed),
         (typeof(KestrelServerOptions), "AllowSynchronousIO", 1, Served(nameof(SynchronousReadsAndWritesAreForWhoAllowsThem))),
         (typeof(KestrelServerOptions), "ApplicationServices", 1, Served($"{nameof(AspNetCoreEndpointsTests)}.{nameof(AspNetCoreEndpointsTests.KestrelsOptionsAreTheServersOwn)}")),
@@ -108,7 +111,7 @@ public sealed class AspNetCoreSettingsTests
         (typeof(KestrelServerOptions), "Configure", 3, s_ways),
         (typeof(KestrelServerOptions), "ConfigureEndpointDefaults", 1, Served($"{nameof(AspNetCoreEndpointsTests)}.{nameof(AspNetCoreEndpointsTests.DefaultsHoldForEveryEndpoint)}")),
         (typeof(KestrelServerOptions), "ConfigureHttpsDefaults", 1, s_https),
-        (typeof(KestrelServerOptions), "DisableStringReuse", 1, s_changed),
+        (typeof(KestrelServerOptions), "DisableStringReuse", 1, Served($"{nameof(AspNetCoreRequestRulesTests)}.{nameof(AspNetCoreRequestRulesTests.AStringComesAgainUnlessTheAppWantsItsOwn)}")),
         (typeof(KestrelServerOptions), "EnableAltSvc", 1, Nothing("obsolete, as an error: no code can name it")),
         (typeof(KestrelServerOptions), "Limits", 1, Nothing("the limits are below")),
         (typeof(KestrelServerOptions), "Listen", 6, s_ways),
@@ -117,8 +120,8 @@ public sealed class AspNetCoreSettingsTests
         (typeof(KestrelServerOptions), "ListenLocalhost", 2, s_ways),
         (typeof(KestrelServerOptions), "ListenNamedPipe", 2, s_asked),
         (typeof(KestrelServerOptions), "ListenUnixSocket", 2, s_asked),
-        (typeof(KestrelServerOptions), "RequestHeaderEncodingSelector", 1, s_changed),
-        (typeof(KestrelServerOptions), "ResponseHeaderEncodingSelector", 1, s_changed),
+        (typeof(KestrelServerOptions), "RequestHeaderEncodingSelector", 1, Served($"{nameof(AspNetCoreRequestRulesTests)}.{nameof(AspNetCoreRequestRulesTests.AHeaderIsReadInTheEncodingThatTheAppNames)}", $"{nameof(AspNetCoreRequestRulesTests)}.{nameof(AspNetCoreRequestRulesTests.ASelectorThatFailsHarmsItsRequestAlone)}")),
+        (typeof(KestrelServerOptions), "ResponseHeaderEncodingSelector", 1, Served($"{nameof(AspNetCoreRequestRulesTests)}.{nameof(AspNetCoreRequestRulesTests.AnAnswersHeaderGoesInTheEncodingThatTheAppNames)}", $"{nameof(AspNetCoreRequestRulesTests)}.{nameof(AspNetCoreRequestRulesTests.ASelectorThatFailsHarmsItsRequestAlone)}")),
         (typeof(KestrelServerOptionsSystemdExtensions), "UseSystemd", 2, s_asked),
 
         // The limits.
@@ -129,9 +132,9 @@ public sealed class AspNetCoreSettingsTests
         (typeof(KestrelServerLimits), "MaxConcurrentUpgradedConnections", 1, s_changed),
         (typeof(KestrelServerLimits), "MaxRequestBodySize", 1, Served(nameof(ABodyMayBeAsLongAsOnKestrel))),
         (typeof(KestrelServerLimits), "MaxRequestBufferSize", 1, s_changed),
-        (typeof(KestrelServerLimits), "MaxRequestHeaderCount", 1, s_changed),
-        (typeof(KestrelServerLimits), "MaxRequestHeadersTotalSize", 1, s_changed),
-        (typeof(KestrelServerLimits), "MaxRequestLineSize", 1, s_changed),
+        (typeof(KestrelServerLimits), "MaxRequestHeaderCount", 1, s_head),
+        (typeof(KestrelServerLimits), "MaxRequestHeadersTotalSize", 1, s_head),
+        (typeof(KestrelServerLimits), "MaxRequestLineSize", 1, s_head),
         (typeof(KestrelServerLimits), "MaxResponseBufferSize", 1, s_changed),
         (typeof(KestrelServerLimits), "MinRequestBodyDataRate", 1, s_changed),
         (typeof(KestrelServerLimits), "MinResponseDataRate", 1, s_changed),
@@ -142,9 +145,9 @@ public sealed class AspNetCoreSettingsTests
         (typeof(Http2Limits), "KeepAlivePingDelay", 1, s_changed),
         (typeof(Http2Limits), "KeepAlivePingTimeout", 1, s_changed),
         (typeof(Http2Limits), "MaxFrameSize", 1, s_changed),
-        (typeof(Http2Limits), "MaxRequestHeaderFieldSize", 1, s_changed),
+        (typeof(Http2Limits), "MaxRequestHeaderFieldSize", 1, Served($"{nameof(AspNetCoreRequestRulesTests)}.{nameof(AspNetCoreRequestRulesTests.ANameOrAValueMayHaveSoMuch)}")),
         (typeof(Http2Limits), "MaxStreamsPerConnection", 1, s_changed),
-        (typeof(Http3Limits), "MaxRequestHeaderFieldSize", 1, s_changed),
+        (typeof(Http3Limits), "MaxRequestHeaderFieldSize", 1, Served($"{nameof(AspNetCoreRequestRulesTests)}.{nameof(AspNetCoreRequestRulesTests.ANameOrAValueMayHaveSoMuch)}")),
         (typeof(MinDataRate), "BytesPerSecond", 1, s_changed),
         (typeof(MinDataRate), "GracePeriod", 1, s_changed),
         (typeof(MinDataRate), "ToString", 1, Nothing("it only tells")),
@@ -424,11 +427,15 @@ public sealed class AspNetCoreSettingsTests
     {
         Platform.RequireLinuxX64();
         string[] settings = [.. Refusals.Select(row => row.Data)];
-        Assert.Equal(38, settings.Length);
+        Assert.Equal(29, settings.Length);
         string[] lines = Lines(await Assert.ThrowsAsync<NotSupportedException>(() => AspNetCoreApp.StartAsync("httpasm", builder =>
         {
             Set(builder, settings, Another);
-            builder.WebHost.UseUrls("https://*:1111").ConfigureKestrel(options => options.ConfigureHttpsDefaults(https => https.HandshakeTimeout *= 2));
+            builder.WebHost.UseUrls("https://*:1111").ConfigureKestrel(options =>
+            {
+                options.ConfigureHttpsDefaults(https => https.HandshakeTimeout *= 2);
+                options.Limits.MaxRequestHeaderCount = options.Limits.MaxRequestHeadersTotalSize = 65_537;
+            });
             builder.Services.AddSingleton<IConnectionListenerFactory, NoTransport>();
             builder.Services.AddSingleton<IMultiplexedConnectionListenerFactory, NoTransportOverQuic>();
 #pragma warning disable CA2252 // (Marked as a preview since .NET 6, as all of QUIC was then.)
@@ -436,7 +443,7 @@ public sealed class AspNetCoreSettingsTests
 #pragma warning restore CA2252
             builder.WebHost.UseHttpAsm(options => options.ExecutionModel = HttpAsmExecutionModel.Singlethread);
         })));
-        Assert.Equal([.. settings, "ExecutionModel", "UseQuic: MaxUnidirectionalStreamCount", "https://*:1111: UseHttps: HandshakeTimeout", "the transport HttpAsm.Tests.AspNetCoreSettingsTests+NoTransport",
+        Assert.Equal([.. settings, "ExecutionModel", "Limits.MaxRequestHeaderCount", "UseQuic: MaxUnidirectionalStreamCount", "https://*:1111: UseHttps: HandshakeTimeout", "the transport HttpAsm.Tests.AspNetCoreSettingsTests+NoTransport",
             "the transport HttpAsm.Tests.AspNetCoreSettingsTests+NoTransportOverQuic"],
             lines.Select(line => line.Split(line.Contains(" = ") ? " = " : ": ")[0]).OrderBy(name => Array.IndexOf(settings, name) is >= 0 and var at ? at : int.MaxValue).ThenBy(name => Array.IndexOf(settings, name) >= 0 ? "" : name, StringComparer.Ordinal));
 

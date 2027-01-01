@@ -66,6 +66,8 @@ HttpAsm does not start: the application asks for what the server cannot do yet, 
 | HTTPS, with certificates from code, files and stores, by name and by a callback | as on Kestrel: [HTTPS](#https) |
 | Clients' certificates, asked for in the handshake | as on Kestrel: [Clients' certificates](#clients-certificates) |
 | `Limits.MaxRequestBodySize`, `AddServerHeader`, `AllowSynchronousIO` | as on Kestrel; the server's name is `HttpAsm` |
+| `Limits.MaxRequestLineSize`, `MaxRequestHeadersTotalSize` and `MaxRequestHeaderCount`; `MaxRequestHeaderFieldSize` of `Limits.Http2` and `Limits.Http3` | as on Kestrel, to the octet: [What a request's head may have](#what-a-requests-head-may-have) |
+| `AllowHostHeaderOverride`, `AllowAlternateSchemes`, `DisableStringReuse`, `RequestHeaderEncodingSelector`, `ResponseHeaderEncodingSelector` | as on Kestrel |
 | `Protocols` | as on Kestrel, one version alone too. But an endpoint without HTTPS that names both, as every endpoint does by itself, answers HTTP/2 (with prior knowledge) beside HTTP/1.1, where Kestrel's answers HTTP/1.1 alone |
 | HTTP/3, and how much a client may have open (`UseQuic`) | as on Kestrel: [HTTP/3](#http3) |
 | Unix sockets, sockets from systemd (`UseSystemd`, `ListenHandle`) | refused |
@@ -78,6 +80,29 @@ Footguns:
 - **Each endpoint has workers of its own,** one for each processor: three endpoints on a machine with 16 have 48 threads, and 48 of .NET's beside them in the default model. Set `Workers` in an application with many.
 - **Defaults and endpoints in one callback:** where one callback of `ConfigureKestrel` calls `ConfigureEndpointDefaults` and then adds an endpoint, the server cannot see that endpoint being made. It does not start, and says so. Set the defaults in a callback of their own before that one, or
   hand it to `UseHttpAsm`, where the same lines work. (`ConfigureHttpsDefaults` has nothing of this.)
+
+## What a request's head may have
+
+This is about the next version (not released yet). 0.1.0-prerelease1 has limits that no application can change: 65,536 octets for a head, 8,192 of them for its target, 128 headers.
+
+The limits are Kestrel's, by name, by default and by what each counts. A request past one is refused before .NET sees it:
+
+| `Limits.` | By itself | Counts | Past it |
+|---|---|---|---|
+| `MaxRequestLineSize` | 8,192 octets | the request line with its end; over HTTP/2 and HTTP/3 the method, the scheme, the host and the path | 414 |
+| `MaxRequestHeadersTotalSize` | 32,768 octets | all header lines with their ends, and a chunked body's trailers with them; over HTTP/2 and HTTP/3 all names and values | 431 |
+| `MaxRequestHeaderCount` | 100 | the same headers; over HTTP/2 and HTTP/3 the method, the scheme, the host and the path are four of them | 431 |
+| `Http2.MaxRequestHeaderFieldSize`, `Http3.MaxRequestHeaderFieldSize` | 32,768 octets | one name, or one value | 431 |
+
+The tests send heads that have exactly so much, and heads with an octet or a header more, to both servers over every version.
+
+Footgun: an app behind single sign-on, whose cookies fill 40 KB, was served by 0.1.0-prerelease1 and is not by the next version, as it is not on Kestrel. Raise `MaxRequestHeadersTotalSize` for it.
+
+What differs:
+
+- **Over HTTP/2 and HTTP/3 such a request gets an answer too,** and its connection goes on. Kestrel answers 431 where all headers together are too much, or too many. For a request line that is too long it resets the stream, and for one name or value that is, over HTTP/2, it closes the connection.
+- **65,536 headers are the most** that a request may have. Where the limits let more in, the start is refused: the memory for them is set aside while a request comes.
+- **One name's or value's octets are counted as the text has them.** Kestrel counts what comes over the wire, where most clients shorten a text (by Huffman's code), so a value just past the limit may pass there.
 
 ## HTTPS
 
@@ -242,12 +267,15 @@ and what the app found behind its answer, over HTTP/1.1, HTTP/2 and HTTP/3. Thes
   content; Kestrel runs them one after the other. Their answers leave in the requests' order either way.
 - **A target with a character that no URI may hold gets 400** in 0.1.0-prerelease1, and the app never hears of it: `|`, `{`, `}`, `^`, `` ` ``, `\`, `"`, `<` or `>` as they are, and a `%` without two hexadecimal digits behind it. Kestrel lets them through, and browsers send some of them as a script wrote
   them: `fetch("/search?tags=a|b")` is answered there and refused here. The next version does as Kestrel (not released yet). Until then encode what you put into a URL (`encodeURIComponent`, `Uri.EscapeDataString`), as the standard has it. A tab or another control character stays refused, though Kestrel lets a tab through.
-- **Header names have the letters that the client sent** (`user-agent`), where Kestrel writes the names that it knows its own way (`User-Agent`). Asking for one goes without case on both.
+- **Header names have the letters that the client sent** (`user-agent`), where Kestrel writes the names that it knows its own way (`User-Agent`). Asking for one goes without case on both. A `RequestHeaderEncodingSelector` is asked by the names that Kestrel asks it by.
 - **A request header's value has a character for each octet** (Latin-1) in 0.1.0-prerelease1. Kestrel reads it as UTF-8, and answers 400 where it is none. The next version does as Kestrel (not released yet). Until then, for a client that sends letters beyond ASCII in
   UTF-8, `Encoding.UTF8.GetString(Encoding.Latin1.GetBytes(value))` has the text; take that line out with the next version, for it spoils a text that is right.
 - **Escapes in a path:** those that are UTF-8 are decoded, and `%2F` stays, as on Kestrel. Where a path's octets are no UTF-8 (`%FF`), each is a character of its own in 0.1.0-prerelease1; Kestrel leaves those escapes as the client wrote them. `%00` is a character of
   the path there, and 400 on Kestrel. The next version does as Kestrel in both (not released yet).
-- **Where a target is a whole URI, the host is that URI's,** whatever the Host line says (RFC 9112 3.2.2). Kestrel answers 400 where the two differ, unless its `AllowHostHeaderOverride` is set.
+- **A target that is a whole URI and a Host line that names another host:** the answer is 400 in the next version (not released yet), as on Kestrel, or the app is told the URI's with `AllowHostHeaderOverride`. In 0.1.0-prerelease1 the URI's counts in any case (RFC 9112 3.2.2). Two things Kestrel refuses and this
+  server does not: a Host line with capital letters beside the same host in the URI, and CONNECT with a Host line that leaves out the port.
+- **A `:scheme` that is not the connection's,** over HTTP/2 or HTTP/3, gets 400 in the next version (not released yet), where Kestrel resets the stream. With `AllowAlternateSchemes` the app is told it, on both. 0.1.0-prerelease1 serves the request and tells the app the connection's own.
+- **A `RequestHeaderEncodingSelector` that throws** costs its request a 500. So does an answer's value that its encoding cannot write, or writes with a line's end or a zero in it, as UTF-16 does: that would end the header. On Kestrel the connection ends in the first two cases, and in the third the octets are sent.
 - **The connection is the server's.** What an app says of it is left out: `Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`, `TE`. So `Connection: close` closes nothing yet.
 - **A status below 200 or beyond 599** is sent as 500: there is no such answer (RFC 9110 15).
 - **`Connection.LocalIpAddress` is null in 0.1.0-prerelease1** where the server listens on every address. The next version names the address that the client reached, as Kestrel does (not released yet). Behind the answer, or once the client is gone, it still does if the app had asked before.

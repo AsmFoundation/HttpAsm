@@ -1009,7 +1009,17 @@ public sealed class AspNetCoreHttp3Tests(AspNetCoreHttp3Tests.Certificates certi
         string[] seen = await Task.WhenAll(Enumerable.Range(0, server == "kestrel" ? 24 : 120).Select(i => Task.Factory.StartNew(() =>
         {
             string name = i % 2 == 0 ? "own.example" : "other.example";
-            return i % 3 == 0 ? TlsVisitor.Visit(port, name) : Http3Visitor.Visit(port, name, patience: 60_000);
+            if (i % 3 == 0)
+                return TlsVisitor.Visit(port, name);
+            // (And now and then it says nothing more to one of them, for good: in one of five runs beside sixteen busy loops, 2027-01-01. Which certificate a client gets is the question here, so Kestrel's may begin anew; ours may not.)
+            for (int again = server == "kestrel" ? 3 : 0; ; again--)
+                try
+                {
+                    return Http3Visitor.Visit(port, name, patience: server == "kestrel" ? 30_000 : 60_000);
+                }
+                catch (TimeoutException) when (again > 0)
+                {
+                }
         }, Ct, TaskCreationOptions.LongRunning, TaskScheduler.Default)));
         for (int i = 0; i < seen.Length; i++)
         {

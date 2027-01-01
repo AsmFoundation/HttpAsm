@@ -106,7 +106,7 @@ internal unsafe struct HttpAsmAddress
     }
 }
 
-/// <summary>What one HTTP/1.1 head may take (httpasm_h1_limits, 16 octets); a zero takes its default.</summary>
+/// <summary>What a request's head may take, and the parts of it (httpasm_h1_limits, 32 octets); a zero takes its default, which for a part is no limit.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal struct HttpAsmH1Limits
 {
@@ -114,15 +114,23 @@ internal struct HttpAsmH1Limits
     public uint MaxHead;
     /// <summary>The request-target's octets; default 8192 (414 beyond).</summary>
     public uint MaxTarget;
-    /// <summary>Field lines; default 128 (431 beyond).</summary>
+    /// <summary>Header lines; default 128 (431 beyond). <see cref="Native.MostFields"/> at the most, or the library refuses to make the server.</summary>
     public uint MaxFields;
     /// <summary><see cref="Native.H1RawTargets"/> in a server's options, or 0; the library refuses to make a server with any other.</summary>
     public uint Flags;
+    /// <summary>The request line's octets, its CRLF counted (414 beyond). Over HTTP/2 and HTTP/3: the method's, the scheme's, the authority's and the path's together.</summary>
+    public uint MaxLine;
+    /// <summary>The octets of all header lines together, their CRLFs counted, and the trailers' with them (431 beyond). Over HTTP/2 and HTTP/3: those of all names and values, which clients are told as well; the trailers' by themselves.</summary>
+    public uint MaxSection;
+    /// <summary>HTTP/2: the octets of one name, or of one value (431 beyond).</summary>
+    public uint MaxHttp2Field;
+    /// <summary>The same over HTTP/3.</summary>
+    public uint MaxHttp3Field;
 }
 
-/// <summary>The server's settings (httpasm_server_options, 168 octets since the judge of clients' certificates and the connection's
-/// end, 2026-12-31; 136 from phase G's two pointers on, which joined after M4 step 11b's xdp_ifindex, 2026-12-12); a zero field
-/// takes its default.</summary>
+/// <summary>The server's settings (httpasm_server_options, 184 octets since the limits on a part of a head, 2027-01-01; 168 since the
+/// judge of clients' certificates and the connection's end, 2026-12-31; 136 from phase G's two pointers on, which joined after M4
+/// step 11b's xdp_ifindex, 2026-12-12); a zero field takes its default.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct NativeServerOptions
 {
@@ -325,6 +333,9 @@ internal static unsafe partial class Native
     /// <summary>HTTPASM_SERVER_HTTP1_ONLY and HTTPASM_SERVER_HTTP2_ONLY: a server without TLS that speaks one version of HTTP alone, and tells the other's clients so. Never beside <see cref="NativeServerOptions.Tls"/>, whose
     /// protocols say what is spoken.</summary>
     internal const ushort ServerHttp1Only = 0x0080, ServerHttp2Only = 0x0100;
+
+    /// <summary>The most that <see cref="HttpAsmH1Limits.MaxFields"/> may say: every buffer has room for so many records, of 32 octets each.</summary>
+    internal const int MostFields = 65536;
 
     /// <summary>HTTPASM_SERVER_HTTP3_ONLY: QUIC's sockets, and no listener over TCP. Only with <see cref="NativeServerOptions.Quic"/>, and never beside <see cref="NativeServerOptions.Tls"/>.</summary>
     internal const ushort ServerHttp3Only = 0x0200;

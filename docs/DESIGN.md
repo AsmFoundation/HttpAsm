@@ -10605,7 +10605,7 @@ What these found in the first version of this very change: `Protocols = None` wa
 options took values that they then left out.
 
 Two things of Kestrel's that are not copied: it counts what stands between the chunks of a body towards `MaxRequestBodySize`, so a chunked body of just that length is too long there; and a second start of a running server stops it. Known and open: every endpoint has workers of its own, where Kestrel's share their queues; `LocalIpAddress` was null where the server listens on every address, until the library said it (2027-01-01, below);
-where the target is a whole URI and the Host line names another host, Kestrel answers 400 by itself and this server goes by the target (`AllowHostHeaderOverride`), which RFC 9112 3.2.2 asks for.
+where the target is a whole URI and the Host line names another host, Kestrel answers 400 by itself, and this server went by the target, which RFC 9112 3.2.2 asks for, until it had Kestrel's setting for it (`AllowHostHeaderOverride`, 2027-01-01, below).
 
 **HTTPS as Kestrel's settings say it** (2026-12-31; the second step, on the same word of the owner's):
 
@@ -10691,6 +10691,28 @@ had been planted, and that no test found, that led there.
 
 *Different, and written in the guide:* names have HTTP/3, the certificates behind the server's own are sent, `Alt-Svc` goes once with each TCP connection, a request that is no text gets 400, `CanHaveBody` is precise. *Kestrel's, and as it is there:* an IPv4 client over HTTP/3 is not mapped into IPv6, though the endpoint listens on both; an endpoint whose port the kernel chooses has no HTTP/3 beside TCP. Known and open: a time limit for the handshake and for slow clients over HTTP/3, which come with
 Kestrel's other limits.
+
+**What a request's head may have, and Kestrel's rules for a request** (2027-01-01; the fifth step, on the same word of the owner's):
+
+*Kestrel limits a head by its parts:* the request line, all header lines together, how many they are, and over HTTP/2 and HTTP/3 a single name or value. The library limited a head as a whole (`max_head`), its target and the number of its fields. To hold a request to Kestrel's limits in C#, once it is there, would have been too late: the worker would have read on up to a limit of its own, and SETTINGS would have told clients another size. So `httpasm_h1_limits` has
+four numbers more, 0 being no such limit, and a C program can have them too.
+
+*One answer, however a head comes.* A parser that judges what it has so far may say 414 of a head that comes in one piece and 431 of the same one in two; the first version of this did. So the lengths are judged before all else, by the octets that came, and the line first (`h1_lengths`): a line without an end within its limit is refused then and there, and whatever else is wrong with a head counts behind that. A head shorter than the smaller
+of the two limits, as nearly all are, pays one comparison. `HeadLimitTests` cuts its heads at every place, and the parser's fuzz program holds both limits to a model of its own.
+
+*Over HTTP/2 and HTTP/3* there is no request line. Kestrel counts the method, the scheme, the host and the path, and so does `ha_head_judge` behind the decoder, which every head and every trailer section passes. Kestrel resets the stream where these are too long; here the client gets a 414, as it gets 431 for the rest. What the server announces (SETTINGS_MAX_HEADER_LIST_SIZE, SETTINGS_MAX_FIELD_SECTION_SIZE) is the limit for all names and values, as Kestrel has it,
+though the RFCs have a client count 32 octets more for each field: who stays within it so is sure to be let in.
+
+*What is no limit is C#'s,* for the library's other callers have their own mind about it: which of two hosts counts, which schemes are let in, in which encoding a header is, whether an application gets the same strings again. `RequestRules` holds what the options say of them, read once as the server starts. `RequestFault` names why a request gets to no application, and the log says it with the setting that would let it in.
+An application without a selector of encodings pays nothing for there being one: its values become strings as it asks for them. With one all of them are read before it runs, for what is none of its encoding is a 400.
+
+*A selector is the application's code inside the server,* on a worker in the `Inlined` model and on a taker else. Where one throws, its request is answered with 500 and counted out. (Without that the server's stop waited for a request that was over.) A value that an encoding writes with a line's end or a zero, as UTF-16 does, is a 500 as well: it would end the header where the application had not meant to. Kestrel sends it.
+
+*How it is held to Kestrel:* `AspNetCoreRequestRulesTests` sends both servers heads that have all that they may, and then an octet or a header more, by four sets of limits, over HTTP/1.1, HTTP/2 in the clear and over HTTPS, and HTTP/3; and whole URIs beside Host lines, schemes, headers in encodings, strings that come again. `HeadLimitTests` says the same of the library alone.
+
+*What these found:* the fuzz program, a minute after it knew the limits, a head whose first piece was one octet long: a CR, which may be an empty line's, was called a line too long where a line may have one octet. Of Kestrel: the empty line behind a chunked body's trailers counts towards the headers' size, and the one behind the headers does not; and one name or value is measured as it came over the wire, in Huffman's code where that is shorter.
+
+*Different, and written in the guide:* a status where Kestrel resets a stream or closes a connection; 65,536 headers at the most, for each has a record in the connection's buffer; a host's capital letters in the Host line beside the same host in the target, and CONNECT's Host line without its port, are let in.
 
 **M5's client: the `HttpClient` handler** (designed 2026-12-12 with the owner, one round of four
 questions shown as pages, after the owner's "All of M5 here, client first"; built before the

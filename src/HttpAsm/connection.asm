@@ -1507,6 +1507,70 @@ ha_conn_serve:
     jmp     ha_read_rest                    ; (a tail call: it keeps to this contract)
 .end:
 
+%ifndef HTTPASM_H1_ONLY
+; -----------------------------------------------------------------------------
+; ha_head_judge: (2027-01-01) a request head of HTTP/2's or HTTP/3's, decoded and in order, held to the limits that say more than the room it was
+; decoded into does (max_head, max_fields): the line's, for what HTTP/1.1 has in its request-line - the method, the scheme, the authority and the path -;
+; the section's, for every name and value, without the 32 octets that RFC 9113 6.5.2 adds for each; and a single name's or value's. The parser of HTTP/1.1
+; holds its heads to the first two itself.
+;   In: rdi = the decoder's output (httpasm_hpack_output, every field in it), rsi = the request (httpasm_request), rdx = the server, r9d = the last limit,
+;   which is the version's own (max_h2_field, max_h3_field). A trailer section is judged in the same way, by itself, beside the request that it belongs
+;   to: that one's line is within its limit, or the request is answered by now and nobody asks for a second status.
+;   Out: eax = 0, or the status that refuses it: 414, 431. A leaf: clobbers rcx, rdi, r8 and the flags.
+; -----------------------------------------------------------------------------
+global ha_head_judge:function hidden (ha_head_judge.end - ha_head_judge)
+align 16
+ha_head_judge:
+    mov     ecx, [rdx + server.limits + httpasm_h1_limits.max_line]
+    test    ecx, ecx
+    jz      .section
+    mov     eax, [rsi + httpasm_request.method_length]
+    mov     r8d, [rsi + httpasm_request.scheme_length]
+    add     rax, r8
+    mov     r8d, [rsi + httpasm_request.authority_length]
+    add     rax, r8
+    mov     r8d, [rsi + httpasm_request.target_length]
+    add     rax, r8
+    cmp     rax, rcx
+    ja      .line_too_long
+.section:
+    mov     eax, [rdi + httpasm_hpack_output.count]
+    mov     r8, rax
+    shl     r8, 5
+    neg     r8
+    add     r8, [rdi + httpasm_hpack_output.list_size]      ; the names' and the values' octets
+    mov     ecx, [rdx + server.limits + httpasm_h1_limits.max_section]
+    test    ecx, ecx
+    jz      .fields
+    cmp     r8, rcx
+    ja      .too_large
+.fields:
+    ; One by one only where all of them together pass what one may have: hardly ever.
+    test    r9d, r9d
+    jz      .good
+    cmp     r8, r9                          ; (a 32-bit move has cleared the upper half)
+    jbe     .good
+    mov     rdi, [rdi + httpasm_hpack_output.fields]        ; (rax: how many; one at the least, for they have octets)
+.field:
+    cmp     [rdi + httpasm_field.name_length], r9d
+    ja      .too_large
+    cmp     [rdi + httpasm_field.value_length], r9d
+    ja      .too_large
+    add     rdi, httpasm_field_size
+    dec     eax
+    jnz     .field
+.good:
+    xor     eax, eax
+    ret
+.line_too_long:
+    mov     eax, 414
+    ret
+.too_large:
+    mov     eax, 431
+    ret
+.end:
+%endif
+
 ; -----------------------------------------------------------------------------
 ; ha_conn_process: everything the input holds, until it needs more bytes, waits for a deferred
 ; exchange, must close, or has more output waiting than HA_OUTPUT_HIGH.
@@ -1517,12 +1581,14 @@ ha_conn_serve:
 ;   Callers use ha_conn_drive, which handles both; ha_conn_serve leaves them to the drive behind it.
 ; -----------------------------------------------------------------------------
 ; The frame: [rsp] the chunked decoder's produced count, [rsp + 8] the trailer count, [rsp + 16]
-; a limits record (16), then:
-P_NO_ROOM       equ 32      ; 1 while the trailers parse into P_SPARE_FIELD (the array is full)
+; a limits record (P_LIMITS, 32), then:
+P_LIMITS        equ 16
+P_NO_ROOM       equ P_LIMITS + httpasm_h1_limits_size   ; 1 while the trailers parse into P_SPARE_FIELD (the array is full)
 P_MORE          equ P_NO_ROOM   ; (once the message is complete) how many more requests may be handed over with it
-P_SPARE_FIELD   equ 40      ; one httpasm_field (32): a trailer section's destination when the
+P_SPARE_FIELD   equ P_NO_ROOM + 8   ; one httpasm_field (32): a trailer section's destination when the
                             ; array has no room left (.trailers says why)
-P_FRAME         equ 72      ; six pushes + 72 + the return address: rsp 16-byte aligned for calls
+P_FRAME         equ P_SPARE_FIELD + 32  ; six pushes, this and the return address: rsp 16-byte aligned for calls
+    times -((P_FRAME & 15) != 8) db 0
 ; The methods that are safe (RFC 9110 9.2.1), a bit for each method_id.
 P_SAFE_METHODS  equ (1 << HTTPASM_METHOD_GET) | (1 << HTTPASM_METHOD_HEAD) | (1 << HTTPASM_METHOD_OPTIONS) | (1 << HTTPASM_METHOD_TRACE)
 
@@ -1850,9 +1916,21 @@ ha_conn_process:
     ; max_fields header fields, a chunked body and one trailer corrupted the heap ("free():
     ; invalid next size", an abort; found by the coverage gate's walk of the unrun markers).
     mov     eax, [r13 + server.limits + httpasm_h1_limits.max_head]
-    mov     [rsp + 16 + httpasm_h1_limits.max_head], eax
-    mov     dword [rsp + 16 + httpasm_h1_limits.max_target], 0
-    mov     dword [rsp + 16 + httpasm_h1_limits.flags], 0
+    ; Where the field lines have a limit of their own the trailers share it with those of the head, and have what these left, and the two octets of the empty
+    ; line, which is in every trailer section. (The first field line begins with its name, which is where the first record says. A chunked
+    ; request has one, at the least; and what it has is within the limit, or it would not have come this far: nothing here is below two.)
+    mov     ecx, [r13 + server.limits + httpasm_h1_limits.max_section]
+    test    ecx, ecx
+    jz      .section_known
+    mov     rdx, [rbx + conn.fields]
+    mov     rdx, [rdx + httpasm_field.name]
+    sub     rdx, [rbx + conn.rbuf]
+    add     rdx, rcx
+    sub     rdx, [rbx + conn.head_length]   ; the limit, less the head's field lines and the empty line behind them,
+    lea     eax, [rdx + 4]                  ; which is not theirs
+.section_known:
+    mov     [rsp + P_LIMITS + httpasm_h1_limits.max_head], eax
+    mov     dword [rsp + P_LIMITS + httpasm_h1_limits.flags], 0
     mov     eax, [r13 + server.limits + httpasm_h1_limits.max_fields]
     test    eax, eax
     jnz     .capacity
@@ -1868,13 +1946,13 @@ ha_conn_process:
     mov     dword [rsp + P_NO_ROOM], 1
     mov     eax, 1
 .room:
-    mov     [rsp + 16 + httpasm_h1_limits.max_fields], eax
+    mov     [rsp + P_LIMITS + httpasm_h1_limits.max_fields], eax
     mov     rdi, [rbx + conn.rbuf]
     add     rdi, [rbx + conn.body_end]
     mov     rsi, [rbx + conn.rlen]
     sub     rsi, [rbx + conn.body_end]
     lea     rdx, [rbx + conn.scan_from]
-    lea     rcx, [rsp + 16]
+    lea     rcx, [rsp + P_LIMITS]
     lea     r9, [rsp + 8]                   ; count
     call    httpasm_h1_parse_trailers
     test    rax, rax
@@ -1990,12 +2068,10 @@ ha_conn_process:
     lea     r14, [rbp + ahead.first]        ; where the next one's address goes
     lea     r15, [rbp + ahead.requests]     ; the next one
     mov     dword [rsp + P_MORE], HA_AHEAD_MAX - 1
-    mov     eax, [r13 + server.limits + httpasm_h1_limits.max_head]
-    mov     [rsp + 16 + httpasm_h1_limits.max_head], eax
-    mov     eax, [r13 + server.limits + httpasm_h1_limits.max_target]
-    mov     [rsp + 16 + httpasm_h1_limits.max_target], eax
-    mov     eax, [r13 + server.limits + httpasm_h1_limits.flags]
-    mov     [rsp + 16 + httpasm_h1_limits.flags], eax
+    movdqu  xmm0, [r13 + server.limits]     ; all of them, but for how many records there is room for (below)
+    movdqu  [rsp + P_LIMITS], xmm0
+    movdqu  xmm0, [r13 + server.limits + 16]
+    movdqu  [rsp + P_LIMITS + 16], xmm0
 .ahead:
     ; Its records: as many as the server allows a request, or as fit in what is left of the buffer (one with more is refused here,
     ; and has the connection's whole array when its turn comes).
@@ -2016,10 +2092,10 @@ ha_conn_process:
     cmovz   ecx, edx
     cmp     eax, ecx
     cmova   eax, ecx
-    mov     [rsp + 16 + httpasm_h1_limits.max_fields], eax
+    mov     [rsp + P_LIMITS + httpasm_h1_limits.max_fields], eax
     mov     qword [rsp], 0                  ; the parser's resume point: each is read from its start
     lea     rdx, [rsp]
-    lea     rcx, [rsp + 16]
+    lea     rcx, [rsp + P_LIMITS]
     lea     r8, [r15 + aheadreq.request]
     call    httpasm_h1_parse_request
     test    rax, rax

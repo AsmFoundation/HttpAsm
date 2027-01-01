@@ -31,6 +31,11 @@
 ;     (semantics/target.inc; HTTPASM_REQUEST_RAW_TARGET then says so). Its form must suit the
 ;     method: authority-form only and always for CONNECT, asterisk-form only for OPTIONS. Over the
 ;     limit, 414.
+;   - (2027-01-01) A limit for the request-line as a whole (max_line: 414) and one for the field lines
+;     together (max_section: 431), for who sets them. They are judged before all else, by the octets
+;     that came: a line that has no end within its limit is refused then and there, and nobody waits
+;     for a head that is too long already. So the answer is the same however the head is cut, and
+;     whatever else is wrong with it (h1_lengths).
 ;   - HTTP/1.x: 1.0 is 10, 1.1 and higher minors are 11 (RFC 9110 2.5). Another major: 505.
 ;   - Field lines: a token name directly followed by ":" (whitespace before the colon: 400,
 ;     RFC 9112 5.1). OWS is trimmed around the value. The value holds no CTL but HTAB. A line
@@ -1125,6 +1130,55 @@ ha_h1_fields_v2:
 .end:
 
 ; -----------------------------------------------------------------------------
+; h1_lengths: what is too long about a head, or about as much of one as came: its request-line, or its
+; field lines together. H1_LENGTHS calls it for the few that are longer than the smaller of the two
+; limits.
+;   The line ends with its first LF; where there is none yet, it has an octet more than what came, at
+;   the least. The field lines are what follows, less two octets: the empty line's, where the head is
+;   whole. Of one that is not, its last two octets are let through for what they may become; and who
+;   has a single octet of it does not ask, for a CR may be an empty line's, which is no part of it. So
+;   a head that is let in whole is let in at every cut, and one that is refused at a cut is refused
+;   whole, for the same reason.
+;   In: rdi = the request-line, rsi = the octets from there on, 2 or more where none of them is an LF,
+;   r8 = the most that the line may have, r9 = the most that the field lines may, the CRLFs counted in
+;   both.
+;   Out: eax = 0, HTTPASM_ERROR_LINE_TOO_LONG, or HTTPASM_ERROR_HEAD_TOO_LARGE. Clobbers rcx, rdx,
+;   xmm0, xmm1 and the flags.
+; -----------------------------------------------------------------------------
+align 16
+h1_lengths:
+    call    ha_find_lf
+    inc     rax                             ; the line
+    cmp     rax, r8
+    ja      .line
+    lea     rdx, [rsi - 2]
+    sub     rdx, rax                        ; the field lines: none, or not two octets yet, is less than zero
+    cmp     rdx, r9
+    setg    al
+    movzx   eax, al
+    neg     eax
+    and     eax, HTTPASM_ERROR_HEAD_TOO_LARGE
+    ret
+.line:
+    mov     eax, HTTPASM_ERROR_LINE_TOO_LONG
+    ret
+
+; H1_LENGTHS line: the octets in rsi, from the request-line on (its offset, in a register), held to the
+; two limits: past one of them, .too_long. Who sets neither pays a compare.
+; Clobbers rax, rcx, rdx, rdi, r8, r9, xmm0, xmm1 and the flags.
+%macro H1_LENGTHS 1
+    cmp     rsi, [rsp + H1_FRAME_SHORT]
+    jb      %%fine
+    lea     rdi, [rbx + %1]
+    mov     r8, [rsp + H1_FRAME_MAX_LINE]
+    mov     r9, [rsp + H1_FRAME_MAX_SECTION]
+    call    h1_lengths
+    test    eax, eax
+    jnz     .too_long
+%%fine:
+%endmacro
+
+; -----------------------------------------------------------------------------
 ; int64_t httpasm_h1_parse_request(const uint8_t *buf, size_t len, size_t *scan_from,
 ;                                  const httpasm_h1_limits *limits, httpasm_request *request,
 ;                                  httpasm_field *fields)
@@ -1149,7 +1203,10 @@ H1_FRAME_MAX_TARGET equ h1ctx_size + 12     ; uint32_t
 H1_FRAME_LINE       equ h1ctx_size + 16     ; size_t: the request-line's offset, for a restart
 H1_FRAME_ONE_PASS   equ h1ctx_size + 24     ; uint32_t: 1 while the one-pass flow runs
 H1_FRAME_FLAGS      equ h1ctx_size + 28     ; uint32_t: limits->flags
-H1_FRAME_SIZE       equ h1ctx_size + 32     ; keeps rsp 16-byte aligned after the 6 pushes
+H1_FRAME_MAX_LINE   equ h1ctx_size + 32     ; int64_t: limits->max_line; more than any line where it says none
+H1_FRAME_MAX_SECTION equ h1ctx_size + 40    ; int64_t: limits->max_section, likewise
+H1_FRAME_SHORT      equ h1ctx_size + 48     ; int64_t: the smaller of the two: fewer octets than that are past neither
+H1_FRAME_SIZE       equ h1ctx_size + 64     ; keeps rsp 16-byte aligned after the 6 pushes
 
 global httpasm_h1_parse_request:function (httpasm_h1_parse_request.end - httpasm_h1_parse_request)
 align 16
@@ -1173,8 +1230,16 @@ httpasm_h1_parse_request:
     mov     r10d, HA_H1_DEFAULT_MAX_TARGET
     mov     r11d, HA_H1_DEFAULT_MAX_FIELDS
     xor     esi, esi                        ; (len is in r12)
+    mov     r8, 0x7FFFFFFFFFFFFFFF          ; (request is in r14) the line, and
+    mov     rdi, r8                         ; (buf is in rbx) the field lines, have no limit of their own unless they are given one
     test    rcx, rcx
     jz      .limits_set
+    mov     edx, [rcx + httpasm_h1_limits.max_line]
+    test    edx, edx
+    cmovnz  r8, rdx
+    mov     edx, [rcx + httpasm_h1_limits.max_section]
+    test    edx, edx
+    cmovnz  rdi, rdx
     mov     esi, [rcx + httpasm_h1_limits.flags]
     mov     edx, [rcx + httpasm_h1_limits.max_head]
     test    edx, edx
@@ -1186,6 +1251,11 @@ httpasm_h1_parse_request:
     test    edx, edx
     cmovnz  r11d, edx
 .limits_set:
+    mov     [rsp + H1_FRAME_MAX_LINE], r8
+    mov     [rsp + H1_FRAME_MAX_SECTION], rdi
+    cmp     rdi, r8
+    cmovl   r8, rdi
+    mov     [rsp + H1_FRAME_SHORT], r8
     mov     [rsp + H1_FRAME_FLAGS], esi
     mov     [rsp + H1_FRAME_MAX_HEAD], eax
     mov     [rsp + H1_FRAME_MAX_TARGET], r10d
@@ -1248,9 +1318,9 @@ httpasm_h1_parse_request:
     cmp     rax, r12
     jae     .incomplete
     cmp     rax, r15
-    jbe     .bare_lf                        ; an LF that starts the request-line
+    jbe     .lone_lf                        ; an LF that starts the request-line
     cmp     byte [rbx + rax - 1], 0x0D
-    jne     .bare_lf                        ; LF without CR
+    jne     .lone_lf                        ; LF without CR
     lea     rdx, [r15 + 3]
     cmp     rax, rdx
     jb      .line_ended
@@ -1260,9 +1330,25 @@ httpasm_h1_parse_request:
     inc     rax
     mov     edx, [rsp + H1_FRAME_MAX_HEAD]
     cmp     rax, rdx
-    ja      .too_large
-    jmp     .find_lf
+    jbe     .find_lf
+    mov     rsi, rax                        ; past the limit; but if the line alone is too long, that is
+    sub     rsi, r15                        ; what is said, as it would have been before all this came
+    H1_LENGTHS r15
+    jmp     .too_large
+.lone_lf:                                   ; (a head that was too long before this LF is refused for that)
+    lea     rsi, [rax + 1]
+    sub     rsi, r15
+    H1_LENGTHS r15
+    jmp     .bare_lf
 .incomplete:
+    ; What came may be too long already, whatever is to come. (Past the smaller limit the line is
+    ; searched for its end again with each piece: max_line octets for each at the most.)
+    mov     rsi, r12
+    sub     rsi, r15
+    cmp     rsi, 1
+    jbe     .not_long                       ; one octet may be a CR whose LF is to come: an empty line, which is skipped
+    H1_LENGTHS r15
+.not_long:
     mov     edx, [rsp + H1_FRAME_MAX_HEAD]
     cmp     r12, rdx
     ja      .too_large                      ; already past the limit, and still no end
@@ -1273,6 +1359,9 @@ httpasm_h1_parse_request:
 
 .head_found:
     lea     rbp, [rax + 1]                  ; just past the final CRLF
+    mov     rsi, rbp
+    sub     rsi, r15
+    H1_LENGTHS r15
     mov     edx, [rsp + H1_FRAME_MAX_HEAD]
     cmp     rbp, rdx
     ja      .too_large
@@ -1620,6 +1709,12 @@ httpasm_h1_parse_request:
     mov     ecx, HTTPASM_ERROR_TARGET_TOO_LONG
     mov     edx, 414
     jmp     .fail
+.too_long:                                  ; h1_lengths' word, in eax
+    mov     ecx, eax
+    mov     edx, 414
+    cmp     eax, HTTPASM_ERROR_LINE_TOO_LONG
+    jne     .too_large
+    jmp     .fail
 .bad_form:
     mov     ecx, HTTPASM_ERROR_TARGET_FORM
     mov     edx, 400
@@ -1687,9 +1782,9 @@ httpasm_h1_parse_request:
 ; the head's end replaces it): no head the classic flow accepts reaches past it.
 ;
 ; This flow only ever accepts. Anything else - a refusal, B cutting the head (incomplete, or too
-; large), a method of 16 octets or more, a step near B that would read into another page - goes
-; to .one_pass_bail, which starts the classic flow over from the request-line, and the classic
-; flow names the outcome. So every outcome is the classic flow's: a head accepted here has every
+; large), a length past its limit, a method of 16 octets or more, a step near B that would read into
+; another page - goes to .one_pass_bail, which starts the classic flow over from the request-line, and
+; the classic flow names the outcome. So every outcome is the classic flow's: a head accepted here has every
 ; line checked by the same rules, every line ended by CRLF (so no bare LF precedes its end, and
 ; its end is the first CRLF CRLF), and anything else is the classic flow's answer by
 ; construction. A refused head costs the attempt once more at most, bounded by max_head.
@@ -1792,6 +1887,10 @@ httpasm_h1_parse_request:
     test    eax, eax
     jnz     .one_pass_bail
     mov     rbp, [r13 + h1ctx.head_end]     ; just past the empty line's CRLF
+    mov     r10, [rsp + H1_FRAME_LINE]
+    mov     rsi, rbp
+    sub     rsi, r10
+    H1_LENGTHS r10
     mov     [r14 + httpasm_request.head_length], ebp
     jmp     .fields_parsed
 

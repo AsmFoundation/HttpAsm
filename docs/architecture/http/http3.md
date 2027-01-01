@@ -25,8 +25,8 @@ HTTP/2's identifiers and repeats.
 ## The server
 
 **Opening.** The server's control stream opens first with SETTINGS: QPACK's table of 4,096 octets and no
-blocked stream, the server's `max_head` as the field section's limit, and one reserved setting of random
-identifier and value, as RFC 9114 7.2.4.1 asks. Then its QPACK decoder stream. Its encoder uses the static
+blocked stream, the server's `max_head` as the field section's limit (its `max_section` where it has one; not in
+0.1.0-prerelease1), and one reserved setting of random identifier and value, as RFC 9114 7.2.4.1 asks. Then its QPACK decoder stream. Its encoder uses the static
 table alone, so it opens no encoder stream: every answer's section stands by itself, never blocks, and costs
 no table memory.
 
@@ -49,7 +49,7 @@ before the body begins.
 
 | What | The server's answer |
 |---|---|
-| An early answer (413, 417, 431) | the answer, then the request's reading stopped with H3_NO_ERROR |
+| An early answer (413, 414, 417, 431) | the answer, then the request's reading stopped with H3_NO_ERROR |
 | A malformed head | the stream reset with H3_MESSAGE_ERROR, and its reading stopped with it while the client still sends: no answer, the handler never sees it |
 | A malformed body or trailers, a field QPACK cannot decode | the stream reset with the error's code |
 | A stream that ends before a whole head | reset with H3_REQUEST_INCOMPLETE |
@@ -57,7 +57,7 @@ before the body begins.
 | `httpasm_exchange_refuse` | reset with H3_REQUEST_REJECTED: the client may retry |
 
 **0-RTT** is bound to the server's HTTP/3 settings: a ticket issued under other settings - another
-`max_head`, a restart's - resumes without its early data, as RFC 9114 7.2.4.2 requires. Requests that came in
+`max_head` or `max_section`, a restart's - resumes without its early data, as RFC 9114 7.2.4.2 requires. Requests that came in
 0-RTT carry `HTTPASM_REQUEST_EARLY_DATA`: answer 425 (Too Early) unless acting twice is harmless.
 
 **Stopping:** an HTTP/3 connection closes after its GOAWAY, naming the first request it did not take, is

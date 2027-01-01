@@ -145,6 +145,8 @@ HTTPASM_ERROR_QPACK_TOO_LARGE       equ 42  ; a field section holds an integer p
                                             ; QPACK_DECOMPRESSION_FAILED (RFC 9204 7.4), the table intact
 ; (M5's client, C5) A request that was not sent, for its server had said that it takes none so large.
 HTTPASM_ERROR_PEER_FIELD_LIMIT      equ 43  ; its fields come to more than SETTINGS_MAX_HEADER_LIST_SIZE, over HTTP/3 _MAX_FIELD_SECTION_SIZE
+; (2027-01-01) The request-line as a whole, where a server limits it by itself (httpasm_h1_limits.max_line).
+HTTPASM_ERROR_LINE_TOO_LONG         equ 44  ; longer than that: 414
 ; (M5's client, C5) HTTP authentication: why no answer was made, or what a server failed to prove.
 HTTPASM_ERROR_AUTH_CHALLENGE        equ 60  ; no Digest challenge that can be answered
 HTTPASM_ERROR_AUTH_USER             equ 61  ; a user name with a colon or a control character
@@ -277,13 +279,18 @@ HTTPASM_CHUNKED_EXTENSION_BWS   equ 8       ; whitespace after chunk-size: only 
 HA_CHUNK_MAX_EXTENSION          equ 4096    ; chunk-ext octets per line before a 400 (RFC 9112 7.1.1)
 
 ; -----------------------------------------------------------------------------
-; httpasm_h1_limits: what one head may take (16 octets). Zero fields take the defaults.
+; httpasm_h1_limits: what one head may take (32 octets). Zero fields take the defaults.
+;   The last four are of 2027-01-01, a request's and a server's alone: Kestrel limits a request by these, and not by its head as a whole.
 ; -----------------------------------------------------------------------------
 struc httpasm_h1_limits
     .max_head:      resd 1      ; octets of the whole head; default 65536 (431 beyond)
     .max_target:    resd 1      ; octets of the request-target; default 8192 (414 beyond)
     .max_fields:    resd 1      ; field lines; the fields array must hold this many; default 128
     .flags:         resd 1      ; HTTPASM_H1_*, or 0: each says who reads it
+    .max_line:      resd 1      ; octets of the request-line, its CRLF counted (HTTP/2, HTTP/3: of the method, the scheme, the authority and the path); 0: no such limit (414 beyond)
+    .max_section:   resd 1      ; octets of the field lines, their CRLFs counted (HTTP/2, HTTP/3: of all names and values); 0: no such limit (431 beyond)
+    .max_h2_field:  resd 1      ; a server's: octets of one name, or of one value, over HTTP/2; 0: no such limit (431 beyond)
+    .max_h3_field:  resd 1      ; the same over HTTP/3
 endstruc
 
 HTTPASM_H1_JOIN_FOLDS           equ 1       ; .flags, httpasm_h1_parse_trailers': a trailer section is an answer's: its folded lines are joined (httpasm.h says why)

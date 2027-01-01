@@ -10,6 +10,28 @@ is recorded in docs/DESIGN.md, its decision log first.
 
 ## [Unreleased]
 
+### Added: Kestrel's limits on a request's head, and its rules for a request, for ASP.NET Core applications (2027-01-01)
+
+`Limits.MaxRequestLineSize`, `MaxRequestHeadersTotalSize` and `MaxRequestHeaderCount`, and `MaxRequestHeaderFieldSize` of `Limits.Http2` and `Limits.Http3`, count as on Kestrel, to the octet and over every version of HTTP. So do `AllowHostHeaderOverride`, `AllowAlternateSchemes`, `DisableStringReuse`, `RequestHeaderEncodingSelector` and `ResponseHeaderEncodingSelector`. The tests send both servers the same heads, at each limit and
+one past it ([What a request's head may have](docs/guide/aspnetcore.md#what-a-requests-head-may-have), with what differs).
+
+**What an application has to change:**
+
+| | 0.1.0-prerelease1 | Now, as on Kestrel |
+|---|---|---|
+| a request's headers | 65,536 octets together with the request line, and 128 of them | 32,768 octets without it, and 100 of them: `Limits.MaxRequestHeadersTotalSize` and `MaxRequestHeaderCount` say otherwise |
+| its request line | a target of 8,192 octets | the line has 8,192, with the method, the version and its end: `Limits.MaxRequestLineSize` |
+| a target that is a whole URI, beside a Host line with another host | the URI's counted | 400; `AllowHostHeaderOverride` has the URI's count |
+| a `:scheme` that is not the connection's, over HTTP/2 | the application was told the connection's | 400; with `AllowAlternateSchemes` the application is told the client's |
+
+### Added: `max_line`, `max_section`, `max_h2_field` and `max_h3_field`, limits for the parts of a head (2027-01-01)
+
+`httpasm_h1_limits` may say how long a request line is at the most (414 past it), all field lines together (431), and over HTTP/2 and HTTP/3 one name or one value (431). 0 is no such limit, as before. A request is refused as soon as too much of it has come, and how it is cut into packets changes nothing about its answer ([Limits for the parts of a head](docs/guide/server.md#limits-for-the-parts-of-a-head)).
+
+### Changed: `httpasm_h1_limits` has 32 octets, `httpasm_server_options` 184, and a server takes a `max_fields` of 65,536 at the most (2027-01-01)
+
+Compile against the new header. `httpasm_server_create` answers `-EINVAL` to a larger number: each of a server's buffers has 32 octets for each field.
+
 ### Added: HTTP/3 for ASP.NET Core applications (2027-01-01)
 
 An endpoint with HTTPS serves it where its `Protocols` name it, as on Kestrel: beside the other versions or alone, in code or in the configuration, by certificates, names (`Sni`) and callbacks, with clients' certificates too. The QUIC is HttpAsm's own, so there is no `libmsquic` to install. `UseQuic` says how many requests a client may have open. The tests ask both
@@ -58,7 +80,7 @@ A program may keep something with a connection: by that answer, or by `httpasm_e
 
 For whoever drives the engine without the server: `httpasm_tls13_abort` ends a connection with an alert of the caller's, `httpasm_tls13_hold_tickets` keeps a client's tickets back until it is judged, and `httpasm_tls13_give_tickets` lets them go.
 
-### Changed: a server's engine tells of a TLS 1.2 client's certificate inside the handshake; `httpasm_server_options` has 168 octets (2026-12-31)
+### Changed: a server's engine tells of a TLS 1.2 client's certificate inside the handshake; `httpasm_server_options` has four new fields (2026-12-31)
 
 `HTTPASM_TLS_EVENT_AUTHENTICATED` meant the answer to `httpasm_tls13_request_certificate` alone. A server's engine says it now as well where a TLS 1.2 client's certificate is there and its signature holds, before the handshake is over: the moment in which that client can be refused. A loop of your own that takes the event for an answer behind the handshake has to look at `httpasm_tls13_version` too; one that passes it over goes on as before.
 

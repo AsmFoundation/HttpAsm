@@ -20,7 +20,8 @@ The parser is strict where leniency is what request smuggling feeds on:
 - **Transfer-Encoding with Content-Length is refused,** as is Transfer-Encoding in an HTTP/1.0 message, or
   one whose final coding is not chunked. Codings other than chunked answer 501.
 - **Limits:** a head of 65,536 octets at most (431 past it), a target of 8,192 (414), 128 field lines
-  (431) - each the caller's to change (`httpasm_h1_limits`).
+  (431) - each the caller's to change (`httpasm_h1_limits`). The request line by itself (414) and the field lines
+  by themselves (431) may have a limit too (not in 0.1.0-prerelease1; see [Limits](limits.md#requests)).
 - **A target holds a URI's characters,** each `%` with its two digits. Browsers send others too, as a script wrote
   them (`/search?tags=a|b`), and a server that is told to takes them as they are (`HTTPASM_H1_RAW_TARGETS`, which
   the ASP.NET Core server sets by itself; not released yet): every visible ASCII character but `#`. Control

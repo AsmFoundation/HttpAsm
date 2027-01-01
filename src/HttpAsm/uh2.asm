@@ -2057,6 +2057,7 @@ uh2_start:
     mov     dword [rsp + ST_LIMITS + httpasm_h1_limits.max_head], 0xFFFFFFFF
     mov     dword [rsp + ST_LIMITS + httpasm_h1_limits.max_target], 0xFFFFFFFF
     mov     dword [rsp + ST_LIMITS + httpasm_h1_limits.max_fields], UH2_REQUEST_FIELDS
+    mov     qword [rsp + ST_LIMITS + httpasm_h1_limits.max_line], 0     ; (and max_section: whatever it writes)
     mov     dword [rsp + ST_LIMITS + httpasm_h1_limits.flags], HTTPASM_H1_RAW_TARGETS
     mov     rdi, [r13 + usend.bytes]
     mov     rsi, [r13 + usend.length]

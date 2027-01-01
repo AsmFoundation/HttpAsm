@@ -294,7 +294,7 @@ ha_h3_open:
 
 ; -----------------------------------------------------------------------------
 ; h3_settings: the settings that say what this server's HTTP/3 takes - QPACK's table (H3_QPACK_CAPACITY octets), the
-; field section's limit (the server's max_head, as HTTP/2's MAX_HEADER_LIST_SIZE), QPACK's blocked streams
+; field section's limit (the server's max_section or max_head, as HTTP/2's MAX_HEADER_LIST_SIZE), QPACK's blocked streams
 ; (H3_QPACK_BLOCKED: the default, sent anyway - the engine's promise stated) - as three httpasm_h3_setting records in
 ; that order: what every connection's SETTINGS opens with (ha_h3_open) and what the server's early-data context holds
 ; (ha_h3_context). One source, so a 0-RTT a ticket of these settings allowed always meets the same ones.
@@ -305,10 +305,14 @@ h3_settings:
     mov     qword [rdi + 0], HTTPASM_H3_SETTING_QPACK_MAX_TABLE_CAPACITY
     mov     qword [rdi + 8], H3_QPACK_CAPACITY
     mov     qword [rdi + 16], HTTPASM_H3_SETTING_MAX_FIELD_SECTION_SIZE
+    mov     eax, [rsi + server.limits + httpasm_h1_limits.max_section]
+    test    eax, eax
+    jnz     .size
     mov     eax, [rsi + server.limits + httpasm_h1_limits.max_head]
     mov     ecx, HA_H1_DEFAULT_MAX_HEAD
     test    eax, eax
     cmovz   eax, ecx
+.size:
     mov     [rdi + 24], rax
     mov     qword [rdi + 32], HTTPASM_H3_SETTING_QPACK_BLOCKED_STREAMS
     mov     qword [rdi + 40], H3_QPACK_BLOCKED
@@ -1118,7 +1122,7 @@ h3_request_frame:
 ; h3_section_done: a HEADERS frame's section gathered whole: decoded against the connection's QPACK decoder into the
 ; worker's scratch (the section freed: the records point into the scratch), acknowledged to the peer's encoder when it
 ; referenced the dynamic table (h3_flush), then judged - the head by httpasm_h3_request (HTTP/2's rules and HTTP/3's
-; own, RFC 9114 4.2-4.3) and kept in the stream, the trailers by httpasm_h3_trailers. A section QPACK cannot decode is a
+; own, RFC 9114 4.2-4.3) and kept in the stream, the trailers by httpasm_h3_trailers, both by ha_head_judge. A section QPACK cannot decode is a
 ; connection error (QPACK_DECOMPRESSION_FAILED: the table no longer matches the encoder's), one holding a value too
 ; large to decode the stream's error alone (RFC9204-7.4-3); one past max_head or max_fields gets 431, an expectation
 ; other than 100-continue 417, any other refusal of the head or the trailers the stream error H3_MESSAGE_ERROR ((M4
@@ -1182,6 +1186,14 @@ h3_section_done:
     je      .expectation_failed
     test    eax, eax
     jnz     .bad_request
+    lea     rdi, [rsp + SD_OUTPUT]
+    lea     rsi, [r14 + h3stream.request]
+    mov     rdx, [r13 + qconn.worker]
+    mov     rdx, [rdx + worker.server]
+    mov     r9d, [rdx + server.limits + httpasm_h1_limits.max_h3_field]
+    call    ha_head_judge
+    test    eax, eax
+    jnz     .over_limit                     ; 414, 431
     test    dword [r14 + h3stream.flags], H3Q_EARLY
     jz      .not_early
     or      dword [r14 + h3stream.request + httpasm_request.flags], HTTPASM_REQUEST_EARLY_DATA
@@ -1213,13 +1225,23 @@ h3_section_done:
     test    eax, eax
     jnz     .malformed
     lea     rdi, [rsp + SD_OUTPUT]
+    lea     rsi, [r14 + h3stream.request]
+    mov     rdx, [r13 + qconn.worker]
+    mov     rdx, [rdx + worker.server]
+    mov     r9d, [rdx + server.limits + httpasm_h1_limits.max_h3_field]
+    call    ha_head_judge
+    test    eax, eax
+    jnz     .too_large                      ; 431, whatever it says: the line was judged with the head
+    lea     rdi, [rsp + SD_OUTPUT]
     mov     rsi, r14
     call    h3_keep_tail
     test    eax, eax
     jnz     .no_memory
     jmp     .out
 .too_large:
-    mov     esi, 431
+    mov     eax, 431
+.over_limit:
+    mov     esi, eax
     call    h3_refusal
     jmp     .out
 .expectation_failed:

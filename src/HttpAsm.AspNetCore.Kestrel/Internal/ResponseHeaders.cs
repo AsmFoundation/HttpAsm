@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Collections;
+using System.Text;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Primitives;
 using Microsoft.Net.Http.Headers;
@@ -28,7 +29,10 @@ internal sealed class ResponseHeaders : IHeaderDictionary
     /// <summary>What a field's name is made of: a token's characters (RFC 9110 5.6.2).</summary>
     private static readonly SearchValues<char> s_ofNames = SearchValues.Create("!#$%&'*+-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ^_`abcdefghijklmnopqrstuvwxyz|~");
 
-    /// <summary>What a value may have in it: all of ASCII that is printed, the space and the tab.</summary>
+    /// <summary>What no value may have in it, whatever it is encoded in: the control characters, but for the tab. They could end the field's line and begin another.</summary>
+    private static readonly SearchValues<char> s_ofNone = SearchValues.Create([.. Enumerable.Range(0, 0x20).Where(static c => c != '\t').Select(static c => (char)c), '\x7f']);
+
+    /// <summary>What a value may have in it that is sent as ASCII: all of ASCII that is printed, the space and the tab.</summary>
     private static readonly SearchValues<char> s_ofValues = SearchValues.Create("\t !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~");
 
     /// <summary>The names, <see cref="_count"/> of them, in the order in which they were set.</summary>
@@ -41,19 +45,24 @@ internal sealed class ResponseHeaders : IHeaderDictionary
     private HeaderDictionary? _all;
     /// <summary>Whether the answer has started.</summary>
     private bool _isReadOnly;
+    /// <summary>The app's ResponseHeaderEncodingSelector (null: it has none, and every value is ASCII).</summary>
+    private readonly Func<string, Encoding?>? _encodings;
 
     /// <summary>The headers of a context's first answer: none yet.</summary>
-    internal ResponseHeaders() : this(new string[Most], new StringValues[Most])
+    /// <param name="encodings">The app's ResponseHeaderEncodingSelector: a name that it has an encoding for takes values beyond ASCII. Null: none does.</param>
+    internal ResponseHeaders(Func<string, Encoding?>? encodings = null) : this(new string[Most], new StringValues[Most], encodings)
     {
     }
 
     /// <summary>An answer's headers, none yet, in arrays that are there already.</summary>
     /// <param name="names">The names' array, with nothing in it.</param>
     /// <param name="values">The values', as long and as empty.</param>
-    private ResponseHeaders(string[] names, StringValues[] values)
+    /// <param name="encodings">As above.</param>
+    private ResponseHeaders(string[] names, StringValues[] values, Func<string, Encoding?>? encodings)
     {
         _names = names;
         _values = values;
+        _encodings = encodings;
     }
 
     /// <summary>Whether the answer has started: from then on every change throws, with the framework's own words.</summary>
@@ -95,7 +104,7 @@ internal sealed class ResponseHeaders : IHeaderDictionary
     internal ResponseHeaders Next()
     {
         Reset();
-        var next = new ResponseHeaders(_names, _values);
+        var next = new ResponseHeaders(_names, _values, _encodings);
         _names = [];
         _values = [];
         _isReadOnly = true;
@@ -171,15 +180,20 @@ internal sealed class ResponseHeaders : IHeaderDictionary
     /// <param name="values">The values under it. (A null among them is none, and left out where the answer is written.)</param>
     /// <exception cref="ArgumentNullException"><paramref name="key"/> is null.</exception>
     /// <exception cref="InvalidOperationException">The name is empty or no token; a value has a control character, which could end the field's
-    /// line and begin another, or anything beyond ASCII; or it is a Content-Length that is no number.</exception>
-    private static void ThrowIfUnsendable(string key, StringValues values)
+    /// line and begin another, or anything beyond ASCII where the app has no encoding for the name; or it is a Content-Length that is no number.</exception>
+    private void ThrowIfUnsendable(string key, StringValues values)
     {
         ArgumentNullException.ThrowIfNull(key);
         if (key.Length == 0)
             throw new InvalidOperationException("Header name cannot be a null or empty string.");
         ThrowIfOther(key, s_ofNames);
-        for (int i = 0; i < values.Count; i++)
-            ThrowIfOther(values[i], s_ofValues);
+        if (_encodings?.Invoke(key) is null)
+            for (int i = 0; i < values.Count; i++)
+                ThrowIfOther(values[i], s_ofValues);
+        else
+            for (int i = 0; i < values.Count; i++)
+                if (values[i].AsSpan().IndexOfAny(s_ofNone) is >= 0 and int at)
+                    throw Unsendable(values[i]![at]);
         if (key.Length == HeaderNames.ContentLength.Length && key.Equals(HeaderNames.ContentLength, StringComparison.OrdinalIgnoreCase)
             && !(values.Count == 1 && HeaderUtilities.TryParseNonNegativeInt64(values[0], out _)))
             throw new InvalidOperationException($"Invalid Content-Length: \"{values}\". Value must be a positive integral number.");
@@ -193,8 +207,13 @@ internal sealed class ResponseHeaders : IHeaderDictionary
     {
         int at = text.AsSpan().IndexOfAnyExcept(allowed);
         if (at >= 0)
-            throw new InvalidOperationException($"Invalid non-ASCII or control character in header: 0x{(int)text![at]:X4}");
+            throw Unsendable(text![at]);
     }
+
+    /// <summary>The refusal of a character, in Kestrel's words.</summary>
+    /// <param name="character">The character.</param>
+    /// <returns>The exception.</returns>
+    private static InvalidOperationException Unsendable(char character) => new($"Invalid non-ASCII or control character in header: 0x{(int)character:X4}");
 
     /// <summary>The values under a name; none for one that was not set. Setting no values removes the name.</summary>
     /// <param name="key">The name.</param>

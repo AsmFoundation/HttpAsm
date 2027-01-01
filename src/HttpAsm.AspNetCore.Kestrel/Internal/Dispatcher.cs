@@ -129,6 +129,8 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     internal readonly IHttpApplication<TContext> Application;
     /// <summary>The server's settings.</summary>
     internal readonly HttpAsmServerOptions Options;
+    /// <summary>What they say of reading a request, as each of them needs it.</summary>
+    internal readonly RequestRules Rules;
     /// <summary>Where errors go (an app's unhandled exception, a refused answer). It never throws (<see cref="QuietLogger"/>).</summary>
     internal readonly ILogger Logger;
     /// <summary>The request contexts beyond the one that each lane keeps: for requests that await, and all that .NET's thread
@@ -181,6 +183,7 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     {
         Application = application;
         Options = options;
+        Rules = new RequestRules(options);
         Logger = new QuietLogger(logger);
         _unanswered = unanswered ?? new StrongBox<int>();
         // Enough contexts retained for every request a busy server holds at once; past it the extra
@@ -378,8 +381,8 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
             return;
         }
         RequestContext<TContext> context = Rent(lane);
-        if (context.Bind(exchange, lane) is var status and not 0)
-            RespondError(exchange, status, context, lane);
+        if (Bind(context, exchange, lane) is var fault and not RequestFault.None)
+            RespondError(exchange, fault, context, lane);
         else if (runHere)
             context.RunInlined();
         else
@@ -397,10 +400,32 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
             return;
         }
         RequestContext<TContext> context = Rent(lane);
-        if (context.Bind(exchange, lane) is var status and not 0)
-            RespondError(exchange, status, context, lane);
+        if (Bind(context, exchange, lane) is var fault and not RequestFault.None)
+            RespondError(exchange, fault, context, lane);
         else
             context.RunInlined();
+    }
+
+    /// <summary>Gives a request to its context (<see cref="RequestContext{TContext}.Bind"/>), and counts it out again where that fails with an exception, which only the app's own RequestHeaderEncodingSelector can throw.</summary>
+    /// <param name="context">The context. It is nobody's behind an exception: what it has of the request is half a request.</param>
+    /// <param name="exchange">The exchange.</param>
+    /// <param name="lane">The calling thread's lane, which has counted the request in.</param>
+    /// <returns>What is wrong with the request.</returns>
+    /// <remarks>The exception goes on to the caller, which answers 500. (Without this the count would stay one too high for good, and a stop of the server wait for a request that is over.)</remarks>
+    private RequestFault Bind(RequestContext<TContext> context, nint exchange, Lane lane)
+    {
+        if (Rules.RequestEncoding is null)
+            return context.Bind(exchange, lane);
+        try
+        {
+            return context.Bind(exchange, lane);
+        }
+        catch
+        {
+            Answering();
+            lane.EndHere();
+            throw;
+        }
     }
 
     /// <summary>A context for a request: the one that the thread's last request left, or one of the pool's.</summary>
@@ -432,15 +457,14 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     /// goes on, where Kestrel closes it: the request's end is as clear as any other's.
     /// </summary>
     /// <param name="exchange">The exchange, unanswered: inside the handler or deferred.</param>
-    /// <param name="status">The error's status, which says what is wrong with the request.</param>
+    /// <param name="fault">What is wrong with the request.</param>
     /// <param name="context">The context that was to have it; the next request's behind this.</param>
     /// <param name="lane">The calling thread's lane, which has counted the request in.</param>
-    private void RespondError(nint exchange, int status, RequestContext<TContext> context, Lane lane)
+    private void RespondError(nint exchange, RequestFault fault, RequestContext<TContext> context, Lane lane)
     {
-        Logger.LogDebug("A request was refused with {Status} before the application: {Why}.", status,
-            status == StatusCodes.Status413PayloadTooLarge ? "it has a body, and MaxRequestBodySize is 0" : "its path has a zero in it, or a header is no UTF-8");
+        Logger.LogDebug("A request was refused with {Status} before the application: {Why}.", fault.Status(), fault.Why());
         Answering();
-        Native.ExchangeRespond(exchange, (ushort)status, null, 0, null, 0);
+        Native.ExchangeRespond(exchange, (ushort)fault.Status(), null, 0, null, 0);
         Release(context, lane);
     }
 

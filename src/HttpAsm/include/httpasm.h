@@ -203,6 +203,8 @@ typedef struct httpasm_request {
                                                    takes (HTTP/2's SETTINGS_MAX_HEADER_LIST_SIZE,
                                                    HTTP/3's SETTINGS_MAX_FIELD_SECTION_SIZE; an
                                                    upstream's: httpasm_upstream_field_limit) */
+/* (2027-01-01) A request again, by httpasm_h1_limits.max_line. */
+#define HTTPASM_ERROR_LINE_TOO_LONG         44  /* 414: the request-line as a whole */
 /* (M5's client, C5) HTTP authentication: why no answer to a challenge was made, or what a server
  * failed to prove. */
 #define HTTPASM_ERROR_AUTH_CHALLENGE        60  /* no Digest challenge that can be answered: another
@@ -416,14 +418,31 @@ typedef struct httpasm_h1_chunked {
 #define HTTPASM_CHUNKED_EXTENSION_BWS 8 /* whitespace after chunk-size: only ";" may follow, or with
                                             HTTPASM_CHUNKED_PADDED the line's end */
 
-/* What one HTTP/1.1 head may take (16 octets). A zero field takes its default. */
+/* What one HTTP/1.1 head may take (32 octets, 16 until 2027-01-01). A zero field takes its default. */
 typedef struct httpasm_h1_limits {
     uint32_t max_head;          /* the head's octets; default 65536 (431 beyond) */
     uint32_t max_target;        /* the request-target's octets; default 8192 (414 beyond) */
-    uint32_t max_fields;        /* field lines; the fields array holds this many; default 128 */
+    uint32_t max_fields;        /* field lines (431 beyond); the fields array holds this many; default 128. HTTP/2 and HTTP/3: fields,
+                                   the pseudo-fields among them. A server's options: 65536 at the most, for each of its
+                                   connections has 32 octets for each while it has input (-EINVAL beyond) */
     uint32_t flags;             /* HTTPASM_H1_RAW_TARGETS for a request (httpasm_h1_parse_request, a server's options),
                                    HTTPASM_H1_JOIN_FOLDS for a trailer section (httpasm_h1_parse_trailers), or 0. Each
                                    reads its own alone; httpasm_server_create refuses any but the first (-EINVAL) */
+    /* (2027-01-01) Limits for a part of a request's head, beside those for all of it: httpasm_h1_parse_request's and
+     * a server's alone. 0: no such limit. A request that passes one of the first two is refused as soon as that much of
+     * it came, whole or not, and whatever else is wrong with it. Footgun: max_head and max_target stay in force beside
+     * them, so who allows a longer line or more field lines here raises those too. */
+    uint32_t max_line;          /* the request-line's octets, its CRLF counted (414 beyond). HTTP/2 and HTTP/3 have no such
+                                   line: the octets of the method, the scheme, the authority and the path together */
+    uint32_t max_section;       /* the octets of all field lines together, their CRLFs counted and the empty line's not (431
+                                   beyond); in a server the trailer section has what the head's left of it. HTTP/2 and
+                                   HTTP/3: those of all names and values, without the 32 a field that RFC 9113 6.5.2 adds
+                                   (max_head counts them), of the head and, by themselves, of the trailer section; and what
+                                   the server announces to clients (SETTINGS_MAX_HEADER_LIST_SIZE,
+                                   _MAX_FIELD_SECTION_SIZE) is then this and not max_head */
+    uint32_t max_h2_field;      /* a server's, over HTTP/2: the octets of one name, or of one value, in the head or in the
+                                   trailer section (431 beyond) */
+    uint32_t max_h3_field;      /* the same over HTTP/3 */
 } httpasm_h1_limits;
 
 #define HTTPASM_H1_JOIN_FOLDS   1   /* the trailer section is an answer's: a field over several lines is joined
@@ -6843,6 +6862,7 @@ int httpasm_digest_covers(const httpasm_digest *digest, const uint8_t *origin, s
  *   < 0  -status (400, 414, 417, 431, 501 or 505): answer with that status and close the
  *        connection. request->error names the rule. *scan_from is reset to 0.
  * limits may be NULL (every default); fields must hold limits->max_fields records (default 128).
+ * How a head is cut into pieces changes nothing about its outcome.
  * Lines must end in CRLF (a bare LF is refused). A Transfer-Encoding with Content-Length, in an
  * HTTP/1.0 message, or whose final coding is not chunked is refused. Codings other than chunked
  * answer 501 for now. A target holds a URI's characters, unless limits->flags says
@@ -8822,8 +8842,8 @@ typedef int (*httpasm_tls_judge_fn)(void *context, httpasm_tls_question *questio
  * destroys the server, for one whose last answer came behind the stop. */
 typedef void (*httpasm_connection_end_fn)(void *context, void *state);
 
-/* The server's settings (168 octets: 120 through M4's xdp_ifindex and its padding, phase G's two
- * pointers, and four of 2026-12-31 after). A zero field takes its default. (M4 step 6a: the IPv4-only bind_address became
+/* The server's settings (184 octets: 120 through M4's xdp_ifindex and its padding, phase G's two
+ * pointers, four of 2026-12-31 after, and the limits' four of 2027-01-01). A zero field takes its default. (M4 step 6a: the IPv4-only bind_address became
  * address4 beside address6 and scope_id - which families listen is HTTPASM_SERVER_IPV4's rule,
  * below; 6b: quic and its two limits; 11b: xdp_ifindex; phase G's tls_select and its context since the merge of
  * 2026-12-12, tls_judge and connection_end with theirs last.) */

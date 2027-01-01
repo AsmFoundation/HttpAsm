@@ -550,11 +550,11 @@ static void parse_report(const char *what, size_t t, uint64_t features, const pa
                          const parse_result *expected, const uint8_t *buf, size_t n)
 {
     fprintf(stderr, "httpasm_h1_parse_request (%s) at %s (features %#llx) differs from v1: returned %lld (error %u, %u fields, scan %zu), "
-                    "v1 %lld (error %u, %u fields, scan %zu); limits head %u target %u fields %u\n",
+                    "v1 %lld (error %u, %u fields, scan %zu); limits head %u target %u fields %u line %u section %u\n",
             what, cap_names[t], (unsigned long long)features, (long long)actual->ret, actual->request.error,
             actual->request.field_count, actual->scan, (long long)expected->ret, expected->request.error,
             expected->request.field_count, expected->scan, parse_limits.max_head, parse_limits.max_target,
-            parse_limits.max_fields);
+            parse_limits.max_fields, parse_limits.max_line, parse_limits.max_section);
     dump("head", buf, n);
 }
 
@@ -736,6 +736,15 @@ static int parse_variety(long randoms)
             parse_limits.max_head = head > 0 ? (uint32_t)head : 0;
             parse_limits.max_target = targets[rng() % (sizeof targets / sizeof targets[0])];
             parse_limits.max_fields = fields[rng() % (sizeof fields / sizeof fields[0])];
+        }
+        if (rng() % 5 == 0) {                           /* the line's own limit and the field lines': about what they have, or any */
+            const uint8_t *lf = memchr(h, '\n', n);
+            size_t line = lf ? (size_t)(lf - h) + 1 : n;
+            int64_t lines[] = { 0, (int64_t)line - 1, (int64_t)line, (int64_t)line + 1, 1, 16, 40 };
+            int64_t sections[] = { 0, (int64_t)(n - line) - 3, (int64_t)(n - line) - 2, (int64_t)(n - line) - 1, 1, 9, 60 };
+            int64_t most = lines[rng() % (sizeof lines / sizeof lines[0])], more = sections[rng() % (sizeof sections / sizeof sections[0])];
+            parse_limits.max_line = most > 0 ? (uint32_t)most : 0;
+            parse_limits.max_section = more > 0 ? (uint32_t)more : 0;
         }
         size_t gap = gaps[rng() % (sizeof gaps / sizeof gaps[0])];
         if (parse_check(h, n, gap))
