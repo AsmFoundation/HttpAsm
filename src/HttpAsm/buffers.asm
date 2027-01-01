@@ -180,14 +180,15 @@ ha_buffer_give:
 .end:
 
 ; -----------------------------------------------------------------------------
-; ha_h2_state_take: a block for an HTTP/2 connection's state (HA_H2_STATE_OCTETS), from the stack that has nothing else, or a new one.
+; ha_h2_state_take: a block for an HTTP/2 connection's state (server.h2_state_octets), from the stack that has nothing else, or a new one.
 ;   In: rdi = worker. Out: rax = the block, whatever is in it (ha_h2_state_made), or 0 without memory. Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 global ha_h2_state_take:function hidden (ha_h2_state_take.end - ha_h2_state_take)
 align 16
 ha_h2_state_take:
     mov     ecx, HA_BUFFER_CLASSES
-    mov     edx, HA_H2_STATE_OCTETS
+    mov     rdx, [rdi + worker.server]
+    mov     edx, [rdx + server.h2_state_octets]
     jmp     ha_buffer_take.class            ; (a tail call into it)
 .end:
 
@@ -256,7 +257,8 @@ ha_buffers_trim:
     dec     dword [rbx + worker.buffer_count + r12*4]
     dec     dword [rbx + worker.buffer_low + r12*4]
     ; Its octets: a class' and the extra ones, or a state's, or a stream's.
-    mov     esi, HA_H2_STATE_OCTETS
+    mov     rsi, [rbx + worker.server]
+    mov     esi, [rsi + server.h2_state_octets]
     cmp     r12d, HA_BUFFER_CLASSES
     je      .sized
     ja      .stream

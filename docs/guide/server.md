@@ -31,6 +31,7 @@ httpasm_server_destroy(server);
 | `idle_timeout_ms` | 60,000 | an HTTP/1.1 or HTTP/2 connection idle, or a head not complete, this long is closed (HTTP/3: `params.max_idle_timeout`, see [HTTP/3](http3.md)) |
 | `min_data_rate` | 240 octets a second | an HTTP/1.1 or HTTP/2 transfer slower than this is closed at its window's end |
 | `limits` | 65,536-octet heads, 8,192-octet targets, 128 fields | HTTP's head limits (431, 414), of which [a request's parts](#limits-for-the-parts-of-a-head) may have their own; and by `limits.flags` whether a target may hold what no URI may ([below](#targets-that-are-no-uris)) |
+| `h2` | 100 requests at once, windows of 256 KiB and 16 MiB, frames of 16 KiB, tables of 4 KiB | what one HTTP/2 connection may take ([below](#http2s-limits); not in 0.1.0-prerelease1) |
 | `refusal_status`, `refusal_retry_after` | 503, none | a full ring's answer over HTTP/1.1 |
 | `tls` | cleartext | HTTPS (see [HTTPS](https.md)) |
 | `tls_judge`, `tls_judge_context` | nobody is asked | a function that says which clients may come in, by the certificates that they show ([Judging clients' certificates](https.md#judging-clients-certificates); not in 0.1.0-prerelease1) |
@@ -170,6 +171,30 @@ has come, and how the network cuts it into pieces changes nothing about its answ
 
 **Footgun:** a server that raises `max_line` alone still refuses a target past 8,192 octets and a head past 65,536. Over
 HTTP/2 and HTTP/3 `max_head` counts 32 octets more for each field, so leave room for them.
+
+## HTTP/2's limits
+
+What one HTTP/2 connection may take, and what its client is told as it begins. In 0.1.0-prerelease1 the defaults stand fast.
+
+```c
+options.h2.max_streams = 1000;              /* requests that a client may have open at once */
+options.h2.stream_window = 1 << 20;         /* how far ahead it may send one request's content, in octets */
+options.h2.connection_window = 16 << 20;    /* and all of them together */
+options.h2.max_frame = 65536;               /* the largest frame */
+options.h2.table = 16384;                   /* what HPACK keeps of earlier heads */
+```
+
+- `max_streams` (default 100) may be any number up to 2^31 - 1. One request more gets `REFUSED_STREAM`, and its client may send it again. Each that is open holds 2 KiB at the least, and its content.
+- `stream_window` (262,144) and `connection_window` (16 MiB) say how fast an upload from far away can be: no faster than one window a round trip. They do not limit what the server holds, for it
+  reads a content whole. `max_body` does, for each request.
+- `max_frame` (16,384, and no less) is also what a connection's input grows to, for a frame is read whole.
+- `table` (4,096) is for both directions, and the server uses 4,096 of it at the most for its own. `HTTPASM_H2_NO_TABLE` has none. With `HTTPASM_H2_PLAIN_FIELDS` in `h2.flags` the answers alone keep out of it: for those whose length must
+  tell nobody what is in them.
+
+A number that the protocol does not allow fails `httpasm_server_create` with `-EINVAL`.
+
+**Footgun:** with many thousands of streams, a client that changes its own window has the server look at each of them. So that counts against its budget of
+[glitches](../architecture/http/limits.md#http2), which ends the connection of one that does it again and again.
 
 ## Rings
 

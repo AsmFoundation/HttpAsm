@@ -67,6 +67,7 @@ HttpAsm does not start: the application asks for what the server cannot do yet, 
 | Clients' certificates, asked for in the handshake | as on Kestrel: [Clients' certificates](#clients-certificates) |
 | `Limits.MaxRequestBodySize`, `AddServerHeader`, `AllowSynchronousIO` | as on Kestrel; the server's name is `HttpAsm` |
 | `Limits.MaxRequestLineSize`, `MaxRequestHeadersTotalSize` and `MaxRequestHeaderCount`; `MaxRequestHeaderFieldSize` of `Limits.Http2` and `Limits.Http3` | as on Kestrel, to the octet: [What a request's head may have](#what-a-requests-head-may-have) |
+| `Limits.Http2`'s `MaxStreamsPerConnection`, `InitialStreamWindowSize`, `InitialConnectionWindowSize`, `MaxFrameSize` and `HeaderTableSize`; `AllowResponseHeaderCompression` | as on Kestrel: [HTTP/2's numbers](#http2s-numbers) |
 | `AllowHostHeaderOverride`, `AllowAlternateSchemes`, `DisableStringReuse`, `RequestHeaderEncodingSelector`, `ResponseHeaderEncodingSelector` | as on Kestrel |
 | `Protocols` | as on Kestrel, one version alone too. But an endpoint without HTTPS that names both, as every endpoint does by itself, answers HTTP/2 (with prior knowledge) beside HTTP/1.1, where Kestrel's answers HTTP/1.1 alone |
 | HTTP/3, and how much a client may have open (`UseQuic`) | as on Kestrel: [HTTP/3](#http3) |
@@ -103,6 +104,32 @@ What differs:
 - **Over HTTP/2 and HTTP/3 such a request gets an answer too,** and its connection goes on. Kestrel answers 431 where all headers together are too much, or too many. For a request line that is too long it resets the stream, and for one name or value that is, over HTTP/2, it closes the connection.
 - **65,536 headers are the most** that a request may have. Where the limits let more in, the start is refused: the memory for them is set aside while a request comes.
 - **One name's or value's octets are counted as the text has them.** Kestrel counts what comes over the wire, where most clients shorten a text (by Huffman's code), so a value just past the limit may pass there.
+
+## HTTP/2's numbers
+
+This is about the next version (not released yet). 0.1.0-prerelease1 has numbers that no application can change: 100 requests at once, of which a client sends 256 KiB each ahead, and 16 MiB on a connection.
+
+A connection begins with what its client may do on it. The numbers are Kestrel's, by name and by default:
+
+| `Limits.Http2.` | By itself | A client may | If it does more |
+|---|---|---|---|
+| `MaxStreamsPerConnection` | 100 | have so many requests open at once | the request is refused, unprocessed (`REFUSED_STREAM`): clients send it again |
+| `InitialStreamWindowSize` | 786,432 octets | send so much of one request's content ahead | the request ends |
+| `InitialConnectionWindowSize` | 1,048,576 octets | send so much of all contents ahead | the connection ends |
+| `MaxFrameSize` | 16,384 octets | put so much into one frame | the connection ends |
+| `HeaderTableSize` | 4,096 octets | refer to so much of earlier requests' headers (HPACK's table) | the connection ends |
+
+With `AllowResponseHeaderCompression = false` every answer's headers are written out, letter by letter. Answers are longer then, and nobody can tell from their lengths whether two had the same header.
+
+The tests read from both servers what a connection begins with, fill each number to the last octet and go one past it, and have .NET's `HttpClient` upload through windows of 64 KiB, of 2 GiB and between.
+
+**Uploads from far away** go no faster than one window a round trip. With 768 KiB and a tenth of a second between the client and you, that is 7.5 MiB a second. Raise `InitialStreamWindowSize` for more, and `InitialConnectionWindowSize` with it.
+
+What differs:
+
+- **A client that sends too far ahead on one request loses that request.** On Kestrel it loses the connection, and every other request on it.
+- **The windows do not limit what the server holds.** It reads a content whole before the app runs, and makes room for more as it comes. So one connection can have it hold `MaxStreamsPerConnection` times `MaxRequestBodySize`: with both as they are, 3 GB. Lower the latter where strangers can send.
+- **A table has 16 MiB at the most.** Where `HeaderTableSize` says more the start is refused.
 
 ## HTTPS
 

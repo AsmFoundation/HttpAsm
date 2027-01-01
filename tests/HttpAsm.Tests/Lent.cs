@@ -384,6 +384,18 @@ internal sealed class LoanServer : IDisposable
     /// <returns>The client.</returns>
     public LoanClient Connect(int receiveBuffer = 0) => new(over, Port, receiveBuffer);
 
+    /// <summary>Makes a client that speaks HTTP/2 frame by frame, in the clear or over TLS as the server does.</summary>
+    /// <param name="setting">The client's one setting.</param>
+    /// <param name="value">Its value.</param>
+    /// <returns>The client, its handshake done.</returns>
+    /// <exception cref="InvalidOperationException">The server speaks something else.</exception>
+    public H2Connection Connect(int setting, uint value) => over switch
+    {
+        LentOver.Http2 => new H2Connection(Port, true, (setting, value)),
+        LentOver.Http2Tls => TlsVisitor.Connect(Port).Http2((setting, value)),
+        _ => throw new InvalidOperationException($"{over} is not HTTP/2"),
+    };
+
     /// <summary>Stops it: a grace of five seconds at the most.</summary>
     public void Stop()
     {

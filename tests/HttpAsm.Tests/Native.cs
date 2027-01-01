@@ -2946,6 +2946,12 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_hpack_encode")]
     internal static partial long HpackEncode(byte* table, HttpField* fields, uint count, byte* output, nuint cap);
 
+    /// <summary>void httpasm_hpack_decoder_limit(table, limit): the peer has acknowledged a smaller table.</summary>
+    /// <param name="table">The decoder's table.</param>
+    /// <param name="limit">The octets that it may have from here on.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_hpack_decoder_limit")]
+    internal static partial void HpackDecoderLimit(byte* table, uint limit);
+
     /// <summary>void httpasm_hpack_encoder_limit(table, limit).</summary>
     /// <param name="table">The encoder's table.</param>
     /// <param name="limit">The peer's SETTINGS_HEADER_TABLE_SIZE.</param>

@@ -120,6 +120,7 @@ internal sealed class NativeServer
             settings.Flags |= Native.ServerIpv6;
         }
         settings.Limits = HeadLimits(options.Limits);
+        settings.Http2 = LimitsOfHttp2(options);
         settings.Port = (ushort)port;
         // One version of HTTP alone: TLS says so by its own protocols, and without it the library tells the other's clients. (HTTP/3 needs TLS, so in the clear it is as if nobody had named it: Kestrel goes on so as well.)
         if (tls is not null)
@@ -185,6 +186,27 @@ internal sealed class NativeServer
             // Browsers send characters that no URI may hold (fetch("/search?tags=a|b")), and Kestrel answers such a request: an application that moves over
             // from it finds the same. (The library's own default is 400, for its other callers put a target into a URI or a page as it is.)
             Flags = Native.H1RawTargets,
+        };
+    }
+
+    /// <summary>
+    /// What one connection over HTTP/2 may take, as Kestrel's limits say it. All of them are said, the defaults as well, for Kestrel's are not the library's: a client may send 768 KiB ahead on a stream and 1 MiB on a connection, where the library by itself
+    /// takes 256 KiB and 16 MiB.
+    /// </summary>
+    /// <param name="options">The app's options.</param>
+    /// <returns>The library's. Its table may be larger than the library takes (<see cref="Native.MostTable"/>): the server is not started with such, and <see cref="KestrelSettings"/> says so.</returns>
+    internal static HttpAsmH2Limits LimitsOfHttp2(KestrelServerOptions options)
+    {
+        Http2Limits limits = options.Limits.Http2;
+        return new HttpAsmH2Limits
+        {
+            MaxStreams = (uint)limits.MaxStreamsPerConnection,
+            StreamWindow = (uint)limits.InitialStreamWindowSize,
+            ConnectionWindow = (uint)limits.InitialConnectionWindowSize,
+            MaxFrame = (uint)limits.MaxFrameSize,
+            // (None is a word of its own there: a zero takes the library's default.)
+            Table = limits.HeaderTableSize == 0 ? Native.H2NoTable : (uint)limits.HeaderTableSize,
+            Flags = options.AllowResponseHeaderCompression ? 0 : Native.H2PlainFields,
         };
     }
 

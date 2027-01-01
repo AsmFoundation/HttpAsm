@@ -10,6 +10,23 @@ is recorded in docs/DESIGN.md, its decision log first.
 
 ## [Unreleased]
 
+### Added: HTTP/2's numbers as an application gives them to Kestrel (2027-01-01)
+
+`Limits.Http2.MaxStreamsPerConnection`, `InitialStreamWindowSize`, `InitialConnectionWindowSize`, `MaxFrameSize` and `HeaderTableSize`, and `AllowResponseHeaderCompression`, count as on Kestrel, and so do their defaults. The server refused to start where one was changed. The tests read from both servers what a connection begins with, fill each number to the last octet and go one past it ([HTTP/2's numbers](docs/guide/aspnetcore.md#http2s-numbers), with what differs).
+
+| How far ahead a client may send | 0.1.0-prerelease1 | Now, as on Kestrel |
+|---|---|---|
+| one request's content | 256 KiB | 768 KiB |
+| all contents on a connection | 16 MiB | 1 MiB: for several large uploads at once from far away raise `Limits.Http2.InitialConnectionWindowSize` |
+
+### Added: `httpasm_h2_limits`, what one HTTP/2 connection may take, and `httpasm_hpack_decoder_limit` (2027-01-01)
+
+`httpasm_server_options.h2` says how many requests a client may have open on a connection, how far ahead it may send on one and on all, how large a frame may be, and how much HPACK keeps of earlier heads, or that it keeps none. 0 is what was. Any number of requests may be open, and each holds 2 KiB at the least ([HTTP/2's limits](docs/guide/server.md#http2s-limits)). Whoever runs HPACK without the server makes a decoder's table smaller with `httpasm_hpack_decoder_limit`, once the peer has acknowledged it.
+
+### Fixed: two kinds of HTTP/2 frames that cost a server far more than a PING (2027-01-01)
+
+A WINDOW_UPDATE that lets an answer go on, and SETTINGS that change the client's window, had the server look at every stream of the connection. With 100 open, which is the most by default, a flood of the first kind cost 11 times the processor time of as many octets of PING, and one of the second 16 times (on a Xeon E5-2690 v2). An update looks at the answers that wait for it now, and costs 1.4 times a PING. A change of the window counts as a glitch: a client that makes some ten thousand of them is sent away (`ENHANCE_YOUR_CALM`). It is so in 0.1.0-prerelease1. CI runs both floods now, and three more ([Floods and smuggling](docs/proof/floods.md)).
+
 ### Added: Kestrel's limits on a request's head, and its rules for a request, for ASP.NET Core applications (2027-01-01)
 
 `Limits.MaxRequestLineSize`, `MaxRequestHeadersTotalSize` and `MaxRequestHeaderCount`, and `MaxRequestHeaderFieldSize` of `Limits.Http2` and `Limits.Http3`, count as on Kestrel, to the octet and over every version of HTTP. So do `AllowHostHeaderOverride`, `AllowAlternateSchemes`, `DisableStringReuse`, `RequestHeaderEncodingSelector` and `ResponseHeaderEncodingSelector`. The tests send both servers the same heads, at each limit and
@@ -28,7 +45,7 @@ one past it ([What a request's head may have](docs/guide/aspnetcore.md#what-a-re
 
 `httpasm_h1_limits` may say how long a request line is at the most (414 past it), all field lines together (431), and over HTTP/2 and HTTP/3 one name or one value (431). 0 is no such limit, as before. A request is refused as soon as too much of it has come, and how it is cut into packets changes nothing about its answer ([Limits for the parts of a head](docs/guide/server.md#limits-for-the-parts-of-a-head)).
 
-### Changed: `httpasm_h1_limits` has 32 octets, `httpasm_server_options` 184, and a server takes a `max_fields` of 65,536 at the most (2027-01-01)
+### Changed: `httpasm_h1_limits` has 32 octets, `httpasm_server_options` 216, and a server takes a `max_fields` of 65,536 at the most (2027-01-01)
 
 Compile against the new header. `httpasm_server_create` answers `-EINVAL` to a larger number: each of a server's buffers has 32 octets for each field.
 

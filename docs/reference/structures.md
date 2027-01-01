@@ -163,7 +163,7 @@ typedef struct httpasm_request {
 #define HTTPASM_ERROR_HPACK_INTEGER         29  /* past 2^32-1, or more than 5 continuation octets */
 #define HTTPASM_ERROR_HPACK_TRUNCATED       30  /* the block ends inside a representation */
 #define HTTPASM_ERROR_HPACK_HUFFMAN         31  /* EOS in a string, or bad padding */
-#define HTTPASM_ERROR_HPACK_SIZE_UPDATE     32  /* a size update after a field, or above the limit */
+#define HTTPASM_ERROR_HPACK_SIZE_UPDATE     32  /* a size update after a field, or above the limit; or none where a lower limit needs one */
 #define HTTPASM_ERROR_HPACK_LIMIT           33  /* httpasm_hpack_init: limit too large, or memory too small */
 /* HTTP/2 malformed requests (RFC 9113 8.1.1): a stream error PROTOCOL_ERROR for that request. */
 #define HTTPASM_ERROR_H2_PSEUDO             34  /* a pseudo-field unknown, repeated, a response's,

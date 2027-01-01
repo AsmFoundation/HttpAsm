@@ -1121,6 +1121,9 @@ public sealed partial class LoanTests
             Assert.All(lent, (one, i) => one.AssertCame(came[i].ToArray(), $"stream {1 + (2 * i)}"));
             int[] middle = [.. turns.Skip(streams.Max(stream => turns.IndexOf(stream))).Take(400)];     // (from where all four are under way: what the socket took before had fewer)
             Assert.All(streams, stream => Assert.InRange(middle.Count(turn => turn == stream), 80, 120));
+            // And always in the same order. The socket takes a part of what goes to it at once, and the frames that it did not take are the next ones to go, as they stood.
+            Assert.Equal(streams, middle.Take(4).Order());
+            Assert.All(Enumerable.Range(4, middle.Length - 4), i => Assert.True(middle[i] == middle[i - 4], $"frame {i} is stream {middle[i]}'s, and not {middle[i - 4]}'s: {string.Join(' ', middle[Math.Max(0, i - 12)..(i + 1)])}"));
             // What was on its way when it was asked for comes first: what the two sockets hold.
             Assert.True(smallAt > 0 && smallAt - askedAt < 8 << 20, $"asked for behind {askedAt} octets, it came behind {smallAt}, of {total}");
             Assert.All(lent, one => Assert.True(one.IsOver()));

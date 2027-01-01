@@ -28,14 +28,16 @@ The rules by section of RFC 9113 - h2spec's 146 cases exercise them all:
 
 ## What the server advertises
 
-| Setting | Value |
-|---|---|
-| SETTINGS_MAX_CONCURRENT_STREAMS | 100 (REFUSED_STREAM past it) |
-| SETTINGS_INITIAL_WINDOW_SIZE | 262,144 octets a stream |
-| The connection's receive window | 16 MiB (a WINDOW_UPDATE at the start) |
-| SETTINGS_MAX_HEADER_LIST_SIZE | the server's `max_head`, 65,536 by default (431 past it), or its `max_section` where it has one (not in 0.1.0-prerelease1; see [Limits](limits.md#requests)) |
-| SETTINGS_HEADER_TABLE_SIZE | 4,096 (the default, so not sent) |
-| SETTINGS_MAX_FRAME_SIZE | 16,384 (the default, so not sent) |
+| Setting | By default | Who sets it (not in 0.1.0-prerelease1) |
+|---|---|---|
+| SETTINGS_MAX_CONCURRENT_STREAMS | 100 (REFUSED_STREAM past it) | `h2.max_streams` |
+| SETTINGS_INITIAL_WINDOW_SIZE | 262,144 octets a stream | `h2.stream_window` |
+| The connection's receive window | 16 MiB (a WINDOW_UPDATE at the start) | `h2.connection_window` |
+| SETTINGS_MAX_HEADER_LIST_SIZE | the server's `max_head`, 65,536 by default (431 past it) | `limits.max_section` (see [Limits](limits.md#requests)) |
+| SETTINGS_HEADER_TABLE_SIZE | 4,096 (the protocol's own, so not sent) | `h2.table` (see [HPACK](hpack.md)) |
+| SETTINGS_MAX_FRAME_SIZE | 16,384 (the protocol's own, so not sent) | `h2.max_frame` |
+
+An ASP.NET Core application sets them by Kestrel's names and has Kestrel's defaults ([HTTP/2's numbers](../../guide/aspnetcore.md#http2s-numbers)).
 
 ## Hardening
 
@@ -45,15 +47,17 @@ The published HTTP/2 floods (RFC 9113 10.5), each with its defense:
   reset for every two streams opened ends the connection with ENHANCE_YOUR_CALM - whether the peer sends the
   resets or provokes this side's.
 - **Glitches** (CVE-2019-9513, 9514, 9518): PRIORITY frames, empty DATA without END_STREAM, unknown frame
-  types, refusals and every stream error the peer causes spend a token bucket - 10,000 at once, 330 a
+  types, refusals, a window that SETTINGS change for open streams, and every stream error the peer causes spend a token bucket - 10,000 at once, 330 a
   second, nghttp2's defaults, which no ordinary client comes near. Spent: ENHANCE_YOUR_CALM.
 - **CONTINUATION floods** (CVE-2024-27316): a field block is bounded in octets and in CONTINUATION frames
   (128).
 - **HPACK bombs:** past the limits the decoder only measures, at a constant cost per octet
   (see [HPACK](hpack.md)).
-- **No frame costs more than its size and the active streams once:** SETTINGS applies a frame's net
-  window change in one walk; a connection-level WINDOW_UPDATE walks the streams only when a body waits for
-  that window; a stream is found by comparing four ids at a time.
+- **No frame costs more than what it does.** A WINDOW_UPDATE looks at the answers that it lets go on, which the
+  connection keeps in lists, and at none of its other streams. SETTINGS that change the window do change every stream's, in one
+  walk for the whole frame: a glitch, and one more for every 128 streams. A stream is found by comparing four ids at a time, and where more
+  than 132 are open by an index, whose places come from a random number so that no client can have its ids fall together.
+  (Not so in 0.1.0-prerelease1: with its 100 streams open, a client's updates of one octet cost 11 times what PINGs do for as many octets, and such SETTINGS 16 times.)
 - **Output past 1 MiB stops the input,** so a peer that does not read cannot make PING, SETTINGS or reset
   answers pile up (CVE-2019-9512, 9514, 9515).
 
@@ -62,7 +66,8 @@ times a baseline's CPU per octet (see [Floods and smuggling](../../proof/floods.
 
 ## Memory
 
-A connection's state, with both HPACK tables, is one block of 21 KiB. Each stream that a client opens is one of 2 KiB, or of 5 while other threads give answers that
+A connection's state, with both HPACK tables, is one block of 21 KiB, or more where the server lets its clients have a larger table (two and a quarter times its octets). Where more than 132 streams are open at once their places have a
+block of their own: 12 KiB, and twice as much each time it is full. Each stream that a client opens is one of 2 KiB, or of 5 while other threads give answers that
 need the room ([Answering later](../engine/workers.md#answering-later)): what the engine
 knows of it, its request's fields, and in what they leave the answer, where another thread gives a short one. Fields that do not fit, trailers,
 the body and pending output have memory of their own, but for an answer that is [lent](../engine/workers.md#lent-answers), which stays the program's. Field blocks decode into the worker's scratch first and are

@@ -61,7 +61,8 @@ httpasm_abi_version:
 ;   branch, merged into M5's on 2026-12-12 after M3 and M4 had taken 44 to 98; 104 httpasm_upstream_piece (M5's
 ;   client, C2: an upload's piece); 105 httpasm_alt_svc (C4c); 106 httpasm_decoder_io, 110 httpasm_redirect,
 ;   111 httpasm_cookie_request, 112 httpasm_cookie, 113 httpasm_cookies_options (C5); 114 httpasm_md5_ctx, 115 httpasm_challenge, 116
-;   httpasm_auth_param, 117 httpasm_digest_request (C5: HTTP authentication); 0 for anything else.
+;   httpasm_auth_param, 117 httpasm_digest_request (C5: HTTP authentication); 118 httpasm_upstream_proxy, 119 httpasm_socks (C5: proxies); 122 httpasm_h2_limits (2027-01-01); 0 for
+;   anything else.
 ;   In: edi. Out: eax. Clobbers rcx and the flags.
 ; -----------------------------------------------------------------------------
 section .rodata
@@ -186,6 +187,7 @@ struct_sizes:
     dd httpasm_upstream_proxy_size                  ; 118-121: (C5) proxies: an upstream's (tunnel.asm)
     dd httpasm_socks_size                           ; 119: a SOCKS handshake (socks.asm)
     dd 0, 0
+    dd httpasm_h2_limits_size                       ; 122: (2027-01-01) a server's HTTP/2 limits
 STRUCT_SIZES equ ($ - struct_sizes) / 4
 
 section .text

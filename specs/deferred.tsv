@@ -62,7 +62,6 @@ RFC9113-5.3.2-5#1			M6	streams are answered as their handlers finish; scheduling
 RFC9113-5.3.2-5#2			option	the server reads no meaning into the absence of priority signals: it uses none
 RFC9113-6.7-5#2			M6	not followed in M1: a PING's ACK joins the connection's output in arrival order, and only TCP back-pressure ever holds that output; moving it ahead of frames already queued (one may be half sent) belongs with priorities
 RFC9113-5.5-*			spec	rules for designers of HTTP/2 extensions; unknown frames and settings are ignored (Http2FrameTests.IgnoresWhatItDoesNotKnow)
-RFC9113-4.3.1-4#2			design	the server never lowers its SETTINGS_HEADER_TABLE_SIZE (it keeps the default 4096, unsent: h2.asm ha_h2_start), so no acknowledged reduction ever precedes a field block
 RFC9113-5.1-7.14.6#2			design	closed streams are remembered by count (a ring of the last 64), not by time: no timer decides how a late frame is treated (h2.asm h2_remember)
 RFC9113-5.1-7.14.6#1			option	no other signal is used: a frame on a closed stream is judged by how the stream closed, while the ring remembers it
 RFC9113-6.8-21#2			design	the server neither logs nor stores a GOAWAY's debug data: h2_goaway reads the last stream id and the code only

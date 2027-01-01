@@ -233,6 +233,17 @@ internal sealed unsafe class HpackTable : IDisposable
         }
     }
 
+    /// <summary>This side's own SETTINGS_HEADER_TABLE_SIZE once the peer has acknowledged it, for a decoder: a table that is to have less than it had.</summary>
+    /// <param name="limit">The setting; one that is no lower changes nothing.</param>
+    /// <exception cref="ObjectDisposedException">The table was disposed.</exception>
+    public void DecoderLimit(uint limit)
+    {
+        lock (gate)
+        {
+            Native.HpackDecoderLimit(Memory, limit);
+        }
+    }
+
     /// <summary>Frees the memory, once whatever the callers: whoever takes <see cref="gate"/> first frees it and leaves null, so of
     /// two threads disposing at the same moment only one does, and neither while a call reads the table. (2026-12-19: a check of the
     /// pointer, then its free, let RawH2Origin's serving thread and its test's thread - both disposing the same H2Peer as the test

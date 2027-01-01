@@ -24,9 +24,12 @@ three things:
 | `ping` | CVE-2019-9512: PING frames, each answered (the frames' baseline) | Served |
 | `settings` | CVE-2019-9515: empty SETTINGS, each acknowledged | Served |
 | `settings-windows` | RFC 9113 10.5: SETTINGS of 2,730 window sizes each, 100 streams open | Served |
+| `settings-walks` | RFC 9113 10.5: SETTINGS of one window size each, another each time, 100 streams open | Cut |
 | `window-update` | WINDOW_UPDATE on the connection, 100 streams open, nothing waiting | Served |
 | `window-update-each` | WINDOW_UPDATE on each of 100 open streams in turn | Served |
 | `data-dribble` | CVE-2019-9511: a 256 KiB answer pulled out one octet per WINDOW_UPDATE | Served |
+| `dribble-behind` | the same by the connection's window, with 99 streams open that have nothing to send | Served |
+| `dribble-each` | 100 such answers, an octet of each in turn | Served |
 | `priority` | CVE-2019-9513: PRIORITY frames | Cut |
 | `empty-frames` | CVE-2019-9518: empty DATA frames without END_STREAM | Cut |
 | `unknown-frames` | RFC 9113 5.5: frames of an unknown type | Cut |
@@ -41,6 +44,8 @@ three things:
 | `refused-heads` | RFC 9113 10.5: requests refused before any handler (417) | Cut |
 | `closed-stream-data` | RFC 9113 5.1: DATA on streams the client reset | Cut |
 | `oversized-uploads` | RFC 9113 10.5: uploads past max_body, each refused 413 | Cut |
+| `many-updates` | WINDOW_UPDATE on each of 10,000 open streams in turn, where the server allows so many | Served |
+| `many-walks` | `settings-walks` with 10,000 streams open | Cut |
 
 Beside the floods, the HTTP/2 suite holds the slower attacks to the idle window's rules: a connection that
 only pings is closed, and a stream stuck behind real requests is answered 408.

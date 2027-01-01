@@ -1479,13 +1479,24 @@ public sealed class QuicJudgeMemoryTests
     /// A connection whose client's certificates are forgotten (HTTPASM_TLS_FORGET) rests with no more than one whose client was never asked for any: what its handshake had was lent, and goes back to the worker. One that is to tell of them still
     /// keeps it, some 260 KiB with the usual limits.
     /// </summary>
+    /// <remarks>What earlier tests have left behind counts as well, and may go in the middle of this one: a pool's idle connection that closes after a minute, say. So it was off by 2.5 KiB a connection in one whole run of many (2027-01-01), and it is
+    /// measured again then: what the library holds itself is there each time.</remarks>
     [Fact]
     public void WhoForgetsHoldsNoMoreThanWhoNeverAsked()
     {
         Platform.RequireLinuxX64();
-        long forgets = Held(TlsEngine.ClientAuthRequire, Native.TlsForget), keeps = Held(TlsEngine.ClientAuthRequire, 0), neverAsked = Held(0, 0);
-        Assert.InRange(keeps - forgets, 230 << 10, 290 << 10);
-        Assert.InRange(forgets - neverAsked, -1_024, 1_024);
+        for (int left = 3; ; left--)
+        {
+            long forgets = Held(TlsEngine.ClientAuthRequire, Native.TlsForget), keeps = Held(TlsEngine.ClientAuthRequire, 0), neverAsked = Held(0, 0);
+            if (left > 1 && (keeps - forgets is < 230 << 10 or > 290 << 10 || Math.Abs(forgets - neverAsked) > 1_024))
+            {
+                continue;
+            }
+
+            Assert.InRange(keeps - forgets, 230 << 10, 290 << 10);
+            Assert.InRange(forgets - neverAsked, -1_024, 1_024);
+            return;
+        }
     }
 
     /// <summary>What a resting connection holds.</summary>

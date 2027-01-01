@@ -36,7 +36,8 @@
 ; 7.1.3). Strings are Huffman-coded when the table's flags ask for it and that is not longer.
 ; The encoder does not check names and values: the HTTP/2 layer does that before.
 ;
-; Table size: the decoder's limit is the SETTINGS_HEADER_TABLE_SIZE this side advertised; the
+; Table size: the decoder's limit is the SETTINGS_HEADER_TABLE_SIZE this side advertised (one below
+; HTTP/2's initial 4096 once the peer has acknowledged it: httpasm_hpack_decoder_limit); the
 ; encoder's follows the peer's (httpasm_hpack_encoder_limit), and every change is signalled at
 ; the start of the next block, the smallest maximum of the interval first (RFC 7541 4.2).
 ; =============================================================================
@@ -902,6 +903,8 @@ httpasm_hpack_decode:
     mov     [rbp + httpasm_hpack_output.count], eax
     mov     [rbp + httpasm_hpack_output.space_used], rax
     mov     [rbp + httpasm_hpack_output.list_size], rax
+    cmp     dword [rbx + hpack.pending], 0
+    jne     .owed                           ; (a table whose limit was lowered, and a peer that has not said so yet)
 
 .next:
     cmp     r12, r13
@@ -1109,11 +1112,20 @@ httpasm_hpack_decode:
     add     rax, rcx
     add     rax, HA_HPACK_ENTRY_OVERHEAD
     mov     ecx, [rbx + hpack.max_size]
+    cmp     dword [rbx + hpack.pending], 0
+    jne     .insert_owed
     cmp     rax, rcx
     jbe     .insert
     xor     esi, esi                        ; larger than the table: it empties the table and
     call    hp_evict_to                     ; is not added (RFC 7541 4.4)
     jmp     .next
+.insert_owed:
+    ; The peer has not said that its table is smaller now. As long as all of it fits the smaller one the two are the same. An entry that would have an older one leave here
+    ; has it stay there, and every index behind that would mean another field on each side.
+    mov     edx, [rbx + hpack.size]
+    add     rdx, rax
+    cmp     rdx, rcx
+    ja      .bad_size_update
 .insert:
     mov     esi, [rsp + D_NLEN]
     add     esi, [rsp + D_VLEN]
@@ -1185,6 +1197,22 @@ httpasm_hpack_decode:
 .bad_size_update:
     mov     rax, -HTTPASM_ERROR_HPACK_SIZE_UPDATE
     jmp     .fail
+.owed:
+    ; The peer knows of the lower limit (httpasm_hpack_decoder_limit). Where this block begins with an update, that is its word, held to the limit as any other. Where it does not, its
+    ; table has to fit already: one that has to drop entries says so first (RFC9113-4.3.1-4#2), and one that never had any may never speak of it.
+    cmp     r12, r13
+    jae     .unsaid
+    movzx   eax, byte [r12]
+    and     eax, 0xE0
+    cmp     eax, 0x20
+    jne     .unsaid
+    mov     dword [rbx + hpack.pending], 0
+    jmp     .next
+.unsaid:
+    mov     eax, [rbx + hpack.size]
+    cmp     eax, [rbx + hpack.max_size]
+    ja      .bad_size_update
+    jmp     .next
 
 .done:
     xor     eax, eax
@@ -1256,6 +1284,31 @@ httpasm_hpack_encoder_limit:
     call    hp_evict_to
 .out:
     pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; void httpasm_hpack_decoder_limit(httpasm_hpack *table, uint32_t limit)
+;   (2027-01-01) The peer has acknowledged a SETTINGS_HEADER_TABLE_SIZE below the limit that this decoder's
+;   table had (RFC 9113 6.5.3): no update may ask for more from here on, and the table holds no more. Nothing is evicted here:
+;   the peer's encoder has its entries still. Where they do not fit any more, its next block has to begin with an update (RFC 7541 4.2; RFC 9113
+;   4.3.1), and where they do, it may go on without one until an entry comes that would not. Else httpasm_hpack_decode refuses the block:
+;   -HTTPASM_ERROR_HPACK_SIZE_UPDATE. (To demand the update of every peer would lock out those that never use a table and so never speak of it: .NET's HttpClient.)
+;   A limit that is no lower changes nothing: the memory has no room for more.
+;   Before the acknowledgment the peer may fill the table as it was, so whoever wants a table of less than
+;   4096 octets makes one of 4096 (httpasm_hpack_init) and lowers it then.
+; -----------------------------------------------------------------------------
+global httpasm_hpack_decoder_limit:function (httpasm_hpack_decoder_limit.end - httpasm_hpack_decoder_limit)
+align 16
+httpasm_hpack_decoder_limit:
+    cmp     esi, [rdi + hpack.limit]
+    jae     .out
+    mov     [rdi + hpack.limit], esi
+    cmp     esi, [rdi + hpack.max_size]
+    jae     .out                            ; (the peer said before that it uses no more than this)
+    mov     [rdi + hpack.max_size], esi
+    mov     dword [rdi + hpack.pending], 1
+.out:
     ret
 .end:
 

@@ -187,6 +187,9 @@
  *      send-path children also read every message's ECN field (its IP_TOS or IPV6_TCLASS cmsg):
  *      never CE - a sender never marks it (RFC 3168 5) - nor ECT(1) or any DSCP bit (the server
  *      marks ECT(0) alone), and ECT(0) at least once (the server's ECN testing, RFC 9000 13.4.2).
+ *      (2027-01-01) And an HTTP/2 connection with more requests open than it has places for by itself, on a server whose limits allow them: without memory for more
+ *      places it ends with INTERNAL_ERROR, behind every answer that came before, and the next connection is served (streams_check, on both backends). A promise of the server's that finds no
+ *      place is not made, and its connection goes on. And without a random number there is no such server.
  *
  * Exit status: 0 when every child ended by itself and the exhaustion checks held; 1 with the
  * failing ones listed. "faults exhaustion" (M4 step 6a) runs part 3 alone, in seconds: the quick
@@ -194,7 +197,7 @@
  * NAME" runs one entry of part 4 whole and "faults lasting NAME" one call of part 2, by the names
  * the reports print: a mutation run's judges of one datapath's failures; "faults gso", "faults
  * eagain", "faults defer-nomem" and (M5's client, C5) "faults no-option", "faults one-train" and
- * "faults seal" run part 5's checks one by one.
+ * "faults seal", and (2027-01-01) "faults streams" run part 5's checks one by one.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -747,14 +750,31 @@ void *malloc(size_t n)
     return NULL;
 }
 
+/* refused_places, places_refused: (2027-01-01) the table of an HTTP/2 connection's streams that gets no memory, by how many places it has (0: none; streams_child sets it while its server
+ * rests), and how often one was refused. places_held: the last such table that was given, until it is freed. */
+static _Atomic size_t refused_places;
+static _Atomic long places_refused;
+static _Atomic uintptr_t places_held;
+
+/* PLACE_OCTETS: what h2_room (h2.asm) asks for with each place: the stream's address and two entries of the index behind them. Nobody else in the library asks calloc for records of 24 octets;
+ * streams_child fails where nobody asks for these any more. */
+#define PLACE_OCTETS 24
+
 void *calloc(size_t count, size_t n)
 {
+    if (n == PLACE_OCTETS && count != 0 && count == atomic_load(&refused_places)) {
+        atomic_fetch_add(&places_refused, 1);
+        errno = ENOMEM;
+        return NULL;
+    }
     if (!fails(__builtin_return_address(0))) {
         size_t octets;
         if (__builtin_mul_overflow(count, n, &octets))
             octets = SIZE_MAX;                  /* (none has so many: NULL, as the C library's own look at the product says) */
         void *p = __libc_calloc(1, guarded(octets));
         block_made(p, octets, __builtin_return_address(0));
+        if (n == PLACE_OCTETS)
+            atomic_store(&places_held, (uintptr_t)p);
         return p;
     }
     failed_from(__builtin_return_address(0));
@@ -779,6 +799,9 @@ void *realloc(void *p, size_t n)
 
 void free(void *p)
 {
+    uintptr_t held = (uintptr_t)p;
+    if (p != NULL)
+        (void)atomic_compare_exchange_strong(&places_held, &held, 0);
     block_gone(p, NULL);
     seal_freed(p);
     __libc_free(p);
@@ -1196,7 +1219,7 @@ static size_t h2_lent_length;
 
 /* put_frame_into: appends an HTTP/2 frame (RFC 9113 4.1) to a message being built.
  *   message, length  the message and its length so far (advanced past the frame);
- *   type, flags, stream  the frame header's fields; payload, size  its payload (NULL: size
+ *   type, flags, stream  the frame header's fields, the stream below 65,536; payload, size  its payload (NULL: size
  *   octets of 'y'). The callers size the messages for their frames. */
 static void put_frame_into(unsigned char *message, size_t *length, int type, int flags, int stream, const void *payload, size_t size)
 {
@@ -1208,7 +1231,7 @@ static void put_frame_into(unsigned char *message, size_t *length, int type, int
     at[4] = (unsigned char)flags;
     at[5] = 0;
     at[6] = 0;
-    at[7] = 0;
+    at[7] = (unsigned char)(stream >> 8);
     at[8] = (unsigned char)stream;
     if (payload != NULL)
         memcpy(at + 9, payload, size);
@@ -4067,6 +4090,9 @@ static int cleartext_steps(void)
     /* (M4 step 6b) QUIC beside TCP: every failure the sweeps make reaches the UDP sockets' opening, the steering
      * program's attach, the QUIC state's allocations, the datagrams' receives and sends, and the microsecond waits too. */
     o.quic = qp_server_config();
+    /* (2027-01-01) More requests on one HTTP/2 connection than by default: the create draws a number for the index that finds them (server.h2_ids), and without one there is no server. No
+     * step here opens so many; streams_check does. */
+    o.h2.max_streams = 1000;
     /* Each connection below is a step of its own (step_enter before it): the other threads'
      * allocations are keyed by step and call site (fails), and exchange_raw returns only once
      * the server closed the connection, so a step's allocations never spill into the next. */
@@ -7074,6 +7100,235 @@ static int seal_check(void)
     return 0;
 }
 
+/* (2027-01-01) ---- An HTTP/2 connection with many requests open. */
+
+/* STREAMS_OWN: so many active streams a connection has places for by itself (driver.inc's HA_H2_SLOTS: 100 requests and 32 pushes), and STREAMS_LARGE: so many in the first table that takes
+ * their place (HA_H2_SLOTS_LARGE), each further one having twice as many. */
+enum { STREAMS_OWN = 132, STREAMS_LARGE = 512 };
+
+/* streams_heard: what a client of streams_child's has read: the answers' heads, the ends of their contents, the server's promises, a GOAWAY's code (-1: none came), and whether the server closed. */
+struct streams_heard {
+    int heads, ends, promises;
+    long goaway;
+    int closed;
+};
+
+/* streams_read: reads a connection's frames until so many heads and ends of contents have come, or a GOAWAY and the close behind it.
+ *   fd     the connection; heads, ends  how many of each to wait for, the ones that were heard before among them;
+ *   heard  what came so far, added to. Returns 0, or -1 when nothing came for 5 s, a frame was larger than this reader's room, or one came that has no place here. */
+static int streams_read(int fd, int heads, int ends, struct streams_heard *heard)
+{
+    static unsigned char in[1 << 16];
+    static size_t have;                         /* what is left of a frame that came in part: none at a connection's start, for each is read to its frames' ends */
+    if (heard->heads == 0)
+        have = 0;
+    while (!heard->closed && (heard->goaway >= 0 || heard->heads < heads || heard->ends < ends)) {
+        struct pollfd p = { .fd = fd, .events = POLLIN };
+        if (have == sizeof in || poll(&p, 1, 5000) != 1)
+            return -1;
+        ssize_t got = recv(fd, in + have, sizeof in - have, 0);
+        if (got <= 0) {
+            heard->closed = 1;
+            break;
+        }
+        have += (size_t)got;
+        size_t at = 0;
+        while (have - at >= 9) {
+            size_t length = (size_t)in[at] << 16 | (size_t)in[at + 1] << 8 | in[at + 2];
+            if (have - at < 9 + length)
+                break;
+            int type = in[at + 3], flags = in[at + 4];
+            if (type == 1)                      /* HEADERS */
+                heard->heads++;
+            if (type == 5)                      /* PUSH_PROMISE */
+                heard->promises++;
+            if ((type == 0 || type == 1) && (flags & 1) != 0)
+                heard->ends++;                  /* END_STREAM */
+            if (type == 7)                      /* GOAWAY: the last stream's id, and the code */
+                heard->goaway = (long)in[at + 9 + 4] << 24 | in[at + 9 + 5] << 16 | in[at + 9 + 6] << 8 | in[at + 9 + 7];
+            if (type == 3 || type > 8)
+                return -1;                      /* a reset stream: every request here is answered, or the connection ends */
+            at += 9 + length;
+        }
+        have -= at;
+        memmove(in, in + at, have);
+    }
+    return 0;
+}
+
+/* STREAMS_IDLE_MS: how long an idle connection may take to give its table back, whose worker looks once a second for states that nobody uses (HA_BUFFER_REST_MS). */
+#define STREAMS_IDLE_MS 10000
+
+/* streams_asked: one connection whose client opens so many requests that none of them ends: its SETTINGS give a stream a window of 0, and each answer has two octets of content, which wait.
+ *   port      the server's; requests  how many, 1,100 at the most;
+ *   refused   the table that gets no memory, by its places (refused_places), or 0: then every request must be answered, and its content come once the client's SETTINGS open the windows;
+ *             and while the connection idles behind that, its table must go back, and one request more be served without it.
+ * Returns 0 when it went as it has to, else -1 (printed). */
+static int streams_asked(uint16_t port, int requests, size_t refused)
+{
+    static unsigned char out[24 + 15 + 9 + 7 + 1100 * 13];
+    static const char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    static const unsigned char shut[] = { 0, 4, 0, 0, 0, 0 }, open_[] = { 0, 4, 0, 0, 0xff, 0xff };       /* SETTINGS_INITIAL_WINDOW_SIZE: 0, 65,535 */
+    static const unsigned char first[] = { 0x82, 0x86, 0x84, 0x41, 1, 'a' }, next[] = { 0x82, 0x86, 0x84, 0xbe };   /* GET / of "a", which goes into HPACK's table */
+    size_t length = sizeof preface - 1;
+    memcpy(out, preface, length);
+    put_frame_into(out, &length, 4, 0, 0, shut, sizeof shut);
+    for (int i = 0; i < requests; i++)
+        put_frame_into(out, &length, 1, 0x05, 2 * i + 1, i == 0 ? first : next, i == 0 ? sizeof first : sizeof next);     /* HEADERS, whole, and END_STREAM */
+    atomic_store(&refused_places, refused);
+    atomic_store(&places_refused, 0);
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    struct streams_heard heard = { 0, 0, 0, -1, 0 };
+    int result = -1;
+    if (fd < 0 || connect(fd, (struct sockaddr *)&to, sizeof to) != 0 || send(fd, out, length, MSG_NOSIGNAL) != (ssize_t)length) {
+        fprintf(stderr, "faults: many streams: no connection (%s)\n", strerror(errno));
+    } else if (refused != 0) {
+        /* The request for which there is no place ends the connection, and what the others were answered comes before that. Twice as many as the last table had is what the next one has. */
+        int places = refused == STREAMS_LARGE ? STREAMS_OWN : (int)(refused / 2);
+        int read = streams_read(fd, requests, 0, &heard);
+        if (read != 0 || heard.heads != places || heard.goaway != 2 || !heard.closed || atomic_load(&places_refused) != 1)
+            fprintf(stderr, "faults: many streams: %d of %d requests answered without memory for %zu places (%d have one), GOAWAY's code %ld, %s, %ld tables refused\n", heard.heads, requests,
+                    refused, places, heard.goaway, heard.closed ? "closed" : "open", atomic_load(&places_refused));
+        else
+            result = 0;
+    } else {
+        int read = streams_read(fd, requests, 0, &heard);
+        int early = heard.ends;
+        length = 0;
+        put_frame_into(out, &length, 4, 0, 0, open_, sizeof open_);
+        if (read == 0 && send(fd, out, length, MSG_NOSIGNAL) == (ssize_t)length)
+            read = streams_read(fd, requests, requests, &heard);
+        int waited = 0;
+        for (; read == 0 && atomic_load(&places_held) != 0 && waited < STREAMS_IDLE_MS; waited += 10)
+            usleep(10000);
+        length = 0;
+        put_frame_into(out, &length, 1, 0x05, 2 * requests + 1, next, sizeof next);
+        if (read == 0 && send(fd, out, length, MSG_NOSIGNAL) == (ssize_t)length)
+            read = streams_read(fd, requests + 1, requests + 1, &heard);
+        if (read != 0 || heard.heads != requests + 1 || early != 0 || heard.ends != requests + 1 || heard.goaway >= 0 || heard.closed)
+            fprintf(stderr, "faults: many streams: %d of %d requests answered, %d contents before a window and %d in all, GOAWAY's code %ld, %s\n", heard.heads, requests + 1, early, heard.ends,
+                    heard.goaway, heard.closed ? "closed" : "open");
+        else if (waited >= STREAMS_IDLE_MS)
+            fprintf(stderr, "faults: many streams: an idle connection still had the room of its %d streams after %d s\n", requests, STREAMS_IDLE_MS / 1000);
+        else
+            result = 0;
+    }
+    if (fd >= 0)
+        close(fd);
+    return result;
+}
+
+/* streams_promised: one connection with as many requests open as it has places for by itself, whose last one's handler wants to promise four more (/push). Each promise takes a place, and the table
+ * that has one gets no memory: none is made, the handler hears so each time, and nothing else changes: every request is answered, and its content comes once the client opens the windows.
+ *   port  the server's. Returns 0 when it went as it has to, else -1 (printed). */
+static int streams_promised(uint16_t port)
+{
+    enum { PUSHES = 4 };                        /* (/push's, in handler) */
+    static unsigned char out[24 + 15 + STREAMS_OWN * 20];
+    static const char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    static const unsigned char shut[] = { 0, 4, 0, 0, 0, 0 }, open_[] = { 0, 4, 0, 0, 0xff, 0xff };       /* (as in streams_asked) */
+    static const unsigned char first[] = { 0x82, 0x86, 0x84, 0x41, 1, 'a' }, next[] = { 0x82, 0x86, 0x84, 0xbe };
+    static const unsigned char push[] = { 0x82, 0x86, 0x04, 5, '/', 'p', 'u', 's', 'h', 0xbe };
+    size_t length = sizeof preface - 1;
+    memcpy(out, preface, length);
+    put_frame_into(out, &length, 4, 0, 0, shut, sizeof shut);
+    put_frame_into(out, &length, 1, 0x05, 1, first, sizeof first);
+    for (int i = 1; i < STREAMS_OWN - 1; i++)
+        put_frame_into(out, &length, 1, 0x05, 2 * i + 1, next, sizeof next);
+    put_frame_into(out, &length, 1, 0x05, 2 * STREAMS_OWN - 1, push, sizeof push);
+    atomic_store(&refused_places, STREAMS_LARGE);
+    atomic_store(&places_refused, 0);
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    struct streams_heard heard = { 0, 0, 0, -1, 0 };
+    int read = -1;
+    if (fd >= 0 && connect(fd, (struct sockaddr *)&to, sizeof to) == 0 && send(fd, out, length, MSG_NOSIGNAL) == (ssize_t)length)
+        read = streams_read(fd, STREAMS_OWN, 0, &heard);
+    length = 0;
+    put_frame_into(out, &length, 4, 0, 0, open_, sizeof open_);
+    if (read == 0 && send(fd, out, length, MSG_NOSIGNAL) == (ssize_t)length)
+        read = streams_read(fd, STREAMS_OWN, STREAMS_OWN, &heard);
+    if (fd >= 0)
+        close(fd);
+    if (read == 0 && heard.heads == STREAMS_OWN && heard.ends == STREAMS_OWN && heard.promises == 0 && heard.goaway < 0 && !heard.closed && atomic_load(&places_refused) == PUSHES)
+        return 0;
+    fprintf(stderr, "faults: many streams: %d promises without a place for one (%ld refused); %d of %d requests answered, %d contents, GOAWAY's code %ld, %s\n", heard.promises,
+            atomic_load(&places_refused), heard.heads, STREAMS_OWN, heard.ends, heard.goaway, heard.closed ? "closed" : "open");
+    return -1;
+}
+
+/* streams_child: streams_check's child: a server whose clients may have 1,000 requests open on one connection, and five such connections: one that gets no first table, one that gets no second,
+ * behind each one that gets what it asks for, and one whose server would promise more. And then no such server at all where the kernel gives no random number: an index whose places a client can foretell is a list, as long as the
+ * client likes, and httpasm_server_create has to say so (-ENOSYS) and not to go without. Does not return: exits 0 when all went as it has to and every block came back, else 1 (printed).
+ *   flags  the server's: its backend. */
+static void streams_child(uint16_t flags)
+{
+    httpasm_server_options o;
+    memset(&o, 0, sizeof o);
+    o.handler = handler;
+    o.workers = 1;
+    o.flags = flags;
+    o.address4 = htonl(INADDR_LOOPBACK);
+    o.h2.max_streams = 1000;
+    blocks_reset();
+    int error = 0, failed = 1;
+    httpasm_server *s = httpasm_server_create(&o, &error);
+    if (s != NULL && httpasm_server_start(s) == 0) {
+        uint16_t port = httpasm_server_port(s);
+        failed = streams_asked(port, STREAMS_OWN + 1, STREAMS_LARGE) != 0 || streams_asked(port, STREAMS_OWN + 1, 0) != 0
+              || streams_asked(port, STREAMS_LARGE + 1, 2 * STREAMS_LARGE) != 0 || streams_asked(port, STREAMS_LARGE + 1, 0) != 0 || streams_promised(port) != 0;
+        httpasm_server_stop(s);
+    } else {
+        fprintf(stderr, "faults: many streams: no server (%d)\n", error);
+    }
+    if (s != NULL)
+        httpasm_server_destroy(s);
+    if (fail_syscall(SYS_getrandom, ENOSYS) == 0) {
+        s = httpasm_server_create(&o, &error);
+        if (s != NULL || error != -ENOSYS) {
+            fprintf(stderr, "faults: many streams: a server without a random number for their index: %s, error %d\n", s != NULL ? "made" : "refused", error);
+            failed = 1;
+        }
+        if (s != NULL)
+            httpasm_server_destroy(s);
+        o.h2.max_streams = 0;                   /* (as many as by default need no index) */
+        s = httpasm_server_create(&o, &error);
+        if (s == NULL) {
+            fprintf(stderr, "faults: many streams: no server of the default's without a random number that it does not need (%d)\n", error);
+            failed = 1;
+        } else {
+            httpasm_server_destroy(s);
+        }
+    } else {
+        fprintf(stderr, "faults: many streams: no filter for getrandom (%s)\n", strerror(errno));
+        failed = 1;
+    }
+    exit(failed || blocks_left() != 0);
+}
+
+/* streams_check: part 5's check of an HTTP/2 connection with more requests open than it has places for by itself (streams_child), on one backend: a table for more that gets no memory ends that
+ * connection where a request needed it, and nothing at all where a promise did.
+ *   flags, backend  the server's flag for it, and its name for the report. Returns 0 when it held, else -1 (printed). */
+static int streams_check(uint16_t flags, const char *backend)
+{
+    fflush(NULL);                               /* the child ends with exit(): see spawn */
+    pid_t pid = fork();
+    if (pid == 0) {
+        signal(SIGALRM, hung_dump);
+        alarm(60);
+        streams_child(flags);
+    }
+    int status = 0;
+    if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "faults: many streams on a connection (%s): FAILED (status 0x%x)\n", backend, status);
+        return -1;
+    }
+    printf("faults: many streams on a connection (%s): without memory for more places it ended with INTERNAL_ERROR behind its answers, and the next one was served; a promise was not made then, and "
+           "nothing else changed; no such server without a random number\n", backend);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     int failures = 0;
@@ -7272,6 +7527,8 @@ int main(int argc, char **argv)
         return defer_check() == 0 ? 0 : 1;     /* (M4 step 6b) part 5's deferred-answer check alone */
     if (argc == 2 && strcmp(argv[1], "seal") == 0)
         return seal_check() == 0 ? 0 : 1;      /* (M5's client, C5) part 5's check of the clients' buffers alone */
+    if (argc == 2 && strcmp(argv[1], "streams") == 0)
+        return streams_check(0, "epoll") + streams_check(HTTPASM_SERVER_URING, "io_uring") == 0 ? 0 : 1;    /* (2027-01-01) part 5's check of many streams alone */
     if (argc == 2 && strcmp(argv[1], "exhaustion") == 0)
         return exhaustion_all() == 0 ? 0 : 1;      /* faults exhaustion: part 3 alone (seconds, not minutes) */
     if ((argc == 2 || argc == 3) && strcmp(argv[1], "sites") == 0) {
@@ -7351,10 +7608,11 @@ int main(int argc, char **argv)
         sweep_failures++;
     }
     /* 5. (M4 step 6b) The datapath's own rules under the conditions they answer: a route that cannot segment,
-     * a full send buffer, a deferred answer refused for memory; (M5's client, C5) clients without memory for whole records. */
+     * a full send buffer, a deferred answer refused for memory; (M5's client, C5) clients without memory for whole records; (2027-01-01) an HTTP/2 connection without memory
+     * for more streams. */
     int datapath_failures = (datapath_check(ROUTE_CANNOT, 0) != 0) + (datapath_check(ROUTE_CANNOT, 1) != 0)
                           + (datapath_check(KERNEL_CANNOT, 0) != 0) + (datapath_check(ONE_TRAIN, 0) != 0)
-                          + (defer_check() != 0) + (seal_check() != 0);
+                          + (defer_check() != 0) + (seal_check() != 0) + (streams_check(0, "epoll") != 0) + (streams_check(HTTPASM_SERVER_URING, "io_uring") != 0);
 
     printf("faults: the children's scenarios: %ld whole, %ld refused at create, %ld at start, %ld at the client's connect, "
            "%ld at its send; HTTPS: %ld at create, %ld at start, %ld at the client's TLS connect, %ld at its send; trust "

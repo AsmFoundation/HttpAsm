@@ -23,6 +23,7 @@
 | Slow clients disconnected | a transfer below `min_data_rate` (240 octets a second) at its window's end, or idle past `idle_timeout_ms` | raise the timeout or lower the rate for such clients |
 | An HTTP/2 connection that only PINGs is closed with GOAWAY | control frames are no activity | expected: a connection with nothing in progress closes at its idle timeout |
 | ENHANCE_YOUR_CALM | a peer passed HTTP/2's reset or glitch budget | expected for floods; a real client never comes near (10,000 glitches at once, 330 a second) |
+| COMPRESSION_ERROR once you gave HTTP/2 a smaller table (`h2.table`, `HeaderTableSize`) | that client goes on using more than it was told, and does not say so | it breaks RFC 9113 4.3.1. Leave the table at 4,096 octets for it; a client that uses none, as .NET's, is served with any |
 
 ## TLS
 

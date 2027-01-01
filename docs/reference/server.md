@@ -2,7 +2,7 @@
 
 The server (Linux): one worker thread per core, each with its own listening socket (SO\_REUSEPORT), io\_uring ring (or epoll, where io\_uring is refused or not wanted), and connections. Handlers run on the worker that read the request.
 
-**In this section:** [`httpasm_server`](#httpasm_server) · [`httpasm_exchange`](#httpasm_exchange) · [`httpasm_handler`](#httpasm_handler) · [`httpasm_tls_select_fn`](#httpasm_tls_select_fn) · [`httpasm_tls_question`](#httpasm_tls_question) · [`httpasm_tls_judge_fn`](#httpasm_tls_judge_fn) · [`httpasm_connection_end_fn`](#httpasm_connection_end_fn) · [`httpasm_server_options`](#httpasm_server_options) · [`httpasm_tls_answer`](#httpasm_tls_answer) · [`httpasm_ring_take`](#httpasm_ring_take) · [`httpasm_server_workers`](#httpasm_server_workers) · [`httpasm_server_create`](#httpasm_server_create) · [`httpasm_server_start`](#httpasm_server_start) · [`httpasm_server_port`](#httpasm_server_port) · [`httpasm_server_io`](#httpasm_server_io) · [`httpasm_server_listening`](#httpasm_server_listening) · [`httpasm_xdp_stats`](#httpasm_xdp_stats) · [`httpasm_server_xdp_stats`](#httpasm_server_xdp_stats) · [`httpasm_server_stop`](#httpasm_server_stop) · [`httpasm_server_destroy`](#httpasm_server_destroy) · [`httpasm_exchange_request`](#httpasm_exchange_request) · [`httpasm_exchange_body`](#httpasm_exchange_body) · [`httpasm_exchange_trailers`](#httpasm_exchange_trailers) · [`httpasm_exchange_defer`](#httpasm_exchange_defer) · [`httpasm_exchange_respond`](#httpasm_exchange_respond) · [`httpasm_exchange_respond_borrowed`](#httpasm_exchange_respond_borrowed) · [`httpasm_exchange_refuse`](#httpasm_exchange_refuse) · [`httpasm_exchange_push`](#httpasm_exchange_push) · [`httpasm_exchange_tls`](#httpasm_exchange_tls) · [`httpasm_exchange_connection_state`](#httpasm_exchange_connection_state) · [`httpasm_exchange_peer`](#httpasm_exchange_peer) · [`httpasm_exchange_local`](#httpasm_exchange_local)
+**In this section:** [`httpasm_server`](#httpasm_server) · [`httpasm_exchange`](#httpasm_exchange) · [`httpasm_handler`](#httpasm_handler) · [`httpasm_tls_select_fn`](#httpasm_tls_select_fn) · [`httpasm_tls_question`](#httpasm_tls_question) · [`httpasm_tls_judge_fn`](#httpasm_tls_judge_fn) · [`httpasm_connection_end_fn`](#httpasm_connection_end_fn) · [`httpasm_h2_limits`](#httpasm_h2_limits) · [`httpasm_server_options`](#httpasm_server_options) · [`httpasm_tls_answer`](#httpasm_tls_answer) · [`httpasm_ring_take`](#httpasm_ring_take) · [`httpasm_server_workers`](#httpasm_server_workers) · [`httpasm_server_create`](#httpasm_server_create) · [`httpasm_server_start`](#httpasm_server_start) · [`httpasm_server_port`](#httpasm_server_port) · [`httpasm_server_io`](#httpasm_server_io) · [`httpasm_server_listening`](#httpasm_server_listening) · [`httpasm_xdp_stats`](#httpasm_xdp_stats) · [`httpasm_server_xdp_stats`](#httpasm_server_xdp_stats) · [`httpasm_server_stop`](#httpasm_server_stop) · [`httpasm_server_destroy`](#httpasm_server_destroy) · [`httpasm_exchange_request`](#httpasm_exchange_request) · [`httpasm_exchange_body`](#httpasm_exchange_body) · [`httpasm_exchange_trailers`](#httpasm_exchange_trailers) · [`httpasm_exchange_defer`](#httpasm_exchange_defer) · [`httpasm_exchange_respond`](#httpasm_exchange_respond) · [`httpasm_exchange_respond_borrowed`](#httpasm_exchange_respond_borrowed) · [`httpasm_exchange_refuse`](#httpasm_exchange_refuse) · [`httpasm_exchange_push`](#httpasm_exchange_push) · [`httpasm_exchange_tls`](#httpasm_exchange_tls) · [`httpasm_exchange_connection_state`](#httpasm_exchange_connection_state) · [`httpasm_exchange_peer`](#httpasm_exchange_peer) · [`httpasm_exchange_local`](#httpasm_exchange_local)
 
 > [!NOTE]
 > The declarations and their comments below are `httpasm.h`'s own. A label such as `(M4 step 6a)` names the
@@ -124,16 +124,55 @@ typedef int (*httpasm_tls_judge_fn)(void *context, httpasm_tls_question *questio
 typedef void (*httpasm_connection_end_fn)(void *context, void *state);
 ```
 
+<a id="httpasm_h2_limits"></a>
+
+### `httpasm_h2_limits`
+
+```c
+/* What one HTTP/2 connection of a server may take (32 octets; 2027-01-01): what the server tells its clients in its
+ * SETTINGS, and holds them to. A zero field takes its default. The heads' limits are HTTP/1.1's (httpasm_h1_limits). */
+typedef struct httpasm_h2_limits {
+    uint32_t max_streams;       /* requests that a client may have open on a connection at once (SETTINGS_MAX_CONCURRENT_STREAMS);
+                                   default 100, 2^31 - 1 at the most. One beyond gets REFUSED_STREAM, and the client may send it
+                                   again. Each open request holds 2 KiB at the least, more for a large head, and what came of
+                                   its content: the most that one connection can make the server hold grows with this */
+    uint32_t stream_window;     /* octets of content that a client may send on one stream before the server has given some back
+                                   (SETTINGS_INITIAL_WINDOW_SIZE); default 262144, 2^31 - 1 at the most. It gives back what came
+                                   once that is half of it. An upload runs no faster than one window a round trip */
+    uint32_t connection_window; /* the same for all streams of a connection together; default 16 MiB, 65535 at the least (every
+                                   connection begins with that, and a window can only be raised), 2^31 - 1 at the most */
+    uint32_t max_frame;         /* octets in one frame, its header not counted (SETTINGS_MAX_FRAME_SIZE): 16384, the default, to
+                                   16777215. Footgun: a frame is read whole before anything is done with it, so a connection's
+                                   input grows to what stands here */
+    uint32_t table;             /* octets that HPACK keeps of the heads before (RFC 7541 4.1), for each direction: of the client's
+                                   (SETTINGS_HEADER_TABLE_SIZE), and of the server's, where that is 4096 at the most and never
+                                   more than the client allows. Default 4096, 16 MiB at the most (HTTPASM_HPACK_MAX_LIMIT). Footgun:
+                                   a connection that is not idle has a block of two and a quarter times as many octets for the
+                                   client's, of which the pages become memory that a client writes to; an idle one has what is in it.
+                                   HTTPASM_H2_NO_TABLE: none in either direction. A client has HTTP/2's 4096 until it has seen the
+                                   SETTINGS, whatever is said here (RFC 9113 4.3.1) */
+    uint32_t flags;             /* HTTPASM_H2_*, or 0. Any other: -EINVAL */
+    uint32_t reserved[2];       /* 0, or -EINVAL */
+} httpasm_h2_limits;
+```
+
+```c
+#define HTTPASM_H2_NO_TABLE     0xFFFFFFFFu /* httpasm_h2_limits.table: HPACK keeps nothing from one head to the next */
+#define HTTPASM_H2_PLAIN_FIELDS 1       /* httpasm_h2_limits.flags: an answer's fields are written out each time and none goes into the
+                                           table, so that nobody who sees the answers' lengths can tell from them whether two had
+                                           the same field (CRIME's kind of guess). Answers are longer for it */
+```
+
 <a id="httpasm_server_options"></a>
 
 ### `httpasm_server_options`
 
 ```c
-/* The server's settings (184 octets: 120 through M4's xdp_ifindex and its padding, phase G's two
- * pointers, four of 2026-12-31 after, and the limits' four of 2027-01-01). A zero field takes its default. (M4 step 6a: the IPv4-only bind_address became
+/* The server's settings (216 octets: 120 through M4's xdp_ifindex and its padding, phase G's two
+ * pointers, four of 2026-12-31 after, the limits' four of 2027-01-01, and HTTP/2's own). A zero field takes its default. (M4 step 6a: the IPv4-only bind_address became
  * address4 beside address6 and scope_id - which families listen is HTTPASM_SERVER_IPV4's rule,
  * below; 6b: quic and its two limits; 11b: xdp_ifindex; phase G's tls_select and its context since the merge of
- * 2026-12-12, tls_judge and connection_end with theirs last.) */
+ * 2026-12-12, tls_judge and connection_end with theirs, and h2 last.) */
 typedef struct httpasm_server_options {
     httpasm_handler handler;    /* one of handler and ring_slots, exactly */
     void *context;              /* passed to the handler */
@@ -292,6 +331,8 @@ typedef struct httpasm_server_options {
      * nobody hears that a connection is gone. */
     httpasm_connection_end_fn connection_end;
     void *connection_end_context; /* its first argument */
+    /* (2027-01-01) HTTP/2's own limits, for its connections over TLS and in the clear. */
+    httpasm_h2_limits h2;
 } httpasm_server_options;
 ```
 

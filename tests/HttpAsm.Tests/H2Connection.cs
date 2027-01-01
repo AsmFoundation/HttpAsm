@@ -45,8 +45,8 @@ internal sealed class H2Connection : IDisposable
     /// <summary>The TLS that this side's octets go through, over the socket; null: none.</summary>
     private readonly Stream? tls;
 
-    /// <summary>Encodes this side's field blocks.</summary>
-    private readonly HpackTable encoder = new(4096);
+    /// <summary>Encodes this side's field blocks. Another one only before the first of them (<see cref="UseTable"/>).</summary>
+    private HpackTable encoder = new(4096);
 
     /// <summary>Decodes the server's.</summary>
     private readonly HpackTable decoder = new(4096);
@@ -438,6 +438,19 @@ internal sealed class H2Connection : IDisposable
     /// <returns>The block.</returns>
     public byte[] RequestBlock(string method = "GET", string path = "/", params (string Name, string Value)[] extra) =>
         Block([(":method", method), (":scheme", Scheme), (":path", path), (":authority", Authority), .. extra]);
+
+    /// <summary>
+    /// Has this side's encoder keep a table of another size than HTTP/2's 4,096 octets, as the server's SETTINGS_HEADER_TABLE_SIZE lets it: the next block begins with a word of it to the server (RFC 7541 4.2).
+    /// </summary>
+    /// <param name="size">The octets.</param>
+    /// <param name="all">Whether fields go into it as well whose values seldom come again, a :path among them.</param>
+    /// <remarks>Footgun: only before the first block, for the table begins anew and the server's has what was sent.</remarks>
+    public void UseTable(uint size, bool all = false)
+    {
+        encoder.Dispose();
+        encoder = new HpackTable(Math.Max(size, 4096), all ? Abi.HpackIndexAll : 0);
+        encoder.EncoderLimit(size);
+    }
 
     /// <summary>Any field block, in order, through this connection's encoder.</summary>
     /// <remarks>Changes the encoder's dynamic table: the footgun of <see cref="RequestBlock"/> applies.</remarks>

@@ -13,7 +13,23 @@
 HTTPASM_ABI_VERSION equ 0
 
 ; -----------------------------------------------------------------------------
-; httpasm_server_options (httpasm.h): 184 octets. Zero fields take their defaults.
+; httpasm_h2_limits (httpasm.h): what a server's HTTP/2 connections may take (32 octets). Zero fields take their defaults.
+; -----------------------------------------------------------------------------
+struc httpasm_h2_limits
+    .max_streams:       resd 1  ; requests that a client may have open on a connection (SETTINGS_MAX_CONCURRENT_STREAMS); default 100
+    .stream_window:     resd 1  ; octets of content that it may send ahead on a stream (SETTINGS_INITIAL_WINDOW_SIZE); default 262144
+    .connection_window: resd 1  ; and on all of a connection's together; default 16 MiB, 65535 at the least
+    .max_frame:         resd 1  ; a frame's octets, its header not counted (SETTINGS_MAX_FRAME_SIZE): 16384, the default, to 16777215
+    .table:             resd 1  ; HPACK's table, for each direction (SETTINGS_HEADER_TABLE_SIZE); default 4096, 16 MiB at the most; HTTPASM_H2_NO_TABLE: none
+    .flags:             resd 1  ; HTTPASM_H2_*
+    .reserved:          resd 2  ; 0
+endstruc
+
+HTTPASM_H2_NO_TABLE         equ 0xFFFFFFFF  ; .table: HPACK keeps nothing from one head to the next
+HTTPASM_H2_PLAIN_FIELDS     equ 1       ; .flags: an answer's fields are written out each time, none by what a head before it had
+
+; -----------------------------------------------------------------------------
+; httpasm_server_options (httpasm.h): 216 octets. Zero fields take their defaults.
 ; -----------------------------------------------------------------------------
 struc httpasm_server_options
     .handler:           resq 1  ; void (*)(void *context, httpasm_exchange *exchange)
@@ -54,6 +70,7 @@ struc httpasm_server_options
     .tls_judge_context: resq 1  ; its first argument
     .connection_end:    resq 1  ; void (*)(void *context, void *state), as such a connection is gone
     .connection_end_context: resq 1 ; its first argument
+    .h2:                resb httpasm_h2_limits_size ; (2027-01-01) HTTP/2's own limits
 endstruc
 
 HTTPASM_TLS_LATER           equ -1      ; from .tls_judge: httpasm_tls_answer says it
@@ -449,6 +466,7 @@ extern httpasm_hpack_decode         ; int64_t (table, block, length, output)
 extern httpasm_hpack_encode_bound   ; size_t (fields, count)
 extern httpasm_hpack_encode         ; int64_t (table, fields, count, out, cap)
 extern httpasm_hpack_encoder_limit  ; void (table, limit)
+extern httpasm_hpack_decoder_limit  ; void (table, limit)
 extern httpasm_hpack_table_size     ; uint32_t (table, uint32_t *max_size)
 extern httpasm_hpack_entry          ; int (table, index, field)
 extern httpasm_qpack_decoder_size   ; size_t (uint32_t capacity, uint32_t blocked)

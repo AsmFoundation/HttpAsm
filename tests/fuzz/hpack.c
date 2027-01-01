@@ -11,7 +11,10 @@
  *                 bit 5:    the round trip's encoder Huffman-codes strings;
  *                 bit 6:    the encoder indexes every field (HTTPASM_HPACK_INDEX_ALL);
  *   control bit 7: before this block, the round trip's peer advertises a new, never larger,
- *                  table size (bits 0-2 choose it from LIMITS), as a SETTINGS frame would.
+ *                  table size (bits 0-2 choose it from LIMITS), as a SETTINGS frame would, and with
+ *                  bit 3 its decoder holds the encoder to that from here on;
+ *           bit 6: before this block, the decoder itself is given a smaller table (bits 3-5
+ *                  choose it from LIMITS), as if the input's author had acknowledged one.
  *
  * For every input, at every CPU tier (fuzz.h), it requires:
  *   - each block's result is 0 (every field written), 1 (decoded, but the fields or the space
@@ -21,6 +24,9 @@
  *     own text; no more records than max_fields; list_size counts every field, written or
  *     not (RFC 9113 6.5.2), and exactly the written ones when all fit;
  *   - the dynamic table never passes its maximum, nor the maximum the decoder's limit;
+ *   - a decoder whose table was made smaller reads each block that it takes as one does that
+ *     was never told of it, which is how the peer meant it, and keeps the same entries; it
+ *     refuses nothing else than that one, or what breaks the size's rule (RFC 9113 4.3.1);
  *   - the same results, records and table sizes at every tier (one hash over everything);
  *   - the round trip: every fully decoded block, encoded again (httpasm_hpack_encode, with a
  *     buffer one octet too small first: 0, the table unchanged) and decoded by a second
@@ -214,19 +220,29 @@ static void round_trip(trip *rt, const httpasm_field *fields, uint32_t count)
     FUZZ_CHECK(same_entries(rt->encoder, rt->peer), "the encoder's table and its peer's differ");
 }
 
+/* same_record: whether two decoders gave the same field: its strings' octets, its flags and its id. */
+static int same_record(const httpasm_field *a, const httpasm_field *b)
+{
+    return a->name_length == b->name_length && a->value_length == b->value_length && a->flags == b->flags && a->id == b->id
+        && (a->name_length == 0 || memcmp(a->name, b->name, a->name_length) == 0)
+        && (a->value_length == 0 || memcmp(a->value, b->value, a->value_length) == 0);
+}
+
 /* run: decodes every block of the input once, at the current tier, with its round trips.
  * Returns the hash of everything a caller could see, for the tiers to compare. */
 static uint64_t run(const uint8_t *data, size_t size)
 {
-    static table_memory decoder_memory, encoder_memory, peer_memory;
-    static uint8_t space[SPACE];
-    static httpasm_field fields[MAX_FIELDS];
+    static table_memory decoder_memory, encoder_memory, peer_memory, untold_memory;
+    static uint8_t space[SPACE], untold_space[SPACE];
+    static httpasm_field fields[MAX_FIELDS], untold_fields[MAX_FIELDS];
     static const size_t ROOM_SPACE[4] = { SPACE, SPACE, 64, 0 };
     static const uint32_t ROOM_FIELDS[4] = { MAX_FIELDS, 2, MAX_FIELDS, 0 };
     uint8_t config = data[0];
     uint32_t limit = LIMITS[config & 7];
     size_t room = (config >> 3) & 3;
     httpasm_hpack *decoder = new_table(&decoder_memory, limit, 0);
+    httpasm_hpack *untold = new_table(&untold_memory, limit, 0);  /* the same blocks, and never a word of a smaller table */
+    int lowered = 0;
     uint32_t encoder_flags = ((config & 0x20) ? HTTPASM_HPACK_HUFFMAN : 0) | ((config & 0x40) ? HTTPASM_HPACK_INDEX_ALL : 0);
     trip rt = { new_table(&encoder_memory, MAX_TABLE, encoder_flags), new_table(&peer_memory, limit, 0), limit };
     httpasm_hpack_encoder_limit(rt.encoder, limit);  /* the peer's SETTINGS, before the first block */
@@ -243,13 +259,31 @@ static uint64_t run(const uint8_t *data, size_t size)
         pos += length;
         if (control & 0x80) {
             uint32_t smaller = LIMITS[control & 7];
-            if (smaller <= rt.peer_limit)
+            if (smaller <= rt.peer_limit) {
                 httpasm_hpack_encoder_limit(rt.encoder, smaller);
+                if (control & 0x08) {
+                    httpasm_hpack_decoder_limit(rt.peer, smaller);
+                    rt.peer_limit = smaller;
+                }
+            }
+        }
+        if (control & 0x40) {
+            uint32_t smaller = LIMITS[control >> 3 & 7];
+            httpasm_hpack_decoder_limit(decoder, smaller);
+            if (smaller < limit) {
+                limit = smaller;
+                lowered = 1;
+            }
         }
 
         httpasm_hpack_output o = { .fields = fields, .space = space, .space_size = ROOM_SPACE[room], .max_fields = ROOM_FIELDS[room] };
         int64_t r = httpasm_hpack_decode(decoder, block, length, &o);
         h = mix(h, &r, sizeof r);
+        httpasm_hpack_output uo = { .fields = untold_fields, .space = untold_space, .space_size = ROOM_SPACE[room], .max_fields = ROOM_FIELDS[room] };
+        int64_t ur = httpasm_hpack_decode(untold, block, length, &uo);
+        if (lowered && r == -HTTPASM_ERROR_HPACK_SIZE_UPDATE)
+            break;                           /* more in the table than the smaller one holds, and no word, or one that asks for more */
+        FUZZ_CHECK(r == ur, "result %lld, and %lld without a smaller table", (long long)r, (long long)ur);
         if (r < 0) {
             FUZZ_CHECK(r == -HTTPASM_ERROR_HPACK_INDEX || r == -HTTPASM_ERROR_HPACK_INTEGER || r == -HTTPASM_ERROR_HPACK_TRUNCATED
                            || r == -HTTPASM_ERROR_HPACK_HUFFMAN || r == -HTTPASM_ERROR_HPACK_SIZE_UPDATE,
@@ -278,6 +312,11 @@ static uint64_t run(const uint8_t *data, size_t size)
         else
             FUZZ_CHECK(o.list_size >= listed, "list_size %llu below the records' %llu", (unsigned long long)o.list_size, (unsigned long long)listed);
         check_table(decoder, limit, "decoder");
+        FUZZ_CHECK(o.count == uo.count && o.list_size == uo.list_size && o.space_used == uo.space_used,
+                   "%u fields in %zu octets, and %u in %zu without a smaller table", o.count, o.space_used, uo.count, uo.space_used);
+        for (uint32_t i = 0; i < o.count; i++)
+            FUZZ_CHECK(same_record(&fields[i], &untold_fields[i]), "field %u is another without a smaller table", i);
+        FUZZ_CHECK(same_entries(decoder, untold), "the decoder's entries are not those of one without a smaller table");
         uint32_t max = 0, used = httpasm_hpack_table_size(decoder, &max);
         h = mix(h, &o.count, sizeof o.count);
         h = mix(h, &o.list_size, sizeof o.list_size);

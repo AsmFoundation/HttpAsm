@@ -66,6 +66,7 @@
 ; =============================================================================
 default rel
 %include "httpasm.inc"
+%include "h2/h2.inc"
 %include "internal/driver.inc"
 
 ; (M4 step 6b) QUIC: the driver, the UDP datapath and hq-interop's answers (worker_main, the life's steps).
@@ -159,7 +160,7 @@ cpu_count:
 ; httpasm_server *httpasm_server_create(const httpasm_server_options *options, int *error)
 ;   A server with these options, not started. NULL on failure with *error = -errno (EINVAL: not
 ;   exactly one of handler and ring_slots, ring_slots not a power of two from 16 to 65536,
-;   refusal_status neither 0 nor 400-599, a flag that it does not know, in flags or in limits.flags, HTTPASM_SERVER_HTTP3_ONLY
+;   refusal_status neither 0 nor 400-599, a flag that it does not know, in flags, limits.flags or h2.flags, a limit of h2 that HTTP/2 cannot say, HTTPASM_SERVER_HTTP3_ONLY
 ;   without quic or beside what is TCP's, HTTPASM_SERVER_HTTP1_ONLY or
 ;   _HTTP2_ONLY beside a TLS configuration or both of them, or a TLS configuration init has not filled - its memory
 ;   0; (phase G) a tls_select on a cleartext server; (M4 step 6b) or a QUIC configuration the
@@ -169,7 +170,7 @@ cpu_count:
 ;   quic_connections, quic_retry_above) without one; (M4 step 11b) xdp_ifindex without a QUIC
 ;   configuration or with a family listening on its unspecified address (0.0.0.0, ::), or
 ;   HTTPASM_SERVER_XDP_COPY without xdp_ifindex; ENOMEM; EMFILE/ENFILE: no descriptor for a
-;   worker's eventfd). error may be NULL. See httpasm.h for the options' defaults.
+;   worker's eventfd; what httpasm_random says, where h2.max_streams needs a number of its). error may be NULL. See httpasm.h for the options' defaults.
 ; -----------------------------------------------------------------------------
 global httpasm_server_create:function (httpasm_server_create.end - httpasm_server_create)
 align 16
@@ -261,6 +262,37 @@ httpasm_server_create:
     ; and its room would not fit into the arithmetic.
     cmp     dword [r12 + httpasm_server_options.limits + httpasm_h1_limits.max_fields], HA_MOST_FIELDS
     ja      .fail
+    ; (2027-01-01) HTTP/2's own limits. What the protocol has no way to say is a mistake: a window ends at 2^31 - 1 octets (RFC 9113 6.9.1), and there are no more ids than that either;
+    mov     ecx, [r12 + httpasm_server_options.h2 + httpasm_h2_limits.max_streams]
+    or      ecx, [r12 + httpasm_server_options.h2 + httpasm_h2_limits.stream_window]
+    or      ecx, [r12 + httpasm_server_options.h2 + httpasm_h2_limits.connection_window]
+    js      .fail
+    ; a connection's window begins with 65,535 octets, and can only be raised (6.9.2);
+    mov     ecx, [r12 + httpasm_server_options.h2 + httpasm_h2_limits.connection_window]
+    test    ecx, ecx
+    jz      .h2_window_checked
+    cmp     ecx, H2_DEFAULT_WINDOW
+    jb      .fail
+.h2_window_checked:
+    ; a frame may have from 2^14 to 2^24 - 1 octets (6.5.2);
+    mov     ecx, [r12 + httpasm_server_options.h2 + httpasm_h2_limits.max_frame]
+    test    ecx, ecx
+    jz      .h2_frame_checked
+    sub     ecx, H2_MIN_FRAME_SIZE
+    cmp     ecx, H2_MAX_FRAME_SIZE - H2_MIN_FRAME_SIZE
+    ja      .fail
+.h2_frame_checked:
+    ; and HPACK's table as many as httpasm_hpack_init takes.
+    mov     ecx, [r12 + httpasm_server_options.h2 + httpasm_h2_limits.table]
+    cmp     ecx, HTTPASM_H2_NO_TABLE
+    je      .h2_table_checked
+    cmp     ecx, HTTPASM_HPACK_MAX_LIMIT
+    ja      .fail
+.h2_table_checked:
+    test    dword [r12 + httpasm_server_options.h2 + httpasm_h2_limits.flags], ~HTTPASM_H2_PLAIN_FIELDS
+    jnz     .fail
+    cmp     qword [r12 + httpasm_server_options.h2 + httpasm_h2_limits.reserved], 0
+    jne     .fail
     ; (M4 step 11b) AF_XDP carries QUIC's datagrams alone: an interface without a QUIC configuration has nothing to
     ; carry, and copy mode's test flag without an interface asks for nothing - each a caller's mistake, refused.
     cmp     dword [r12 + httpasm_server_options.xdp_ifindex], 0
@@ -395,6 +427,65 @@ httpasm_server_create:
     movdqu  xmm0, [r12 + httpasm_server_options.limits + 16]
     movdqu  [rbx + server.limits + 16], xmm0
     times -(httpasm_h1_limits_size != 32) db 0      ; (these two moves are all of it)
+    ; HTTP/2's limits (checked above), the defaults in the place of zeros: whoever reads them while the server runs finds what holds.
+    mov     eax, [r12 + httpasm_server_options.h2 + httpasm_h2_limits.max_streams]
+    mov     ecx, HA_H2_MAX_STREAMS
+    test    eax, eax
+    cmovz   eax, ecx
+    mov     [rbx + server.h2 + httpasm_h2_limits.max_streams], eax
+    mov     eax, [r12 + httpasm_server_options.h2 + httpasm_h2_limits.stream_window]
+    mov     ecx, HA_H2_WINDOW
+    test    eax, eax
+    cmovz   eax, ecx
+    mov     [rbx + server.h2 + httpasm_h2_limits.stream_window], eax
+    mov     eax, [r12 + httpasm_server_options.h2 + httpasm_h2_limits.connection_window]
+    mov     ecx, HA_H2_CONNECTION_WINDOW
+    test    eax, eax
+    cmovz   eax, ecx
+    mov     [rbx + server.h2 + httpasm_h2_limits.connection_window], eax
+    mov     eax, [r12 + httpasm_server_options.h2 + httpasm_h2_limits.max_frame]
+    mov     ecx, HA_H2_FRAME
+    test    eax, eax
+    cmovz   eax, ecx
+    mov     [rbx + server.h2 + httpasm_h2_limits.max_frame], eax
+    mov     eax, [r12 + httpasm_server_options.h2 + httpasm_h2_limits.flags]
+    mov     [rbx + server.h2 + httpasm_h2_limits.flags], eax
+    mov     edi, [r12 + httpasm_server_options.h2 + httpasm_h2_limits.table]
+    mov     eax, HA_H2_TABLE
+    test    edi, edi
+    cmovz   edi, eax
+    xor     ecx, ecx
+    cmp     edi, HTTPASM_H2_NO_TABLE
+    cmove   edi, ecx                        ; (none: from here on that is 0)
+    mov     [rbx + server.h2 + httpasm_h2_limits.table], edi
+    ; The server's own answers use as much, and no more than every client has room for from the beginning (the encoder has memory for no more either, and would stop there by itself:
+    ; httpasm_hpack_encoder_limit); or nothing (HTTPASM_H2_PLAIN_FIELDS).
+    mov     edx, edi
+    cmp     edx, eax
+    cmova   edx, eax
+    test    dword [rbx + server.h2 + httpasm_h2_limits.flags], HTTPASM_H2_PLAIN_FIELDS
+    cmovnz  edx, ecx
+    mov     [rbx + server.h2_own_table], edx
+    ; The memory of a connection's state follows from the table (struc h2 and behind it, driver.inc). One below HTTP/2's own takes that one's all the same, for a client fills
+    ; it until it has seen our SETTINGS (ha_h2_start).
+    cmp     edi, eax
+    cmovb   edi, eax
+    call    httpasm_hpack_size
+    add     eax, 63
+    and     eax, -64
+    mov     [rbx + server.h2_decoder_octets], eax
+    add     eax, h2_size + 64 + HA_H2_TABLE_OCTETS
+    mov     [rbx + server.h2_state_octets], eax
+    ; The number behind the index of more streams than a client may have by default (H2_PLACE, h2.asm); without that there is never an index.
+    cmp     dword [rbx + server.h2 + httpasm_h2_limits.max_streams], HA_H2_MAX_STREAMS
+    jbe     .h2_ready
+    lea     rdi, [rbx + server.h2_ids]
+    mov     esi, 8
+    call    httpasm_random
+    test    eax, eax
+    jnz     .no_number
+    or      qword [rbx + server.h2_ids], 1  ; odd: a product with an even one forgets something of the id
+.h2_ready:
     mov     rax, [r12 + httpasm_server_options.tls]
     mov     [rbx + server.tls], rax         ; kept by pointer: it outlives the server (httpasm.h)
     ; The delivery (checked above: exactly one way given), and a full ring's answer.
@@ -559,6 +650,12 @@ httpasm_server_create:
 .made:
     mov     rax, rbx
     jmp     .out
+.no_number:
+    mov     r12d, eax                       ; (the options are read no more)
+    mov     rdi, rbx
+    call    free wrt ..plt                  ; nothing else was made
+    mov     eax, r12d
+    jmp     .fail
 .no_memory_free:
     mov     rdi, rbx
     call    free wrt ..plt
@@ -1602,7 +1699,7 @@ httpasm_server_workers:
 ; ha_collect: ring delivery (the ASP.NET Core server's SinglethreadDecoupled, docs/DESIGN.md
 ; section 7) - a complete request its worker deferred itself joins the turn's list; the turn's end
 ; publishes the list (worker_main's .events_done). A full list goes at once (HTTP/2 can complete
-; up to HA_H2_MAX_STREAMS requests in one read, more than the list holds).
+; as many requests in one read as a client may have open, a hundred by default, more than the list holds).
 ;   In: rdi = worker, rsi = exchange (X_DEFERRED; its connection already counts the deferral).
 ;   Clobbers every caller-saved register when the list is delivered (rax, rcx otherwise); keeps
 ;   rbx, rbp, r12-r15.

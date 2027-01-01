@@ -2,7 +2,7 @@
 
 HPACK (RFC 7541): HTTP/2's field compression. A table is one block of caller memory; an HTTP/2 connection keeps two, the decoder's and the encoder's. Nothing here checks HTTP/2's own field rules (lower-case names, pseudo-fields): the HTTP/2 layer does.
 
-**In this section:** [`httpasm_hpack`](#httpasm_hpack) · [`httpasm_hpack_size`](#httpasm_hpack_size) · [`httpasm_hpack_init`](#httpasm_hpack_init) · [`httpasm_hpack_decode`](#httpasm_hpack_decode) · [`httpasm_hpack_encode_bound`](#httpasm_hpack_encode_bound) · [`httpasm_hpack_encode`](#httpasm_hpack_encode) · [`httpasm_hpack_encoder_limit`](#httpasm_hpack_encoder_limit) · [`httpasm_hpack_table_size`](#httpasm_hpack_table_size) · [`httpasm_hpack_entry`](#httpasm_hpack_entry)
+**In this section:** [`httpasm_hpack`](#httpasm_hpack) · [`httpasm_hpack_size`](#httpasm_hpack_size) · [`httpasm_hpack_init`](#httpasm_hpack_init) · [`httpasm_hpack_decode`](#httpasm_hpack_decode) · [`httpasm_hpack_encode_bound`](#httpasm_hpack_encode_bound) · [`httpasm_hpack_encode`](#httpasm_hpack_encode) · [`httpasm_hpack_encoder_limit`](#httpasm_hpack_encoder_limit) · [`httpasm_hpack_decoder_limit`](#httpasm_hpack_decoder_limit) · [`httpasm_hpack_table_size`](#httpasm_hpack_table_size) · [`httpasm_hpack_entry`](#httpasm_hpack_entry)
 
 > [!NOTE]
 > The declarations and their comments below are `httpasm.h`'s own. A label such as `(M4 step 6a)` names the
@@ -93,6 +93,21 @@ int64_t httpasm_hpack_encode(httpasm_hpack *table, const httpasm_field *fields, 
 /* The peer's SETTINGS_HEADER_TABLE_SIZE, for an encoder's table: applied now, signalled at the
  * start of the next block (the smallest maximum since the last block first). */
 void httpasm_hpack_encoder_limit(httpasm_hpack *table, uint32_t limit);
+```
+
+<a id="httpasm_hpack_decoder_limit"></a>
+
+### `httpasm_hpack_decoder_limit`
+
+```c
+/* (2027-01-01) This side's own SETTINGS_HEADER_TABLE_SIZE, once the peer has acknowledged it, for a decoder's table
+ * whose limit is above it: no size update may ask for more from here on, and the table holds no more. A peer that has
+ * more in it has to begin its next block with an update (RFC 9113 4.3.1); one whose entries fit may go on without one
+ * for as long as they do, since some never use a table and never speak of it. Any other block is refused with
+ * -HTTPASM_ERROR_HPACK_SIZE_UPDATE. Before the acknowledgment the peer fills the table as it was, so a decoder that is to
+ * have less than HTTP/2's 4096 octets is made with 4096 and lowered then. A limit that is no lower than the table's
+ * changes nothing. */
+void httpasm_hpack_decoder_limit(httpasm_hpack *table, uint32_t limit);
 ```
 
 <a id="httpasm_hpack_table_size"></a>

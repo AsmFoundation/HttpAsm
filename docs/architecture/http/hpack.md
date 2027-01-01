@@ -18,6 +18,10 @@ block, and an HTTP/2 connection keeps two, the decoder's and the encoder's. `htt
   the block was decoded and the table is in step, so the request is refused and the connection kept.
 - **A malformed block** (an index past both tables, index 0, a bad Huffman code, a size update above the
   advertised limit) leaves the table unusable: HTTP/2 answers COMPRESSION_ERROR.
+- **A smaller table** (`httpasm_hpack_decoder_limit`, not in 0.1.0-prerelease1), once the peer has acknowledged it. By RFC 9113 4.3.1 the
+  peer's next block has to begin with word of it. Some clients never give that word, .NET's `HttpClient` for one, because they keep
+  nothing in the table. So whoever says nothing is served as long as all that it keeps fits the smaller one, where both sides' tables are the
+  same. The first entry that does not fit ends the connection: this side would forget an older one, and the client would go on naming it.
 
 ## Encoding
 

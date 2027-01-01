@@ -44,13 +44,19 @@ the size of each answer, `initial_max_streams_bidi` streams a connection, `quic_
 
 ## HTTP/2
 
-| Limit | Value | Past it |
+| Limit | Default | Past it |
 |---|---|---|
-| Concurrent streams | 100 | REFUSED_STREAM |
+| Concurrent streams | 100 (`h2.max_streams`) | REFUSED_STREAM |
+| What a client sends ahead on a stream | 256 KiB (`h2.stream_window`) | the stream ends (FLOW_CONTROL_ERROR) |
+| What it sends ahead on the connection | 16 MiB (`h2.connection_window`) | the connection ends (FLOW_CONTROL_ERROR) |
+| A frame | 16,384 octets (`h2.max_frame`) | the connection ends (FRAME_SIZE_ERROR) |
+| What HPACK keeps of earlier heads | 4,096 octets (`h2.table`) | the connection ends (COMPRESSION_ERROR) |
 | CONTINUATION frames in a field block | 128 | the connection ends (a flood) |
 | Resets | 128, then one for every two streams opened | ENHANCE_YOUR_CALM |
-| Glitches (PRIORITY, empty DATA, unknown frames, peer-caused stream errors) | 10,000 at once, 330 a second | ENHANCE_YOUR_CALM |
+| Glitches (PRIORITY, empty DATA, unknown frames, a window that changes for open streams, peer-caused stream errors) | 10,000 at once, 330 a second | ENHANCE_YOUR_CALM |
 | Promised streams | 32 a connection | the push is refused to the caller |
+
+Where a default has a name in parentheses a server may set it ([HTTP/2's limits](../../guide/server.md#http2s-limits); not in 0.1.0-prerelease1).
 
 ## HTTP/3 and QPACK
 

@@ -31,7 +31,6 @@ internal static class KestrelSettings
     /// <summary>What is not served of the server's options and limits.</summary>
     private static readonly Setting<KestrelServerOptions>[] s_options =
     [
-        new("AllowResponseHeaderCompression", o => o.AllowResponseHeaderCompression, "HTTP/2 answers compress their headers"),
         new("Limits.KeepAliveTimeout", o => o.Limits.KeepAliveTimeout, "a connection that nothing happens on closes after 60 seconds"),
         new("Limits.RequestHeadersTimeout", o => o.Limits.RequestHeadersTimeout, "a request's head has 60 seconds"),
         new("Limits.MaxConcurrentConnections", o => o.Limits.MaxConcurrentConnections, "connections are not limited; HttpAsmServerOptions.Admission limits requests"),
@@ -40,13 +39,8 @@ internal static class KestrelSettings
         new("Limits.MaxResponseBufferSize", o => o.Limits.MaxResponseBufferSize, "an answer is kept whole until the application is done with it"),
         new("Limits.MinRequestBodyDataRate", o => Rate(o.Limits.MinRequestBodyDataRate), "a body that moves by less than 240 octets a second over a minute ends its connection"),
         new("Limits.MinResponseDataRate", o => Rate(o.Limits.MinResponseDataRate), "an answer that moves by less than 240 octets a second over a minute ends its connection"),
-        new("Limits.Http2.HeaderTableSize", o => o.Limits.Http2.HeaderTableSize, "the table has 4,096 octets"),
-        new("Limits.Http2.InitialConnectionWindowSize", o => o.Limits.Http2.InitialConnectionWindowSize, "the window has 16 MiB"),
-        new("Limits.Http2.InitialStreamWindowSize", o => o.Limits.Http2.InitialStreamWindowSize, "the window has 256 KiB"),
         new("Limits.Http2.KeepAlivePingDelay", o => o.Limits.Http2.KeepAlivePingDelay, "the server sends no pings"),
         new("Limits.Http2.KeepAlivePingTimeout", o => o.Limits.Http2.KeepAlivePingTimeout, "the server sends no pings"),
-        new("Limits.Http2.MaxFrameSize", o => o.Limits.Http2.MaxFrameSize, "a frame may have 16,384 octets"),
-        new("Limits.Http2.MaxStreamsPerConnection", o => o.Limits.Http2.MaxStreamsPerConnection, "a connection may have 100 streams"),
     ];
 
     /// <summary>What is not served of the options of Kestrel's sockets (<c>UseSockets</c>): the library has sockets of its own.</summary>
@@ -128,6 +122,8 @@ internal static class KestrelSettings
         if (NativeServer.HeadLimits(options.Limits).MaxFields > Native.MostFields)
             changed = changed.Append(string.Create(CultureInfo.InvariantCulture,
                 $"Limits.MaxRequestHeaderCount = {options.Limits.MaxRequestHeaderCount}: a request may have {Native.MostFields:N0} headers at the most. Say so many, or that they have no more octets than that, all of them together (MaxRequestHeadersTotalSize)"));
+        if (options.Limits.Http2.HeaderTableSize > Native.MostTable)
+            changed = changed.Append(string.Create(CultureInfo.InvariantCulture, $"Limits.Http2.HeaderTableSize = {options.Limits.Http2.HeaderTableSize}: the table may have {Native.MostTable:N0} octets at the most"));
         return options.ExecutionModel is HttpAsmExecutionModel.Inlined or HttpAsmExecutionModel.SinglethreadDecoupled
             ? changed
             : changed.Prepend($"ExecutionModel = {options.ExecutionModel}: it needs the workers to run what an application posts to them, which the library cannot do yet. Choose Inlined or SinglethreadDecoupled");

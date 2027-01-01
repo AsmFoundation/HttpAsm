@@ -169,7 +169,7 @@ typedef struct httpasm_request {
 #define HTTPASM_ERROR_HPACK_INTEGER         29  /* past 2^32-1, or more than 5 continuation octets */
 #define HTTPASM_ERROR_HPACK_TRUNCATED       30  /* the block ends inside a representation */
 #define HTTPASM_ERROR_HPACK_HUFFMAN         31  /* EOS in a string, or bad padding */
-#define HTTPASM_ERROR_HPACK_SIZE_UPDATE     32  /* a size update after a field, or above the limit */
+#define HTTPASM_ERROR_HPACK_SIZE_UPDATE     32  /* a size update after a field, or above the limit; or none where a lower limit needs one */
 #define HTTPASM_ERROR_HPACK_LIMIT           33  /* httpasm_hpack_init: limit too large, or memory too small */
 /* HTTP/2 malformed requests (RFC 9113 8.1.1): a stream error PROTOCOL_ERROR for that request. */
 #define HTTPASM_ERROR_H2_PSEUDO             34  /* a pseudo-field unknown, repeated, a response's,
@@ -518,8 +518,8 @@ uint32_t httpasm_abi_version(void);
  * 102 httpasm_access_rule, 103 httpasm_proxy_options (phase G2), 104 httpasm_upstream_piece (M5's client, C2),
  * 105 httpasm_alt_svc (C4c), 106 httpasm_decoder_io, 110 httpasm_redirect, 111 httpasm_cookie_request,
  * 112 httpasm_cookie, 113 httpasm_cookies_options, 114 httpasm_md5_ctx, 115 httpasm_challenge,
- * 116 httpasm_auth_param, 117 httpasm_digest_request, 118 httpasm_upstream_proxy, 119 httpasm_socks (C5);
- * 0 for any other value. */
+ * 116 httpasm_auth_param, 117 httpasm_digest_request, 118 httpasm_upstream_proxy, 119 httpasm_socks (C5),
+ * 122 httpasm_h2_limits (2027-01-01); 0 for any other value. */
 uint32_t httpasm_struct_size(uint32_t which);
 
 /* ------------------------------------------------------------------------------------------
@@ -6980,6 +6980,15 @@ int64_t httpasm_hpack_encode(httpasm_hpack *table, const httpasm_field *fields, 
  * start of the next block (the smallest maximum since the last block first). */
 void httpasm_hpack_encoder_limit(httpasm_hpack *table, uint32_t limit);
 
+/* (2027-01-01) This side's own SETTINGS_HEADER_TABLE_SIZE, once the peer has acknowledged it, for a decoder's table
+ * whose limit is above it: no size update may ask for more from here on, and the table holds no more. A peer that has
+ * more in it has to begin its next block with an update (RFC 9113 4.3.1); one whose entries fit may go on without one
+ * for as long as they do, since some never use a table and never speak of it. Any other block is refused with
+ * -HTTPASM_ERROR_HPACK_SIZE_UPDATE. Before the acknowledgment the peer fills the table as it was, so a decoder that is to
+ * have less than HTTP/2's 4096 octets is made with 4096 and lowered then. A limit that is no lower than the table's
+ * changes nothing. */
+void httpasm_hpack_decoder_limit(httpasm_hpack *table, uint32_t limit);
+
 /* The dynamic table's size (RFC 7541 4.1), and its maximum in *max_size (may be NULL). */
 uint32_t httpasm_hpack_table_size(const httpasm_hpack *table, uint32_t *max_size);
 
@@ -8842,11 +8851,42 @@ typedef int (*httpasm_tls_judge_fn)(void *context, httpasm_tls_question *questio
  * destroys the server, for one whose last answer came behind the stop. */
 typedef void (*httpasm_connection_end_fn)(void *context, void *state);
 
-/* The server's settings (184 octets: 120 through M4's xdp_ifindex and its padding, phase G's two
- * pointers, four of 2026-12-31 after, and the limits' four of 2027-01-01). A zero field takes its default. (M4 step 6a: the IPv4-only bind_address became
+/* What one HTTP/2 connection of a server may take (32 octets; 2027-01-01): what the server tells its clients in its
+ * SETTINGS, and holds them to. A zero field takes its default. The heads' limits are HTTP/1.1's (httpasm_h1_limits). */
+typedef struct httpasm_h2_limits {
+    uint32_t max_streams;       /* requests that a client may have open on a connection at once (SETTINGS_MAX_CONCURRENT_STREAMS);
+                                   default 100, 2^31 - 1 at the most. One beyond gets REFUSED_STREAM, and the client may send it
+                                   again. Each open request holds 2 KiB at the least, more for a large head, and what came of
+                                   its content: the most that one connection can make the server hold grows with this */
+    uint32_t stream_window;     /* octets of content that a client may send on one stream before the server has given some back
+                                   (SETTINGS_INITIAL_WINDOW_SIZE); default 262144, 2^31 - 1 at the most. It gives back what came
+                                   once that is half of it. An upload runs no faster than one window a round trip */
+    uint32_t connection_window; /* the same for all streams of a connection together; default 16 MiB, 65535 at the least (every
+                                   connection begins with that, and a window can only be raised), 2^31 - 1 at the most */
+    uint32_t max_frame;         /* octets in one frame, its header not counted (SETTINGS_MAX_FRAME_SIZE): 16384, the default, to
+                                   16777215. Footgun: a frame is read whole before anything is done with it, so a connection's
+                                   input grows to what stands here */
+    uint32_t table;             /* octets that HPACK keeps of the heads before (RFC 7541 4.1), for each direction: of the client's
+                                   (SETTINGS_HEADER_TABLE_SIZE), and of the server's, where that is 4096 at the most and never
+                                   more than the client allows. Default 4096, 16 MiB at the most (HTTPASM_HPACK_MAX_LIMIT). Footgun:
+                                   a connection that is not idle has a block of two and a quarter times as many octets for the
+                                   client's, of which the pages become memory that a client writes to; an idle one has what is in it.
+                                   HTTPASM_H2_NO_TABLE: none in either direction. A client has HTTP/2's 4096 until it has seen the
+                                   SETTINGS, whatever is said here (RFC 9113 4.3.1) */
+    uint32_t flags;             /* HTTPASM_H2_*, or 0. Any other: -EINVAL */
+    uint32_t reserved[2];       /* 0, or -EINVAL */
+} httpasm_h2_limits;
+
+#define HTTPASM_H2_NO_TABLE     0xFFFFFFFFu /* httpasm_h2_limits.table: HPACK keeps nothing from one head to the next */
+#define HTTPASM_H2_PLAIN_FIELDS 1       /* httpasm_h2_limits.flags: an answer's fields are written out each time and none goes into the
+                                           table, so that nobody who sees the answers' lengths can tell from them whether two had
+                                           the same field (CRIME's kind of guess). Answers are longer for it */
+
+/* The server's settings (216 octets: 120 through M4's xdp_ifindex and its padding, phase G's two
+ * pointers, four of 2026-12-31 after, the limits' four of 2027-01-01, and HTTP/2's own). A zero field takes its default. (M4 step 6a: the IPv4-only bind_address became
  * address4 beside address6 and scope_id - which families listen is HTTPASM_SERVER_IPV4's rule,
  * below; 6b: quic and its two limits; 11b: xdp_ifindex; phase G's tls_select and its context since the merge of
- * 2026-12-12, tls_judge and connection_end with theirs last.) */
+ * 2026-12-12, tls_judge and connection_end with theirs, and h2 last.) */
 typedef struct httpasm_server_options {
     httpasm_handler handler;    /* one of handler and ring_slots, exactly */
     void *context;              /* passed to the handler */
@@ -9005,6 +9045,8 @@ typedef struct httpasm_server_options {
      * nobody hears that a connection is gone. */
     httpasm_connection_end_fn connection_end;
     void *connection_end_context; /* its first argument */
+    /* (2027-01-01) HTTP/2's own limits, for its connections over TLS and in the clear. */
+    httpasm_h2_limits h2;
 } httpasm_server_options;
 
 /* Says what the program thinks of a client's certificate, where its tls_judge returned HTTPASM_TLS_LATER:

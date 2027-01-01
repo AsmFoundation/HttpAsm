@@ -141,6 +141,14 @@ uint32_t server_5(httpasm_server_options options)
     return options.limits.max_line;
 }
 
+/* The server, "HTTP/2's limits": the options of the page's first block. */
+uint32_t server_6(httpasm_server_options options);
+uint32_t server_6(httpasm_server_options options)
+{
+#include "server-6.inc"
+    return options.h2.max_streams;
+}
+
 /* CPU tiers, of the architecture's pages: whole by itself. */
 int cpu_tiers_1(void);
 int cpu_tiers_1(void)

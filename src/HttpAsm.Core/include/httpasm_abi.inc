@@ -128,7 +128,7 @@ HTTPASM_ERROR_HPACK_INDEX           equ 28  ; index 0, or past the static and dy
 HTTPASM_ERROR_HPACK_INTEGER         equ 29  ; an integer past 2^32-1, or with more than 5 continuation octets
 HTTPASM_ERROR_HPACK_TRUNCATED       equ 30  ; the block ends inside a representation
 HTTPASM_ERROR_HPACK_HUFFMAN         equ 31  ; EOS in a string, or padding longer than 7 bits or not all ones
-HTTPASM_ERROR_HPACK_SIZE_UPDATE     equ 32  ; a table size update after a field, or above the limit
+HTTPASM_ERROR_HPACK_SIZE_UPDATE     equ 32  ; a table size update after a field, or above the limit; or none where a lower limit needs one
 HTTPASM_ERROR_HPACK_LIMIT           equ 33  ; httpasm_hpack_init: a limit past HTTPASM_HPACK_MAX_LIMIT, or memory too small
 ; HTTP/2 malformed requests (RFC 9113 8.1.1): a stream error PROTOCOL_ERROR for that request only.
 HTTPASM_ERROR_H2_PSEUDO             equ 34  ; a pseudo-field unknown, repeated, a response's, after a regular field, or in trailers

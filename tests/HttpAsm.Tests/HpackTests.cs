@@ -342,6 +342,128 @@ public sealed partial class HpackTests
     }
 
     /// <summary>
+    /// A decoder that is told of a smaller table while its peer has more in the one it knows: the next block has to begin with a size update. Until one has come nothing is taken back, for the peer has its entries still; a size that is too large is refused
+    /// as ever, and one that is not makes both tables the same again.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9113-4.3.1-4#2", "RFC7541-4.2-p2")]
+    public void ASmallerTableWantsAWordWhereSomethingHasToGo()
+    {
+        Platform.RequireLinuxX64();
+        foreach ((string block, long expected, int left) in new (string, long, int)[]
+        {
+            ("BE", -(long)ParseError.HpackSizeUpdate, 3),               // an entry that both have
+            ("82", -(long)ParseError.HpackSizeUpdate, 3),               // (nor may a block do so that asks nothing of the table,
+            ("", -(long)ParseError.HpackSizeUpdate, 3),                 // or has nothing at all)
+            ("3F46BE", -(long)ParseError.HpackSizeUpdate, 3),           // 101 octets
+            ("3F45BE", 0, 2), ("3F45", 0, 2), ("3F07BE", 0, 1), ("20", 0, 0),
+            ("203F45", 0, 0),                                           // none, then 100: what was there is gone
+            ("203F46", -(long)ParseError.HpackSizeUpdate, 0),
+            ("20BE", -(long)ParseError.HpackIndex, 0),
+        })
+        {
+            using var decoder = new HpackTable(4096);
+            Assert.Equal(0, decoder.Decode(Three).Result);
+            decoder.DecoderLimit(100);
+            Assert.Equal((100u, 114u), (decoder.MaxSize, decoder.Size));
+            Assert.Equal((block, expected), (block, decoder.Decode(Convert.FromHexString(block)).Result));
+            Assert.Equal((block, left), (block, decoder.Entries().Count));
+        }
+    }
+
+    /// <summary>A block of three fields that go into the table, "a00", "a11" and "a22" with a value of three letters each: entries of 38 octets, 114 in all.</summary>
+    private static byte[] Three => Convert.FromHexString("400361303003623030" + "400361313103623131" + "400361323203623232");
+
+    /// <summary>
+    /// Where all that the peer has fits the smaller table, it may go on without a word of it, as clients do that keep nothing and never speak of a size. What it adds is kept as long as that fits too. The entry that would have an older one leave is refused,
+    /// and so is one larger than the whole table, which would empty this one and not the peer's (RFC 7541 4.4).
+    /// </summary>
+    /// <param name="last">The entry that does not fit: how long its value is.</param>
+    [Theory]
+    [InlineData(11)]
+    [InlineData(25)]
+    [InlineData(67)]
+    [InlineData(68)]
+    [InlineData(120)]
+    [Requirement("RFC9113-4.3.1-4#2")]
+    public void ASmallerTableIsTakenSilentlyWhileAllFits(int last)
+    {
+        Platform.RequireLinuxX64();
+        using var decoder = new HpackTable(4096);
+        using var quiet = new HpackTable(4096);
+        decoder.DecoderLimit(100);
+        quiet.DecoderLimit(100);
+        Assert.Equal(0, decoder.Decode([]).Result);
+        Assert.Equal(0, decoder.Decode([0x82]).Result);
+        Assert.Equal(0, decoder.Decode(Kept(11)).Result);                // 32, one for the name, and 11: 44
+        Assert.Equal(44u, decoder.Size);
+        Assert.Equal(0, decoder.Decode([.. Kept(23), 0xBE, 0xBF]).Result);   // 56: 100, and not one more
+        Assert.Equal((100u, 100u), (decoder.Size, decoder.MaxSize));
+        Assert.Equal(0, decoder.Decode([0xBE, 0xBF]).Result);
+        Assert.Equal(-(long)ParseError.HpackSizeUpdate, decoder.Decode(Kept(last)).Result);
+        Assert.Equal(2, decoder.Entries().Count);                        // (and nothing of it was done)
+
+        // The same entry in a table that is empty: kept where it fits by itself.
+        Assert.Equal(last <= 67 ? 0 : -(long)ParseError.HpackSizeUpdate, quiet.Decode(Kept(last)).Result);
+
+        // Whoever has said it evicts as anybody else, both sides alike, and need not say it again.
+        using var said = new HpackTable(4096);
+        said.DecoderLimit(100);
+        Assert.Equal(0, said.Decode([0x3F, 0x45, .. Kept(11), .. Kept(23)]).Result);
+        Assert.Equal(0, said.Decode(Kept(last)).Result);
+        Assert.Equal(last <= 67 ? (last + 33 + 56 <= 100 ? 2 : 1) : 0, said.Entries().Count);
+
+        // A field "a" with so many octets for its value, kept in the table (RFC 7541 6.2.1).
+        static byte[] Kept(int value) => [0x40, 1, (byte)'a', (byte)value, .. Enumerable.Repeat((byte)'v', value)];
+    }
+
+    /// <summary>
+    /// What changes nothing: a limit that is no lower than the table's, one above what the peer said itself that it uses (it need not speak again, and may ask for more up to that), and a second one that is higher than the first. Each lower one wants a word of its own.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9113-4.3.1-4#2")]
+    public void OnlyALowerTableIsNews()
+    {
+        Platform.RequireLinuxX64();
+        using (var decoder = new HpackTable(200))
+        {
+            decoder.DecoderLimit(200);
+            decoder.DecoderLimit(4096);
+            Assert.Equal(200u, decoder.MaxSize);
+            Assert.Equal(0, decoder.Decode([.. Three, .. Three]).Result);  // (six of 38 octets: it evicts as ever, unasked)
+            Assert.Equal(5, decoder.Entries().Count);
+            Assert.Equal(-(long)ParseError.HpackSizeUpdate, decoder.Decode([0x3F, 0xAA, 0x01]).Result);
+        }
+
+        using (var decoder = new HpackTable(4096))
+        {
+            Assert.Equal(0, decoder.Decode([0x3F, 0x45, .. Three]).Result);                           // the peer: 100
+            decoder.DecoderLimit(150);
+            Assert.Equal(100u, decoder.MaxSize);
+            Assert.Equal(0, decoder.Decode([.. Three, 0xBF]).Result);                                 // (two fit, as it was)
+            Assert.Equal(2, decoder.Entries().Count);
+            Assert.Equal(0, decoder.Decode([0x3F, 0x77, .. Three]).Result);                           // 150: all three
+            Assert.Equal(3, decoder.Entries().Count);
+            decoder.DecoderLimit(114);
+            decoder.DecoderLimit(140);                                                               // (what was taken is not given back)
+            Assert.Equal(0, decoder.Decode([0xBE]).Result);
+            Assert.Equal((114u, 114u), (decoder.Size, decoder.MaxSize));
+            Assert.Equal(-(long)ParseError.HpackSizeUpdate, decoder.Decode([0x3F, 0x54]).Result);    // 115
+        }
+
+        using (var decoder = new HpackTable(4096))
+        {
+            Assert.Equal(0, decoder.Decode(Three).Result);
+            decoder.DecoderLimit(100);
+            Assert.Equal(0, decoder.Decode([0x3F, 0x45]).Result);
+            decoder.DecoderLimit(50);
+            Assert.Equal(-(long)ParseError.HpackSizeUpdate, decoder.Decode([0x82]).Result);
+            decoder.DecoderLimit(0);
+            Assert.Equal(-(long)ParseError.HpackSizeUpdate, decoder.Decode([0x21]).Result);
+        }
+    }
+
+    /// <summary>
     /// A field that arrived never-indexed is encoded never-indexed again when its flag is kept,
     /// and so are credentials (authorization, proxy-authorization, a cookie under 20 octets)
     /// even without the flag; none of them enters the encoder's table. A longer cookie and other

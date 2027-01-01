@@ -2,7 +2,7 @@
 ; fold.asm - an idle HTTP/2 connection's state, folded: what it still is, without the room to be busy in.
 ;
 ; HTTP/2 needs a lot of room to serve a connection: a table of its streams, the ring of those that closed lately, and HPACK's two
-; tables, 21 KiB in all (HA_H2_STATE_OCTETS). A connection between two requests has no stream, and of the tables it needs only the
+; tables, 21 KiB in all (HA_H2_STATE_OCTETS, or more where the server's limits say so). A connection between two requests has no stream, and of the tables it needs only the
 ; entries that are in them, some hundred octets for most clients. So a state that nobody used for HA_BUFFER_REST_MS is folded: a packed
 ; copy of a kilobyte or less is made (struc h2folded), and the state's block goes back to its worker for the next connection that has something to do
 ; (ha_h2_state_give, buffers.asm). The first octets that come unfold it (ha_h2_unfold, called by ha_h2_process); to the client, whose own
@@ -38,9 +38,9 @@ HA_H2_CHANCES       equ 4       ; states in use that ha_h2_crowded passes over f
 section .text
 
 ; -----------------------------------------------------------------------------
-; ha_h2_state_made: a block of the worker's becomes an HTTP/2 connection's state with nothing in it: the record zeroed, HPACK's
-;   tables given their places behind it (each still to be made: httpasm_hpack_init, or ha_hpack_unpack).
-;   In: rdi = the block (HA_H2_STATE_OCTETS), rsi = its connection. Out: rax = the block. A leaf: clobbers rcx, rdx, rdi.
+; ha_h2_state_made: a block of the worker's becomes an HTTP/2 connection's state with nothing in it: the record zeroed, its own room for streams
+;   the one in use and nobody in its lists, HPACK's tables given their places behind it (each still to be made: httpasm_hpack_init, or ha_hpack_unpack).
+;   In: rdi = the block (server.h2_state_octets), rsi = its connection. Out: rax = the block. A leaf: clobbers rcx, rdx, rdi.
 ; -----------------------------------------------------------------------------
 global ha_h2_state_made:function hidden (ha_h2_state_made.end - ha_h2_state_made)
 align 16
@@ -50,10 +50,22 @@ ha_h2_state_made:
     mov     ecx, h2_size / 8
     rep     stosq
     mov     [rdx + h2.conn], rsi
+    lea     rax, [rdx + h2.streams]
+    mov     [rdx + h2.streams_at], rax
+    mov     dword [rdx + h2.room], HA_H2_SLOTS
+    lea     rax, [rdx + h2.held]
+    mov     [rax + h2links.next], rax
+    mov     [rax + h2links.previous], rax
+    lea     rax, [rdx + h2.lent]
+    mov     [rax + h2links.next], rax
+    mov     [rax + h2links.previous], rax
     lea     rax, [rdx + h2_size + 63]
     and     rax, -64                        ; tables 64-octet aligned
     mov     [rdx + h2.decoder], rax
-    add     rax, HA_H2_TABLE_OCTETS
+    mov     rcx, [rsi + conn.worker]
+    mov     rcx, [rcx + worker.server]
+    mov     ecx, [rcx + server.h2_decoder_octets]
+    add     rax, rcx
     mov     [rdx + h2.encoder], rax
     mov     rax, rdx
     ret
@@ -306,6 +318,8 @@ h2_fold:
                                             ; leave before it looked. So it does where the records that the socket did not take fill tlsc.tout to its last octet: a client that takes nothing chooses how long the last of them is, by what it has the server answer.)
     mov     rdi, [r12 + h2.block]           ; an assembled field block's room, kept for the next one
     call    free wrt ..plt
+    mov     rdi, [r12 + h2.table]           ; the room that many streams had
+    call    free wrt ..plt
     mov     rdi, [rbx + conn.worker]
     mov     rsi, r12
     call    ha_h2_state_give
@@ -393,6 +407,8 @@ ha_h2_state_free:
     call    h2_unlisted
 .unlisted:
     mov     rdi, [r12 + h2.block]
+    call    free wrt ..plt
+    mov     rdi, [r12 + h2.table]
     call    free wrt ..plt
     mov     rdi, [rbx + conn.worker]
     mov     rsi, r12

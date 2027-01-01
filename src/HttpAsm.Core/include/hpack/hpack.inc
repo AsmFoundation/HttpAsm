@@ -34,7 +34,7 @@ struc hpack
     .end:           resd 1  ; the data offset past the newest entry
     .flags:         resd 1  ; HTTPASM_HPACK_*
     .pending_min:   resd 1  ; encoder: the smallest maximum since the last block
-    .pending:       resd 1  ; encoder: 1 when a size update must start the next block
+    .pending:       resd 1  ; encoder: 1 when a size update must start the next block; decoder: 1 while the peer has not said that its table is smaller (httpasm_hpack_decoder_limit)
     .data_offset:   resd 1  ; the data area's offset from the block's start
     .reserved:      resq 1
 endstruc

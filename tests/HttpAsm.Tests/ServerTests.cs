@@ -21,8 +21,10 @@ public sealed class ServerTests
     public void OptionsMatchTheLibrary()
     {
         Platform.RequireLinuxX64();
-        Assert.Equal(184, Unsafe.SizeOf<ServerOptions>());         // (6a: address6; 6b: quic and its limits; 11b: xdp_ifindex; phase G: tls_select; 2026-12-31: tls_judge and connection_end, each with its context; 2027-01-01: the limits on a part of a head)
+        Assert.Equal(216, Unsafe.SizeOf<ServerOptions>());         // (6a: address6; 6b: quic and its limits; 11b: xdp_ifindex; phase G: tls_select; 2026-12-31: tls_judge and connection_end, each with its context; 2027-01-01: the limits on a part of a head, and HTTP/2's own)
         Assert.Equal((uint)Unsafe.SizeOf<ServerOptions>(), Native.StructSize(7));
+        Assert.Equal(32, Unsafe.SizeOf<H2Limits>());
+        Assert.Equal((uint)Unsafe.SizeOf<H2Limits>(), Native.StructSize(122));
     }
 
     /// <summary>A server without a handler is refused at creation, with -EINVAL.</summary>

@@ -10714,6 +10714,25 @@ An application without a selector of encodings pays nothing for there being one:
 
 *Different, and written in the guide:* a status where Kestrel resets a stream or closes a connection; 65,536 headers at the most, for each has a record in the connection's buffer; a host's capital letters in the Host line beside the same host in the target, and CONNECT's Host line without its port, are let in.
 
+**HTTP/2's numbers** (2027-01-01; the sixth step, on the same word of the owner's):
+
+*Five numbers were the library's own, and fast:* 100 streams, windows of 256 KiB and 16 MiB, frames of 16,384 octets, tables of 4,096. Kestrel has an option for each, and for both windows another default. They are `httpasm_h2_limits` now, 0 being what was. The ASP.NET Core server passes all of Kestrel's on, those as well that nobody changed, so a client finds the same connection on both.
+
+*Any number of streams.* A connection's streams were an array of 132 places, 100 for the client and 32 for pushes, and a frame's stream was found by comparing four ids at a time. With 10,000 that would be 2,500 comparisons for each frame. Where a client has more than 132 open their places move into a block of their own (`h2_room`), twice as large each time, with an index behind them: open addressing, half empty at the least, and an entry that leaves has those behind it move up, so nothing has to mark where one was. The block goes back once the
+connection rests. Who stays within 132 pays one comparison.
+
+*Where an id goes in the index* comes from a random odd number of the server's, so no client can choose ids that fall together. The first version multiplied once. Simulated over 4,000 such numbers with the ids that every client has, 1, 3, 5 and so on, it was fine for most servers; one in a hundred would have looked at 16 to 24 places for each frame, and one in a thousand at 200, for as long as it ran. Multiplied twice, with the upper half folded into the lower one between, it is 1.5 places for every one of them and 1.9 at the worst.
+
+*What lets an answer go on looked at every stream.* The flood suite had never had a frame that does so, and with the two that it has now it failed at 100 streams: updates of the connection's window by one octet, with one answer waiting behind 99 uploads, cost 11 times what PINGs do for as many octets, and SETTINGS with another window each time 16 times. So streams whose content could go are in one of two lists (`h2_waits`): `h2.held`, whose copied content the connection's window alone holds back, and `h2.lent`, whose lent content waits for the socket or that window. A WINDOW_UPDATE and the flush take from there, and whatever they look at sends something
+or leaves the list. That flood costs 1.4 times a PING now. SETTINGS that change the window have to walk all streams, and are glitches for it: one, and another for every 128. (`Http2WaitingTests` holds who goes and how far against a model, in any order of requests, updates, SETTINGS and resets; streaming will have the same lists.)
+
+*A table smaller than HTTP/2's own.* A client may fill 4,096 octets until it has seen the server's SETTINGS, so a decoder begins with those, and its limit goes down with the client's ACK. From then on RFC 9113 4.3.1 wants a word of the client's, and an end of the connection where none comes. .NET's `HttpClient` does not even read that setting: it keeps nothing and says nothing. So what is held is what the rule is for. While the client has said nothing, no entry is evicted here, because it has its own still; its blocks are taken as long as all of it fits the smaller table; and the first that does not fit is refused. The fuzz program
+holds such a decoder against one that was never told: the same fields and the same entries for every block that it takes.
+
+*The server's own side* uses 4,096 octets at the most whatever the limit, and nothing with `HTTPASM_H2_PLAIN_FIELDS` (Kestrel's `AllowResponseHeaderCompression`). Where it uses less than HTTP/2's own it says so at the beginning of its first block: nghttp2 insists on that word from a server whose table its own setting shrinks, and it costs an octet.
+
+*Different, and written in the guide:* a client that sends past a stream's window loses the stream here and the connection on Kestrel (RFC 9113 6.9.1 allows both); a table has 16 MiB at the most; and the windows do not limit what the server holds as long as it reads a content whole. Kestrel also announces SETTINGS_ENABLE_CONNECT_PROTOCOL, which comes with WebSockets. Known and open: `KeepAlivePingDelay` and `KeepAlivePingTimeout`, which come with the time limits.
+
 **M5's client: the `HttpClient` handler** (designed 2026-12-12 with the owner, one round of four
 questions shown as pages, after the owner's "All of M5 here, client first"; built before the
 server's next phases). A `System.Net.Http.HttpMessageHandler` whose connections, TLS, QUIC and

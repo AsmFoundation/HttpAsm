@@ -260,6 +260,14 @@ struc server
     ; conn.advertised, H2F_ADVERTISED). Workers read it while they run: written before they start, never
     ; during.
     .alt_svc_length:    resd 1  ; its octets; 0: no advertisement
+    ; (2027-01-01) HTTP/2's limits, the options' with their defaults in the place of zeros (.table: 0 is none there); and what follows from them.
+    .h2:                resb httpasm_h2_limits_size
+    .h2_ids:            resq 1  ; what the index of a large table of streams multiplies ids with (h2_slot): odd, and random where a client may have
+                                ; more than HA_H2_MAX_STREAMS, so that none can choose ids that fall together
+    .h2_decoder_octets: resd 1  ; the memory of a connection's HPACK decoder, a multiple of 64
+    .h2_state_octets:   resd 1  ; a connection's state (ha_h2_state_take): struc h2, the decoder and the encoder
+    .h2_own_table:      resd 1  ; the octets that the server's own answers use of HPACK's table at the most, whatever the client allows: 0 to HA_H2_TABLE
+    .h2_pad:            resd 1
     .alt_svc:           resb ALT_SVC_ROOM
     ; (M4 step 11b) AF_XDP's datapath (xdp.asm): the options' interface (0: none) and what each start made on it -
     ; the descriptors are -1 when not open (create sets them so: 0 is a descriptor), the table 0 when not made.
@@ -959,18 +967,21 @@ endstruc
 ; -----------------------------------------------------------------------------
 ; HTTP/2 (h2.asm): what this side advertises, and the engine's state.
 ; -----------------------------------------------------------------------------
+; (2027-01-01) The defaults of the server's own limits (httpasm_server_options.h2).
 HA_H2_MAX_STREAMS       equ 100         ; SETTINGS_MAX_CONCURRENT_STREAMS
 ; (M4 step 8) The streams this side promised (server push) that one connection holds at once, in
 ; the stream table beside the client's own (room of their own: a client within its
-; HA_H2_MAX_STREAMS is never refused for a push's slot). A push past it - or past the client's
+; limit is never refused for a push's slot). A push past it - or past the client's
 ; SETTINGS_MAX_CONCURRENT_STREAMS - is refused to the caller (httpasm_exchange_push: NULL), as
 ; the client then fetches the resource itself. 32: a page's critical resources rarely number
 ; more, and the table's lookup costs per active stream (h2_slot).
 HA_H2_PUSHES            equ 32
 HA_H2_WINDOW            equ 262144      ; SETTINGS_INITIAL_WINDOW_SIZE: each stream's receive window
 HA_H2_CONNECTION_WINDOW equ 16777216    ; the connection's receive window (a WINDOW_UPDATE at start)
-HA_H2_TABLE             equ 4096        ; SETTINGS_HEADER_TABLE_SIZE: the default, so not sent
-HA_H2_FRAME             equ 16384       ; SETTINGS_MAX_FRAME_SIZE: the default, so not sent
+HA_H2_TABLE             equ 4096        ; SETTINGS_HEADER_TABLE_SIZE: sent where it is another
+HA_H2_FRAME             equ 16384       ; SETTINGS_MAX_FRAME_SIZE: likewise
+HA_H2_SLOTS             equ HA_H2_MAX_STREAMS + HA_H2_PUSHES    ; the active streams that struc h2 itself has room for
+HA_H2_SLOTS_LARGE       equ 512         ; the first larger room (h2_room), a power of two; each further one is twice as large
 HA_H2_CLOSED_RING       equ 64          ; recently closed streams remembered, with how they closed
 HA_H2_MAX_CONTINUATIONS equ 128         ; CONTINUATION frames in one field block (a flood beyond)
 HA_H2_RESET_FLOOR       equ 128         ; peer resets tolerated before the rapid-reset rule applies
@@ -983,6 +994,13 @@ HA_H2_RESET_FLOOR       equ 128         ; peer resets tolerated before the rapid
 HA_H2_GLITCH_BURST      equ 10000
 HA_H2_GLITCH_RATE       equ 330
 
+; Both ends of a list, or a stream's place in one: the list goes round, so its first stream's .previous and its last one's .next are the list itself, and an empty one
+; is its own neighbour (ha_h2_state_made). A stream can leave the one it is in without anybody asking which that is.
+struc h2links
+    .next:              resq 1
+    .previous:          resq 1
+endstruc
+
 struc h2
     ; What only a connection in use needs: the folded copy of an idle one does without it (fold.asm).
     .next:              resq 1  ; the worker's list of states that may be folded (worker.h2_resting), or 0 at its end
@@ -991,6 +1009,13 @@ struc h2
     .used:              resq 1  ; monotonic ms: the end of its last drive (ha_h2_rest)
     .decoder:           resq 1  ; the HPACK decoder's table (in this block, after the stream table)
     .encoder:           resq 1  ; the encoder's
+    ; (2027-01-01) Where the active streams are: in this block (.streams), or, where a client has more than fit there, in one of their own (h2_room).
+    .streams_at:        resq 1  ; their addresses, .stream_count of them
+    .table:             resq 1  ; that block, or 0
+    .index:             resq 1  ; in it, behind the addresses: a hash table of (id, slot << 32), twice as many as it has slots, 0 for none; 0: .ids says it
+    .index_times:       resq 1  ; server.h2_ids, with which an id's place in it is found
+    .index_mask:        resd 1  ; its entries, less 1: a power of two less 1
+    .room:              resd 1  ; the slots at .streams_at
     .block:             resq 1  ; a field block assembled from HEADERS and CONTINUATION, or 0
     .block_length:      resq 1
     .block_cap:         resq 1
@@ -1007,7 +1032,11 @@ struc h2
     .promises:          resq 1  ; the streams the running handler promised, newest first (linked by
                                 ; h2stream.promised), settled when it returns (h2_dispatch); else 0
     .resting:           resd 1  ; H2R_*
-    .loan_turn:         resd 1  ; the slot of the stream whose lent content goes on next (h2_loan_next: they take turns)
+    .spare:             resd 1
+    ; (2027-01-01) The streams whose content waits and whose own window would let some go (struc h2links; h2_waits). Whoever may let something go looks here, and never at
+    ; all that the client has open.
+    .held:              resb h2links_size   ; copied content, which the connection's window holds back: .send_window is 0 or less where somebody is here (but within h2_resume_held)
+    .lent:              resb h2links_size   ; lent content, in the order of their turns: the connection's flush takes it from here
     ; What a folded copy keeps as it is, from here up to .closed (H2_KEPT octets).
     .send_window:       resq 1  ; signed: what this side may still send on the connection
     .recv_window:       resq 1  ; what the peer may still send on it
@@ -1034,19 +1063,21 @@ struc h2
     .next_push:         resd 1  ; the next promised stream's id: 2, 4, ... (RFC 9113 5.1.1: even and
                                 ; rising; an even id at or past it is idle)
     .closed:            resq HA_H2_CLOSED_RING  ; id | H2C_* << 32
-    ; The active streams, unordered: the client's (HA_H2_MAX_STREAMS at most, h2_headers) and
-    ; (M4 step 8) the ones this side promised (HA_H2_PUSHES at most, h2_promise).
-    .streams:           resq HA_H2_MAX_STREAMS + HA_H2_PUSHES
+    ; The active streams, unordered: the client's (server.h2's max_streams at most, h2_headers) and
+    ; (M4 step 8) the ones this side promised (HA_H2_PUSHES at most, h2_promise). Footgun: they are here only as long as
+    ; they all fit (.streams_at says where).
+    .streams:           resq HA_H2_SLOTS
     ; Each active stream's id, in the same slot as .streams: h2_slot compares four per SSE2
     ; instruction from this one array instead of following every stream's pointer. Slots past
-    ; stream_count hold stale ids (or 0), and the 4 past the last slot pad its 16-octet loads.
-    .ids:               resd HA_H2_MAX_STREAMS + HA_H2_PUSHES + 4
+    ; stream_count hold stale ids (or 0), and the 4 past the last slot pad its 16-octet loads. (Not kept where .index is.)
+    .ids:               resd HA_H2_SLOTS + 4
 endstruc
 H2_KEPT             equ h2.closed - h2.send_window
     times -(H2_KEPT % 8 != 0) db 0
     times -(h2_size % 8 != 0) db 0
-; A state's block: the record above, then HPACK's two tables, 64-aligned in malloc's 16-aligned block; each httpasm_hpack_size(HA_H2_TABLE)
-; octets: a header, a ring of so many slots as is the power of two above the most entries, its data twice.
+; A state's block: the record above, then HPACK's two tables, 64-aligned in malloc's 16-aligned block: the decoder's, of server.h2_decoder_octets, and the
+; encoder's, of httpasm_hpack_size(HA_H2_TABLE) whatever the limits say: a header, a ring of so many slots as is the power of two above the most entries, its
+; data twice. So many octets in all (server.h2_state_octets) by default, and for any decoder's table up to the default's:
 HA_H2_TABLE_SLOTS   equ 256
     times -(HA_H2_TABLE_SLOTS <= HA_H2_TABLE / 32 + 1) db 0
     times -(HA_H2_TABLE_SLOTS / 2 > HA_H2_TABLE / 32 + 1) db 0
@@ -1091,9 +1122,6 @@ H2F_NOTICE          equ 0x04    ; a graceful stop's first GOAWAY (last stream 2^
 H2F_NOTICE_ACKED    equ 0x08    ; the PING sent after that GOAWAY came back: everything the client
                                 ; sent before it saw the notice has arrived (RFC 9113 6.8's round
                                 ; trip), so an idle connection may now close with the final GOAWAY
-H2F_CONN_BLOCKED    equ 0x10    ; a body may wait for the connection's window (h2_send_out found it
-                                ; spent): only then does a WINDOW_UPDATE on stream 0 walk the
-                                ; streams (h2_resume); otherwise the frame costs nothing more
 H2F_ADVERTISED      equ 0x20    ; (M4 step 7d) a final answer on this connection carried an Alt-Svc - the
                                 ; server's HTTP/3 advertisement or the handler's own: the next ones go without
                                 ; the server's (ha_h2_respond)
@@ -1114,6 +1142,8 @@ H2B_EARLY           equ 0x200   ; block_flags: the HEADERS frame began in TLS 0-
                                 ; its request is HTTPASM_REQUEST_EARLY_DATA (RFC 8470)
 
 struc h2stream
+    ; (2027-01-01) Its place in h2.held or h2.lent while its content waits there (h2_waits); .next 0: it is in neither. Footgun: at the front, for the lists' records lead here.
+    .waits:             resb h2links_size
     .send_window:       resq 1  ; signed: what this side may still send on the stream
     .recv_window:       resq 1  ; what the peer may still send on it
     .recv_unacked:      resq 1  ; received octets not given back with WINDOW_UPDATE yet
@@ -1142,7 +1172,9 @@ struc h2stream
     .trailer_count:     resd 1
     .request:           resb httpasm_request_size
     .exchange:          resb exchange_size
+    .spare:             resq 2  ; (h2_new_stream clears by 32 octets)
 endstruc
+    times -(h2stream.waits != 0) db 0
 ; A client's stream, its request's head and the room of its answer (exchange.room) are one block of so many octets, which the worker keeps for the next one (ha_h2_stream_take): a
 ; request without a content, answered with a few hundred octets by whatever thread, asks the allocator for nothing. A head that does not fit has a block of its own (.head),
 ; an answer as well (completion.lent), and a stream that a program holds for long costs these 2 KiB, a tenth of what a held HTTP/1.1 request may touch, or the 5 of a larger block.

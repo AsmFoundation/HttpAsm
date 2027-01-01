@@ -20,9 +20,15 @@
  *   settings           CVE-2019-9515: empty SETTINGS frames, each acknowledged
  *   settings-windows   RFC 9113 10.5: SETTINGS frames of 2,730 INITIAL_WINDOW_SIZE values each,
  *                      100 streams open (each value used to walk every stream)
+ *   settings-walks     RFC 9113 10.5: SETTINGS of one INITIAL_WINDOW_SIZE each, another one each
+ *                      time, 100 streams open: each walks every stream, so each is a glitch (must
+ *                      end in ENHANCE_YOUR_CALM)
  *   window-update      WINDOW_UPDATE on stream 0, 100 streams open and nothing waiting
  *   window-update-each WINDOW_UPDATE on each of 100 open streams in turn (the stream lookup)
  *   data-dribble       CVE-2019-9511: a 256 KiB answer pulled out 1 octet per WINDOW_UPDATE
+ *   dribble-behind     the same by the connection's window, behind 99 streams that have nothing to
+ *                      send (each update used to look at all of them)
+ *   dribble-each       100 such answers, an octet of each in turn by its own stream's window
  *   priority           CVE-2019-9513: PRIORITY frames (must end in ENHANCE_YOUR_CALM)
  *   empty-frames       CVE-2019-9518: empty DATA frames without END_STREAM (likewise)
  *   unknown-frames     RFC 9113 5.5: frames of an unknown type (likewise)
@@ -44,6 +50,10 @@
  *                      rapid-reset rule from ending it first)
  *   oversized-uploads  RFC 9113 10.5: uploads past max_body (1,024 octets on this server),
  *                      each refused 413 (likewise)
+ *   many-updates       WINDOW_UPDATE on each of 10,000 open streams in turn, on a server whose
+ *                      limits let a client have so many (the lookup by an index)
+ *   many-walks         settings-walks with 10,000 streams open there (likewise, and sooner: another
+ *                      glitch for each 128 streams)
  *
  * The CPU figures are the fastest of FLOOD_RUNS runs (the host's noise only ever adds), and are
  * printed per KiB of flood. Exit status: 0 when every check held; 1 with the failures listed.
@@ -76,6 +86,7 @@
 #define FLOOD_RUNS 3
 #define FLOOD_VOLUME (4L << 20)    /* the octets of each measured flood */
 #define FLOOD_UNREAD_VOLUME (16L << 20) /* an unread flood's: more than every kernel buffer holds */
+#define FLOOD_MANY 10000           /* the streams that a client of the second server may have open, and has */
 #define FLOOD_UNREAD_RCVBUF 4096   /* an unread flood's receive buffer: the server's answers cannot
                                       hide in the client's kernel buffer */
 
@@ -411,10 +422,22 @@ typedef struct flood {
 /* Setups. */
 static void setup_streams(bytes *b) { open_streams(b, 100); }
 static void setup_open_one(bytes *b) { open_streams(b, 1); }
+static void setup_many(bytes *b) { open_streams(b, FLOOD_MANY); }     /* (such a flood goes to the second server: main) */
 static void setup_dribble(bytes *b)
 {
     u32_frame(b, WINDOW_UPDATE, 0, 0x7FFFFFFF - 65535);            /* the connection's window: no limit */
     frame(b, HEADERS, END_HEADERS | END_STREAM, 1, head_big, sizeof head_big);  /* 256 KiB, window 0 */
+}
+static void setup_dribble_behind(bytes *b)
+{
+    open_streams(b, 99);                                            /* open, and nothing to send: first in every walk */
+    frame(b, HEADERS, END_HEADERS | END_STREAM, 199, head_big, sizeof head_big);  /* 65,535 octets go, and the rest waits for the connection's window */
+}
+static void setup_dribble_each(bytes *b)
+{
+    u32_frame(b, WINDOW_UPDATE, 0, 0x7FFFFFFF - 65535);            /* the connection's window: no limit */
+    for (uint32_t i = 0; i < 100; i++)
+        frame(b, HEADERS, END_HEADERS | END_STREAM, 1 + 2 * i, head_big, sizeof head_big);  /* 256 KiB each, window 0 */
 }
 static void setup_bomb(bytes *b)
 {
@@ -464,6 +487,14 @@ static void make_settings_windows(bytes *b)
     while (b->length < (size_t)flood_volume)
         frame(b, SETTINGS, 0, 0, payload, sizeof payload);
 }
+static void make_settings_walks(bytes *b)
+{
+    /* 65,534 and 65,535 by turns, one a frame: each does move every open stream's window. */
+    for (int i = 0; b->length < (size_t)flood_volume; i++) {
+        uint8_t s[6] = { 0, 4, 0, 0, 0xFF, (uint8_t)(0xFE + (i & 1)) };
+        frame(b, SETTINGS, 0, 0, s, sizeof s);
+    }
+}
 static void make_window_update(bytes *b)
 {
     while (b->length < (size_t)flood_volume)
@@ -474,10 +505,20 @@ static void make_window_update_each(bytes *b)
     for (uint32_t i = 0; b->length < (size_t)flood_volume; i++)
         u32_frame(b, WINDOW_UPDATE, 1 + 2 * (i % 100), 1);
 }
+static void make_many_updates(bytes *b)
+{
+    for (uint32_t i = 0; b->length < (size_t)flood_volume; i++)
+        u32_frame(b, WINDOW_UPDATE, 1 + 2 * (i % FLOOD_MANY), 1);
+}
 static void make_dribble(bytes *b)
 {
     for (int i = 0; i < 262144; i++)
         u32_frame(b, WINDOW_UPDATE, 1, 1);                          /* 1 octet more each */
+}
+static void make_dribble_behind(bytes *b)
+{
+    for (int i = 0; i < 262144 - 65535; i++)
+        u32_frame(b, WINDOW_UPDATE, 0, 1);
 }
 static void make_priority(bytes *b)
 {
@@ -589,9 +630,12 @@ static const flood floods[] = {
     { "ping", "CVE-2019-9512", SERVED, 0, NULL, { 0 }, 0, NULL, make_ping },
     { "settings", "CVE-2019-9515", SERVED, 0, "ping", { 0 }, 0, NULL, make_settings },
     { "settings-windows", "RFC 9113 10.5", SERVED, 0, "ping", { 0 }, 0, setup_streams, make_settings_windows },
+    { "settings-walks", "RFC 9113 10.5", CALM, 0, NULL, { 0 }, 0, setup_streams, make_settings_walks },
     { "window-update", "RFC 9113 10.5", SERVED, 0, "ping", { 0 }, 0, setup_streams, make_window_update },
     { "window-update-each", "RFC 9113 10.5", SERVED, 0, "ping", { 0 }, 0, setup_streams, make_window_update_each },
     { "data-dribble", "CVE-2019-9511", SERVED, 0, "ping", { 4, 0 }, 1, setup_dribble, make_dribble },
+    { "dribble-behind", "CVE-2019-9511", SERVED, 0, "ping", { 4, 0x7FFFFFFF }, 1, setup_dribble_behind, make_dribble_behind },
+    { "dribble-each", "CVE-2019-9511", SERVED, 0, "ping", { 4, 0 }, 1, setup_dribble_each, make_window_update_each },
     { "priority", "CVE-2019-9513", CALM, 0, NULL, { 0 }, 0, NULL, make_priority },
     { "empty-frames", "CVE-2019-9518", CALM, 0, NULL, { 0 }, 0, setup_open_one, make_empty_frames },
     { "unknown-frames", "RFC 9113 5.5", CALM, 0, NULL, { 0 }, 0, NULL, make_unknown_frames },
@@ -606,6 +650,8 @@ static const flood floods[] = {
     { "refused-heads", "RFC 9113 10.5", CALM, 0, NULL, { 4, 0x7FFFFFFF }, 1, setup_open_windows, make_refused_heads },
     { "closed-stream-data", "RFC 9113 5.1", CALM, 0, NULL, { 0 }, 0, NULL, make_closed_stream_data },
     { "oversized-uploads", "RFC 9113 10.5", CALM, 0, NULL, { 4, 0x7FFFFFFF }, 1, setup_open_windows, make_oversized_uploads },
+    { "many-updates", "RFC 9113 10.5", SERVED, 0, "ping", { 0 }, 0, setup_many, make_many_updates },
+    { "many-walks", "RFC 9113 10.5", CALM, 0, NULL, { 0 }, 0, setup_many, make_settings_walks },
 };
 #define FLOOD_COUNT ((int)(sizeof floods / sizeof floods[0]))
 
@@ -763,6 +809,14 @@ int main(int argc, char **argv)
         return 1;
     }
     uint16_t port = httpasm_server_port(s);
+    /* The second server, whose clients may have thousands of streams open at once. It waits for its floods in the kernel, so the others' CPU is the first one's alone. */
+    o.h2.max_streams = FLOOD_MANY;
+    httpasm_server *many = httpasm_server_create(&o, &error);
+    if (many == NULL || httpasm_server_start(many) != 0) {
+        fprintf(stderr, "floods: the server of many streams did not start (%d)\n", error);
+        return 1;
+    }
+    uint16_t port_many = httpasm_server_port(many);
     /* HTTPASM_FLOODS_CPU=report: the CPU ratios are printed but not enforced. The coverage run
      * sets it: its instrumented code puts a marker store in every block, which weighs on short
      * paths far more than on long ones, so its ratios say nothing about the real code's. */
@@ -784,9 +838,10 @@ int main(int argc, char **argv)
         /* The measured floods run FLOOD_RUNS times and keep the fastest run; a run whose
          * outcome is wrong is kept instead, so the failure is reported, not averaged away. */
         int runs = f->expect == SERVED && !f->unread ? FLOOD_RUNS : 1;
-        result best = run(f, port);
+        uint16_t to = f->setup == setup_many ? port_many : port;
+        result best = run(f, to);
         for (int k = 1; k < runs && best.outcome == f->expect; k++) {
-            result again = run(f, port);
+            result again = run(f, to);
             if (again.outcome != f->expect || again.ns_per_kib < best.ns_per_kib)
                 best = again;
         }
@@ -829,6 +884,8 @@ int main(int argc, char **argv)
             failures++;
         }
     }
+    httpasm_server_stop(many);
+    httpasm_server_destroy(many);
     httpasm_server_stop(s);
     httpasm_server_destroy(s);
     printf("floods: %d floods run, %d checks failed\n", ran, failures);

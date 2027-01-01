@@ -906,7 +906,42 @@ internal static class ServerIo
     public const ushort Http3Only = 0x0200;
 }
 
-/// <summary>httpasm_server_options (httpasm.h): 184 octets since the limits on a part of a head (2027-01-01); 168 since the judge of clients' certificates and the connection's end
+/// <summary>httpasm_h2_limits (httpasm.h): what one HTTP/2 connection of a server may take, 32 octets; zero fields take the defaults.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct H2Limits
+{
+    /// <summary>Requests that a client may have open at once (0: 100).</summary>
+    public uint MaxStreams;
+
+    /// <summary>Octets of content that it may send ahead on one stream (0: 262,144).</summary>
+    public uint StreamWindow;
+
+    /// <summary>The same for a connection (0: 16 MiB); 65,535 at the least.</summary>
+    public uint ConnectionWindow;
+
+    /// <summary>Octets in a frame (0: 16,384, which is the least).</summary>
+    public uint MaxFrame;
+
+    /// <summary>Octets of HPACK's table, for each direction (0: 4,096); <see cref="NoTable"/>: none.</summary>
+    public uint Table;
+
+    /// <summary><see cref="PlainFields"/>, or 0.</summary>
+    public uint Flags;
+
+    /// <summary>0: the library refuses anything else, in either of the two.</summary>
+    public uint Reserved0;
+
+    /// <summary>The other one.</summary>
+    public uint Reserved1;
+
+    /// <summary>HTTPASM_H2_NO_TABLE: <see cref="Table"/>'s word for none, for 0 is the default's.</summary>
+    public const uint NoTable = 0xFFFFFFFF;
+
+    /// <summary>HTTPASM_H2_PLAIN_FIELDS: an answer's fields never go into the table.</summary>
+    public const uint PlainFields = 1;
+}
+
+/// <summary>httpasm_server_options (httpasm.h): 216 octets since HTTP/2's own limits and 184 since those on a part of a head (both 2027-01-01); 168 since the judge of clients' certificates and the connection's end
 /// (2026-12-31); 136 from phase G's two pointers on, which joined after M4 step 11b's xdp_ifindex and its padding (120
 /// then, 112 from 6b's QUIC fields; the merge into M5's branch, 2026-12-12); zero fields take their defaults.</summary>
 [StructLayout(LayoutKind.Sequential)]
@@ -1009,6 +1044,9 @@ internal unsafe struct ServerOptions
 
     /// <summary><see cref="ConnectionEnd"/>'s first argument.</summary>
     public nint ConnectionEndContext;
+
+    /// <summary>HTTP/2's own limits.</summary>
+    public H2Limits Http2;
 }
 
 /// <summary>The constants of httpasm.h that the tests use.</summary>

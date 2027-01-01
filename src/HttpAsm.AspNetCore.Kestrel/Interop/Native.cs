@@ -128,7 +128,27 @@ internal struct HttpAsmH1Limits
     public uint MaxHttp3Field;
 }
 
-/// <summary>The server's settings (httpasm_server_options, 184 octets since the limits on a part of a head, 2027-01-01; 168 since the
+/// <summary>What one HTTP/2 connection may take (httpasm_h2_limits, 32 octets): what the server tells its clients, and holds them to. A zero takes the library's default, which is not always Kestrel's.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct HttpAsmH2Limits
+{
+    /// <summary>Requests that a client may have open at once; default 100. One beyond is refused with REFUSED_STREAM.</summary>
+    public uint MaxStreams;
+    /// <summary>Octets of content that it may send ahead on one stream; default 262144.</summary>
+    public uint StreamWindow;
+    /// <summary>The same for a connection's streams together; default 16 MiB, 65535 at the least.</summary>
+    public uint ConnectionWindow;
+    /// <summary>Octets in a frame, its header not counted: 16384, the default, to 16777215.</summary>
+    public uint MaxFrame;
+    /// <summary>Octets of HPACK's table, for each direction; default 4096, <see cref="Native.MostTable"/> at the most, or the library refuses to make the server. Footgun: 0 is the default, and <see cref="Native.H2NoTable"/> is none.</summary>
+    public uint Table;
+    /// <summary><see cref="Native.H2PlainFields"/>, or 0.</summary>
+    public uint Flags;
+    /// <summary>0.</summary>
+    public ulong Reserved;
+}
+
+/// <summary>The server's settings (httpasm_server_options, 216 octets since HTTP/2's own limits and 184 since those on a part of a head, both 2027-01-01; 168 since the
 /// judge of clients' certificates and the connection's end, 2026-12-31; 136 from phase G's two pointers on, which joined after M4
 /// step 11b's xdp_ifindex, 2026-12-12); a zero field takes its default.</summary>
 [StructLayout(LayoutKind.Sequential)]
@@ -200,6 +220,8 @@ internal unsafe struct NativeServerOptions
     public delegate* unmanaged[Cdecl]<void*, nint, void> ConnectionEnd;
     /// <summary><see cref="ConnectionEnd"/>'s first argument.</summary>
     public void* ConnectionEndContext;
+    /// <summary>HTTP/2's own limits.</summary>
+    public HttpAsmH2Limits Http2;
 }
 
 /// <summary>
@@ -377,6 +399,15 @@ internal static unsafe partial class Native
     /// <summary>HTTPASM_H1_RAW_TARGETS, of <see cref="HttpAsmH1Limits.Flags"/>: a target may hold every visible ASCII character but '#', and a '%' that
     /// begins no escape, whatever the version. Without it the library answers such a request with 400, before any app sees it.</summary>
     internal const uint H1RawTargets = 2;
+
+    /// <summary>HTTPASM_HPACK_MAX_LIMIT: the largest table that HPACK keeps of the heads before, in octets.</summary>
+    internal const int MostTable = 0x1000000;
+
+    /// <summary>HTTPASM_H2_NO_TABLE: no table at all, in either direction.</summary>
+    internal const uint H2NoTable = 0xFFFFFFFF;
+
+    /// <summary>HTTPASM_H2_PLAIN_FIELDS: an answer's fields are written out each time, and nobody can tell from its length what was in the one before.</summary>
+    internal const uint H2PlainFields = 1;
 
     /// <summary>HTTPASM_REQUEST_* flags the server reads.</summary>
     internal const uint RequestKeepAlive = 0x0001, RequestContentLength = 0x0002, RequestChunked = 0x0004,
