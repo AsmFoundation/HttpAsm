@@ -877,7 +877,9 @@ ha_quic_datagram_out:
     lea     ecx, [r15 + 1]
     mov     eax, ebp
     shr     eax, cl                         ; the later spaces' bits
-    popcnt  eax, eax
+    mov     ecx, eax                        ; how many they are: v - v / 2, for the 0 to 3 that two bits hold. Not
+    shr     ecx, 1                          ; popcnt, which came with x86-64-v2: this routine has one version, for
+    sub     eax, ecx                        ; every processor
     imul    eax, eax, HA_QUIC_PACKET_RESERVE
     ; (M4 step 12c) A packet with later ones behind it, of a space whose CRYPTO flight is owed - neither
     ; closing (every space's CONNECTION_CLOSE goes in the datagram, the reserves kept for them) nor held

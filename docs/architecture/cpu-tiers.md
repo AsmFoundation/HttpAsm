@@ -113,6 +113,10 @@ codecs, certificate compression's decoders, the ASN.1 reader among them - run th
 - **`tests/native/cpu`** checks the detection itself under 13 of SDE's processor models, from an
   SSE3-only Pentium 4 to AVX-512 with SHA512, and under synthetic processors no vendor sells (v3 without
   AVX2; AVX-512F without BW, DQ and VL), as a hypervisor can present them.
+- **"Any x86-64" is run, too:** every routine, and a whole server with its clients over HTTP/1.1, HTTP/2,
+  HTTP/3 and TLS, on SDE's Pentium 4, which has v1 and nothing above it. SDE ends a program at the first
+  instruction that its processor lacks, and names it. A cap cannot show that one: `HTTPASM_CPU=v1` narrows
+  what the library chooses, not what the processor can do.
 
 See [The native checks](../proof/native.md).
 

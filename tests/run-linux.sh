@@ -328,6 +328,15 @@ run_native() {
     for d in v2-no-lahf:v1 v3-no-avx2:v2 v3-no-lzcnt:v2 v4-no-bw-dq-vl:v3 v4:v4; do \
       \$s/sde64 -cpuid_in '$repo/tests/native/cpuid/'\${d%%:*}.def -- $bin/cpu \${d##*:} >/dev/null || { echo run-linux.sh: the CPU detection failed on the synthetic CPU \${d%%:*} >&2; exit 1; }; \
     done; echo run-linux.sh: the CPU detection matched on 5 synthetic CPUs" || { c=$?; [ "$code" -ne 0 ] || code=$c; }
+  # (2027-01-01) The whole library on the oldest processor that SDE knows, a Pentium 4 (Prescott): x86-64-v1, and nothing above it. Every
+  # routine at the tier that it has, then the fault program's scenario with nothing failing: a server and its clients over HTTP/1.1,
+  # HTTP/2, HTTP/3 and TLS. SDE ends a program at the first instruction that the processor does not have, and names it. The suite's
+  # HTTPASM_CPU=v1 cannot show such a one: it narrows what the library chooses, not what the processor can do. (A popcnt that asked nobody
+  # ended every HTTP/3 server and client on such processors, 0.1.0-prerelease1's too.)
+  echo "run-linux.sh: tests/native/tiers and faults' whole scenario under Intel SDE's Pentium 4: x86-64-v1 and nothing above it" >&2
+  on_linux "$linux_env set -e; s=$sde; for p in tiers 'faults sites'; do \
+      o=\$(\$s/sde64 -p4p -- $bin/\$p 2>&1) || { printf '%s\n' \"\$o\" | tail -20; echo \"run-linux.sh: tests/native/\$p failed on SDE's Pentium 4\" >&2; exit 1; }; \
+    done; echo run-linux.sh: every routine and the whole scenario ran on x86-64-v1" || { c=$?; [ "$code" -ne 0 ] || code=$c; }
   if [ "$avx512" = 0 ]; then
     echo "run-linux.sh: tests/native/tiers under Intel SDE (Sapphire Rapids: AVX-512)" >&2
     # The output is captured whole, so the program's own exit status is kept (a pipe into grep

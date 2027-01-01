@@ -10,6 +10,12 @@ is recorded in docs/DESIGN.md, its decision log first.
 
 ## [Unreleased]
 
+### Fixed: HTTP/3 on x86-64 processors without POPCNT (2027-01-01)
+
+HttpAsm runs on any x86-64 processor, its pages say. Over HTTP/3 it did not: one instruction on the way of every datagram that a server or a client sends came with x86-64-v2, and a processor without it ended the process there, with "Illegal instruction", at the first request. A Core 2 is such a processor, and so is the one that a virtual machine has with KVM's generic model `kvm64`. HTTP/1.1 and HTTP/2 were not concerned. It is so in 0.1.0-prerelease1.
+
+CI runs every routine, and a whole server with its clients over the three versions and TLS, on an emulated Pentium 4 now, where no instruction above x86-64-v1 passes ([How every tier is proven](docs/architecture/cpu-tiers.md#how-every-tier-is-proven)).
+
 ### Added: HTTP/2's numbers as an application gives them to Kestrel (2027-01-01)
 
 `Limits.Http2.MaxStreamsPerConnection`, `InitialStreamWindowSize`, `InitialConnectionWindowSize`, `MaxFrameSize` and `HeaderTableSize`, and `AllowResponseHeaderCompression`, count as on Kestrel, and so do their defaults. The server refused to start where one was changed. The tests read from both servers what a connection begins with, fill each number to the last octet and go one past it ([HTTP/2's numbers](docs/guide/aspnetcore.md#http2s-numbers), with what differs).
