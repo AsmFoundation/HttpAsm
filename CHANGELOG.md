@@ -10,6 +10,17 @@ is recorded in docs/DESIGN.md, its decision log first.
 
 ## [Unreleased]
 
+### Fixed: a server over HTTP/3 holds no memory for clients who are not there (2027-01-01)
+
+`quic_connections` says how many connections over QUIC each worker may have, and until now every worker had the table of their IDs for all of those from its start on: 640 octets for each. That table grows with the connections now, and shrinks behind them ([Memory and threads](docs/architecture/memory-and-threads.md#a-servers-buffers)).
+
+| A server of 16 workers that nobody has come to | 0.1.0-prerelease1 | Now |
+|---|---:|---:|
+| `quic_connections` of 1,024, the default | 10.9 MiB | 1.0 MiB |
+| of 65,536 | 641 MiB | 0.9 MiB |
+
+An ASP.NET Core application with one HTTPS endpoint has 91 MiB before its first client on a machine of 16 processors, as it has on Kestrel, and with sixteen of them 111 MiB, where Kestrel has 94.
+
 ### Added: how many clients an ASP.NET Core application has at once, by Kestrel's own settings (2027-01-01)
 
 `Limits.MaxConcurrentConnections`, and `Backlog` and `NoDelay` of `UseSockets`, count as on Kestrel. The server refused to start where one was changed. Whoever comes too late is sent away before anybody reads a word of it, and the log says how many there were, as the event that Kestrel has for that, once a second at the most

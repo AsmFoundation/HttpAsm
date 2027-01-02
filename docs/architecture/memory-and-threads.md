@@ -61,6 +61,16 @@ octets that come out of order. How much that is at the most follows from the con
 stream slot that no stream ever had costs nothing, and neither does room that no octet ever waited in. The handshake needs another 100 KiB for a round trip or two, and leaves nothing of itself in them: the secrets are
 wiped before the next connection has that memory.
 
+**Nobody pays for who is not there** (not in 0.1.0-prerelease1). A worker finds whose a QUIC datagram is in a table of connection IDs, which grows with its
+connections and shrinks behind them. So `quic_connections` is a limit and sets no memory aside. What a server over HTTP/3 with 16 workers takes before anybody has come:
+
+| `quic_connections` | 0.1.0-prerelease1 | now |
+|---|---:|---:|
+| 1,024 for each worker, the default | 10.9 MiB | **1.0 MiB** |
+| 65,536, as many as the ASP.NET Core server allows | 641 MiB | **0.9 MiB** |
+
+As a table gets its next size its worker serves nobody for a moment: on a Xeon E5-2690 v2, in a virtual machine, 0.25 ms at some 500 connections, 4 ms at 8,000 and 14 ms at 33,000, with two IDs for each, as most clients have; for clients that take four it is 29 ms at 33,000.
+
 **A worker keeps what it needs again soon.** Its buffers lie in stacks by size, 16 KiB to 4 MiB, the one used last on top: the next connection reads into
 lines that the caches still have. A small answer costs the CPU cycles that it cost when each connection had buffers of its own ([Benchmarks](../benchmarks/http.md#what-a-connection-holds)).
 What nobody needed for a second goes back to the allocator, and its pages to the kernel, four megabytes a turn at the most: a server is as large as

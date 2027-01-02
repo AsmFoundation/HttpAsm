@@ -10,8 +10,10 @@
 ; each one it issued (NEW_ID, out again at RETIRED_ID), and the client's original Destination ID until the handshake
 ; completes (a client's retransmitted Initials and 0-RTT packets carry it). The table is keyed by SipHash-1-3 under a
 ; key drawn at each start: a client chooses its original ID, and an unkeyed hash would let it pile them on one slot.
-; Linear probing; a removal shifts the cluster after it back (no tombstones); the table is sized at create to twice
-; the IDs the worker's connection cap can hold, and refuses an ID past three quarters full.
+; Linear probing; a removal shifts the cluster after it back (no tombstones). (2027-01-01) Its size follows what is in it: QD_TABLE_FIRST slots
+; before the first client, twice as many whenever more than half would be taken, half as many once a sixteenth is left (qd_table_room, qd_remove). Until
+; then it was made for twice the IDs that the worker's connection cap could ever hold, and every start cleared it, which took its memory
+; for real: 40 MiB a worker with the 65,536 connections that the ASP.NET Core server allows each, before anybody had come.
 ;
 ; A datagram for no connection: an 8-octet ID that names another worker under this start's steering (the classic BPF
 ; program sent it here anyway - coalesced by GRO with another connection's, a group a restart reordered) is handed to
@@ -274,10 +276,99 @@ qd_lookup:
     ret
 
 ; -----------------------------------------------------------------------------
+; qd_table_resize: the ID table gets another size: a new one, what is in the old one put there, the old one freed.
+; The old slots are gone through in their order, and nothing is hashed again. An ID's home in a table of twice the size is its
+; old one or lies just the old size behind it, and in one of half the size two stretches of the old one become one: so both tables are
+; walked from their beginning to their end, which the processor foresees, and not from one cache miss to the next. The worker serves nobody
+; meanwhile, and most of that is the kernel's, which gives the new table its pages as they are touched: on the lab's Xeon E5-2690 v2, in a virtual machine, 0.25 ms at the 1,025th ID, 4 ms at the 16,385th and 14 ms at the 65,537th, which is the 32,769th client's with two IDs each, as most have; 29 ms at the 131,073rd, where clients have four.
+;   In: r12 = the quicw, rdi = its slots from now on: a power of two, more than there are IDs in it. Out: eax 0, or -1: no memory, and the
+;   table is as it was. Keeps rbx, rbp, r12-r15. Clobbers the other caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+qd_table_resize:
+    push    rbx                             ; (rsp aligned for the calls)
+    mov     rbx, rdi
+    mov     esi, QSLOT_SIZE
+    call    calloc wrt ..plt                ; (every slot empty)
+    test    rax, rax
+    jz      .no_memory
+    lea     rcx, [rbx - 1]                  ; the new mask
+    mov     rdi, [r12 + quicw.table]        ; an old slot
+    mov     rsi, [r12 + quicw.table_mask]
+    inc     rsi
+    imul    rsi, rsi, QSLOT_SIZE
+    add     rsi, rdi                        ; the old ones' end
+.slot:
+    cmp     byte [rdi + qslot.length], 0
+    je      .next
+    mov     edx, [rdi + qslot.hash]
+    and     rdx, rcx                        ; its home in the new one
+.probe:
+    lea     r8, [rdx + rdx*4]
+    lea     r8, [rax + r8*8]                ; QSLOT_SIZE (40) octets a slot
+    cmp     byte [r8 + qslot.length], 0
+    je      .empty
+    inc     rdx
+    and     rdx, rcx
+    jmp     .probe
+.empty:
+    movdqu  xmm0, [rdi]
+    movdqu  [r8], xmm0
+    movdqu  xmm0, [rdi + 16]
+    movdqu  [r8 + 16], xmm0
+    mov     r9, [rdi + 32]
+    mov     [r8 + 32], r9
+.next:
+    add     rdi, QSLOT_SIZE
+    cmp     rdi, rsi
+    jb      .slot
+    mov     rdi, [r12 + quicw.table]
+    mov     [r12 + quicw.table], rax
+    mov     [r12 + quicw.table_mask], rcx
+    call    free wrt ..plt
+    xor     eax, eax
+    pop     rbx
+    ret
+.no_memory:
+    mov     eax, -1
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; qd_table_room: room in the ID table for IDs that are about to come: half of its slots at the most are taken then, so that an ID is found in the first or the second slot that is looked at, as
+; a rule. Where there is no memory for a larger one, three quarters will do, and there is no room beyond that: the probes grow long then, and a full table would have no end for them.
+;   In: r12 = the quicw, edi = how many are to come: 1 or 2 (twice the slots are enough for those, whatever the size was). Out: eax 0, or -1: no room. Keeps rbx, rbp, r12-r15. Clobbers the other
+;   caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+qd_table_room:
+    push    rbx                             ; (rsp aligned for the call)
+    mov     ebx, edi
+    add     ebx, [r12 + quicw.table_count]  ; so many there will be
+    mov     rdi, [r12 + quicw.table_mask]
+    lea     rdi, [rdi + rdi + 2]            ; twice the slots that it has
+    lea     rax, [rbx*4]
+    cmp     rax, rdi
+    jbe     .room
+    call    qd_table_resize
+    test    eax, eax
+    jz      .room
+    mov     rax, [r12 + quicw.table_mask]
+    lea     rax, [rax + rax*2 + 3]
+    shr     rax, 2                          ; three quarters of the slots
+    cmp     rax, rbx
+    sbb     eax, eax                        ; (-1 where they are fewer than there would be)
+    pop     rbx
+    ret
+.room:
+    xor     eax, eax
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
 ; qd_insert: an ID routes to a connection from now on. An ID already in the table is refused (the core draws ours
-; distinct from every ID in use, and a client's original one routes to the connection it started), as is one that
-; would fill the table past three quarters (the cap sized it for twice what its connections can hold: only a bug
-; reaches it).
+; distinct from every ID in use, and a client's original one routes to the connection it started), as is one for which the table has no room and the
+; machine no memory (qd_table_room).
 ;   In: r12 = the quicw, rdi = the ID, esi = its length (1-20), rdx = the connection. Out: eax 0, or -1 (refused).
 ;   Keeps rbx, rbp, r12-r15. Clobbers the other caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -296,14 +387,13 @@ qd_insert:
     lea     ecx, [rsi - 1]
     cmp     ecx, 19
     ja      .out                            ; 0 or past 20 octets: no ID of QUIC's
-    mov     rax, [r12 + quicw.table_mask]
-    lea     rax, [rax + rax*2 + 3]
-    shr     rax, 2                          ; three quarters of the slots
-    mov     ecx, [r12 + quicw.table_count]
-    cmp     rcx, rax
-    mov     eax, -1
-    jae     .out
-    call    qd_probe                        ; rdi, esi still the ID
+    mov     edi, 1
+    call    qd_table_room
+    test    eax, eax
+    jnz     .out
+    mov     rdi, [rsp + QI_ID]
+    mov     esi, [rsp + QI_LENGTH]
+    call    qd_probe
     test    edx, edx
     mov     edx, -1
     jnz     .refused                        ; in the table already
@@ -332,7 +422,8 @@ qd_insert:
 ; -----------------------------------------------------------------------------
 ; qd_remove: an ID routes nowhere from now on; nothing when it was not in the table. The cluster after the freed slot
 ; shifts back (each entry moved into the hole when its home is not between the hole and itself), so every probe still
-; finds what it looks for without tombstones.
+; finds what it looks for without tombstones. A table of which less than a sixteenth is taken then gets half its size, so that what a crowd took does not stay taken: an eighth is taken
+; after that, as a quarter is once it has grown, both far from where it would change again, so nobody who comes and goes moves it up and down.
 ;   In: r12 = the quicw, rdi = the ID, esi = its length. Keeps rbx, rbp, r12-r15. Clobbers the other caller-saved
 ;   registers.
 ; -----------------------------------------------------------------------------
@@ -383,6 +474,15 @@ qd_remove:
     lea     rax, [rax + rax*4]
     lea     rax, [r8 + rax*8]
     mov     byte [rax + qslot.length], 0
+    lea     rdi, [rcx + 1]                  ; its slots
+    cmp     rdi, QD_TABLE_FIRST
+    jbe     .out
+    mov     eax, [r12 + quicw.table_count]
+    shl     rax, 4
+    cmp     rax, rdi
+    jae     .out
+    shr     rdi, 1
+    jmp     qd_table_resize                 ; (where there is no memory for that it stays as it is, and the next removal asks again)
 .out:
     ret
 
@@ -455,8 +555,8 @@ qd_forget:
 ; ha_qd_table_insert, ha_qd_table_remove, ha_qd_table_lookup: the ID table's three operations with the System V ABI,
 ; for tests/fuzz/quic_table.c's differential check alone - the driver calls qd_insert, qd_remove and qd_lookup with the
 ; quicw in r12. The harness makes a quicw-sized record holding a table (ha_qd_table_layout names the fields) and checks
-; every answer, and every ID still routed, against a model after each operation: removals' cluster shifts, refusals
-; past three quarters, IDs whose keyed hashes collide. Hidden: libhttpasm.so exports none of them.
+; every answer, and every ID still routed, against a model after each operation: removals' cluster shifts, a table that grows and shrinks, and that
+; finds no memory to, refusals past three quarters then, IDs whose keyed hashes collide. Hidden: libhttpasm.so exports none of them.
 ;   ha_qd_table_insert(quicw *w, const uint8_t *id, uint32_t length, void *conn): qd_insert's 0, or -1 (refused).
 ;   ha_qd_table_remove(quicw *w, const uint8_t *id, uint32_t length): qd_remove.
 ;   ha_qd_table_lookup(quicw *w, const uint8_t *id, uint32_t length): qd_lookup's connection, or NULL.
@@ -501,11 +601,11 @@ ha_qd_table_lookup:
 
 section .rodata
 ; ha_qd_table_layout: for tests/fuzz/quic_table.c - struc quicw's size, the offsets of its table, table_mask, table_key
-; and table_count, and a slot's octets, each a qword: the harness's records follow the library's layout, whatever it is.
+; and table_count, a slot's octets, and the slots that a table begins with, each a qword: the harness's records follow the library's layout, whatever it is.
 global ha_qd_table_layout:data hidden (ha_qd_table_layout.end - ha_qd_table_layout)
 align 8
 ha_qd_table_layout:
-    dq      quicw_size, quicw.table, quicw.table_mask, quicw.table_key, quicw.table_count, QSLOT_SIZE
+    dq      quicw_size, quicw.table, quicw.table_mask, quicw.table_key, quicw.table_count, QSLOT_SIZE, QD_TABLE_FIRST
 .end:
 section .text
 
@@ -516,8 +616,8 @@ section .text
 ; each (RFC 9114 6.2) - its settings then written as the workers' early-data context (server.h3_context) -, no
 ; application context of the caller's (the server sets it), and a trial httpasm_quic_config_init of a copy (steered,
 ; when there are workers to steer to, and with that context) that must accept it - and each
-; worker gets its state: the quicw, its receive and send areas, the ID table and the heap's array, sized to the
-; connection cap. A Retry asked for needs the token key; where nothing is said of it the server sends them by itself
+; worker gets its state: the quicw, its receive and send areas, the ID table as it begins, and the heap's array, sized to the
+; connection cap (of which nobody touches more than the connections that there are). A Retry asked for needs the token key; where nothing is said of it the server sends them by itself
 ; under load, if it has that key (server.quic_retry_above). Without a configuration, QUIC's own options (the Retry flag,
 ; quic_connections, quic_retry_above) are refused: they would be ignored.
 ;   In: rdi = the server (workers allocated, its flags copied), rsi = the options. Out: eax 0, or -EINVAL / -ENOMEM
@@ -704,20 +804,10 @@ ha_qd_create:
     test    rax, rax
     jz      .no_memory
     mov     [r12 + quicw.heap + qheap.items], rax
-    ; The table: a power of two at or above twice the IDs the cap can route - each connection its handshake ID, the
-    ; IDs it issues (config.ids, normalized by the trial) and the client's original one.
-    mov     eax, [rsp + QC_TRIAL + httpasm_quic_config.ids]
-    add     eax, 2
-    imul    eax, [rbx + server.quic_connections]
-    shl     eax, 1
-    lea     ecx, [rax - 1]
-    bsr     ecx, ecx
-    mov     eax, 2
-    shl     eax, cl                         ; the next power of two at or above twice the count (at least 2)
-    lea     rcx, [rax - 1]
-    mov     [r12 + quicw.table_mask], rcx
-    mov     edi, eax
-    mov     esi, qslot_size
+    ; The ID table as it begins (qd_table_room).
+    mov     qword [r12 + quicw.table_mask], QD_TABLE_FIRST - 1
+    mov     edi, QD_TABLE_FIRST
+    mov     esi, QSLOT_SIZE
     call    calloc wrt ..plt
     test    rax, rax
     jz      .no_memory
@@ -1628,6 +1718,10 @@ qd_start_connection:
     test    eax, eax
     jnz     .ask_again
 .judge_token:
+    mov     edi, 2                          ; (2027-01-01) Room for its two IDs, ours and its client's first, before there is anything to take back: one that only some of its datagrams found would hold its place in vain.
+    call    qd_table_room
+    test    eax, eax
+    jnz     .refuse                         ; no memory: as just below
     call    qd_new
     test    rax, rax
     ; (Mutation testing: a survivor - no test can fail this allocation; tests/native/faults.c's sweep does, and
@@ -1747,7 +1841,7 @@ qd_start_connection:
     call    qd_pend
     jmp     .out
 .unroutable:
-    ; Our own ID refused by the table (the table past three quarters: only a bug reaches it): the connection closes.
+    ; Our own ID refused by the table (it had room for it, .judge_token: so the ID just drawn is another connection's too, about 2^-62): the connection closes.
     mov     rdi, [r13 + qconn.quic]
     mov     esi, 0x01                       ; INTERNAL_ERROR
     xor     edx, edx

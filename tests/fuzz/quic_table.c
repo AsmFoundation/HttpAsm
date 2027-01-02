@@ -1,35 +1,46 @@
 /*
  * quic_table.c - (M4 step 6b) differential fuzzing of the QUIC driver's connection ID table (src/HttpAsm/quic_driver.asm:
  * every ID of every connection a worker holds, keyed by SipHash-1-3, found by linear probing, a removal shifting the
- * cluster after it back - no tombstones -, an insert refused past three quarters of the slots). The table is internal -
+ * cluster after it back - no tombstones; (2027-01-01) twice as large whenever more than half of its slots would be taken, half as large once a sixteenth
+ * is left, and where there is no memory for that an insert refused past three quarters of the slots). The table is internal -
  * the driver's alone - so this fuzzer links the library's objects and calls its hidden test entry points
  * (ha_qd_table_insert, _remove and _lookup: the System V ABI around the driver's own qd_insert, qd_remove and
  * qd_lookup), on a record laid out as the library's struc quicw is (ha_qd_table_layout: its size and the table's
  * fields' offsets), its key fixed.
  *
- * Each input: its first octet sizes the table (8, 16, 32 or 64 slots) and seeds the pool's IDs; then operations of two
- * octets each - insert, remove or look up - on an ID of a pool of POOL: IDs 0 and 1 are two 8-octet IDs whose keyed
+ * Each input: its first octet says with how many slots the table begins (8 to 1,024: a server's begins with 64, and has more once a crowd was there) and seeds the
+ * pool's IDs; then operations of two octets each - insert, remove or look up, with memory for another table or without (the first octet's top bit) - on an ID
+ * of a pool of POOL: IDs 0 and 1 are two 8-octet IDs whose keyed
  * hashes agree in all 32 low bits (found at the first input, under the fixed key: only the octet compare tells them
  * apart); IDs 2 and 3 a 7-octet ID and the 8-octet ID it begins, their hashes agreeing too (PREFIX_PAIR, found once
  * offline: about 2^32 draws - only the length compare tells them apart, the octet compare running over the shorter's
  * 7); the others random, of every length from 0 to 21 (so the refusals of 0 and of more than 20 octets meet too).
  * After every operation the table must agree with a model (a flag an ID): an insert refused exactly when its ID is
- * there already, its length is outside 1-20, or the table holds three quarters of its slots; a removal of an absent ID
+ * there already, its length is outside 1-20, or the table would hold more than three quarters of its slots and there is no memory; a removal of an absent ID
  * changing nothing; every ID of the pool looked up, the model's own connection answered for each one routed and none for
- * any other - so a shift that loses an ID, or moves it without its connection, fails at once with the input that shows
- * it -; and the count the record keeps the model's. A reference SipHash-1-3 here must give the hash the table stores in
- * the slot (the collision search relies on it).
+ * any other - so a shift or another size that loses an ID, or moves it without its connection, fails at once with the input that shows
+ * it -; the count and the number of slots that the record keeps the model's. A reference SipHash-1-3 here must give the hash the table stores in
+ * the slot (the collision search relies on it). The tables are the library's calloc's and free's, so one that is used behind its end, or never freed, is the sanitizer's to find.
  */
 #include "fuzz.h"
 
-enum { POOL = 32, MAX_ID = 21, MAX_SLOTS = 64 };
+enum { POOL = 64, MAX_ID = 21 };
 
 /* quic_driver.asm's test entry points and its layout record (hidden in libhttpasm.so; linked here from the objects). */
 int ha_qd_table_insert(void *w, const uint8_t *id, uint32_t length, void *conn);
 void ha_qd_table_remove(void *w, const uint8_t *id, uint32_t length);
 void *ha_qd_table_lookup(void *w, const uint8_t *id, uint32_t length);
-/* quicw's size; the offsets of .table, .table_mask, .table_key, .table_count; QSLOT_SIZE. */
-extern const uint64_t ha_qd_table_layout[6];
+/* quicw's size; the offsets of .table, .table_mask, .table_key, .table_count; QSLOT_SIZE; the slots that a table begins with, and has at the least (QD_TABLE_FIRST). */
+extern const uint64_t ha_qd_table_layout[7];
+
+/* calloc, as whatever is linked here asks for it, the library among it (the linker's --wrap: one.sh and replay.sh link this harness so): there is none while an operation is to find no memory. */
+void *__real_calloc(size_t n, size_t size);
+void *__wrap_calloc(size_t n, size_t size);
+static int no_memory;
+void *__wrap_calloc(size_t n, size_t size)
+{
+    return no_memory ? NULL : __real_calloc(n, size);
+}
 
 /* A slot's layout (driver.inc's struc qslot): the ID's octets, its length, the hash's low 32 bits at 24, the connection
  * at 32. */
@@ -50,7 +61,7 @@ static uint8_t pool[POOL][MAX_ID];
 static uint32_t pool_length[POOL];
 static int present[POOL];                   /* the model: whether pool ID i routes - to connection_of(i) */
 static uint8_t *record;                     /* a quicw-sized record (ha_qd_table_layout[0] octets) */
-static uint8_t *slots;                      /* its table, MAX_SLOTS slots at most */
+static uint64_t slots;                      /* the model: how many slots its table has */
 static uint8_t collision[2][8];             /* two 8-octet IDs whose keyed hashes agree in their low 32 bits */
 
 /* connection_of: the connection the model routes pool ID i to - a distinct, never dereferenced pointer value. */
@@ -158,6 +169,28 @@ static void check(void)
     uint32_t kept;
     memcpy(&kept, field(4), 4);
     FUZZ_CHECK(kept == count, "the table counts %u IDs, the model %u", kept, count);
+    uint64_t mask;
+    memcpy(&mask, field(2), 8);
+    FUZZ_CHECK(mask == slots - 1, "the table has %llu slots for %u IDs, the model %llu", (unsigned long long)mask + 1, count, (unsigned long long)slots);
+}
+
+/* table: where the record's slots are now. */
+static uint8_t *table(void)
+{
+    uint8_t *at;
+    memcpy(&at, field(1), sizeof at);
+    return at;
+}
+
+/* makes_room: the model of what an insert does before anything else: whether there is a slot for one ID more than these, in a table of twice the size if need be. */
+static int makes_room(uint32_t count)
+{
+    if (2 * ((uint64_t)count + 1) <= slots)
+        return 1;
+    if (no_memory)
+        return 4 * ((uint64_t)count + 1) <= 3 * slots;
+    slots *= 2;
+    return 1;
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
@@ -170,20 +203,20 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                    "PREFIX_PAIR's two IDs hash apart (%08x, %08x) - KEY changed? search the pair again",
                    (uint32_t)siphash13(PREFIX_PAIR, 7), (uint32_t)siphash13(PREFIX_PAIR, 8));
         record = calloc(1, ha_qd_table_layout[0]);
-        slots = calloc(MAX_SLOTS, ha_qd_table_layout[5]);
-        FUZZ_CHECK(record != NULL && slots != NULL, "no memory for the record");
+        FUZZ_CHECK(record != NULL, "no memory for the record");
     }
     const uint8_t *in = fuzz_place(data, size);
-    uint64_t n = 8u << (in[0] & 3);
+    slots = 8u << (in[0] & 7);
     memset(record, 0, ha_qd_table_layout[0]);
-    memset(slots, 0, MAX_SLOTS * ha_qd_table_layout[5]);
-    memcpy(field(1), &slots, sizeof slots);
-    uint64_t mask = n - 1;
+    uint8_t *first = calloc(slots, ha_qd_table_layout[5]);
+    FUZZ_CHECK(first != NULL, "no memory for a table");
+    memcpy(field(1), &first, sizeof first);
+    uint64_t mask = slots - 1;
     memcpy(field(2), &mask, 8);
     memcpy(field(3), KEY, 16);
     /* the pool: the colliding pair first, the prefix pair next, then IDs of every length 0-21 from the first octet's
      * seed */
-    uint64_t state = in[0] >> 2;
+    uint64_t state = in[0] >> 3;
     for (int i = 0; i < POOL; i++) {
         present[i] = 0;
         if (i < 2) {
@@ -200,24 +233,24 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         for (int k = 0; k < MAX_ID; k++)
             pool[i][k] = (uint8_t)next_random(&state);
     }
-    uint32_t limit = (uint32_t)((3 * n) >> 2);  /* qd_insert's three quarters */
     for (size_t at = 1; at + 1 < size; at += 2) {
-        int op = in[at] % 3, i = in[at + 1] % POOL;
+        int op = (in[at] & 0x7f) % 3, i = in[at + 1] % POOL;
         uint32_t length = pool_length[i];
         uint32_t count;
         memcpy(&count, field(4), 4);
+        no_memory = in[at] >> 7;
         if (op == 0) {
-            int expected = (length == 0 || length > 20 || present[i] || count >= limit) ? -1 : 0;
+            int expected = length == 0 || length > 20 || !makes_room(count) || present[i] ? -1 : 0;
             int answer = ha_qd_table_insert(record, pool[i], length, connection_of(i));
-            FUZZ_CHECK(answer == expected, "inserting ID %d (%u octets, %s, %u of %u held) answered %d, not %d", i, length,
-                       present[i] ? "present" : "absent", count, limit, answer, expected);
+            FUZZ_CHECK(answer == expected, "inserting ID %d (%u octets, %s, %u held in %llu slots%s) answered %d, not %d", i, length,
+                       present[i] ? "present" : "absent", count, (unsigned long long)slots, no_memory ? ", no memory" : "", answer, expected);
             if (answer == 0) {
                 present[i] = 1;
                 /* the slot it went to keeps the hash this file's SipHash-1-3 computes */
                 uint32_t hash = (uint32_t)siphash13(pool[i], length), stored = 0;
                 int seen = 0;
-                for (uint64_t s = 0; s < n; s++) {
-                    uint8_t *slot = slots + s * ha_qd_table_layout[5];
+                for (uint64_t s = 0; s < slots; s++) {
+                    uint8_t *slot = table() + s * ha_qd_table_layout[5];
                     if (slot[SLOT_LENGTH] == length && memcmp(slot, pool[i], length) == 0) {
                         memcpy(&stored, slot + SLOT_HASH, 4);
                         seen = 1;
@@ -227,9 +260,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             }
         } else if (op == 1) {
             ha_qd_table_remove(record, pool[i], length);
+            if (present[i] && slots > ha_qd_table_layout[6] && 16 * ((uint64_t)count - 1) < slots && !no_memory)
+                slots /= 2;
             present[i] = 0;
         }
+        no_memory = 0;
         check();
     }
+    free(table());
     return 0;
 }

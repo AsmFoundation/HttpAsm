@@ -38,6 +38,9 @@
  *   handshakes HTTP/3's connections: what the handshake of one needs is a buffer of the worker's, and it has that until the handshake is over and no longer: also where its last datagram comes behind
  *              the first request's, where it never ends, where there is no memory for it, and where the server ends before; and a connection goes on for as long as it likes without it. No buffer keeps
  *              anything of the handshakes that had it;
+ *   routes     the table in which a worker finds whose a datagram of HTTP/3's is (src/HttpAsm/quic_driver.asm, qd_table_room). A server to which 65,536 connections may come holds next to nothing before
+ *              the first has; a crowd gets a table of its size, and behind it that goes back; everybody is found in every size of it. Where there is no memory for a larger one those who are there are
+ *              served, whoever comes is told to go, and not left to wait, and once there is memory again the next one gets in;
  *   stopped    a server that ends while its connections hold buffers leaves none behind; clients that are reading an answer when its grace is over get it cut there, and over TLS nothing that is no
  *              record: what is left of the answer never leaves in the clear, and no close_notify says that it was whole.
  *
@@ -90,6 +93,8 @@ enum {
     QUIC = STATE + 1,           /* And a QUIC connection's own memory, for as long as it lives: a sort of block by itself, the only one of more than A_CONNECTION octets that has an alignment. */
     A_CONNECTION = 100000,
     SORTS = QUIC + 1,
+    A_SLOT = 40,                /* A worker's table of connection IDs: the only block that is asked for as so many times this (driver.inc: QSLOT_SIZE), */
+    FEWEST = 64,                /* and it has so many of them at the least (QD_TABLE_FIRST). */
     HOT = 1024,                 /* Of the connections that have no stream so many keep theirs, at the most (HA_H2_HOT). */
     BLOCKS = 4096,              /* buffers and states alive at once, at the most */
     BIGGEST = 16 << 20,         /* the largest answer: more than a client that does not read finds room for in the two kernels' sockets */
@@ -138,6 +143,7 @@ static void late(int signal)
 /* ---- Memory. The library's malloc and free are these: libhttpasm.so binds them here, as every program's own come first. */
 
 extern void *__libc_malloc(size_t);
+extern void *__libc_calloc(size_t, size_t);
 extern void *__libc_memalign(size_t, size_t);
 extern void *__libc_realloc(void *, size_t);
 extern void __libc_free(void *);
@@ -155,6 +161,9 @@ static _Atomic int no_states;                   /* 1: no block for a state is gi
 static _Atomic int no_copies, copies_refused;   /* 1: none for anything smaller than a buffer, a folded state's copy among it; and how often one was asked for */
 static _Atomic int watched, small_ones;         /* a worker's thread, and so many blocks smaller than a buffer it asked for since it is watched */
 static _Atomic int no_connections;              /* so many QUIC connections are to get no memory of their own */
+static _Atomic int no_tables;                   /* 1: there is no memory for a table of connection IDs; */
+static _Atomic int tables, tables_refused;      /* so many were made, and so many were asked for in vain; */
+static _Atomic int slots;                       /* and the last one has so many slots */
 static const uint64_t MARK = 0x6d616c6c6f632d31;        /* Each of those has two words before it, this and its size, where an allocator's own notes are: who frees it is told by that. */
 static _Atomic int small_alive;                 /* so many of them are not freed yet */
 
@@ -269,6 +278,21 @@ void *malloc(size_t n)
         return NULL;
     }
     return block(n, class, 16);
+}
+
+/* calloc: the C library's own, but for the tables of connection IDs, which are counted and refused here. */
+void *calloc(size_t n, size_t size)
+{
+    if (size == A_SLOT && atomic_load(&no_tables) != 0) {
+        atomic_fetch_add(&tables_refused, 1);
+        errno = ENOMEM;
+        return NULL;
+    }
+    if (size == A_SLOT) {
+        atomic_fetch_add(&tables, 1);
+        atomic_store(&slots, (int)n);
+    }
+    return __libc_calloc(n, size);
 }
 
 int posix_memalign(void **at, size_t alignment, size_t n)
@@ -3216,6 +3240,8 @@ struct quick {
 };
 static uint16_t quick_port;
 static httpasm_quic_config quick_client;        /* every client's configuration: quic_peer.h's, and none of them ends for having been quiet while this program runs */
+static httpasm_quic_config quick_three;         /* and that of one who takes three connection IDs of the server's, where the others take two */
+static const httpasm_quic_config *quick_as = &quick_client;     /* the next one's */
 
 /* quick_early: whether one of a client's datagrams has a 0-RTT packet in it. */
 static int quick_early(const uint8_t *datagram, size_t n)
@@ -3394,7 +3420,7 @@ static struct quick *quick_opened(const struct quick *before)
     struct quick *q = calloc(1, sizeof *q);
     struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(quick_port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) }, from;
     socklen_t size = sizeof from;
-    if (q == NULL || (q->c = aligned_alloc(64, (sizeof *q->c + 63) / 64 * 64)) == NULL || (q->memory = malloc(quick_client.memory)) == NULL
+    if (q == NULL || (q->c = aligned_alloc(64, (sizeof *q->c + 63) / 64 * 64)) == NULL || (q->memory = malloc(quick_as->memory)) == NULL
         || (q->fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)) < 0 || connect(q->fd, (struct sockaddr *)&to, sizeof to) != 0
         || getsockname(q->fd, (struct sockaddr *)&from, &size) != 0)
         unready("no client over HTTP/3");
@@ -3411,7 +3437,7 @@ static struct quick *quick_opened(const struct quick *before)
         again.session = q->session;
         again.session_length = (size_t)before->session_n;
     }
-    if (httpasm_quic_connect(q->c, &quick_client, q->memory, quick_client.memory, &q->path, before != NULL ? &again : NULL, qp_now()) != 0)
+    if (httpasm_quic_connect(q->c, quick_as, q->memory, quick_as->memory, &q->path, before != NULL ? &again : NULL, qp_now()) != 0)
         unready("a client's QUIC connection does not begin");
     if (before == NULL)
         quick_speaks(q);
@@ -3558,10 +3584,13 @@ static const httpasm_quic_config *quick_config(void)
     config.tls_server = &tls;
     quick_client = qp_client_h3;
     config.params.max_idle_timeout = quick_client.params.max_idle_timeout = ALARM * 1000;
+    quick_three = quick_client;
+    quick_three.params.active_connection_id_limit = 3;
+    quick_three.params.present |= 1ull << 0x0e;
     if (httpasm_tls_random(NULL, secrets, sizeof secrets) != 0 || httpasm_tls13_ticket_keys_add(&keys, secrets, secrets + 16) != 0
         || httpasm_tls13_replay_init(tls.replay, sizeof filter, 10000, httpasm_tls_time(NULL) - 60000) != 0     /* (a filter that has just begun lets nobody in) */
         || httpasm_tls13_server_config_init(&tls, chain, lengths, 1, certificate, sizeof certificate) != 0 || httpasm_quic_config_init(&config) != 0
-        || httpasm_quic_config_init(&quick_client) != 0)
+        || httpasm_quic_config_init(&quick_client) != 0 || httpasm_quic_config_init(&quick_three) != 0)
         unready("no QUIC configuration that knows its clients again");
     return &config;
 }
@@ -3836,6 +3865,145 @@ static void handshakes(int uring)
     tids[1] = worker;
 }
 
+/* resident: how much of this process is in the machine's memory, in octets: what was only asked for and never touched is not in it. */
+static long resident(void)
+{
+    long size, pages;
+    FILE *file = fopen("/proc/self/statm", "r");
+    if (file == NULL || fscanf(file, "%ld %ld", &size, &pages) != 2)
+        unready("no word of how much memory this process has");
+    fclose(file);
+    return pages * sysconf(_SC_PAGESIZE);
+}
+
+/* visited: each of these clients (from one to before another) asks for something of its own and gets it, one after the other, in an order that has nothing to do with the one in which they came. */
+static void visited(struct quick **clients, int from, int to, size_t n)
+{
+    int many = to - from, step = 7;
+    while (many % step == 0)                    /* (a step that meets everybody once: 7, 11 and 13 together are more than there are) */
+        step = step == 7 ? 11 : 13;
+    for (int k = 0; k < many; k++) {
+        struct quick *q = clients[from + (int)((long)k * step % many)];
+        quick_asks(q, 'e', n + (size_t)k);
+        quick_driven(q, 0);
+        free(q->requests[--q->asks]);           /* (the server has acknowledged it: it answered) */
+    }
+}
+
+/* left: these clients say goodbye, and the server is done with them: it still answers for a moment what may be on its way to it from them, and has their IDs until then. */
+static void left(struct quick **clients, int from, int to)
+{
+    int others = alive_of[QUIC] - (to - from);
+    for (int i = from; i < to; i++)
+        quick_closed(clients[i], 1);
+    for (long until = now() + PATIENCE * 1000; alive_of[QUIC] != others; pause_ms(1))
+        if (now() > until)
+            broken("%d connections are alive, and not %d, though their clients have gone", alive_of[QUIC], others);
+}
+
+/* routes: what a worker needs to find whose a datagram is grows with its connections and goes with them. */
+static void routes(int uring)
+{
+    enum { MANY = 150, FEW = 30, LAST = 5, ALLOWED = 65536, AT_REST = 4 << 20 };   /* (a third of a MiB in a program of its own; here the C library has memory at hand from the cases before, and clears what it gives of that) */
+    struct quick *many[MANY], *more[MANY], *q;
+    int error = 0, worker = tids[1], small = small_alive;
+    running = "a server over HTTP/3 to which nobody has come";
+    const httpasm_quic_config *config = quick_config();
+    long before = resident(), most = 0;
+    httpasm_server_options options = { .handler = handler, .context = answers[1], .workers = 1, .address4 = htonl(INADDR_LOOPBACK), .max_body = MAX_BODY, .flags = uring ? HTTPASM_SERVER_URING : 0,
+        .quic = config, .quic_connections = ALLOWED };
+    httpasm_server *server = httpasm_server_create(&options, &error);
+    if (server == NULL || httpasm_server_start(server) != 0)
+        unready("no server over HTTP/3");
+    quick_port = httpasm_server_port(server);
+    for (int i = 0; i < 20; i++, pause_ms(5))   /* (its worker begins beside this) */
+        if (resident() - before > most)
+            most = resident() - before;
+    if (most > AT_REST)
+        broken("it has %ld KiB of memory for the %d connections that may come, and not %d at the most", most / 1024, ALLOWED, AT_REST / 1024);
+    if (slots != FEWEST)
+        broken("it begins with room for %d connection IDs, and not %d", slots, FEWEST);
+
+    /* A crowd. A table of each size up to the last was made once: nobody who comes makes the worker go back and forth. */
+    running = "a crowd over HTTP/3";
+    int made_before = tables, sizes = 0;
+    for (int i = 0; i < MANY; i++) {
+        many[i] = quick_opened(NULL);
+        quick_driven(many[i], 0);
+    }
+    int full = slots;
+    for (int s = FEWEST; s < full; s *= 2)
+        sizes++;
+    if (full < 4 * MANY || full > 32 * MANY)    /* (two to eight IDs each, in a table of which a quarter to half is taken) */
+        broken("a table of %d slots for %d connections", full, MANY);
+    if (tables - made_before != sizes)
+        broken("%d tables were made on the way from %d slots to %d", tables - made_before, FEWEST, full);
+    visited(many, 0, MANY, 100);
+
+    /* Most of them go while there is no memory for a smaller one: the large one serves the rest. Then there is, and more go: it shrinks with them. */
+    running = "a crowd over HTTP/3 that goes";
+    no_tables = 1;
+    left(many, FEW, MANY);
+    if (tables_refused == 0 || slots != full)
+        broken("%d tables were refused while %d of %d connections went, and the one that is there has %d slots, where it had %d", tables_refused, MANY - FEW, MANY, slots, full);
+    visited(many, 0, FEW, 200);
+    no_tables = 0;
+    left(many, LAST, FEW);
+    int behind = slots;
+    if (behind > full / 8 || behind < FEWEST)
+        broken("the %d connections that are left of %d have a table of %d slots, which had %d", LAST, MANY, behind, full);
+    visited(many, 0, LAST, 300);
+
+    /* Others come, and there is no memory for a larger table: they are served as long as three quarters of the one that is there have room for the two IDs by which a client is found as it comes, and then told to go, at
+     * once. (It keeps one of these and gets another: so each has two. With one among them who has three there is room for a single ID at the end, and nobody gets in by that.) Who is in stays so. */
+    running = "a crowd over HTTP/3 that there is no memory for";
+    int in = 0, asked_before = tables_refused, due = 1;
+    for (int ids = 2 * LAST + 3; ids + 2 <= 3 * behind / 4; ids += 2)
+        due++;
+    no_tables = 1;
+    quick_as = &quick_three;
+    for (; in < MANY; in++) {
+        more[in] = quick_opened(NULL);
+        quick_as = &quick_client;
+        if (!quick_driven(more[in], 1))
+            break;
+    }
+    if (in != due || more[in]->error != 2)
+        broken("%d came in, and not %d, and the next one was told %llu and not CONNECTION_REFUSED", in, due, in == MANY ? 0ull : (unsigned long long)more[in]->error);
+    quick_closed(more[in], 0);
+    at_rest(tids[1]);
+    if (alive_of[QUIC] != LAST + in)            /* (a hello takes two datagrams: one of which only the first had found room would have left a connection that nobody goes on with) */
+        broken("%d connections are alive for %d clients, behind one that was told to go", alive_of[QUIC], LAST + in);
+    if (tables_refused == asked_before || slots != behind)
+        broken("no larger table was asked for, or there is one, of %d slots", slots);
+    visited(more, 0, in, 400);
+    visited(many, 0, LAST, 500);
+
+    /* And once there is memory the next one is served, and has all of its IDs. */
+    no_tables = 0;
+    for (int i = 0; i < 3; i++) {
+        q = quick_opened(NULL);
+        quick_driven(q, 0);
+        more[in++] = q;
+    }
+    if (slots != 2 * behind)
+        broken("the table has %d slots, and not twice the %d that were too few", slots, behind);
+    visited(more, 0, in, 600);
+    visited(many, 0, LAST, 700);
+
+    running = "a server over HTTP/3 that ends with a crowd";
+    httpasm_server_destroy(server);
+    if (alive() != 0 || alive_of[QUIC] != 0 || small_alive != small)
+        broken("%d buffers, %d connections and %d smaller blocks are alive behind their server", alive(), alive_of[QUIC], small_alive - small);
+    for (int i = 0; i < in; i++)
+        quick_closed(more[i], 0);
+    for (int i = 0; i < LAST; i++)
+        quick_closed(many[i], 0);
+    tids[1] = worker;
+    printf("buffers: %s, over HTTP/3: a worker for %d connections has %ld KiB before the first has come, a table of %d slots for %d of them, of %d behind them, and where that could not grow it served %d\n", backend,
+        ALLOWED, most / 1024, full, MANY, behind, LAST + in - 3);
+}
+
 /* stopped: the end of the servers, while some of their connections hold something: nothing is left of them. */
 static void stopped(void)
 {
@@ -3920,6 +4088,7 @@ static void on(int uring, int over_quic, int rounds)
     if (over_quic) {
         handshakes(uring);
         printf("buffers: %s, over HTTP/3: a handshake has a buffer until it is over, and leaves nothing in it: %d buffers made for %d connections\n", backend, made(), made_of[QUIC]);
+        routes(uring);
         fflush(stdout);
         return;
     }

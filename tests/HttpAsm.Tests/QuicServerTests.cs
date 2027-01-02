@@ -2459,11 +2459,10 @@ public sealed class QuicServerTests
     }
 
     /// <summary>
-    /// Connections one after another on a worker whose cap is 1 - its ID table 16 slots, each connection's five IDs (its
-    /// handshake ID, the three it issues to a client that holds four, the client's original one) in and out as it starts,
-    /// completes and ends - are all served: each removal shifts the cluster after it back (qd_remove: no tombstones), and in
-    /// a table that small IDs share clusters, so an ID displaced from an earlier slot moves into a hole (20 connections:
-    /// the odds that none does are about one in a million).
+    /// Connections one after another on a worker whose cap is 1 are all served: each connection's five IDs (its
+    /// handshake ID, the three it issues to a client that holds four, the client's original one) go in and out of the worker's table as it starts,
+    /// completes and ends, and its place is free behind it. (What a removal does to the IDs beside it, and the table's sizes: <see cref="QuicRoutesTests"/>, and tests/fuzz/quic_table.c against a model. Until 2027-01-01
+    /// this worker's table had 16 slots, in which IDs met each other, and the test stood for both.)
     /// </summary>
     /// <remarks>
     /// The connection before holds the cap's one slot until its draining ends (three PTOs, RFC 9000 10.2), and since M4
@@ -2475,14 +2474,14 @@ public sealed class QuicServerTests
     /// in the Coverage build against 80 to 132 after it), so this test alone failed at connection 1 in two Release runs of
     /// three, and CI 49999309547's Coverage build refused connection 8. So a refused client is followed by another every
     /// 100 ms, as <see cref="RefusesFirstDatagramsPastTheConnectionCap"/>'s are, for up to 10 s: a refusal is answered
-    /// statelessly and touches no ID of the table under test, and any other end - or a slot never freed - still fails the
+    /// statelessly and touches no ID of the table, and any other end - or a place never freed - still fails the
     /// connection.
     /// </remarks>
     /// <exception cref="Xunit.Sdk.XunitException">A connection ended other than by the cap's refusal, stayed refused for
     /// 100 tries, or was answered with another target.</exception>
     /// <exception cref="TimeoutException">A handshake neither completed nor ended within 10 s.</exception>
     [Fact]
-    public unsafe void ServesConnectionsOneAfterAnotherInASmallIdTable()
+    public unsafe void ServesConnectionsOneAfterAnotherUnderACapOfOne()
     {
         Platform.RequireLinuxX64();
         using var quic = new QuicServerConfig();

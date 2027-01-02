@@ -135,6 +135,9 @@ for name in "${names[@]}"; do
       # the HTTPS twins (M2 step 5) replay their cleartext twin's seeds (one.sh's rule)
       twin="${name%_tls}"
       ;;
+    quic_table)
+      includes=(-Wl,--wrap=calloc)      # (its calloc, which finds no memory where an input says so, as one.sh links it)
+      ;;
   esac
   program="$out/replay-$name"
   cc -O1 -g -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -Wl,-z,noexecstack -I src/HttpAsm/include "${includes[@]}" \

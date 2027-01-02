@@ -160,7 +160,11 @@ case "$name" in
     # its connections that one caller keeps (pinned.o) against a hostile origin; pools, what its workers keep of many upstreams (pools.o);
     # h1_reads, what the readers of its streamed answers get over HTTP/1.1 (upstream.o over chunked.o and the core's TLS).
     mapfile -t refs < <(find src/HttpAsm/obj/Fuzz -name '*.o' -not -path '*/stubs/*' -not -name 'cpu_abi.o' | sort)
-    case "$name" in server_tls) twin=server ;; client_tls) twin=client ;; esac
+    case "$name" in
+      server_tls) twin=server ;;
+      client_tls) twin=client ;;
+      quic_table) includes=(-Wl,--wrap=calloc) ;;       # (its calloc, which finds no memory where an input says so)
+    esac
     ;;
 esac
 

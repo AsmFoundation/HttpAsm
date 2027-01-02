@@ -889,7 +889,7 @@ internal sealed class RawUdp : IDisposable
     /// <param name="datagram">Its octets.</param>
     public void Send(byte[] datagram) => socket.SendTo(datagram, server);
 
-    /// <summary>The datagrams that come within a time (each read as it arrives; the wait ends that long after the last).</summary>
+    /// <summary>The server's datagrams that come within a time (each read as it arrives; the wait ends that long after the last). Others' are passed over: this socket's port was perhaps another's a moment ago, to whom somebody still writes.</summary>
     /// <param name="quietMs">How long to wait for each next datagram.</param>
     /// <returns>The datagrams.</returns>
     public List<byte[]> Receive(int quietMs = 300)
@@ -900,7 +900,10 @@ internal sealed class RawUdp : IDisposable
         while (socket.Poll(quietMs * 1000, SelectMode.SelectRead))
         {
             int n = socket.ReceiveFrom(buffer, ref from);
-            all.Add(buffer[..n]);
+            if (from.Equals(server))
+            {
+                all.Add(buffer[..n]);
+            }
         }
 
         return all;

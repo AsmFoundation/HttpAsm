@@ -10806,6 +10806,23 @@ their code has in quotes, and holds the switches among them against the list: on
 
 *Different, and written in the guide:* "localhost" has one limit for both of its addresses; a client too many is refused over QUIC in its handshake, where Kestrel finishes that and closes; the log's one line a second.
 
+**What a server holds for those who may come** (2027-01-01; found as the phase's end was measured beside Kestrel):
+
+*The finding.* Every measurement of memory had been of connections: what one more costs. Nobody had looked at a server to which none has come. An ASP.NET Core app with one HTTPS endpoint had 722 MiB then on the lab's 16 processors, where Kestrel has 91; with two, four and eight endpoints it had 1,363, 2,646 and 5,211, and with sixteen it was not up after ten seconds.
+Nearly all of it was the workers' tables of QUIC connection IDs (`quic_driver.asm`). Each had been made for twice the IDs that the connection cap could ever bring, which costs nothing by itself, for the kernel gives a page only as it is touched; but each start cleared it, and touched all of them. With the library's default of 1,024 connections that is 640 KiB a worker. The ASP.NET Core server
+allows 65,536, so that nobody meets a limit that Kestrel does not have, and that is 40 MiB.
+
+*The cure.* The table begins with 64 slots, doubles whenever more than half would be taken, and halves once less than a sixteenth is (`qd_table_room`, `qd_remove`). A quarter is taken behind the one and an eighth behind the other, so nobody who comes and goes moves it back and forth. A new size is a new table: the old slots are gone through in their order, each ID's home in the new one follows from the hash that
+its slot has, and both are walked from end to end. A lookup is what it was. Room for a client's two IDs is made before it has anything else: where there is no memory for a larger table and three quarters are taken, it is refused as where there is none for the connection. With the same endpoints the app has 91, 92, 96, 100 and 111 MiB now, Kestrel 91 to 94.
+
+*Its price.* The worker serves nobody while the table changes: on a Xeon E5-2690 v2, in a virtual machine, 0.25 ms at some 500 connections, 4 ms at 8,000 and 14 ms at 33,000, with two IDs for each, as most clients have; for clients that take four it is 29 ms at 33,000.
+
+*Turned down.*
+- The large table, left uncleared, for at a start it is empty anyway: the least code, and no moment in which anybody waits. But a hash puts IDs anywhere, so each of the first connections would touch four pages of its own, 16 KiB, a worker would have all of its 40 MiB from some thousands of them on, and keep them.
+- Two tables at a time, with some slots moved at each insert, as Redis does it: nobody would ever wait. But each miss would look twice, a removal would have to know in which of the two it is, and its holes in the old one would have to be marked. It is worth that once somebody has tens of thousands of connections at a worker and counts single milliseconds.
+
+*How it is held:* `tests/fuzz/quic_table.c` has the table's sizes in its model, and operations that find no memory; the case "routes" of `tests/native/buffers.c` looks at the process's resident memory, brings a crowd in and out, and counts who gets in where the table cannot grow; `QuicRoutesTests` has clients who stay, move and leave through all the sizes, and looks that no table stays behind.
+
 **M5's client: the `HttpClient` handler** (designed 2026-12-12 with the owner, one round of four
 questions shown as pages, after the owner's "All of M5 here, client first"; built before the
 server's next phases). A `System.Net.Http.HttpMessageHandler` whose connections, TLS, QUIC and

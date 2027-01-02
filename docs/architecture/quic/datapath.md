@@ -66,7 +66,12 @@ decides there, and whatever comes to the wrong worker is such a stray.
 Each worker keeps an ID table of every ID of every connection it holds: the handshake's, each one issued, and
 the client's original Destination ID until the handshake completes. The table is keyed by SipHash-1-3 under a
 key drawn at each start - a client chooses its original ID, and an unkeyed hash would let it pile them on one
-slot - with linear probing and no tombstones, sized to twice the IDs the connection cap can hold.
+slot - with linear probing and no tombstones. It is as large as what is in it asks for: 64 slots before the first
+client, twice as many whenever more than half would be taken, half as many once less than a sixteenth is. So
+`quic_connections` is a limit, and no memory is set aside for those who are not there. Where there is none for a
+larger table, the one that is there fills to three quarters, and who comes then is refused, as past the cap. (In
+0.1.0-prerelease1 it is made at the start, for twice the IDs that the connection cap can hold:
+[Memory and threads](../memory-and-threads.md#a-servers-buffers).)
 
 A datagram for no connection:
 

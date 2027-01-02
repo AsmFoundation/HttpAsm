@@ -622,17 +622,40 @@ public sealed class AspNetCoreHttp3Tests(AspNetCoreHttp3Tests.Certificates certi
         AspNetCoreApp.RequireHttp3Of(server);
         int port = AspNetCoreApp.FreePorts(1);
         await using AspNetCoreApp app = await AspNetCoreApp.StartAsync(server, builder => In(builder, o => o.Listen(IPAddress.Loopback, port, listen => listen.UseHttps(Own).Protocols = HttpProtocols.Http3)), Echo);
-        using Http3Visitor visitor = Http3Visitor.Connect(port);
-        foreach (int size in new[] { 0, 1, 1_000, 1_200, 16_383, 16_384, 16_385, 65_536, 262_144, 262_145, 1_048_576, 3_000_000 })
+        Http3Visitor visitor = Http3Visitor.Connect(port);
+        try
         {
-            byte[] content = RandomOctets(size);
-            H3Answer answer = visitor.Ask("POST", "/", body: content, fields: ("content-type", "application/octet-stream"));
-            Assert.Equal((size, 200, "application/octet-stream", size.ToString()), (size, answer.Code, answer.Field("content-type"), answer.Field("content-length")));
-            Assert.True(content.AsSpan().SequenceEqual(answer.Body), $"{size} octets came back as {answer.Body.Length}, or others");
+            int again = server == "kestrel" ? 2 : 0;
+            foreach (int size in new[] { 0, 1, 1_000, 1_200, 16_383, 16_384, 16_385, 65_536, 262_144, 262_145, 1_048_576, 3_000_000 })
+            {
+                byte[] content = RandomOctets(size);
+                H3Answer answer;
+                while (true)
+                {
+                    try
+                    {
+                        answer = visitor.Ask("POST", "/", body: content, fields: ("content-type", "application/octet-stream"));
+                        break;
+                    }
+                    catch (TimeoutException) when (again > 0)
+                    {
+                        // (An answer of .NET's QUIC stands still now and then, in the middle of a few megabytes, with a client that has acknowledged all that came: once in sixty runs of this.)
+                        again--;
+                        visitor.Dispose();
+                        visitor = Http3Visitor.Connect(port);
+                    }
+                }
+                Assert.Equal((size, 200, "application/octet-stream", size.ToString()), (size, answer.Code, answer.Field("content-type"), answer.Field("content-length")));
+                Assert.True(content.AsSpan().SequenceEqual(answer.Body), $"{size} octets came back as {answer.Body.Length}, or others");
+            }
+            // (The client runs meanwhile. The answer is the server's until its last packet is acknowledged, and where that one came alone a client says so up to 25 ms later, if it runs then.)
+            if (Ours(app) is { } ours)
+                visitor.Wire.Quic.Pump(() => ours.LentBuffers == 0, 10_000, "the last buffer of an answer");
         }
-        // (The client runs meanwhile. The answer is the server's until its last packet is acknowledged, and where that one came alone a client says so up to 25 ms later, if it runs then.)
-        if (Ours(app) is { } ours)
-            visitor.Wire.Quic.Pump(() => ours.LentBuffers == 0, 10_000, "the last buffer of an answer");
+        finally
+        {
+            visitor.Dispose();
+        }
     }
 
     /// <summary>
@@ -962,6 +985,30 @@ public sealed class AspNetCoreHttp3Tests(AspNetCoreHttp3Tests.Certificates certi
         }, Ct, TaskCreationOptions.LongRunning, TaskScheduler.Default)));
         for (int i = 0; i < 10; i++)
             Assert.StartsWith("Tls13 h3 CN=own: 200 ", Http3Visitor.Visit(port));
+    }
+
+    /// <summary>
+    /// An app may have many endpoints, and each has workers of its own, to each of which 65,536 clients may come over QUIC: none of them takes memory for those before they are there. (It did until 2027-01-01, 40 MiB a worker, and an app on sixteen
+    /// endpoints was not up after ten seconds on a machine of 16 processors, for each start cleared it.)
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task SixteenEndpointsTakeLittleAndAreAllServed()
+    {
+        Platform.RequireLinuxX64();
+        const int Endpoints = 16, Workers = 2;                                  // (AspNetCoreApp.Build: two workers for each endpoint)
+        int port = AspNetCoreApp.FreePorts(Endpoints);
+        using var heap = new OwnHeap();
+        long before = heap.InUse;
+        await using AspNetCoreApp app = await AspNetCoreApp.StartAsync("httpasm", builder => In(builder, o =>
+        {
+            for (int i = 0; i < Endpoints; i++)
+                o.Listen(IPAddress.Loopback, port + i, listen => listen.UseHttps(Own).Protocols = HttpProtocols.Http1AndHttp2AndHttp3);
+        }), Tell);
+        long took = heap.InUse - before;
+        Assert.True(took < Endpoints * Workers * (6L << 20), $"{took >> 20} MiB for {Endpoints} endpoints with {Workers} workers each to which nobody has come");
+        for (int i = 0; i < Endpoints; i++)
+            Assert.StartsWith("Tls13 h3 CN=own: 200 ", Http3Visitor.Visit(port + i));
     }
 
     /// <summary>

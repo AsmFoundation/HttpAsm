@@ -1448,6 +1448,7 @@ endstruc
 
 ; Tunables.
 QD_CONNECTIONS      equ 1024    ; QUIC connections a worker holds at once when the options say 0
+QD_TABLE_FIRST      equ 64      ; slots that a worker's ID table has at the least, a power of two: 2,560 octets, for the two to five IDs of some ten connections (qd_table_room)
 QD_BATCH            equ 32      ; messages one recvmmsg takes
 QD_BUFFER           equ 65536   ; one message's room: a GRO batch is 64 KiB at most
 QD_SENDS            equ 16      ; messages one sendmmsg sends: a burst of one connection each
@@ -1507,7 +1508,7 @@ endstruc
 ; large enough that the C library maps them (pages committed only as they are touched).
 struc quicw
     .config:            resb httpasm_quic_config_size   ; this worker's copy for this start
-    .table:             resq 1  ; the ID table: qslot[table_mask + 1]
+    .table:             resq 1  ; the ID table: qslot[table_mask + 1], as large as what is in it asks for (qd_table_room, qd_remove)
     .table_mask:        resq 1
     .table_key:         resq 2  ; SipHash-1-3's key, drawn at each start (client IDs are attacker-chosen)
     .heap:              resb qheap_size     ; the timer heap (timers.asm)
@@ -1531,7 +1532,7 @@ struc quicw
     .tokens:            resd 1  ; the stateless replies' bucket
     .tx_count:          resd 1  ; messages queued in the send area
     .flags:             resd 1  ; QW_*
-    .table_count:       resd 1  ; IDs in the table (kept under three quarters of its slots)
+    .table_count:       resd 1  ; IDs in the table (half of its slots at the most, three quarters where there was no memory for a larger one)
     .index:             resd 1  ; this worker's index (the one its IDs name under steering)
     .xsk_pending:       resd 1  ; (M4 step 11b) frames queued on the AF_XDP socket's send ring since the last flush:
                                 ; the send pass flushes when this or tx_count is not 0 (an AF_XDP send adds no message)
