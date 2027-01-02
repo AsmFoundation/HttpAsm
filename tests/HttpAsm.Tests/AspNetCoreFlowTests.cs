@@ -123,6 +123,37 @@ public sealed class AspNetCoreFlowTests
         Assert.Equal(string.Join('\n', expected), string.Join('\n', told));
     }
 
+    /// <summary>
+    /// What is in the flow of whoever starts the server is in none of its requests: a tenant's name that was set for the start, and its activity, which would be the parent of every request's. Each request begins in a flow of its own, whatever the one before it left.
+    /// (Until 2027-01-02 the threads that run a worker's requests took the starter's flow with them.)
+    /// </summary>
+    /// <param name="server">The server.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Servers))]
+    public async Task TheStartersFlowIsNoRequests(string server)
+    {
+        var found = new ConcurrentQueue<string>();
+        using Activity start = new Activity("the start").Start();
+        s_tenant.Value = "the starter's";
+        await using WebApplication app = Made(server, builder => builder.Logging.AddProvider(new Finished(new ConcurrentQueue<string>())));
+        app.Run(context =>
+        {
+            found.Enqueue($"{s_tenant.Value ?? "no tenant"}, {(Activity.Current is { } own ? own.Parent?.OperationName ?? own.ParentId ?? "no parent" : "no activity")}");
+            s_tenant.Value = "the last request's";      // (no async method: it stays in the thread's flow, as far as the server lets it)
+            context.Response.ContentLength = 0;
+            return Task.CompletedTask;
+        });
+        await app.StartAsync(Ct);
+        using (var connection = new RawConnection(PortOf(app)))
+            for (int i = 0; i < 4; i++)
+            {
+                connection.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+                Assert.Equal(200, connection.ReadResponse().Status);
+            }
+        Assert.Equal(Enumerable.Repeat("no tenant, no parent", 4), found);
+    }
+
     /// <summary>An application that lets nothing flow (ExecutionContext.SuppressFlow) is served like any other, again and again on one connection: there is no flow to go on in behind its task, nor behind its
     /// callback's.</summary>
     /// <param name="server">The server.</param>

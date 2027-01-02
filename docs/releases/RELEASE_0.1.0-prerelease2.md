@@ -74,6 +74,8 @@ All four are in 0.1.0-prerelease1.
 - **HTTP/3 on x86-64 processors without POPCNT** - a Core 2, or a virtual machine with KVM's model `kvm64`, ended with "Illegal instruction" at the first request, as a server and as a client. CI runs the whole library on an emulated Pentium 4 now.
 - **Answers that stood still** - an HTTP/2 client that asked for much in one piece and read slowly could be left without the rest of its answers.
 - **Clients cut without cause** - one that had just read all there was as its time ended; one whose handshake had used that time up; and those who had sent in time while the server was held up.
+- **The last requests before a stop** - one that came in the very moment in which a server with rings stops, and the ASP.NET Core server has rings by default, could stay without an answer. A test stops the thread that takes them at each of its instructions now.
+- **One trace for everything** - an application that was started inside an `Activity` had that as the parent of every request's, and the starter's `AsyncLocal` values in them.
 - **Two floods over HTTP/2** - updates of a window cost a server 11 times as much as the same octets of PING, and changes of its size 16 times. An update costs 1.4 times a PING now, and a client that sends some ten thousand changes is sent away.
 - **Memory for nobody** - a server of 16 workers took 10.9 MiB for HTTP/3 before its first client, and 641 MiB when it was to allow 65,536 connections for each. It takes 1 MiB, and grows with its clients.
 - Every one of them, and what else changed, is in [the changelog](https://github.com/AsmFoundation/HttpAsm/blob/main/CHANGELOG.md).

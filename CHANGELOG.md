@@ -15,6 +15,16 @@ is recorded in docs/DESIGN.md, its decision log first.
 The ASP.NET Core server speaks HTTPS and HTTP/3, listens where Kestrel would and goes by its limits, and what it cannot do yet it refuses as it starts. Four faults that are about security are mended, all of them in 0.1.0-prerelease1: update if you have it. [The release's notes](docs/releases/RELEASE_0.1.0-prerelease2.md) have all of this in short,
 with a table of what an application has to change.
 
+### Fixed: a ring's last requests are not missed as its server stops (2027-01-02)
+
+`httpasm_ring_take` answers `-ECANCELED` once the server has stopped and the ring is empty. It looked whether there is anything in the ring first, and whether that is closed then, and what its worker published in between it missed: a taker that the kernel stopped just there ended, and left requests behind that nobody
+ever answered, and the memory of their connections with them. It concerns every program that takes from rings, and so the ASP.NET Core server in its default model. No run of ours had met it, for the moment is one instruction long. `tests/native/takers` has a taker stand before each of its instructions while the server stops.
+
+### Fixed: an ASP.NET Core application's requests no longer begin in the flow of whoever started it (2027-01-02)
+
+In the default execution model each request began in the `ExecutionContext` of the code that had started the application: what an `AsyncLocal<T>` held there every request saw, and where the start ran inside an `Activity`, that was the parent of every request's, so that all of them came out as one trace. A request begins with
+nothing of it now, as on Kestrel.
+
 ### Fixed: a server over HTTP/3 holds no memory for clients who are not there (2027-01-01)
 
 `quic_connections` says how many connections over QUIC each worker may have, and until now every worker had the table of their IDs for all of those from its start on: 640 octets for each. That table grows with the connections now, and shrinks behind them ([Memory and threads](docs/architecture/memory-and-threads.md#a-servers-buffers)).

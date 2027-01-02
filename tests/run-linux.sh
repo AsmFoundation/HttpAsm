@@ -310,10 +310,11 @@ run_native() {
   # tests/native/untold (M5's client, C5): windows that end over a kernel that does not say what moved, on both backends at once.
   # tests/native/standstill: a server that is stopped for longer than its clients' times, and whose clients paid meanwhile, on both backends at once.
   # tests/native/whose: whose address a descriptor's number tells once it has changed hands, on both backends.
-  echo "run-linux.sh: tests/native/fallback, signals, floods, dates and forks (epoll, io_uring), random, stack, keylog, resolve, deadline, cancel, registers, residue, leftovers, cookies, claims, edges, cuts, buffers, relay, untold, standstill, whose, cpu and tiers, natively" >&2
+  # tests/native/takers: a ring's taker, made to stand before every instruction of its take while requests are published and the server stops.
+  echo "run-linux.sh: tests/native/fallback, signals, floods, dates and forks (epoll, io_uring), random, stack, keylog, resolve, deadline, cancel, registers, residue, leftovers, cookies, claims, edges, cuts, buffers, relay, untold, standstill, whose, takers, cpu and tiers, natively" >&2
   on_linux "$linux_env set -e; b=$bin; bash '$repo/tests/native/build.sh' $config \$b >/dev/null; \$b/fallback; \$b/signals; \
     $floods_env \$b/floods; $floods_env HTTPASM_TEST_IO=uring \$b/floods; \$b/dates; HTTPASM_TEST_IO=uring \$b/dates; \
-    \$b/forks; HTTPASM_TEST_IO=uring \$b/forks; \$b/random; \$b/stack; \$b/keylog on; \$b/keylog-off off; \$b/resolve; \$b/deadline; \$b/cancel; \$b/registers; \$b/residue; \$b/leftovers; \$b/leftovers uring; \$b/cookies; \$b/claims; \$b/claims uring; \$b/edges; \$b/cuts; \$b/buffers; \$b/relay; \$b/untold; \$b/standstill; \$b/whose; \$b/cpu; \$b/tiers" || code=$?
+    \$b/forks; HTTPASM_TEST_IO=uring \$b/forks; \$b/random; \$b/stack; \$b/keylog on; \$b/keylog-off off; \$b/resolve; \$b/deadline; \$b/cancel; \$b/registers; \$b/residue; \$b/leftovers; \$b/leftovers uring; \$b/cookies; \$b/claims; \$b/claims uring; \$b/edges; \$b/cuts; \$b/buffers; \$b/relay; \$b/untold; \$b/standstill; \$b/whose; \$b/takers; \$b/cpu; \$b/tiers" || code=$?
   # The CPU detection on CPUs this machine is not: tests/native/cpu under SDE's models, each
   # with the x86-64 level it must reach exactly, from SSE3-only (p4p) to AVX-512 with SHA512
   # (future), the AVX-512-less hybrids (adl, arl) included; then under the synthetic CPUs of

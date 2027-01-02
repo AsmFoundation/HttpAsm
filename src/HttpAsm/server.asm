@@ -1940,6 +1940,8 @@ deliver_refuse:
 ;   once or the wake that follows finds it. The stop changes the word after .closed alike.
 ;   The deadline is CLOCK_MONOTONIC_COARSE's (a few milliseconds coarse); a wake for nothing
 ;   (a signal, a stale publish's) waits again for what is left of it.
+;   (2027-01-02) .closed is read before .tail, each time. Its worker publishes for the last time before the ring is closed, so who finds it closed and then empty has had everything. The other way
+;   round a request could come between the two looks, and a taker that the kernel stopped just there said "stopped, and the ring is empty" of a ring that had it: nobody ever answered that one (tests/native/takers).
 ; -----------------------------------------------------------------------------
 RT_TIMESPEC equ 0       ; struct timespec: what is left of the wait (16)
 RT_DEADLINE equ 16      ; the deadline, monotonic milliseconds
@@ -1981,21 +1983,23 @@ httpasm_ring_take:
     mov     [rsp + RT_DEADLINE], rax
 .look:
     mov     r14, [rbx + ring.head]          ; this thread alone writes it
+    mov     ecx, [rbx + ring.closed]        ; (first: see above)
     mov     rax, [rbx + ring.tail]
     sub     rax, r14                        ; the exchanges waiting
     jnz     .take
-    cmp     dword [rbx + ring.closed], 0
-    jne     .cancelled                      ; stopped, and everything taken
+    test    ecx, ecx
+    jnz     .cancelled                      ; stopped, and everything taken
     test    ebp, ebp
     jz      .none                           ; no wait asked
     mov     eax, 1
     xchg    eax, [rbx + ring.sleeping]      ; the announcement (see above)
     mov     r15d, [rbx + ring.signal]       ; the word, read before the last look
+    mov     ecx, [rbx + ring.closed]
     mov     rax, [rbx + ring.tail]
     sub     rax, r14
     jnz     .awake_take
-    cmp     dword [rbx + ring.closed], 0
-    jne     .awake_cancelled
+    test    ecx, ecx
+    jnz     .awake_cancelled
     xor     r10d, r10d                      ; no timeout (NULL)
     test    ebp, ebp
     js      .wait

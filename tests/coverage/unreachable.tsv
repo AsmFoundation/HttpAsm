@@ -600,10 +600,6 @@ src/HttpAsm/exchange.asm	taken	httpasm_exchange_refuse	jnz .push	race: a refusal
 src/HttpAsm/tls.asm	taken	httpasm_tls_answer	jnz .push	race: what a program says of a client's certificate pushed onto the worker's queue meeting another thread's push (its compare-exchange retried), as httpasm_exchange_respond's jnz .push; no test can force the interleaving: TlsJudgeTests.ManyAreJudgedAtOnce, which answers from many threads, met it in CI's runs until 53067512429, which did not
 src/HttpAsm/exchange.asm	taken	httpasm_exchange_refuse	jz .no_memory	rare: malloc failing for an HTTP/2 refusal's completion (tests/native/faults.c's sweeps make no refusal)
 src/HttpAsm/exchange.asm	block	httpasm_exchange_refuse	.no_memory	rare: reached only through jz .no_memory (above)
-src/HttpAsm/server.asm	taken	httpasm_ring_take	jnz .awake_take	race: a publish between the taker's announcement of its sleep and its last look at the ring, a few instructions apart; the tests' takers announce long before their requests come
-src/HttpAsm/server.asm	block	httpasm_ring_take	.awake_take	race: reached only through jnz .awake_take (above)
-src/HttpAsm/server.asm	taken	httpasm_ring_take	jne .awake_cancelled	race: the stop closing the ring between the taker's announcement and its last look
-src/HttpAsm/server.asm	block	httpasm_ring_take	.awake_cancelled	race: reached only through jne .awake_cancelled (above)
 # ---- M4 step 4a: QUIC's codecs (the varint writer's guard)
 # ---- M4 step 4a-2: the QUIC connection (quic/quic_conn, quic_recv, quic_send, quic_ack, quic_crypto)
 src/HttpAsm.Core/quic/quic_ack.asm	fall	ha_quic_received	jb .next	unreachable: a number inside a range: ha_quic_packet calls ha_quic_received only for a number ha_quic_seen answered new (one inside a range is seen and the packet dropped before its frames)

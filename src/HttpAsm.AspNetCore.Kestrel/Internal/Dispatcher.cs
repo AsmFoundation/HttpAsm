@@ -294,7 +294,7 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
                 IsBackground = true,                        // never holds the process open
                 Name = $"HttpAsm ring {worker}",
             };
-            takers[w].Start();
+            takers[w].UnsafeStart();                        // (without the flow of whoever starts the server: each request would begin in that, its activity the parent of every request's)
         }
         _takers = takers;
     }
