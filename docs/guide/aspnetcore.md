@@ -4,12 +4,8 @@
 connections - parsing, framing, refusals - and the app runs unchanged.
 
 > [!NOTE]
-> **Its first phase.** The server serves HTTP/1.1 and HTTP/2, with request bodies read whole: in the clear and on one IPv4 endpoint in 0.1.0-prerelease1, and in the next version (not released yet) wherever Kestrel would listen, over HTTPS and in HTTP/3 too.
+> **How far it is.** The server serves HTTP/1.1, HTTP/2 and HTTP/3, over HTTPS and in the clear, wherever Kestrel would listen. A request's body is read whole before the application runs, and an answer leaves whole behind it.
 > Streaming bodies come next; then WebSockets; then Unix sockets. Linux x64 only: elsewhere it throws `PlatformNotSupportedException`.
-
-> [!WARNING]
-> **0.1.0-prerelease1 reads none of Kestrel's settings, and does not say so.** What an application sets in `ConfigureKestrel`, and the `Kestrel` section of its configuration, has no effect there. An application whose HTTPS endpoint stands in `appsettings.json` is
-> served in the clear, at `http://localhost:5000`. With that version say in `UseHttpAsm` where to listen, and end HTTPS in front of the application. The next version reads those settings, serves HTTPS, and does not start where it cannot do what one of them asks for.
 
 ## Using it
 
@@ -33,8 +29,6 @@ app.Run();
 replaces the Kestrel that `WebApplication`'s builder registers. The package brings `libhttpasm.so` with it.
 
 ## Where it listens, and Kestrel's settings
-
-This is about the next version (not released yet). 0.1.0-prerelease1 has the few options [below](#the-options), and one endpoint.
 
 The server listens where the application says it for Kestrel: in `ConfigureKestrel`, in the `Kestrel` section of its configuration, by `UseUrls`, `ASPNETCORE_URLS` or `ASPNETCORE_HTTP_PORTS`, and at `http://localhost:5000` where nobody says anything. Kestrel's own code decides it. So
 the same places win over the same others, `localhost` is 127.0.0.1 and ::1, `*` is every address of both families, a port that is taken is an error, and endpoints open and close when the configuration changes. The tests say it in more than fifty ways to both servers and compare
@@ -87,8 +81,6 @@ Footguns:
 
 ## What a request's head may have
 
-This is about the next version (not released yet). 0.1.0-prerelease1 has limits that no application can change: 65,536 octets for a head, 8,192 of them for its target, 128 headers.
-
 The limits are Kestrel's, by name, by default and by what each counts. A request past one is refused before .NET sees it:
 
 | `Limits.` | By itself | Counts | Past it |
@@ -100,7 +92,7 @@ The limits are Kestrel's, by name, by default and by what each counts. A request
 
 The tests send heads that have exactly so much, and heads with an octet or a header more, to both servers over every version.
 
-Footgun: an app behind single sign-on, whose cookies fill 40 KB, was served by 0.1.0-prerelease1 and is not by the next version, as it is not on Kestrel. Raise `MaxRequestHeadersTotalSize` for it.
+Footgun: an app behind single sign-on, whose cookies fill 40 KB, is not served with these limits, as it is not on Kestrel. Raise `MaxRequestHeadersTotalSize` for it.
 
 What differs:
 
@@ -109,8 +101,6 @@ What differs:
 - **One name's or value's octets are counted as the text has them.** Kestrel counts what comes over the wire, where most clients shorten a text (by Huffman's code), so a value just past the limit may pass there.
 
 ## HTTP/2's numbers
-
-This is about the next version (not released yet). 0.1.0-prerelease1 has numbers that no application can change: 100 requests at once, of which a client sends 256 KiB each ahead, and 16 MiB on a connection.
 
 A connection begins with what its client may do on it. The numbers are Kestrel's, by name and by default:
 
@@ -135,8 +125,6 @@ What differs:
 - **A table has 16 MiB at the most.** Where `HeaderTableSize` says more the start is refused.
 
 ## How long clients are waited for
-
-This is about the next version (not released yet). 0.1.0-prerelease1 waits a minute for everything, and no application can change that.
 
 A client that does nothing holds its connection, and memory with it. So each thing that it owes has its time, by Kestrel's names and with Kestrel's defaults:
 
@@ -174,8 +162,6 @@ Footguns, on both:
 
 ## How many clients there may be
 
-This is about the next version (not released yet). 0.1.0-prerelease1 has no such limit, and says nothing to an application that sets one.
-
 `Limits.MaxConcurrentConnections` is how many connections there may be at once, and none by itself. It counts as on Kestrel: for each endpoint, and there for TCP and for HTTP/3 each. One client more is sent away as it comes, before TLS, and before anybody has read a word of it. There is a place again once a client is gone
 and the application is done with what that had asked for.
 
@@ -209,7 +195,7 @@ Footguns, on both:
 
 ## Kestrel's switches
 
-Some of Kestrel's ways have no option. An application changes them for the whole process, in its project (`RuntimeHostConfigurationOption`), in its `runtimeconfig.json` or by `AppContext.SetSwitch`. The next version (not released yet) looks at them as it starts, and refuses by name what it would not do. All names begin with
+Some of Kestrel's ways have no option. An application changes them for the whole process, in its project (`RuntimeHostConfigurationOption`), in its `runtimeconfig.json` or by `AppContext.SetSwitch`. The server looks at them as it starts, and refuses by name what it would not do. All names begin with
 `Microsoft.AspNetCore.Server.Kestrel.`:
 
 | Switch | Refused | What the server does |
@@ -225,8 +211,6 @@ Some of Kestrel's ways have no option. An application changes them for the whole
 `DisableCertificateFileWatching` is obeyed, for [the configuration's certificates](#https) are Kestrel's to load here as well.
 
 ## HTTPS
-
-This is about the next version (not released yet). 0.1.0-prerelease1 has no HTTPS, and serves in the clear whoever asks it for some.
 
 What an application says to Kestrel it says here: `UseHttps` with a certificate, a file or a store's; `ConfigureHttpsDefaults`; an `https` URL; the certificates and endpoints of its configuration, with names below `Sni`; a `ServerCertificateSelector`. Where it names no certificate, .NET's development certificate is taken, or the
 start fails as it does there. The TLS is [HttpAsm's own](../architecture/tls/index.md), in assembly, and the workers make the handshakes.
@@ -304,8 +288,6 @@ callback, `UseHttps(https => ...)`), callbacks that answer each handshake (`TlsH
 
 ## HTTP/3
 
-This is about the next version (not released yet). 0.1.0-prerelease1 has no HTTP/3.
-
 An endpoint with HTTPS serves it where its `Protocols` name it, as on Kestrel: beside the other versions or alone, in code or in the configuration.
 
 ```csharp
@@ -369,8 +351,8 @@ So each model costs less than Kestrel in all of them. How much less depends on t
 takes 2.95 times less than Kestrel over HTTP/1.1, 2.72 for a JSON answer, 3.54 over HTTP/2 and 1.36 pipelined (2026-12-29). Pipelined requests with
 `OffloadToThreadPool` take 1.6 times as much as Kestrel there. See [The ASP.NET Core server](../benchmarks/aspnetcore.md).
 
-In the next version (not released yet) `Inlined` costs little more than the default model, and 1.9 to 2.9 times less than Kestrel. What holds its worker up stays the same. Over HTTPS the default model takes 3.6 times less CPU than Kestrel with HTTP/1.1 and 4.3 times less with HTTP/2, over HTTP/3 13 times less, and 3.7 times less for a client that comes for one request
-([the figures](../benchmarks/aspnetcore.md#over-https-and-http3-the-next-version)).
+On that Xeon `Inlined` costs little more than the default model by now, and 1.9 to 2.9 times less than Kestrel (2026-12-29). What holds its worker up stays the same. Over HTTPS the default model takes 3.6 times less CPU than Kestrel with HTTP/1.1 and 4.3 times less with HTTP/2, over HTTP/3 13 times less, and 3.7 times less for a client that comes for one request
+([the figures](../benchmarks/aspnetcore.md#over-https-and-http3)).
 
 ## What an app finds
 
@@ -378,30 +360,25 @@ The app runs unchanged. The tests run the same apps on this server and on Kestre
 and what the app found behind its answer, over HTTP/1.1, HTTP/2 and HTTP/3. These things differ:
 
 - **An answer leaves whole,** once the app is done with it, and has a `Content-Length` where Kestrel sends chunks. Flushing fixes the status and the headers, as there, but
-  sends nothing yet: an answer without an end, server-sent events for one, has to wait for the next phase. It lies in the server's memory until then, and from there it is sent: the next version does
-  not copy a larger one any more ([what that saves](../benchmarks/aspnetcore.md#larger-answers-the-next-version); not released yet).
+  sends nothing yet: an answer without an end, server-sent events for one, has to wait for the next phase. It lies in the server's memory until then, and a larger one is
+  sent from where it lies, without a copy ([what that saves](../benchmarks/aspnetcore.md#larger-answers)).
 - **An app that fails half-way answers 500,** for nothing of its answer has left. It is the same for one that is cancelled, and for one that writes less than it announced. Kestrel has sent
   the beginning by then, and cuts the connection.
 - **`RequestAborted` never fires** yet, and `HttpContext.Abort` does nothing.
 - **Requests that an HTTP/1.1 client pipelines overlap** in the decoupled model, up to 32 of them, as long as all have a method that only reads (GET, HEAD, OPTIONS, TRACE) and none has a
   content; Kestrel runs them one after the other. Their answers leave in the requests' order either way.
-- **A target with a character that no URI may hold gets 400** in 0.1.0-prerelease1, and the app never hears of it: `|`, `{`, `}`, `^`, `` ` ``, `\`, `"`, `<` or `>` as they are, and a `%` without two hexadecimal digits behind it. Kestrel lets them through, and browsers send some of them as a script wrote
-  them: `fetch("/search?tags=a|b")` is answered there and refused here. The next version does as Kestrel (not released yet). Until then encode what you put into a URL (`encodeURIComponent`, `Uri.EscapeDataString`), as the standard has it. A tab or another control character stays refused, though Kestrel lets a tab through.
+- **A target with a tab in it gets 400,** as one with any other control character does. Kestrel lets a tab through. What browsers send as a script wrote it, `fetch("/search?tags=a|b")` say, comes through on both, though no URI may hold it.
 - **Header names have the letters that the client sent** (`user-agent`), where Kestrel writes the names that it knows its own way (`User-Agent`). Asking for one goes without case on both. A `RequestHeaderEncodingSelector` is asked by the names that Kestrel asks it by.
-- **A request header's value has a character for each octet** (Latin-1) in 0.1.0-prerelease1. Kestrel reads it as UTF-8, and answers 400 where it is none. The next version does as Kestrel (not released yet). Until then, for a client that sends letters beyond ASCII in
-  UTF-8, `Encoding.UTF8.GetString(Encoding.Latin1.GetBytes(value))` has the text; take that line out with the next version, for it spoils a text that is right.
-- **Escapes in a path:** those that are UTF-8 are decoded, and `%2F` stays, as on Kestrel. Where a path's octets are no UTF-8 (`%FF`), each is a character of its own in 0.1.0-prerelease1; Kestrel leaves those escapes as the client wrote them. `%00` is a character of
-  the path there, and 400 on Kestrel. The next version does as Kestrel in both (not released yet).
 - **A line that ends with LF alone gets 400,** and so does a request that has both a `Content-Length` and a `Transfer-Encoding`. Kestrel takes the first, and the second too, behind whose answer it closes the connection. Where a proxy in front reads such a request in another way than the server behind it, somebody can
   hide a second request in it (request smuggling).
-- **A target that is a whole URI and a Host line that names another host:** the answer is 400 in the next version (not released yet), as on Kestrel, or the app is told the URI's with `AllowHostHeaderOverride`. In 0.1.0-prerelease1 the URI's counts in any case (RFC 9112 3.2.2). Two things Kestrel refuses and this
+- **A target that is a whole URI and a Host line that names another host:** the answer is 400, as on Kestrel, or the app is told the URI's with `AllowHostHeaderOverride`. Two things Kestrel refuses and this
   server does not: a Host line with capital letters beside the same host in the URI, and CONNECT with a Host line that leaves out the port.
-- **A `:scheme` that is not the connection's,** over HTTP/2 or HTTP/3, gets 400 in the next version (not released yet), where Kestrel resets the stream. With `AllowAlternateSchemes` the app is told it, on both. 0.1.0-prerelease1 serves the request and tells the app the connection's own.
+- **A `:scheme` that is not the connection's,** over HTTP/2 or HTTP/3, gets 400, where Kestrel resets the stream. With `AllowAlternateSchemes` the app is told it, on both.
 - **A `RequestHeaderEncodingSelector` that throws** costs its request a 500. So does an answer's value that its encoding cannot write, or writes with a line's end or a zero in it, as UTF-16 does: that would end the header. On Kestrel the connection ends in the first two cases, and in the third the octets are sent.
 - **The connection is the server's.** What an app says of it is left out: `Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`, `TE`. So `Connection: close` closes nothing yet.
 - **A status below 200 or beyond 599** is sent as 500: there is no such answer (RFC 9110 15).
-- **`Connection.LocalIpAddress` is null in 0.1.0-prerelease1** where the server listens on every address. The next version names the address that the client reached, as Kestrel does (not released yet). Behind the answer, or once the client is gone, it still does if the app had asked before.
-- **An IPv4 client of a server that listens on every address of both families** is `::ffff:203.0.113.7`, mapped to IPv6, as on Kestrel (not released yet), and `203.0.113.7` over HTTP/3, as there too. 0.1.0-prerelease1 listens over IPv4 alone, and there it is `203.0.113.7`. Mind it in a list of addresses:
+- **`Connection.LocalIpAddress` is looked up when the app asks for it,** the address that the client reached, as on Kestrel. Behind the answer, or once the client is gone, it is there if the app had asked before.
+- **An IPv4 client of a server that listens on every address of both families** is `::ffff:203.0.113.7`, mapped to IPv6, as on Kestrel, and `203.0.113.7` over HTTP/3, as there too. Mind it in a list of addresses:
   `RemoteIpAddress.MapToIPv4()` where `IsIPv4MappedToIPv6` says so makes them one.
 - **`Connection.Id` is the client's address and port.** No other open connection has the same, but a later one may.
 
@@ -416,8 +393,7 @@ And these are as on Kestrel, and easily got wrong on either:
 - **A request's content is read once, forwards, and ends with the answer.** `EnableBuffering` keeps a copy that can be read again until the request is over, also by an `OnCompleted` callback that is
   registered behind it. A task that nobody awaited and that goes on reading gets an `ObjectDisposedException`, and so does one that goes on writing.
 - **`HttpContext` ends with its request,** and with it all that hangs on it: the request, the response, the features, the connection, the answer's stream and writer, the headers of both sides. A task that nobody awaited, and that goes on with one of them, gets an `ObjectDisposedException` or finds nothing in it; on Kestrel it reaches the
-  same connection's next requests. Take along the values that you need, never the context. (It is a class of the server's own, not `DefaultHttpContext`: a cast to that one fails.) **Not so in 0.1.0-prerelease1** (the next version is not released yet): there the server uses all of it again for the thread's next request, which may be any client's, and such a task
-  writes into that one's answer and reads its headers. In a container with one processor that is nearly every time: in a shop with one forgotten `await`, 350 of 400 answers to another client began with the task's line; on sixteen processors 13 of 400.
+  same connection's next requests. Take along the values that you need, never the context. (It is a class of the server's own, not `DefaultHttpContext`: a cast to that one fails.)
 - **An answer to HEAD** says how long GET's would be, where the app says so in `ContentLength` or writes the content all the same. What it writes is not sent.
 - **Behind a proxy `Connection.RemoteIpAddress` is the proxy's,** until `UseForwardedHeaders` puts the client's in its place. Say in `KnownProxies` or `KnownIPNetworks` who your proxies are: it takes the word of those, by itself of this machine alone, and from
   anybody else an `X-Forwarded-For` is what somebody claims.
@@ -435,15 +411,6 @@ HttpAsm's own, beside [Kestrel's](#where-it-listens-and-kestrels-settings):
 | `Admission.MaxRequestsInFlight` | no limit | over all endpoints |
 | `Admission.RejectionStatusCode` | 503 | 429 for a client asking too much; any error from 400 to 599 |
 | `Admission.RetryAfter` | 1 second | up to 65,535 |
-
-And in 0.1.0-prerelease1, where Kestrel's have no effect:
-
-| Option | Default | |
-|---|---|---|
-| `Listen(address, port)` | the application's URL, or 127.0.0.1:5000 | one IPv4 endpoint, and a second one is refused; port 0 lets the kernel choose. Kestrel's own call in the next version |
-| `AddServerHeader` | true: `Server: HttpAsm` | the same in the next version |
-| `AllowSynchronousIO` | false | the same in the next version |
-| `MaxRequestBodySize` | 1 MiB (413 past it) | `Limits.MaxRequestBodySize` in the next version, with Kestrel's default, 30,000,000 |
 
 ## Refusing load
 

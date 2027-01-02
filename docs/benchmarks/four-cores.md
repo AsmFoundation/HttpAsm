@@ -129,7 +129,7 @@ On 2026-12-29 the build of the first two ran on both machines, in turns with thi
 |---|---:|---:|---:|
 | HttpAsm, the build of 2026-11-23 | 907,096 and 1,022,993 | 1,490,000 | 306,000 |
 | HttpAsm 0.1.0-prerelease1 |  | 1,480,000 | 296,000 |
-| HttpAsm, `main` on 2026-12-29 (not released yet) |  | 1,520,000 | 313,000 |
+| HttpAsm, `main` on 2026-12-29 |  | 1,520,000 | 313,000 |
 | nginx 1.24 | 529,168 | 839,000 | 169,000 |
 
 The same build answers more on the Core i9 today than in November, mostly because the processor runs faster: its performance cores were measured at 2.9 GHz then, and at 4.0 GHz on 2026-12-29. And November's own rates are 5 to 10% too high, for the load generators went by a clock that ran slow ([Conditions](method.md#conditions)).
@@ -140,7 +140,7 @@ Beside HttpAsm the load was near its limit on the Xeon. So the next table asks h
 |---|---:|---:|---:|
 | HttpAsm 0.1.0-prerelease1: the Core i9 | 1.05 (0.96-1.18) | 1.24 (1.13-1.30) | 1.17 (1.12-1.21) |
 | the same: the Xeon | 1.00 (0.98-1.02) | 1.20 (1.16-1.26) | 1.16 (1.12-1.21) |
-| HttpAsm, `main` on 2026-12-29 (not released yet): the Core i9 | 1.14 (1.01-1.44) | 1.33 (1.27-1.43) | 1.22 (1.19-1.32) |
+| HttpAsm, `main` on 2026-12-29: the Core i9 | 1.14 (1.01-1.44) | 1.33 (1.27-1.43) | 1.22 (1.19-1.32) |
 | the same: the Xeon | 1.17 (1.15-1.19) | 1.33 (1.29-1.37) | 1.25 (1.18-1.35) |
 
 On one core the two machines agree about either build. On four cores of the Core i9 the gain is smaller: for `main` 1.01 over HTTP/1.1, 1.10 pipelined and 1.09 over HTTP/2 ([each server there](http.md#whole-servers)).

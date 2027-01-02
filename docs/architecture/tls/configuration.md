@@ -46,7 +46,7 @@ configuration's. A configuration with an SNI callback always reserves room for a
 The server chooses the first of its protocols the client offers (RFC 7301). HttpAsm's server uses the choice:
 `h2` speaks HTTP/2, `http/1.1` or none speaks HTTP/1.1 - never HTTP/2 over TLS without ALPN (RFC 9113 3.3).
 A configuration that has other protocols and not `http/1.1` serves no HTTP/1.1: the connection of a client that
-offers no protocol closes behind the handshake (not released yet; 0.1.0-prerelease1 speaks HTTP/1.1 with it).
+offers no protocol closes behind the handshake.
 A client whose server chose a protocol it did not expect closes. Over QUIC, ALPN is required (RFC 9001 8.1).
 
 ## Versions

@@ -137,7 +137,7 @@ joins the suite, beside the fuzzers, the coverage gate and the conformance suite
 
 ## Performance
 
-HttpAsm 0.1.0-prerelease1 on an Intel Core i9-13900K under WSL2 (Linux 5.15), 2026-12-29, the
+HttpAsm's first prerelease on an Intel Core i9-13900K under WSL2 (Linux 5.15), 2026-12-29, the
 servers and the load generators on separate CPUs of the same machine: the medians of 12 starts of
 each server in cleartext and of 5 rounds over TLS, CPU time per request being the measure
 (requests a second follow the load generator as much as the server). Absolute numbers depend on

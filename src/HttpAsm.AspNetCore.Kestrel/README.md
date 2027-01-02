@@ -19,27 +19,27 @@ app.Run();
 `UseHttpAsm` replaces the Kestrel that the builder registers. It listens where Kestrel would, over HTTPS too: where `ConfigureKestrel`, the
 `Kestrel` section of the configuration or the application's URLs say, with the certificates that they name.
 
-## This is its first phase
+## What it does, and what it does not do yet
 
-It is for trying out, behind a proxy or inside a network, and not for an application that needs one of these:
+It is for trying out, behind a proxy or inside a network, and not for an application that needs something of the right column:
 
-| | Now | Next |
+| | Now | Not yet |
 |---|---|---|
-| Protocols | HTTP/1.1 and HTTP/2, over TLS 1.3 and 1.2 and in the clear; HTTP/3, without `libmsquic` | time limits for slow clients over HTTP/3 |
-| HTTPS | certificates from code, files and stores, by name and by a callback; clients' certificates | a handshake's time limit, callbacks that answer each handshake |
-| Endpoints | over IPv4 and IPv6, as Kestrel has them | Unix sockets |
-| Bodies | whole: a request's is read before the application runs (30,000,000 octets at most, `Limits.MaxRequestBodySize`), an answer's is sent once the application is done | streaming both ways |
-| Of a request | no trailers, so no gRPC services; no WebSockets; `RequestAborted` never fires | all three |
-| Kestrel's settings | where to listen, HTTPS, the body's limit, the server's name, synchronous I/O | the rest |
+| Protocols | HTTP/1.1, HTTP/2 and HTTP/3, over TLS 1.3 and 1.2, and the first two in the clear. HTTP/3 needs no `libmsquic` | |
+| HTTPS | certificates from code, files and stores, by name and by a callback; clients' certificates | callbacks that answer each handshake; a client's certificate asked for later |
+| Endpoints | over IPv4 and IPv6, as many as there are, as Kestrel has them | Unix sockets, sockets from systemd |
+| Kestrel's settings | where to listen; the limits of a request's head and body; HTTP/2's numbers; how long clients are waited for; how many there may be | connection middleware, and a few limits |
+| Bodies | whole: a request's is read before the application runs (30,000,000 octets at most, `Limits.MaxRequestBodySize`), an answer's is sent once the application is done | streams, both ways |
+| Of a request | | trailers, and with them gRPC services; WebSockets; `RequestAborted` |
 
-Whatever else of Kestrel's an application has set, the server refuses as it starts, all of it at once and by name: nothing is left out
+What an application asks Kestrel for and this server cannot do stops the start, all of it at once and by name: nothing is left out
 without a word. The guide lists
 [what else an application finds different](https://asmfoundation.github.io/HttpAsm/guide/aspnetcore.html#what-an-app-finds).
 
 ## What it costs
 
-The processor time of a request on one core of a Xeon E5-2690 v2, against Kestrel (2026-12-28): 1.93 times less over HTTP/1.1, 2.38 times
-less over HTTP/2, 1.58 times less where a client pipelines.
+The processor time of a small answer on one core of a Xeon E5-2690 v2, against Kestrel (2027-01-01): 1.89 times less over HTTP/1.1, 2.43 times
+less over HTTP/2, and over HTTPS 3.58 and 4.31 times less; 13.3 times less over HTTP/3.
 [The figures, and how they are measured](https://asmfoundation.github.io/HttpAsm/benchmarks/aspnetcore.html).
 
 ## Where it runs

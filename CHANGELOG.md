@@ -10,6 +10,11 @@ is recorded in docs/DESIGN.md, its decision log first.
 
 ## [Unreleased]
 
+## [0.1.0-prerelease2] - 2027-01-02
+
+The ASP.NET Core server speaks HTTPS and HTTP/3, listens where Kestrel would and goes by its limits, and what it cannot do yet it refuses as it starts. Four faults that are about security are mended, all of them in 0.1.0-prerelease1: update if you have it. [The release's notes](docs/releases/RELEASE_0.1.0-prerelease2.md) have all of this in short,
+with a table of what an application has to change.
+
 ### Fixed: a server over HTTP/3 holds no memory for clients who are not there (2027-01-01)
 
 `quic_connections` says how many connections over QUIC each worker may have, and until now every worker had the table of their IDs for all of those from its start on: 640 octets for each. That table grows with the connections now, and shrinks behind them ([Memory and threads](docs/architecture/memory-and-threads.md#a-servers-buffers)).
@@ -259,7 +264,7 @@ On one core of a Xeon E5-2690 v2, in processor time beside the same answer copie
 ### Changed: the ASP.NET Core server sends larger answers from where the application wrote them (2026-12-30)
 
 An application's answer is gathered until it is complete. It was then copied twice, by the thread that answered and by the connection's worker. From 1 KiB on it is sent from where it lies now. In the default model, on one core, that takes 0.38 of the processor time over HTTP/2 for 16 KiB, 0.70 for 64 KiB and 0.45 for 1 MiB; over HTTP/1.1 0.87 for 64 KiB
-and 0.40 for 1 MiB. Over HTTP/2 answers of 2 and 4 KB take 0.59 and 0.52 of it with 2,048 of them under way at once ([when, and why](docs/benchmarks/aspnetcore.md#larger-answers-the-next-version)). Small answers cost what they did.
+and 0.40 for 1 MiB. Over HTTP/2 answers of 2 and 4 KB take 0.59 and 0.52 of it with 2,048 of them under way at once ([when, and why](docs/benchmarks/aspnetcore.md#larger-answers)). Small answers cost what they did.
 
 What a client that reads slowly keeps of the server's memory is the application's own piece now, up to twice as large as the answer, where it had been a copy of just its length.
 

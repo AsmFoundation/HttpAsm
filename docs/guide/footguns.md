@@ -18,20 +18,17 @@
   high `times.answer_rate`. They are seen to read only when their
   kernel says that there is room again, which may take nearly all of their receive buffer
   ([what moved](../architecture/engine/timers.md#what-moved)). The default of 60 seconds leaves them time; a second or two
-  may not. Over HTTP/3, where 0.1.0-prerelease1 cuts nobody, it is the client's window that opens in such lumps.
+  may not. Over HTTP/3 it is the client's window that opens in such lumps.
 - **On Linux 6.14 to 7.2, io_uring's rings are charged to `RLIMIT_MEMLOCK`,** and a worker past it silently runs on
   epoll: check `httpasm_server_io`.
 - **The thread that started a server on io_uring can meet an `EINTR` without a signal** some tens of milliseconds after the
   server stopped, in an `epoll_wait` or a `recv` with a time limit of its own ([why](../architecture/engine/backends.md#falling-back)).
-- **In 0.1.0-prerelease1 a server on io_uring needs a kernel that has memory left.** Where it has none in the moment in which
-  a connection closes, one client's octets can go to another one ([why](../architecture/engine/backends.md#io_urings-safety-by-construction)).
-  The next version has nothing of it (not released yet). epoll, the default, never had.
 - **`httpasm_exchange_refuse` is only for a request nothing acted on:** HTTP/2's REFUSED_STREAM tells the client it may
   send it again. Once the program touched it, answer 503.
 - **A 2xx answer to CONNECT is refused:** the server carries no tunnels.
-- **With `HTTPASM_H1_RAW_TARGETS` a target is no URI any more** (not released yet): it may hold `<`, `"` and `\`. Escape it before
+- **With `HTTPASM_H1_RAW_TARGETS` a target is no URI any more:** it may hold `<`, `"` and `\`. Escape it before
   it goes into a URI or a page ([Targets that are no URIs](server.md#targets-that-are-no-uris)).
-- **A body that you lent is not yours again before the server says so** (`httpasm_exchange_respond_borrowed`, not released yet): freed or changed
+- **A body that you lent is not yours again before the server says so** (`httpasm_exchange_respond_borrowed`): freed or changed
   earlier, another answer's octets leave in its place. And what the server calls then runs on a worker, where nothing may block
   ([Large answers](server.md#large-answers)).
 - **Push before answering the exchange,** or the client may already have asked for the resource.
@@ -68,8 +65,7 @@
   may not open.
 - **An idle connection stays only by sending** (`httpasm_quic_ping`), never by calling more often.
 - **QUIC's idle timeout ends requests too:** with a `params.max_idle_timeout` a connection ends over which nothing goes for so long, though the program is
-  still working on its request. A server finds who vanished without one, by [`times`](server.md#how-long-a-client-is-waited-for). But not in 0.1.0-prerelease1: there 0 is none, in a handshake too, and
-  each client that is gone holds one of `quic_connections` for good.
+  still working on its request. A server finds who vanished without one, by [`times`](server.md#how-long-a-client-is-waited-for).
 - **A datagram queued for a larger path that the connection left is dropped unsent.**
 - **`httpasm_quic_open_ct` leaves the plaintext 4 octets past the packet number's start,** not where
   `httpasm_quic_open` leaves it.

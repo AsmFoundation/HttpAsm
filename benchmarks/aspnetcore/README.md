@@ -48,7 +48,7 @@ HTTPASM_BASE_LIB=/path/of/a/folder benchmarks/aspnetcore/aspnetcore.sh   # besid
 HTTPASM_BASE_APP=/path/of/a/folder benchmarks/aspnetcore/aspnetcore.sh   # beside another commit's server: App/bin/Release/net10.0 as it built it
 QUIET=4 benchmarks/aspnetcore/aspnetcore.sh              # on a machine that others use: wait until they keep fewer than 4 processors busy
 SERVER_CPUS=0-3 CLIENT_CPUS=4-13 benchmarks/aspnetcore/aspnetcore.sh   # four processors for each server, and the load on others
-dotnet build benchmarks/aspnetcore/App -c Release -p:HttpAsmPackages=0.1.0-prerelease1   # a published version, as its users get it, in the tree's place
+dotnet build benchmarks/aspnetcore/App -c Release -p:HttpAsmPackages=0.1.0-prerelease2   # a published version, as its users get it, in the tree's place
 benchmarks/aspnetcore/starts.py before=/path/of/another/net10.0:inlined now=benchmarks/aspnetcore/App/bin/Release/net10.0:inlined h1 h2    # two builds, twelve starts of each
 benchmarks/aspnetcore/starts.py kestrel=benchmarks/aspnetcore/App/bin/Release/net10.0:kestrel ours=benchmarks/aspnetcore/App/bin/Release/net10.0:ring h2-65536 h2json-600    # answers of 64 KiB, and of 600 messages in JSON
 benchmarks/aspnetcore/starts.py --h2load H2LOAD --h3client H3CLIENT kestrel=... ours=... h1-tls h2-tls h3 h1v-tls h3v    # over HTTPS and HTTP/3, and a visit with its handshake

@@ -46,7 +46,7 @@ shorter one. And an Initial packet in it has to open: noise in the shape of one 
   A loop of your own asks by `HTTPASM_QUIC_CF_RETRY`: `httpasm_quic_accept` then answers -3 to a client whose
   address nothing has proven, and `httpasm_quic_send_retry` makes the datagram to send back. Do not go by whether
   there is a token: without the flag a client whose token does not hold is served, its address unproven (RFC
-  9000 8.1.3). The flag is not in 0.1.0-prerelease1.
+  9000 8.1.3).
 - **NEW_TOKEN tokens** let a returning client skip the Retry, and carry Careful Resume's observation (see
   [Congestion control](congestion-control.md)). Each is bound to its client's address and valid for a day by
   default; with a claims register (`token_claims`, a replay filter of the caller's) each validates once (RFC

@@ -15,8 +15,7 @@ for has its time. One clock runs on each TCP connection, for what the client owe
 - **The time that a program takes to judge the client's certificate** is the handshake's.
 
 By itself a server gives each of them `idle_timeout_ms`, 60 seconds. `options.times` has a time for each
-([How long a client is waited for](../../guide/server.md#how-long-a-client-is-waited-for), with what becomes of a client whose time is over; not
-in 0.1.0-prerelease1, which has none of these rules for HTTP/3).
+([How long a client is waited for](../../guide/server.md#how-long-a-client-is-waited-for), with what becomes of a client whose time is over).
 
 ## How fast is fast enough
 
@@ -130,7 +129,6 @@ A worker with QUIC waits for its timers to the microsecond, and its clients' tim
 
 Kestrel leaves such time out as well where it judges a pace, and goes by the machine's clock for a head and for the next request.
 [`standstill`](../../proof/native.md) stops a server for three times as long as its clients have, while they send what they owe: each of 150 over TCP has to be served, and each of 24 over QUIC.
-The library of 0.1.0-prerelease1 would cut those whose minute is over by then.
 
 ## QUIC's timers: a 4-ary heap
 
@@ -147,7 +145,7 @@ CLOCK_MONOTONIC).
 - **The array is sized once,** at the worker's start, to its connection cap: an insert never grows it and
   never fails, since the driver refuses a connection past the cap before it exists. No allocation, no
   system call.
-- **Who owes something is looked at by the same heap** (not in 0.1.0-prerelease1). A connection's key is the earlier of QUIC's own deadline and the next look at its client. A request that comes moves
+- **Who owes something is looked at by the same heap.** A connection's key is the earlier of QUIC's own deadline and the next look at its client. A request that comes moves
   nothing: while one is open its connection is looked at each time that the shortest of a request's times may have run out. So a client over HTTP/3 is cut up to 64 milliseconds late.
 
 ## The Date field

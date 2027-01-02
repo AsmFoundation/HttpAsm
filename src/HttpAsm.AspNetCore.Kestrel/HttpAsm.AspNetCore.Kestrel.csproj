@@ -3,7 +3,7 @@
     HttpAsm.AspNetCore.Kestrel: an ASP.NET Core server (IServer) that replaces Kestrel, serving any
     ASP.NET Core app from HttpAsm's assembly workers (docs/DESIGN.md, section 7, "M5's server,
     pulled forward"). Linux x64 only, like libhttpasm.so: elsewhere the server refuses to start,
-    naming the fix (the owner's "refuse everywhere", 2026-12-05). Its first phase, P0, is what the package has: the
+    naming the fix (the owner's "refuse everywhere", 2026-12-05). The first two of its phases are what the package has: the
     description and the README say what it does not do yet, for a package that names Kestrel is taken for all of it.
   -->
   <PropertyGroup>
@@ -23,7 +23,7 @@
     <IsAotCompatible>true</IsAotCompatible>
     <IsPackable>true</IsPackable>
     <PackageId>HttpAsm.AspNetCore.Kestrel</PackageId>
-    <Description>An ASP.NET Core server that takes Kestrel's place: connections, parsing and framing are x86-64 assembly (HttpAsm), and the application runs unchanged. Its first phase: HTTP/1.1, HTTP/2 and HTTP/3, over HTTPS and in the clear, wherever Kestrel would listen, bodies read and sent whole; streaming comes next. Linux x64.</Description>
+    <Description>An ASP.NET Core server that takes Kestrel's place: connections, parsing and framing are x86-64 assembly (HttpAsm), and the application runs unchanged. HTTP/1.1, HTTP/2 and HTTP/3, over HTTPS and in the clear, wherever Kestrel would listen and by its settings. Bodies are read and sent whole so far; streaming comes next. Linux x64.</Description>
     <PackageTags>kestrel;aspnetcore;server;webserver;http;http2;http3;quic;networking;assembly;linux</PackageTags>
   </PropertyGroup>
   <ItemGroup>

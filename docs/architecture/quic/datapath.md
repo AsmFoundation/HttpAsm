@@ -69,9 +69,8 @@ key drawn at each start - a client chooses its original ID, and an unkeyed hash 
 slot - with linear probing and no tombstones. It is as large as what is in it asks for: 64 slots before the first
 client, twice as many whenever more than half would be taken, half as many once less than a sixteenth is. So
 `quic_connections` is a limit, and no memory is set aside for those who are not there. Where there is none for a
-larger table, the one that is there fills to three quarters, and who comes then is refused, as past the cap. (In
-0.1.0-prerelease1 it is made at the start, for twice the IDs that the connection cap can hold:
-[Memory and threads](../memory-and-threads.md#a-servers-buffers).)
+larger table, the one that is there fills to three quarters, and who comes then is refused, as past the cap.
+([What that saves](../memory-and-threads.md#a-servers-buffers).)
 
 A datagram for no connection:
 
@@ -79,8 +78,8 @@ A datagram for no connection:
   client for one, or once the worker is half full: the handshakes in progress hold half of the places that its
   established connections leave, or as many as the caller set. That is one comparison, for with C places and c
   connections, h of them in their handshakes, it is where h reaches C - c. Who brings a token that holds, a Retry's or
-  one of an earlier connection from the same address, is not asked; any other token counts as none (in
-  0.1.0-prerelease1 it went past the Retry). Past the worker's connection cap, while it
+  one of an earlier connection from the same address, is not asked; any other token counts as none.
+  Past the worker's connection cap, while it
   stops, or with no memory for one, it gets CONNECTION_REFUSED in an Initial (RFC 9000 5.2.2). So does the rest
   of that client's hello for half a second, though there be room again by then: a hello with a post-quantum key
   share takes two datagrams, and the second alone would open a connection for a client that is gone;

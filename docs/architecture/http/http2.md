@@ -28,7 +28,7 @@ The rules by section of RFC 9113 - h2spec's 146 cases exercise them all:
 
 ## What the server advertises
 
-| Setting | By default | Who sets it (not in 0.1.0-prerelease1) |
+| Setting | By default | Who sets it |
 |---|---|---|
 | SETTINGS_MAX_CONCURRENT_STREAMS | 100 (REFUSED_STREAM past it) | `h2.max_streams` |
 | SETTINGS_INITIAL_WINDOW_SIZE | 262,144 octets a stream | `h2.stream_window` |
@@ -57,7 +57,6 @@ The published HTTP/2 floods (RFC 9113 10.5), each with its defense:
   connection keeps in lists, and at none of its other streams. SETTINGS that change the window do change every stream's, in one
   walk for the whole frame: a glitch, and one more for every 128 streams. A stream is found by comparing four ids at a time, and where more
   than 132 are open by an index, whose places come from a random number so that no client can have its ids fall together.
-  (Not so in 0.1.0-prerelease1: with its 100 streams open, a client's updates of one octet cost 11 times what PINGs do for as many octets, and such SETTINGS 16 times.)
 - **Output past 1 MiB stops the input,** so a peer that does not read cannot make PING, SETTINGS or reset
   answers pile up (CVE-2019-9512, 9514, 9515).
 
@@ -83,5 +82,5 @@ frame unpacks it. A graceful stop's GOAWAY and PING need no block: they read and
 
 `httpasm_h2_request` checks a decoded header list by HTTP/2's rules and fills the request view, for programs
 that run HPACK themselves; `httpasm_h2_trailers` and `httpasm_h2_response` check trailers and a response's
-head. Its fourth argument (not in 0.1.0-prerelease1) says whether `:path` may hold what no URI may
+head. Its fourth argument says whether `:path` may hold what no URI may
 ([Targets that are no URIs](../../guide/server.md#targets-that-are-no-uris)); `httpasm_h3_request` has the same one.

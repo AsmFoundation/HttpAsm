@@ -28,25 +28,25 @@ httpasm_server_destroy(server);
 | `address4`, `address6`, `scope_id`, `flags` | both families, unspecified addresses | which families listen and on what (below) |
 | `workers` | one per CPU the process may run on | the worker threads |
 | `max_body` | 1 MiB | a request body past it is answered 413 |
-| `idle_timeout_ms` | 60,000 | how long a client is waited for, whatever for, where `times` says nothing else (in 0.1.0-prerelease1 over HTTP/1.1 and HTTP/2 alone: [HTTP/3](http3.md#footguns)) |
+| `idle_timeout_ms` | 60,000 | how long a client is waited for, whatever for, where `times` says nothing else |
 | `min_data_rate` | 240 octets a second | a transfer that moved less in such a time is given up, where `times` has no rate for it (likewise) |
-| `times` | `idle_timeout_ms` and `min_data_rate` for everything | a time for each thing that a client is waited for ([below](#how-long-a-client-is-waited-for); not in 0.1.0-prerelease1) |
-| `max_connections` | no such limit | how many connections there may be at once, TCP's and QUIC's each ([below](#how-many-clients-there-may-be); not in 0.1.0-prerelease1) |
+| `times` | `idle_timeout_ms` and `min_data_rate` for everything | a time for each thing that a client is waited for ([below](#how-long-a-client-is-waited-for)) |
+| `max_connections` | no such limit | how many connections there may be at once, TCP's and QUIC's each ([below](#how-many-clients-there-may-be)) |
 | `backlog` | 4,096 | how many may wait over TCP until a worker accepts them, for each worker and family (likewise) |
 | `connection_refused`, `connection_refused_context` | nobody is told | a function that hears of each client that is sent away for want of a place (likewise) |
 | `limits` | 65,536-octet heads, 8,192-octet targets, 128 fields | HTTP's head limits (431, 414), of which [a request's parts](#limits-for-the-parts-of-a-head) may have their own; and by `limits.flags` whether a target may hold what no URI may ([below](#targets-that-are-no-uris)) |
-| `h2` | 100 requests at once, windows of 256 KiB and 16 MiB, frames of 16 KiB, tables of 4 KiB | what one HTTP/2 connection may take ([below](#http2s-limits); not in 0.1.0-prerelease1) |
+| `h2` | 100 requests at once, windows of 256 KiB and 16 MiB, frames of 16 KiB, tables of 4 KiB | what one HTTP/2 connection may take ([below](#http2s-limits)) |
 | `refusal_status`, `refusal_retry_after` | 503, none | a full ring's answer over HTTP/1.1 |
 | `tls` | cleartext | HTTPS (see [HTTPS](https.md)) |
-| `tls_judge`, `tls_judge_context` | nobody is asked | a function that says which clients may come in, by the certificates that they show ([Judging clients' certificates](https.md#judging-clients-certificates); not in 0.1.0-prerelease1) |
-| `connection_end`, `connection_end_context` | nobody is told | a function that gets back what you kept with a connection, once it is gone ([below](#keeping-something-with-a-connection); not in 0.1.0-prerelease1) |
+| `tls_judge`, `tls_judge_context` | nobody is asked | a function that says which clients may come in, by the certificates that they show ([Judging clients' certificates](https.md#judging-clients-certificates)) |
+| `connection_end`, `connection_end_context` | nobody is told | a function that gets back what you kept with a connection, once it is gone ([below](#keeping-something-with-a-connection)) |
 | `quic`, `quic_connections`, `quic_retry_above` | no QUIC | HTTP/3 (see [HTTP/3](http3.md)) |
 | `flags` | - | `HTTPASM_SERVER_URING`, `_IPV4`, `_IPV6`, `_QUIC_RETRY`, `_NO_ALT_SVC`; `_HTTP1_ONLY`, `_HTTP2_ONLY`, `_HTTP3_ONLY` ([below](#one-version-alone)); `_NAGLE` |
 
 An unknown flag, or an option without what it needs, fails `httpasm_server_create` with `-EINVAL` rather than
 be ignored.
 
-Over TCP an answer leaves as soon as it is written (`TCP_NODELAY`). `HTTPASM_SERVER_NAGLE` turns Nagle's algorithm on (not in 0.1.0-prerelease1): octets that fill no packet then wait for the client's acknowledgment of what went before them. That saves packets where a client has many small answers at
+Over TCP an answer leaves as soon as it is written (`TCP_NODELAY`). `HTTPASM_SERVER_NAGLE` turns Nagle's algorithm on: octets that fill no packet then wait for the client's acknowledgment of what went before them. That saves packets where a client has many small answers at
 once. Footgun: a client may keep its acknowledgment back for 40 milliseconds and more, and the answer takes so much longer.
 
 ## Handling requests
@@ -65,7 +65,7 @@ It then does one of four things:
 | Call | When |
 |---|---|
 | `httpasm_exchange_respond(exchange, status, fields, count, body, length)` | the answer is ready: it is written into the connection's output at once |
-| `httpasm_exchange_respond_borrowed(exchange, status, fields, count, body, length, done, context)` | the same for a large answer, which is sent from your own memory ([below](#large-answers); not in 0.1.0-prerelease1) |
+| `httpasm_exchange_respond_borrowed(exchange, status, fields, count, body, length, done, context)` | the same for a large answer, which is sent from your own memory ([below](#large-answers)) |
 | `httpasm_exchange_defer(exchange)` | the answer will come later, from any thread (see [Answering later](../examples/defer.md)) |
 | `httpasm_exchange_refuse(exchange, status, retry_after)` | overload: refused unprocessed - HTTP/1.1 503 or 429, HTTP/2 REFUSED_STREAM, HTTP/3 H3_REQUEST_REJECTED |
 
@@ -85,7 +85,7 @@ empty. A 204 and a 304 send neither body nor length.
 
 ## Keeping something with a connection
 
-The requests of a connection come from one client. What it took you some work to find out about it can stay with the connection, and its next requests find it (not in 0.1.0-prerelease1):
+The requests of a connection come from one client. What it took you some work to find out about it can stay with the connection, and its next requests find it:
 
 ```c
 struct client *client = httpasm_exchange_connection_state(exchange, NULL);     /* what is kept; NULL: nothing yet */
@@ -106,7 +106,7 @@ thread that destroys the server. Requests of one connection over HTTP/2 or HTTP/
 
 `httpasm_exchange_respond` copies the body: your memory is yours again when it returns, and every client that reads slowly keeps a
 copy of its own until it has read it. A hundred of them hold 1.6 GiB of one file of 16 MiB. `httpasm_exchange_respond_borrowed` sends
-the body from where it lies, and tells you when you have it back (not in 0.1.0-prerelease1, which always copies):
+the body from where it lies, and tells you when you have it back:
 
 ```c
 int rc = httpasm_exchange_respond_borrowed(exchange, 200, fields, 1, file->octets, file->length,
@@ -138,7 +138,7 @@ request; and over HTTP/1.1, where the handler itself answers, below 8 KiB, or be
 A script writes `fetch("/search?tags=a|b")`, and the browser sends it so, though no URI may hold a `|`. Browsers
 leave `|`, `{`, `}`, `^`, `` ` ``, `\` and a `%` without its two digits in a query, and some of them in a path. The
 server answers such a request with 400, as RFC 9112 3.2 advises (over HTTP/3 it resets the stream), unless it is told
-to take them (not in 0.1.0-prerelease1, which refuses them always):
+to take them:
 
 ```c
 options.limits.flags = HTTPASM_H1_RAW_TARGETS;
@@ -157,7 +157,7 @@ yourself needs `HTTPASM_REQUEST_RAW_TARGET` in its own flags; without, it is ref
 ## Limits for the parts of a head
 
 By itself a server limits a head as a whole (`max_head`), its target and the number of its fields. Its parts can have
-limits of their own (not in 0.1.0-prerelease1), as they have on Kestrel, and the ASP.NET Core server sets them so:
+limits of their own, as they have on Kestrel, and the ASP.NET Core server sets them so:
 
 ```c
 options.limits.max_line = 16384;        /* the request line: 414 past it */
@@ -181,7 +181,7 @@ HTTP/2 and HTTP/3 `max_head` counts 32 octets more for each field, so leave room
 
 ## HTTP/2's limits
 
-What one HTTP/2 connection may take, and what its client is told as it begins. In 0.1.0-prerelease1 the defaults stand fast.
+What one HTTP/2 connection may take, and what its client is told as it begins.
 
 ```c
 options.h2.max_streams = 1000;              /* requests that a client may have open at once */
@@ -210,7 +210,7 @@ A number that the protocol does not allow fails `httpasm_server_create` with `-E
 ## How long a client is waited for
 
 A client that does nothing, or next to nothing, holds its connection and all that the server keeps for it. So the server waits for each thing for a time. By itself that is a minute for everything (`idle_timeout_ms`), and for a transfer another one as long as it moves `min_data_rate` octets a second. Each
-thing can have its own (not in 0.1.0-prerelease1):
+thing can have its own:
 
 ```c
 options.times.handshake_ms = 10000;         /* TLS's handshake, all of it */
@@ -249,7 +249,7 @@ Footguns:
 
 ## How many clients there may be
 
-By itself a server takes as many connections over TCP as the process has descriptors, and over QUIC `quic_connections` for each worker. It may have a number of its own (not in 0.1.0-prerelease1):
+By itself a server takes as many connections over TCP as the process has descriptors, and over QUIC `quic_connections` for each worker. It may have a number of its own:
 
 ```c
 options.max_connections = 10000;            /* so many at once, over all workers: of TCP's and of QUIC's each */
@@ -296,12 +296,12 @@ the version has none, or the limits are reached. Push before answering the excha
 **Footgun:** naming one family's address listens on that family alone, so a server told 127.0.0.1 never listens on
 IPv6 - name both, or set both flags. `httpasm_server_listening` tells what listens.
 
-`httpasm_exchange_peer(exchange, &address)` says where a request's client is, and `httpasm_exchange_local(exchange, &address)` which of the server's own addresses it reached, for a server that listens on several of them (not in 0.1.0-prerelease1, where the first one says nothing over HTTP/3).
+`httpasm_exchange_peer(exchange, &address)` says where a request's client is, and `httpasm_exchange_local(exchange, &address)` which of the server's own addresses it reached, for a server that listens on several of them.
 Over TCP the second asks the kernel, a system call each time: what every request needs you keep [with the connection](#keeping-something-with-a-connection). Over HTTP/3 a client may move to another address and its connection goes on, so both say what was true as the request came whole.
 
 ## One version alone
 
-Not released yet. A server without TLS speaks HTTP/1.1 and HTTP/2 on its port, for a connection's first octets tell which one its client speaks: HTTP/2's preface (prior
+A server without TLS speaks HTTP/1.1 and HTTP/2 on its port, for a connection's first octets tell which one its client speaks: HTTP/2's preface (prior
 knowledge), or anything else. With one of two flags it speaks one of them, and tells the other's clients so before it closes:
 
 | Flag | Who comes with the other version |

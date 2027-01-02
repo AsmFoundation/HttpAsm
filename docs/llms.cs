@@ -656,7 +656,7 @@ internal static partial class Llms
             .Append("> ").Append(description).Append("\n\n")
             .Append("HttpAsm is a prerelease, on nuget.org: any version may still change its C ABI and its .NET API. A .NET\n")
             .Append("application takes `HttpAsm.Net.Http` (an `HttpClient` handler), `HttpAsm.Extensions.Http` (the same under\n")
-            .Append("`IHttpClientFactory`) or `HttpAsm.AspNetCore.Kestrel` (an ASP.NET Core server, in its first phase), each with\n")
+            .Append("`IHttpClientFactory`) or `HttpAsm.AspNetCore.Kestrel` (an ASP.NET Core server in Kestrel's place), each with\n")
             .Append("`dotnet add package <name> --prerelease`. A C or NASM program takes the package `HttpAsm`: it links\n")
             .Append("`libhttpasm.so`, a Linux x64 shared library, and calls it through one C ABI, `httpasm.h`, or from NASM through\n")
             .Append("`httpasm.inc`. It builds from a clone of\n")

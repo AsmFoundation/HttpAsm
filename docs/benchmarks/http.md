@@ -7,7 +7,7 @@ A "Hello, World!" answer, so the protocol's work dominates; four workers for eac
 **2026-12-29.** The build of 2026-11-23, the released version and `main` of that morning (ea900187a) in turns with nginx and h2o, twelve starts of each and two seconds a measurement, with the loads of `run.sh`. Medians; in brackets the interval that is right
 95 times in a hundred:
 
-| Scenario | the build of 2026-11-23 | 0.1.0-prerelease1 | `main` on 2026-12-29 (not released yet) | nginx 1.24 | h2o 2.2.5 |
+| Scenario | the build of 2026-11-23 | 0.1.0-prerelease1 | `main` on 2026-12-29 | nginx 1.24 | h2o 2.2.5 |
 |---|---:|---:|---:|---:|---:|
 | `h1`: requests/s | 1,490,000 | 1,480,000 | 1,520,000 | 839,000 | 487,000 |
 | `h1`: CPU µs/request | 2.64 | 2.64 | 2.55 | 4.78 | 7.94 |
@@ -80,9 +80,9 @@ Xeon E5-2690 v2 (`server.sh cycles`, 2026-12-28; the same library on both sides 
 
 ## What a turn's order is worth
 
-**2026-12-29** (07239a78 against ce4224ba, for the next version; one core of a Xeon E5-2690 v2): on epoll a worker reads from several connections that are ready, serves them, and only then sends, where it had done the three
+**2026-12-29** (07239a78 against ce4224ba; one core of a Xeon E5-2690 v2): on epoll a worker reads from several connections that are ready, serves them, and only then sends, where it had done the three
 for one connection after the other ([Read, serve, send](../architecture/engine/workers.md#read-serve-send)). The instructions are nearly the same. What changes is how often the kernel's code and data and the program's put each other out of the caches, so
-the gain goes by how much of its own the handler needs. An ASP.NET Core application in the `Inlined` model needs much ([beside Kestrel](aspnetcore.md#a-xeon-e5-2690-v2-2026-12-29-the-next-version)). Cycles of the server's threads for one request, both libraries on the same
+the gain goes by how much of its own the handler needs. An ASP.NET Core application in the `Inlined` model needs much ([beside Kestrel](aspnetcore.md#a-xeon-e5-2690-v2-2026-12-29)). Cycles of the server's threads for one request, both libraries on the same
 core in turn, each started twelve times:
 
 | | before | now | now over before | right 95 times in a hundred |
@@ -129,17 +129,17 @@ the rings, as here. CPU cycles of both threads for one small answer, before (05e
 A connection's answers leave in one send now, where many are under way at once: HTTP/2's streams, and the requests of a pipeline, which go to the program together. One write wakes the worker for all of them. A short answer needs no memory of its own, and
 a client that waits for its answer costs two system calls and no longer four (see [Answering later](../architecture/engine/workers.md#answering-later)).
 
-**2026-12-30** (not released yet; the same machine): an answer of 1 to 4 KiB over HTTP/2 finds room beside its request as well, once there has been one that did not ([why not always](../architecture/engine/workers.md#answering-later)). CPU cycles of both threads, now over before:
+**2026-12-30** (the same machine): an answer of 1 to 4 KiB over HTTP/2 finds room beside its request as well, once there has been one that did not ([why not always](../architecture/engine/workers.md#answering-later)). CPU cycles of both threads, now over before:
 
 | 1.5 KiB | 2 KiB | 3 KiB | 4,000 octets | 128 octets | 128 octets over HTTP/1.1 | the same, pipelined |
 |---:|---:|---:|---:|---:|---:|---:|
 | **0.89** | **0.83** | **0.80** | **0.73** | 1.00 | 1.01 | 0.99 |
 
-(For the last three the library of before gave 1.00, 1.00 and 1.00 beside itself. The first four are of a program that gives no longer answers; [when a longer one takes some of it back](aspnetcore.md#larger-answers-the-next-version).)
+(For the last three the library of before gave 1.00, 1.00 and 1.00 beside itself. The first four are of a program that gives no longer answers; [when a longer one takes some of it back](aspnetcore.md#larger-answers).)
 
 ## Answers from the program's memory
 
-**2026-12-30** (not released yet; one core of a Xeon E5-2690 v2, Linux 6.12 in a virtual machine): an answer whose body the program [lends](../guide/server.md#large-answers), beside the same one copied, by one and the same library.
+**2026-12-30** (one core of a Xeon E5-2690 v2, Linux 6.12 in a virtual machine): an answer whose body the program [lends](../guide/server.md#large-answers), beside the same one copied, by one and the same library.
 CPU cycles of the server's threads for one answer, lent over copied, in turns that alternate; below 1 the lent one is the cheaper:
 
 | Who answers | | 4 KiB | 8 KiB | 16 KiB | 64 KiB | 256 KiB | 1 MiB |

@@ -5,7 +5,7 @@
 ```sh
 dotnet add package HttpAsm.Net.Http --prerelease             # HttpClient over HTTP/1.1, HTTP/2 and HTTP/3
 dotnet add package HttpAsm.Extensions.Http --prerelease      # the same under IHttpClientFactory
-dotnet add package HttpAsm.AspNetCore.Kestrel --prerelease   # an ASP.NET Core server, in its first phase
+dotnet add package HttpAsm.AspNetCore.Kestrel --prerelease   # an ASP.NET Core server, in Kestrel's place
 ```
 
 Each brings the package `HttpAsm` with it, which has `libhttpasm.so`, at exactly its own version. They are for .NET 10 and later. An
@@ -21,7 +21,7 @@ ahead of time. A build for Alpine finds the library too.
 The package `HttpAsm` is a zip archive with the library and the headers:
 
 ```sh
-curl -Lo httpasm.zip https://www.nuget.org/api/v2/package/HttpAsm/0.1.0-prerelease1
+curl -Lo httpasm.zip https://www.nuget.org/api/v2/package/HttpAsm/0.1.0-prerelease2
 unzip -q httpasm.zip -d httpasm
 gcc -O2 -I httpasm/include hello.c \
     -L httpasm/runtimes/linux-x64/native -lhttpasm -Wl,-rpath,$PWD/httpasm/runtimes/linux-x64/native -o hello
@@ -40,7 +40,7 @@ with a `PackageReference`.
 ## Debugging and profiling
 
 The library in the package has no symbols. A Release build of the same version is its symbols: the code and the data are the same octets at the
-same addresses. Build it as below from the tag, `v0.1.0-prerelease1` for this one, and name that file to the debugger, or load it in place of the
+same addresses. Build it as below from the tag, `v0.1.0-prerelease2` for this one, and name that file to the debugger, or load it in place of the
 package's.
 
 ## To build it yourself

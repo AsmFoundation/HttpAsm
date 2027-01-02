@@ -27,9 +27,9 @@ On four of its cores, with a worker on each, ten rounds (requests a second, and 
 
 Pipelined requests with `OffloadToThreadPool` take 1.6 times Kestrel's CPU here, on one core and on four. On the Xeon the two are level there (1.05x on one core, 0.97x on four). Everywhere else each of the three models costs less than Kestrel, on both machines.
 
-## A Xeon E5-2690 v2, 2026-12-29: the next version
+## A Xeon E5-2690 v2, 2026-12-29
 
-Linux 6.12 in a virtual machine, ASP.NET Core 10.0.16, HttpAsm 07239a78 (not released yet), six interleaved rounds of 3 s:
+Linux 6.12 in a virtual machine, ASP.NET Core 10.0.16, HttpAsm 07239a78 (in 0.1.0-prerelease2), six interleaved rounds of 3 s:
 
 | Scenario | Kestrel | rings, the taker (`SinglethreadDecoupled`, the default) | rings, the thread pool (`OffloadToThreadPool`) | `Inlined` |
 |---|---:|---:|---:|---:|
@@ -44,9 +44,9 @@ put each other out of the caches with every request. Now it does each of the thr
 The table is from before each request got an `HttpContext` of its own ([what an app finds](../guide/aspnetcore.md#what-an-app-finds)). That takes 1.03 (1.01 to 1.04) times the cycles over HTTP/2 and 1.04 (1.02 to 1.07) pipelined in the default model, over 36 starts of both servers, and nothing that shows over HTTP/1.1 (1.01, 1.00 to 1.02) or for a JSON answer
 (0.99, 0.99 to 1.00), over twelve; in `Inlined` between 0.96 and 1.01.
 
-## Over HTTPS and HTTP/3: the next version
+## Over HTTPS and HTTP/3
 
-**2027-01-01** (not released yet; HttpAsm 3b3902a5 on the Xeon of the sections around this one, ASP.NET Core 10.0.16; `benchmarks/aspnetcore/starts.py`): the default model beside Kestrel, each server on one processor and started twelve times, TLS 1.3 with a certificate on P-256. Kestrel's CPU cycles for one request over this server's, with the interval that is right 95 times
+**2027-01-01** (HttpAsm 3b3902a5, which is 0.1.0-prerelease2's code, on the Xeon of the sections around this one, ASP.NET Core 10.0.16; `benchmarks/aspnetcore/starts.py`): the default model beside Kestrel, each server on one processor and started twelve times, TLS 1.3 with a certificate on P-256. Kestrel's CPU cycles for one request over this server's, with the interval that is right 95 times
 in a hundred, and the least and the most that a single start said:
 
 | | Kestrel's cycles over HttpAsm's | 95 times in a hundred | a single start |
@@ -63,9 +63,9 @@ HTTPS adds some 111,000 cycles to a request of HTTP/1.1 on Kestrel and some 8,70
 
 Kestrel's HTTP/3 stands on .NET's libmsquic, and a request costs it least over few connections, so the table has four with 32 requests on each. Over one, two and eight connections it takes 5.6, 9.0 and 12.3 times the cycles (three starts).
 
-## Larger answers: the next version
+## Larger answers
 
-**2026-12-30** (not released yet; the Xeon of the two sections around this one, ASP.NET Core 10.0.16; `benchmarks/aspnetcore/starts.py`): the server gathers an application's answer until it is complete. It then copied it twice, on the thread that answered and on the connection's worker; from 1 KiB on it sends it
+**2026-12-30** (in 0.1.0-prerelease2; the Xeon of the two sections around this one, ASP.NET Core 10.0.16; `benchmarks/aspnetcore/starts.py`): the server gathers an application's answer until it is complete. It then copied it twice, on the thread that answered and on the connection's worker; from 1 KiB on it sends it
 [from where it lies](../architecture/engine/workers.md#lent-answers) now. CPU cycles of the server's threads for one answer, now over before, with the interval that is right 95 times in a hundred (8 starts of both servers for the default model, 3 for the others):
 
 | | 16 KiB | 64 KiB | 1 MiB |

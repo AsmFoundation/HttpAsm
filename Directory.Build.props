@@ -10,7 +10,7 @@
     the CI's job "packages" fails on that very push and says which (tests/packages/run.sh check).
   -->
   <PropertyGroup>
-    <Version>0.1.0-prerelease1</Version>
+    <Version>0.1.0-prerelease2</Version>
     <!-- A project becomes a package only by saying so: the four of src/ that somebody installs. The core's
          objects are in the library already, and "dotnet pack HttpAsm.slnx" had made packages of it, of the sample and of a
          benchmark. src/Directory.Build.targets has what the four share. -->

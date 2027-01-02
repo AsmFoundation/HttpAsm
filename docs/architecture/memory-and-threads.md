@@ -38,9 +38,9 @@ no buffer. Its worker does, and lends it one for as long as something is in it:
 | The input | the read that brings octets | the last of them is taken: the message answered, HTTP/2's frames handled. A request that its handler deferred keeps it, and so does half a head |
 | The output | the first octet written | the last one was sent |
 | Over TLS, a buffer for the records from the socket and one for those to it | a record that comes, or one that goes | none is in it |
-| Over TLS, the memory of the handshake (`httpasm_tls13_server_config.memory`) | the accept | the client's Finished was read and the tickets have left. A connection whose client gave a certificate keeps it, for a handler may ask for the chain, unless the program has it forgotten (`HTTPASM_TLS_FORGET`, not in 0.1.0-prerelease1): with the usual limits that is 68 KiB. TLS 1.2 keeps it as well |
-| Over HTTP/2, 21 KiB for the streams and HPACK's two tables, or more for a server with a larger table (not in 0.1.0-prerelease1) | the client's preface, and its next frames after a pause | the connection was quiet for a second |
-| Over HTTP/2, 12 KiB for the places of its streams, and twice as much each time they are full | the 133rd that is open at once, where the server allows so many (not in 0.1.0-prerelease1) | the connection was quiet for a second |
+| Over TLS, the memory of the handshake (`httpasm_tls13_server_config.memory`) | the accept | the client's Finished was read and the tickets have left. A connection whose client gave a certificate keeps it, for a handler may ask for the chain, unless the program has it forgotten (`HTTPASM_TLS_FORGET`): with the usual limits that is 68 KiB. TLS 1.2 keeps it as well |
+| Over HTTP/2, 21 KiB for the streams and HPACK's two tables, or more for a server with a larger table | the client's preface, and its next frames after a pause | the connection was quiet for a second |
+| Over HTTP/2, 12 KiB for the places of its streams, and twice as much each time they are full | the 133rd that is open at once, where the server allows so many | the connection was quiet for a second |
 | Over HTTP/2, 2 KiB for each stream that a client opens, or 5 while other threads' answers need the room: what the engine knows of it, its request's head, and a small answer | the request's HEADERS | the stream has closed and nobody owes it an answer. A head that does not fit has a block of the allocator's, and so has a longer answer |
 | Over HTTP/1.1, 20 KiB for the requests that are handed over [together](http/http1.md#the-connection): their records, and up to 1 KiB for the answer to each | the second of them | the last one is answered |
 | Over HTTP/3, the memory of the handshake: its keys, TLS's, and what the Initial and Handshake packets need | a client's first datagram | the client's last handshake packet was read, and no 0-RTT packet of its can come any more. A connection whose client gave a certificate keeps it |
@@ -61,10 +61,10 @@ octets that come out of order. How much that is at the most follows from the con
 stream slot that no stream ever had costs nothing, and neither does room that no octet ever waited in. The handshake needs another 100 KiB for a round trip or two, and leaves nothing of itself in them: the secrets are
 wiped before the next connection has that memory.
 
-**Nobody pays for who is not there** (not in 0.1.0-prerelease1). A worker finds whose a QUIC datagram is in a table of connection IDs, which grows with its
+**Nobody pays for who is not there.** A worker finds whose a QUIC datagram is in a table of connection IDs, which grows with its
 connections and shrinks behind them. So `quic_connections` is a limit and sets no memory aside. What a server over HTTP/3 with 16 workers takes before anybody has come:
 
-| `quic_connections` | 0.1.0-prerelease1 | now |
+| `quic_connections` | with a table for all of them from the start (0.1.0-prerelease1) | as it is |
 |---|---:|---:|
 | 1,024 for each worker, the default | 10.9 MiB | **1.0 MiB** |
 | 65,536, as many as the ASP.NET Core server allows | 641 MiB | **0.9 MiB** |
@@ -83,7 +83,7 @@ Clients cannot tell, but for one thing: a HEADERS frame on a stream that had end
 ends the connection either way.
 
 **Footgun:** an answer that its client does not read waits in a buffer as large as what is left of it. The kernel takes some megabytes; the rest is the worker's. A [lent](../guide/server.md#large-answers)
-one waits where it lies, once for all the clients that it goes to (not released yet).
+one waits where it lies, once for all the clients that it goes to.
 
 ## Threads
 

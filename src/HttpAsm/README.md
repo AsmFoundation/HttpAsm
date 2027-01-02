@@ -44,7 +44,7 @@ The headers and the library are in the package's folder. A `.nupkg` is a zip arc
 unpacked it to.
 
 ```sh
-httpasm=~/.nuget/packages/httpasm/0.1.0-prerelease1
+httpasm=~/.nuget/packages/httpasm/0.1.0-prerelease2
 cc hello.c -I $httpasm/include -L $httpasm/runtimes/linux-x64/native -lhttpasm \
     -Wl,-rpath,$httpasm/runtimes/linux-x64/native -o hello
 ```
@@ -64,7 +64,7 @@ finds the ABI's declarations for NASM, and the library is linked:
     <RuntimeIdentifiers>linux-x64</RuntimeIdentifiers>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="HttpAsm" Version="0.1.0-prerelease1" />
+    <PackageReference Include="HttpAsm" Version="0.1.0-prerelease2" />
   </ItemGroup>
 </Project>
 ```

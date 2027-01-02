@@ -36,12 +36,12 @@ out of the list, and nobody is served over HTTP/1.1. The server speaks TLS 1.3, 
 | Feature | Set |
 |---|---|
 | Groups and suites in the server's order | `groups`, `suites` (0: the library's order: X25519MLKEM768 first) |
-| Many names, one server | `sni`: a callback that picks another configuration by the server name, or refuses the name. The versions of TLS go with it, too (not released yet: 0.1.0-prerelease1 goes by the first configuration's) |
+| Many names, one server | `sni`: a callback that picks another configuration by the server name, or refuses the name. The versions of TLS go with it, too |
 | Tickets (resumption) | `ticket_keys` (two keys at a time, rotated with `httpasm_tls13_ticket_keys_add`) or a store of your own |
 | 0-RTT | `max_early_data`, and a replay filter (`replay`, one per process): requests in it carry `HTTPASM_REQUEST_EARLY_DATA` - answer 425 unless acting twice is harmless |
 | Client certificates | `HTTPASM_TLS_CLIENT_AUTH_REQUEST`, `_REQUIRE`, or `_POST` (asked only after the handshake) |
 | Validating them | `trust` (a trust store), with `crls`, `ct_logs`: see [Validating certificates](certificates.md) |
-| Judging them yourself | `tls_judge`, in the server's options ([below](#judging-clients-certificates); not in 0.1.0-prerelease1) |
+| Judging them yourself | `tls_judge`, in the server's options ([below](#judging-clients-certificates)) |
 | OCSP stapling | `ocsp`: one response per certificate, refreshed with a new configuration before they expire |
 | Certificate compression | `compression`: zlib, Brotli and Zstandard, precompressed at init |
 | ECH | `ech_keys` and `ech_retry` |
@@ -54,7 +54,7 @@ every field.
 ## Judging clients' certificates
 
 A configuration that asks for certificates and has no trust store proves that a client holds its certificate's key, and nothing more. What the certificate is worth you say yourself: the server asks `tls_judge` once for each connection whose client shows one, before
-anything of its requests is acted on (not in 0.1.0-prerelease1). What takes time belongs on a thread of your own:
+anything of its requests is acted on. What takes time belongs on a thread of your own:
 
 ```c
 /* options.tls_judge: on the worker, whose other connections wait for it to return. */

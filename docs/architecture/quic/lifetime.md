@@ -35,8 +35,7 @@ and nothing is said again.
 
 **Footgun:** whoever drives QUIC itself as a server needs one, or a clock of its own. In a handshake a connection goes by its own side's alone,
 and the core has no other limit that ends a handshake which its client left in the middle. HttpAsm's server has
-[that clock](../engine/timers.md#http3-each-request-by-itself), but not in 0.1.0-prerelease1: there such a client keeps its place among
-`quic_connections` for good where `max_idle_timeout` is 0.
+[that clock](../engine/timers.md#http3-each-request-by-itself).
 
 ## The last packet number
 

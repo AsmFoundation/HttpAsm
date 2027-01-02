@@ -25,8 +25,8 @@ HTTP/2's identifiers and repeats.
 ## The server
 
 **Opening.** The server's control stream opens first with SETTINGS: QPACK's table of 4,096 octets and no
-blocked stream, the server's `max_head` as the field section's limit (its `max_section` where it has one; not in
-0.1.0-prerelease1), and one reserved setting of random identifier and value, as RFC 9114 7.2.4.1 asks. Then its QPACK decoder stream. Its encoder uses the static
+blocked stream, the server's `max_head` as the field section's limit (its `max_section` where it has
+one), and one reserved setting of random identifier and value, as RFC 9114 7.2.4.1 asks. Then its QPACK decoder stream. Its encoder uses the static
 table alone, so it opens no encoder stream: every answer's section stands by itself, never blocks, and costs
 no table memory.
 
