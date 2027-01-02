@@ -1,7 +1,7 @@
 # HttpAsm 0.1.0-prerelease2 - HTTPS and HTTP/3 for ASP.NET Core in Assembly
 
 The first prerelease took your ASP.NET Core application from Kestrel over to assembly, but not over HTTPS. This one does: HTTPS, clients' certificates and HTTP/3, said in the places and the words that you use for Kestrel, and its limits and timeouts with them. What it cannot do yet stops the start and is named.
-**If you have 0.1.0-prerelease1, update.** It serves an application that asks for HTTPS in the clear and says nothing of it, and three more of its faults are about security. They come first below.
+**If you have 0.1.0-prerelease1, update.** It serves an application that asks for HTTPS in the clear and says nothing of it, and three more of its faults are about security. They come first in the breakdown.
 It came about by asking: the same application on both servers, the same clients, and every answer compared. Where the two still differ, the guide says so. Break it, and tell me how.
 
 ```csharp
@@ -45,7 +45,7 @@ All four are in 0.1.0-prerelease1.
 - **HTTPS that was asked for and not served** - the ASP.NET Core server read none of Kestrel's settings. An application whose HTTPS endpoint stood in `appsettings.json` or in `ConfigureKestrel` was served without TLS at `http://localhost:5000`, without a word. It is served over HTTPS now.
 - **A forgotten `await` could write into another client's answer** - the server used a request's `HttpContext` again for the next request of the same thread, whosever that was. In a shop with one task that nobody awaited, 350 of 400 answers to another client began with that task's line on one processor. What an application keeps of a request is that request's alone now, and ends with it.
 - **An invented token went past an HTTP/3 server's check of addresses** - a server that asks new clients to prove their address let in whoever put any octet into the token's place. The token has to hold now. And a server with a token key asks by itself, once a worker is half full.
-- **One client's octets could go to another on io_uring** - where the kernel had no memory for a send in the very moment in which a connection closed. It concerns programs in C that chose `HTTPASM_SERVER_URING`; epoll, the default, never had it, and the .NET packages run on epoll.
+- **One client's octets could go to another on io_uring** - where the kernel had no memory for a send in the very moment in which a connection closed. It concerns programs in C that chose `HTTPASM_SERVER_URING`; epoll, the default, never had it, and the .NET packages are not concerned.
 
 ### 🖥️ The ASP.NET Core Server
 
@@ -116,6 +116,7 @@ The last line is what an `HttpContext` that no other request ever sees costs. [R
 | A request's headers | 65,536 octets, 128 of them | 32,768 octets, 100 of them: large cookies need `Limits.MaxRequestHeadersTotalSize` |
 | `ConfigureKestrel`, the `Kestrel` section | no effect | they count, or the start is refused |
 | `http://localhost:5000`, `http://*:5000` | IPv4 alone | IPv4 and IPv6; under `*` an IPv4 client's address reads `::ffff:203.0.113.7` |
+| A client that does nothing | a minute for everything | 130 seconds for its next request, 30 for the rest of a request's head, then 408 |
 | Several large uploads at once over HTTP/2, from far away | 16 MiB ahead on a connection | 1 MiB: `Limits.Http2.InitialConnectionWindowSize` raises it |
 | Letters beyond ASCII in a header | Latin-1 | UTF-8: take out a line that decoded them by hand |
 | `(DefaultHttpContext)context` | worked | fails: the class is the server's own |
