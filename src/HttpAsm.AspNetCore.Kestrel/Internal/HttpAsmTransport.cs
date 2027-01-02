@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.AspNetCore.Server.Kestrel.Transport.Quic;
+using Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets;
 using Microsoft.Extensions.Logging;
 
 namespace HttpAsm.AspNetCore.Kestrel.Internal;
@@ -20,7 +21,8 @@ namespace HttpAsm.AspNetCore.Kestrel.Internal;
 /// </remarks>
 /// <param name="options">The app's options.</param>
 /// <param name="logger">Where the server logs.</param>
-internal sealed class HttpAsmTransport(HttpAsmServerOptions options, ILogger logger) : IConnectionListenerFactory, IMultiplexedConnectionListenerFactory, IConnectionListenerFactorySelector
+/// <param name="connections">The same log under the name that Kestrel has for what becomes of connections (<see cref="RefusedConnections.Category"/>).</param>
+internal sealed class HttpAsmTransport(HttpAsmServerOptions options, ILogger logger, ILogger connections) : IConnectionListenerFactory, IMultiplexedConnectionListenerFactory, IConnectionListenerFactorySelector
 {
     /// <summary>The servers that were started and are not freed yet. Under its own lock: Kestrel stops several at once.</summary>
     private readonly List<NativeServer> _servers = [];
@@ -30,6 +32,9 @@ internal sealed class HttpAsmTransport(HttpAsmServerOptions options, ILogger log
 
     /// <summary>The app's settings for QUIC (<c>UseQuic</c>), all of which the server can do; Kestrel's defaults until they are set.</summary>
     internal QuicTransportOptions Quic { get; set; } = new();
+
+    /// <summary>The app's settings for Kestrel's sockets (<c>UseSockets</c>), likewise.</summary>
+    internal SocketTransportOptions Sockets { get; set; } = new();
 
     /// <summary>What the server refused last as Kestrel asked for a listener (null: nothing). Kestrel lets go of it where it was for one of the two addresses of "localhost", and says that it could not listen there.</summary>
     internal NotSupportedException? Refusal { get; private set; }
@@ -172,7 +177,9 @@ internal sealed class HttpAsmTransport(HttpAsmServerOptions options, ILogger log
         {
             if (watched.IsHttps)
                 tls = new TlsEndpoint(watched.Name, watched.Https!, protocols, watched.HidesHttp3, Quic, logger);
-            NativeServer server = NativeServer.Start(Dispatchers!(), options, protocols, tls, four, six, port, logger);
+            // Clients are sent away where the app has a limit, and over QUIC where a worker's own is reached (QuicConfiguration.Connections). Nobody need look at the count of any other.
+            RefusedConnections? refused = options.Limits.MaxConcurrentConnections is null && (protocols & HttpProtocols.Http3) == 0 ? null : new RefusedConnections(() => watched.Name, connections);
+            NativeServer server = NativeServer.Start(Dispatchers!(), options, Sockets, protocols, tls, four, six, port, refused, logger);
             lock (_servers)
                 _servers.Add(server);
             return server;

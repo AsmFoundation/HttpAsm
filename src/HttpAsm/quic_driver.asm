@@ -25,7 +25,7 @@
 ; stateless reset (RFC 9000 10.3: the token from the ID under the configuration's static key, the reset smaller than
 ; what it answers). (M4 step 12a) A client's Initial the worker will not take - past its connection cap, while it stops,
 ; with no memory for one - gets CONNECTION_REFUSED in an Initial (RFC 9000 5.2.2-5: httpasm_quic_send_refusal), (M5's
-; client, C5) and so does what else comes of that client within QD_REFUSED_FOR, room or not. Version
+; client, C5) and so does what else comes of that client within QD_HELLO_FOR, room or not. Version
 ; Negotiations, refusals and resets come from a bucket of QD_REPLY_BURST, refilled at QD_REPLY_RATE a second: a flood of
 ; spoofed datagrams gets no more answers than that, so the server is no amplifier. A Retry is
 ; smaller than the Initial that asked for it and needs no bucket. Anything else is dropped.
@@ -1435,6 +1435,63 @@ qd_lent_back:
     jmp     ha_buffer_give                  ; (a tail call)
 
 ; -----------------------------------------------------------------------------
+; qd_hello_note: a client's hello was answered without a connection: what else comes of it within QD_HELLO_FOR is known from here on (qd_hello_known).
+;   In: r12 = the quicw, rdi = the client (qhello.client), rsi = the list (struc qhellos: quicw.refused or .asked). Clobbers rax, rdx.
+; qd_hello_known: whether a hello is one that was answered so lately.
+;   In: the same. Out: eax = 1: it is, or 0. Clobbers rcx, rdx, rsi.
+; -----------------------------------------------------------------------------
+align 16
+qd_hello_note:
+    mov     edx, [rsi + qhellos.next]
+    inc     dword [rsi + qhellos.next]
+    and     edx, QD_HELLOS - 1
+    shl     edx, QHELLO_SHIFT
+    mov     rax, [r12 + quicw.now]
+    add     rax, QD_HELLO_FOR
+    mov     [rsi + qhellos.last + rdx + qhello.client], rdi
+    mov     [rsi + qhellos.last + rdx + qhello.until], rax
+    mov     [rsi + qhellos.until], rax
+    ret
+
+align 16
+qd_hello_known:
+    xor     eax, eax
+    mov     rcx, [r12 + quicw.now]
+    cmp     rcx, [rsi + qhellos.until]
+    jae     .out                            ; nobody was
+    lea     rdx, [rsi + qhellos_size]
+    add     rsi, qhellos.last
+.look:
+    cmp     [rsi + qhello.client], rdi
+    jne     .other
+    cmp     rcx, [rsi + qhello.until]
+    jb      .known
+.other:
+    add     rsi, qhello_size
+    cmp     rsi, rdx
+    jb      .look
+.out:
+    ret
+.known:
+    inc     eax
+    ret
+
+; -----------------------------------------------------------------------------
+; qd_handshaken: a connection's handshake is over, or given up: it is no more one of those that may come from invented addresses.
+;   In: rbx = the worker, r12 = its quicw, r13 = the connection, with QF_HANDSHAKE. Clobbers rax.
+; -----------------------------------------------------------------------------
+align 16
+qd_handshaken:
+    and     dword [r13 + qconn.flags], ~QF_HANDSHAKE
+    dec     dword [r12 + quicw.handshakes]
+    test    dword [r13 + qconn.flags], QF_COUNTED
+    jz      .out
+    mov     rax, [rbx + worker.server]
+    lock dec dword [rax + server.open + HA_OPEN_HANDSHAKES * 4]
+.out:
+    ret
+
+; -----------------------------------------------------------------------------
 ; qd_start_connection: a client's first Initial (of a version the configuration accepts). (M4 step 12a) Refused while the
 ; worker stops, holds its cap of connections or has no memory for one - with an Initial carrying CONNECTION_CLOSE,
 ; CONNECTION_REFUSED (RFC 9000 5.2.2-5: httpasm_quic_send_refusal), when the stateless reply bucket allows, so its
@@ -1454,6 +1511,13 @@ qd_lent_back:
 ; and the next client was refused. Of the places, not of the cap: beside 600 established connections of 1,024 invented
 ; ones would have the other 424 before they were 512. With C places, c connections and h handshakes among them
 ; that is h >= (C - (c - h)) / 2, or h >= C - c.
+;   (2027-01-01) The server as a whole may have a limit too (server.max_connections), which every worker counts in: one client more is refused as at the cap. Nor do invented
+; addresses get the last of these places, whatever was said of Retries but HTTPASM_QUIC_RETRY_NEVER: the same sum with the places that the server has left, and with the handshakes
+; of all workers (HA_OPEN_HANDSHAKES), for one that knew its own alone would let in as many again as there are others. Who is refused for want of a place, the worker's or the server's, is
+; counted, and told of (ha_place_refused), once: what else comes of its hello is known by then.
+;   (2027-01-01) Nor does the rest of a hello open a connection whose beginning was asked for a Retry (quicw.asked): its client starts anew under the ID that the Retry gave it, and would
+; never go on with that one. It held its place until the handshake's time was over, where the server had no reason to ask any more as it came: one that stood just at the number of handshakes
+; where the asking begins, or had one place left. It is asked again, which its client passes over (RFC 9000 17.2.5.2). Nor is that client told of as refused then, which comes back in a moment.
 ;   In: rbx = the worker, r12 = its quicw, rdi = the header view, rsi = the datagram, edx = its octets, rcx = its path,
 ;   r8d = its ECN mark. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -1465,7 +1529,9 @@ SC_ECN      equ 32
 SC_PROVE    equ 36      ; not 0: its address has to be proven first
 SC_BURST    equ 40      ; an httpasm_quic_burst for a Retry (48)
 SC_SCID     equ 88      ; httpasm_quic_scid's pointer
-SC_FRAME    equ 96      ; one push and 96: rsp aligned for the calls
+SC_FULL     equ 96      ; not 0: there is no place for it
+SC_CLIENT   equ 104     ; who it is (qhello.client)
+SC_FRAME    equ 112     ; one push and 112: rsp aligned for the calls
 
 align 16
 qd_start_connection:
@@ -1477,33 +1543,61 @@ qd_start_connection:
     mov     [rsp + SC_PATH], rcx
     mov     [rsp + SC_ECN], r8d
     mov     dword [rsp + SC_PROVE], 0
+    mov     rax, [rdi + httpasm_quic_header_view.dcid]
+    mov     rax, [rax]                      ; (whatever the ID's length: a datagram that starts a connection has 1,200 octets)
+    mov     [rsp + SC_CLIENT], rax
     cmp     dword [rbx + worker.stopping], 0
     jne     .refuse                         ; a stopping worker starts nothing
     mov     rax, [rbx + worker.server]
+    xor     edx, edx                        ; (1 where a place is missing)
     mov     ecx, [r12 + quicw.conns]
     cmp     ecx, [rax + server.quic_connections]
-    jae     .refuse                         ; at the cap
-    mov     rcx, [r12 + quicw.now]
-    cmp     rcx, [r12 + quicw.refused_until]
-    jb      .refused_lately                 ; (C5) somebody was: is it this one's hello that goes on?
-.stranger:
+    setae   dl                              ; the worker is at the cap
+    mov     ecx, [rax + server.max_connections]
+    test    ecx, ecx
+    jz      .counted
+    cmp     [rax + server.open + HA_OPEN_QUIC * 4], ecx
+    jb      .counted
+    mov     edx, 1                          ; or the server at its limit
+.counted:
+    mov     [rsp + SC_FULL], edx
+    mov     rdi, [rsp + SC_CLIENT]          ; (C5) Somebody may have been refused lately: is it this one's hello that goes on?
+    lea     rsi, [r12 + quicw.refused]
+    call    qd_hello_known
+    test    eax, eax
+    jnz     .refuse_again                   ; (not noted anew: once there is room, nobody is refused for longer than that)
+    cmp     dword [rsp + SC_FULL], 0
+    jne     .full
+    mov     rax, [rbx + worker.server]
     ; A Retry first?
     test    dword [rax + server.flags], HTTPASM_SERVER_QUIC_RETRY
     jnz     .retry_asked
     mov     ecx, [rax + server.quic_retry_above]
+    cmp     ecx, HTTPASM_QUIC_RETRY_NEVER
+    je      .accept
     test    ecx, ecx
     jnz     .retry_judged
     mov     ecx, [rax + server.quic_connections]
     sub     ecx, [r12 + quicw.conns]        ; (1 at the least: the cap is looked at above, so the first client is never asked)
 .retry_judged:
     cmp     [r12 + quicw.handshakes], ecx
+    jae     .retry_asked
+    mov     ecx, [rax + server.max_connections]
+    test    ecx, ecx
+    jz      .accept
+    sub     ecx, [rax + server.open + HA_OPEN_QUIC * 4]     ; (0 where another worker's client took the last one just now: by the time that this one has proven its address there may be another)
+    cmp     [rax + server.open + HA_OPEN_HANDSHAKES * 4], ecx
     jb      .accept
 .retry_asked:
     mov     dword [rsp + SC_PROVE], 1
     mov     rdi, [rsp + SC_VIEW]
     cmp     qword [rdi + httpasm_quic_header_view.token_length], 0
-    jne     .accept                         ; a token came: the core says whether it proves anything (.unproven)
+    jne     .judge_token                    ; a token came: the core says whether it proves anything (.unproven)
 .ask:
+    mov     rdi, [rsp + SC_CLIENT]          ; (2027-01-01) known from here on, as who is refused
+    lea     rsi, [r12 + quicw.asked]
+    call    qd_hello_note
+.ask_again:
     call    ha_udp_slot
     lea     rdi, [r12 + quicw.config]
     mov     rsi, [rsp + SC_VIEW]
@@ -1527,6 +1621,13 @@ qd_start_connection:
     call    ha_udp_commit
     jmp     .out
 .accept:
+    ; Nobody need prove an address just now. But who was asked to a moment ago is on the way with that: this is the rest of the hello from before.
+    mov     rdi, [rsp + SC_CLIENT]
+    lea     rsi, [r12 + quicw.asked]
+    call    qd_hello_known
+    test    eax, eax
+    jnz     .ask_again
+.judge_token:
     call    qd_new
     test    rax, rax
     ; (Mutation testing: a survivor - no test can fail this allocation; tests/native/faults.c's sweep does, and
@@ -1554,6 +1655,20 @@ qd_start_connection:
     je      .not_started
     cmp     eax, -3
     je      .unproven
+    cmp     eax, -2
+    je      .started                        ; (it goes with this turn's sends: it needs no place)
+    ; (2027-01-01) A place, where the server has only so many, and not before its datagram opened: noise that had one for as long as it takes to find that out could send another worker's client away.
+    mov     rdi, [rbx + worker.server]
+    mov     esi, HA_OPEN_QUIC
+    mov     ecx, [rdi + server.max_connections]
+    call    ha_place_take
+    test    eax, eax
+    js      .outrun
+    neg     eax
+    and     eax, QF_COUNTED
+    mov     [r13 + qconn.flags], eax        ; its to give back, where anybody counts (qd_new: no other flag so far)
+    xor     eax, eax                        ; (accept's answer again)
+.started:
     ; Started: counted, listed, routed. (-2: started and closing already - its close goes out with the send pass,
     ; which then ends it.) The list's head goes through rcx: eax still holds accept's answer for the test below - until
     ; 2026-12-08 the head went through rax, the test compared the old head's low half with -2, and a connection the
@@ -1574,6 +1689,10 @@ qd_start_connection:
     or      dword [r13 + qconn.flags], QF_HANDSHAKE
     inc     dword [r12 + quicw.handshakes]
     mov     rax, [rbx + worker.server]
+    test    dword [r13 + qconn.flags], QF_COUNTED
+    jz      .handshake_counted
+    lock inc dword [rax + server.open + HA_OPEN_HANDSHAKES * 4]
+.handshake_counted:
     ; From here on its handshake is waited for. (Looked at once the shortest of all times is over: who is through by then has all of the next one.)
     mov     rcx, [r12 + quicw.clients]
     mov     [r13 + qconn.since], rcx
@@ -1654,36 +1773,29 @@ qd_start_connection:
     mov     rdi, r13
     call    free wrt ..plt
     jmp     .ask
-.refused_lately:
-    mov     rdi, [rsp + SC_VIEW]
-    mov     rdi, [rdi + httpasm_quic_header_view.dcid]
-    mov     rdi, [rdi]                      ; (whatever the ID's length: a datagram that starts a connection has 1,200 octets)
-    lea     rdx, [r12 + quicw.refused]
-    lea     rsi, [rdx + QD_REFUSED * qrefused_size]
-.look:
-    cmp     [rdx + qrefused.client], rdi
-    jne     .other
-    cmp     rcx, [rdx + qrefused.until]
-    jb      .refuse_again                   ; (not noted anew: once there is room, nobody is refused for longer than that)
-.other:
-    add     rdx, qrefused_size
-    cmp     rdx, rsi
-    jb      .look
-    jmp     .stranger
+.outrun:
+    ; Another worker's client has taken the last place since the server's were counted above. This one's connection had begun, and has secrets.
+    call    qd_wipe
+    mov     rdi, r13
+    call    free wrt ..plt
+.full:
+    ; No place. Whoever is on the way with a proof of its address learns that once it is back, if there is none by then either.
+    mov     rdi, [rsp + SC_CLIENT]
+    lea     rsi, [r12 + quicw.asked]
+    call    qd_hello_known
+    test    eax, eax
+    jnz     .ask_again
+    ; The program hears of it, and who it was - by an address that nobody has proven.
+    mov     rdi, [rbx + worker.server]
+    mov     rsi, [rsp + SC_PATH]
+    add     rsi, httpasm_quic_path.remote
+    mov     edx, HTTPASM_REFUSED_QUIC
+    call    ha_place_refused
 .refuse:
     ; (C5) Known from here on, whether the bucket lets it be told or not.
-    mov     edx, [r12 + quicw.refused_next]
-    inc     dword [r12 + quicw.refused_next]
-    and     edx, QD_REFUSED - 1
-    shl     edx, QREFUSED_SHIFT
-    mov     rdi, [rsp + SC_VIEW]
-    mov     rdi, [rdi + httpasm_quic_header_view.dcid]
-    mov     rdi, [rdi]
-    mov     rax, [r12 + quicw.now]
-    add     rax, QD_REFUSED_FOR
-    mov     [r12 + quicw.refused + rdx + qrefused.client], rdi
-    mov     [r12 + quicw.refused + rdx + qrefused.until], rax
-    mov     [r12 + quicw.refused_until], rax
+    mov     rdi, [rsp + SC_CLIENT]
+    lea     rsi, [r12 + quicw.refused]
+    call    qd_hello_note
 .refuse_again:
     ; (M4 step 12a) Refused: CONNECTION_REFUSED in an Initial of ours (RFC 9000 5.2.2-5), when the stateless reply
     ; bucket allows - a flood of spoofed Initials earns no more replies than the bucket, each far smaller than what it
@@ -1889,8 +2001,7 @@ qd_events:
 .connected:
     test    dword [r13 + qconn.flags], QF_HANDSHAKE
     jz      .handshaken
-    and     dword [r13 + qconn.flags], ~QF_HANDSHAKE
-    dec     dword [r12 + quicw.handshakes]
+    call    qd_handshaken
 .handshaken:
     mov     esi, [r13 + qconn.odcid_length]
     test    esi, esi
@@ -2192,6 +2303,13 @@ qd_send:
     jnz     .end
     cmp     eax, HTTPASM_QUIC_STATE_CLOSING
     jb      .deadline
+    ; It is over, but for the three probe timeouts in which it answers what is still on its way (RFC 9000 10.2): its place is another's, unless the program still has a request
+    ; of its.
+    cmp     dword [r13 + qconn.deferred], 0
+    jne     .place_kept
+    mov     rdi, r13
+    call    qd_uncount
+.place_kept:
     cmp     dword [rbx + worker.stopping], 0
     jne     .end                            ; closing or draining while the worker stops: done
 .deadline:
@@ -2270,7 +2388,7 @@ qd_end:
 .counted:
     test    dword [r13 + qconn.flags], QF_HANDSHAKE
     jz      .handshake_counted
-    dec     dword [r12 + quicw.handshakes]
+    call    qd_handshaken
 .handshake_counted:
     dec     dword [r12 + quicw.conns]
     test    dword [r13 + qconn.flags], QF_HELD
@@ -2290,6 +2408,25 @@ qd_end:
     ret
 
 ; -----------------------------------------------------------------------------
+; qd_uncount: a connection over QUIC gives its place back (ha_place_take), if it has one: once, however often it is asked. One that closes in its handshake is none of the server's handshakes
+; either from here on.
+;   In: rdi = the connection. Clobbers rax.
+; -----------------------------------------------------------------------------
+align 16
+qd_uncount:
+    test    dword [rdi + qconn.flags], QF_COUNTED
+    jz      .out
+    and     dword [rdi + qconn.flags], ~QF_COUNTED
+    mov     rax, [rdi + qconn.worker]
+    mov     rax, [rax + worker.server]
+    lock dec dword [rax + server.open + HA_OPEN_QUIC * 4]
+    test    dword [rdi + qconn.flags], QF_HANDSHAKE
+    jz      .out
+    lock dec dword [rax + server.open + HA_OPEN_HANDSHAKES * 4]
+.out:
+    ret
+
+; -----------------------------------------------------------------------------
 ; ha_qd_release: a zombie connection's last owed answer came (handle_completions): its memory goes.
 ;   In: rdi = the connection (QF_ZOMBIE, deferred 0). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -2302,13 +2439,15 @@ ha_qd_release:
 .end:
 
 ; -----------------------------------------------------------------------------
-; ha_qd_gone: nobody names the connection any more: what the program kept with it goes back to it (options.connection_end), as a TCP connection's does in
-; ha_conn_free, and the memory goes.
+; ha_qd_gone: nobody names the connection any more: its place is another's, where it has that still (it closed in the middle of a request), what the program kept
+; with it goes back to it (options.connection_end), as a TCP connection's does in ha_conn_free, and the memory goes.
 ;   In: rdi = the connection (its TLS wiped). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global ha_qd_gone:function hidden (ha_qd_gone.end - ha_qd_gone)
 ha_qd_gone:
+    times -(ha_qd_gone - ha_qd_release.end != 0) db 0   ; (ha_qd_release runs on into this: what came between the two would end it, and nobody would free the connection)
     push    rdi                             ; (aligned for the calls)
+    call    qd_uncount
     mov     rsi, [rdi + qconn.kept]
     test    rsi, rsi
     jz      .free

@@ -904,6 +904,12 @@ internal static class ServerIo
 
     /// <summary>HTTPASM_SERVER_HTTP3_ONLY: QUIC's sockets alone, and no TCP listener. Create refuses it without a QUIC configuration, and beside what is TCP's: a TLS configuration, <see cref="Http1Only"/>, <see cref="Http2Only"/>, HTTPASM_SERVER_NO_ALT_SVC.</summary>
     public const ushort Http3Only = 0x0200;
+
+    /// <summary>HTTPASM_SERVER_NAGLE: Nagle's algorithm stays on for the connections over TCP. Create refuses it where nothing listens over TCP.</summary>
+    public const ushort Nagle = 0x0400;
+
+    /// <summary>HTTPASM_REFUSED_QUIC, and no flag of a server's: what <see cref="ServerOptions.ConnectionRefused"/> is told of a client that came over QUIC.</summary>
+    public const uint RefusedQuic = 1;
 }
 
 /// <summary>httpasm_h2_limits (httpasm.h): what one HTTP/2 connection of a server may take, 32 octets; zero fields take the defaults.</summary>
@@ -976,7 +982,7 @@ internal struct ServerTimes
     public const uint NoLimit = 0xFFFFFFFF;
 }
 
-/// <summary>httpasm_server_options (httpasm.h): 248 octets since the clients' times, 216 since HTTP/2's own limits and 184 since those on a part of a head (all 2027-01-01); 168 since the judge of clients' certificates and the connection's end
+/// <summary>httpasm_server_options (httpasm.h): 272 octets since the limit on connections, 248 since the clients' times, 216 since HTTP/2's own limits and 184 since those on a part of a head (all 2027-01-01); 168 since the judge of clients' certificates and the connection's end
 /// (2026-12-31); 136 from phase G's two pointers on, which joined after M4 step 11b's xdp_ifindex and its padding (120
 /// then, 112 from 6b's QUIC fields; the merge into M5's branch, 2026-12-12); zero fields take their defaults.</summary>
 [StructLayout(LayoutKind.Sequential)]
@@ -1085,6 +1091,18 @@ internal unsafe struct ServerOptions
 
     /// <summary>How long clients are waited for.</summary>
     public ServerTimes Times;
+
+    /// <summary>Connections at once, all workers' together: of TCP's and of QUIC's each so many (0: no such limit). One more is closed as it comes.</summary>
+    public uint MaxConnections;
+
+    /// <summary>Connections over TCP that may wait until a worker accepts them, for each worker and family (0: 4,096); refused where nothing listens over TCP.</summary>
+    public uint Backlog;
+
+    /// <summary>httpasm_connection_refused_fn: void (*)(void *context, const httpasm_address *peer, uint32_t flags), on the worker, for each client that is sent away for want of a place; 0: nobody hears of them.</summary>
+    public nint ConnectionRefused;
+
+    /// <summary><see cref="ConnectionRefused"/>'s first argument.</summary>
+    public nint ConnectionRefusedContext;
 }
 
 /// <summary>The constants of httpasm.h that the tests use.</summary>

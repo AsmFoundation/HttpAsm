@@ -197,26 +197,7 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
             _delivery = NativeDelivery.Ring;
             _takerRuns = !options.OffloadToThreadPool;
         }
-        _look = LookTimer();
-    }
-
-    /// <summary>The timer that looks at the buffers of larger answers, not started: outside the flow of whoever makes the server, for a timer runs in the flow that it was made in, and would hold
-    /// on to what is in it, the host's own activity say, for the server's life.</summary>
-    /// <returns>The timer.</returns>
-    private Timer LookTimer()
-    {
-        bool flows = !ExecutionContext.IsFlowSuppressed();
-        if (flows)
-            ExecutionContext.SuppressFlow();
-        try
-        {
-            return new Timer(static state => Unsafe.As<Dispatcher<TContext>>(state!).Look(), this, Timeout.Infinite, Timeout.Infinite);
-        }
-        finally
-        {
-            if (flows)
-                ExecutionContext.RestoreFlow();
-        }
+        _look = FlowlessTimer.Create(static state => Unsafe.As<Dispatcher<TContext>>(state!).Look(), this);
     }
 
     /// <inheritdoc/>

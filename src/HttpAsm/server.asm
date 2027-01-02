@@ -214,6 +214,11 @@ httpasm_server_create:
     jne     .fail
     cmp     qword [r12 + httpasm_server_options.quic], 0
     jne     .fail
+    mov     ecx, [r12 + httpasm_server_options.max_connections]     ; (nobody comes, so nobody can be one too many, wait, or be waited with)
+    or      ecx, [r12 + httpasm_server_options.backlog]
+    jnz     .fail
+    test    word [r12 + httpasm_server_options.flags], HTTPASM_SERVER_NAGLE
+    jnz     .fail
     jmp     .delivery_checked
 .delivery_one:
     cmp     ecx, 1
@@ -252,6 +257,10 @@ httpasm_server_create:
     jne     .fail
     cmp     qword [r12 + httpasm_server_options.quic], 0
     je      .fail
+    cmp     dword [r12 + httpasm_server_options.backlog], 0
+    jne     .fail                           ; (QUIC has no queue before the workers, and nothing of Nagle's)
+    test    word [r12 + httpasm_server_options.flags], HTTPASM_SERVER_NAGLE
+    jnz     .fail
 .alone_checked:
     ; (2026-12-30) The same of its limits' flags, of which a server reads one: HTTPASM_H1_JOIN_FOLDS is for an answer's trailers, and joined in a
     ; request's it would read what the proxy before it read in another way.
@@ -590,6 +599,19 @@ httpasm_server_create:
     movdqu  [rbx + server.tls_judge], xmm0  ; (and its context: tls.asm's tls_ask)
     movdqu  xmm0, [r12 + httpasm_server_options.connection_end]
     movdqu  [rbx + server.connection_end], xmm0     ; (and its own: ha_conn_free)
+    movdqu  xmm0, [r12 + httpasm_server_options.connection_refused]
+    movdqu  [rbx + server.connection_refused], xmm0 ; (and its own: accept_all, and quic_driver.asm's qd_start_connection)
+    mov     eax, [r12 + httpasm_server_options.max_connections]
+    mov     [rbx + server.max_connections], eax
+    mov     ecx, HA_LINGERERS
+    cmp     eax, ecx
+    cmovb   eax, ecx
+    mov     [rbx + server.max_lingering], eax   ; (without a limit nobody is counted, and nobody asks for this one)
+    mov     eax, [r12 + httpasm_server_options.backlog]
+    mov     ecx, HA_LISTEN_BACKLOG
+    test    eax, eax
+    cmovz   eax, ecx
+    mov     [rbx + server.backlog], eax     ; (however large: the kernel cuts it to net.core.somaxconn)
     mov     eax, [r12 + httpasm_server_options.workers]
     test    eax, eax
     jnz     .count_set
@@ -1069,7 +1091,7 @@ open_listener:
     test    eax, eax
     js      .failed
     mov     edi, [rsp + LS_FD]
-    mov     esi, HA_LISTEN_BACKLOG
+    mov     esi, [r12 + server.backlog]
     mov     eax, SYS_listen
     syscall
     test    eax, eax
@@ -1776,6 +1798,17 @@ httpasm_server_workers:
 .end:
 
 ; -----------------------------------------------------------------------------
+; uint64_t httpasm_server_connections_refused(const httpasm_server *server)
+;   How many clients were sent away for want of a place since create (ha_place_refused), over every start. An aligned load: whole, whichever worker counts meanwhile.
+; -----------------------------------------------------------------------------
+global httpasm_server_connections_refused:function (httpasm_server_connections_refused.end - httpasm_server_connections_refused)
+align 16
+httpasm_server_connections_refused:
+    mov     rax, [rdi + server.refused]
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_collect: ring delivery (the ASP.NET Core server's SinglethreadDecoupled, docs/DESIGN.md
 ; section 7) - a complete request its worker deferred itself joins the turn's list; the turn's end
 ; publishes the list (worker_main's .events_done). A full list goes at once (HTTP/2 can complete
@@ -2417,7 +2450,7 @@ arm_listener:
 ; EAGAIN). When accept4 runs out of descriptors or memory, the worker's listeners rest
 ; (pause_accept). A new connection has no buffers: it borrows them when it has something to read (buffers.asm), so one that
 ; never says anything costs its record alone. Each connection keeps its client's address (phase G: httpasm_exchange_peer, and
-; the options' tls_select before its handshake): accept4 writes it as part of the call, the kernel
+; the options' tls_select before its handshake, and their connection_refused for one too many): accept4 writes it as part of the call, the kernel
 ; copying octets it holds anyway, so there is no getpeername later. (Phase G merged into M5's
 ; branch, 2026-12-12: M4's IPv6 listener gives a sockaddr_in6, so the room is 28 octets. Since
 ; 2026-12-18 the connection keeps either family whole, as an httpasm_address - an IPv6 client is
@@ -2486,6 +2519,17 @@ accept_all:
     mov     eax, [rsp + AA_ADDRESS + 4]     ; sockaddr_in: the address at 4, network order
     mov     [r14 + conn.peer + httpasm_address.address], eax
 .addressed:
+    ; (2027-01-01) A place for it, where the server has only so many.
+    mov     rdi, r12
+    xor     esi, esi
+    times -(HA_OPEN_TCP != 0) db 0
+    mov     ecx, [r12 + server.max_connections]
+    call    ha_place_take
+    test    eax, eax
+    js      .full
+    neg     eax
+    and     eax, C_COUNTED
+    mov     [r14 + conn.flags], eax         ; its to give back, where anybody counts (calloc: no other flag so far)
     ; HTTPS: the connection's TLS layer (tls.asm). A configuration the engine refuses now (edited
     ; since create checked it) or no memory: the connection closes, nothing said.
     cmp     qword [r12 + server.tls], 0
@@ -2495,7 +2539,9 @@ accept_all:
     test    eax, eax
     jnz     .free_conn
 .cleartext:
-    ; TCP_NODELAY: responses leave as soon as they are written (each flush is one whole batch).
+    ; TCP_NODELAY: responses leave as soon as they are written (each flush is one whole batch). Nagle's algorithm is on by itself, for who wants it.
+    test    dword [r12 + server.flags], HTTPASM_SERVER_NAGLE
+    jnz     .sockets_own
     mov     dword [rsp + AA_OPTION], 1
     mov     edi, r13d
     mov     esi, IPPROTO_TCP
@@ -2504,6 +2550,7 @@ accept_all:
     mov     r8d, 4
     mov     eax, SYS_setsockopt
     syscall
+.sockets_own:
     ; The worker's wait: epoll registers it now; io_uring arms its poll at the next
     ; submission (it is pending; its counts belong to this ring).
     cmp     dword [rbx + worker.uring], 0
@@ -2536,6 +2583,12 @@ accept_all:
     cmovne  esi, eax
     call    ha_clock_set
     jmp     .next
+.full:
+    ; One too many: it closes at once, and the program hears whose it was.
+    mov     rdi, r12
+    lea     rsi, [r14 + conn.peer]
+    xor     edx, edx                        ; (it came over TCP)
+    call    ha_place_refused
 .free_conn:
     mov     rdi, r14
     call    ha_conn_free

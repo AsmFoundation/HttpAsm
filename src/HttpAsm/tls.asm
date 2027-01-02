@@ -1080,6 +1080,8 @@ ha_tls_flush:
     call    ha_conn_drained
     test    dword [rbx + conn.flags], C_CLOSE_AFTER
     jz      .interest
+    mov     rdi, rbx
+    call    ha_conn_lingers                 ; its place is another's before any of what follows is said
     test    dword [r12 + tlsc.flags], TC_FAILED | TC_CLOSING
     jnz     .closing_sent
     ; HTTP/2's own last word comes before TLS's (RFC 9113 6.8): a GOAWAY, where nothing has said it yet. That is so where the peer's end closes the connection, behind the last answer (ha_conn_drive); the close

@@ -771,7 +771,7 @@ public sealed class QuicServerTests
     /// <param name="dcid">The Destination Connection ID (0-20 octets for versions 1 and 2).</param>
     /// <param name="size">The datagram's octets (at least the header's and 2 more).</param>
     /// <returns>The datagram.</returns>
-    private static byte[] LongHeader(byte first, uint version, byte[] dcid, int size)
+    internal static byte[] LongHeader(byte first, uint version, byte[] dcid, int size)
     {
         byte[] d = new byte[size];
         int at = 0;

@@ -347,6 +347,12 @@ internal static unsafe class OwnSocket
     /// <summary>TCP_ESTABLISHED: neither end has closed.</summary>
     private const int Established = 1;
 
+    /// <summary>TCP_LISTEN: a listener.</summary>
+    private const int Listens = 10;
+
+    /// <summary>TCP_NODELAY of linux/tcp.h: nothing waits for an acknowledgment to go with.</summary>
+    private const int TcpNoDelay = 1;
+
     /// <summary>
     /// Has the kernel tell a connected UDP socket of the library's that nobody took a datagram of it (ICMP), though the library sent none: an octet goes from it to a port of the loopback address that is nobody's. Returns once the library has
     /// read that. So a refusal comes when a test wants it, and not when a datagram leaves.
@@ -505,6 +511,48 @@ internal static unsafe class OwnSocket
         {
             throw new InvalidOperationException("the socket never had anything to read, nor an end");
         }
+    }
+
+    /// <summary>The listeners over TCP that this process has at a port: a server of the library's has one for each worker and family.</summary>
+    /// <param name="port">The port.</param>
+    /// <returns>Their descriptors, the library's: not to be closed.</returns>
+    public static List<int> Listeners(int port)
+    {
+        byte* address = stackalloc byte[128];                               // sockaddr_storage
+        var found = new List<int>();
+        foreach (string entry in Directory.EnumerateFileSystemEntries("/proc/self/fd"))
+        {
+            int fd = int.Parse(Path.GetFileName(entry), System.Globalization.CultureInfo.InvariantCulture);
+            int length = 128, four = sizeof(int);
+            if (Native.SocketName(fd, address, ref length) == 0 && *(ushort*)address is 2 or 10 && ((address[2] << 8) | address[3]) == port     // (AF_INET, AF_INET6)
+                && Native.GetSocketOption(fd, SolTcp, TcpInfo, out int info, ref four) == 0 && (byte)info == Listens)
+            {
+                found.Add(fd);
+            }
+        }
+
+        return found;
+    }
+
+    /// <summary>How many connections a listener has room for that nobody accepted yet: what listen(2) was told, or net.core.somaxconn where that is less. (The kernel lets one more in than it says.)</summary>
+    /// <param name="listener">Its descriptor (<see cref="Listeners"/>).</param>
+    /// <returns>The number.</returns>
+    /// <exception cref="InvalidOperationException">The kernel does not say.</exception>
+    public static int Backlog(int listener)
+    {
+        byte* info = stackalloc byte[32];                                   // struct tcp_info, to its tcpi_sacked: for a listener that is its backlog
+        int length = 32;
+        return Native.GetSocketOption(listener, SolTcp, TcpInfo, info, ref length) == 0 && length == 32 ? *(int*)(info + 28) : throw new InvalidOperationException("the kernel does not say how many may wait");
+    }
+
+    /// <summary>Whether a connection sends what it is given at once, and keeps nothing back for an acknowledgment (TCP_NODELAY): Nagle's algorithm is off.</summary>
+    /// <param name="socket">The descriptor (<see cref="To"/>).</param>
+    /// <returns>True: it does.</returns>
+    /// <exception cref="InvalidOperationException">The kernel does not say.</exception>
+    public static bool SendsAtOnce(int socket)
+    {
+        int length = sizeof(int);
+        return Native.GetSocketOption(socket, SolTcp, TcpNoDelay, out int on, ref length) == 0 ? on != 0 : throw new InvalidOperationException("the kernel does not say whether it waits");
     }
 
     /// <summary>The library's end of a connection to an origin of this process.</summary>

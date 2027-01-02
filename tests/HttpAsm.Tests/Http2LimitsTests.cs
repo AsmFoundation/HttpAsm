@@ -774,7 +774,8 @@ public sealed class Http2LimitsTests
         Platform.RequireLinuxX64();
         (byte[] Block, uint Table)[] usual = Blocks(default);
         Assert.NotEqual(0x20, usual[0].Block[0] & 0xE0);
-        Assert.True(usual[1].Block.Length < usual[0].Block.Length / 2, $"{usual[0].Block.Length} and then {usual[1].Block.Length} octets");
+        int least = usual.Skip(1).Min(static one => one.Block.Length);      // (one of them may have a Date of its own, 32 octets, where a second has just gone by: CI, 2027-01-01)
+        Assert.True(least < usual[0].Block.Length / 2, $"{usual[0].Block.Length} and then {least} octets");
         Assert.True(usual[3].Table > 0);
         foreach ((H2Limits limits, (int, uint)[] settings) in new (H2Limits, (int, uint)[])[]
         {

@@ -31,6 +31,9 @@ httpasm_server_destroy(server);
 | `idle_timeout_ms` | 60,000 | how long a client is waited for, whatever for, where `times` says nothing else (in 0.1.0-prerelease1 over HTTP/1.1 and HTTP/2 alone: [HTTP/3](http3.md#footguns)) |
 | `min_data_rate` | 240 octets a second | a transfer that moved less in such a time is given up, where `times` has no rate for it (likewise) |
 | `times` | `idle_timeout_ms` and `min_data_rate` for everything | a time for each thing that a client is waited for ([below](#how-long-a-client-is-waited-for); not in 0.1.0-prerelease1) |
+| `max_connections` | no such limit | how many connections there may be at once, TCP's and QUIC's each ([below](#how-many-clients-there-may-be); not in 0.1.0-prerelease1) |
+| `backlog` | 4,096 | how many may wait over TCP until a worker accepts them, for each worker and family (likewise) |
+| `connection_refused`, `connection_refused_context` | nobody is told | a function that hears of each client that is sent away for want of a place (likewise) |
 | `limits` | 65,536-octet heads, 8,192-octet targets, 128 fields | HTTP's head limits (431, 414), of which [a request's parts](#limits-for-the-parts-of-a-head) may have their own; and by `limits.flags` whether a target may hold what no URI may ([below](#targets-that-are-no-uris)) |
 | `h2` | 100 requests at once, windows of 256 KiB and 16 MiB, frames of 16 KiB, tables of 4 KiB | what one HTTP/2 connection may take ([below](#http2s-limits); not in 0.1.0-prerelease1) |
 | `refusal_status`, `refusal_retry_after` | 503, none | a full ring's answer over HTTP/1.1 |
@@ -38,10 +41,13 @@ httpasm_server_destroy(server);
 | `tls_judge`, `tls_judge_context` | nobody is asked | a function that says which clients may come in, by the certificates that they show ([Judging clients' certificates](https.md#judging-clients-certificates); not in 0.1.0-prerelease1) |
 | `connection_end`, `connection_end_context` | nobody is told | a function that gets back what you kept with a connection, once it is gone ([below](#keeping-something-with-a-connection); not in 0.1.0-prerelease1) |
 | `quic`, `quic_connections`, `quic_retry_above` | no QUIC | HTTP/3 (see [HTTP/3](http3.md)) |
-| `flags` | - | `HTTPASM_SERVER_URING`, `_IPV4`, `_IPV6`, `_QUIC_RETRY`, `_NO_ALT_SVC`; `_HTTP1_ONLY`, `_HTTP2_ONLY`, `_HTTP3_ONLY` ([below](#one-version-alone)) |
+| `flags` | - | `HTTPASM_SERVER_URING`, `_IPV4`, `_IPV6`, `_QUIC_RETRY`, `_NO_ALT_SVC`; `_HTTP1_ONLY`, `_HTTP2_ONLY`, `_HTTP3_ONLY` ([below](#one-version-alone)); `_NAGLE` |
 
 An unknown flag, or an option without what it needs, fails `httpasm_server_create` with `-EINVAL` rather than
 be ignored.
+
+Over TCP an answer leaves as soon as it is written (`TCP_NODELAY`). `HTTPASM_SERVER_NAGLE` turns Nagle's algorithm on (not in 0.1.0-prerelease1): octets that fill no packet then wait for the client's acknowledgment of what went before them. That saves packets where a client has many small answers at
+once. Footgun: a client may keep its acknowledgment back for 40 milliseconds and more, and the answer takes so much longer.
 
 ## Handling requests
 
@@ -240,6 +246,30 @@ Footguns:
   to the server's own PINGs count as well.
 - **A high rate with a short grace cuts clients that read slowly, however steadily.** They are seen to read only when their kernel says that there is room again, which may take nearly all of their receive buffer: 127,000 octets on Linux at first ([what moved](../architecture/engine/timers.md#what-moved)).
 - **QUIC has an idle timeout of its own besides,** which is none unless you name one (`quic->params.max_idle_timeout`). It ends a connection over which nothing goes for so long, and with it a request that your program is still working on. To find out who is gone you need it no more.
+
+## How many clients there may be
+
+By itself a server takes as many connections over TCP as the process has descriptors, and over QUIC `quic_connections` for each worker. It may have a number of its own (not in 0.1.0-prerelease1):
+
+```c
+options.max_connections = 10000;            /* so many at once, over all workers: of TCP's and of QUIC's each */
+options.backlog = 1024;                     /* and so many more may wait in the kernel, for each worker and family, until one accepts them */
+```
+
+One client more is sent away as it comes: over TCP its connection closes without a word, and over QUIC its handshake is refused (`CONNECTION_REFUSED`). `httpasm_server_connections_refused` says how many there were since the server was made, those included that found no place on a worker over QUIC. Who each of them was your
+`connection_refused` hears.
+
+- **A client has its place from the first thing that comes of it,** before TLS and before it has asked for anything, until its connection closes. If your program is still working on a request of its then, until that is answered: it never works for more connections at once than there are places.
+- **A place is free at once.** Who sees that the server ended its connection may come back in that moment, and meet any worker. So may whoever has an answer that ends its connection (`Connection: close`, HTTP/1.0): the server waits up to two seconds for that client's end, and its place is another's meanwhile. As many connections
+  as there are places may wait so, 64 at the least: count with so many descriptors more.
+
+Footguns:
+
+- **Who connects and says nothing has a place too,** for as long as [the times](#how-long-a-client-is-waited-for) let it. Where the number is small keep those for the handshake and for the next request short, or a few idle clients keep everybody else out.
+- **It limits connections, and not requests:** over HTTP/2 and HTTP/3 a client may have a hundred open on one.
+- **Over QUIC a client may be invented,** for a first packet names whichever address its sender likes. So nobody gets one of the last places who has not proven its address: once as many handshakes are in progress, all workers' together, as places are left, new clients go one round trip further (a Retry). That needs a
+  `token_key`, and `HTTPASM_QUIC_RETRY_NEVER` turns it off.
+- **`connection_refused` is called on a worker,** whose other clients wait meanwhile, and as often as somebody likes to connect. For a number ask for the count.
 
 ## Rings
 

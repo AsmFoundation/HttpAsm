@@ -31,7 +31,6 @@ internal static class KestrelSettings
     /// <summary>What is not served of the server's options and limits.</summary>
     private static readonly Setting<KestrelServerOptions>[] s_options =
     [
-        new("Limits.MaxConcurrentConnections", o => o.Limits.MaxConcurrentConnections, "connections are not limited; HttpAsmServerOptions.Admission limits requests"),
         new("Limits.MaxConcurrentUpgradedConnections", o => o.Limits.MaxConcurrentUpgradedConnections, "no connection is upgraded yet"),
         new("Limits.MaxRequestBufferSize", o => o.Limits.MaxRequestBufferSize, "a request's body is read whole, up to MaxRequestBodySize"),
         new("Limits.MaxResponseBufferSize", o => o.Limits.MaxResponseBufferSize, "an answer is kept whole until the application is done with it"),
@@ -40,12 +39,10 @@ internal static class KestrelSettings
     /// <summary>What is not served of the options of Kestrel's sockets (<c>UseSockets</c>): the library has sockets of its own.</summary>
     private static readonly Setting<SocketTransportOptions>[] s_sockets =
     [
-        new("Backlog", o => o.Backlog, "4,096 connections may wait"),
         new("CreateBoundListenSocket", o => new Callback(o.CreateBoundListenSocket), "the library opens its sockets itself"),
         new("IOQueueCount", o => o.IOQueueCount, "HttpAsmServerOptions.Workers says how many threads read and write"),
         new("MaxReadBufferSize", o => o.MaxReadBufferSize, "a request's body is read whole, up to MaxRequestBodySize"),
         new("MaxWriteBufferSize", o => o.MaxWriteBufferSize, "an answer is kept whole until the application is done with it"),
-        new("NoDelay", o => o.NoDelay, "answers are sent at once"),
         new("UnsafePreferInlineScheduling", o => o.UnsafePreferInlineScheduling, "HttpAsmServerOptions.ExecutionModel = Inlined runs the application on the thread that reads"),
         new("WaitForDataBeforeAllocatingBuffer", o => o.WaitForDataBeforeAllocatingBuffer, "a connection has a buffer while there is something in it"),
     ];
@@ -72,6 +69,29 @@ internal static class KestrelSettings
 #pragma warning disable CS0618 // (.NET 11 has another way for it, and refuses this one no more than Kestrel does.)
         new("TlsClientHelloBytesCallback", o => new Callback(o.TlsClientHelloBytesCallback), "HttpAsm's workers read a client's first octets themselves"),
 #pragma warning restore CS0618
+    ];
+
+    /// <summary>What the name of each of Kestrel's switches begins with.</summary>
+    internal const string SwitchPrefix = "Microsoft.AspNetCore.Server.Kestrel.";
+
+    /// <summary>
+    /// What can be changed of Kestrel without a member for it: switches and numbers of the process (<see cref="AppContext"/>), which an app has in its project (<c>RuntimeHostConfigurationOption</c>), in its runtimeconfig.json or in its code. Each with
+    /// its name behind <see cref="SwitchPrefix"/>, the value that is as this server does it, and what it does. Refused for any other value.
+    /// </summary>
+    /// <remarks>
+    /// <para>Three that Kestrel has are not here, for there is nothing to refuse. <c>DisableCertificateFileWatching</c> is obeyed, for the configuration's certificates are Kestrel's to load here as well. <c>EnableWindows81Http2</c> asks for something on
+    /// Windows alone. And <c>Http2.MaxConnectionFlowControlQueueSize</c> is a limit on how many answers wait for a client's window, never less than the client may have requests: here a request that is reset waits no more, so there are never more than that.</para>
+    /// <para>Read as Kestrel reads them, but for the time: Kestrel reads some of them only with the first request that they are about.</para>
+    /// </remarks>
+    private static readonly (string Name, object Served, string Why)[] s_switches =
+    [
+        ("AllowFragmentInRequestTarget", false, "a request with a '#' in its target is refused (400)"),
+        ("AllowKeepAliveAfterCLTE", false, "a request with both a Content-Length and a Transfer-Encoding is refused (400)"),
+        ("DisableHttp1LineFeedTerminators", true, "a request's lines have to end with CR LF, and it is refused where they do not (400)"),
+        ("EnableInsecureChunkedRequestParsing", false, "a content in chunks is read to the letter of RFC 9112, and refused where it is not written so (400)"),
+        ("Experimental.WebTransportAndH3Datagrams", false, "there is no WebTransport, and no HTTP/3 datagrams"),
+        ("FinOnError", false, "a connection that is given up in the middle of an answer is reset, so that its client does not take what it has for all of it"),
+        ("Http2.MaxEnhanceYourCalmCount", 20, "a client that resets its requests by the hundreds loses its connection by the library's own count"),
     ];
 
     /// <summary>A callback, as something that can be compared and shown.</summary>
@@ -117,6 +137,25 @@ internal static class KestrelSettings
         return options.ExecutionModel is HttpAsmExecutionModel.Inlined or HttpAsmExecutionModel.SinglethreadDecoupled
             ? changed
             : changed.Prepend($"ExecutionModel = {options.ExecutionModel}: it needs the workers to run what an application posts to them, which the library cannot do yet. Choose Inlined or SinglethreadDecoupled");
+    }
+
+    /// <summary>The same of the process' switches for Kestrel.</summary>
+    /// <returns>A line for each that is set to something that the server does not do.</returns>
+    internal static IEnumerable<string> UnservedSwitches()
+    {
+        foreach ((string name, object served, string why) in s_switches)
+            if (Read(SwitchPrefix + name, served) is { } value && !value.Equals(served))
+                yield return string.Create(CultureInfo.InvariantCulture, $"the switch {SwitchPrefix}{name} = {value}: it does not count; {why}");
+
+        // (A number comes as one from an app's code, and as text from its project. Kestrel takes what is neither for nothing, and so for its default.)
+        static object? Read(string name, object like) =>
+            like is bool ? AppContext.TryGetSwitch(name, out bool isOn) ? isOn : null
+            : AppContext.GetData(name) switch
+            {
+                int number => number,
+                string text when int.TryParse(text, out int number) => number,
+                _ => null,
+            };
     }
 
     /// <summary>The same of an endpoint's HTTPS settings.</summary>

@@ -8851,6 +8851,17 @@ typedef int (*httpasm_tls_judge_fn)(void *context, httpasm_tls_question *questio
  * destroys the server, for one whose last answer came behind the stop. */
 typedef void (*httpasm_connection_end_fn)(void *context, void *state);
 
+/* The options' connection_refused: a client was sent away because every place is taken, its transport's of max_connections, or over
+ * QUIC the worker's own (quic_connections). Called on the worker that it came to, once for each, before its connection closes.
+ *   context: connection_refused_context. peer: the client's address, for the length of the call. flags: HTTPASM_REFUSED_QUIC, or 0:
+ *     it came over TCP.
+ * Footguns: nobody else of that worker is served meanwhile, and whoever wants this to be called as often as a worker can has but to
+ * connect: leave to another thread what takes time. A line in a log for each is a client's to fill. And over QUIC
+ * nobody has proven that address: a first packet names whichever it likes. Who only wants to know how many they are leaves this
+ * out and asks httpasm_server_connections_refused now and then. */
+typedef void (*httpasm_connection_refused_fn)(void *context, const httpasm_address *peer, uint32_t flags);
+#define HTTPASM_REFUSED_QUIC        1
+
 /* What one HTTP/2 connection of a server may take (32 octets; 2027-01-01): what the server tells its clients in its
  * SETTINGS, and holds them to. A zero field takes its default. The heads' limits are HTTP/1.1's (httpasm_h1_limits). */
 typedef struct httpasm_h2_limits {
@@ -8914,11 +8925,11 @@ typedef struct httpasm_server_times {
 #define HTTPASM_NO_LIMIT        0xFFFFFFFFu /* httpasm_server_times, httpasm_h2_limits.ping_timeout_ms: for as long as it takes. Footgun: a client
                                            that does nothing then holds its connection for good, and all that the server keeps for it */
 
-/* The server's settings (248 octets: 120 through M4's xdp_ifindex and its padding, phase G's two
- * pointers, four of 2026-12-31 after, the limits' four of 2027-01-01, HTTP/2's own, and the clients' times). A zero field takes its default. (M4 step 6a: the IPv4-only bind_address became
+/* The server's settings (272 octets: 120 through M4's xdp_ifindex and its padding, phase G's two
+ * pointers, four of 2026-12-31 after, the limits' four of 2027-01-01, HTTP/2's own, the clients' times, and how many clients there may be). A zero field takes its default. (M4 step 6a: the IPv4-only bind_address became
  * address4 beside address6 and scope_id - which families listen is HTTPASM_SERVER_IPV4's rule,
  * below; 6b: quic and its two limits; 11b: xdp_ifindex; phase G's tls_select and its context since the merge of
- * 2026-12-12, tls_judge and connection_end with theirs, h2, and times last.) */
+ * 2026-12-12, tls_judge and connection_end with theirs, h2, times, and max_connections with what belongs to it last.) */
 typedef struct httpasm_server_options {
     httpasm_handler handler;    /* one of handler and ring_slots, exactly */
     void *context;              /* passed to the handler */
@@ -9031,7 +9042,9 @@ typedef struct httpasm_server_options {
                                    ordinary day no client pays the round trip -, and never where it
                                    has none. HTTPASM_QUIC_RETRY_NEVER: never. Any other number needs
                                    quic->token_key. HTTPASM_SERVER_QUIC_RETRY asks every client,
-                                   whatever stands here */
+                                   whatever stands here; and where the server has max_connections, 0 and
+                                   every number ask as well once as many handshakes are in progress, all
+                                   workers' together, as places are left of those */
     /* (M4 step 11b) AF_XDP: the interface index whose NIC's own rings carry QUIC's datagrams, past the kernel's
      * IP and UDP layers (0: none - the kernel's UDP sockets alone). Needs quic set; the server's own addresses -
      * every family it listens on with its address (address4, address6) set, never 0.0.0.0 or ::, which create
@@ -9080,6 +9093,21 @@ typedef struct httpasm_server_options {
     httpasm_h2_limits h2;
     /* (2027-01-01) How long clients are waited for, by what for. */
     httpasm_server_times times;
+    /* (2027-01-01) How many clients there are at once. */
+    uint32_t max_connections;   /* so many connections over TCP, all workers' together, and as many over QUIC, which are counted by themselves.
+                                   One more is closed as soon as it is accepted, and over QUIC its handshake is refused
+                                   (CONNECTION_REFUSED); connection_refused hears of it. A connection counts from its first packet on, and
+                                   until it closes, or until the last request is answered that the program still has of it then. Over TCP it
+                                   counts no more once its last answer is out, where that ends it (Connection: close), for its client may be
+                                   back at once; the server then waits up to two seconds for the client's end, for as many connections at a
+                                   time as there are places, 64 at the least: so many descriptors more there may be. 0: no
+                                   such limit, and the process' descriptors are one for TCP, quic_connections one for QUIC. Footgun: who
+                                   connects and says nothing has a place for as long as times gives it */
+    uint32_t backlog;           /* connections over TCP that may wait in the kernel until a worker accepts them, for each worker and each
+                                   family (listen(2)); the kernel allows net.core.somaxconn at the most. Default 4096. -EINVAL where nothing
+                                   listens over TCP */
+    httpasm_connection_refused_fn connection_refused; /* hears of the clients that are sent away for want of a place; NULL: nobody does */
+    void *connection_refused_context; /* its first argument */
 } httpasm_server_options;
 
 /* Says what the program thinks of a client's certificate, where its tls_judge returned HTTPASM_TLS_LATER:
@@ -9115,6 +9143,12 @@ int httpasm_ring_take(httpasm_server *server, uint32_t worker, httpasm_exchange 
 
 /* How many workers the server has (each with its ring under ring delivery). */
 uint32_t httpasm_server_workers(const httpasm_server *server);
+
+/* (2027-01-01) How many clients the server has sent away since create because every place was taken, its transport's of the options'
+ * max_connections, or over QUIC the worker's own (quic_connections): TCP's and QUIC's together, each client once. Any thread may ask,
+ * until the server is destroyed. For a program's metrics, or a line in its log now and then: it costs the workers no call, where
+ * the options' connection_refused is one for each. */
+uint64_t httpasm_server_connections_refused(const httpasm_server *server);
 
 /* Timeouts. A server waits for a client for one thing at a time, and each has its time (the options' times, or idle_timeout_ms):
  * - TLS's handshake, all of it, whoever has the word in it. Then the connection closes.
@@ -9300,6 +9334,12 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * the kernel chooses among the UDP ports, whatever TCP has there. Footgun: browsers learn of HTTP/3 from an answer
  * over TCP (Alt-Svc) or from DNS. A server like this is met by who was told to speak HTTP/3. */
 #define HTTPASM_SERVER_HTTP3_ONLY   0x0200
+
+/* (2027-01-01) Nagle's algorithm (RFC 9293 3.7.4) on the connections over TCP, which a server turns off by itself (TCP_NODELAY): an
+ * answer's last octets, where they fill no segment, wait for the client's acknowledgment of what went before them. Fewer packets, for who
+ * has many small answers and a line on which each packet costs. Footgun: a client may keep that acknowledgment back for 40 ms and more, and
+ * an answer then takes so much longer. Create refuses it where nothing listens over TCP (-EINVAL). */
+#define HTTPASM_SERVER_NAGLE        0x0400
 #define HTTPASM_SERVER_IO_NONE      0   /* httpasm_server_io: not running */
 #define HTTPASM_SERVER_IO_EPOLL     1   /* every worker on epoll */
 #define HTTPASM_SERVER_IO_URING     2   /* every worker on its own io_uring */
@@ -9309,7 +9349,8 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * of handler and ring_slots, ring_slots not a power of two from 16 to 65536, a refusal_status that is
  * neither 0 nor 400-599, a TLS configuration init has not filled, (phase G) a tls_select without tls, a
  * tls_judge without tls or beside a QUIC configuration that asks for certificates,
- * (6a) a flag this library does not know, HTTPASM_SERVER_HTTP1_ONLY or _HTTP2_ONLY beside tls or both together, or (6b) a QUIC configuration options.quic says create
+ * (6a) a flag this library does not know, HTTPASM_SERVER_HTTP1_ONLY or _HTTP2_ONLY beside tls or both together, a backlog or HTTPASM_SERVER_NAGLE where nothing listens over TCP,
+ * or (6b) a QUIC configuration options.quic says create
  * refuses - (7c) one offering "h3" with too few unidirectional streams or too little credit for them
  * among it), -ENOMEM, or -EMFILE/-ENFILE (no descriptor left for a worker's eventfd); error may be
  * NULL. */

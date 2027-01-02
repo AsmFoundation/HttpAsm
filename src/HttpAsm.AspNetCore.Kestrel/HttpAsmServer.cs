@@ -53,7 +53,7 @@ public sealed class HttpAsmServer : IServer
         _options = options;
         _services = services;
         _logger = loggerFactory.CreateLogger("HttpAsm.AspNetCore.Kestrel");
-        _transport = new HttpAsmTransport(options, _logger);
+        _transport = new HttpAsmTransport(options, _logger, loggerFactory.CreateLogger(RefusedConnections.Category));
         _kestrel = kestrel(_transport);
     }
 
@@ -133,9 +133,9 @@ public sealed class HttpAsmServer : IServer
         _options.ConfigurationLoader?.Load();
         var addresses = Features.Get<IServerAddressesFeature>()!;
         IEnumerable<string> problems = [.. KestrelSettings.Unserved(_options), .. KestrelSettings.Unserved(_options.Watch, addresses.Addresses, addresses.PreferHostingUrls),
-            .. KestrelSettings.Unserved(_services.GetServices<IConnectionListenerFactory>()), .. KestrelSettings.Unserved(_services.GetServices<IMultiplexedConnectionListenerFactory>())];
+            .. KestrelSettings.Unserved(_services.GetServices<IConnectionListenerFactory>()), .. KestrelSettings.Unserved(_services.GetServices<IMultiplexedConnectionListenerFactory>()), .. KestrelSettings.UnservedSwitches()];
         if (_services.GetService<IOptions<SocketTransportOptions>>() is { } sockets)
-            problems = problems.Concat(KestrelSettings.Unserved(sockets.Value));
+            problems = problems.Concat(KestrelSettings.Unserved(_transport.Sockets = sockets.Value));
         if (_services.GetService<IOptions<QuicTransportOptions>>() is { } quic)
             problems = problems.Concat(KestrelSettings.Unserved(_transport.Quic = quic.Value));
         if (!ReferenceEquals(_services.GetService<IOptions<KestrelServerOptions>>()?.Value, _options))

@@ -37,8 +37,10 @@ else is wrong with it: how the network cuts a head into pieces changes nothing a
 | Silence on an HTTP/2 connection | none of its own (`h2.ping_delay_ms`) | the client gets a PING, and has `h2.ping_timeout_ms` for a sign of life |
 | Output waiting to be sent | 1 MiB | the connection is not read until it drains |
 | A stop's grace for exchanges in flight | 5 s | whatever remains closes |
+| Connections at once, all workers' together: over TCP, and as many over QUIC | none of its own (`max_connections`; not in 0.1.0-prerelease1). Over TCP the process' descriptors are one, over QUIC the next line | the next client is sent away: its connection closes, and over QUIC it is refused as in the next line |
 | QUIC connections a worker holds | 1,024 (`quic_connections`) | the next client is refused (CONNECTION_REFUSED), and what else comes of its hello within half a second |
-| Handshakes in progress on a worker before new clients must prove their address | half of the places that established connections leave, where the configuration has a token key, else never (`quic_retry_above`; in 0.1.0-prerelease1 never unless it is set) | a new client whose first Initial carries no token that holds gets a Retry first |
+| Connections that wait over TCP until a worker accepts them | 4,096 for each worker and family (`backlog`; not in 0.1.0-prerelease1), and `net.core.somaxconn` at the most | the kernel drops what the client sends, which sends it again a second later |
+| Handshakes in progress on a worker before new clients must prove their address | half of the places that established connections leave, where the configuration has a token key, else never (`quic_retry_above`; in 0.1.0-prerelease1 never unless it is set). Beside `max_connections` also as many, all workers' together, as it has places left | a new client whose first Initial carries no token that holds gets a Retry first, and so does what else comes of its hello |
 
 See [Timers and timeouts](../engine/timers.md) for how they are judged. What `times` and the two of `h2` set is not in 0.1.0-prerelease1, and neither are the 408s over HTTP/1.1: there the connection closes without a word.
 

@@ -160,6 +160,36 @@ public sealed class AspNetCoreFlowTests
         }
     }
 
+    /// <summary>A timer of the server's own runs in nobody's flow, and whoever makes it keeps theirs as it was: one that flows goes on flowing, and one that was held back stays so.</summary>
+    /// <param name="flows">Whether the maker's flow flows.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ATimerOfTheServersHasNoFlow(bool flows)
+    {
+        s_tenant.Value = "the maker's";
+        AsyncFlowControl? held = flows ? null : ExecutionContext.SuppressFlow();
+        try
+        {
+            string? found = "nobody's";
+            using var ran = new ManualResetEventSlim();
+            using Timer timer = FlowlessTimer.Create(_ =>
+            {
+                found = s_tenant.Value;
+                ran.Set();
+            }, this);
+            Assert.Equal(!flows, ExecutionContext.IsFlowSuppressed());
+            timer.Change(0, Timeout.Infinite);
+            Assert.True(ran.Wait(20_000, Ct), "it never ran");
+            Assert.Null(found);
+        }
+        finally
+        {
+            held?.Undo();
+            s_tenant.Value = null;
+        }
+    }
+
     /// <summary>
     /// A stop is over when every request is, and not when the last answer has left: a callback that takes its time behind the answer has run to its end, and so has hosting's end of the request, while the application's services
     /// are still there. Kestrel's is so, whose connections close behind their last request. It waits for as long as hosting gives it: the few seconds that the server waits before it gives its memory up are not what ends it.

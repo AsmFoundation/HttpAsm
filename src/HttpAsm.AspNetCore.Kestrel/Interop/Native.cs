@@ -172,7 +172,7 @@ internal struct HttpAsmServerTimes
     public uint Reserved;
 }
 
-/// <summary>The server's settings (httpasm_server_options, 248 octets since the clients' times, 216 since HTTP/2's own limits and 184 since those on a part of a head, all 2027-01-01; 168 since the
+/// <summary>The server's settings (httpasm_server_options, 272 octets since the limit on connections, 248 since the clients' times, 216 since HTTP/2's own limits and 184 since those on a part of a head, all 2027-01-01; 168 since the
 /// judge of clients' certificates and the connection's end, 2026-12-31; 136 from phase G's two pointers on, which joined after M4
 /// step 11b's xdp_ifindex, 2026-12-12); a zero field takes its default.</summary>
 [StructLayout(LayoutKind.Sequential)]
@@ -248,6 +248,15 @@ internal unsafe struct NativeServerOptions
     public HttpAsmH2Limits Http2;
     /// <summary>How long clients are waited for.</summary>
     public HttpAsmServerTimes Times;
+    /// <summary>Connections that there may be at once, over all workers: of TCP's and of QUIC's each so many; 0: no such limit. One more is closed as it comes, and <see cref="ConnectionRefused"/> hears of it.</summary>
+    public uint MaxConnections;
+    /// <summary>Connections over TCP that may wait in the kernel until a worker accepts them, for each worker and each family; 0: 4,096. The kernel has a limit of its own (net.core.somaxconn). Refused where nothing listens over TCP.</summary>
+    public uint Backlog;
+    /// <summary>httpasm_connection_refused_fn: called on a worker for each client that is sent away for want of a place, with its address (for the length of the call) and 0, or 1 where it came over QUIC. Null, as this server has it: it asks for their number
+    /// (<see cref="Native.ServerConnectionsRefused"/>). A call into .NET would hold the worker up for as long as a garbage collection takes, and a client has it called as often as it connects.</summary>
+    public delegate* unmanaged[Cdecl]<void*, void*, uint, void> ConnectionRefused;
+    /// <summary><see cref="ConnectionRefused"/>'s first argument.</summary>
+    public void* ConnectionRefusedContext;
 }
 
 /// <summary>
@@ -391,6 +400,9 @@ internal static unsafe partial class Native
     /// <summary>HTTPASM_SERVER_NO_ALT_SVC: clients over TCP are not told that there is HTTP/3. Only where there is both, or the library refuses it.</summary>
     internal const ushort ServerNoAltSvc = 0x0010;
 
+    /// <summary>HTTPASM_SERVER_NAGLE: an answer's last octets wait over TCP for the client's acknowledgment of what went before them (Nagle's algorithm), as with Kestrel's <c>NoDelay = false</c>. The library refuses it where nothing listens over TCP.</summary>
+    internal const ushort ServerNagle = 0x0400;
+
     /// <summary>Flags of <see cref="HttpAsmTlsServerConfig.Flags"/>: a client is asked for a certificate, or gets no connection without one.</summary>
     internal const uint TlsClientAuthRequest = 1, TlsClientAuthRequire = 2;
 
@@ -506,6 +518,14 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_server_workers")]
     [SuppressGCTransition]
     internal static partial uint ServerWorkers(nint server);
+
+    /// <summary>How many clients the server has sent away since it was made because every place was taken, TCP's and QUIC's together. Counted by the workers, without a word to .NET: none of them waits for a garbage collection because somebody
+    /// came too late.</summary>
+    /// <param name="server">The server.</param>
+    /// <returns>The count; it never goes back.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_server_connections_refused")]
+    [SuppressGCTransition]
+    internal static partial ulong ServerConnectionsRefused(nint server);
 
     /// <summary>
     /// SinglethreadDecoupled: takes up to <paramref name="max"/> deferred exchanges from a worker's ring,

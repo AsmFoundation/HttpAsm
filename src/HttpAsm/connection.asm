@@ -569,6 +569,13 @@ ha_conn_close:
     call    ha_wheel_leave
     mov     rsi, [rbx + conn.worker]
     dec     qword [rsi + worker.conn_count]
+    ; Its place is another's from here on, unless the program still has a request of its, and its memory with it. Before the goodbyes and the close: a client that reads
+    ; of them may be back at once, and at another worker.
+    cmp     dword [rbx + conn.deferred], 0
+    jne     .place_kept
+    mov     rdi, rbx
+    call    ha_conn_uncount
+.place_kept:
     ; HTTP/2: a GOAWAY before the close (RFC 9113 6.8), whoever closes and why: the idle
     ; timeout, a stop, the end of a stop's grace, the peer's own end. A connection error
     ; wrote and flushed its GOAWAY already, and then this sends nothing.
@@ -688,11 +695,115 @@ ha_conn_reap:
     ret
 .end:
 
+; -----------------------------------------------------------------------------
+; ha_place_take: a client comes to a server that may have only so many at once (options.max_connections): is there a place for it? By compare and swap, and never by adding first and
+;   looking behind that: one that is to be refused would be in the count for a moment then, and another worker's client, for whom a place had just become free, would be sent
+;   away for it.
+;   In: rdi = the server, esi = HA_OPEN_*, ecx = how many places there are of these (0: nobody counts). Out: eax = 1: it has one, and somebody has to give it back; 0: nobody counts; -1: every
+;   place is taken. Clobbers rdx.
+; -----------------------------------------------------------------------------
+global ha_place_take:function hidden (ha_place_take.end - ha_place_take)
+align 16
+ha_place_take:
+    test    ecx, ecx
+    jz      .uncounted
+    mov     eax, [rdi + server.open + rsi * 4]
+.look:
+    cmp     eax, ecx
+    jae     .none
+    lea     edx, [rax + 1]
+    lock cmpxchg [rdi + server.open + rsi * 4], edx
+    jne     .look                           ; (another worker's came or went meanwhile; eax: how many there are now)
+    mov     eax, 1
+    ret
+.uncounted:
+    xor     eax, eax
+    ret
+.none:
+    mov     eax, -1
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_place_refused: a client is sent away for want of a place. It is counted, and the program hears of it if it wants to (options.connection_refused), before the client does.
+;   In: rdi = the server, rsi = the client's address (httpasm_address), edx = 0 (TCP) or HTTPASM_REFUSED_QUIC. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global ha_place_refused:function hidden (ha_place_refused.end - ha_place_refused)
+align 16
+ha_place_refused:
+    lock inc qword [rdi + server.refused]
+    mov     rax, [rdi + server.connection_refused]
+    test    rax, rax
+    jz      .out
+    mov     rdi, [rdi + server.connection_refused_context]
+    jmp     rax                             ; (a tail call)
+.out:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_conn_uncount: a connection over TCP gives its place back, whichever it has, if it has one: once, however often it is asked.
+;   In: rdi = conn. Clobbers rax, rcx.
+; -----------------------------------------------------------------------------
+global ha_conn_uncount:function hidden (ha_conn_uncount.end - ha_conn_uncount)
+align 16
+ha_conn_uncount:
+    mov     eax, [rdi + conn.flags]
+    test    eax, C_COUNTED
+    jz      .out
+    and     dword [rdi + conn.flags], ~C_COUNTED
+    mov     rcx, [rdi + conn.worker]
+    mov     rcx, [rcx + worker.server]
+    test    eax, C_LINGERS
+    jnz     .lingered
+    lock dec dword [rcx + server.open + HA_OPEN_TCP * 4]
+.out:
+    ret
+.lingered:
+    lock dec dword [rcx + server.open + HA_OPEN_LINGERING * 4]
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_conn_lingers: a connection's last answer is with the kernel, and what is still to come of it is its end. The client knows that, by the answer itself (Connection: close) or by what follows it, and
+;   may be back before we have heard its part of the end, at another worker. So its place is another's from here on. Until it closes it has one of those that there are for such as it (server.max_lingering):
+;   each is a descriptor for as long as HA_LINGER_MS, and somebody who never ends its side would have as many of them as it likes otherwise. Where all of those are taken it keeps the place that it
+;   has; and so does one of whose requests the program still has any, for its memory is the program's as well.
+;     (Until 2027-01-01, as max_connections was first written, it kept its place until it closed. A client that reads its answer to the end of the connection, and then comes again, as every
+;     one does over HTTP/1.0, was sent away where it met another worker before the first one had read its end.)
+;   Once, however often it is asked. In: rdi = conn. Clobbers rax, rcx, rdx, rsi. Keeps rdi.
+; -----------------------------------------------------------------------------
+global ha_conn_lingers:function hidden (ha_conn_lingers.end - ha_conn_lingers)
+align 16
+ha_conn_lingers:
+    mov     eax, [rdi + conn.flags]
+    and     eax, C_COUNTED | C_LINGERS
+    cmp     eax, C_COUNTED
+    jne     .out                            ; nobody counts; or this was asked before
+    cmp     dword [rdi + conn.deferred], 0
+    jne     .out
+    push    rdi
+    mov     rdi, [rdi + conn.worker]
+    mov     rdi, [rdi + worker.server]
+    mov     esi, HA_OPEN_LINGERING
+    mov     ecx, [rdi + server.max_lingering]
+    call    ha_place_take
+    mov     rdx, rdi
+    pop     rdi
+    test    eax, eax
+    js      .out                            ; (never 0: there are some where anybody counts)
+    or      dword [rdi + conn.flags], C_LINGERS
+    lock dec dword [rdx + server.open + HA_OPEN_TCP * 4]
+.out:
+    ret
+.end:
+
 ; ha_conn_free: frees a closed connection's memory - with its TLS layer, whose secrets are wiped
 ; first (ha_tls_free) - and (M5's client, C3a) an HTTP/2 upstream connection's block (upx.h2: kept
 ; until here so a routine that closed the connection may still read it until the batch ends), its output wiped
 ; where requests' credentials still stood in it (C5: uh2.secret). A server's connection gives its worker the buffers back
-; that it holds (closed in the middle of a message, or of an answer), rather than free them, and the program what it kept with the
+; that it holds (closed in the middle of a message, or of an answer), rather than free them, its place among the server's connections
+; where it has that still (a request of its was under way as it closed, or it never began), and the program what it kept with the
 ; connection (options.connection_end), last of all: nobody names the connection any more.
 ; In: rdi = conn. Keeps rbx, rbp, r12-r15.
 global ha_conn_free:function hidden (ha_conn_free.end - ha_conn_free)
@@ -703,6 +814,8 @@ ha_conn_free:
     call    ha_tls_free                     ; (nothing without one)
     test    dword [rbx + conn.flags], C_UPSTREAM
     jnz     .upstream
+    mov     rdi, rbx
+    call    ha_conn_uncount
     cmp     qword [rbx + conn.rcap], 0
     je      .no_input
     mov     rdi, rbx
@@ -775,7 +888,7 @@ ha_conn_free:
 ;   one large answer is no longer this connection's.
 ;   When everything is sent after a closing response, the connection half-closes (FIN) and
 ;   reads and discards until the peer closes or the linger ends (RFC 9112 9.6: closing at once
-;   could turn the unread request bytes into a reset that destroys the response in flight).
+;   could turn the unread request bytes into a reset that destroys the response in flight). Its place is another client's by then (ha_conn_lingers).
 ;   When the peer's end was already read (C_PEER_DONE), no request byte can be left unread, so
 ;   it closes at once instead.
 ;   HTTPS (conn.tls): ha_tls_flush does all of it instead (its tail call): the output's
@@ -835,6 +948,8 @@ ha_conn_flush:
     jnz     .failed                         ; nothing left to drain: close now
     and     dword [rbx + conn.flags], ~(C_CLOSE_AFTER | C_HELD)     ; (what was held back is discarded as well, a request still out or not)
     or      dword [rbx + conn.flags], C_DRAINING
+    mov     rdi, rbx
+    call    ha_conn_lingers
     mov     edi, [rbx + conn.fd]
     mov     esi, SHUT_WR
     mov     eax, SYS_shutdown

@@ -299,6 +299,9 @@ internal sealed unsafe class NativeFlags(int count) : IDisposable
 /// <summary>A server for tests of lent content: it listens for what its clients speak, and one function answers every request, called by whoever answers.</summary>
 internal sealed class LoanServer : IDisposable
 {
+    /// <summary>The library's server, for what this one has no word for.</summary>
+    public nint Pointer => handled?.Pointer ?? ringed!.Pointer;
+
     /// <summary>What its clients speak.</summary>
     private readonly LentOver over;
 

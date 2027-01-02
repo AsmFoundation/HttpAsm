@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using HttpAsm.AspNetCore.Kestrel.Interop;
 using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets;
 using Microsoft.Extensions.Logging;
 
 namespace HttpAsm.AspNetCore.Kestrel.Internal;
@@ -27,6 +28,8 @@ internal sealed class NativeServer
     private readonly nint _server;
     /// <summary>Where the server logs.</summary>
     private readonly ILogger _logger;
+    /// <summary>Has the log say how many clients were sent away; null: nobody ever is.</summary>
+    private readonly RefusedConnections? _refused;
     /// <summary>Held while <see cref="_stop"/> and <see cref="_end"/> are set: whoever comes second waits for the same.</summary>
     private readonly Lock _ending = new();
     /// <summary>Keeps the dispatcher alive, and where assembly finds it, while the library has the server.</summary>
@@ -41,8 +44,9 @@ internal sealed class NativeServer
     /// <param name="handle">The dispatcher's handle, this one's to free.</param>
     /// <param name="dispatcher">The dispatcher.</param>
     /// <param name="tls">Its TLS; null: it has none.</param>
+    /// <param name="refused">Has the log say how many clients were sent away; null: nobody ever is.</param>
     /// <param name="logger">Where the server logs.</param>
-    private NativeServer(nint server, GCHandle handle, Dispatcher dispatcher, TlsEndpoint? tls, ILogger logger)
+    private NativeServer(nint server, GCHandle handle, Dispatcher dispatcher, TlsEndpoint? tls, RefusedConnections? refused, ILogger logger)
     {
         _server = server;
         _handle = handle;
@@ -50,6 +54,8 @@ internal sealed class NativeServer
         _logger = logger;
         Dispatcher = dispatcher;
         Port = Native.ServerPort(server);
+        _refused = refused;
+        refused?.Begin(server);
     }
 
     /// <summary>What the workers hand their requests to.</summary>
@@ -71,19 +77,23 @@ internal sealed class NativeServer
     /// </remarks>
     /// <param name="dispatcher">What gets the requests. Its own: a dispatcher has one server.</param>
     /// <param name="options">The app's options, all of which the server can do.</param>
+    /// <param name="sockets">The app's settings for Kestrel's sockets, likewise. Of no meaning for an endpoint that has HTTP/3 alone.</param>
     /// <param name="protocols">The versions of HTTP that the endpoint speaks.</param>
     /// <param name="tls">The endpoint's TLS, the server's from here on where one comes of it; null: it has none.</param>
     /// <param name="four">The IPv4 address to listen on; null: none.</param>
     /// <param name="six">The IPv6 address to listen on; null: none. The kernel gives it no IPv4 client.</param>
     /// <param name="port">The port of both; 0: one that is free.</param>
+    /// <param name="refused">Has the log say how many clients were sent away; the server's from here on, where one comes of it. Null: nobody ever is.</param>
     /// <param name="logger">Where the server logs.</param>
     /// <returns>The server.</returns>
     /// <exception cref="AddressInUseException">Somebody listens on that port.</exception>
     /// <exception cref="SocketException">It cannot listen there otherwise: the machine has no such address, or no IPv6, or the port is not for this user.</exception>
     /// <exception cref="IOException">The library could not make a server: no memory, or no descriptor left.</exception>
-    internal static unsafe NativeServer Start(Dispatcher dispatcher, HttpAsmServerOptions options, HttpProtocols protocols, TlsEndpoint? tls, IPAddress? four, IPAddress? six, int port, ILogger logger)
+    internal static unsafe NativeServer Start(Dispatcher dispatcher, HttpAsmServerOptions options, SocketTransportOptions sockets, HttpProtocols protocols, TlsEndpoint? tls, IPAddress? four, IPAddress? six, int port,
+        RefusedConnections? refused, ILogger logger)
     {
-        if (port != 0 && (protocols & HttpProtocols.Http1AndHttp2) != 0)
+        bool overTcp = (protocols & HttpProtocols.Http1AndHttp2) != 0;
+        if (port != 0 && overTcp)
         {
             ThrowIfTaken(four, port);
             ThrowIfTaken(six, port);
@@ -107,6 +117,14 @@ internal sealed class NativeServer
         // reaches: the head's octets are added to it.
         settings.MaxBody = options.Limits.MaxRequestBodySize is long most ? (ulong)Math.Max(most, 1) : long.MaxValue / 2;
         settings.Workers = (uint)Math.Max(0, options.Workers);
+        // (TCP's connections and QUIC's are counted each by themselves, and each endpoint's: as on Kestrel, where every listener has a count of its own.)
+        settings.MaxConnections = options.Limits.MaxConcurrentConnections is long places ? (uint)Math.Min(places, uint.MaxValue) : 0;
+        if (overTcp)
+        {
+            settings.Backlog = BacklogOf(sockets);
+            if (!sockets.NoDelay)
+                settings.Flags |= Native.ServerNagle;
+        }
         // The addresses go in network order: the octets as they are in memory. A family that is not named here does not listen.
         if (four is not null)
         {
@@ -159,8 +177,22 @@ internal sealed class NativeServer
         // that a restarted ring is open before its taker looks).
         if (dispatcher.Delivery == NativeDelivery.Ring)
             dispatcher.StartTakers(server);
-        return new NativeServer(server, handle, dispatcher, tls, logger);
+        return new NativeServer(server, handle, dispatcher, tls, refused, logger);
     }
+
+    /// <summary>How many connections may wait in the kernel until a worker accepts them. Each worker has a socket of its own, and as many may wait at each.</summary>
+    /// <param name="sockets">The app's settings for Kestrel's sockets.</param>
+    /// <returns>The library's number. Kestrel's default is the library's own, 4,096: an app that wants Kestrel's 512 and no more cannot be told from one that says nothing. Of less than none it is a very large one, as the kernel has it for
+    /// Kestrel, which allows net.core.somaxconn at the most.</returns>
+    internal static uint BacklogOf(SocketTransportOptions sockets) => sockets.Backlog switch
+    {
+        DefaultBacklog => 0,
+        0 => 1,                         // (0 is the library's word for its own default)
+        int waiting => (uint)waiting,
+    };
+
+    /// <summary>What Kestrel's <see cref="SocketTransportOptions.Backlog"/> is by itself.</summary>
+    private const int DefaultBacklog = 512;
 
     /// <summary>
     /// What a request's head may take, as Kestrel's limits say it: the request line, all header lines together, how many of them, and over HTTP/2 and HTTP/3 a single name or value. The library's own limits for a head as a whole, and for a
@@ -314,6 +346,7 @@ internal sealed class NativeServer
             await Task.Run(() =>
             {
                 Native.ServerStop(_server);     // (blocks until every worker has exited, so on a thread of the pool)
+                _refused?.End();                // (nobody is sent away behind that)
                 // A taker goes on until its ring is empty, and only behind that does the count below have every request.
                 while (!Dispatcher.JoinTakers(TimeSpan.FromMilliseconds(20)) && !cancellationToken.IsCancellationRequested) { }
             }, CancellationToken.None).ConfigureAwait(false);

@@ -157,6 +157,14 @@ uint32_t server_7(httpasm_server_options options)
     return options.times.keep_alive_ms;
 }
 
+/* The server, "How many clients there may be": the options of the page's first block. */
+uint32_t server_8(httpasm_server_options options);
+uint32_t server_8(httpasm_server_options options)
+{
+#include "server-8.inc"
+    return options.max_connections;
+}
+
 /* CPU tiers, of the architecture's pages: whole by itself. */
 int cpu_tiers_1(void);
 int cpu_tiers_1(void)

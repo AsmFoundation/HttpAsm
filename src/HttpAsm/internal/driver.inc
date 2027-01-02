@@ -218,6 +218,13 @@ UT_MASK             equ 15
 H3_CONTEXT_ROOM equ 32          ; (M4 step 7c) server.h3_context's room: a SETTINGS frame of three settings is 16
                                 ; octets at most (type, length, three identifiers of one octet, values of 2, 8, 1)
 ALT_SVC_ROOM    equ 32          ; (M4 step 7d) server.alt_svc's room: h3=":65535"; ma=86400 is 22 octets
+HA_OPEN_TCP         equ 0       ; server.open: a place of TCP's (C_COUNTED)
+HA_OPEN_QUIC        equ 1       ; and of QUIC's (QF_COUNTED),
+HA_OPEN_HANDSHAKES  equ 2       ; and how many of these are in their handshake still (QF_HANDSHAKE), whose addresses may be invented
+HA_OPEN_LINGERING   equ 3       ; and a place for one of TCP's whose last answer is out (C_LINGERS)
+HA_OPEN_COUNTS      equ 4
+HA_LINGERERS        equ 64      ; as many of these there may be as there are places (server.max_lingering), and so many at the least: of a server with few places each client would
+                                ; have to wait otherwise until the worker that it left has had a moment for its end
 struc server
     .handler:           resq 1
     .context:           resq 1
@@ -319,6 +326,20 @@ struc server
     ; (M5's client, C0) The next worker a post goes to (httpasm_upstream_post): a counter every
     ; poster increments with lock xadd, taken modulo the workers - requests spread over them in turn.
     .post_next:         resq 1
+    ; (2027-01-01) How many clients there may be at once, over all workers, of TCP's and of QUIC's each so many (options.max_connections; 0: nobody counts), and who hears of one
+    ; that is sent away (httpasm_connection_refused_fn; 0: nobody).
+    .max_connections:   resd 1
+    .max_lingering:     resd 1  ; and how many more may wait for their client's end behind their last answer (HA_OPEN_LINGERING)
+    .backlog:           resd 1  ; options.backlog, or HA_LISTEN_BACKLOG: for each listener over TCP
+    .max_pad:           resd 1
+    .connection_refused: resq 1
+    .connection_refused_context: resq 1
+    ; How many there are, by HA_OPEN_*: ha_place_take and its opposites. Every worker writes it, so it has its cache lines to itself: beside what is read with each request a client
+    ; that comes or goes at one worker would cost all the others a miss.
+    .open_before:       resb 64
+    .open:              resd HA_OPEN_COUNTS
+    .refused:           resq 1  ; how many were sent away for want of a place since the server was made (ha_place_refused; httpasm_server_connections_refused)
+    .open_behind:       resb 64 - (HA_OPEN_COUNTS * 4 + 8)
 endstruc
 
 HA_DELIVER_HANDLER  equ 0       ; options.handler, once per request (M1's contract)
@@ -566,6 +587,11 @@ C_LOAN              equ 0x8000
 ; HTTP/2: lent content of some stream may be able to go on, as far as anybody knows: the next flush looks for it, and sends it from where it lies, behind what
 ; the output holds (h2.asm, "Lent content (loan.asm) on HTTP/2"). Off while the windows hold all of it back, or there is none; so never on where the state is folded (h2_fold takes it off).
 C_H2_LOANS          equ 0x10000
+; The connection has one of the places that a server with options.max_connections has (server.open): from its accept until it closes, or, where the program still has a request of its
+; then, until that is answered (ha_conn_uncount).
+C_COUNTED           equ 0x20000
+; And that is not one of its clients' any more, but of those that linger behind their last answer (HA_OPEN_LINGERING; ha_conn_lingers).
+C_LINGERS           equ 0x40000
 
 ; conn.uflags (io_uring only)
 U_PENDING           equ 0x01    ; on the worker's pending list
@@ -1434,9 +1460,9 @@ QD_RECEIVE_BUDGET   equ 8       ; recvmmsg calls a socket's readiness takes befo
 QD_STRAYS           equ 1024    ; datagrams handed to a worker at once at most (more are dropped)
 QD_REPLY_BURST      equ 64      ; stateless replies (VN, (M4 step 12a) refusal, reset) a worker sends at once at most...
 QD_REPLY_RATE       equ 1000    ; ...refilled at this many a second
-QD_REFUSED          equ 64      ; (M5's client, C5) refusals that a worker remembers at once at most, a power of two; past it the
-                                ; oldest is forgotten
-QD_REFUSED_FOR      equ 500000  ; us that it remembers each: far more than lies between a hello's two datagrams, and less than the
+QD_HELLOS           equ 64      ; (M5's client, C5) refusals that a worker remembers at once at most, a power of two; past it the
+                                ; oldest is forgotten. (2027-01-01) And as many Retries
+QD_HELLO_FOR        equ 500000  ; us that it remembers each: far more than lies between a hello's two datagrams, and less than the
                                 ; 999 ms (RFC 9002 6.2.2) behind which a client that missed its refusal says its hello again
 
 ; mmsghdr (64 octets): a msghdr (56) and the octets the call moved.
@@ -1459,14 +1485,22 @@ endstruc
 HA_HEAP_NONE        equ 0xFFFFFFFF      ; qconn.heap_index when not in the heap
 
 ; (M5's client, C5) A client that a worker refused lately (qd_start_connection).
-struc qrefused
+struc qhello
     .client:            resq 1  ; the first 8 octets of the Destination ID that its hello names: a client draws 8 at the least, at
                                 ; random (RFC 9000 7.2; behind a Retry they are ours, as random), and names the same in every
                                 ; datagram until it is answered
-    .until:             resq 1  ; us until when whatever comes under it is refused too
+    .until:             resq 1  ; us until when whatever comes under it is answered likewise
 endstruc
-QREFUSED_SHIFT      equ 4       ; the stride's shift
-    times -(qrefused_size != 1 << QREFUSED_SHIFT) db 0
+QHELLO_SHIFT        equ 4       ; the stride's shift
+    times -(qhello_size != 1 << QHELLO_SHIFT) db 0
+
+; (2027-01-01) The last clients whom a worker gave one kind of answer without a connection: a refusal, or a Retry (qd_hello_note, qd_hello_known).
+struc qhellos
+    .next:              resd 1  ; how many there were: the next one's slot, modulo QD_HELLOS
+    .pad:               resd 1
+    .until:             resq 1  ; us until when the last of them is remembered; past, or 0 before the first: nobody to look for
+    .last:              resb QD_HELLOS * qhello_size
+endstruc
 
 ; A worker's QUIC state (one allocation per worker, made at create when the options carry a QUIC
 ; configuration, freed with the server). The receive and send areas are separate allocations
@@ -1501,11 +1535,11 @@ struc quicw
     .index:             resd 1  ; this worker's index (the one its IDs name under steering)
     .xsk_pending:       resd 1  ; (M4 step 11b) frames queued on the AF_XDP socket's send ring since the last flush:
                                 ; the send pass flushes when this or tx_count is not 0 (an AF_XDP send adds no message)
-    .refused_next:      resd 1  ; (M5's client, C5) refusals so far: the next one's slot, modulo QD_REFUSED
-    .refused_until:     resq 1  ; (C5) us until when the last of them is remembered; past, or 0 before the first: nobody to look for
+    .pad:               resd 1
     .own_octets:        resq 1  ; what a connection's memory is made of (ha_quic_layout, as .config is this start): the part it has while it
     .handshake_octets:  resq 1  ; lives, and its handshake's, lent from the worker's buffers (qd_new)
-    .refused:           resb QD_REFUSED * qrefused_size ; (C5) the last of them
+    .refused:           resb qhellos_size ; (M5's client, C5) whom it refused lately
+    .asked:             resb qhellos_size ; (2027-01-01) and whom it asked to prove an address (a Retry)
     .events:            resb QD_EVENTS * httpasm_quic_event_size
 endstruc
 
@@ -1563,13 +1597,14 @@ endstruc
 QCONN_SIZE          equ (qconn_size + 63) / 64 * 64     ; the core's connection follows, 64-aligned
 
 QF_PENDING          equ 0x01    ; on the worker's send list
-QF_HANDSHAKE        equ 0x02    ; counted in quicw.handshakes (not CONNECTED yet)
+QF_HANDSHAKE        equ 0x02    ; counted in quicw.handshakes, and with QF_COUNTED in the server's (HA_OPEN_HANDSHAKES): not CONNECTED yet (qd_handshaken)
 QF_ENDED            equ 0x04    ; the core reported the end (CLOSED, or a closed answer): freed once CLOSED
 QF_ZOMBIE           equ 0x08    ; out of every table and list, its memory kept for answers still owed
 QF_CLOSING          equ 0x10    ; the driver closed it (a stop; (2026-12-31) or its client refused, qd_refuse): nothing new is dispatched
 QF_DISCARD          equ 0x20    ; ended once its close went out (started closing, or closed by force)
 QF_HELD             equ 0x40    ; (2026-12-31) the program has not said yet what it thinks of the client's certificate (qd_ask): requests that are
                                 ; whole wait (H3Q_HELD), and the certificate stays where the program reads it, though the connection end meanwhile
+QF_COUNTED          equ 0x80    ; (2027-01-01) as C_COUNTED: it has a place of the server's, until it closes or its last answer is there (qd_uncount)
 
 ; qconn.app_kind (M4 step 7c): the application ALPN chose.
 QA_HQ               equ 1       ; hq-interop (hq.asm)
@@ -1888,6 +1923,9 @@ extern ha_conn_append       ; (rdi = conn, rsi = completion) -> eax 0 or -ENOMEM
 extern ha_conn_finish       ; (rdi = conn): the answered message leaves the input
 extern ha_ahead_answered    ; (rdi = conn, rsi = completion) -> eax 1 it waits for its turn and is the connection's: an answer to one of a pipeline
 extern ha_conn_free         ; (rdi = conn): frees a closed connection's memory
+extern ha_place_take        ; (rdi = server, esi = HA_OPEN_*, ecx = how many there are, 0: nobody counts) -> eax 1 a place for one more, to be given back; 0 nobody counts; -1 none is left
+extern ha_conn_lingers      ; (rdi = conn): its last answer is out: its place is another's from here on
+extern ha_place_refused     ; (rdi = server, rsi = the client's httpasm_address, edx = 0 or HTTPASM_REFUSED_QUIC): it was sent away for want of one
 extern ha_output_reserve    ; (rdi = conn, rsi = octets) -> eax 0 or -ENOMEM: room after the output's end
 extern ha_input_reserve     ; (rdi = conn, rsi = capacity) -> eax 0 or -ENOMEM: the input holds this much
 ; Lent content (loan.asm):

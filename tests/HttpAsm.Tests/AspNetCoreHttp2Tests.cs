@@ -384,13 +384,21 @@ public sealed class AspNetCoreHttp2Tests(AspNetCoreHttp3Tests.Certificates certi
                 continue;
             using H2Connection other = Connect(secure);
             other.SendRequest(1, endStream: false, method: "POST");
-            try
+            if (server == "kestrel")
             {
-                other.SendFrame(H2Connection.Data, H2Connection.EndStream, 1, octets);
+                // (Both servers judge by the frame's first nine octets. Kestrel then hangs up with the rest unread, for which its kernel resets the connection, and a reset may overtake the goodbye: on CI's runners it did now and then. So the rest stays here.)
+                other.SendRaw([(byte)(octets.Length >> 16), (byte)(octets.Length >> 8), (byte)octets.Length, H2Connection.Data, H2Connection.EndStream, 0, 0, 0, 1]);
             }
-            catch (Exception e) when (e is IOException or SocketException)
+            else
             {
-                // (The server hangs up by the frame's first nine octets.)
+                try
+                {
+                    other.SendFrame(H2Connection.Data, H2Connection.EndStream, 1, octets);
+                }
+                catch (Exception e) when (e is IOException or SocketException)
+                {
+                    // (The server hangs up while the rest is on its way.)
+                }
             }
             Assert.Equal(H2Connection.FrameSizeError, other.ExpectGoAway());
         }

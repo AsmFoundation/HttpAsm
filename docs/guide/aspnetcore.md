@@ -55,7 +55,7 @@ builder.WebHost.UseHttpAsm();
 
 ```text
 HttpAsm does not start: the application asks for what the server cannot do yet, and nothing is left out without a word.
-- Limits.MaxConcurrentConnections = 1000: it does not count yet; connections are not limited; HttpAsmServerOptions.Admission limits requests.
+- Limits.MaxResponseBufferSize = 1000000: it does not count yet; an answer is kept whole until the application is done with it.
 - http://unix:/run/shop.sock: Unix sockets are not served yet. Listen on an address, or serve the application with Kestrel.
 ```
 
@@ -69,12 +69,14 @@ HttpAsm does not start: the application asks for what the server cannot do yet, 
 | `Limits.MaxRequestLineSize`, `MaxRequestHeadersTotalSize` and `MaxRequestHeaderCount`; `MaxRequestHeaderFieldSize` of `Limits.Http2` and `Limits.Http3` | as on Kestrel, to the octet: [What a request's head may have](#what-a-requests-head-may-have) |
 | `Limits.Http2`'s `MaxStreamsPerConnection`, `InitialStreamWindowSize`, `InitialConnectionWindowSize`, `MaxFrameSize` and `HeaderTableSize`; `AllowResponseHeaderCompression` | as on Kestrel: [HTTP/2's numbers](#http2s-numbers) |
 | `Limits.KeepAliveTimeout`, `RequestHeadersTimeout`, `MinRequestBodyDataRate` and `MinResponseDataRate`; `KeepAlivePingDelay` and `KeepAlivePingTimeout` of `Limits.Http2`; `HandshakeTimeout` of HTTPS | as on Kestrel: [How long clients are waited for](#how-long-clients-are-waited-for) |
+| `Limits.MaxConcurrentConnections`; `Backlog` and `NoDelay` of `UseSockets` | as on Kestrel: [How many clients there may be](#how-many-clients-there-may-be) |
 | `AllowHostHeaderOverride`, `AllowAlternateSchemes`, `DisableStringReuse`, `RequestHeaderEncodingSelector`, `ResponseHeaderEncodingSelector` | as on Kestrel |
 | `Protocols` | as on Kestrel, one version alone too. But an endpoint without HTTPS that names both, as every endpoint does by itself, answers HTTP/2 (with prior knowledge) beside HTTP/1.1, where Kestrel's answers HTTP/1.1 alone |
 | HTTP/3, and how much a client may have open (`UseQuic`) | as on Kestrel: [HTTP/3](#http3) |
 | Unix sockets, sockets from systemd (`UseSystemd`, `ListenHandle`) | refused |
 | connection middleware (`Use`, `UseConnectionLogging`, `UseConnectionHandler`), a transport of the application's own | refused: the workers read the connections themselves |
-| every other limit and switch, and what `UseSockets` and `UseQuic` can set | refused once it is changed. One that is left alone is [the server's own](../architecture/http/limits.md), near Kestrel's and not the same |
+| the switches of the process that Kestrel reads (`AppContext`, `RuntimeHostConfigurationOption` in the project) | [refused where one asks for something else](#kestrels-switches) than the server does |
+| every other limit and switch, and what else `UseSockets` and `UseQuic` can set | refused once it is changed. One that is left alone is [the server's own](../architecture/http/limits.md), near Kestrel's and not the same |
 
 Footguns:
 
@@ -169,6 +171,58 @@ Footguns, on both:
 
 - **With a `KeepAlivePingDelay` below `KeepAliveTimeout`** no idle connection over HTTP/2 whose client is there ever closes, for its answers to the server's PINGs begin the time anew.
 - **With an infinite `KeepAliveTimeout`** nobody finds out that an idle client is gone. Its connection stays for good, and over HTTP/3 its place among those that a worker may hold.
+
+## How many clients there may be
+
+This is about the next version (not released yet). 0.1.0-prerelease1 has no such limit, and says nothing to an application that sets one.
+
+`Limits.MaxConcurrentConnections` is how many connections there may be at once, and none by itself. It counts as on Kestrel: for each endpoint, and there for TCP and for HTTP/3 each. One client more is sent away as it comes, before TLS, and before anybody has read a word of it. There is a place again once a client is gone
+and the application is done with what that had asked for.
+
+The log says so under the name that Kestrel has for it, as the same event (24, `ConnectionRejected`), with the endpoint and the number of clients:
+
+```text
+warn: Microsoft.AspNetCore.Server.Kestrel.Connections[24]
+      Connections to http://[::]:8080 rejected because the maximum number of concurrent connections has been reached: 214.
+```
+
+Two settings of `UseSockets` count as well. What else it can set is refused once it is changed:
+
+| Option | By itself | |
+|---|---|---|
+| `Backlog` | 4,096 for each worker; Kestrel has 512 for all | how many connections may wait in the kernel until somebody accepts them, and `net.core.somaxconn` at the most. Each worker has a queue of its own, and each so many places |
+| `NoDelay` | `true` | with `false` the last packet of an answer may wait until the client has acknowledged those before it: fewer packets, and often 40 milliseconds more |
+
+What differs:
+
+- **The log has one line a second at the most,** with a number. Kestrel has a line for each client, so whoever connects often enough fills its log.
+- **"localhost" is one endpoint,** and has as many places for 127.0.0.1 and ::1 together as Kestrel has for each.
+- **Over HTTP/3 one client too many is refused in its handshake.** Kestrel lets it finish that, and closes the connection then.
+- **Behind an answer that ends its connection** (`Connection: close`, HTTP/1.0) the server waits for the client's end, two seconds at the most, so that nothing of the answer is lost; Kestrel closes at once. The place is free by then on both. As many connections as there are places may wait so, 64 at the least, and each is a
+  descriptor of the process.
+- **A `Backlog` of 512 is 4,096 here.** It is Kestrel's default, and nobody can tell an application that wants just that from one that says nothing. Say 511 or 513.
+
+Footguns, on both:
+
+- **It limits connections, and not requests.** A client over HTTP/2 has a hundred open on one. [`Admission`](#refusing-load) limits requests.
+- **Idle clients count.** Each has its place for as long as `KeepAliveTimeout` says, 130 seconds by itself. Where the number is small give them less, or a few browsers keep everybody else out. Behind a load balancer it is the balancer's connections that count, and its health checks are among them.
+
+## Kestrel's switches
+
+Some of Kestrel's ways have no option. An application changes them for the whole process, in its project (`RuntimeHostConfigurationOption`), in its `runtimeconfig.json` or by `AppContext.SetSwitch`. The next version (not released yet) looks at them as it starts, and refuses by name what it would not do. All names begin with
+`Microsoft.AspNetCore.Server.Kestrel.`:
+
+| Switch | Refused | What the server does |
+|---|---|---|
+| `EnableInsecureChunkedRequestParsing` | `true` | chunks are read to the letter of RFC 9112, always |
+| `DisableHttp1LineFeedTerminators` | `false` | a request's lines have to end with CR LF, as with `true` |
+| `AllowKeepAliveAfterCLTE` | `true` | a request with both a `Content-Length` and a `Transfer-Encoding` is refused |
+| `AllowFragmentInRequestTarget` | `true` | a request with a `#` in its target is refused |
+| `FinOnError` | `true` | a connection that is given up in the middle of an answer is reset, so that its client does not take what it has for all of it |
+| `Http2.MaxEnhanceYourCalmCount` | any number but 20 | how often a client may reset its requests is [the server's own](../architecture/http/limits.md#http2) count |
+| `Experimental.WebTransportAndH3Datagrams` | `true` | there is none of it |
+
+`DisableCertificateFileWatching` is obeyed, for [the configuration's certificates](#https) are Kestrel's to load here as well.
 
 ## HTTPS
 
@@ -337,6 +391,8 @@ and what the app found behind its answer, over HTTP/1.1, HTTP/2 and HTTP/3. Thes
   UTF-8, `Encoding.UTF8.GetString(Encoding.Latin1.GetBytes(value))` has the text; take that line out with the next version, for it spoils a text that is right.
 - **Escapes in a path:** those that are UTF-8 are decoded, and `%2F` stays, as on Kestrel. Where a path's octets are no UTF-8 (`%FF`), each is a character of its own in 0.1.0-prerelease1; Kestrel leaves those escapes as the client wrote them. `%00` is a character of
   the path there, and 400 on Kestrel. The next version does as Kestrel in both (not released yet).
+- **A line that ends with LF alone gets 400,** and so does a request that has both a `Content-Length` and a `Transfer-Encoding`. Kestrel takes the first, and the second too, behind whose answer it closes the connection. Where a proxy in front reads such a request in another way than the server behind it, somebody can
+  hide a second request in it (request smuggling).
 - **A target that is a whole URI and a Host line that names another host:** the answer is 400 in the next version (not released yet), as on Kestrel, or the app is told the URI's with `AllowHostHeaderOverride`. In 0.1.0-prerelease1 the URI's counts in any case (RFC 9112 3.2.2). Two things Kestrel refuses and this
   server does not: a Host line with capital letters beside the same host in the URI, and CONNECT with a Host line that leaves out the port.
 - **A `:scheme` that is not the connection's,** over HTTP/2 or HTTP/3, gets 400 in the next version (not released yet), where Kestrel resets the stream. With `AllowAlternateSchemes` the app is told it, on both. 0.1.0-prerelease1 serves the request and tells the app the connection's own.

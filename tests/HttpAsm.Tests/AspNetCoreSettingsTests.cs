@@ -3,6 +3,10 @@ using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
+using System.Reflection.PortableExecutable;
+using System.Runtime.CompilerServices;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -29,7 +33,7 @@ namespace HttpAsm.Tests;
 /// </summary>
 /// <remarks>
 /// <para><see cref="s_surface"/> has a verdict for every public member of Kestrel's assemblies by which an app says something to its server, and <see cref="EveryMemberHasAVerdict"/> holds it against the assemblies
-/// themselves: a setting that a later .NET brings is a failure here until somebody has said what becomes of it.</para>
+/// themselves: a setting that a later .NET brings is a failure here until somebody has said what becomes of it. And <see cref="s_switches"/> does the same for the switches that Kestrel has without a member, with <see cref="EverySwitchHasAVerdict"/>.</para>
 /// <para>Until 2026-12-31 the server read none of them. An HTTPS endpoint in appsettings.json was served in the clear at http://localhost:5000, and every limit but its own four had no effect.</para>
 /// <para>Run alone, as <see cref="AspNetCoreServerTests"/> is, and for its reason.</para>
 /// </remarks>
@@ -110,7 +114,7 @@ public sealed class AspNetCoreSettingsTests
         (typeof(WebHostBuilderKestrelExtensions), "UseKestrelCore", 1, Served($"{nameof(AspNetCoreConnectionTests)}.{nameof(AspNetCoreConnectionTests.AnAppIsToldBothEndsOfItsConnection)}")),
         (typeof(WebHostBuilderKestrelExtensions), "UseKestrelHttpsConfiguration", 1, s_https),
         (typeof(WebHostBuilderKestrelExtensions), "ConfigureKestrel", 2, s_ways),
-        (typeof(WebHostBuilderSocketExtensions), "UseSockets", 2, s_changed),
+        (typeof(WebHostBuilderSocketExtensions), "UseSockets", 2, Served($"{nameof(AspNetCoreConnectionsTests)}.{nameof(AspNetCoreConnectionsTests.AsManyMayWaitAsTheAppSays)}", nameof(AChangedSettingIsRefusedByName))),
         (typeof(WebHostBuilderNamedPipeExtensions), "UseNamedPipes", 2, Nothing("Windows' own: elsewhere it does nothing on Kestrel either")),
         (typeof(WebHostBuilderQuicExtensions), "UseQuic", 2, s_streams),
 
@@ -142,7 +146,8 @@ public sealed class AspNetCoreSettingsTests
         (typeof(KestrelServerLimits), "Http2", 1, Nothing("its limits are below")),
         (typeof(KestrelServerLimits), "Http3", 1, Nothing("its limits are below")),
         (typeof(KestrelServerLimits), "KeepAliveTimeout", 1, s_times),
-        (typeof(KestrelServerLimits), "MaxConcurrentConnections", 1, s_changed),
+        (typeof(KestrelServerLimits), "MaxConcurrentConnections", 1, Served($"{nameof(AspNetCoreConnectionsTests)}.{nameof(AspNetCoreConnectionsTests.AsManyAsTheAppSaysAndNoMore)}", $"{nameof(AspNetCoreConnectionsTests)}.{nameof(AspNetCoreConnectionsTests.EachEndpointCountsForItselfAndEachTransport)}",
+            $"{nameof(AspNetCoreConnectionsTests)}.{nameof(AspNetCoreConnectionsTests.TheLogSaysThatClientsWereSentAway)}")),
         (typeof(KestrelServerLimits), "MaxConcurrentUpgradedConnections", 1, s_changed),
         (typeof(KestrelServerLimits), "MaxRequestBodySize", 1, Served(nameof(ABodyMayBeAsLongAsOnKestrel))),
         (typeof(KestrelServerLimits), "MaxRequestBufferSize", 1, s_changed),
@@ -216,13 +221,13 @@ public sealed class AspNetCoreSettingsTests
         (typeof(EndpointConfiguration), "ListenOptions", 1, Served($"{nameof(AspNetCoreEndpointsTests)}.{nameof(AspNetCoreEndpointsTests.AChangeThatCannotBeServedIsLoggedByName)}")),
 
         // Kestrel's sockets.
-        (typeof(SocketTransportOptions), "Backlog", 1, s_changed),
+        (typeof(SocketTransportOptions), "Backlog", 1, Served($"{nameof(AspNetCoreConnectionsTests)}.{nameof(AspNetCoreConnectionsTests.AsManyMayWaitAsTheAppSays)}")),
         (typeof(SocketTransportOptions), "CreateBoundListenSocket", 1, s_changed),
         (typeof(SocketTransportOptions), "CreateDefaultBoundListenSocket", 1, Nothing("what a CreateBoundListenSocket calls, which is refused")),
         (typeof(SocketTransportOptions), "IOQueueCount", 1, s_changed),
         (typeof(SocketTransportOptions), "MaxReadBufferSize", 1, s_changed),
         (typeof(SocketTransportOptions), "MaxWriteBufferSize", 1, s_changed),
-        (typeof(SocketTransportOptions), "NoDelay", 1, s_changed),
+        (typeof(SocketTransportOptions), "NoDelay", 1, Served($"{nameof(AspNetCoreConnectionsTests)}.{nameof(AspNetCoreConnectionsTests.AnswersWaitWhereTheAppWantsNaglesAlgorithm)}")),
         (typeof(SocketTransportOptions), "UnsafePreferInlineScheduling", 1, s_changed),
         (typeof(SocketTransportOptions), "WaitForDataBeforeAllocatingBuffer", 1, s_changed),
 
@@ -456,7 +461,7 @@ public sealed class AspNetCoreSettingsTests
     {
         Platform.RequireLinuxX64();
         string[] settings = [.. Refusals.Select(row => row.Data)];
-        Assert.Equal(17, settings.Length);
+        Assert.Equal(14, settings.Length);
         string[] lines = Lines(await Assert.ThrowsAsync<NotSupportedException>(() => AspNetCoreApp.StartAsync("httpasm", builder =>
         {
             Set(builder, settings, Another);
@@ -483,6 +488,162 @@ public sealed class AspNetCoreSettingsTests
             Set(builder, settings, (_, value) => value);
         });
         Assert.Single(app.Addresses);
+    }
+
+    // ---- the process' switches --------------------------------------------------------------------------------
+
+    /// <summary>What the name of each of Kestrel's switches begins with.</summary>
+    private const string SwitchPrefix = "Microsoft.AspNetCore.Server.Kestrel.";
+
+    /// <summary>
+    /// What can be changed of Kestrel without a member for it (<see cref="AppContext"/>): each switch with values that say what this server does, or that are nothing to it, and with values that an app is refused for, for they ask for something else.
+    /// As text a value is as an app has it from its project or its runtimeconfig.json.
+    /// </summary>
+    private static readonly (string Name, object[] Taken, object[] Refused)[] s_switches =
+    [
+        ("AllowFragmentInRequestTarget", ["false"], ["true"]),
+        ("AllowKeepAliveAfterCLTE", ["False"], ["true"]),
+        ("DisableHttp1LineFeedTerminators", ["true"], ["false"]),
+        ("EnableInsecureChunkedRequestParsing", ["false", "perhaps"], ["True"]),
+        ("Experimental.WebTransportAndH3Datagrams", ["false"], ["true"]),
+        ("FinOnError", ["false"], ["true"]),
+        ("Http2.MaxEnhanceYourCalmCount", [20, "20", "many"], [21, "0"]),
+        // Nothing to refuse. Kestrel loads the configuration's certificates here as well, and watches their files or does not.
+        ("DisableCertificateFileWatching", ["true", "false"], []),
+        // For Windows alone.
+        ("EnableWindows81Http2", ["true"], []),
+        // How many answers may wait for a client's window, and never less than it may have requests: here there are never more than that.
+        ("Http2.MaxConnectionFlowControlQueueSize", [1, "100000"], []),
+    ];
+
+    /// <summary>What else Kestrel has a name for that begins as its switches do: its logs, and an event.</summary>
+    private static readonly string[] s_noSwitches =
+        ["BadRequest", "BadRequests", "Connections", "Http2", "Http3", "Transport.NamedPipes", "Transport.Quic", "Transport.Sockets", "Transport.Sockets.Client"];
+
+    /// <summary>Every switch that Kestrel reads has a verdict here: looked for in its assemblies, where each name stands that their code knows. One that a later .NET brings fails here first.</summary>
+    [Fact]
+    public void EverySwitchHasAVerdict()
+    {
+        string[] names = [.. new[] { typeof(WebHostBuilderKestrelExtensions), typeof(KestrelServerOptions), typeof(SocketTransportOptions), typeof(WebHostBuilderNamedPipeExtensions), typeof(WebHostBuilderQuicExtensions) }
+            .SelectMany(static type => StringsOf(type.Assembly)).Where(static text => text.StartsWith(SwitchPrefix, StringComparison.Ordinal)).Select(static text => text[SwitchPrefix.Length..]).Distinct()];
+        Assert.Equal(s_switches.Select(static row => row.Name).Concat(s_noSwitches).Order(StringComparer.Ordinal), names.Order(StringComparer.Ordinal));
+
+        // What the code of an assembly has in quotes.
+        static List<string> StringsOf(Assembly assembly)
+        {
+            using var image = new PEReader(File.OpenRead(assembly.Location));
+            MetadataReader reader = image.GetMetadataReader();
+            List<string> texts = [];
+            for (UserStringHandle at = reader.GetNextHandle(default(UserStringHandle)); !at.IsNil; at = reader.GetNextHandle(at))
+                texts.Add(reader.GetUserString(at));
+            return texts;
+        }
+    }
+
+    /// <summary>The switches' values that an app is refused for.</summary>
+    public static TheoryData<string, object> RefusedSwitches
+    {
+        get
+        {
+            var rows = new TheoryData<string, object>();
+            foreach ((string name, _, object[] refused) in s_switches)
+                foreach (object value in refused)
+                    rows.Add(name, value);
+            return rows;
+        }
+    }
+
+    /// <summary>Sets switches of the process, and does something meanwhile.</summary>
+    /// <param name="switches">Their names, behind the prefix, and their values.</param>
+    /// <param name="meanwhile">What is done. Footgun: nothing that has a Kestrel of its own, which reads some of its switches once in a process' life and would keep them for the tests to come.</param>
+    /// <returns>The end, with the switches as they were.</returns>
+    private static async Task WithSwitches(IEnumerable<(string Name, object Value)> switches, Func<Task> meanwhile)
+    {
+        // (The same of these two, which this server has as well: they are to have read theirs before.)
+        RuntimeHelpers.RunClassConstructor(typeof(KestrelServerOptions).TypeHandle);
+        RuntimeHelpers.RunClassConstructor(typeof(SocketTransportOptions).TypeHandle);
+        (string Name, object Value)[] set = [.. switches];
+        try
+        {
+            foreach ((string name, object value) in set)
+                AppContext.SetData(SwitchPrefix + name, value);
+            await meanwhile();
+        }
+        finally
+        {
+            foreach ((string name, _) in set)
+                AppContext.SetData(SwitchPrefix + name, null);
+        }
+    }
+
+    /// <summary>A switch of Kestrel's that asks for what this server does not do ends the start, by its name and with its value.</summary>
+    /// <param name="name">The switch.</param>
+    /// <param name="value">Its value.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(RefusedSwitches))]
+    public async Task ASwitchThatIsNotServedIsRefusedByName(string name, object value)
+    {
+        Platform.RequireLinuxX64();
+        await WithSwitches([(name, value)], async () =>
+        {
+            string line = Assert.Single(Lines(await Assert.ThrowsAsync<NotSupportedException>(() => AspNetCoreApp.StartAsync("httpasm", static builder => builder.WebHost.UseUrls("http://127.0.0.1:0")))));
+            Assert.StartsWith($"the switch {SwitchPrefix}{name} = {(value is string text && bool.TryParse(text, out bool isOn) ? isOn : value)}: it does not count; ", line);
+        });
+    }
+
+    /// <summary>And one that says what this server does, or what is nothing to it, or nothing at all, is taken: all of them at once, each with every such value.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task ASwitchThatSaysWhatIsDoneIsTaken()
+    {
+        Platform.RequireLinuxX64();
+        for (int round = 0; round < s_switches.Max(static row => row.Taken.Length); round++)
+        {
+            await WithSwitches(s_switches.Select(row => (row.Name, row.Taken[Math.Min(round, row.Taken.Length - 1)])), static async () =>
+            {
+                await using AspNetCoreApp app = await AspNetCoreApp.StartAsync("httpasm", static builder => builder.WebHost.UseUrls("http://127.0.0.1:0"), Hello);
+                Assert.Equal("hello", Ask(app, "GET / HTTP/1.1\r\nHost: test\r\n\r\n").Text);
+            });
+        }
+    }
+
+    /// <summary>A request with two lengths: one says five octets, the other none.</summary>
+    private const string TwoLengths = "POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+
+    /// <summary>A chunk whose line ends with LF alone, behind an extension.</summary>
+    private const string LooseChunk = "POST / HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n5;a=b\nhello\r\n0\r\n\r\n";
+
+    /// <summary>
+    /// What the four switches are about that have Kestrel read a request leniently, or to the letter, asked of both servers as they are without them. This one takes none of these requests. Kestrel takes lines that end with LF alone, and a request with two lengths, behind whose answer it closes.
+    /// </summary>
+    /// <param name="server">The server.</param>
+    /// <param name="request">The request.</param>
+    /// <param name="status">Its answer.</param>
+    /// <param name="closes">Whether the connection ends with that.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("kestrel", "GET /a#b HTTP/1.1\r\nHost: test\r\n\r\n", 400, true)]
+    [InlineData("httpasm", "GET /a#b HTTP/1.1\r\nHost: test\r\n\r\n", 400, true)]
+    [InlineData("kestrel", TwoLengths, 200, true)]
+    [InlineData("httpasm", TwoLengths, 400, true)]
+    [InlineData("kestrel", "GET / HTTP/1.1\nHost: test\n\n", 200, false)]
+    [InlineData("httpasm", "GET / HTTP/1.1\nHost: test\n\n", 400, true)]
+    [InlineData("kestrel", LooseChunk, 400, true)]
+    [InlineData("httpasm", LooseChunk, 400, true)]
+    public async Task ARequestIsReadToTheLetter(string server, string request, int status, bool closes)
+    {
+        Platform.RequireLinuxX64();
+        await using AspNetCoreApp app = await AspNetCoreApp.StartAsync(server, static builder => builder.WebHost.UseUrls("http://127.0.0.1:0"), static app => app.Run(static async context =>
+        {
+            await context.Request.Body.CopyToAsync(Stream.Null, CancellationToken.None);
+            context.Response.ContentLength = 5;
+            await context.Response.WriteAsync("hello", CancellationToken.None);
+        }));
+        using var client = new RawConnection(new Uri(Assert.Single(app.Addresses)).Port, timeoutMs: 30_000);
+        client.Send(request);
+        Assert.Equal(status, client.ReadResponse().Status);
+        Assert.Equal(closes, client.ServerClosed(closes ? 30_000 : 300));
     }
 
     // ---- what an app asks for --------------------------------------------------------------------------------

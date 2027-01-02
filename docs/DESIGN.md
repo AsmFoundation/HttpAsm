@@ -10777,6 +10777,35 @@ holds such a decoder against one that was never told: the same fields and the sa
 
 *What changes for a server that says nothing of it:* 408 before the close where a head or a content is late, which was a close without a word; a reset where nobody takes an answer, which was a close behind which the kernel went on sending; a GOAWAY with `INTERNAL_ERROR` for a field block that never ends, where it was `NO_ERROR`.
 
+**How many clients there may be** (2027-01-01; the eighth step, on the same word of the owner's):
+
+*One count for all workers.* Kestrel has `MaxConcurrentConnections` for each listener. Shares of it for the workers would be cheaper, and wrong: a limit of 4 on eight workers is none or eight. So the server has one number for TCP and one for QUIC (`server.open`), on a cache line that nothing else is on, and a place is taken by compare and swap (`ha_place_take`). To add first and look behind that would be shorter,
+but one that is to be refused would stand in the count for a moment, and somebody at another worker, for whom a place had just become free, would be sent away for it. A server without a limit has one comparison more for each connection, and writes nothing.
+
+*When a place is free again.* Before anything of the connection's end can reach its client (`ha_conn_close`): who hears that it is over may be back sooner than the worker has closed the socket, and at another worker. Unless the program still works on a request of its; then once that is answered (`ha_conn_free`), for the limit is also what an application has of memory and work at once. Kestrel
+does the same, for its connection ends behind its last request. Over QUIC a closed connection lingers for three probe timeouts to answer what is still on its way; its place is free before those.
+
+*Behind a last answer.* An answer that ends its connection (`Connection: close`, HTTP/1.0) is followed by a wait for the client's end, two seconds at the most, or a reset might destroy it on its way. The first version kept the place for as long. Its client knows better: it has the answer, comes again at once, and was sent away where it met
+another worker before the first one had read its end; and one that kept its own side open held a place for two seconds. On Kestrel, which closes without that wait, neither is so. No test had asked: a planted fault lived that gave places back too late, and led there. So the place is free as the last octets are with the kernel (`ha_conn_lingers`).
+But a connection that waits is a descriptor, and a limit that somebody can leave behind by never ending their side is none. Those that wait have places of their own, as many as the others and 64 at the least, for of a server with few places each client would depend on when a worker gets to its predecessor. Where these are taken too, a connection
+keeps the place that it has.
+
+*Whom to refuse over QUIC.* A first packet costs its sender nothing and names whichever address it likes. So a place is taken only once the packet has opened as an Initial, and the last places are for proven addresses: the rule of 2026-12-30 (a Retry once the handshakes are as many as the places left, counted for each worker by its own cap) holds for the server's places as well, with the handshakes
+of all workers. The first version had each worker compare its own. Where there are more workers than places, invented addresses could then have every one of them, each at another worker.
+
+*A fault that was older.* A crowd of clients, twelve at a time for four places, was counted: 600 came, and 613 were served or refused. Thirteen of them were met twice. A hello fills two datagrams. The first was answered with a Retry; by the time that the second came a place had become free, no Retry was due, and the rest of the hello opened a connection. Its client had gone on under the
+Retry's ID, so nobody ever finished that handshake: it held its place, its memory and a worker's count until the handshake's time was over. Now whoever was asked is remembered for half a second by the ID that the hello names, as whoever was refused has been since C5, and what else comes of that hello is asked again. An exact count found it, where a test for each rule by itself had found nothing.
+
+*How an application hears of it.* The library calls a program for each client that it sends away, if the program wants that. The ASP.NET Core server does not: a worker that calls .NET waits for as long as a garbage collection takes, all its clients with it, and under the rings no worker calls .NET for anything that a client can cause at will. So the library counts
+(`httpasm_server_connections_refused`), and .NET looks at the count once a second and writes one line, as Kestrel's event (24, `ConnectionRejected`) and in Kestrel's words, with a number. Kestrel writes a line for each. Nothing is said twice, and the rest is said as the server stops.
+
+*The sockets' two settings.* `Backlog` goes to each worker's listeners, for each has a queue of its own in the kernel. Kestrel's default of 512 stays the library's 4,096, which is for bursts: an application that says 512 cannot be told from one that says nothing. `NoDelay = false` is `HTTPASM_SERVER_NAGLE`, and leaves the socket as the kernel makes it.
+
+*Switches without a name in the API.* Kestrel reads ten from the process (`AppContext`). Three ask for nothing that could be missing here; each of the others is refused where it asks for something else than we do, four of them for lenient reading. Ours reads to the letter: LF alone and a request with two lengths get 400, which Kestrel takes by itself. A test reads Kestrel's assemblies, every text that
+their code has in quotes, and holds the switches among them against the list: one that a later .NET brings fails there first.
+
+*Different, and written in the guide:* "localhost" has one limit for both of its addresses; a client too many is refused over QUIC in its handshake, where Kestrel finishes that and closes; the log's one line a second.
+
 **M5's client: the `HttpClient` handler** (designed 2026-12-12 with the owner, one round of four
 questions shown as pages, after the owner's "All of M5 here, client first"; built before the
 server's next phases). A `System.Net.Http.HttpMessageHandler` whose connections, TLS, QUIC and

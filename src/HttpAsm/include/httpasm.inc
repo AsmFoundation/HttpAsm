@@ -90,7 +90,12 @@ struc httpasm_server_options
     .connection_end_context: resq 1 ; its first argument
     .h2:                resb httpasm_h2_limits_size ; (2027-01-01) HTTP/2's own limits
     .times:             resb httpasm_server_times_size ; (2027-01-01) how long clients are waited for
+    .max_connections:   resd 1  ; (2027-01-01) connections at once, of TCP's and of QUIC's each so many; 0: no such limit
+    .backlog:           resd 1  ; connections over TCP that may wait to be accepted, for each worker and family; default 4096
+    .connection_refused: resq 1 ; void (*)(void *context, const httpasm_address *peer, uint32_t flags), for one that is sent away for want of a place; or 0
+    .connection_refused_context: resq 1 ; its first argument
 endstruc
+HTTPASM_REFUSED_QUIC        equ 1       ; .connection_refused's flags: the client came over QUIC
 
 HTTPASM_TLS_LATER           equ -1      ; from .tls_judge: httpasm_tls_answer says it
 HTTPASM_TLS_FORGET          equ 1       ; httpasm_tls_answer's flags: the certificates are needed no more
@@ -111,7 +116,8 @@ HTTPASM_SERVER_NO_LISTEN    equ 0x0040  ; (M5's client, C0) no listener: the wor
 HTTPASM_SERVER_HTTP1_ONLY   equ 0x0080  ; HTTP/2's preface is answered with a GOAWAY, HTTP_1_1_REQUIRED
 HTTPASM_SERVER_HTTP2_ONLY   equ 0x0100  ; an HTTP/1.x request is answered with a 400 that says why
 HTTPASM_SERVER_HTTP3_ONLY   equ 0x0200  ; (2026-12-31) QUIC's sockets alone: no TCP listener (httpasm.h)
-HTTPASM_SERVER_FLAGS        equ HTTPASM_SERVER_URING | HTTPASM_SERVER_IPV4 | HTTPASM_SERVER_IPV6 | HTTPASM_SERVER_QUIC_RETRY | HTTPASM_SERVER_NO_ALT_SVC | HTTPASM_SERVER_XDP_COPY | HTTPASM_SERVER_NO_LISTEN | HTTPASM_SERVER_HTTP1_ONLY | HTTPASM_SERVER_HTTP2_ONLY | HTTPASM_SERVER_HTTP3_ONLY ; every flag known
+HTTPASM_SERVER_NAGLE        equ 0x0400  ; (2027-01-01) Nagle's algorithm stays on for the connections over TCP (httpasm.h)
+HTTPASM_SERVER_FLAGS        equ HTTPASM_SERVER_URING | HTTPASM_SERVER_IPV4 | HTTPASM_SERVER_IPV6 | HTTPASM_SERVER_QUIC_RETRY | HTTPASM_SERVER_NO_ALT_SVC | HTTPASM_SERVER_XDP_COPY | HTTPASM_SERVER_NO_LISTEN | HTTPASM_SERVER_HTTP1_ONLY | HTTPASM_SERVER_HTTP2_ONLY | HTTPASM_SERVER_HTTP3_ONLY | HTTPASM_SERVER_NAGLE ; every flag known
 ; (M4 step 11b) httpasm_server_xdp_stats's answer: the AF_XDP datapath's counts since the start, every worker's summed.
 struc httpasm_xdp_stats
     .received:          resq 1  ; frames taken from the NIC's rings and handed to QUIC
@@ -593,6 +599,7 @@ extern httpasm_server_xdp_stats     ; int (server, stats): 0, -1 not running on 
 extern httpasm_server_stop          ; void (server)
 extern httpasm_server_destroy       ; void (server)
 extern httpasm_server_workers       ; uint32_t (server): the workers (one ring each under ring delivery)
+extern httpasm_server_connections_refused ; uint64_t (server): clients sent away for want of a place since create
 extern httpasm_ring_take            ; int (server, worker, exchanges, max, timeout_ms): ring delivery's taker
 extern httpasm_exchange_request     ; const httpasm_request * (exchange)
 extern httpasm_exchange_body        ; const uint8_t * (exchange, size_t *length)

@@ -211,7 +211,8 @@ public sealed class ListenerTests
     /// against a later header believing the server does what it never will. The three TCP flags pass. (M4 step 6b:
     /// 0x0008 is HTTPASM_SERVER_QUIC_RETRY now, refused without a QUIC configuration for the same reason -
     /// QuicServerTests.RefusesQuicOptionsWithoutAConfiguration - so the first unknown flag here is 0x0010. 2026-12-31: that one
-    /// and all up to 0x0200 have a meaning since; the first that has none is 0x0400.)
+    /// and all up to 0x0200 have a meaning since. 2027-01-02: so has 0x0400, HTTPASM_SERVER_NAGLE; the first that has none is
+    /// 0x0800.)
     /// </summary>
     /// <param name="flags">The flags.</param>
     /// <param name="known">Every flag is known.</param>
@@ -220,8 +221,9 @@ public sealed class ListenerTests
     [InlineData((ushort)0x0010, false)]
     [InlineData((ushort)0x8000, false)]
     [InlineData((ushort)0x0102, true)]
-    [InlineData((ushort)0x0400, false)]
-    [InlineData((ushort)0x0402, false)]
+    [InlineData((ushort)0x0402, true)]
+    [InlineData((ushort)0x0800, false)]
+    [InlineData((ushort)0x0802, false)]
     public unsafe void RefusesFlagsItDoesNotKnow(ushort flags, bool known)
     {
         Platform.RequireLinuxX64();

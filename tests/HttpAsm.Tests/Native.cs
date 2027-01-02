@@ -3448,6 +3448,12 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_server_workers")]
     internal static partial uint ServerWorkers(nint server);
 
+    /// <summary>uint64_t httpasm_server_connections_refused(server): how many clients it has sent away since it was made because every place was taken.</summary>
+    /// <param name="server">The server.</param>
+    /// <returns>The count, TCP's and QUIC's together.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_server_connections_refused")]
+    internal static partial ulong ServerConnectionsRefused(nint server);
+
     /// <summary>int httpasm_ring_take(server, worker, out, max, timeout_ms) (the ASP.NET Core server's
     /// P0 rivals): up to <paramref name="max"/> deferred exchanges from a worker's ring, waiting while
     /// it is empty. A blocking call: a normal P/Invoke, so a GC never waits for it.</summary>
@@ -3934,6 +3940,16 @@ internal static unsafe partial class Native
     /// <returns>0, or -1 with errno set (ENOTSOCK, EBADF: no socket).</returns>
     [LibraryImport(Libc, EntryPoint = "getsockopt", SetLastError = true)]
     internal static partial int GetSocketOption(int fd, int level, int name, out int value, ref int length);
+
+    /// <summary>The same, of an option that is a structure (TCP_INFO).</summary>
+    /// <param name="fd">The descriptor.</param>
+    /// <param name="level">SOL_*.</param>
+    /// <param name="name">SO_*.</param>
+    /// <param name="value">Room for it.</param>
+    /// <param name="length">How much of that; then the octets written, as many of the structure as there was room for.</param>
+    /// <returns>0, or -1 with errno set (ENOTSOCK, EBADF: no socket).</returns>
+    [LibraryImport(Libc, EntryPoint = "getsockopt", SetLastError = true)]
+    internal static unsafe partial int GetSocketOption(int fd, int level, int name, void* value, ref int length);
 
     /// <summary>int setsockopt(int fd, int level, int optname, const void *optval, socklen_t optlen).</summary>
     /// <param name="fd">The socket.</param>

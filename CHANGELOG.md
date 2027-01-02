@@ -10,6 +10,26 @@ is recorded in docs/DESIGN.md, its decision log first.
 
 ## [Unreleased]
 
+### Added: how many clients an ASP.NET Core application has at once, by Kestrel's own settings (2027-01-01)
+
+`Limits.MaxConcurrentConnections`, and `Backlog` and `NoDelay` of `UseSockets`, count as on Kestrel. The server refused to start where one was changed. Whoever comes too late is sent away before anybody reads a word of it, and the log says how many there were, as the event that Kestrel has for that, once a second at the most
+([How many clients there may be](docs/guide/aspnetcore.md#how-many-clients-there-may-be), with what differs).
+
+### Changed: Kestrel's switches are looked at (2027-01-01)
+
+An application may have changed Kestrel by a switch of the process (`AppContext`), such as `EnableInsecureChunkedRequestParsing`. The server had no word for them, and now it refuses to start with one that asks for something else than it does, by name ([Kestrel's switches](docs/guide/aspnetcore.md#kestrels-switches)). **What an application has to change:** take the switch out, or stay on Kestrel for the
+clients that need it.
+
+### Added: `max_connections`, `backlog` and `HTTPASM_SERVER_NAGLE` (2027-01-01)
+
+`httpasm_server_options.max_connections` is how many connections a server has at once, all workers' together, TCP's and QUIC's each; by itself there is no such limit. `httpasm_server_connections_refused` counts the clients that are sent away, and a `connection_refused` hears of each. `backlog` is how many may wait in the kernel, and
+`HTTPASM_SERVER_NAGLE` turns Nagle's algorithm on ([How many clients there may be](docs/guide/server.md#how-many-clients-there-may-be)). `httpasm_server_options` has 272 octets: compile against the new header.
+
+### Fixed: the rest of a hello behind a Retry no longer opens a connection that nobody goes on with (2027-01-01)
+
+A client's hello over QUIC fills two datagrams as a rule. Where the first was answered with a Retry and the second came when the server saw no more reason to ask, that one opened a connection: its client was on the way with its proof under another ID, and never went on with it. It held its place, and its memory, until the
+handshake's time was over. A server that stood just at the number of handshakes from which on it asks met this again and again. It is so in 0.1.0-prerelease1 with `quic_retry_above`, and for good there without a `max_idle_timeout`. Who was asked is known for half a second now, and is asked again, which a client passes over (RFC 9000 17.2.5.2).
+
 ### Added: how long clients are waited for, as an application says it to Kestrel (2027-01-01)
 
 `Limits.KeepAliveTimeout`, `RequestHeadersTimeout`, `MinRequestBodyDataRate` and `MinResponseDataRate`, `KeepAlivePingDelay` and `KeepAlivePingTimeout` of `Limits.Http2`, and an HTTPS endpoint's `HandshakeTimeout` count as on Kestrel, over HTTP/1.1, HTTP/2 and HTTP/3, and so do their defaults. The server refused to start where one was changed. The tests have clients that each owe one thing come to both servers ([How long clients are waited for](docs/guide/aspnetcore.md#how-long-clients-are-waited-for), with what differs).

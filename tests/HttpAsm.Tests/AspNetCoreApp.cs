@@ -180,7 +180,8 @@ internal sealed class Journal : ILoggerProvider
     /// <param name="Level">How grave it is.</param>
     /// <param name="Text">What was said.</param>
     /// <param name="Error">What failed, or null.</param>
-    internal sealed record Line(string Category, LogLevel Level, string Text, Exception? Error);
+    /// <param name="Id">Which of its messages it is, by number and by name: what an app's filters and alerts go by.</param>
+    internal sealed record Line(string Category, LogLevel Level, string Text, Exception? Error, EventId Id);
 
     /// <summary>The lines, in the order in which they came.</summary>
     public ConcurrentQueue<Line> Lines { get; } = new();
@@ -211,6 +212,6 @@ internal sealed class Journal : ILoggerProvider
 
         /// <inheritdoc/>
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
-            journal.Lines.Enqueue(new(category, logLevel, formatter(state, exception), exception));
+            journal.Lines.Enqueue(new(category, logLevel, formatter(state, exception), exception, eventId));
     }
 }
