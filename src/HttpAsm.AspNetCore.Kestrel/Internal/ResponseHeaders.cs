@@ -19,6 +19,8 @@ namespace HttpAsm.AspNetCore.Kestrel.Internal;
 /// <para>What nobody could send is refused where the app sets it, as on Kestrel and in its words (<see cref="ThrowIfUnsendable"/>).
 /// The framework's dictionary takes everything.</para>
 /// <para>There is one for each request, and it ends with it (<see cref="Next"/>): only its arrays are used again.</para>
+/// <para>From the answer's start on its app only reads here, as often as it likes, while the server may write the answer from another thread (<see cref="Caretaker"/>). So nothing that an app can call changes anything of what <see cref="All"/> gives from then on: the
+/// dictionary that answers it then is a copy (<see cref="TakenOver"/>).</para>
 /// </remarks>
 internal sealed class ResponseHeaders : IHeaderDictionary
 {
@@ -41,8 +43,12 @@ internal sealed class ResponseHeaders : IHeaderDictionary
     private StringValues[] _values;
     /// <summary>How many names there are.</summary>
     private int _count;
+    /// <summary>Whether Content-Length may be among them. Most answers never have it, and each is asked for it at every write.</summary>
+    private bool _mayHaveLength;
     /// <summary>The framework's dictionary, once it has taken over (null: it has not).</summary>
     private HeaderDictionary? _all;
+    /// <summary>The same of an answer that had started before anybody asked for that: a copy, and the list stays what the answer is written from (null: nobody has).</summary>
+    private HeaderDictionary? _copy;
     /// <summary>Whether the answer has started.</summary>
     private bool _isReadOnly;
     /// <summary>The app's ResponseHeaderEncodingSelector (null: it has none, and every value is ASCII).</summary>
@@ -92,7 +98,8 @@ internal sealed class ResponseHeaders : IHeaderDictionary
             _values.AsSpan(0, _count).Clear();
         }
         _count = 0;
-        _all = null;
+        _mayHaveLength = false;
+        _all = _copy = null;
         _isReadOnly = false;
     }
 
@@ -156,19 +163,22 @@ internal sealed class ResponseHeaders : IHeaderDictionary
         return -1;
     }
 
-    /// <summary>Hands the list over to a dictionary of the framework's, which answers everything from then on.</summary>
+    /// <summary>Hands the list over to a dictionary of the framework's, which answers everything from then on. Once the answer has started it is a copy, and the list stays: somebody may be writing the answer from it at this moment.</summary>
     /// <returns>The dictionary.</returns>
+    /// <remarks>Until 2027-01-02 the list was emptied for it then as well, and an answer that left just then, 10 ms into an app that listed its headers, came without its fields or as a 500.</remarks>
     private HeaderDictionary TakenOver()
     {
-        if (_all is { } made)
+        if ((_all ?? _copy) is { } made)
             return made;
         var store = new Dictionary<string, StringValues>(_count + 1, StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < _count; i++)
             store.Add(_names[i], _values[i]);
+        if (_isReadOnly)
+            return _copy = new HeaderDictionary(store) { IsReadOnly = true };
         _names.AsSpan(0, _count).Clear();
         _values.AsSpan(0, _count).Clear();
         _count = 0;
-        return _all = new HeaderDictionary(store) { IsReadOnly = _isReadOnly };
+        return _all = new HeaderDictionary(store);
     }
 
     /// <summary>
@@ -254,6 +264,7 @@ internal sealed class ResponseHeaders : IHeaderDictionary
             {
                 _names[_count] = key;
                 _values[_count++] = value;
+                _mayHaveLength |= key.Length == HeaderNames.ContentLength.Length && key.Equals(HeaderNames.ContentLength, StringComparison.OrdinalIgnoreCase);
             }
         }
     }
@@ -288,6 +299,8 @@ internal sealed class ResponseHeaders : IHeaderDictionary
         {
             if (_all is not null)
                 return _all.ContentLength;
+            if (!_mayHaveLength)
+                return null;
             StringValues raw = this[HeaderNames.ContentLength];
             return raw.Count == 1 && !string.IsNullOrEmpty(raw[0]) && HeaderUtilities.TryParseNonNegativeInt64(new StringSegment(raw[0]).Trim(), out long length) ? length : null;
         }

@@ -606,7 +606,7 @@ ha_hq_post:
     mov     [rbx + completion.stream], rax
     mov     dword [rbx + completion.kind], EK_QUIC
     xor     eax, eax
-    mov     [rbx + completion.lent], eax
+    mov     [rbx + completion.lent], rax
     mov     [rbx + completion.loan], rax    ; (content over hq-interop is always copied)
     mov     eax, [rsp + HP_STATUS]
     mov     [rbx + completion.status], eax

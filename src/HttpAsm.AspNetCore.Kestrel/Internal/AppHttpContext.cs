@@ -57,7 +57,7 @@ internal static class RequestOver
 /// <para>Footgun: this is no DefaultHttpContext. Nothing in ASP.NET Core minds; an app that casts to that class would.</para>
 /// </remarks>
 internal sealed class AppHttpContext<TContext> : HttpContext, IFeatureCollection, IServedRequest, IHostContextContainer<TContext>, IEndpointFeature,
-    IRouteValuesFeature, IHttpRequestLifetimeFeature, IHttpConnectionFeature, IHttpBodyControlFeature
+    IRouteValuesFeature, IHttpRequestLifetimeFeature, IHttpConnectionFeature, IHttpBodyControlFeature, IHttpResetFeature
     where TContext : notnull
 {
     /// <summary>The features of the server's own, for who goes through all of them. (Those of the connection's TLS are left out, as on Kestrel: there they are the connection's, and a request has them where somebody asks for one.)</summary>
@@ -271,6 +271,10 @@ internal sealed class AppHttpContext<TContext> : HttpContext, IFeatureCollection
             return _response;
         if (key == typeof(IHttpRequestFeature) || key == typeof(IHttpRequestBodyDetectionFeature))
             return _request;
+        if (key == typeof(IHttpResponseTrailersFeature))
+            return State.IsMultiplexed ? _response : null;
+        if (key == typeof(IHttpResetFeature))
+            return State.IsMultiplexed ? this : null;
         if (key == typeof(ITlsConnectionFeature) || key == typeof(ITlsHandshakeFeature) || key == typeof(ITlsApplicationProtocolFeature))
             return State.Tls;
         return null;
@@ -326,6 +330,10 @@ internal sealed class AppHttpContext<TContext> : HttpContext, IFeatureCollection
         foreach (Type own in s_own)
             if (State.Added(own) is null)
                 all.Add(new KeyValuePair<Type, object>(own, Own(own)!));
+        if (State.IsMultiplexed)
+            foreach (Type own in (ReadOnlySpan<Type>)[typeof(IHttpResponseTrailersFeature), typeof(IHttpResetFeature)])
+                if (State.Added(own) is null)
+                    all.Add(new KeyValuePair<Type, object>(own, Own(own)!));
         return all.GetEnumerator();
     }
 
@@ -347,6 +355,11 @@ internal sealed class AppHttpContext<TContext> : HttpContext, IFeatureCollection
 
     /// <inheritdoc/>
     void IHttpRequestLifetimeFeature.Abort() => State.Abort();
+
+    /// <summary>Resets the request's stream with a code of the app's own. Over HTTP/2 and HTTP/3: an app over HTTP/1.1 finds no such feature.</summary>
+    /// <param name="errorCode">The code, RFC 9113 7's or RFC 9114 8.1's: they are not the same, so look at the request's version.</param>
+    /// <exception cref="ObjectDisposedException">The request is over.</exception>
+    void IHttpResetFeature.Reset(int errorCode) => State.ResetStream(errorCode);
 
     /// <inheritdoc/>
     string IHttpConnectionFeature.ConnectionId { get => State.ConnectionId; set => State.ConnectionId = value; }

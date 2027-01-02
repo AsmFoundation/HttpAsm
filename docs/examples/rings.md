@@ -26,7 +26,7 @@ ASP.NET Core server takes its requests this way.
 static httpasm_server *server;
 
 /*
- * take: one worker's taker. Takes up to 64 exchanges at a time from the worker's ring, waiting in the
+ * take: one worker's taker. Takes up to 64 entries at a time from the worker's ring, waiting in the
  * kernel while it is empty, and answers each. Ends when the server stopped and the ring is empty.
  *   argument  the worker's index, cast
  * Returns NULL.
@@ -34,7 +34,7 @@ static httpasm_server *server;
 static void *take(void *argument)
 {
     uint32_t worker = (uint32_t)(uintptr_t)argument;
-    httpasm_exchange *batch[64];
+    httpasm_ring_entry batch[64];
     for (;;) {
         int n = httpasm_ring_take(server, worker, batch, 64, -1);   /* -1: wait until one comes */
         if (n == -ECANCELED)
@@ -44,9 +44,10 @@ static void *take(void *argument)
             return NULL;
         }
         for (int i = 0; i < n; i++) {
-            /* Every exchange a ring gives is deferred already: answer it from this thread, once. */
+            /* Every exchange a ring gives is deferred already: answer it from this thread, once.
+             * (An entry without one is an event, for which this program never asks.) */
             static const char body[] = "taken from a ring\n";
-            httpasm_exchange_respond(batch[i], 200, NULL, 0, (const uint8_t *)body, sizeof body - 1);
+            httpasm_exchange_respond(batch[i].exchange, 200, NULL, 0, (const uint8_t *)body, sizeof body - 1);
         }
     }
 }
@@ -108,9 +109,11 @@ int main(int argc, char **argv)
 
 - **A worker defers every request itself** and publishes the turn's requests together at the turn's end (or as
   soon as 64 have gathered). The program's code never runs on a worker.
-- **`httpasm_ring_take`** takes up to `max` exchanges, waiting in the kernel on a futex while the ring is empty
+- **`httpasm_ring_take`** takes up to `max` entries, waiting in the kernel on a futex while the ring is empty
   (`-1`: until one comes; `0`: not at all). One thread per ring may take. A .NET caller makes it a normal
-  P/Invoke, never `SuppressGCTransition`, so a garbage collection does not wait for it.
+  P/Invoke, never `SuppressGCTransition`, so a garbage collection does not wait for it. (In 0.1.0-prerelease2 it
+  fills an array of `httpasm_exchange *`. The entries came behind that version, since a ring also brings events:
+  `httpasm_exchange_watch`.)
 - **A client that pipelines is served side by side.** Requests that it sent over HTTP/1.1 without waiting for the answers are taken together, up to 32 of them, as
   long as all have a method that only reads (GET, HEAD, OPTIONS, TRACE) and none has a content. Answer them in any order, from any thread: the answers leave in the order
   of the requests, and one that is early is kept until its turn. So a batch may hold several requests of one connection, as it may over HTTP/2.

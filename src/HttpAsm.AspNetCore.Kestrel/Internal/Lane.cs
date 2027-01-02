@@ -10,7 +10,7 @@ namespace HttpAsm.AspNetCore.Kestrel.Internal;
 /// </summary>
 /// <remarks>
 /// A thread has one lane at the most and it is one dispatcher's, for a worker belongs to its server and a taker to its ring.
-/// Only that thread touches a lane, but for <see cref="EndElsewhere"/> and <see cref="Buffers"/>, which any thread may call, and
+/// Only that thread touches a lane, but for <see cref="EndElsewhere"/>, <see cref="Buffers"/> and <see cref="Words"/>, which any thread may call, and
 /// <see cref="InFlight"/>, which the server asks as it is disposed.
 /// </remarks>
 internal sealed class Lane
@@ -44,7 +44,7 @@ internal sealed class Lane
     /// it, so the AsyncLocal values that one sets (Activity.Current, logging scopes, IHttpContextAccessor) do not reach the
     /// next; the thread pool does the same for its items.
     /// </summary>
-    internal readonly ExecutionContext? Clean;
+    internal readonly ExecutionContext Clean;
 
     /// <summary>Whether the thread is an assembly worker, inside the library's handler: the only place where an exchange may
     /// be deferred. A taker's exchanges were deferred by the library before it saw them.</summary>
@@ -54,9 +54,18 @@ internal sealed class Lane
     /// <see cref="RequestContext{TContext}"/> of the lane's dispatcher.</summary>
     internal object? Spare;
 
+    /// <summary>An answer that keeps something which its app flushed on this thread until the app's run is over (null: none does): one whose app went on here, in the middle of another's run (<see cref="AppRuns"/>).</summary>
+    internal AppRuns.IKeeps? Kept;
+
+    /// <summary>The lane's thread, by its managed number.</summary>
+    internal readonly int ThreadId = Environment.CurrentManagedThreadId;
+
     /// <summary>The memory of this lane's larger answers, which the library sends from where they lie. Here, and not in one place for all lanes, so that the threads do not wait
     /// for one another where every answer is large; an answer that another thread gives belongs to the lane that its request began on.</summary>
     internal readonly AnswerBuffers Buffers;
+
+    /// <summary>What the library calls the requests of this lane by that wait for their clients: it tells of them on this thread.</summary>
+    internal readonly EventWords<IHears> Words = new();
 
     /// <summary>A lane for the calling thread.</summary>
     /// <param name="dispatcher">Whose requests it runs.</param>
@@ -65,7 +74,7 @@ internal sealed class Lane
     {
         OnWorker = onWorker;
         Buffers = new AnswerBuffers(dispatcher);
-        Clean = ExecutionContext.Capture();
+        Clean = ExecutionContext.Capture()!;    // (none only where the flow is held back, and nobody has run here yet who could)
     }
 
     /// <summary>The calling thread's lane, or null where it has none.</summary>
@@ -78,7 +87,11 @@ internal sealed class Lane
     /// <param name="dispatcher">Whose requests the thread runs.</param>
     /// <param name="onWorker">Whether the thread is an assembly worker.</param>
     /// <returns>The lane.</returns>
-    internal static Lane Open(Dispatcher dispatcher, bool onWorker) => t_here = new Lane(dispatcher, onWorker);
+    internal static Lane Open(Dispatcher dispatcher, bool onWorker)
+    {
+        AppRuns.MarkThisThread();               // (before the lane takes the flow that its requests begin in)
+        return t_here = new Lane(dispatcher, onWorker);
+    }
 
     /// <summary>Counts a request in. For the lane's own thread.</summary>
     internal void Begin() => Volatile.Write(ref _counts.Begun, _counts.Begun + 1);

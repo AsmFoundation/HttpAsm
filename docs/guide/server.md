@@ -39,6 +39,7 @@ httpasm_server_destroy(server);
 | `refusal_status`, `refusal_retry_after` | 503, none | a full ring's answer over HTTP/1.1 |
 | `tls` | cleartext | HTTPS (see [HTTPS](https.md)) |
 | `tls_judge`, `tls_judge_context` | nobody is asked | a function that says which clients may come in, by the certificates that they show ([Judging clients' certificates](https.md#judging-clients-certificates)) |
+| `event` | nobody is told | a function that hears of what the program waits for with an answer: room for more of it, or its client's end ([below](#an-answer-in-parts); not in 0.1.0-prerelease2) |
 | `connection_end`, `connection_end_context` | nobody is told | a function that gets back what you kept with a connection, once it is gone ([below](#keeping-something-with-a-connection)) |
 | `quic`, `quic_connections`, `quic_retry_above` | no QUIC | HTTP/3 (see [HTTP/3](http3.md)) |
 | `flags` | - | `HTTPASM_SERVER_URING`, `_IPV4`, `_IPV6`, `_QUIC_RETRY`, `_NO_ALT_SVC`; `_HTTP1_ONLY`, `_HTTP2_ONLY`, `_HTTP3_ONLY` ([below](#one-version-alone)); `_NAGLE` |
@@ -60,13 +61,14 @@ authority, the scheme, the version (10 or 11, 20, 30; 9 for hq-interop), the fie
 and flags - keep-alive,
 `Expect: 100-continue`, a request that came in 0-RTT, a pushed one.
 
-It then does one of four things:
+It then does one of five things:
 
 | Call | When |
 |---|---|
 | `httpasm_exchange_respond(exchange, status, fields, count, body, length)` | the answer is ready: it is written into the connection's output at once |
 | `httpasm_exchange_respond_borrowed(exchange, status, fields, count, body, length, done, context)` | the same for a large answer, which is sent from your own memory ([below](#large-answers)) |
 | `httpasm_exchange_defer(exchange)` | the answer will come later, from any thread (see [Answering later](../examples/defer.md)) |
+| the same, then `httpasm_exchange_part(exchange, &part)` | the answer leaves while it is made, part by part ([below](#an-answer-in-parts); not in 0.1.0-prerelease2) |
 | `httpasm_exchange_refuse(exchange, status, retry_after)` | overload: refused unprocessed - HTTP/1.1 503 or 429, HTTP/2 REFUSED_STREAM, HTTP/3 H3_REQUEST_REJECTED |
 
 A handler that returns without answering or deferring answers 500, and an HTTP/1.1 connection closes behind it; over
@@ -132,6 +134,48 @@ request; and over HTTP/1.1, where the handler itself answers, below 8 KiB, or be
 - **The request's own memory is not yours to lend.** Its body and its fields are gone once it is answered, so echo them with
   `httpasm_exchange_respond`.
 - **A slow client keeps the body for as long as it reads.** `times.answer_rate` bounds that, or `min_data_rate` and `idle_timeout_ms`, as they do for every answer.
+
+## An answer in parts
+
+Events that are told as they happen, a download that is larger than the memory it may have, a report whose lines come one by one: such an answer has no end
+yet when it begins. Defer the request, and give one part after the other, from any thread (not in 0.1.0-prerelease2):
+
+```c
+httpasm_answer_part part;
+memset(&part, 0, sizeof part);
+if (first) {
+    part.flags = HTTPASM_PART_BEGIN;            /* the first part brings the head */
+    part.status = 200;
+    part.fields = fields;
+    part.field_count = 1;
+    part.length = HTTPASM_LENGTH_UNKNOWN;       /* or the octets of all parts together, where that is known */
+}
+part.octets = event;
+part.size = event_length;
+int64_t waits = httpasm_exchange_part(exchange, &part);
+if (waits < 0)
+    httpasm_exchange_abort(exchange, 0);        /* the client is gone, or there is no memory */
+```
+
+Each part leaves as soon as the client takes it. The last one has `HTTPASM_PART_END`, and may bring trailers, which HTTP/2 and HTTP/3 send. [An answer in parts](../examples/parts.md) is a whole program.
+
+| Call | |
+|---|---|
+| `httpasm_exchange_part(exchange, &part)` | gives the next part. It returns how many octets of the answer wait for the client, or less than 0: then nothing of this part was taken |
+| `httpasm_exchange_watch(exchange, events, room, context)` | has the program told once no more than `room` octets wait (`HTTPASM_EVENT_ROOM`), that the client is gone (`HTTPASM_EVENT_GONE`), or that it has ended its side of the connection (`HTTPASM_EVENT_LEFT`). `options.event` is called for it, or with [rings](#rings) it is an entry of the ring. With `events` 0 nobody is told of anything: the call only says whether the client is there |
+| `httpasm_exchange_abort(exchange, error)` | ends an answer that has no rest, or that fails |
+
+**A client has to know whether it has all of it.** By the length, where the first part said one. Without one HTTP/1.1 sends chunks, whose last one says so; HTTP/2 and HTTP/3 end the stream; and for an HTTP/1.0 client the connection's end is the answer's. Behind `httpasm_exchange_abort` the
+last chunk is missing, or the stream is reset.
+
+**Footguns:**
+
+- **Nobody else limits what waits.** The server takes all that it is given, and has it until the client reads it. A program that is faster than its client has to stop once enough waits, and to ask for `HTTPASM_EVENT_ROOM`.
+- **Every answer needs its end,** the last part or `httpasm_exchange_abort`. Without one it holds its connection, and a stop until its grace is over, and `httpasm_server_destroy` must not come before it.
+- **The status is said with the first part.** What fails later can only break the answer off.
+- **Who is silent for long hears of a client's end by `HTTPASM_EVENT_LEFT` alone.** One that closes its connection has only ended its side, as far as the server can see, until something that is sent to it is refused: `HTTPASM_EVENT_GONE` comes no sooner. But a client may also end its side and read on. So stop for it where the work is for this client alone, and answer it where the answer is ready anyway.
+- **Each part may be a send of its own,** with a system call and a packet. Give together what is there together.
+- **`options.event` runs on a worker,** whose connections all wait for it: like a handler it must not block. It may give parts, and end answers.
 
 ## Targets that are no URIs
 
@@ -275,7 +319,7 @@ Footguns:
 
 With `ring_slots` set instead of a handler, the workers never call the program: each defers its requests and
 publishes them into its own ring, and one thread per worker takes them with `httpasm_ring_take` and answers them
-from any thread. See [Rings](../examples/rings.md).
+from any thread. What the program waits for with [an answer in parts](#an-answer-in-parts) comes through the ring as well. See [Rings](../examples/rings.md).
 
 ## Server push
 

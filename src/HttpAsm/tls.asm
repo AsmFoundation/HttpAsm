@@ -1091,9 +1091,7 @@ ha_tls_flush:
     mov     rax, [rbx + conn.wlen]
     cmp     rax, [rbx + conn.wsent]
     jne     .send
-    mov     rdi, r12
-    call    httpasm_tls13_close             ; close_notify into the output (-1 only when it
-    or      dword [r12 + tlsc.flags], TC_CLOSING    ; cannot: nothing more goes either way)
+    call    tls_last_word
     jmp     .send
 .closing_sent:
     test    dword [rbx + conn.flags], C_PEER_DONE
@@ -1137,6 +1135,20 @@ ha_tls_flush:
 .end:
 
 ; -----------------------------------------------------------------------------
+; tls_last_word: what this side says last over TLS, into the engine's output: close_notify, which tells the client that the end is in order (RFC 9846 6.1). Or the alert of an error, where
+;   it is not: what the connection sent last ends where the connection does, and not all of it came (C_CUT). Behind close_notify the client would take that for the whole (RFC 9112 9.8).
+;   In: rbx = conn, r12 = its TLS layer. Clobbers every caller-saved register.
+; -----------------------------------------------------------------------------
+align 16
+tls_last_word:
+    or      dword [r12 + tlsc.flags], TC_CLOSING    ; (also where the engine takes neither any more: nothing goes either way)
+    mov     rdi, r12
+    test    dword [rbx + conn.flags], C_CUT
+    jz      httpasm_tls13_close             ; (a tail call)
+    mov     esi, HTTPASM_TLS_ALERT_INTERNAL_ERROR
+    jmp     httpasm_tls13_abort             ; (likewise)
+
+; -----------------------------------------------------------------------------
 ; ha_tls_goodbye: a connection over TLS is about to close (ha_conn_close), its descriptor still open: what waits in its output leaves as records, as
 ;   far as one buffer and one send take it, HTTP/2's GOAWAY the last of it (ha_h2_goodbye wrote it there), and close_notify behind it, which tells
 ;   the client that nothing was cut off (RFC 9846 6.1: before a side stops writing). Where the output does not all go, neither does close_notify: an
@@ -1176,9 +1188,7 @@ ha_tls_goodbye:
     jne     .send                           ; an answer is cut
     test    dword [rbx + conn.flags], C_LOAN
     jnz     .send                           ; and so where lent content is left
-    mov     rdi, r12
-    call    httpasm_tls13_close
-    or      dword [r12 + tlsc.flags], TC_CLOSING
+    call    tls_last_word
     cmp     qword [r12 + tlsc.tout_len], 0
     jne     .last
     call    tls_out                         ; nothing had waited (HTTP/1.1): a buffer for the alert alone

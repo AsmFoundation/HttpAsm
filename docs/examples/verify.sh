@@ -59,7 +59,7 @@ for page in "$here"/*.md; do
         want == 1 && /^```/ { inside = 1; want = 0; path = dir "/" name; printf "" > path; next }
     ' "$page" || exit 2
 done
-for program in hello.c client.c defer.c rings.c https.c http3.c h3get.c hello.asm; do
+for program in hello.c client.c defer.c parts.c rings.c https.c http3.c h3get.c hello.asm; do
     [ -s "$work/$program" ] || fail "extract: $program is on no page"
 done
 
@@ -68,7 +68,7 @@ build_c() {
     gcc -O2 -Wall -Wextra -Werror -I "$include_c" "$work/$1.c" -L "$work" -lhttpasm -lpthread \
         -Wl,-rpath,"$work" -o "$work/$1" 2> "$work/$1.build" && pass "build $1.c" || { cat "$work/$1.build" >&2; fail "build $1.c"; }
 }
-for name in hello client defer rings https http3 h3get; do
+for name in hello client defer parts rings https http3 h3get; do
     build_c "$name"
 done
 if nasm -f elf64 -I "$include_c/" -I "$include_asm/" "$work/hello.asm" -o "$work/hello-asm.o" 2> "$work/hello-asm.build" \
@@ -145,6 +145,26 @@ if [ -x "$work/defer" ] && start defer 0; then
     finish defer
 else
     fail "defer did not start"
+fi
+
+if [ -x "$work/parts" ] && start parts 0; then
+    # Ten events, and the first is there long before the last is told: nine tenths of a second, of which a busy machine may take a part away.
+    for way in "--http1.1" "--http2-prior-knowledge"; do
+        expect "parts: ten events ($way)" "$(curl -sN "$way" "http://127.0.0.1:$port/ticks" | grep -c '^data: ')" "10"
+        expect "parts: as they happen ($way)" "$(curl -sN "$way" -o /dev/null -w '%{time_starttransfer} %{time_total}' "http://127.0.0.1:$port/ticks" \
+            | awk '{ print ($2 - $1 >= 0.5) ? "yes" : "no: " $0 }')" "yes"
+        expect "parts: 64 MiB ($way)" "$(curl -s "$way" -o /dev/null -w '%{size_download}' "http://127.0.0.1:$port/large")" "67108864"
+    done
+    expect "parts: a client without a length to go by" "$(curl -sNi --http1.1 "http://127.0.0.1:$port/ticks" | tr -d '\r' | sed -n 's/^transfer-encoding: //Ip')" "chunked"
+    expect "parts: HEAD" "$(curl -sI --http1.1 "http://127.0.0.1:$port/large" | tr -d '\r' | sed -n 's/^content-length: //Ip')" "67108864"
+    # A stop in the middle of a download that nobody reads to its end: the program has to find out, and to end.
+    curl -s --limit-rate 1M -o /dev/null "http://127.0.0.1:$port/large" &
+    reader=$!
+    sleep 0.5
+    finish parts
+    wait "$reader"
+else
+    fail "parts did not start"
 fi
 
 if [ -x "$work/rings" ] && start rings 0; then

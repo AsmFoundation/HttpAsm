@@ -21,12 +21,16 @@ public sealed class ServerTests
     public void OptionsMatchTheLibrary()
     {
         Platform.RequireLinuxX64();
-        Assert.Equal(272, Unsafe.SizeOf<ServerOptions>());         // (6a: address6; 6b: quic and its limits; 11b: xdp_ifindex; phase G: tls_select; 2026-12-31: tls_judge and connection_end, each with its context; 2027-01-01: the limits on a part of a head, HTTP/2's own, the clients' times, and how many connections there may be)
+        Assert.Equal(280, Unsafe.SizeOf<ServerOptions>());         // (6a: address6; 6b: quic and its limits; 11b: xdp_ifindex; phase G: tls_select; 2026-12-31: tls_judge and connection_end, each with its context; 2027-01-01: the limits on a part of a head, HTTP/2's own, the clients' times, and how many connections there may be; 2027-01-02: event)
         Assert.Equal((uint)Unsafe.SizeOf<ServerOptions>(), Native.StructSize(7));
         Assert.Equal(32, Unsafe.SizeOf<H2Limits>());
         Assert.Equal((uint)Unsafe.SizeOf<H2Limits>(), Native.StructSize(122));
         Assert.Equal(32, Unsafe.SizeOf<ServerTimes>());
         Assert.Equal((uint)Unsafe.SizeOf<ServerTimes>(), Native.StructSize(123));
+        Assert.Equal(72, Unsafe.SizeOf<AnswerPart>());
+        Assert.Equal((uint)Unsafe.SizeOf<AnswerPart>(), Native.StructSize(124));
+        Assert.Equal(16, Unsafe.SizeOf<RingEntry>());
+        Assert.Equal((uint)Unsafe.SizeOf<RingEntry>(), Native.StructSize(125));
     }
 
     /// <summary>A server without a handler is refused at creation, with -EINVAL.</summary>

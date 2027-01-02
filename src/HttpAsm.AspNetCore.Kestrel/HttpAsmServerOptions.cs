@@ -83,6 +83,10 @@ public class HttpAsmServerOptions : KestrelServerOptions
     /// <summary>What sees the endpoints that the app gives these options, whichever way it does.</summary>
     internal EndpointWatch Watch { get; }
 
+    /// <summary>Whether what an app flushes leaves 10 to 20 milliseconds later where the app goes on without waiting for anything (<see cref="Internal.Caretaker"/>). Off for a test that holds in how many pieces an answer comes: on a busy machine the app's thread may rest for longer than that in
+    /// the middle of it, and then there is a piece more.</summary>
+    internal bool LooksAfterApps { get; set; } = true;
+
     /// <summary>
     /// Kestrel's ConfigureEndpointDefaults: a callback over each endpoint that is made from here on, before the endpoint's own. The last one counts, in the place of any before it.
     /// </summary>

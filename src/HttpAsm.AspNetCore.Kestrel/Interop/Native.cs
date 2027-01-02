@@ -257,6 +257,58 @@ internal unsafe struct NativeServerOptions
     public delegate* unmanaged[Cdecl]<void*, void*, uint, void> ConnectionRefused;
     /// <summary><see cref="ConnectionRefused"/>'s first argument.</summary>
     public void* ConnectionRefusedContext;
+    /// <summary>httpasm_event_fn, where a <see cref="Handler"/> gets the requests: called on a worker as its turn ends, with the server's <see cref="Context"/> and the word that <see cref="Native.ExchangeWatch"/> was given, once something has happened that this asked for. Null: nobody
+    /// can ask. Beside a ring it has to be null: a ring brings the events itself.</summary>
+    public delegate* unmanaged[Cdecl]<void*, void*, void> Event;
+}
+
+/// <summary>What a ring's taker gets (httpasm.h's httpasm_ring_entry, 16 octets).</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct HttpAsmRingEntry
+{
+    /// <summary>A request, deferred; 0: something has happened that <see cref="Native.ExchangeWatch"/> asked for.</summary>
+    public nint Exchange;
+    /// <summary>The word that it was given.</summary>
+    public nint Context;
+}
+
+/// <summary>One part of an answer (httpasm.h's httpasm_answer_part, 72 octets).</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct HttpAsmAnswerPart
+{
+    /// <summary>HTTPASM_PART_BEGIN: the first part, which has the head.</summary>
+    public const uint Begin = 1;
+    /// <summary>HTTPASM_PART_END: the last one. Behind it the exchange is not the caller's any more.</summary>
+    public const uint End = 2;
+    /// <summary>HTTPASM_PART_LENT: its content is sent from where it lies, and stays as it is until the library says so.</summary>
+    public const uint Lent = 4;
+    /// <summary>HTTPASM_LENGTH_UNKNOWN.</summary>
+    public const ulong Unknown = ulong.MaxValue;
+
+    /// <summary><see cref="Begin"/>, <see cref="End"/>, <see cref="Lent"/>.</summary>
+    public uint Flags;
+    /// <summary>With <see cref="Begin"/>: 200 to 599.</summary>
+    public ushort Status;
+    /// <summary>0.</summary>
+    public ushort Reserved;
+    /// <summary>With <see cref="Begin"/>: the fields, without those that the library adds.</summary>
+    public HttpAsmField* Fields;
+    /// <summary>How many.</summary>
+    public uint FieldCount;
+    /// <summary>With <see cref="End"/>: how many fields stand behind the content. HTTP/1.1 leaves them out.</summary>
+    public uint TrailerCount;
+    /// <summary>And which.</summary>
+    public HttpAsmField* Trailers;
+    /// <summary>With <see cref="Begin"/>: the content's octets, all parts' together, or <see cref="Unknown"/>.</summary>
+    public ulong Length;
+    /// <summary>This part's content.</summary>
+    public byte* Octets;
+    /// <summary>Its octets.</summary>
+    public nuint Size;
+    /// <summary>With <see cref="Lent"/>: called on a worker once nothing reads the content any more. Null, as this server has it: the uint at <see cref="Context"/> becomes 1 instead.</summary>
+    public delegate* unmanaged[Cdecl]<void*, void> Done;
+    /// <summary>That uint, or null.</summary>
+    public void* Context;
 }
 
 /// <summary>
@@ -378,7 +430,8 @@ internal static unsafe partial class Native
     internal const uint AbiVersion = 0;
 
     /// <summary>httpasm_struct_size's ids of the structures mirrored above.</summary>
-    internal const uint StructField = 1, StructRequest = 2, StructServerOptions = 7, StructAesGcmKey = 15, StructPrivateKey = 25, StructTlsServerConfig = 31, StructTicketKeys = 35, StructAddress = 87, StructQuicConfig = 89;
+    internal const uint StructField = 1, StructRequest = 2, StructServerOptions = 7, StructAesGcmKey = 15, StructPrivateKey = 25, StructTlsServerConfig = 31, StructTicketKeys = 35, StructAddress = 87, StructQuicConfig = 89,
+        StructAnswerPart = 124, StructRingEntry = 125;
 
     /// <summary>(M4 step 6a) HTTPASM_SERVER_IPV4: listen on <see cref="NativeServerOptions.Address4"/> alone (without
     /// it, an all-zero address with no IPv6 address listens on both families).</summary>
@@ -528,19 +581,60 @@ internal static unsafe partial class Native
     internal static partial ulong ServerConnectionsRefused(nint server);
 
     /// <summary>
-    /// SinglethreadDecoupled: takes up to <paramref name="max"/> deferred exchanges from a worker's ring,
+    /// SinglethreadDecoupled: takes up to <paramref name="max"/> entries from a worker's ring, deferred exchanges and events,
     /// waiting while it is empty. One thread per ring. Footgun: it blocks in the kernel, so it is a
     /// normal P/Invoke (never [SuppressGCTransition]): a GC must not wait for it.
     /// </summary>
     /// <param name="server">The server (ring delivery).</param>
     /// <param name="worker">The ring's worker, 0 to <see cref="ServerWorkers"/> less 1.</param>
-    /// <param name="exchanges">Receives the exchanges.</param>
-    /// <param name="max">The room in <paramref name="exchanges"/>.</param>
+    /// <param name="entries">Receives them.</param>
+    /// <param name="max">The room in <paramref name="entries"/>.</param>
     /// <param name="timeoutMs">0: no wait; below 0: until one comes; else milliseconds.</param>
     /// <returns>How many it took; 0 when the time ran out; -ECANCELED (-125) once the server stopped and
     /// the ring is empty (the taker ends); -EINVAL (-22) for refused arguments.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_ring_take")]
-    internal static partial int RingTake(nint server, uint worker, nint* exchanges, uint max, int timeoutMs);
+    internal static partial int RingTake(nint server, uint worker, HttpAsmRingEntry* entries, uint max, int timeoutMs);
+
+    /// <summary>
+    /// Gives one part of an answer, for a deferred exchange, from any thread, one call at a time. What it brings leaves as soon as the client takes it. Footgun: nobody but the caller limits how much waits, so look at what it returns.
+    /// </summary>
+    /// <param name="exchange">The exchange. Behind a part with <see cref="HttpAsmAnswerPart.End"/> it is not the caller's any more.</param>
+    /// <param name="part">The part; what it points to is copied, but for lent content.</param>
+    /// <returns>The octets of the answer that wait for the client, this part's with them. Less than 0: nothing was taken. -EPIPE (-32): the client is gone, and the end is still asked for; -EMSGSIZE (-90): the parts do not come to the length that was declared; -EINVAL (-22): no part may
+    /// come now; -ENOMEM (-12); or -(HTTPASM_ERROR_RULE + a rule's number), less than -12,288: the status or a field breaks that rule.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_exchange_part")]
+    internal static partial long ExchangePart(nint exchange, HttpAsmAnswerPart* part);
+
+    /// <summary>Asks to be told of a deferred exchange, once of each event. An event says "look again" and no more, and none comes behind the exchange's last word but for one that had been handed out by then.</summary>
+    /// <param name="exchange">The exchange.</param>
+    /// <param name="events"><see cref="EventRoom"/>, <see cref="EventGone"/> and <see cref="EventLeft"/>.</param>
+    /// <param name="room">How many octets of the answer may wait at the most for <see cref="EventRoom"/>.</param>
+    /// <param name="context">What the event brings back: the same with every call for one exchange.</param>
+    /// <returns>Those that are so already, of which nobody hears any more; <see cref="EventFailed"/>: no memory, and nobody hears of anything.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_exchange_watch")]
+    [SuppressGCTransition]
+    internal static partial uint ExchangeWatch(nint exchange, uint events, nuint room, nint context);
+
+    /// <summary>HTTPASM_EVENT_ROOM: no more octets of the answer wait than was said.</summary>
+    internal const uint EventRoom = 1;
+    /// <summary>HTTPASM_EVENT_GONE: the client is gone, or wants no more of the answer.</summary>
+    internal const uint EventGone = 2;
+    /// <summary>HTTPASM_EVENT_LEFT: the client has ended its side of the connection. It may still read; but most that do so have closed the connection, of which nobody hears before something is sent.</summary>
+    internal const uint EventLeft = 4;
+    /// <summary>HTTPASM_EVENT_FAILED.</summary>
+    internal const uint EventFailed = 0x80000000;
+
+    /// <summary>Whether a deferred exchange's client is there: a look at the exchange alone, and nobody is asked for anything.</summary>
+    /// <param name="exchange">The exchange, before its last word.</param>
+    /// <returns>0: it is there. <see cref="EventLeft"/>: it has ended its side of the connection; with <see cref="EventGone"/> beside that: it is gone, or wants no more of the answer.</returns>
+    internal static uint ExchangeClient(nint exchange) => ExchangeWatch(exchange, 0, 0, 0);
+
+    /// <summary>Ends a deferred exchange without the rest of its answer, or without any of it.</summary>
+    /// <param name="exchange">The exchange; not the caller's any more.</param>
+    /// <param name="error">HTTP/2's or HTTP/3's code, which the stream is reset with. HTTP/1.1: 0 closes the connection behind what was given before, any other at once.</param>
+    /// <returns>0; -EINVAL (-22): it was ended before; -ENOMEM (-12): nothing happened, and only where nothing was asked of the exchange before.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_exchange_abort")]
+    internal static partial int ExchangeAbort(nint exchange, ulong error);
 
     /// <summary>The exchange's request; valid until the exchange is answered.</summary>
     /// <param name="exchange">The exchange.</param>
@@ -780,6 +874,8 @@ internal static unsafe partial class Native
         Check(StructAddress, sizeof(HttpAsmAddress), nameof(HttpAsmAddress));
         Check(StructTlsServerConfig, sizeof(HttpAsmTlsServerConfig), nameof(HttpAsmTlsServerConfig));
         Check(StructQuicConfig, sizeof(HttpAsmQuicConfig), nameof(HttpAsmQuicConfig));
+        Check(StructAnswerPart, sizeof(HttpAsmAnswerPart), nameof(HttpAsmAnswerPart));
+        Check(StructRingEntry, sizeof(HttpAsmRingEntry), nameof(HttpAsmRingEntry));
 
         // One structure: the library's size against this mirror's.
         static void Check(uint id, int managed, string name)

@@ -1833,6 +1833,31 @@ ha_quic_clock:
 .end:
 
 ; -----------------------------------------------------------------------------
+; ha_quic_unsent - how many octets were written to a stream of ours and have not left yet, not even once: they wait for the path, or for what its peer allows. And how many writes more the stream
+; takes before one is acknowledged.
+;   (For our server, whose programs are told how much of an answer in parts waits, and which puts small parts together where there is no room for a write each: h3.asm.)
+;   In: rdi the connection, rsi the stream's ID. Out: rax the octets, edx the writes; both 0 for a stream that ended. Clobbers rcx, r8, r9.
+; -----------------------------------------------------------------------------
+global ha_quic_unsent:function hidden (ha_quic_unsent.end - ha_quic_unsent)
+align 16
+ha_quic_unsent:
+    push    rbx
+    mov     rbx, rdi
+    call    ha_quic_stream_find
+    mov     rcx, rax
+    xor     edx, edx
+    test    rax, rax
+    jz      .out
+    mov     rax, [rcx + ha_quic_stream.send_end]
+    sub     rax, [rcx + ha_quic_stream.send_next]
+    mov     edx, [rbx + ha_quic_conn.segment_slots]
+    sub     edx, [rcx + ha_quic_stream.seg_count]
+.out:
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_quic_max_stream_data_in - MAX_STREAM_DATA (19.10): the stream's send limit raised; one that
 ; does not raise it ignored (4.1-9). A stream that waited on it goes back to its send list.
 ; ha_quic_max_data_in - MAX_DATA (19.9), for the connection alike.

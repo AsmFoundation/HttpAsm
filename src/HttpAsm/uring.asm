@@ -1119,6 +1119,8 @@ ha_uring_conn:
     test    r13d, EPOLLRDHUP
     jz      .rearm
     or      dword [rbx + conn.flags], C_FIN_SEEN
+    mov     rdi, rbx
+    call    ha_exchanges_left               ; (as under epoll)
     jmp     .rearm
 .error:
     mov     rdi, rbx

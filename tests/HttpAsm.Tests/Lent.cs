@@ -76,7 +76,17 @@ internal sealed unsafe class Lent : IDisposable
     /// <param name="then">What done() does behind writing the content over, on whatever thread that is; null: nothing.</param>
     /// <exception cref="InvalidOperationException">mmap or mprotect failed (the errno is in the message).</exception>
     public Lent(int length, int salt = 0, Action? then = null)
+        : this(Octets(length, salt), then)
     {
+    }
+
+    /// <summary>Makes a content of a test's own.</summary>
+    /// <param name="content">What it holds.</param>
+    /// <param name="then">What done() does behind writing the content over, on whatever thread that is; null: nothing.</param>
+    /// <exception cref="InvalidOperationException">mmap or mprotect failed (the errno is in the message).</exception>
+    public Lent(ReadOnlySpan<byte> content, Action? then = null)
+    {
+        int length = content.Length;
         nuint pages = ((nuint)length + GuardedBuffer.PageSize - 1) / GuardedBuffer.PageSize * GuardedBuffer.PageSize;
         mapped = pages + GuardedBuffer.PageSize;
         mapping = Native.Mmap(0, mapped, Native.ProtReadWrite, Native.MapPrivateAnonymous, -1, 0);
@@ -93,7 +103,7 @@ internal sealed unsafe class Lent : IDisposable
         Body = (byte*)(mapping + (nint)pages - length);
         Length = length;
         Then = then;
-        Content = Octets(length, salt);
+        Content = content.ToArray();
         Content.CopyTo(new Span<byte>(Body, length));
         self = GCHandle.Alloc(this);
     }
@@ -146,6 +156,27 @@ internal sealed unsafe class Lent : IDisposable
     /// <param name="length">The length that it says.</param>
     /// <returns>What httpasm_exchange_respond_borrowed said.</returns>
     public int AnswerWithoutIt(nint exchange, int status, nuint length) => Answer(exchange, status, null, length, []);
+
+    /// <summary>Lends this content as a part of an answer (httpasm_exchange_part).</summary>
+    /// <param name="exchange">The exchange, deferred.</param>
+    /// <param name="flags"><see cref="AnswerPart.Begin"/>, <see cref="AnswerPart.End"/>, both or 0.</param>
+    /// <param name="length">With <see cref="AnswerPart.Begin"/>: the content's octets, all parts' together.</param>
+    /// <param name="flag">The address of the uint32_t that becomes 1 in the place of done(); 0: done() comes.</param>
+    /// <returns>What it said: the octets that wait, and done() comes once; or a negative error, and it never does.</returns>
+    public long Part(nint exchange, uint flags, ulong length = AnswerPart.Unknown, nint flag = 0)
+    {
+        var part = new AnswerPart
+        {
+            Flags = flags | AnswerPart.Lent,
+            Status = 200,
+            Length = length,
+            Octets = Body,
+            Size = (nuint)Length,
+            Done = flag == 0 ? &OnDone : null,
+            DoneContext = flag == 0 ? GCHandle.ToIntPtr(self) : flag,
+        };
+        return Native.ExchangePart(exchange, &part);
+    }
 
     /// <summary>Answers an exchange with this content and no function: a flag says that it is the program's again.</summary>
     /// <param name="exchange">The exchange.</param>
@@ -317,8 +348,11 @@ internal sealed class LoanServer : IDisposable
     /// <summary>The server with a ring, or null.</summary>
     private readonly DeliveryServer? ringed;
 
-    /// <summary>The requests that wait for the thread that answers.</summary>
-    private readonly BlockingCollection<nint> owed = [];
+    /// <summary>The requests that wait for the thread that answers, and the events for who hears of them.</summary>
+    private readonly BlockingCollection<RingEntry> owed = [];
+
+    /// <summary>Who hears of events (httpasm_exchange_watch), or null.</summary>
+    private readonly Action<nint>? hears;
 
     /// <summary>That thread.</summary>
     private readonly Task answering;
@@ -331,11 +365,13 @@ internal sealed class LoanServer : IDisposable
     /// <param name="idleMs">Its idle timeout (0: the default).</param>
     /// <param name="edit">Changes its options last; null: nothing.</param>
     /// <param name="configure">Changes its QUIC configuration (<see cref="LentOver.Http3"/>); null: nothing.</param>
+    /// <param name="hears">Hears of an event that the answering asked for (httpasm_exchange_watch), by its word, wherever requests are answered: on the worker, on the thread that answers, or on the ring's; null: nobody may ask.</param>
     /// <exception cref="InvalidOperationException">It could not be created or started.</exception>
-    public LoanServer(LentOver over, LentBy by, Action<Exchange> answer, uint workers = 1, uint idleMs = 0, TestServer.OptionsEdit? edit = null,
-        QuicConfigSetter? configure = null)
+    public unsafe LoanServer(LentOver over, LentBy by, Action<Exchange> answer, uint workers = 1, uint idleMs = 0, TestServer.OptionsEdit? edit = null,
+        QuicConfigSetter? configure = null, Action<nint>? hears = null)
     {
         this.over = over;
+        this.hears = hears;
         tls = over is LentOver.Http1Tls or LentOver.Http2Tls ? HttpsServerTests.Config() : null;
         quic = over == LentOver.Http3 ? new QuicServerConfig(protocols: ["h3"], configure: configure) : null;
         TestServer.OptionsEdit? udp = quic?.Options();
@@ -359,20 +395,108 @@ internal sealed class LoanServer : IDisposable
             {
                 if (by == LentBy.Handler)
                 {
-                    Guarded(answer, x);
+                    Guarded(() => answer(x));
                 }
                 else if (x.Defer() == 0)
                 {
-                    owed.Add(x.Pointer);
+                    owed.Add(new RingEntry { Exchange = x.Pointer });
                 }
-            }, workers, tls: tls, edit: Edit);
+            }, workers, tls: tls, edit: (ref ServerOptions o) =>
+            {
+                // (The server's context is its handler's: the event finds this one by its own word. So each word that a test gives is wrapped in one of this server's.)
+                if (hears is not null)
+                {
+                    o.Event = (nint)(delegate* unmanaged[Cdecl]<nint, nint, void>)&OnEvent;
+                }
+
+                Edit(ref o);
+            });
+            heardByWorker = by == LentBy.Handler;
             answering = OwnThread.Run(() =>
             {
-                foreach (nint x in owed.GetConsumingEnumerable())
+                foreach (RingEntry entry in owed.GetConsumingEnumerable())
                 {
-                    Guarded(answer, new Exchange(x));
+                    Guarded(() => Take(entry, answer));
                 }
             });
+        }
+    }
+
+    /// <summary>Whether events are heard on the worker itself, as its handler is called.</summary>
+    private readonly bool heardByWorker;
+
+    /// <summary>What a server with a handler is told to say with an event: this server, and the test's own word.</summary>
+    /// <param name="Server">This server.</param>
+    /// <param name="Word">The test's word.</param>
+    private sealed record Word(LoanServer Server, nint Said);
+
+    /// <summary>The words that were asked with, kept until the server is gone: an event may come late.</summary>
+    private readonly ConcurrentBag<GCHandle> words = [];
+
+    /// <summary>Asks for events of an exchange of this server's (httpasm_exchange_watch).</summary>
+    /// <param name="x">The exchange.</param>
+    /// <param name="events"><see cref="ExchangeEvents"/>.</param>
+    /// <param name="room">How many octets may wait at the most for <see cref="ExchangeEvents.Room"/>.</param>
+    /// <param name="word">What the event says to <c>hears</c>.</param>
+    /// <returns>Those that are so already, or <see cref="ExchangeEvents.Failed"/>.</returns>
+    public uint Watch(Exchange x, uint events, int room = 0, nint word = 0)
+    {
+        var said = GCHandle.Alloc(new Word(this, word));
+        words.Add(said);
+        return x.Watch(events, room, GCHandle.ToIntPtr(said));
+    }
+
+    /// <summary>An event reached whoever it is for.</summary>
+    /// <param name="context">The word that <see cref="Watch"/> gave.</param>
+    private static void Heard(nint context)
+    {
+        var word = (Word)GCHandle.FromIntPtr(context).Target!;
+        word.Server.Guarded(() => word.Server.hears!(word.Said));
+    }
+
+    /// <summary>httpasm_event_fn, on the worker.</summary>
+    /// <param name="context">The server's own context.</param>
+    /// <param name="said">The word that <see cref="Watch"/> gave.</param>
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static void OnEvent(nint context, nint said)
+    {
+        LoanServer server = ((Word)GCHandle.FromIntPtr(said).Target!).Server;
+        if (server.heardByWorker)
+        {
+            Heard(said);
+        }
+        else
+        {
+            server.Queue(new RingEntry { Context = said });
+        }
+    }
+
+    /// <summary>Gives the thread that answers something to do, unless the server is on its way out and nobody waits for more.</summary>
+    /// <param name="entry">An event.</param>
+    private void Queue(RingEntry entry)
+    {
+        try
+        {
+            owed.Add(entry);
+        }
+        catch (InvalidOperationException)
+        {
+            // (Dispose ended the queue: whoever asked has its request answered.)
+        }
+    }
+
+    /// <summary>Does what an entry asks for.</summary>
+    /// <param name="entry">A request, or an event.</param>
+    /// <param name="answer">Answers a request.</param>
+    private static void Take(RingEntry entry, Action<Exchange> answer)
+    {
+        if (entry.Exchange != 0)
+        {
+            answer(new Exchange(entry.Exchange));
+        }
+        else
+        {
+            Heard(entry.Context);
         }
     }
 
@@ -426,6 +550,11 @@ internal sealed class LoanServer : IDisposable
         quic?.Dispose();
         tls?.Dispose();
         owed.Dispose();
+        foreach (GCHandle word in words)
+        {
+            word.Free();
+        }
+
         if (Failure is { } failure)
         {
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
@@ -437,24 +566,24 @@ internal sealed class LoanServer : IDisposable
     /// <param name="answer">Answers one.</param>
     private void TakeAll(uint worker, Action<Exchange> answer)
     {
-        nint[] taken = new nint[64];
+        var taken = new RingEntry[64];
         while (ringed!.Take(worker, taken, -1) is var n and > 0)
         {
             for (int i = 0; i < n; i++)
             {
-                Guarded(answer, new Exchange(taken[i]));
+                RingEntry entry = taken[i];
+                Guarded(() => Take(entry, answer));
             }
         }
     }
 
-    /// <summary>Has one request answered, and keeps what that throws for <see cref="Dispose"/>.</summary>
-    /// <param name="answer">Answers it.</param>
-    /// <param name="x">The request.</param>
-    private void Guarded(Action<Exchange> answer, Exchange x)
+    /// <summary>Does something for the server, and keeps what that throws for <see cref="Dispose"/>.</summary>
+    /// <param name="what">What to do.</param>
+    private void Guarded(Action what)
     {
         try
         {
-            answer(x);
+            what();
         }
         catch (Exception e)
         {

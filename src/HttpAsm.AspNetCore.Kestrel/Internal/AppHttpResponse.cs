@@ -7,13 +7,13 @@ using Microsoft.Net.Http.Headers;
 
 namespace HttpAsm.AspNetCore.Kestrel.Internal;
 
-/// <summary>The answer of one <see cref="AppHttpContext{TContext}"/>, and the two features that are the answer's.</summary>
+/// <summary>The answer of one <see cref="AppHttpContext{TContext}"/>, and the three features that are the answer's.</summary>
 /// <typeparam name="TContext">Hosting's context type.</typeparam>
 /// <param name="context">Its HttpContext, which knows whether the request is over: every call but <see cref="HttpContext"/> throws an
 /// ObjectDisposedException then.</param>
 /// <remarks>As the request (<see cref="AppHttpRequest{TContext}"/>): each property is what .NET's own answer makes of the feature that is in force, and the headers
 /// that it sets by itself (Content-Type, Content-Length, Location) it sets without the collection becoming the app's.</remarks>
-internal sealed class AppHttpResponse<TContext>(AppHttpContext<TContext> context) : HttpResponse, IHttpResponseFeature, IHttpResponseBodyFeature
+internal sealed class AppHttpResponse<TContext>(AppHttpContext<TContext> context) : HttpResponse, IHttpResponseFeature, IHttpResponseBodyFeature, IHttpResponseTrailersFeature
     where TContext : notnull
 {
     /// <summary>The feature that has the answer: the app's own where it put one, else this.</summary>
@@ -121,7 +121,7 @@ internal sealed class AppHttpResponse<TContext>(AppHttpContext<TContext> context
     /// <exception cref="ObjectDisposedException">The request is over.</exception>
     public override Task CompleteAsync() => BodyFeature.CompleteAsync();
 
-    // ---- IHttpResponseFeature, IHttpResponseBodyFeature ------------------------------------------------------------
+    // ---- IHttpResponseFeature, IHttpResponseBodyFeature, IHttpResponseTrailersFeature ---------------------------------
 
     /// <inheritdoc/>
     int IHttpResponseFeature.StatusCode { get => context.State.StatusCode; set => context.State.StatusCode = value; }
@@ -146,8 +146,8 @@ internal sealed class AppHttpResponse<TContext>(AppHttpContext<TContext> context
     Stream IHttpResponseBodyFeature.Stream => context.State.Stream;
     /// <inheritdoc/>
     PipeWriter IHttpResponseBodyFeature.Writer => context.State.Writer;
-    /// <summary>The whole answer is buffered until streaming comes (P2): nothing to turn off yet.</summary>
-    void IHttpResponseBodyFeature.DisableBuffering() { }
+    /// <inheritdoc/>
+    void IHttpResponseBodyFeature.DisableBuffering() => context.State.DisableBuffering();
     /// <inheritdoc/>
     Task IHttpResponseBodyFeature.StartAsync(CancellationToken cancellationToken) => context.State.StartAsync(cancellationToken);
     /// <inheritdoc/>
@@ -155,4 +155,7 @@ internal sealed class AppHttpResponse<TContext>(AppHttpContext<TContext> context
         context.State.SendFileAsync(path, offset, count, cancellationToken);
     /// <inheritdoc/>
     Task IHttpResponseBodyFeature.CompleteAsync() => context.State.CompleteAsync();
+
+    /// <summary>The fields behind the answer's content. An app finds the feature over HTTP/2 and HTTP/3 alone (<see cref="AppHttpContext{TContext}"/>).</summary>
+    IHeaderDictionary IHttpResponseTrailersFeature.Trailers { get => context.State.Trailers; set => context.State.Trailers = value; }
 }

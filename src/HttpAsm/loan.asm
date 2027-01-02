@@ -105,6 +105,9 @@ httpasm_exchange_respond_borrowed:
     mov     rcx, [rsp + RB_CONTEXT]
     mov     [rbx + loan.done], rax
     mov     [rbx + loan.context], rcx
+    mov     qword [rbx + loan.chain], 0
+    mov     [rbx + loan.size], r9
+    mov     dword [rbx + loan.ends], 1      ; (H2_FLAG_END_STREAM: a whole answer ends with its content)
     ; The message that a SENDMSG takes: no address, no control data, two parts, which ha_loan_message fills in each time.
     pxor    xmm0, xmm0
     movdqu  [rbx + loan.message], xmm0
@@ -164,12 +167,48 @@ httpasm_exchange_respond_borrowed:
 .end:
 
 ; -----------------------------------------------------------------------------
-; loan_tell: tells a program that a body is its own again.
+; ha_loan_made: a loan for a part of an answer (parts.asm), as httpasm_exchange_respond_borrowed makes its own. On any thread.
+;   In: rdi = the content, rsi = its octets (not 0), rdx = done, or 0, rcx = its context. Out: rax = the loan, or 0: no memory. Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_loan_made:function hidden (ha_loan_made.end - ha_loan_made)
+align 16
+ha_loan_made:
+    push    rdi
+    push    rsi
+    push    rdx
+    push    rcx
+    sub     rsp, 8                          ; four pushes + 8: aligned for the call
+    mov     edi, 1
+    mov     esi, loan_size
+    call    calloc wrt ..plt
+    add     rsp, 8
+    pop     rcx
+    pop     rdx
+    pop     rsi
+    pop     rdi
+    test    rax, rax
+    jz      .out
+    mov     [rax + loan.body], rdi
+    mov     [rax + loan.left], rsi
+    mov     [rax + loan.size], rsi
+    mov     [rax + loan.done], rdx
+    mov     [rax + loan.context], rcx
+    lea     rdx, [rax + loan.parts]         ; (the message that a SENDMSG takes: the rest of it is 0)
+    mov     [rax + loan.message + MSGHDR_IOV], rdx
+    mov     qword [rax + loan.message + MSGHDR_IOVLEN], 2
+.out:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; loan_tell (ha_loan_tell to others): tells a program that a body is its own again.
 ;   In: rax = its function, or 0; rdi = the function's argument, or without one the uint32_t that becomes 1, or 0: nobody wants to know. The
 ;   store is the last thing that the server does with the loan, and x86 lets no later thread see it before what came before it.
 ;   Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
+global ha_loan_tell:function hidden
 align 16
+ha_loan_tell:
 loan_tell:
     test    rax, rax
     jz      .flag
@@ -305,6 +344,8 @@ ha_loan_left:
     push    rdi                             ; (aligned for the call)
     call    ha_loan_drop
     pop     rdi
+    test    dword [rdi + conn.flags], C_PARTS
+    jnz     ha_parts_go                     ; (a tail call) it was a part of an answer that goes on: with what came behind it, if anything did
     cmp     qword [rdi + conn.ahead], 0
     je      .out
     test    dword [rdi + conn.flags], C_CLOSE_AFTER

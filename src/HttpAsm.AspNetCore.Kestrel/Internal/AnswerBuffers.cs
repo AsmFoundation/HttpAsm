@@ -47,6 +47,18 @@ internal sealed unsafe class AnswerBuffer
 
     /// <summary>The number that says whether the library is done with the body: 0 from before it is lent until then, and 1 from then on, written on a worker's thread.</summary>
     internal uint* Over => (uint*)(First + Room);
+
+    /// <summary>Makes it ready to be lent as a part of an answer: nobody is done with it, and whoever needs one has it behind that.</summary>
+    /// <returns>Where the library is to say that it is done (<see cref="Over"/>). Footgun: whoever lends it says so to its pool where the library is not done at once (<see cref="AnswerBuffers.IsOut"/>).</returns>
+    internal uint* Lend()
+    {
+        *Over = 0;                              // (nobody else writes it: the library's store for the loan before is over since the buffer was found so)
+        Again = true;
+        return Over;
+    }
+
+    /// <summary>Whether the library is done with what was lent to it, as it is at once with all that it has copied.</summary>
+    internal bool IsOver => Volatile.Read(ref *Over) != 0;
 }
 
 /// <summary>
@@ -68,6 +80,9 @@ internal sealed class AnswerBuffers(Dispatcher dispatcher)
 {
     /// <summary>The shortest body that is lent. Whether a copy would do better the library decides by itself, for it knows where the copy goes (HA_LOAN_LEAST_FAR): it lends none that is shorter.</summary>
     internal const int Least = 1024;
+
+    /// <summary>The shortest part of an answer that is lent. The library copies all that are shorter.</summary>
+    internal const int LeastPart = 4096;
 
     /// <summary>How many sizes there are, each twice the one before, from <see cref="Smallest"/> to a gibibyte. What does not fit into the last is made to measure, and used once.</summary>
     internal const int Sizes = 19;

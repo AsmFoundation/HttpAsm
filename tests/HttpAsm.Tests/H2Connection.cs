@@ -70,6 +70,9 @@ internal sealed class H2Connection : IDisposable
     /// <summary>Streams the server ended (END_STREAM): no HEADERS or DATA may follow on them.</summary>
     private readonly HashSet<int> serverEnded = [];
 
+    /// <summary>Whether the server may send a second RST_STREAM for a stream, which RFC 9113 5.4.2 forbids: Kestrel does where the client has reset it as well, and a test of what an app hears there is about something else. Never for this library's.</summary>
+    public bool MayResetTwice { get; set; }
+
     /// <summary>Streams the server reset: RST_STREAM was its last frame on them.</summary>
     private readonly HashSet<int> serverReset = [];
 
@@ -619,7 +622,7 @@ internal sealed class H2Connection : IDisposable
                 Broken("RFC9113-6.4-7#1", "a frame on a stream this side never opened");
             }
 
-            if (serverReset.Contains(frame.Stream))
+            if (serverReset.Contains(frame.Stream) && !(MayResetTwice && frame.Type == RstStream))
             {
                 Broken("RFC9113-5.4.2-4#1", "a frame after its own RST_STREAM on the stream");
             }

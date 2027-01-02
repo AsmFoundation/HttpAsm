@@ -3455,17 +3455,40 @@ internal static unsafe partial class Native
     internal static partial ulong ServerConnectionsRefused(nint server);
 
     /// <summary>int httpasm_ring_take(server, worker, out, max, timeout_ms) (the ASP.NET Core server's
-    /// P0 rivals): up to <paramref name="max"/> deferred exchanges from a worker's ring, waiting while
+    /// P0 rivals): up to <paramref name="max"/> entries from a worker's ring, deferred exchanges and events, waiting while
     /// it is empty. A blocking call: a normal P/Invoke, so a GC never waits for it.</summary>
     /// <param name="server">The server (ring delivery).</param>
     /// <param name="worker">The ring's worker, from 0.</param>
-    /// <param name="exchanges">Receives the exchanges.</param>
-    /// <param name="max">The room in <paramref name="exchanges"/>.</param>
+    /// <param name="entries">Receives them.</param>
+    /// <param name="max">The room in <paramref name="entries"/>.</param>
     /// <param name="timeoutMs">How long to wait: 0 not at all, below 0 until one comes.</param>
     /// <returns>How many it took; 0 when the time ran out; -125 (ECANCELED) once the server stopped
     /// and the ring is empty; -22 (EINVAL) for arguments it refuses.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_ring_take")]
-    internal static partial int RingTake(nint server, uint worker, nint* exchanges, uint max, int timeoutMs);
+    internal static partial int RingTake(nint server, uint worker, RingEntry* entries, uint max, int timeoutMs);
+
+    /// <summary>int64_t httpasm_exchange_part(exchange, part): one part of an answer.</summary>
+    /// <param name="exchange">The exchange, deferred.</param>
+    /// <param name="part">The part.</param>
+    /// <returns>The octets of the answer that wait, or a negative error.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_exchange_part")]
+    internal static partial long ExchangePart(nint exchange, AnswerPart* part);
+
+    /// <summary>uint32_t httpasm_exchange_watch(exchange, events, room, context): asks to be told of something, once.</summary>
+    /// <param name="exchange">The exchange, deferred.</param>
+    /// <param name="events"><see cref="ExchangeEvents"/>.</param>
+    /// <param name="room">How many octets may wait at the most for <see cref="ExchangeEvents.Room"/>.</param>
+    /// <param name="context">What the event says.</param>
+    /// <returns>Those that are so already, or <see cref="ExchangeEvents.Failed"/>.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_exchange_watch")]
+    internal static partial uint ExchangeWatch(nint exchange, uint events, nuint room, nint context);
+
+    /// <summary>int httpasm_exchange_abort(exchange, error): the exchange ends here, its answer whole or not.</summary>
+    /// <param name="exchange">The exchange, deferred.</param>
+    /// <param name="error">HTTP/2's or HTTP/3's code; over HTTP/1.1 0 closes the connection behind what went before, and any other at once.</param>
+    /// <returns>0 or a negative error.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_exchange_abort")]
+    internal static partial int ExchangeAbort(nint exchange, ulong error);
 
     /// <summary>const httpasm_request *httpasm_exchange_request(exchange).</summary>
     /// <param name="exchange">The exchange.</param>

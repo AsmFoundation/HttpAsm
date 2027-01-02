@@ -111,6 +111,7 @@ internal sealed class NativeServer
                 break;
             default:
                 settings.Handler = &OnRequest;
+                settings.Event = &OnEvent;
                 break;
         }
         // Zero is the library's word for its own default, so the least it can be told is one octet; the dispatcher refuses that one (RequestContext.Bind). And no limit is one that no body
@@ -193,6 +194,20 @@ internal sealed class NativeServer
 
     /// <summary>What Kestrel's <see cref="SocketTransportOptions.Backlog"/> is by itself.</summary>
     private const int DefaultBacklog = 512;
+
+    /// <summary>
+    /// How much of an answer may wait for its client before the app's writes wait with it. Kestrel has two settings for that, one of the server's limits and one of the transport's, and at the same value each. The first is the one that its documentation speaks of,
+    /// and the second the one that its sockets go by. Here either counts that an app has changed, and the smaller one where it has changed both.
+    /// </summary>
+    /// <param name="ofAnswers"><see cref="KestrelServerLimits.MaxResponseBufferSize"/>. Null: no limit. 0: each write waits until all of it has left.</param>
+    /// <param name="ofTransport">MaxWriteBufferSize of the sockets' options, or of QUIC's. Null or 0: no limit, as there.</param>
+    /// <returns>The octets; <see cref="long.MaxValue"/>: no limit.</returns>
+    internal static long MostWaiting(long? ofAnswers, long? ofTransport)
+    {
+        const long byItself = 65_536;
+        long answers = ofAnswers ?? long.MaxValue, transport = ofTransport is null or 0 ? long.MaxValue : ofTransport.Value;
+        return answers == byItself ? transport : transport == byItself ? answers : Math.Min(answers, transport);
+    }
 
     /// <summary>
     /// What a request's head may take, as Kestrel's limits say it: the request line, all header lines together, how many of them, and over HTTP/2 and HTTP/3 a single name or value. The library's own limits for a head as a whole, and for a
@@ -415,5 +430,22 @@ internal sealed class NativeServer
         // (By itself: a method that calls the library pays for the call's frame as it begins, this one with each request.)
         [MethodImpl(MethodImplOptions.NoInlining)]
         static void Failed(nint exchange) => Native.ExchangeRespond(exchange, 500, null, 0, null, 0);
+    }
+
+    /// <summary>
+    /// The library's event function: libhttpasm.so calls it on a worker as its turn ends, once something has happened that a request asked for. No exception may cross back into assembly: where there is no memory to have the app go on, its flush ends with its request.
+    /// </summary>
+    /// <param name="context">The dispatcher's <see cref="GCHandle"/>.</param>
+    /// <param name="word">The request's word (<see cref="EventWords{T}"/>).</param>
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe void OnEvent(void* context, void* word)
+    {
+        try
+        {
+            Unsafe.As<Dispatcher>(GCHandle.FromIntPtr((nint)context).Target!).OnEvent((nint)word);
+        }
+        catch
+        {
+        }
     }
 }

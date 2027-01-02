@@ -92,6 +92,7 @@ one waits where it lies, once for all the clients that it goes to.
 | A server's workers | One per CPU the process may run on (`options.workers` to choose), each with its own sockets, connections, timers and memory. Not pinned: the kernel schedules them. glibc's default thread stack |
 | A handler | Runs on the worker that read the request. It must not block for long: every connection of that worker waits meanwhile |
 | A deferred exchange | Answered from any thread, once. The answer is serialized on that thread and posted to the worker, which is woken if it sleeps |
+| An answer in parts | Its parts are given from any thread, one call at a time. What the program asked to be told comes through its ring, or on the worker by `options.event`, which must not block |
 | A ring | One thread per worker takes from it (`httpasm_ring_take`): the ring has one consumer |
 | A TLS server configuration's callbacks | Random, time, server name, tickets, key log: called on every worker at once, so they must be thread-safe (`httpasm_tls_random` and `httpasm_tls_time` are) |
 | A client | One thread at a time per client, which drives its connection |

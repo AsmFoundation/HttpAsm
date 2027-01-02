@@ -1,0 +1,96 @@
+# Temporary (2027-01-02): planted faults, each of which a test has to find, and tests again and again on busy machines. On a branch ci-mutants-* alone,
+# which is deleted afterwards; never on main.
+name: Mutants
+
+on:
+  push:
+    branches: ['ci-mutants-*']
+
+permissions:
+  contents: read
+
+env:
+  HTTPASM_REQUIRE_LINUX: "1"
+  DOTNET_NOLOGO: "1"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+
+jobs:
+  mutants:
+    name: "${{ matrix.part }} ${{ matrix.shard }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { part: kestrel, shard: 0, of: 10 }
+          - { part: kestrel, shard: 1, of: 10 }
+          - { part: kestrel, shard: 2, of: 10 }
+          - { part: kestrel, shard: 3, of: 10 }
+          - { part: kestrel, shard: 4, of: 10 }
+          - { part: kestrel, shard: 5, of: 10 }
+          - { part: kestrel, shard: 6, of: 10 }
+          - { part: kestrel, shard: 7, of: 10 }
+          - { part: kestrel, shard: 8, of: 10 }
+          - { part: kestrel, shard: 9, of: 10 }
+          - { part: native, shard: 0, of: 3 }
+          - { part: native, shard: 1, of: 3 }
+          - { part: native, shard: 2, of: 3 }
+          - { part: leaks, shard: 0, of: 2 }
+          - { part: leaks, shard: 1, of: 2 }
+    steps:
+      - name: Check out HttpAsm
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Kestrel's rows out of the tests (no fault of ours is in it)
+        run: |
+          cd tests/HttpAsm.Tests
+          sed -i 's/ Servers => new("kestrel", / Servers => new(/; s/{ "kestrel", "inlined", "ring", "ringpool" }/{ "inlined", "ring", "ringpool" }/; s/Of(\["kestrel", /Of([/' *.cs
+          git diff --stat
+
+      - name: Build (core, libhttpasm.so, tests)
+        run: dotnet build HttpAsm.slnx -c Release
+
+      - name: Faults
+        env:
+          METHODS: ${{ matrix.part == 'kestrel' && 'AppRunsTests.* ShortLockTests.* CaretakerTests.* EventWordsTests.* AnswerBuffersTests.* AspNetCore*' || 'PartsTests.* DeliveryTests.*' }}
+          LIMIT: ${{ matrix.part == 'kestrel' && '1500' || '900' }}
+        run: |
+          grep -m1 'model name' /proc/cpuinfo; nproc
+          python3 tests/mutants/ci.py ${{ matrix.part }} tests/mutants/${{ matrix.part }}.txt ${{ matrix.shard }} ${{ matrix.of }}
+
+  rounds:
+    name: "${{ matrix.what }}, ${{ matrix.io }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { what: eager, io: epoll }
+          - { what: eager, io: uring }
+          - { what: busy, io: epoll }
+          - { what: parts, io: uring }
+    steps:
+      - name: Check out HttpAsm
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build (core, libhttpasm.so, tests)
+        run: dotnet build HttpAsm.slnx -c Release
+
+      - name: Rounds
+        run: bash tests/mutants/rounds.sh ${{ matrix.what }} ${{ matrix.io }} 50

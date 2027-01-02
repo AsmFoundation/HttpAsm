@@ -33,7 +33,6 @@ internal static class KestrelSettings
     [
         new("Limits.MaxConcurrentUpgradedConnections", o => o.Limits.MaxConcurrentUpgradedConnections, "no connection is upgraded yet"),
         new("Limits.MaxRequestBufferSize", o => o.Limits.MaxRequestBufferSize, "a request's body is read whole, up to MaxRequestBodySize"),
-        new("Limits.MaxResponseBufferSize", o => o.Limits.MaxResponseBufferSize, "an answer is kept whole until the application is done with it"),
     ];
 
     /// <summary>What is not served of the options of Kestrel's sockets (<c>UseSockets</c>): the library has sockets of its own.</summary>
@@ -42,7 +41,6 @@ internal static class KestrelSettings
         new("CreateBoundListenSocket", o => new Callback(o.CreateBoundListenSocket), "the library opens its sockets itself"),
         new("IOQueueCount", o => o.IOQueueCount, "HttpAsmServerOptions.Workers says how many threads read and write"),
         new("MaxReadBufferSize", o => o.MaxReadBufferSize, "a request's body is read whole, up to MaxRequestBodySize"),
-        new("MaxWriteBufferSize", o => o.MaxWriteBufferSize, "an answer is kept whole until the application is done with it"),
         new("UnsafePreferInlineScheduling", o => o.UnsafePreferInlineScheduling, "HttpAsmServerOptions.ExecutionModel = Inlined runs the application on the thread that reads"),
         new("WaitForDataBeforeAllocatingBuffer", o => o.WaitForDataBeforeAllocatingBuffer, "a connection has a buffer while there is something in it"),
     ];
@@ -56,7 +54,6 @@ internal static class KestrelSettings
         new("DefaultStreamErrorCode", o => o.DefaultStreamErrorCode is 0x10c ? 0 : o.DefaultStreamErrorCode, "a request is reset with the code that RFC 9114 has for the reason"),
 #pragma warning disable CA2252 // (Marked as a preview since .NET 6, as all of QUIC was then. An app that sets one is told all the same.)
         new("MaxReadBufferSize", o => o.MaxReadBufferSize, "a request's body is read whole, up to MaxRequestBodySize"),
-        new("MaxWriteBufferSize", o => o.MaxWriteBufferSize, "an answer is kept whole until the application is done with it"),
 #pragma warning restore CA2252
     ];
 
@@ -181,15 +178,22 @@ internal static class KestrelSettings
     /// <summary>The same of the options of Kestrel's sockets.</summary>
     /// <param name="options">The options.</param>
     /// <returns>A line for each.</returns>
-    internal static IEnumerable<string> Unserved(SocketTransportOptions options) => Changed(s_sockets, options, new SocketTransportOptions(), "UseSockets: ");
+    internal static IEnumerable<string> Unserved(SocketTransportOptions options) => Changed(s_sockets, options, new SocketTransportOptions(), "UseSockets: ").Concat(Below0("UseSockets", options.MaxWriteBufferSize));
+
+    /// <summary>A transport's MaxWriteBufferSize that no transport takes: Kestrel's own fail with it as they start to listen.</summary>
+    /// <param name="from">The call that sets it.</param>
+    /// <param name="size">Its value.</param>
+    /// <returns>A line, or none.</returns>
+    private static IEnumerable<string> Below0(string from, long? size) =>
+        size < 0 ? [string.Create(CultureInfo.InvariantCulture, $"{from}: MaxWriteBufferSize = {size}: say how many bytes of an answer may wait for its client, or null for as many as the application writes")] : [];
 
     /// <summary>The same of the options of Kestrel's QUIC.</summary>
     /// <param name="options">The options.</param>
     /// <returns>A line for each.</returns>
     internal static IEnumerable<string> Unserved(QuicTransportOptions options)
     {
-        IEnumerable<string> changed = Changed(s_quic, options, new QuicTransportOptions(), "UseQuic: ");
 #pragma warning disable CA2252 // (as above)
+        IEnumerable<string> changed = Changed(s_quic, options, new QuicTransportOptions(), "UseQuic: ").Concat(Below0("UseQuic", options.MaxWriteBufferSize));
         int requests = options.MaxBidirectionalStreamCount, streams = options.MaxUnidirectionalStreamCount;
 #pragma warning restore CA2252
         // (.NET's QUIC takes neither a negative number nor more than 65,535 of either kind, and says so to each client that comes.)

@@ -161,7 +161,7 @@
 #
 # And (2026-12-31) the ASP.NET Core server beside Kestrel over HTTP/3, the peer "kestrel_h3": the suite's own classes that ask both servers
 # the same (AspNetCoreHttp3Tests, AspNetCoreSideBySideTests, AspNetCoreRequestsTests, AspNetCoreClientCertificatesTests,
-# AspNetCoreSettingsTests), run from the built suite as well, for Kestrel's HTTP/3 stands on the same msquic.
+# AspNetCoreSettingsTests, AspNetCoreStreamingTests, AspNetCoreSlowClientsTests), run from the built suite as well, for Kestrel's HTTP/3 stands on the same msquic.
 #
 # And (M5's client, C5) HTTP authentication, the peer "auth": httpasm-auth (tests/interop/auth.c: refused, it answers the strongest
 # challenge, then sends requests under one nonce) against servers that judge every answer by code of their own - Apache's
@@ -3076,7 +3076,8 @@ suite_with_msquic() {
     log="$(logname "$peer: $class")"
     timeout 600 env ${HTTPASM_MSQUIC:+LD_LIBRARY_PATH="$HTTPASM_MSQUIC"} "$dotnet" "$suite" -class "HttpAsm.Tests.$class" > "$log" 2>&1
     status=$?
-    if [ "$status" = 0 ] && ! grep -q "Skipped: 0," "$log"; then
+    # Only what a case gives as its reason says that there was no msquic: some are left out for reasons of their own (what Kestrel does not do), wherever they run.
+    if [ "$status" = 0 ] && grep -q "finds no libmsquic" "$log"; then
       skip "$peer: $class" ".NET finds no msquic: Microsoft's package libmsquic, or the folder of its libmsquic.so.2 in HTTPASM_MSQUIC"
     else
       result "$peer: $class - $(grep -o 'Total: [0-9]*' "$log" | tail -1 | tr -dc 0-9) cases, $what" "$status" \
@@ -3095,7 +3096,8 @@ tls12_dotnet_grpc() { :; }
 
 # peer_kestrel_h3: (2026-12-31) the ASP.NET Core server's classes that say an app's lines on Kestrel too, whose clients have to see the same of both.
 peer_kestrel_h3() {
-  suite_with_msquic kestrel_h3 "ours beside Kestrel, over HTTP/3 too" AspNetCoreHttp3Tests AspNetCoreSideBySideTests AspNetCoreRequestsTests AspNetCoreClientCertificatesTests AspNetCoreSettingsTests
+  suite_with_msquic kestrel_h3 "ours beside Kestrel, over HTTP/3 too" AspNetCoreHttp3Tests AspNetCoreSideBySideTests AspNetCoreRequestsTests AspNetCoreClientCertificatesTests AspNetCoreSettingsTests \
+    AspNetCoreStreamingTests AspNetCoreSlowClientsTests
 }
 
 # tls12_kestrel_h3: nothing - QUIC is TLS 1.3's alone, and what these ask over TCP they ask in both versions by themselves.

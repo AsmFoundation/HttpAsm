@@ -79,6 +79,7 @@ extern ha_hq_busy
 extern ha_h3_open                           ; h3.asm (M4 step 7c): HTTP/3's own hooks, called by qconn.app_kind
 extern ha_h3_event
 extern ha_h3_end
+extern ha_h3_sent                           ; (rbx = worker, r13 = connection): how much of its answers in parts has left, for whoever makes them
 extern ha_h3_busy
 extern ha_h3_goaway                         ; (the stop: GOAWAY first)
 extern ha_h3_context                        ; (create: HTTP/3's settings as the 0-RTT context)
@@ -2389,6 +2390,13 @@ qd_send:
     call    ha_udp_commit
     jmp     .burst
 .sent:
+    cmp     dword [r13 + qconn.app_kind], QA_H3     ; (known once its state is there, which lasts until the connection's end)
+    jne     .told
+    mov     rax, [r13 + qconn.app]
+    cmp     dword [rax + h3conn.parts], 0
+    je      .told
+    call    ha_h3_sent                      ; whoever makes an answer in parts hears how much of it has left
+.told:
     mov     rdi, [r13 + qconn.quic]
     call    httpasm_quic_state
     cmp     eax, HTTPASM_QUIC_STATE_CLOSED

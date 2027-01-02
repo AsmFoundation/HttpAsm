@@ -275,7 +275,7 @@ public sealed unsafe class DeliveryTests
         Platform.RequireLinuxX64();
         using var ringed = DeliveryServer.Ringed(16);
         using var plain = new TestServer(x => x.Respond(200));
-        nint* one = stackalloc nint[1];
+        RingEntry* one = stackalloc RingEntry[1];
 
         Assert.Equal(Einval, Native.RingTake(0, 0, one, 1, 0));
         Assert.Equal(Einval, Native.RingTake(plain.Pointer, 0, one, 1, 0));
@@ -287,6 +287,31 @@ public sealed unsafe class DeliveryTests
         var clock = Stopwatch.StartNew();
         Assert.Equal(0, Native.RingTake(ringed.Pointer, 0, one, 1, 100));
         Assert.InRange(clock.ElapsedMilliseconds, 90, 5000);                // the coarse clock's few ms
+    }
+
+    /// <summary>
+    /// A program takes all that its ring has before it destroys the server, or the memory of those connections is lost (httpasm.h). One that does not loses that and no more: what lies in the ring beside such a request goes with the server, and the request is not taken for anything else.
+    /// </summary>
+    [Fact]
+    public void GoesWithARequestThatNobodyTook()
+    {
+        Platform.RequireLinuxX64();
+        using (DeliveryServer ringed = DeliveryServer.Ringed(16))
+        {
+            using var client = new PartsClient(LentOver.Http2, ringed.Port);
+            _ = client.Ask("/taken");
+            var entries = new RingEntry[1];
+            Assert.Equal(1, ringed.Take(0, entries, 20_000));
+            var x = new Exchange(entries[0].Exchange);
+            Assert.Equal(0u, x.Watch(ExchangeEvents.Gone, 0, 1));
+            _ = client.Ask("/left");
+            client.Two!.SendFrame(Ping, 0, 0, new byte[8]);
+            _ = client.Two.Expect(Ping);                                    // (so the second one is in the ring)
+            client.Abort();
+            Assert.True(SpinWait.SpinUntil(() => x.Watch(ExchangeEvents.Gone, 0, 1) == ExchangeEvents.Gone, 20_000), "the client is gone, and nobody knows");
+            Pause.AtLeast(50);                                              // (and the event behind it)
+            Assert.Equal(0, x.Abort(0));
+        }
     }
 
     /// <summary>Asks three questions (HTTP/1.1 pipelined, or three HTTP/2 streams in one send) and
@@ -389,14 +414,32 @@ internal sealed unsafe class DeliveryServer : IDisposable
         new(new ServerOptions { RingSlots = slots, Workers = workers, RefusalStatus = refusalStatus, RefusalRetryAfter = retryAfter },
             edit);
 
-    /// <summary>Takes from a worker's ring (httpasm_ring_take), as its one taker.</summary>
+    /// <summary>Takes requests from a worker's ring (httpasm_ring_take), as its one taker, where nobody asked for events.</summary>
     /// <param name="worker">The worker.</param>
     /// <param name="into">Receives the exchanges; its length is the most taken.</param>
     /// <param name="timeoutMs">How long to wait: 0 not at all, below 0 until one comes.</param>
     /// <returns>How many it took, 0, or the library's negative error.</returns>
+    /// <exception cref="InvalidOperationException">An event came.</exception>
     public int Take(uint worker, Span<nint> into, int timeoutMs)
     {
-        fixed (nint* p = into)
+        var entries = new RingEntry[into.Length];
+        int n = Take(worker, entries, timeoutMs);
+        for (int i = 0; i < n; i++)
+        {
+            into[i] = entries[i].Exchange != 0 ? entries[i].Exchange : throw new InvalidOperationException("an event came, for which nobody asked");
+        }
+
+        return n;
+    }
+
+    /// <summary>Takes requests and events from a worker's ring (httpasm_ring_take), as its one taker.</summary>
+    /// <param name="worker">The worker.</param>
+    /// <param name="into">Receives them; its length is the most taken.</param>
+    /// <param name="timeoutMs">How long to wait: 0 not at all, below 0 until one comes.</param>
+    /// <returns>How many it took, 0, or the library's negative error.</returns>
+    public int Take(uint worker, Span<RingEntry> into, int timeoutMs)
+    {
+        fixed (RingEntry* p = into)
         {
             return Native.RingTake(server, worker, p, (uint)into.Length, timeoutMs);
         }

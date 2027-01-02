@@ -113,6 +113,48 @@ internal sealed unsafe class Exchange
     /// <returns>0, or -EINVAL outside the handler.</returns>
     public int Defer() => Native.ExchangeDefer(pointer);
 
+    /// <summary>One part of an answer (httpasm_exchange_part), its content copied. Behind <see cref="Defer"/>, from any thread.</summary>
+    /// <param name="flags"><see cref="AnswerPart.Begin"/>, <see cref="AnswerPart.End"/>, both or 0.</param>
+    /// <param name="octets">Its content; null: none.</param>
+    /// <param name="status">With <see cref="AnswerPart.Begin"/>: the status.</param>
+    /// <param name="length">With <see cref="AnswerPart.Begin"/>: the content's octets, all parts' together.</param>
+    /// <param name="fields">With <see cref="AnswerPart.Begin"/>: the fields; null: none.</param>
+    /// <param name="trailers">With <see cref="AnswerPart.End"/>: the fields behind the content; null: none.</param>
+    /// <returns>The octets of the answer that wait, or the library's negative error.</returns>
+    public long Part(uint flags, byte[]? octets = null, int status = 200, ulong length = AnswerPart.Unknown, (string, string)[]? fields = null, (string, string)[]? trailers = null)
+    {
+        using var head = new NativeFields(fields ?? []);
+        using var behind = new NativeFields(trailers ?? []);
+        fixed (byte* content = octets)
+        {
+            var part = new AnswerPart
+            {
+                Flags = flags,
+                Status = (ushort)status,
+                Fields = head.Pointer,
+                FieldCount = head.Count,
+                Trailers = behind.Pointer,
+                TrailerCount = behind.Count,
+                Length = length,
+                Octets = content,
+                Size = (nuint)(octets?.Length ?? 0),
+            };
+            return Native.ExchangePart(pointer, &part);
+        }
+    }
+
+    /// <summary>Asks to be told of something, once (httpasm_exchange_watch).</summary>
+    /// <param name="events"><see cref="ExchangeEvents"/>.</param>
+    /// <param name="room">How many octets may wait at the most for <see cref="ExchangeEvents.Room"/>.</param>
+    /// <param name="context">What the event says.</param>
+    /// <returns>Those that are so already, or <see cref="ExchangeEvents.Failed"/>.</returns>
+    public uint Watch(uint events, int room = 0, nint context = 0) => Native.ExchangeWatch(pointer, events, (nuint)room, context);
+
+    /// <summary>Ends the exchange without the rest of its answer (httpasm_exchange_abort).</summary>
+    /// <param name="error">HTTP/2's or HTTP/3's code; over HTTP/1.1 0 closes the connection behind what went before, and any other at once.</param>
+    /// <returns>0, or the library's negative error.</returns>
+    public int Abort(ulong error) => Native.ExchangeAbort(pointer, error);
+
     /// <summary>Refuses the request unprocessed (httpasm_exchange_refuse): HTTP/1.1 gets the status
     /// and Retry-After, HTTP/2 a REFUSED_STREAM reset. Inside the handler, or after <see cref="Defer"/>
     /// from any thread; once, as an answer.</summary>

@@ -232,9 +232,9 @@ internal sealed class RawConnection : IDisposable
             return response;
         }
 
-        if (response.Field("Transfer-Encoding") is not null)
+        if (response.Field("Transfer-Encoding") is { } coding)
         {
-            throw new NotSupportedException("The response is chunked; HttpAsm's M1 server answers with Content-Length.");
+            return coding == "chunked" ? response with { Body = ReadChunks() } : throw new NotSupportedException($"The response's coding is {coding}.");
         }
 
         string length = response.Field("Content-Length")
@@ -293,6 +293,44 @@ internal sealed class RawConnection : IDisposable
 
     /// <summary>Closes the socket.</summary>
     public void Dispose() => socket.Dispose();
+
+    /// <summary>Consumes a chunked content (RFC 9112 7.1) to its end: sizes in hexadecimal with nothing beside them, and no trailers, which is how HttpAsm's server writes one, and Kestrel.</summary>
+    /// <returns>The content.</returns>
+    /// <exception cref="IOException">The server closed the connection first.</exception>
+    /// <exception cref="FormatException">It is not written so.</exception>
+    private byte[] ReadChunks()
+    {
+        var content = new MemoryStream();
+        while (true)
+        {
+            int line;
+            while ((line = buffer.AsSpan(start, end - start).IndexOf("\r\n"u8)) < 0)
+            {
+                if (!Fill())
+                {
+                    throw new IOException($"The server closed the connection behind {content.Length} octets of a chunked body, before its end.");
+                }
+            }
+
+            string size = Encoding.Latin1.GetString(buffer, start, line);
+            if (!int.TryParse(size, System.Globalization.NumberStyles.AllowHexSpecifier, System.Globalization.CultureInfo.InvariantCulture, out int count) || count < 0)
+            {
+                throw new FormatException($"Not a chunk's size: \"{size}\".");
+            }
+
+            start += line + 2;
+            content.Write(ReadExactly(count));
+            if (!ReadExactly(2).AsSpan().SequenceEqual("\r\n"u8))
+            {
+                throw new FormatException($"No line's end behind a chunk of {count} octets.");
+            }
+
+            if (count == 0)
+            {
+                return content.ToArray();
+            }
+        }
+    }
 
     /// <summary>Consumes exactly <paramref name="count"/> octets.</summary>
     /// <param name="count">How many.</param>
