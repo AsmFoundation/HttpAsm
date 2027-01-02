@@ -93,6 +93,8 @@ sde_archive=sde-external-10.13.1-2026-07-28-lin.tar.xz
 dotnet build "$here/tests/HttpAsm.Tests/HttpAsm.Tests.csproj" -c "$config" -nologo -v q
 # the NoKeyLog configuration's library (4f): tests/native/keylog proves its inits refuse a key log
 dotnet build "$here/src/HttpAsm/HttpAsm.asmproj" -c NoKeyLog -nologo -v q
+# and H1Only's, the control of a measurement (docs/architecture/sharing.md), which nothing ships and nobody else builds: that it builds (2027-01-02: for a day it had not, and nobody knew)
+if asked native; then dotnet build "$here/src/HttpAsm/HttpAsm.asmproj" -c H1Only -nologo -v q; fi
 tools="$(bash "$here/tests/tools.sh")"
 
 out="$here/tests/HttpAsm.Tests/bin/$config/net10.0"

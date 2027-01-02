@@ -1708,7 +1708,6 @@ ha_conn_serve:
     jmp     ha_read_rest                    ; (a tail call: it keeps to this contract)
 .end:
 
-%ifndef HTTPASM_H1_ONLY
 ; -----------------------------------------------------------------------------
 ; ha_head_judge: (2027-01-01) a request head of HTTP/2's or HTTP/3's, decoded and in order, held to the limits that say more than the room it was
 ; decoded into does (max_head, max_fields): the line's, for what HTTP/1.1 has in its request-line - the method, the scheme, the authority and the path -;
@@ -1770,7 +1769,6 @@ ha_head_judge:
     mov     eax, 431
     ret
 .end:
-%endif
 
 ; -----------------------------------------------------------------------------
 ; ha_conn_process: everything the input holds, until it needs more bytes, waits for a deferred
