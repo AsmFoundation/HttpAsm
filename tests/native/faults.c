@@ -6776,6 +6776,7 @@ static const struct sweep_entry sweep_entries[] = {
     { SYS_read, EAGAIN, 1, 0, "read EAGAIN", 0, 0, 0, 0, 0 },
     { SYS_clone3, EAGAIN, 2, 0, "clone3 EAGAIN (two workers)", 0, 0, 0, 0, 0 },
     { SYS_sched_getaffinity, EINVAL, 0, 0, "sched_getaffinity EINVAL (one worker per CPU)", 0, 0, 0, 0, 0 },
+    { SYS_prctl, EPERM, 1, 0, "prctl EPERM (a worker without its name)", 0, 0, 1, 0, 0 },
     { SYS_io_uring_setup, ENOMEM, 1, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM", 0, 0, 0, 0, 0 },
     { SYS_io_uring_setup, ENOMEM, 2, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM (two workers: one on epoll)", 0, 0, 0, 0, 0 },
     { SYS_mmap, ENOMEM, 1, HTTPASM_SERVER_URING, "mmap ENOMEM (io_uring)", 0, 0, 0, 0, 0 },
@@ -6882,6 +6883,7 @@ static const struct lasting_call lasting_calls[] = {
      * at once would complete at once, its read fail at once, a core spun for the whole scenario */
     { SYS_recvmmsg, ENOMEM, "recvmmsg ENOMEM", 0, 0, 0, 0 },     { SYS_sendmmsg, ENOBUFS, "sendmmsg ENOBUFS", 0, 0, 0, 0 },
     { SYS_epoll_pwait2, ENOSYS, "epoll_pwait2 ENOSYS", 1, 0, 0, 0 },
+    { SYS_prctl, EPERM, "prctl EPERM (no worker has its name)", 1, 0, 0, 0 },
     { SYS_recvmmsg, ENOMEM, "recvmmsg ENOMEM (io_uring)", 0, HTTPASM_SERVER_URING, 0, 0 },
     /* (M4 step 9d part 2, mutation testing's R4) The HTTP/3 client's own calls, its step first: a datagram it can
      * never take (recvmsg ENOMEM - (M4 step 12c) recvfrom before -: the socket stays readable, so polling again would

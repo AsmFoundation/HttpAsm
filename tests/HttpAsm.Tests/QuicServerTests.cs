@@ -2755,8 +2755,7 @@ public sealed class QuicServerTests
     /// nanoseconds - and a conversion a thousand times short (mutation testing's V3, V7 and G2 of step 6b) wakes the worker
     /// hundreds of times in that window, each wake finding nothing due and waiting again: the same outcome, at a cost no
     /// other test sees. Counted as the worker's voluntary context switches (each wait that blocks is one), the worker
-    /// found as the thread the server's start made while this test's thread carried a name of its own (a clone inherits
-    /// its creator's comm).
+    /// known from the handler, which runs on it.
     /// </summary>
     /// <remarks>The window's place: from 650 ms after the client's last packet (its PING, which acknowledges the answer
     /// at once, so the server has nothing in flight and no probe timer), for 450 ms - the QUIC timer then 850 to 400 ms
@@ -2771,80 +2770,42 @@ public sealed class QuicServerTests
             c->Params.MaxIdleTimeout = 1500;
             c->Params.Present |= 1UL << 0x01;                       // (max_idle_timeout's present bit: its ID)
         });
-        int self = Native.Gettid();
-        string comm = $"/proc/self/task/{self}/comm";
-        string name = File.ReadAllText(comm).TrimEnd('\n');
-        TestServer server;
-        File.WriteAllText(comm, WakeName);                          // the server's workers inherit it at their clone
-        try
-        {
-            server = new TestServer(x => x.Respond(200, "awake"), workers: 1, idleMs: 2000, edit: quic.Options());
-        }
-        finally
-        {
-            File.WriteAllText(comm, name);                          // this thread's own name back, whatever the start did
-        }
-
-        using (server)
-        {
-            int[] workers = [.. Directory.GetDirectories("/proc/self/task")
-                .Select(d => int.Parse(Path.GetFileName(d), System.Globalization.CultureInfo.InvariantCulture))
-                .Where(t => t != self && ThreadName(t) == WakeName)];
-            Assert.NotEmpty(workers);
-            using var world = HqWorld();
-            using var client = new QuicUdpClient(world, server.Port);
-            Assert.True(client.Connect());
-            using var tcp = new RawConnection(server.Port);
-            tcp.Send("GET /tcp HTTP/1.1\r\nHost: t\r\n\r\n");
-            Assert.Equal("awake", tcp.ReadResponse().Text);         // the TCP connection idle from here: 2 s to its end
-            Assert.Equal("awake", Encoding.ASCII.GetString(client.Get("/quic").Body));
-            Assert.Equal(0, client.Connection.Ping());
-            client.Flush();
-            var clock = Stopwatch.StartNew();
-            client.Run(100);                                        // the server's acknowledgment of the PING taken
-            Pause.AtLeast(Math.Max(0, 650 - (int)clock.ElapsedMilliseconds));
-            long before = VoluntarySwitches(workers);
-            Pause.AtLeast(450);
-            long woke = VoluntarySwitches(workers) - before;
-            Assert.True(woke < 20, $"the worker blocked {woke} times in 450 ms with no timer due");
-        }
+        int worker = 0;
+        using var server = new TestServer(
+            x =>
+            {
+                Volatile.Write(ref worker, Native.Gettid());
+                x.Respond(200, "awake");
+            },
+            workers: 1, idleMs: 2000, edit: quic.Options());
+        using var world = HqWorld();
+        using var client = new QuicUdpClient(world, server.Port);
+        Assert.True(client.Connect());
+        using var tcp = new RawConnection(server.Port);
+        tcp.Send("GET /tcp HTTP/1.1\r\nHost: t\r\n\r\n");
+        Assert.Equal("awake", tcp.ReadResponse().Text);             // the TCP connection idle from here: 2 s to its end
+        Assert.Equal("awake", Encoding.ASCII.GetString(client.Get("/quic").Body));
+        Assert.Equal(0, client.Connection.Ping());
+        client.Flush();
+        var clock = Stopwatch.StartNew();
+        client.Run(100);                                            // the server's acknowledgment of the PING taken
+        Pause.AtLeast(Math.Max(0, 650 - (int)clock.ElapsedMilliseconds));
+        long before = VoluntarySwitches(Volatile.Read(ref worker));
+        Pause.AtLeast(450);
+        long woke = VoluntarySwitches(Volatile.Read(ref worker)) - before;
+        Assert.True(woke < 20, $"the worker blocked {woke} times in 450 ms with no timer due");
     }
 
-    /// <summary>The name <see cref="SleepsUntilItsEarliestTimer"/> gives its thread while the server starts (a comm holds
-    /// 15 octets).</summary>
-    private const string WakeName = "hqwake";
-
-    /// <summary>A thread's name (its comm), or null when the thread ended meanwhile.</summary>
+    /// <summary>The voluntary context switches of a thread: each time it blocked (a wait that slept).</summary>
     /// <param name="tid">The thread, by its /proc/self/task entry.</param>
-    /// <returns>The name, or null.</returns>
-    private static string? ThreadName(int tid)
-    {
-        try
-        {
-            return File.ReadAllText($"/proc/self/task/{tid}/comm").TrimEnd('\n');
-        }
-        catch (IOException)
-        {
-            return null;                                            // ended between the listing and the read
-        }
-    }
-
-    /// <summary>The voluntary context switches of some threads, summed: each time one blocked (a wait that slept).</summary>
-    /// <param name="tids">The threads, by their /proc/self/task entries.</param>
-    /// <returns>The sum.</returns>
-    /// <exception cref="IOException">A thread ended (its status gone) - a worker of a running server never does.</exception>
+    /// <returns>How many so far.</returns>
+    /// <exception cref="IOException">The thread ended (its status gone) - a worker of a running server never does.</exception>
     /// <exception cref="InvalidOperationException">A status without the line (a kernel without it).</exception>
-    private static long VoluntarySwitches(int[] tids)
+    private static long VoluntarySwitches(int tid)
     {
-        long sum = 0;
-        foreach (int tid in tids)
-        {
-            string line = File.ReadLines($"/proc/self/task/{tid}/status").FirstOrDefault(l => l.StartsWith("voluntary_ctxt_switches:", StringComparison.Ordinal))
-                ?? throw new InvalidOperationException($"thread {tid}: no voluntary_ctxt_switches in its status");
-            sum += long.Parse(line.AsSpan("voluntary_ctxt_switches:".Length).Trim(), System.Globalization.CultureInfo.InvariantCulture);
-        }
-
-        return sum;
+        string line = File.ReadLines($"/proc/self/task/{tid}/status").FirstOrDefault(l => l.StartsWith("voluntary_ctxt_switches:", StringComparison.Ordinal))
+            ?? throw new InvalidOperationException($"thread {tid}: no voluntary_ctxt_switches in its status");
+        return long.Parse(line.AsSpan("voluntary_ctxt_switches:".Length).Trim(), System.Globalization.CultureInfo.InvariantCulture);
     }
 
     /// <summary>Random octets.</summary>

@@ -116,7 +116,7 @@ One run of the scenario is a whole life, through the public API as any caller dr
    next one is served. A judge that went on as if it had told them would keep them for good. Over HTTP/3 a late request for which there is no 408 is reset, and its client
    idles from then on, as any other; where there is no memory either to tell the client's encoder that a section was not read, its connection ends.
 
-The sweep table holds 83 system-call failures over 33 system calls, among them `socket`, `bind`,
+The sweep table holds 84 system-call failures over 34 system calls, among them `socket`, `bind`,
 `listen`, `accept4`, `epoll_ctl`, `epoll_wait`, `epoll_pwait2`, `io_uring_setup`, `recvmmsg`, `sendmmsg`,
 `mremap`, `clone3`, `clock_gettime` and `sched_getaffinity`.
 

@@ -3399,6 +3399,54 @@ close_idle:
     ret
 
 ; -----------------------------------------------------------------------------
+; worker_name: the calling worker tells the kernel its name: "HttpAsm srv 0" for a server's first one, "HttpAsm cli 0" for that of a server that listens for nobody
+;   (HTTPASM_SERVER_NO_LISTEN: a client's engine). top -H, ps -L, perf's reports by thread and a debugger's list of threads show it. A thread begins with the name of the one that
+;   started it, so until 2027-01-02 all of a program's workers had the program's own, and nobody could tell which thread burned the processor.
+;   A name has 15 octets at most, so there are three for the number: from the thousandth worker on it is the last three digits, zeros and all ("005" is 1,005's, or 2,005's).
+;   A kernel that refuses (a sandbox's filter) leaves the worker with the name that it had: nothing else depends on it.
+;   In: rbx = the worker, r12 = its server. Keeps rbx, rbp, r12-r15. Clobbers the other caller-saved registers.
+; -----------------------------------------------------------------------------
+WN_NAME     equ 0       ; the name, its first octets alike for every worker,
+WN_KIND     equ 8       ; then "srv " or "cli ",
+WN_NUMBER   equ 12      ; then three digits at most and a zero
+WN_FRAME    equ 24      ; (rsp aligned, as in every routine: a system call alone would not need it)
+align 16
+worker_name:
+    sub     rsp, WN_FRAME
+    mov     rax, 'HttpAsm '
+    mov     [rsp + WN_NAME], rax
+    mov     eax, 'srv '
+    mov     ecx, 'cli '
+    test    dword [r12 + server.flags], HTTPASM_SERVER_NO_LISTEN
+    cmovnz  eax, ecx
+    mov     [rsp + WN_KIND], eax
+    mov     rax, rbx
+    sub     rax, [r12 + server.workers]
+    xor     edx, edx
+    mov     ecx, worker_size
+    div     rcx                             ; which one it is, from 0
+    xor     esi, esi                        ; its digits, the first in the lowest octet, and zeros behind the last
+    mov     edi, 10
+    mov     ecx, 3
+.digit:
+    xor     edx, edx
+    div     edi
+    shl     esi, 8                          ; (the last digit comes first: each one before it pushes it on)
+    lea     esi, [rsi + rdx + '0']
+    dec     ecx
+    jz      .digits
+    test    eax, eax
+    jnz     .digit
+.digits:
+    mov     [rsp + WN_NUMBER], esi
+    mov     edi, PR_SET_NAME
+    lea     rsi, [rsp + WN_NAME]
+    mov     eax, SYS_prctl
+    syscall
+    add     rsp, WN_FRAME
+    ret
+
+; -----------------------------------------------------------------------------
 ; worker_main: a worker thread's loop (see this file's header).
 ;   In: rdi = worker (pthread's argument). Out: rax = NULL.
 ; -----------------------------------------------------------------------------
@@ -3413,6 +3461,7 @@ worker_main:
     sub     rsp, 8
     mov     rbx, rdi
     mov     r12, [rbx + worker.server]
+    call    worker_name
     mov     dword [rbx + worker.up_closed], 0   ; a start again after a stop: upstream calls may start
     mov     dword [rbx + worker.no_pwait2], 0   ; (M5's client, C4a) epoll_pwait2 is tried again at each start
     mov     qword [rbx + worker.serve_mean], 0  ; (serve_read) nobody knows yet how long requests take

@@ -53,7 +53,7 @@ struc httpasm_server_options
     .handler:           resq 1  ; void (*)(void *context, httpasm_exchange *exchange)
     .context:           resq 1
     .max_body:          resq 1  ; request bodies past this get 413; default 1 MiB
-    .workers:           resd 1  ; worker threads; default: the CPUs this process may run on
+    .workers:           resd 1  ; worker threads; default: the CPUs this process may run on. Their names: "HttpAsm srv 0", or "HttpAsm cli 0" under HTTPASM_SERVER_NO_LISTEN
     .idle_timeout_ms:   resd 1  ; how long a client is waited for where .times says nothing; default 60000
     .address4:          resd 1  ; (6a) IPv4 in network order; 0 = 0.0.0.0 (HTTPASM_SERVER_IPV4's rule)
     .port:              resw 1  ; 0: any free port (httpasm_server_port tells which), every family's

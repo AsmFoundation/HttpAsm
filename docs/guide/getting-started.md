@@ -39,6 +39,9 @@ with a `PackageReference`.
 
 ## Debugging and profiling
 
+Every worker has a name, which `top -H`, `ps -L`, `perf report --sort comm` and a debugger's list of threads show: `HttpAsm srv 0` is a server's first worker, `HttpAsm cli 0` the first of a client's
+engine, and `HttpAsm ring 0` the .NET thread that takes the first worker's requests in an ASP.NET Core application.
+
 The library in the package has no symbols. A Release build of the same version is its symbols: the code and the data are the same octets at the
 same addresses. Build it as below from the tag, `v0.1.0-prerelease2` for this one, and name that file to the debugger, or load it in place of the
 package's.

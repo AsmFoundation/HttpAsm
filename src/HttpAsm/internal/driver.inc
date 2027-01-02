@@ -40,6 +40,8 @@ SYS_futex           equ 202 ; a ring's taker waits on its futex word (httpasm_ri
 SYS_sched_getaffinity equ 204
 SYS_sched_setscheduler equ 144  ; (C3e) a client engine's workers take SCHED_BATCH, (C4g) and leave it (upstream.asm's up_schedule)
 SYS_sched_getscheduler equ 145  ; (C4g) the policy a worker started under
+SYS_prctl           equ 157     ; (2027-01-02) a worker's name, for whoever looks at the process (server.asm's worker_name)
+PR_SET_NAME         equ 15      ; prctl(2): the calling thread's name, of 15 octets at most and a zero
 SCHED_OTHER         equ 0       ; (C4g) sched(7): the policy a thread has unless it asks for another
 SCHED_BATCH         equ 3       ; (C3e) sched(7): a woken thread of this policy does not preempt the running one
 SYS_epoll_wait      equ 232

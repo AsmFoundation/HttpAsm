@@ -234,7 +234,8 @@ typedef struct httpasm_server_options {
     httpasm_handler handler;    /* one of handler and ring_slots, exactly */
     void *context;              /* passed to the handler */
     uint64_t max_body;          /* request bodies past this get 413; default 1 MiB */
-    uint32_t workers;           /* worker threads; default: the CPUs this process may run on */
+    uint32_t workers;           /* worker threads; default: the CPUs this process may run on. Each has a name of its own, which top -H, ps -L, perf
+                                   and debuggers show: "HttpAsm srv 0", "HttpAsm srv 1", and "HttpAsm cli 0" under HTTPASM_SERVER_NO_LISTEN */
     uint32_t idle_timeout_ms;   /* how long a client is waited for where times says nothing; default
                                    60000 (see Timeouts, below) */
     uint32_t address4;          /* (6a) the IPv4 address to listen on, network byte order (0:

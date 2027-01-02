@@ -205,9 +205,8 @@ public sealed class RestingWorkerTests
 
     /// <summary>One thread's name and the CPU time it had used, in clock ticks.</summary>
     /// <param name="Name">The thread's name (<c>comm</c>): the runtime names its own threads
-    /// (".NET BGC", ".NET Tiered Com", ".NET TP Worker"); a thread the library started carries
-    /// its creator's name (Linux copies it to a new thread) - a runtime thread's when a test
-    /// thread started the server - and io_uring's kernel workers are "iou-wrk-...".</param>
+    /// (".NET BGC", ".NET Tiered Com", ".NET TP Worker"); the library its workers
+    /// ("HttpAsm srv 0"); and io_uring's kernel workers are "iou-wrk-...".</param>
     /// <param name="Ticks">Its user and system time together, in clock ticks (USER_HZ, 100 a
     /// second on Linux): a 10 ms grain, fine enough for a budget of 250 ms.</param>
     private readonly record struct ThreadTime(string Name, long Ticks);

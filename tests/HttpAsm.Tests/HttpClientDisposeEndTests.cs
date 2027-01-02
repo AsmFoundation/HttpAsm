@@ -18,42 +18,17 @@ public sealed class HttpClientDisposeEndTests
     /// <summary>The cancellation of the test itself.</summary>
     private static CancellationToken Ends => TestContext.Current.CancellationToken;
 
-    /// <summary>What a test calls its thread while a handler makes its workers there: a thread has the name of the one that made it (its comm, 15 octets at the most), so they are told by that from all others of the process.</summary>
-    private const string OfAWorker = "disposed-worker";
+    /// <summary>The workers of handlers that were there before the test's own. (One that nobody disposed has some until the garbage collector finds it.)</summary>
+    private HashSet<int> _others = [];
 
-    /// <summary>Asks for something on this thread, which has the workers' name meanwhile: the first request of a handler makes them.</summary>
-    /// <typeparam name="T">What comes.</typeparam>
-    /// <param name="ask">Asks, and waits for nothing.</param>
-    /// <returns>What it returned.</returns>
-    /// <remarks>Until 2026-12-25 these tests counted all threads of the process, before a handler and while it had its workers, and failed now and then on a machine with much else to do: .NET's pool grows and shrinks by itself, and what it lets go of
-    /// meanwhile hides as many workers.</remarks>
-    private static Task<T> AsAWorker<T>(Func<Task<T>> ask)
-    {
-        string comm = $"/proc/self/task/{Native.Gettid()}/comm", name = File.ReadAllText(comm).TrimEnd('\n');
-        File.WriteAllText(comm, OfAWorker);
-        try
-        {
-            return ask();
-        }
-        finally
-        {
-            File.WriteAllText(comm, name);
-        }
-    }
+    /// <summary>Begins to count: whichever workers are there now are not the test's.</summary>
+    /// <remarks>Until 2026-12-25 these tests counted all threads of the process, before a handler and while it had its workers, and failed now and then on a machine with much else to do: .NET's pool grows and shrinks by itself, and one thread less of its own
+    /// meanwhile hides as many workers. Then a test gave itself a name for as long as a handler made its workers, for they had their maker's. Since 2027-01-02 they have names of their own.</remarks>
+    private void CountFromHere() => _others = [.. WorkerThreads.Now(WorkerThreads.OfAClient).Keys];
 
-    /// <summary>The workers of the handlers whose first request went by <see cref="AsAWorker"/>.</summary>
+    /// <summary>The workers of the handlers that were made since <see cref="CountFromHere"/>. Each has its name only once it runs, so there may be more of them in a moment; but none that are not the test's, for no other test runs beside it.</summary>
     /// <returns>How many there are.</returns>
-    private static int Workers() => Directory.GetDirectories("/proc/self/task").Count(thread =>
-    {
-        try
-        {
-            return File.ReadAllText($"{thread}/comm").TrimEnd('\n') == OfAWorker;
-        }
-        catch (IOException)
-        {
-            return false;                                                   // (it ended meanwhile)
-        }
-    });
+    private int Workers() => WorkerThreads.Now(WorkerThreads.OfAClient).Keys.Count(thread => !_others.Contains(thread));
 
     /// <summary>The process's open descriptors.</summary>
     /// <returns>How many there are, the one that this looks through among them.</returns>
@@ -74,18 +49,18 @@ public sealed class HttpClientDisposeEndTests
         // (the first round makes what a process has once: the descriptors of .NET's loop for its sockets)
         for (int round = 0; round < 3; round++)
         {
-            Assert.Equal(0, Workers());
+            CountFromHere();
             int descriptors = Descriptors();
             var goOn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             using (var run = new HttpClientDisposeTests.Run(carrier, _ => new StreamPlan(200) { Content = "read on"u8.ToArray(), End = StreamEnd.Paused, At = 4, Until = goOn.Task }, ours: options => options.Workers = Most))
             {
-                Task<HttpResponseMessage> sending = AsAWorker(() => run.Client.GetAsync("/", carrier == DisposedCarrier.Blocking ? HttpCompletionOption.ResponseContentRead : HttpCompletionOption.ResponseHeadersRead, Ends));
+                Task<HttpResponseMessage> sending = run.Client.GetAsync("/", carrier == DisposedCarrier.Blocking ? HttpCompletionOption.ResponseContentRead : HttpCompletionOption.ResponseHeadersRead, Ends);
                 run.Asked(1);
                 HttpResponseMessage? response = carrier == DisposedCarrier.Blocking ? null : await sending;
                 run.Handler.Dispose();
                 await Task.Delay(50, Ends);
                 Assert.False(run.HasEnded(), "the engine ended under a request");
-                Assert.Equal(carrier == DisposedCarrier.Blocking ? 0 : Most, Workers());
+                HttpClientDisposeTests.Until(() => Workers() == (carrier == DisposedCarrier.Blocking ? 0 : Most), "a handler has other workers than it was asked to have");
 
                 goOn.SetResult();
                 response ??= await sending;
@@ -117,13 +92,14 @@ public sealed class HttpClientDisposeEndTests
         const int Most = 40;
         for (int round = 0; round < 5; round++)
         {
+            CountFromHere();
             using var run = new HttpClientDisposeTests.Run(carrier, _ => new StreamPlan(200) { Content = "ok"u8.ToArray() }, ours: options => options.Workers = Most);
             for (int i = 0; i < 3; i++)
             {
-                Assert.Equal("ok", await AsAWorker(() => run.Client.GetStringAsync("/", Ends)));
+                Assert.Equal("ok", await run.Client.GetStringAsync("/", Ends));
             }
 
-            Assert.Equal(carrier == DisposedCarrier.Blocking ? 0 : Most, Workers());
+            HttpClientDisposeTests.Until(() => Workers() == (carrier == DisposedCarrier.Blocking ? 0 : Most), "a handler has other workers than it was asked to have");
             // (an answer that comes in two parts lets go of its place a moment behind its last octet)
             HttpClientDisposeTests.Until(() => IsIdle(run), "a request that was answered holds its place");
             var clock = Stopwatch.StartNew();

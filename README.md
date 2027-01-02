@@ -119,7 +119,7 @@ it, and so can a host's own loop or a test. It belongs to the
 | Fuzzing | 81 fuzzers | every parser, at every CPU tier, against a guard page; whole clients and servers against a hostile peer; QUIC's and HTTP/3's 13 ran 3.4 billion inputs |
 | Floods and smuggling | 25 floods, 1,671 requests | every published HTTP/2 flood; defparam's and PortSwigger's mutations |
 | Hostile servers | 194 published faults of 16 HTTP clients | each asked of the `HttpClient` handler, beside the test that holds it; and servers and proxies that lie at random |
-| Faults | every allocation, 35 system calls | each failed in turn: no crash, hang or spin |
+| Faults | every allocation, 36 system calls | each failed in turn: no crash, hang or spin |
 | Constant time | valgrind and dudect | every function that takes a secret |
 | Coverage gate | every block and branch edge | runs, or is listed with the reason it cannot |
 

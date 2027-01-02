@@ -10,6 +10,11 @@ is recorded in docs/DESIGN.md, its decision log first.
 
 ## [Unreleased]
 
+### Added: each worker's thread has a name of its own (2027-01-02)
+
+`top -H`, `ps -L`, perf's reports by thread and a debugger's list of threads show which of a process' threads are the library's, and what each of them does: `HttpAsm srv 0` is a server's first worker, `HttpAsm cli 0` the first of a client's engine, `HttpAsmHandler`'s as
+well. Until now a worker had the name of whichever thread started it. (`HttpAsm ring 0`, the ASP.NET Core server's first taker, has had its name from the beginning.)
+
 ### Fixed: a browser application is told what works there (2027-01-02)
 
 The library runs on Linux x64 alone, and elsewhere `HttpAsmHandler` and `HttpAsmCookies` say so by a `PlatformNotSupportedException` that names what to use instead. In a browser (Blazor WebAssembly) they named `SocketsHttpHandler`, which throws the same exception there. Now they name `new HttpClient()`,
