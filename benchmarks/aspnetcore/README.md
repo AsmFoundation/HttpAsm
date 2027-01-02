@@ -51,6 +51,7 @@ SERVER_CPUS=0-3 CLIENT_CPUS=4-13 benchmarks/aspnetcore/aspnetcore.sh   # four pr
 dotnet build benchmarks/aspnetcore/App -c Release -p:HttpAsmPackages=0.1.0-prerelease1   # a published version, as its users get it, in the tree's place
 benchmarks/aspnetcore/starts.py before=/path/of/another/net10.0:inlined now=benchmarks/aspnetcore/App/bin/Release/net10.0:inlined h1 h2    # two builds, twelve starts of each
 benchmarks/aspnetcore/starts.py kestrel=benchmarks/aspnetcore/App/bin/Release/net10.0:kestrel ours=benchmarks/aspnetcore/App/bin/Release/net10.0:ring h2-65536 h2json-600    # answers of 64 KiB, and of 600 messages in JSON
+benchmarks/aspnetcore/starts.py --h2load H2LOAD --h3client H3CLIENT kestrel=... ours=... h1-tls h2-tls h3 h1v-tls h3v    # over HTTPS and HTTP/3, and a visit with its handshake
 ```
 
 - **One start of a .NET server is one draw.** Where the process has its code and its objects moves what a request costs by up to a tenth either way, for as long as it lives, and every round of that start agrees with it. In one

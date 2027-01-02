@@ -19,6 +19,11 @@
 //          its worker's taker running each request (ring, the default) or the thread pool
 //          (ringpool: OffloadToThreadPool). P0 measured more hand-offs and deleted them (README.md).
 //          Runs until SIGTERM.
+//        ... --https <port> <certificate.pem> <key.pem> [endpoints]
+//          Behind kestrel's arguments or httpasm's: an endpoint over HTTPS besides, on 127.0.0.1, which speaks
+//          HTTP/1.1 and HTTP/2 over TCP and HTTP/3 over UDP. Both servers are told in the same words
+//          (ConfigureKestrel); Kestrel needs libmsquic.so.2 for HTTP/3, and without it speaks the other two.
+//          With a number of endpoints, 1 by itself, as many ports one behind the other, each like the first.
 //        aspnetcore-bench kestrel-h3 <port> <certificate.pem> <key.pem>
 //          Kestrel over HTTP/3 alone on 127.0.0.1:<port>, for benchmarks/h3.sh's pair with the
 //          library's own server (Http3Server.cs): GET /bytes/N, no app of the two below. Needs
@@ -33,6 +38,7 @@
 // No logging in either (both servers run the same quiet app, as TechEmpower's ASP.NET Core
 // entries do): a console logger would cost more per request than everything measured here.
 using System.Net;
+using System.Security.Cryptography.X509Certificates;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using HttpAsm.AspNetCore.Kestrel;
@@ -40,11 +46,18 @@ using HttpAsm.Benchmarks.AspNetCore;
 
 if (args.Length == 4 && args[0] == "kestrel-h3" && int.TryParse(args[1], out int h3Port))
     return await Http3Server.RunAsync(h3Port, args[2], args[3]);
-if (args.Length < 2 || args[0] is not ("kestrel" or "alone" or "httpasm") || args[1] is not ("minimal" or "raw"))
+// (The endpoint over HTTPS is said behind everything else, and the rest reads its arguments as if it were not there.)
+int secure = Array.IndexOf(args, "--https"), httpsPort = 0, httpsEndpoints = 1;
+string[] https = secure < 0 ? [] : args[(secure + 1)..];
+bool understood = secure < 0 || (https.Length is 3 or 4 && int.TryParse(https[0], out httpsPort) && (https.Length == 3 || int.TryParse(https[3], out httpsEndpoints)) && args[0] is "kestrel" or "httpasm");
+if (secure >= 0)
+    args = args[..secure];
+if (!understood || args.Length < 2 || args[0] is not ("kestrel" or "alone" or "httpasm") || args[1] is not ("minimal" or "raw"))
 {
     Console.Error.WriteLine("usage: aspnetcore-bench kestrel <minimal|raw> <h1 port> <h2c port> [tuned|inlined]");
     Console.Error.WriteLine("       aspnetcore-bench alone <minimal|raw> <path> <seconds>");
     Console.Error.WriteLine("       aspnetcore-bench httpasm <minimal|raw> <port> <inlined|decoupled> [ring|ringpool]");
+    Console.Error.WriteLine("       ... --https <port> <certificate.pem> <key.pem> [endpoints]");
     Console.Error.WriteLine("       aspnetcore-bench kestrel-h3 <port> <certificate.pem> <key.pem>");
     return 2;
 }
@@ -92,6 +105,24 @@ else
 {
     // Replaces Kestrel: hosting hands the app to AloneServer instead, which drives it in memory.
     builder.Services.AddSingleton<IServer, AloneServer>();
+}
+
+if (secure >= 0)
+{
+    // .NET's server wants a certificate whose key it can keep; one that was read from PEM files has it in memory alone, and on Linux that does.
+    X509Certificate2 certificate = X509Certificate2.CreateFromPemFile(https[1], https[2]);
+    // The slim builder has neither TLS nor QUIC until it is told. (UseHttpAsm brings the former by itself, and has QUIC of its own.)
+    if (server == "kestrel")
+        builder.WebHost.UseKestrelHttpsConfiguration().UseQuic();
+    builder.WebHost.ConfigureKestrel(o =>
+    {
+        for (int i = 0; i < httpsEndpoints; i++)
+            o.Listen(IPAddress.Loopback, httpsPort + i, l =>
+            {
+                l.Protocols = HttpProtocols.Http1AndHttp2AndHttp3;
+                l.UseHttps(certificate);
+            });
+    });
 }
 
 var app = builder.Build();

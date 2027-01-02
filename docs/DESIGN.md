@@ -10823,6 +10823,12 @@ its slot has, and both are walked from end to end. A lookup is what it was. Room
 
 *How it is held:* `tests/fuzz/quic_table.c` has the table's sizes in its model, and operations that find no memory; the case "routes" of `tests/native/buffers.c` looks at the process's resident memory, brings a crowd in and out, and counts who gets in where the table cannot grow; `QuicRoutesTests` has clients who stay, move and leave through all the sizes, and looks that no table stays behind.
 
+**The first phase beside Kestrel** (2027-01-01; `benchmarks/results/2027-01-01-2230-aspnetcore-https-http3.md`): what HTTPS and HTTP/3 cost an ASP.NET Core application, twelve starts of both servers on one processor of the lab. Kestrel takes 1.89 and 2.43 times the cycles in the clear (HTTP/1.1, HTTP/2), 3.58 and 4.31 over HTTPS, 13.3 over HTTP/3, and 3.73 and 3.65
+for a client who makes its handshake for one request, over TLS and over QUIC.
+
+*Two traps of that comparison.* msquic gives its threads processors of their own, whatever the process was given: a first run had Kestrel on "one processor" with its QUIC on fifteen others. Only a cpuset holds them, so `starts.py` puts both servers into a scope of systemd's for it. And how many connections the load has decides what a request over HTTP/3 costs Kestrel:
+200,000 cycles over 4, 250,000 over 16 and 480,000 over 64. The pair is measured where Kestrel is at its best.
+
 **M5's client: the `HttpClient` handler** (designed 2026-12-12 with the owner, one round of four
 questions shown as pages, after the owner's "All of M5 here, client first"; built before the
 server's next phases). A `System.Net.Http.HttpMessageHandler` whose connections, TLS, QUIC and

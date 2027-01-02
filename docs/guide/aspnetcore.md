@@ -369,7 +369,8 @@ So each model costs less than Kestrel in all of them. How much less depends on t
 takes 2.95 times less than Kestrel over HTTP/1.1, 2.72 for a JSON answer, 3.54 over HTTP/2 and 1.36 pipelined (2026-12-29). Pipelined requests with
 `OffloadToThreadPool` take 1.6 times as much as Kestrel there. See [The ASP.NET Core server](../benchmarks/aspnetcore.md).
 
-In the next version (not released yet) `Inlined` costs little more than the default model, and 1.9 to 2.9 times less than Kestrel. What holds its worker up stays the same.
+In the next version (not released yet) `Inlined` costs little more than the default model, and 1.9 to 2.9 times less than Kestrel. What holds its worker up stays the same. Over HTTPS the default model takes 3.6 times less CPU than Kestrel with HTTP/1.1 and 4.3 times less with HTTP/2, over HTTP/3 13 times less, and 3.7 times less for a client that comes for one request
+([the figures](../benchmarks/aspnetcore.md#over-https-and-http3-the-next-version)).
 
 ## What an app finds
 

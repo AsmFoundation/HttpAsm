@@ -44,6 +44,25 @@ put each other out of the caches with every request. Now it does each of the thr
 The table is from before each request got an `HttpContext` of its own ([what an app finds](../guide/aspnetcore.md#what-an-app-finds)). That takes 1.03 (1.01 to 1.04) times the cycles over HTTP/2 and 1.04 (1.02 to 1.07) pipelined in the default model, over 36 starts of both servers, and nothing that shows over HTTP/1.1 (1.01, 1.00 to 1.02) or for a JSON answer
 (0.99, 0.99 to 1.00), over twelve; in `Inlined` between 0.96 and 1.01.
 
+## Over HTTPS and HTTP/3: the next version
+
+**2027-01-01** (not released yet; HttpAsm 3b3902a5 on the Xeon of the sections around this one, ASP.NET Core 10.0.16; `benchmarks/aspnetcore/starts.py`): the default model beside Kestrel, each server on one processor and started twelve times, TLS 1.3 with a certificate on P-256. Kestrel's CPU cycles for one request over this server's, with the interval that is right 95 times
+in a hundred, and the least and the most that a single start said:
+
+| | Kestrel's cycles over HttpAsm's | 95 times in a hundred | a single start |
+|---|---:|---:|---:|
+| HTTP/1.1 | **1.89** | 1.84 to 1.95 | 1.78, 2.16 |
+| HTTP/2 | **2.43** | 2.31 to 2.55 | 2.10, 2.84 |
+| HTTP/1.1 over HTTPS | **3.58** | 3.40 to 3.79 | 3.18, 4.63 |
+| HTTP/2 over HTTPS | **4.31** | 4.22 to 4.42 | 4.08, 4.76 |
+| HTTP/3 | **13.3** | 12.0 to 14.9 | 9.6, 16.9 |
+| a visit over HTTPS: a handshake, one request of HTTP/1.1, and gone | **3.73** | 3.66 to 3.80 | 3.56, 3.98 |
+| a visit over HTTP/3 | **3.65** | 3.60 to 3.72 | 3.53, 3.89 |
+
+HTTPS adds some 111,000 cycles to a request of HTTP/1.1 on Kestrel and some 8,700 here; over HTTP/2 some 17,000 there, and here too few to tell from nothing.
+
+Kestrel's HTTP/3 stands on .NET's libmsquic, and a request costs it least over few connections, so the table has four with 32 requests on each. Over one, two and eight connections it takes 5.6, 9.0 and 12.3 times the cycles (three starts).
+
 ## Larger answers: the next version
 
 **2026-12-30** (not released yet; the Xeon of the two sections around this one, ASP.NET Core 10.0.16; `benchmarks/aspnetcore/starts.py`): the server gathers an application's answer until it is complete. It then copied it twice, on the thread that answered and on the connection's worker; from 1 KiB on it sends it

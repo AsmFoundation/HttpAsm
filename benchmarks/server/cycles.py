@@ -8,6 +8,7 @@ A scenario is PROTOCOL-OCTETS[-tls]: GET /bytes/OCTETS over
   h1p   HTTP/1.1, 32 connections, 16 requests in flight on each;
   h2    HTTP/2, 16 connections, 32 streams on each (4 and 4 from 64 KiB up, with windows that never close);
   h2s   HTTP/2, 16 connections, one request at a time on each: every request finds its connection quiet;
+  h3    HTTP/3, the connections and streams of h2, with an h2load that speaks it (--h2load: ../h3/build.sh builds one; the distributions' do not);
 and h3v-128 is a visit over HTTP/3: a client connects (a full handshake), asks for /bytes/128, reads the answer and leaves, and the next one comes, at 32 places (h3client.c, --h3client).
 
 Both servers stay up for a scenario's whole length, one worker each on a processor of its own, and take the load in turn: first, second, second, first, ... What else runs on the machine makes a turn dearer
@@ -46,7 +47,7 @@ def load(scenario, connections):
         Three things: h2load's arguments, or for a visit the number of places; the path that is asked for; and what the server is told besides a certificate's place: nothing, "tls" or "h3".
 
     Raises:
-        KeyError: for a protocol that is none of the five.
+        KeyError: for a protocol that is none of the six.
         ValueError: for a size that is no number.
     """
     protocol, size, *tls = scenario.split("-")
@@ -58,8 +59,9 @@ def load(scenario, connections):
         "h1p": ["--h1", "-t4", f"-c{connections or 32}", "-m16"],
         "h2": ["-t4", f"-c{connections or (4 if large else 16)}", "-m4" if large else "-m32"] + (["-w24", "-W26"] if large else []),
         "h2s": ["-t4", f"-c{connections or 16}", "-m1"],
+        "h3": ["--alpn-list=h3", "-t4", f"-c{connections or (4 if large else 16)}", "-m4" if large else "-m32"] + (["-w24", "-W26"] if large else []),
     }[protocol]
-    return arguments, f"/bytes/{size}", "tls" if tls else ""
+    return arguments, f"/bytes/{size}", "h3" if protocol == "h3" else "tls" if tls else ""
 
 
 def busy(over=0.05):
@@ -160,7 +162,24 @@ class Quiet:
         return words
 
 
-def turn(pid, arguments, url, seconds, cpus, work, h3client):
+def certificate(work):
+    """Makes a certificate for localhost, signed by itself, with a key on P-256: what the servers over TLS and QUIC prove who they are with. No client here checks it.
+
+    Args:
+        work: the folder that gets cert.pem and key.pem.
+
+    Returns:
+        The two files' names, the certificate's first.
+
+    Raises:
+        subprocess.CalledProcessError: when openssl did not do it.
+    """
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "2",
+                    "-subj", "/CN=localhost", "-keyout", f"{work}/key.pem", "-out", f"{work}/cert.pem"], check=True, stderr=subprocess.DEVNULL)
+    return f"{work}/cert.pem", f"{work}/key.pem"
+
+
+def turn(pid, arguments, url, seconds, cpus, work, h3client, h2load="h2load", before=0.0):
     """One turn of load on a server, counted by perf while the clients run. Requests that failed are printed and count as none, so a turn with some looks dearer and not cheaper.
 
     Args:
@@ -171,6 +190,9 @@ def turn(pid, arguments, url, seconds, cpus, work, h3client):
         cpus: the clients' processors, as taskset writes them; none of the server's may be among them.
         work: a folder for perf's output, whose last one is overwritten.
         h3client: the program that visits; any value for the other scenarios.
+        h2load: the program of that name. Over HTTP/3 one that speaks it; the system's own says that it does not, and that ends the run.
+        before: for how many seconds h2load asks before it and perf begin to count. Every turn opens its connections anew. In the clear that is a hundredth of it or less. Over TLS and QUIC it is a handshake for each: with 256 of them, and a server
+            that needs a millisecond for one, a third of a turn of 0.8 s, and what a request seems to cost is mostly what a handshake does. A visit is all handshake, and has no such time.
 
     Returns:
         Five figures: user cycles, kernel cycles, user instructions and system calls for one request, and the requests a second.
@@ -179,10 +201,13 @@ def turn(pid, arguments, url, seconds, cpus, work, h3client):
         SystemExit: with the client program's own words when it did not finish.
     """
     ms = round(seconds * 1000)
-    clients = [h3client, "come", url.split(":")[2].split("/")[0], str(arguments), str(ms)] if isinstance(arguments, int) else ["h2load", *arguments, "-D", f"{ms}ms", url]
-    command = [*AS_ROOT, "perf", "stat", "-x,", "-o", f"{work}/stat", "-e", EVENTS, "-p", str(pid), "--",
-               "taskset", "-c", cpus, "timeout", "-s", "KILL", str(round(seconds + 20)), *clients]
-    ended = subprocess.run(command, capture_output=True, text=True)
+    clients = [h3client, "come", url.split(":")[2].split("/")[0], str(arguments), str(ms)] if isinstance(arguments, int) else [h2load, *arguments, *([f"--warm-up-time={round(before * 1000)}ms"] if before else []), "-D", f"{ms}ms", url]
+    command = [*AS_ROOT, "perf", "stat", "-x,", "-o", f"{work}/stat", "-e", EVENTS, *(["-D", str(round(before * 1000))] if before else []), "-p", str(pid), "--",
+               "taskset", "-c", cpus, "timeout", "-s", "KILL", str(round(before + seconds + 20)), *clients]
+    for _ in range(5):
+        ended = subprocess.run(command, capture_output=True, text=True)
+        if "No such process" not in ended.stderr:           # (perf goes through the server's threads one by one, and gives up where one of them, of .NET's pool say, has just ended)
+            break
     if " succeeded" not in ended.stdout:
         raise SystemExit(f"{clients[0]} said nothing of its requests (status {ended.returncode}): {ended.stdout[-600:]}{ended.stderr[-600:]}")
     done, failed = (int(re.search(rf"(\d+) {word}", ended.stdout).group(1)) for word in ("succeeded", "failed"))
@@ -221,6 +246,7 @@ def main():
     options.add_argument("--quiet", type=float, default=3)
     options.add_argument("--patience", type=float, default=600)
     options.add_argument("--h3client", help="h3client, built: h3v-128's visitors")
+    options.add_argument("--h2load", default="h2load", help="another than the system's: one that speaks HTTP/3, for h3")
     options.add_argument("servers", nargs=2, metavar="NAME=PROGRAM")
     options.add_argument("scenarios", nargs="+", metavar="SCENARIO")
     options = options.parse_args()
@@ -234,17 +260,16 @@ def main():
     print(f"| scenario | {one}: cycles in user mode | kernel | instructions | system calls | {two}: cycles in user mode | kernel | instructions | system calls | {two} over {one}, cheapest quarter | paired | requests a second, {two} over {one} |")
     print("|---|" + "---:|" * 11, flush=True)
     with tempfile.TemporaryDirectory() as work:
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "2",
-                        "-subj", "/CN=localhost", "-keyout", f"{work}/key.pem", "-out", f"{work}/cert.pem"], check=True, stderr=subprocess.DEVNULL)
+        proves, signs = certificate(work)
         port = 20000 + os.getpid() % 12000                  # (below 32768: a client's own port may be any above)
         for scenario in options.scenarios:
             arguments, path, over = load(scenario, options.connections)
-            if over == "h3" and not options.h3client:
+            if isinstance(arguments, int) and not options.h3client:
                 raise SystemExit(f"{scenario} needs --h3client")
             servers = []
             for program, cpu in zip(programs, cpus):
                 port += 1
-                secure = ["--cert", f"{work}/cert.pem", "--key", f"{work}/key.pem"] if over else []
+                secure = ["--cert", proves, "--key", signs] if over else []
                 secure += ["--h3", "on"] if over == "h3" else []
                 process = subprocess.Popen(["taskset", "-c", f"{cpu},{cpu + 4}" if options.taker else str(cpu), program, "--port", str(port), "--workers", "1", *secure],
                                            stdout=open(f"{work}/said", "a"), stderr=subprocess.STDOUT)
@@ -260,7 +285,7 @@ def main():
                         process, url = servers[which]
                         while True:
                             quiet.wait()
-                            row = turn(process.pid, arguments, url, options.turn, options.load_cpus, work, options.h3client)
+                            row = turn(process.pid, arguments, url, options.turn, options.load_cpus, work, options.h3client, options.h2load)
                             if not quiet.disturbed(options.turn):
                                 break
                         rows[which].append(row)
