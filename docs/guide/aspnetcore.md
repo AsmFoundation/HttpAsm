@@ -4,8 +4,8 @@
 connections - parsing, framing, refusals - and the app runs unchanged.
 
 > [!NOTE]
-> **How far it is.** The server serves HTTP/1.1, HTTP/2 and HTTP/3, over HTTPS and in the clear, wherever Kestrel would listen. A request's body is read whole before the application runs, and an answer leaves whole behind it.
-> Streaming bodies come next; then WebSockets; then Unix sockets. Linux x64 only: elsewhere it throws `PlatformNotSupportedException`.
+> **How far it is.** The server serves HTTP/1.1, HTTP/2 and HTTP/3, over HTTPS and in the clear, wherever Kestrel would listen. A request's body is read whole before the application runs. An answer leaves as the application makes it, and with 0.1.0-prerelease2 whole, once the application is done.
+> Requests' bodies as they come are next, then Unix sockets; WebSockets come later. Linux x64 only: elsewhere it throws `PlatformNotSupportedException`.
 
 ## Using it
 
@@ -49,7 +49,7 @@ builder.WebHost.UseHttpAsm();
 
 ```text
 HttpAsm does not start: the application asks for what the server cannot do yet, and nothing is left out without a word.
-- Limits.MaxResponseBufferSize = 1000000: it does not count yet; an answer is kept whole until the application is done with it.
+- Limits.MaxRequestBufferSize = 4000000: it does not count yet; a request's body is read whole, up to MaxRequestBodySize.
 - http://unix:/run/shop.sock: Unix sockets are not served yet. Listen on an address, or serve the application with Kestrel.
 ```
 
@@ -64,6 +64,7 @@ HttpAsm does not start: the application asks for what the server cannot do yet, 
 | `Limits.Http2`'s `MaxStreamsPerConnection`, `InitialStreamWindowSize`, `InitialConnectionWindowSize`, `MaxFrameSize` and `HeaderTableSize`; `AllowResponseHeaderCompression` | as on Kestrel: [HTTP/2's numbers](#http2s-numbers) |
 | `Limits.KeepAliveTimeout`, `RequestHeadersTimeout`, `MinRequestBodyDataRate` and `MinResponseDataRate`; `KeepAlivePingDelay` and `KeepAlivePingTimeout` of `Limits.Http2`; `HandshakeTimeout` of HTTPS | as on Kestrel: [How long clients are waited for](#how-long-clients-are-waited-for) |
 | `Limits.MaxConcurrentConnections`; `Backlog` and `NoDelay` of `UseSockets` | as on Kestrel: [How many clients there may be](#how-many-clients-there-may-be) |
+| `Limits.MaxResponseBufferSize`; `MaxWriteBufferSize` of `UseSockets` and of `UseQuic` | as on Kestrel: [An answer as it is made](#an-answer-as-it-is-made) |
 | `AllowHostHeaderOverride`, `AllowAlternateSchemes`, `DisableStringReuse`, `RequestHeaderEncodingSelector`, `ResponseHeaderEncodingSelector` | as on Kestrel |
 | `Protocols` | as on Kestrel, one version alone too. But an endpoint without HTTPS that names both, as every endpoint does by itself, answers HTTP/2 (with prior knowledge) beside HTTP/1.1, where Kestrel's answers HTTP/1.1 alone |
 | HTTP/3, and how much a client may have open (`UseQuic`) | as on Kestrel: [HTTP/3](#http3) |
@@ -172,7 +173,7 @@ warn: Microsoft.AspNetCore.Server.Kestrel.Connections[24]
       Connections to http://[::]:8080 rejected because the maximum number of concurrent connections has been reached: 214.
 ```
 
-Two settings of `UseSockets` count as well. What else it can set is refused once it is changed:
+Two settings of `UseSockets` count as well:
 
 | Option | By itself | |
 |---|---|---|
@@ -314,7 +315,7 @@ How much a client may have open at once is said in `UseQuic`:
 | `MaxBidirectionalStreamCount` | 100 | requests, from 1 to 65,000. A connection keeps memory for each, used or not: one that may have 10,000 holds 1.5 MB while it is idle |
 | `MaxUnidirectionalStreamCount` | 10 | streams that go one way, up to 500. HTTP/3 begins with three, so a client may always have those |
 
-What else `UseQuic` can set is refused once it is changed.
+Its `MaxWriteBufferSize` says [how much of an answer may wait](#an-answer-as-it-is-made). What else `UseQuic` can set is refused once it is changed.
 
 What differs:
 
@@ -354,17 +355,94 @@ takes 2.95 times less than Kestrel over HTTP/1.1, 2.72 for a JSON answer, 3.54 o
 On that Xeon `Inlined` costs little more than the default model by now, and 1.9 to 2.9 times less than Kestrel (2026-12-29). What holds its worker up stays the same. Over HTTPS the default model takes 3.6 times less CPU than Kestrel with HTTP/1.1 and 4.3 times less with HTTP/2, over HTTP/3 13 times less, and 3.7 times less for a client that comes for one request
 ([the figures](../benchmarks/aspnetcore.md#over-https-and-http3)).
 
+## An answer as it is made
+
+This is newer than 0.1.0-prerelease2, which sends an answer once the app is done with it, and nothing of one that has no end.
+
+What an app flushes leaves while the app goes on, as on Kestrel, over HTTP/1.1, HTTP/2 and HTTP/3: server-sent events, the items of an `IAsyncEnumerable<T>` one by one, a large file, whatever a library writes into `Response.Body`.
+
+```csharp
+app.MapGet("/ticks", () => TypedResults.ServerSentEvents(Ticks()));
+
+static async IAsyncEnumerable<int> Ticks()
+{
+    for (int i = 1; i <= 10; i++)
+    {
+        yield return i;             // the client has it before the next one is made
+        await Task.Delay(100);
+    }
+}
+```
+
+**What an app flushes leaves once the app waits for something:** for a timer, a database, the next item. Until then it is kept with what the app writes next. So an answer that is written in one go comes whole, however often the app flushed on the way, and however long it had waited for a database before: with a `Content-Length`, in one packet where it is short. Most answers are so, ASP.NET
+Core's own JSON among them, which ends with a flush. Kestrel sends each flush by itself, in chunks. It leaves sooner where one of these comes first:
+
+- The app has written more than may wait (below).
+- It goes on for 10 to 20 milliseconds without waiting for anything, for it may compute for long, or block its thread. Not before its first `await` with `Inlined`, where that thread is the worker itself: nothing leaves before it is back.
+- It asks for no such thing: `HttpContext.Features.Get<IHttpResponseBodyFeature>()!.DisableBuffering()`. ASP.NET Core's server-sent events do so by themselves.
+
+**An app that is faster than its client waits for it.** A `WriteAsync` or a `FlushAsync` is over at once as long as no more than 64 KiB of the answer wait in the server, and else when half of them have left. So a client that reads a large download slowly holds so much of it, and not all. `Limits.MaxResponseBufferSize` says how much may wait, or `MaxWriteBufferSize` of
+`UseSockets`, and of `UseQuic` for HTTP/3: whichever the app has changed, and the smaller one where it has changed both. `null` is no limit.
+
+**Trailers** go behind an answer over HTTP/2 and HTTP/3, as on Kestrel: `Response.AppendTrailer`, where `Response.SupportsTrailers()` says so. Over HTTP/1.1 it says no, on both.
+
+**What it costs,** beside Kestrel: an answer whose app waits for something takes 1.5 times less CPU over HTTP/1.1, 1.9 times less over HTTP/2 and 6.4 times less over HTTP/3, and ten events 1.4, 1.6 and 3.6 times less. One thing is dearer: an open stream of events holds 18 KiB over HTTP/1.1, where Kestrel's holds 11
+([the figures](../benchmarks/aspnetcore.md#answers-as-they-are-made)).
+
+The tests have an app write its answer in 71 ways, with streams, writers and flushes in every order, and fail at every point; a client reads each, to GET and to HEAD, over HTTP/1.1 and HTTP/2, in the clear and over TLS, and over HTTP/3, from Kestrel and from each execution model here.
+
+What differs:
+
+- **An app that fails before anything of its answer has left answers 500,** also where it had flushed some of it. From Kestrel the client has that by then, and its connection is cut. Here too once a part has left: over HTTP/1.1 the connection ends, over HTTP/2 and HTTP/3 the stream is reset.
+- **An answer is over once the client has all of it:** with the last octet that `Content-Length` announced, or with the head of an answer to HEAD. What the app does behind that holds up nobody, and over HTTP/1.1 the connection's next request is served meanwhile. Kestrel waits for the app's end.
+- **A flush says `IsCompleted` once the client is gone,** the one that waited for it as well. On Kestrel none does over HTTP/1.1, and over HTTP/2 and HTTP/3 a later one at best.
+- **To an HTTP/1.0 client the connection's end is the answer's.** Where an app fails in the middle of such an answer, the connection is reset, so that nobody takes the half for all of it.
+- **An answer that has no content has no trailers:** to HEAD, and with 204 or 304, it ends with its head (RFC 9110 15.3.5). Kestrel sends them over HTTP/2 and HTTP/3.
+
+Footguns:
+
+- **A synchronous write before the app's first `await` does not wait for its client** (`AllowSynchronousIO`): it runs on the thread that would have to tell it that there is room. What is more than may wait stays in memory until the client has read it.
+- **With `Inlined` never block on an answer of your own,** as in `Response.WriteAsync(text).Wait()`. Where the client has to take some of it first, the thread waits for itself, and every connection of its worker with it, for good.
+
+## When a client leaves
+
+This is newer than 0.1.0-prerelease2 too, whose apps never hear of it.
+
+`HttpContext.RequestAborted` fires once nobody waits for the answer any more: the client has closed its connection, or has reset its stream over HTTP/2 or HTTP/3. Hand it to all that the app waits for, and that ends with the client. The `CancellationToken` that a minimal API or a controller takes is this one:
+
+```csharp
+app.MapGet("/report", async (Reports reports, CancellationToken aborted) => await reports.MakeAsync(aborted));
+```
+
+An app that lets the `OperationCanceledException` go has done nothing wrong, and no error is logged. ASP.NET Core's log and metrics have 499 for the request then, where nothing of its answer had started.
+
+**The app may let go of a request as well.** `HttpContext.Abort()` ends it at once, without an answer or without the rest of one: over HTTP/1.1 the connection is reset, over HTTP/2 and HTTP/3 the stream is, with an internal error, and the connection's other requests go on. `IHttpResetFeature.Reset` does the same there with a code of the app's own. What the app flushed before that has left over
+HTTP/2; over HTTP/1.1 and HTTP/3 a reset may take along what the client has not read yet. Behind it the token fires, what the app writes goes nowhere, and reading the request's content throws a `ConnectionAbortedException`.
+
+What differs:
+
+- **The token may be 10 to 20 milliseconds late.** Most requests are over before that, and the server does not ask for their clients until then. Under a `RequestAborted` that nobody asks for it does not at all.
+- **A client may end its side of the connection and read on,** as scripts and some proxies do: `printf 'GET / HTTP/1.1\r\n...' | nc`. That is also all that the server sees of a browser whose tab is closed. So the token fires. But the answer of an app that never asked for the token still reaches that client, and so does one that the app says is whole, by a `Content-Length` or with `CompleteAsync`.
+  Kestrel takes every such client for gone.
+- **A token is one request's alone.** One that is kept never fires behind the answer. On Kestrel a connection's requests share one, and who keeps it finds it cancelled as a later request's client leaves.
+- **`Abort` behind the last octet of an answer does nothing.** On Kestrel it still ends an HTTP/1.1 connection.
+
+Footguns:
+
+- **With `Inlined` a token never fires before the app's first `await`.** The app's thread is the worker, which is the one that would hear of the client.
+- **A client that does not read is not seen to leave** while more of its answer waits than its socket takes: the server does not look behind that. `Limits.MinResponseDataRate` ends such a connection [in its time](#how-long-clients-are-waited-for).
+
 ## What an app finds
 
 The app runs unchanged. The tests run the same apps on this server and on Kestrel, send both the same octets, and compare what the app saw, what its client got
 and what the app found behind its answer, over HTTP/1.1, HTTP/2 and HTTP/3. These things differ:
 
-- **An answer leaves whole,** once the app is done with it, and has a `Content-Length` where Kestrel sends chunks. Flushing fixes the status and the headers, as there, but
-  sends nothing yet: an answer without an end, server-sent events for one, has to wait for the next phase. It lies in the server's memory until then, and a larger one is
-  sent from where it lies, without a copy ([what that saves](../benchmarks/aspnetcore.md#larger-answers)).
-- **An app that fails half-way answers 500,** for nothing of its answer has left. It is the same for one that is cancelled, and for one that writes less than it announced. Kestrel has sent
-  the beginning by then, and cuts the connection.
-- **`RequestAborted` never fires** yet, and `HttpContext.Abort` does nothing.
+- **An answer leaves whole in 0.1.0-prerelease2,** once the app is done with it, and has a `Content-Length` where Kestrel sends chunks. Flushing fixes the status and the headers, as there, but
+  sends nothing yet: an answer without an end, server-sent events for one, never begins there. What comes after that version sends [what was flushed](#an-answer-as-it-is-made). A larger answer is
+  sent from where it lies in the server's memory, without a copy, in both ([what that saves](../benchmarks/aspnetcore.md#larger-answers)).
+- **An app that fails answers 500 as long as nothing of its answer has left,** which in 0.1.0-prerelease2 is always so. It is the same for one that is cancelled, and for one that writes less than it announced. From Kestrel the client has
+  the beginning by then, and its connection is cut.
+- **`RequestAborted` never fires in 0.1.0-prerelease2,** and `HttpContext.Abort` does nothing there. What comes after that version [tells the app](#when-a-client-leaves).
 - **Requests that an HTTP/1.1 client pipelines overlap** in the decoupled model, up to 32 of them, as long as all have a method that only reads (GET, HEAD, OPTIONS, TRACE) and none has a
   content; Kestrel runs them one after the other. Their answers leave in the requests' order either way.
 - **A target with a tab in it gets 400,** as one with any other control character does. Kestrel lets a tab through. What browsers send as a script wrote it, `fetch("/search?tags=a|b")` say, comes through on both, though no URI may hold it.
@@ -384,7 +462,8 @@ and what the app found behind its answer, over HTTP/1.1, HTTP/2 and HTTP/3. Thes
 
 These are not there yet, and an app that asks for them is told so in ASP.NET Core's own way:
 
-- **Trailers,** a request's and an answer's: `SupportsTrailers()` says no. gRPC services need them.
+- **Trailers of a request,** and in 0.1.0-prerelease2 those of an answer too: `SupportsTrailers()` says no there.
+- **gRPC services,** which need a request's content as it comes.
 - **WebSockets** and other upgrades: `IsWebSocketRequest` is false.
 - **A size of its own for one endpoint's requests** (`[RequestSizeLimit]`): the server's `MaxRequestBodySize` is for all. It counts the body alone. Of a chunked one Kestrel counts what stands between the chunks as well.
 

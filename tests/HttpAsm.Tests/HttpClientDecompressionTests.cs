@@ -1006,14 +1006,19 @@ public sealed class HttpClientDecompressionTests
         Stream stream = await answer.Content.ReadAsStreamAsync(ct);
         byte[] read = new byte[5000];
         await stream.ReadExactlyAsync(read, ct);
+        Thread? reader = null;
         Task waiting = how switch
         {
             "ReadAsync" => stream.ReadAsync(read, ct).AsTask(),
-            "Read" => Task.Factory.StartNew(() => stream.Read(read), ct, TaskCreationOptions.LongRunning, TaskScheduler.Default),
+            "Read" => Task.Factory.StartNew(() => { Volatile.Write(ref reader, Thread.CurrentThread); return stream.Read(read); }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default),
             "CopyToAsync" => stream.CopyToAsync(Stream.Null, ct),
-            _ => Task.Factory.StartNew(() => stream.CopyTo(Stream.Null), ct, TaskCreationOptions.LongRunning, TaskScheduler.Default),
+            _ => Task.Factory.StartNew(() => { Volatile.Write(ref reader, Thread.CurrentThread); stream.CopyTo(Stream.Null); }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default),
         };
-        await Task.Delay(50, ct);
+        // (Who reads first is the one that waits. Until 2027-01-02 a thread of its own had 50 ms to get there, which a busy machine did not give it once: then it was this one that waited, for good.)
+        if (how is "Read" or "CopyTo")
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref reader) is { } thread && (thread.ThreadState & System.Threading.ThreadState.WaitSleepJoin) != 0, 20_000), "nobody waits");
+        else
+            await Task.Delay(50, ct);
         Assert.False(waiting.IsCompleted);
         Assert.Throws<InvalidOperationException>(() => stream.Read(read));                                          // (one at a time)
         await Assert.ThrowsAsync<InvalidOperationException>(() => stream.CopyToAsync(Stream.Null, ct));

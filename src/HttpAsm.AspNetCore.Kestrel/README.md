@@ -28,9 +28,9 @@ It is for trying out, behind a proxy or inside a network, and not for an applica
 | Protocols | HTTP/1.1, HTTP/2 and HTTP/3, over TLS 1.3 and 1.2, and the first two in the clear. HTTP/3 needs no `libmsquic` | |
 | HTTPS | certificates from code, files and stores, by name and by a callback; clients' certificates | callbacks that answer each handshake; a client's certificate asked for later |
 | Endpoints | over IPv4 and IPv6, as many as there are, as Kestrel has them | Unix sockets, sockets from systemd |
-| Kestrel's settings | where to listen; the limits of a request's head and body; HTTP/2's numbers; how long clients are waited for; how many there may be | connection middleware, and a few limits |
-| Bodies | whole: a request's is read before the application runs (30,000,000 octets at most, `Limits.MaxRequestBodySize`), an answer's is sent once the application is done | streams, both ways |
-| Of a request | | trailers, and with them gRPC services; WebSockets; `RequestAborted` |
+| Kestrel's settings | where to listen; the limits of a request's head and body; HTTP/2's numbers; how long clients are waited for; how many there may be; how much of an answer may wait | connection middleware, and a few limits |
+| Bodies | an answer's leaves as the application makes it, with trailers over HTTP/2 and HTTP/3. A request's is read whole before the application runs (30,000,000 octets at most, `Limits.MaxRequestBodySize`) | a request's as it comes |
+| Of a request | `RequestAborted` as its client leaves, `HttpContext.Abort`, and a reset with a code over HTTP/2 and HTTP/3 | trailers, and with them gRPC services; WebSockets |
 
 What an application asks Kestrel for and this server cannot do stops the start, all of it at once and by name: nothing is left out
 without a word. The guide lists

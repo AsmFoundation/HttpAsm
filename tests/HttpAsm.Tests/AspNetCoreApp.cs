@@ -2,11 +2,13 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Sockets;
+using System.Security.Cryptography.X509Certificates;
 using HttpAsm.AspNetCore.Kestrel;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -44,9 +46,35 @@ internal sealed class AspNetCoreApp : IAsyncDisposable
     public static void RequireHttp3Of(string server)
     {
         Platform.RequireLinuxX64();
-        Assert.SkipUnless(server != "kestrel" || (OperatingSystem.IsLinux() && QuicListener.IsSupported),
-            ".NET finds no libmsquic here, which Kestrel needs for HTTP/3: tests/interop/run.sh runs this where there is one");
+        Assert.SkipUnless(HasHttp3(server), ".NET finds no libmsquic here, which Kestrel needs for HTTP/3: tests/interop/run.sh runs this where there is one");
     }
+
+    /// <summary>Whether a server can speak HTTP/3 on this machine: this one can, and Kestrel where there is a msquic.</summary>
+    /// <param name="server">The server, as in <see cref="Build"/>.</param>
+    /// <returns>Whether it can.</returns>
+    public static bool HasHttp3(string server) => server != "kestrel" || (OperatingSystem.IsLinux() && QuicListener.IsSupported);
+
+    /// <summary>Has an endpoint speak one version alone, in the clear or over HTTPS, as a <see cref="LentOver"/> says it.</summary>
+    /// <param name="listen">The endpoint.</param>
+    /// <param name="over">The version.</param>
+    /// <param name="certificate">The endpoint's certificate, where it has HTTPS.</param>
+    public static void Speaks(ListenOptions listen, LentOver over, X509Certificate2 certificate)
+    {
+        listen.Protocols = over is LentOver.Http1 or LentOver.Http1Tls ? HttpProtocols.Http1 : over is LentOver.Http3 ? HttpProtocols.Http3 : HttpProtocols.Http2;
+        if (over is LentOver.Http1Tls or LentOver.Http2Tls or LentOver.Http3)
+            listen.UseHttps(certificate);
+    }
+
+    /// <summary>
+    /// Has nobody look after an app that goes on behind a flush without waiting for anything, which HttpAsm's server does every 10 ms. For a test that holds in how many pieces an answer comes, for on a busy machine the app's thread may rest for so long in the middle of it; or that what leaves
+    /// does so without that look. Kestrel has no such thing, and passes this over.
+    /// </summary>
+    /// <param name="builder">The app's builder.</param>
+    public static void NobodyLooks(WebApplicationBuilder builder) => NobodyLooks(builder.Services);
+
+    /// <summary>The same for a test that has the app's services in its hands, and not its builder.</summary>
+    /// <param name="services">The app's services.</param>
+    public static void NobodyLooks(IServiceCollection services) => services.Configure<HttpAsmServerOptions>(static options => options.LooksAfterApps = false);
 
     /// <summary>What the app logged.</summary>
     public Journal Journal { get; }

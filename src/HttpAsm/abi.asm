@@ -189,6 +189,8 @@ struct_sizes:
     dd 0, 0
     dd httpasm_h2_limits_size                       ; 122: (2027-01-01) a server's HTTP/2 limits
     dd httpasm_server_times_size                    ; 123: (2027-01-01) a server's times
+    dd httpasm_answer_part_size                     ; 124-125: (2027-01-02) a part of an answer, and what a ring's taker gets
+    dd httpasm_ring_entry_size
 STRUCT_SIZES equ ($ - struct_sizes) / 4
 
 section .text

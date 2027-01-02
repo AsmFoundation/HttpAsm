@@ -1103,6 +1103,89 @@ internal unsafe struct ServerOptions
 
     /// <summary><see cref="ConnectionRefused"/>'s first argument.</summary>
     public nint ConnectionRefusedContext;
+
+    /// <summary>httpasm_event_fn: void (*)(void *context, void *event_context), on the worker as its turn ends, for what httpasm_exchange_watch asked for, where a <see cref="Handler"/> gets the requests; 0: nobody can ask.</summary>
+    public nint Event;
+}
+
+/// <summary>httpasm_ring_entry: what a ring's taker gets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct RingEntry
+{
+    /// <summary>A request, deferred; 0: an event.</summary>
+    public nint Exchange;
+
+    /// <summary>What an event says: the word that httpasm_exchange_watch was given.</summary>
+    public nint Context;
+}
+
+/// <summary>httpasm_answer_part: a part of an answer.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct AnswerPart
+{
+    /// <summary>The first part: it has the head.</summary>
+    public const uint Begin = 1;
+
+    /// <summary>The last one.</summary>
+    public const uint End = 2;
+
+    /// <summary>Its content is lent, not copied.</summary>
+    public const uint Lent = 4;
+
+    /// <summary>HTTPASM_LENGTH_UNKNOWN.</summary>
+    public const ulong Unknown = ulong.MaxValue;
+
+    /// <summary><see cref="Begin"/>, <see cref="End"/>, <see cref="Lent"/>.</summary>
+    public uint Flags;
+
+    /// <summary>With <see cref="Begin"/>: 200 to 599.</summary>
+    public ushort Status;
+
+    /// <summary>0.</summary>
+    public ushort Reserved;
+
+    /// <summary>With <see cref="Begin"/>: the fields.</summary>
+    public HttpField* Fields;
+
+    /// <summary>How many.</summary>
+    public uint FieldCount;
+
+    /// <summary>With <see cref="End"/>: how many fields stand behind the content.</summary>
+    public uint TrailerCount;
+
+    /// <summary>And which.</summary>
+    public HttpField* Trailers;
+
+    /// <summary>With <see cref="Begin"/>: the content's octets, all parts' together, or <see cref="Unknown"/>.</summary>
+    public ulong Length;
+
+    /// <summary>This part's content.</summary>
+    public byte* Octets;
+
+    /// <summary>Its octets.</summary>
+    public nuint Size;
+
+    /// <summary>With <see cref="Lent"/>: void done(void *context), or null.</summary>
+    public delegate* unmanaged[Cdecl]<nint, void> Done;
+
+    /// <summary>Its argument; without it the flag's address, or 0.</summary>
+    public nint DoneContext;
+}
+
+/// <summary>HTTPASM_EVENT_*: what a program can be told of an exchange (httpasm_exchange_watch).</summary>
+internal static class ExchangeEvents
+{
+    /// <summary>No more octets of its answer wait than the program said.</summary>
+    public const uint Room = 1;
+
+    /// <summary>Its client is gone, or wants no more of the answer.</summary>
+    public const uint Gone = 2;
+
+    /// <summary>Its client has ended its side of the connection, or is gone.</summary>
+    public const uint Left = 4;
+
+    /// <summary>The call's answer alone: nobody waits for anything.</summary>
+    public const uint Failed = 0x80000000;
 }
 
 /// <summary>The constants of httpasm.h that the tests use.</summary>

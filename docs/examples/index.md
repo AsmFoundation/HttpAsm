@@ -7,6 +7,7 @@ Whole programs, each on its own page with its source, how it works and how to tr
 | [A first server](hello.md) | a handler answering over HTTP/1.1 and HTTP/2 |
 | [A client](client.md) | one GET over HTTP/1.1, bounded |
 | [Answering later](defer.md) | deferring requests to a thread of the program's |
+| [An answer in parts](parts.md) | events as they happen, and a download that is made while it leaves (not in 0.1.0-prerelease2) |
 | [Rings](rings.md) | taking requests in batches, the workers never calling the program |
 | [An HTTPS server](https.md) | a key and a chain from PEM files, ALPN |
 | [An HTTP/3 server and client](http3.md) | QUIC beside TCP on one port, Alt-Svc, a client validating the server |

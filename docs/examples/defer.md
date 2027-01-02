@@ -167,4 +167,4 @@ listening on port 8080
 answered later: /hello
 ```
 
-For the library's own batch delivery to a thread of the program's, see [Rings](rings.md).
+For the library's own batch delivery to a thread of the program's, see [Rings](rings.md). For an answer that leaves while it is made, see [An answer in parts](parts.md).

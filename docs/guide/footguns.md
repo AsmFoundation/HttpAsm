@@ -31,6 +31,8 @@
 - **A body that you lent is not yours again before the server says so** (`httpasm_exchange_respond_borrowed`): freed or changed
   earlier, another answer's octets leave in its place. And what the server calls then runs on a worker, where nothing may block
   ([Large answers](server.md#large-answers)).
+- **An answer in parts has no limit but the program's** (`httpasm_exchange_part`, not in 0.1.0-prerelease2): the server keeps all that it is given until the client reads it. And each such answer needs its end, or it holds its connection for good
+  ([An answer in parts](server.md#an-answer-in-parts)).
 - **Push before answering the exchange,** or the client may already have asked for the resource.
 
 ## TLS

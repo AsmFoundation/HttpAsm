@@ -103,6 +103,9 @@ public sealed class AspNetCoreSettingsTests
     /// <summary>How many streams a client may have over QUIC: as many as the app says, within the library's bounds.</summary>
     private static readonly Verdict s_streams = Served($"{nameof(AspNetCoreHttp3Tests)}.{nameof(AspNetCoreHttp3Tests.AClientMayHaveAsManyRequestsAsTheAppSays)}", nameof(WhatIsAskedForIsRefusedByName));
 
+    /// <summary>How much of an answer waits for a slow client before its app does.</summary>
+    private static readonly Verdict s_waiting = Served($"{nameof(AspNetCoreSlowClientsTests)}.{nameof(AspNetCoreSlowClientsTests.AsMuchMayWaitAsTheAppSays)}", $"{nameof(AspNetCoreSlowClientsTests)}.{nameof(AspNetCoreSlowClientsTests.EitherSettingCounts)}");
+
     /// <summary>What an endpoint may ask of its HTTPS and does not get: as an object of the app's own, or a callback that answers each handshake.</summary>
     private static readonly Verdict s_unread = Refused(nameof(WhatIsAskedForIsRefusedByName));
 
@@ -154,7 +157,7 @@ public sealed class AspNetCoreSettingsTests
         (typeof(KestrelServerLimits), "MaxRequestHeaderCount", 1, s_head),
         (typeof(KestrelServerLimits), "MaxRequestHeadersTotalSize", 1, s_head),
         (typeof(KestrelServerLimits), "MaxRequestLineSize", 1, s_head),
-        (typeof(KestrelServerLimits), "MaxResponseBufferSize", 1, s_changed),
+        (typeof(KestrelServerLimits), "MaxResponseBufferSize", 1, s_waiting),
         (typeof(KestrelServerLimits), "MinRequestBodyDataRate", 1, s_rates),
         (typeof(KestrelServerLimits), "MinResponseDataRate", 1, s_rates),
         (typeof(KestrelServerLimits), "RequestHeadersTimeout", 1, s_times),
@@ -226,7 +229,7 @@ public sealed class AspNetCoreSettingsTests
         (typeof(SocketTransportOptions), "CreateDefaultBoundListenSocket", 1, Nothing("what a CreateBoundListenSocket calls, which is refused")),
         (typeof(SocketTransportOptions), "IOQueueCount", 1, s_changed),
         (typeof(SocketTransportOptions), "MaxReadBufferSize", 1, s_changed),
-        (typeof(SocketTransportOptions), "MaxWriteBufferSize", 1, s_changed),
+        (typeof(SocketTransportOptions), "MaxWriteBufferSize", 1, Served([.. s_waiting.Because, nameof(WhatIsAskedForIsRefusedByName)])),     // (less than none is refused)
         (typeof(SocketTransportOptions), "NoDelay", 1, Served($"{nameof(AspNetCoreConnectionsTests)}.{nameof(AspNetCoreConnectionsTests.AnswersWaitWhereTheAppWantsNaglesAlgorithm)}")),
         (typeof(SocketTransportOptions), "UnsafePreferInlineScheduling", 1, s_changed),
         (typeof(SocketTransportOptions), "WaitForDataBeforeAllocatingBuffer", 1, s_changed),
@@ -238,7 +241,7 @@ public sealed class AspNetCoreSettingsTests
         (typeof(QuicTransportOptions), "MaxBidirectionalStreamCount", 1, s_streams),
         (typeof(QuicTransportOptions), "MaxReadBufferSize", 1, s_changed),
         (typeof(QuicTransportOptions), "MaxUnidirectionalStreamCount", 1, s_streams),
-        (typeof(QuicTransportOptions), "MaxWriteBufferSize", 1, s_changed),
+        (typeof(QuicTransportOptions), "MaxWriteBufferSize", 1, Served([.. s_waiting.Because, nameof(WhatIsAskedForIsRefusedByName)])),
     ];
 
     /// <summary>Kestrel's other public types, by which no app says anything to its server: what a request has of them is <see cref="ARequestHasKestrelsFeaturesOrTheyAreMissedByName"/>'s.</summary>
@@ -420,11 +423,8 @@ public sealed class AspNetCoreSettingsTests
     /// <returns>The test.</returns>
     [Theory]
     [InlineData("Limits.MaxRequestBufferSize")]
-    [InlineData("Limits.MaxResponseBufferSize")]
     [InlineData("UseSockets: MaxReadBufferSize")]
-    [InlineData("UseSockets: MaxWriteBufferSize")]
     [InlineData("UseQuic: MaxReadBufferSize")]
-    [InlineData("UseQuic: MaxWriteBufferSize")]
     public async Task ALimitTakenAwayIsRefusedToo(string setting)
     {
         Platform.RequireLinuxX64();
@@ -461,7 +461,7 @@ public sealed class AspNetCoreSettingsTests
     {
         Platform.RequireLinuxX64();
         string[] settings = [.. Refusals.Select(row => row.Data)];
-        Assert.Equal(14, settings.Length);
+        Assert.Equal(11, settings.Length);
         string[] lines = Lines(await Assert.ThrowsAsync<NotSupportedException>(() => AspNetCoreApp.StartAsync("httpasm", builder =>
         {
             Set(builder, settings, Another);
@@ -727,6 +727,8 @@ public sealed class AspNetCoreSettingsTests
             OnConnection = _ => new(new SslServerAuthenticationOptions { ServerCertificate = certificate }),
         }).Protocols = HttpProtocols.Http3, Unread),
 #pragma warning disable CA2252 // (Marked as a preview since .NET 6, as all of QUIC was then.)
+        ["less than nothing that may wait"] = new((b, _, _) => b.WebHost.UseSockets(sockets => sockets.MaxWriteBufferSize = -1).UseQuic(quic => quic.MaxWriteBufferSize = -2),
+            "UseSockets: MaxWriteBufferSize = -1: say how many bytes of an answer may wait for its client, or null for as many as the application writes", "UseQuic: MaxWriteBufferSize = -2: say how many bytes"),
         ["no requests over HTTP/3"] = new((b, _, _) => b.WebHost.UseQuic(quic => quic.MaxBidirectionalStreamCount = 0), "UseQuic: MaxBidirectionalStreamCount = 0: a client may have 1 to 65,000 requests at once over HTTP/3."),
         ["more requests than a connection has room for"] = new((b, _, _) => b.WebHost.UseQuic(quic => quic.MaxBidirectionalStreamCount = 65_001),
             "UseQuic: MaxBidirectionalStreamCount = 65001: a client may have 1 to 65,000 requests at once over HTTP/3."),
@@ -1209,8 +1211,6 @@ public sealed class AspNetCoreSettingsTests
         ("IHttpMinRequestBodyDataRateFeature", [1, 2, 3], "a time limit for each thing"),
         ("IHttpMinResponseDataRateFeature", [1], "a time limit for each thing"),
         ("IHttpRequestTrailersFeature", [1, 2, 3], "trailers, which gRPC needs"),
-        ("IHttpResetFeature", [2, 3], "a request that the app can reset"),
-        ("IHttpResponseTrailersFeature", [2, 3], "trailers, which gRPC needs"),
         ("IHttpUpgradeFeature", [1, 2, 3], "WebSockets"),
         ("IHttpWebTransportFeature", [1, 2, 3], "nothing yet: it is an experiment of Kestrel's over HTTP/3"),
         ("IMemoryPoolFeature", [1, 2, 3], "nothing: the pool is that of Kestrel's connections"),

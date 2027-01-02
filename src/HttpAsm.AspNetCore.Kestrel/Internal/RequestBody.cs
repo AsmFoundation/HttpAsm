@@ -1,10 +1,14 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Http.Features;
 
 namespace HttpAsm.AspNetCore.Kestrel.Internal;
 
 /// <summary>
 /// The request's body as the app reads it: the octets that the worker read, in the worker's memory, once and forwards, until
-/// the answer leaves (<see cref="End"/>). Then that memory is another request's, and every read throws.
+/// the app is done (<see cref="End"/>). Then that memory is another request's, and every read throws. Where the answer leaves before that, what nobody has read yet is copied first (<see cref="Keep"/>); where it breaks off, nobody reads any more (<see
+/// cref="Break"/>).
 /// </summary>
 /// <remarks>
 /// <para>What it can do is what Kestrel's request stream can, though all of the content is there: it does not seek, so that
@@ -29,8 +33,12 @@ internal sealed unsafe class RequestBody : Stream
     private byte* _next;
     /// <summary>How many are left.</summary>
     private nuint _left;
-    /// <summary>Whether the answer has left.</summary>
+    /// <summary>What the app had not read when its answer left, which it may still do: memory of this object's own, which lies still (null: the octets are the worker's).</summary>
+    private byte[]? _kept;
+    /// <summary>Whether the app is done.</summary>
     private bool _ended;
+    /// <summary>What an app that goes on is told of an answer that broke off, and of this with it (null: it did not).</summary>
+    private string? _broken;
 
     /// <summary>A body.</summary>
     /// <param name="octets">Its octets, in the worker's memory (null where there are none).</param>
@@ -43,7 +51,7 @@ internal sealed unsafe class RequestBody : Stream
         _control = control;
     }
 
-    /// <summary>The answer leaves: no read gets an octet from now on. Returns once none is under way.</summary>
+    /// <summary>The app is done: no read gets an octet from now on. Returns once none is under way.</summary>
     internal void End()
     {
         lock (_reading)
@@ -51,6 +59,36 @@ internal sealed unsafe class RequestBody : Stream
             _ended = true;
             _next = null;
             _left = 0;
+            _kept = null;
+        }
+    }
+
+    /// <summary>The answer is about to leave while its app goes on: what that has not read is copied out of the worker's memory. Returns once no read of that is under way.</summary>
+    /// <exception cref="OverflowException">It is more than 2 GiB.</exception>
+    /// <exception cref="OutOfMemoryException">There is no memory for it.</exception>
+    internal void Keep()
+    {
+        lock (_reading)
+        {
+            if (_left == 0 || _kept is not null)
+                return;
+            byte[] kept = GC.AllocateUninitializedArray<byte>(checked((int)_left), pinned: true);
+            new ReadOnlySpan<byte>(_next, kept.Length).CopyTo(kept);
+            _next = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(kept));
+            _kept = kept;
+        }
+    }
+
+    /// <summary>The answer is about to break off while its app goes on: whoever reads from here on is told why there is nothing, as on Kestrel. Returns once no read is under way.</summary>
+    /// <param name="why">That, in Kestrel's words. The first one stands.</param>
+    internal void Break(string why)
+    {
+        lock (_reading)
+        {
+            _broken ??= why;
+            _next = null;
+            _left = 0;
+            _kept = null;
         }
     }
 
@@ -58,11 +96,14 @@ internal sealed unsafe class RequestBody : Stream
     /// <param name="buffer">Takes them.</param>
     /// <returns>How many came: as many as fit, 0 at the end.</returns>
     /// <exception cref="ObjectDisposedException">The answer has left.</exception>
+    /// <exception cref="ConnectionAbortedException">It broke off.</exception>
     private int Take(Span<byte> buffer)
     {
         lock (_reading)
         {
             ObjectDisposedException.ThrowIf(_ended, this);
+            if (_broken is not null)
+                throw new ConnectionAbortedException(_broken);
             int count = (int)nuint.Min((nuint)buffer.Length, _left);
             new ReadOnlySpan<byte>(_next, count).CopyTo(buffer);
             _next += count;
@@ -82,7 +123,7 @@ internal sealed unsafe class RequestBody : Stream
     /// <summary>Reads the next octets.</summary>
     /// <param name="buffer">Takes them.</param>
     /// <param name="cancellationToken">Cancelled before: nothing is read.</param>
-    /// <returns>How many came, 0 at the end; faulted with an <see cref="ObjectDisposedException"/> once the answer has left.</returns>
+    /// <returns>How many came, 0 at the end; faulted with an <see cref="ObjectDisposedException"/> once the answer has left, or with a <see cref="ConnectionAbortedException"/> once it has broken off.</returns>
     public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
         if (cancellationToken.IsCancellationRequested)
@@ -91,7 +132,7 @@ internal sealed unsafe class RequestBody : Stream
         {
             return new ValueTask<int>(Take(buffer.Span));
         }
-        catch (ObjectDisposedException e)
+        catch (Exception e) when (e is ObjectDisposedException or ConnectionAbortedException)
         {
             return ValueTask.FromException<int>(e);
         }
@@ -115,6 +156,7 @@ internal sealed unsafe class RequestBody : Stream
     /// <returns>How many came, 0 at the end.</returns>
     /// <exception cref="InvalidOperationException">Synchronous I/O is not allowed.</exception>
     /// <exception cref="ObjectDisposedException">The answer has left.</exception>
+    /// <exception cref="ConnectionAbortedException">It broke off.</exception>
     public override int Read(Span<byte> buffer)
     {
         RequireSynchronous();
@@ -129,6 +171,7 @@ internal sealed unsafe class RequestBody : Stream
     /// <exception cref="ArgumentException"><paramref name="offset"/> and <paramref name="count"/> are not in <paramref name="buffer"/>.</exception>
     /// <exception cref="InvalidOperationException">Synchronous I/O is not allowed.</exception>
     /// <exception cref="ObjectDisposedException">The answer has left.</exception>
+    /// <exception cref="ConnectionAbortedException">It broke off.</exception>
     public override int Read(byte[] buffer, int offset, int count)
     {
         ValidateBufferArguments(buffer, offset, count);
@@ -149,6 +192,7 @@ internal sealed unsafe class RequestBody : Stream
     /// <param name="asyncResult">The read.</param>
     /// <returns>How many octets came.</returns>
     /// <exception cref="ObjectDisposedException">The answer had left.</exception>
+    /// <exception cref="ConnectionAbortedException">It had broken off.</exception>
     public override int EndRead(IAsyncResult asyncResult) => TaskToAsyncResult.End<int>(asyncResult);
 
     /// <inheritdoc/>

@@ -10,6 +10,45 @@ is recorded in docs/DESIGN.md, its decision log first.
 
 ## [Unreleased]
 
+### Added: an ASP.NET Core application's answer leaves while it is made (2027-01-02)
+
+What an application flushes leaves while it goes on, over HTTP/1.1, HTTP/2 and HTTP/3: server-sent events, the items of an `IAsyncEnumerable<T>`, a large file, whatever a library writes into `Response.Body`. The server had kept every answer until the application was done with it. An application that is faster than its client waits for it, by `Limits.MaxResponseBufferSize` and by `MaxWriteBufferSize` of
+`UseSockets` and of `UseQuic`, which the server refused until now. Trailers go behind an answer over HTTP/2 and HTTP/3. The tests have an application write its answer in 71 ways on both servers, and compare what a client gets ([An answer as it is made](docs/guide/aspnetcore.md#an-answer-as-it-is-made), with what differs).
+
+| An application that | 0.1.0-prerelease2 | Now |
+|---|---|---|
+| flushes, and waits for something | nothing leaves until it is done | what it flushed leaves then |
+| writes its answer in one go, behind a database or not, as most do | one answer with a `Content-Length` | the same |
+| fails once a part of its answer has left | 500 in the place of all of it, for nothing had | the answer breaks off, as on Kestrel: over HTTP/1.1 the connection ends, over HTTP/2 and HTTP/3 the stream is reset |
+| writes faster than its client reads | the server holds all of it | its write waits once more than 64 KiB wait |
+| asks `Response.SupportsTrailers()` over HTTP/2 | no | yes |
+| announces a length for a 204, or one above 0 for a 205 | a 500 in the place of its answer, and a HEAD's goes as if nothing was said | an `InvalidOperationException` where the answer starts, as on Kestrel, so that it may take the one or the other back; a 500 if it does not, for HEAD too |
+
+### Added: an ASP.NET Core application hears of a client that leaves, and may abort a request (2027-01-02)
+
+`HttpContext.RequestAborted` fires once its client is gone, has reset its stream or has ended its side of the connection. `HttpContext.Abort` ends a request without an answer, or without the rest of one, and `IHttpResetFeature` does so with a code of the application's own over HTTP/2 and HTTP/3. ASP.NET Core's log has 499 for a request whose client left before its answer started. The tests let go of
+requests from both ends, at every stage and by every version, beside Kestrel ([When a client leaves](docs/guide/aspnetcore.md#when-a-client-leaves), with what differs).
+
+| | 0.1.0-prerelease2 | Now |
+|---|---|---|
+| `RequestAborted` | never fires | fires as the client leaves, 10 to 20 milliseconds later at the most |
+| `HttpContext.Abort()` | nothing | the connection is reset over HTTP/1.1, the stream over HTTP/2 and HTTP/3 |
+| An application that ends with an `OperationCanceledException`, for its client has left | a 500 for nobody, and an error in the log | 499 in the log, and no error |
+
+### Added: answers in parts: `httpasm_exchange_part`, `httpasm_exchange_watch`, `httpasm_exchange_abort` (2027-01-02)
+
+A program gives an answer part by part, from any thread, while it leaves: for events, for a download that is larger than the memory it may have, for an answer whose end nobody knows yet. Each call says how much waits for the client, and the program hears once there is room again, that the client is gone, or that it has ended its side of the connection: by `httpasm_server_options.event`, or as an entry of the ring. `httpasm_server_options` has
+280 octets: compile against the new header. [An answer in parts](docs/guide/server.md#an-answer-in-parts), and [a whole program](docs/examples/parts.md).
+
+### Changed: `httpasm_ring_take` gives entries (2027-01-02)
+
+A ring brings events beside requests now, so what it gives has two members: **every program that takes from a ring has to change.**
+
+| 0.1.0-prerelease2 | Now |
+|---|---|
+| `httpasm_exchange *batch[64];` | `httpasm_ring_entry batch[64];` |
+| `batch[i]` | `batch[i].exchange`, or NULL: an event that the program asked for with `httpasm_exchange_watch`, and `batch[i].context` says which |
+
 ## [0.1.0-prerelease2] - 2027-01-02
 
 The ASP.NET Core server speaks HTTPS and HTTP/3, listens where Kestrel would and goes by its limits, and what it cannot do yet it refuses as it starts. Four faults that are about security are mended, all of them in 0.1.0-prerelease1: update if you have it. [The release's notes](docs/releases/RELEASE_0.1.0-prerelease2.md) have all of this in short,

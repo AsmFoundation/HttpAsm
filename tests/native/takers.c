@@ -106,14 +106,14 @@ static inline __attribute__((always_inline)) void step_off(void)
 static void *take(void *of)
 {
     struct order *o = of;
-    httpasm_exchange *taken[2 * SLOTS];
+    httpasm_ring_entry taken[2 * SLOTS];
     stepped = o;
     atomic_store(&o->thread, (int)syscall(SYS_gettid));
     step_on();
     o->first = httpasm_ring_take(o->server, 0, taken, 2 * SLOTS, o->timeout);
     step_off();
     for (int i = 0; i < o->first; i++)
-        if (httpasm_exchange_respond(taken[i], 200, NULL, 0, NULL, 0) != 0)
+        if (taken[i].exchange == NULL || httpasm_exchange_respond(taken[i].exchange, 200, NULL, 0, NULL, 0) != 0)
             o->refused++;
     o->last = httpasm_ring_take(o->server, 0, taken, 2 * SLOTS, o->timeout);
     return NULL;

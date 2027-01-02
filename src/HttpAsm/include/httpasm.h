@@ -8789,6 +8789,11 @@ typedef struct httpasm_exchange httpasm_exchange;   /* one request and its respo
  * where that is less, as with musl, whose own is 128 KiB. */
 typedef void (*httpasm_handler)(void *context, httpasm_exchange *exchange);
 
+/* (2027-01-02) The options' event, for a server with a handler: something has happened that httpasm_exchange_watch asked for, and
+ * event_context is what it was given. Called on the worker of that exchange as its turn ends. Ask again there, give the next part of
+ * an answer, or end an exchange, this one or another; but do not block, for every connection of that worker waits meanwhile. */
+typedef void (*httpasm_event_fn)(void *context, void *event_context);
+
 /* (Phase G) Chooses the TLS configuration a new connection's handshake starts under, by its
  * client's address: peer as httpasm_exchange_peer reports it later, valid during the call only.
  * Return a configuration httpasm_tls13_server_config_init filled, or NULL for the options' tls.
@@ -9108,6 +9113,9 @@ typedef struct httpasm_server_options {
                                    listens over TCP */
     httpasm_connection_refused_fn connection_refused; /* hears of the clients that are sent away for want of a place; NULL: nobody does */
     void *connection_refused_context; /* its first argument */
+    /* (2027-01-02) Hears of what httpasm_exchange_watch asked for, where a handler gets the requests: its first argument is context, as
+     * the handler's. NULL: nobody can ask (HTTPASM_EVENT_FAILED). A ring brings the events itself: create refuses one beside it (-EINVAL). */
+    httpasm_event_fn event;
 } httpasm_server_options;
 
 /* Says what the program thinks of a client's certificate, where its tls_judge returned HTTPASM_TLS_LATER:
@@ -9131,14 +9139,20 @@ int httpasm_tls_answer(httpasm_tls_question *question, uint32_t alert, uint32_t 
 #define HTTPASM_TLS_FORGET          1
 #define HTTPASM_TLS_TICKETS         2
 
-/* (ring_slots) Takes up to max exchanges from worker's ring into out, waiting while the ring
- * is empty: up to timeout_ms milliseconds (0: not at all; -1: until one comes). Each exchange is
- * deferred: answer it from any thread. One thread per ring may take (the ring has one consumer).
+/* (2027-01-02) What httpasm_ring_take gives. */
+typedef struct httpasm_ring_entry {
+    httpasm_exchange *exchange; /* a request, deferred: answer it from any thread; or NULL: an event that httpasm_exchange_watch asked for, */
+    void *context;              /* and this is what that was given. (With a request NULL) */
+} httpasm_ring_entry;
+
+/* (ring_slots) Takes up to max entries from worker's ring into out, requests and events (httpasm_ring_entry),
+ * waiting while the ring is empty: up to timeout_ms milliseconds (0: not at all; -1: until one comes).
+ * One thread per ring may take (the ring has one consumer).
  * Returns how many were taken (0: the time ran out), -ECANCELED once the server stopped and the
  * ring is empty (its taker can end), or -EINVAL (no ring delivery, a worker past the count, no
  * out, max 0). Footgun: the wait is in the kernel - a .NET caller makes it a normal P/Invoke
  * (never SuppressGCTransition), so a GC does not wait for it. */
-int httpasm_ring_take(httpasm_server *server, uint32_t worker, httpasm_exchange **out, uint32_t max,
+int httpasm_ring_take(httpasm_server *server, uint32_t worker, httpasm_ring_entry *out, uint32_t max,
                       int32_t timeout_ms);
 
 /* How many workers the server has (each with its ring under ring delivery). */
@@ -9486,9 +9500,94 @@ int httpasm_exchange_respond_borrowed(httpasm_exchange *exchange, uint16_t statu
                                       const httpasm_field *fields, uint32_t count, const uint8_t *body,
                                       size_t length, void (*done)(void *context), void *context);
 
+/* (2027-01-02) A part of an answer (httpasm_exchange_part). What its flags do not speak of is not read. */
+typedef struct httpasm_answer_part {
+    uint32_t flags;             /* HTTPASM_PART_* */
+    uint16_t status;            /* BEGIN: 200 to 599 */
+    uint16_t reserved;          /* 0 */
+    const httpasm_field *fields; /* BEGIN: the caller's fields; the library adds its own, as httpasm_exchange_respond does */
+    uint32_t field_count;
+    uint32_t trailer_count;     /* END: the fields behind the content (RFC 9110 6.5), which HTTP/2 and HTTP/3 send. HTTP/1.1 */
+    const httpasm_field *trailers; /* leaves them out */
+    uint64_t length;            /* BEGIN: how many octets of content all parts have together: the Content-Length. HTTPASM_LENGTH_UNKNOWN: nobody knows */
+    const uint8_t *octets;      /* this part's content, and */
+    size_t size;                /* its octets: 0 is allowed in any part */
+    void (*done)(void *context); /* LENT: called once nothing reads octets any more; NULL: the uint32_t at context becomes 1 instead, if there is one. As */
+    void *context;              /* httpasm_exchange_respond_borrowed has it */
+} httpasm_answer_part;
+
+#define HTTPASM_PART_BEGIN      1   /* the first part: it has the head */
+#define HTTPASM_PART_END        2   /* the last one. With BEGIN: a whole answer */
+#define HTTPASM_PART_LENT       4   /* its content is lent rather than copied */
+
+/* (2027-01-02) An answer in parts: for content that is made while it leaves, or whose end nobody knows as it begins: events told as they happen, a
+ * large download, a gRPC call. The first part has BEGIN, and the head with it; the last one has END; and each brings content, or none. What a
+ * part brings leaves as soon as the client takes it. A length given with BEGIN goes out as Content-Length. Without one HTTP/1.1 sends chunks
+ * (RFC 9112 7.1), and to an HTTP/1.0 client the content up to the connection's end.
+ * Call httpasm_exchange_defer first, in the handler (a ring's requests are deferred). Then any thread may give a part, one call at a time for each
+ * exchange. Fields, trailers and content are copied before it returns, unless the content is lent.
+ * Returns how many octets of the answer wait, this part's with them: given, and not with the kernel yet (over HTTP/3: not sent yet). Over HTTP/1.1
+ * head and chunks count as well, over HTTP/2 and HTTP/3 the content alone (but for the few octets that frame what QUIC has and has not sent). Footgun: nobody else sets a limit to that. A program that is faster than its
+ * client has the server hold all that it gives, so once as much waits as it cares to have there, it stops and asks for HTTPASM_EVENT_ROOM
+ * (httpasm_exchange_watch).
+ * Or it returns less than 0. Then nothing of this part was taken, done() is not called, and the exchange is as it was:
+ *   -(HTTPASM_ERROR_RULE + the rule's HTTPASM_ERROR_*): a status, a field or a length that httpasm_exchange_respond would refuse as well;
+ *   -EMSGSIZE: more content than BEGIN's length says, or with END less: the client would wait for the rest, or take what is more for its next answer;
+ *   -EPIPE: the client is gone, or wants no more of this answer. END is asked for still, or httpasm_exchange_abort, and is taken whatever it brings;
+ *   -EINVAL: no BEGIN yet, or a second one; behind END; in the handler, before httpasm_exchange_defer; a flag that this library does not know; or
+ *   hq-interop, which has no head that could go before the rest;
+ *   -ENOMEM. (An END without content or trailers needs none: an answer that was begun can always be ended.)
+ * Behind END the exchange is not the caller's any more, as behind httpasm_exchange_respond.
+ * An answer that sends no content, to a HEAD or with 204 or 304, neither counts nor sends what its parts bring, and ends with its head, whatever the
+ * last one has for behind the content (RFC 9110 15.3.5: no trailers either): the same parts do for a GET and for its HEAD. But a 205 has none at all and says so (RFC 9110 15.3.6): its BEGIN gives the length 0, to a HEAD as well, and brings nothing.
+ * Lent content (HTTPASM_PART_LENT) has the rules of httpasm_exchange_respond_borrowed: less than 4 KiB is copied all the same, done() comes exactly
+ * once, perhaps before this returns, and until then the octets stay as they are.
+ * Footgun: each part may be a send of its own, with a system call and a packet or several. What is there together is best given together.
+ * Footgun: an answer without its END holds its connection, and a stop until its grace is over, as a deferred exchange that nobody answers does. A
+ * program that cannot go on says httpasm_exchange_abort. */
+int64_t httpasm_exchange_part(httpasm_exchange *exchange, const httpasm_answer_part *part);
+
+/* (2027-01-02) Asks to be told of a deferred exchange, whether its answer was begun or not. Returns those of the events that are so already; of each of the
+ * others the program hears once, and may ask again then: under ring delivery by an entry of its ring (httpasm_ring_take), with a handler by the
+ * options' event.
+ *   events: HTTPASM_EVENT_ROOM: no more than room octets of its answer wait (what httpasm_exchange_part returns).
+ *     HTTPASM_EVENT_GONE: the client is gone, or wants no more of the answer: nothing that is given from here on reaches it. (Then there is ROOM as
+ *     well: nothing waits for a client that is not there. And LEFT.)
+ *     HTTPASM_EVENT_LEFT: the client has ended its side of the connection, and asks for nothing more. What is given goes on its way all the same, for
+ *     a client may end its side and read on (RFC 9112 9.6). But most that do so have closed the connection, and that is told only to whoever sends
+ *     them something: so a program that is silent for long hears of nothing else, and one whose work is for this client alone may stop here. Over HTTP/2
+ *     it is so for every stream of the connection. Over HTTP/3 a client resets its stream or closes the connection: GONE, and LEFT with it. Footguns:
+ *     while more of an answer waits than the client's socket takes, or over TLS before the client ends the connection as well, nobody sees it. And behind
+ *     it io_uring, unlike epoll, sees that the client resets the connection too (GONE) only once something is sent to it.
+ *     0: nothing is asked for. What is returned says whether the client is there: GONE and LEFT, LEFT alone, or 0. That is a look at the exchange and no
+ *     more, for who wants to know it now and then, or once an answer that took long is ready; and it needs nobody to tell.
+ *   context: what the entry, or the call, brings back. Footgun: the same with every call for one exchange, for one word may speak of several events.
+ * An event says "look again", and no more: call this again, or give the next part. It may come for nothing, where what it speaks of was seen meanwhile.
+ * Behind the exchange's last word (END, an abort, a whole answer or a refusal) none comes any more, but for one that had been handed out by then.
+ * HTTPASM_EVENT_FAILED, and nobody hears of anything: no memory; an event that this library does not know; a server with a handler and no event
+ * function; or hq-interop.
+ * From any thread, from httpasm_exchange_defer on until the last word. */
+uint32_t httpasm_exchange_watch(httpasm_exchange *exchange, uint32_t events, size_t room, void *context);
+#define HTTPASM_EVENT_ROOM      1
+#define HTTPASM_EVENT_GONE      2
+#define HTTPASM_EVENT_LEFT      4
+#define HTTPASM_EVENT_FAILED    0x80000000u
+
+/* (2027-01-02) Ends a deferred exchange without the rest of its answer, or without any of it: for work that fails once the head is gone, when no status
+ * can say so any more. What was lent to it is the caller's again (done()).
+ *   error: the code that HTTP/2 and HTTP/3 reset the stream with, where what waits of the answer does not leave any more. RFC 9113 7: 2, INTERNAL_ERROR,
+ *     for a fault, and 8, CANCEL; RFC 9114 8.1: 0x102, H3_INTERNAL_ERROR, and 0x10C, H3_REQUEST_CANCELLED. HTTP/1.1 has no codes, and no other word
+ *     than the connection's end. With 0 that comes behind what was given before, so the client has that much and misses the rest. Any other code resets
+ *     the connection at once. Footgun: where the content's end is the connection's (an HTTP/1.0 client, and no length) a client without TLS cannot tell 0's
+ *     from the right one: another code for such an answer. (Over TLS an alert says it, in the place of close_notify: RFC 9112 9.8.)
+ * From any thread, once, in the place of END or of an answer. 0; -EINVAL: no deferred exchange (any more), hq-interop, or a code that the version has no
+ * room for (HTTP/2's have 32 bits, HTTP/3's 62); -ENOMEM: nothing happened, and
+ * only where neither a part was given before nor an event asked for. */
+int httpasm_exchange_abort(httpasm_exchange *exchange, uint64_t error);
+
 /* Refuses the request unprocessed (overload), the way its version refuses: HTTP/1.1 answers status
  * (400-599: 503 for an overloaded server, RFC 9110 15.6.4; 429 for a client asking too much, RFC
- * 6585 4) with no content and, when retry_after is not 0, Retry-After: retry_after seconds; HTTP/2
+ * 6585 4) with its reason phrase for a content and, when retry_after is not 0, Retry-After: retry_after seconds; HTTP/2
  * resets the stream with REFUSED_STREAM (RFC 9113 8.7: not processed, so the client may retry it,
  * a POST included), whatever the status. In the handler, or after httpasm_exchange_defer from any
  * thread; once, as an answer. HTTP/2's reset happens at the worker's turn's end, inside the
@@ -9524,8 +9623,8 @@ int httpasm_exchange_refuse(httpasm_exchange *exchange, uint16_t status, uint32_
  * exchange comes back deferred already. Either way a promised exchange is owed an answer, as a
  * deferred one is: its connection waits for it (a stop too).
  * NULL - nothing promised - on HTTP/1.1 and hq-interop (no push); on a promised exchange (only a
- * client's request pushes); for an exchange already answered (or whose answer was posted), or one
- * whose stream is gone; for a promised request the rules refuse, or a missing method, target or
+ * client's request pushes); for an exchange already answered (or whose answer was posted, or begun
+ * in parts), or one whose stream is gone; for a promised request the rules refuse, or a missing method, target or
  * authority; without memory; and, in the handler, whenever the client refuses it: HTTP/2's
  * SETTINGS_ENABLE_PUSH 0 (its initial value is 1) or its SETTINGS_MAX_CONCURRENT_STREAMS reached
  * (promised streams not answered yet counted too), HTTP/3 before the client's MAX_PUSH_ID or past

@@ -170,7 +170,7 @@ internal unsafe struct HttpAsmClientResponse
 }
 
 /// <summary>
-/// The server's settings (httpasm_server_options, 272 octets), as the workers engine fills them: a server that never
+/// The server's settings (httpasm_server_options, 280 octets), as the workers engine fills them: a server that never
 /// listens (HTTPASM_SERVER_NO_LISTEN) whose workers carry the handler's requests to upstreams. A zero field takes its
 /// default. The ASP.NET Core server's project mirrors the same structure for its own use.
 /// </summary>
@@ -241,6 +241,8 @@ internal unsafe struct HttpAsmServerOptions
     public nint ConnectionRefused;
     /// <summary>Its context; null.</summary>
     public nint ConnectionRefusedContext;
+    /// <summary>Who hears of what has happened to a request of theirs; null, for it has none.</summary>
+    public nint Event;
 }
 
 /// <summary>

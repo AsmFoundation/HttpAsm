@@ -125,43 +125,51 @@ int server_3(httpasm_exchange *exchange, const httpasm_field *fields, struct fil
     return rc;
 }
 
-/* The server, "Targets that are no URIs": the options of the page's first block. */
-uint32_t server_4(httpasm_server_options options);
-uint32_t server_4(httpasm_server_options options)
+/* The server, "An answer in parts": a deferred request, one event of many, and whether it is the first. */
+int64_t server_4(httpasm_exchange *exchange, const httpasm_field *fields, const uint8_t *event, size_t event_length, int first);
+int64_t server_4(httpasm_exchange *exchange, const httpasm_field *fields, const uint8_t *event, size_t event_length, int first)
 {
 #include "server-4.inc"
-    return options.limits.flags;
+    return waits;
 }
 
-/* The server, "Limits for the parts of a head": the options of the page's first block. */
+/* The server, "Targets that are no URIs": the options of the page's first block. */
 uint32_t server_5(httpasm_server_options options);
 uint32_t server_5(httpasm_server_options options)
 {
 #include "server-5.inc"
-    return options.limits.max_line;
+    return options.limits.flags;
 }
 
-/* The server, "HTTP/2's limits": the options of the page's first block. */
+/* The server, "Limits for the parts of a head": the options of the page's first block. */
 uint32_t server_6(httpasm_server_options options);
 uint32_t server_6(httpasm_server_options options)
 {
 #include "server-6.inc"
-    return options.h2.max_streams;
+    return options.limits.max_line;
 }
 
-/* The server, "How long a client is waited for": the options of the page's first block. */
+/* The server, "HTTP/2's limits": the options of the page's first block. */
 uint32_t server_7(httpasm_server_options options);
 uint32_t server_7(httpasm_server_options options)
 {
 #include "server-7.inc"
-    return options.times.keep_alive_ms;
+    return options.h2.max_streams;
 }
 
-/* The server, "How many clients there may be": the options of the page's first block. */
+/* The server, "How long a client is waited for": the options of the page's first block. */
 uint32_t server_8(httpasm_server_options options);
 uint32_t server_8(httpasm_server_options options)
 {
 #include "server-8.inc"
+    return options.times.keep_alive_ms;
+}
+
+/* The server, "How many clients there may be": the options of the page's first block. */
+uint32_t server_9(httpasm_server_options options);
+uint32_t server_9(httpasm_server_options options)
+{
+#include "server-9.inc"
     return options.max_connections;
 }
 

@@ -38,6 +38,10 @@
 ; body begins (h3_continue: a constant frame). From another thread an answer is posted (ha_h3_post: checked there,
 ; fields and body copied) and written by the worker (ha_h3_completion).
 ;
+; (2027-01-02) An answer may come in parts (httpasm_exchange_part, parts.asm): its HEADERS go first, without the FIN, and then each part is a DATA frame, written from the block that it came in, or from where the
+; program has lent it; the last one brings the FIN, or the trailers with it (ha_h3_part, h3_parts_go). The core takes a few writes a stream until they are acknowledged. What it takes no more of waits with the
+; exchange, and small parts share a block (struc h3small).
+;
 ; Refusals. The server's own early answers (413, 417, 431) stop the request's reading with H3_NO_ERROR once the answer
 ; is complete (RFC9114-4.1-15); a malformed head (httpasm_h3_request refused it), body or trailers - and a value QPACK
 ; cannot decode (RFC9204-7.4-3) - reset the stream and stop its reading with the stream error's code, H3_MESSAGE_ERROR
@@ -681,6 +685,11 @@ ha_h3_event:
     je      .answer_acked
     call    h3_promise_flush
 .answer_acked:
+    test    dword [r14 + h3stream.flags], H3Q_PARTS
+    jz      .answer_whole
+    call    h3_parts_acked
+    jmp     .answer_written
+.answer_whole:
     ; (M4 step 8c) An answer that waits for a segment (H3Q_ANSWER_WAITING): this acknowledgment may have freed one - it
     ; is written now (h3_answer_flush; refused again, it waits for the next). This acknowledgment cannot carry its FIN:
     ; nothing of the answer went yet.
@@ -752,6 +761,10 @@ h3_unlink:
     jz      .uncounted
     dec     dword [r12 + h3conn.pushes]
 .uncounted:
+    test    dword [rdi + h3stream.flags], H3Q_PARTS
+    jz      .no_parts
+    dec     dword [r12 + h3conn.parts]
+.no_parts:
     mov     rax, [rdi + h3stream.conn]
     mov     rax, [rax + qconn.worker]
     mov     rax, [rax + worker.quic]
@@ -791,8 +804,51 @@ h3_free:
     mov     rsi, [rsi + qconn.worker]
     call    ha_loan_over                    ; what was lent to its answer (0: nothing), which the core reads no more: the FIN is acknowledged, our side reset, or the connection gone
     mov     rdi, rbx
+    call    h3_parts_over
+    mov     rdi, [rbx + h3stream.exchange + exchange.flow]
+    call    ha_flow_over
+    mov     rdi, rbx
     call    free wrt ..plt
     pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; h3_parts_over: what an answer in parts has on its stream goes: the blocks that the core read from, which it does no more (h3_free says when), and the parts that wait.
+;   In: rdi = the stream. Nothing where its answer did not come in parts. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+h3_parts_over:
+    test    dword [rdi + h3stream.flags], H3Q_PARTS
+    jz      .none
+    push    rbx
+    push    r14
+    push    r15                             ; three pushes: aligned for the calls
+    mov     rbx, rdi
+    mov     rax, [rbx + h3stream.conn]
+    mov     r15, [rax + qconn.worker]
+    mov     r14, [rbx + h3stream.written]
+    xor     eax, eax
+    mov     [rbx + h3stream.written], rax
+    mov     [rbx + h3stream.written_last], rax
+.block:
+    test    r14, r14
+    jz      .waiting
+    mov     rdi, r14
+    mov     r14, [r14 + completion.next]
+    mov     rsi, r15
+    call    ha_part_dropped
+    jmp     .block
+.waiting:
+    mov     rdi, [rbx + h3stream.small]
+    mov     qword [rbx + h3stream.small], 0
+    call    free wrt ..plt                  ; (free(NULL) does nothing)
+    lea     rdi, [rbx + h3stream.exchange]
+    mov     rsi, r15
+    call    ha_parts_drop
+    pop     r15
+    pop     r14
+    pop     rbx
+.none:
     ret
 
 ; -----------------------------------------------------------------------------
@@ -1586,6 +1642,8 @@ h3_dispatch:
     je      .deferred
     cmp     eax, X_PUSHING                  ; (M4 step 8b) deferred, and another thread is pushing on it as the
     je      .deferred                       ; handler returns (a race: X_PUSHING's own)
+    cmp     eax, X_ANSWERING                ; (2027-01-02) deferred, and its answer begun in parts
+    je      .deferred
     cmp     eax, X_RESPONDED
     je      .out
     mov     dword [r15 + exchange.state], X_RESPONDED
@@ -1695,7 +1753,7 @@ h3_request_reset:
 ; pushes are cancelled (h3_promises_dropped). A push stream's side ends here too - the client's STOP_SENDING, or our own
 ; reset of it (h3_push_end) - its request read from the start. (M4 step 8c) An answer waiting for a segment goes with
 ; the block, never written (H3Q_ANSWER_WAITING cleared: no acknowledgment comes after the core's reset to write it), and
-; what was lent to it with the stream (h3_free).
+; what was lent to it with the stream (h3_free). (2027-01-02) The parts of an answer go, those that wait and those that were written, and the program that has still to end it hears that nobody is there any more.
 ; (Left set, nothing differs: an answer is only given once the request was read whole, so such a stream settles
 ; here at once and no later event finds it - mutation testing's W6 of step 8c, equivalent; cleared for the flags'
 ; truth.)
@@ -1706,10 +1764,12 @@ align 16
 h3_request_stopped:
     sub     rsp, 8
     or      dword [r14 + h3stream.flags], H3Q_DONE_SENDING
-    and     dword [r14 + h3stream.flags], ~(H3Q_ANSWER_WAITING | H3Q_LOAN_BEHIND)
+    and     dword [r14 + h3stream.flags], ~(H3Q_ANSWER_WAITING | H3Q_LOAN_BEHIND | H3Q_HEAD_WAITS)
     mov     rdi, [r14 + h3stream.answer]
     mov     qword [r14 + h3stream.answer], 0
     call    free wrt ..plt
+    mov     rdi, r14
+    call    h3_parts_over
     test    dword [r14 + h3stream.flags], H3Q_PROMISED
     jz      .promised
     call    h3_promises_dropped
@@ -1725,6 +1785,9 @@ h3_request_stopped:
     test    dword [r14 + h3stream.flags], H3Q_DEFERRED
     jz      .settle
     or      dword [r14 + h3stream.flags], H3Q_CANCELLED
+    mov     rdi, [r13 + qconn.worker]
+    lea     rsi, [r14 + h3stream.exchange]
+    call    ha_exchange_gone
     mov     rdi, r14
     call    h3_unlink                       ; off the list: the connection's end will not free it
     jmp     .out
@@ -1752,6 +1815,8 @@ h3_request_stopped:
 ; pushes no longer wait once it is written, and are cancelled when it is refused.
 ;   Lent content (loan.asm) is no part of the block, which ends with DATA's head and has no FIN: it is a write of its own behind that, with the FIN, for the core
 ; to read where it lies (.loan).
+;   (2027-01-02) With H3A_HEAD beside the status: the head alone of an answer that comes in parts, without the FIN. Its block begins with a completion, for it becomes the first of h3stream.written. Its content-length is
+; what the program said that all parts have together, or is not there. With H3A_TRAILERS and no status: the fields behind such an answer's content, and the FIN.
 ;   In: r12 = the state, r13 = the connection, r14 = the stream, edx = the status, rcx = the fields, r8d = their count,
 ;   r9 = the body, [rsp + 8] = its length, [rsp + 16] = its loan, or 0. On the worker's thread (its date, its scratch h2_out).
 ;   Out: eax = 0, and the loan is this function's; or nothing sent and the stream untouched: -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_STATUS) for a status
@@ -1777,20 +1842,35 @@ A_DATED     equ 112     ; 1: the caller gave a Date
 A_LEFT      equ 116     ; the caller's fields not listed yet
 A_PENDING   equ 120     ; (M4 step 8b) the request stream's PUSH_PROMISE octets not written yet, which the block
                         ; carries first (0: none, and always 0 on a push stream)
+A_MODE      equ 128     ; H3A_HEAD, H3A_TRAILERS, or 0: a whole answer
+A_FRONT     equ 132     ; the block's room before all that: a completion's (H3A_HEAD), or 0
 A_FRAME     equ 136     ; two pushes and 136: rsp aligned for the calls
 A_LOAN      equ A_FRAME + 2 * 8 + 16    ; the caller's 8th argument, past the pushes and the return address
+H3A_HEAD        equ 0x10000     ; beside the status
+H3A_TRAILERS    equ 0x20000     ; in its place
 
 align 16
 h3_answer:
     push    rbp
     push    r15
     sub     rsp, A_FRAME
+    mov     eax, edx
+    and     eax, H3A_HEAD | H3A_TRAILERS
+    mov     [rsp + A_MODE], eax
+    shr     eax, 16                         ; (H3A_HEAD is the lowest bit of these)
+    and     eax, 1
+    times -(H3A_HEAD != 0x10000) db 0
+    imul    eax, eax, completion_size
+    mov     [rsp + A_FRONT], eax
+    movzx   edx, dx
     mov     [rsp + A_STATUS], edx
     mov     [rsp + A_FIELDS], rcx
     mov     [rsp + A_COUNT], r8d
     mov     [rsp + A_BODY], r9
     mov     rax, [rsp + A_FRAME + 2 * 8 + 8]
     mov     [rsp + A_LENGTH], rax
+    test    dword [rsp + A_MODE], H3A_TRAILERS
+    jnz     .status_ok                      ; (they have none)
     mov     eax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_STATUS)
     lea     ecx, [rdx - 200]
     cmp     ecx, 400
@@ -1844,6 +1924,8 @@ h3_answer:
     mov     [rsp + A_ITEMS], eax
     mov     [rsp + A_NOBODY], eax
     mov     [rsp + A_SIZE], rax
+    test    dword [rsp + A_MODE], H3A_TRAILERS
+    jnz     .bodiless                       ; the program's fields alone
     ; :status, three digits.
     mov     eax, [rsp + A_STATUS]
     xor     edx, edx
@@ -1949,6 +2031,10 @@ h3_answer:
     dec     dword [rsp + A_LEFT]
     jmp     .caller_field
 .listed:
+    test    dword [rsp + A_MODE], H3A_HEAD
+    jz      .content_known
+    mov     dword [rsp + A_NOBODY], 1       ; its content comes behind it, part by part
+.content_known:
     mov     rax, [rsp + A_SIZE]
     cmp     rax, [r12 + h3conn.peer_field_limit]
     ja      .too_large
@@ -1970,6 +2056,8 @@ h3_answer:
     mov     [rsp + A_SECTION], rax
     lea     rdi, [rax + H3_HEAD_ROOM + 16]
     add     rdi, [rsp + A_PENDING]
+    mov     eax, [rsp + A_FRONT]
+    add     rdi, rax
     cmp     dword [rsp + A_NOBODY], 0
     jne     .sized
     cmp     qword [rsp + A_LOAN], 0
@@ -1984,7 +2072,8 @@ h3_answer:
     mov     rsi, [r14 + h3stream.id]
     mov     rdx, [rsp + A_LIST]
     mov     ecx, [rsp + A_ITEMS]
-    mov     r8, rax
+    mov     r8d, [rsp + A_FRONT]
+    add     r8, rax
     add     r8, [rsp + A_PENDING]
     add     r8, H3_HEAD_ROOM                ; the section's place: after the promises' room and the heads'
     mov     r9, [rsp + A_SECTION]
@@ -1995,7 +2084,8 @@ h3_answer:
     mov     edx, HTTPASM_H3_FRAME_HEADERS
     mov     rcx, rax
     call    httpasm_h3_write_head           ; (2 to 9 octets)
-    mov     r15, [rsp + A_BLOCK]
+    mov     r15d, [rsp + A_FRONT]
+    add     r15, [rsp + A_BLOCK]
     add     r15, [rsp + A_PENDING]
     add     r15, H3_HEAD_ROOM
     sub     r15, rax                        ; the write's start: the head just before the section
@@ -2007,6 +2097,8 @@ h3_answer:
     add     rbp, [rsp + A_SECTION]          ; the octets to write so far
     ; (M4 step 8b) Before the HEADERS: a push stream's type and push ID (RFC 9114 6.2.2: the stream's first octets),
     ; or the request stream's PUSH_PROMISE frames not written yet - the write's start moving back over them.
+    test    dword [rsp + A_MODE], H3A_TRAILERS
+    jnz     .write                          ; (the stream's first octets went with the head, and no promise comes behind that)
     test    dword [r14 + h3stream.flags], H3Q_PUSHED
     jnz     .push_head
     mov     rcx, [rsp + A_PENDING]
@@ -2054,8 +2146,11 @@ h3_answer:
     mov     rdx, r15
     mov     rcx, rbp
     xor     r8d, r8d
+    test    dword [rsp + A_MODE], H3A_HEAD
+    jnz     .goes_on
     cmp     qword [rsp + A_LOAN], 0         ; (a loan has content: such an answer always has DATA)
     sete    r8b                             ; the FIN
+.goes_on:
     call    httpasm_quic_stream_write
     test    eax, eax
     jnz     .refused
@@ -2121,6 +2216,8 @@ h3_answer:
     jz      .written
     call    h3_promises_dropped
 .written:
+    test    dword [rsp + A_MODE], H3A_TRAILERS
+    jnz     .more
     or      dword [r14 + h3stream.flags], H3Q_ANSWERED
     ; From here on its client is waited for to take it: so many octets, in the time that what it takes on the whole connection from now on is worth (ha_h3_expire).
     mov     rcx, [r13 + qconn.worker]
@@ -2142,7 +2239,25 @@ h3_answer:
     jnz     .pend
     mov     edx, HTTPASM_H3_NO_ERROR
     call    h3_stop_reading
+    jmp     .pend
+.more:
+    mov     rsi, rbp
+    call    h3_owes
 .pend:
+    test    dword [rsp + A_MODE], H3A_HEAD
+    jz      .pended
+    or      dword [r14 + h3stream.flags], H3Q_PARTS
+    inc     dword [r12 + h3conn.parts]
+    cmp     qword [r14 + h3stream.answer], 0
+    je      .pended                         ; (the connection closes: nothing was written)
+    test    dword [r14 + h3stream.flags], H3Q_ANSWER_WAITING
+    jnz     .head_waits
+    mov     rsi, rbp
+    call    h3_head_written
+    jmp     .pended
+.head_waits:
+    or      dword [r14 + h3stream.flags], H3Q_HEAD_WAITS
+.pended:
     mov     rdi, r13
     call    ha_qd_pend
     xor     eax, eax
@@ -2185,7 +2300,7 @@ h3_answer:
 ; .answer, freed when its FIN is acknowledged as any answer's. Refused again, it waits for the next acknowledgment: a
 ; closing connection sends nothing more and none comes - its end frees the stream and the block (as h3_answer leaves
 ; a closing connection's answer to it: mutation testing's AN20 of step 7c).
-;   Lent content is a write behind the block's (H3Q_LOAN_BEHIND), which has no FIN then, and waits for a segment in the same way (h3_loan_write).
+;   Lent content is a write behind the block's (H3Q_LOAN_BEHIND), which has no FIN then, and waits for a segment in the same way (h3_loan_write). Nor has the head of an answer in parts one (H3Q_HEAD_WAITS).
 ;   In: r12 = the state, r13 = the connection, r14 = the stream (H3Q_ANSWER_WAITING). Keeps rbx, rbp, r12-r15. Clobbers
 ;   the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -2197,7 +2312,7 @@ h3_answer_flush:
     mov     rdx, [r14 + h3stream.answer_start]
     mov     rcx, [r14 + h3stream.answer_length]
     xor     r8d, r8d
-    test    dword [r14 + h3stream.flags], H3Q_LOAN_BEHIND
+    test    dword [r14 + h3stream.flags], H3Q_LOAN_BEHIND | H3Q_HEAD_WAITS
     setz    r8b                             ; the FIN
     call    httpasm_quic_stream_write
     test    eax, eax
@@ -2206,7 +2321,14 @@ h3_answer_flush:
     mov     rdi, r13
     call    ha_qd_pend
     test    dword [r14 + h3stream.flags], H3Q_LOAN_BEHIND
+    jnz     .loan
+    test    dword [r14 + h3stream.flags], H3Q_HEAD_WAITS
     jz      .out
+    and     dword [r14 + h3stream.flags], ~H3Q_HEAD_WAITS
+    mov     rsi, [r14 + h3stream.answer_length]
+    call    h3_head_written
+    jmp     .out
+.loan:
     call    h3_loan_write
 .out:
     add     rsp, 8
@@ -2356,7 +2478,7 @@ ha_h3_post:
     xor     eax, eax
     mov     [rbx + completion.length], rax
     mov     [rbx + completion.close], eax
-    mov     [rbx + completion.lent], eax
+    mov     [rbx + completion.lent], rax
     mov     rax, [rsp + PO_LOAN]
     mov     [rbx + completion.loan], rax
     mov     eax, [rsp + PO_STATUS]
@@ -2405,6 +2527,8 @@ ha_h3_post:
     mov     rsi, [rsp + PO_BODY]
     COPY_OCTETS
     ; Posted as every answer is (exchange.asm says why no wake is lost).
+    mov     rcx, [rsp + PO_EXCHANGE]
+    NO_MORE_EVENTS rcx
     mov     rax, [rbx + completion.conn]
     mov     rdi, [rax + qconn.worker]
 .push:
@@ -2528,6 +2652,606 @@ ha_h3_completion:
     mov     rdi, [r15 + completion.loan]
     mov     rsi, rbx
     jmp     ha_loan_over                    ; (a tail call; 0: nothing)
+.end:
+
+; =============================================================================
+; (2027-01-02) An answer in parts (httpasm_exchange_part; parts.asm has the program's side)
+; =============================================================================
+
+; -----------------------------------------------------------------------------
+; ha_h3_part: a part of a deferred stream's answer (httpasm_exchange_part, _abort), posted by another thread, came to the connection's worker: ha_h3_completion's for parts. The first one brings the head, which is written by
+; itself, unless it is the last as well and has no trailers: that is an answer like any other. Every other one, and what the first has beside its head, goes behind what waits already (h3_parts_go).
+;   A head that cannot go (no memory, a field section past the peer's limit) is replaced by 500 where the answer ends with it. Else the program still makes the rest: the stream is reset, and it hears that nobody is there.
+;   In: rbx = the worker, rdi = the part (EK_H3, .part not 0), which is this function's. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+HP3_LENGTH  equ 0       ; h3_answer's 7th argument, the content's length,
+HP3_LOAN    equ 8       ; and its 8th
+HP3_FRAME   equ 16      ; five pushes and 16: rsp aligned for the calls
+global ha_h3_part:function hidden (ha_h3_part.end - ha_h3_part)
+align 16
+ha_h3_part:
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, HP3_FRAME
+    mov     r15, rdi
+    mov     r13, [r15 + completion.conn]
+    mov     r14, [r15 + completion.stream]
+    mov     ebp, [r15 + completion.part]
+    test    ebp, HTTPASM_PART_END
+    jz      .goes_on
+    dec     dword [r13 + qconn.deferred]    ; the program's last word on it
+    and     dword [r14 + h3stream.flags], ~H3Q_DEFERRED
+    mov     dword [r14 + h3stream.exchange + exchange.state], X_RESPONDED
+.goes_on:
+    test    dword [r14 + h3stream.flags], H3Q_CANCELLED
+    jnz     .nobody
+    test    dword [r13 + qconn.flags], QF_ZOMBIE | QF_ENDED
+    jnz     .ended                          ; (ha_h3_completion says when)
+    mov     rdi, [r13 + qconn.quic]         ; (and why the core has to hear the time)
+    mov     rax, [rbx + worker.quic]
+    mov     rsi, [rax + quicw.now]
+    call    ha_quic_clock
+    mov     r12, [r13 + qconn.app]
+    bt      ebp, HP_ABORT_BIT
+    jc      .breaks_off
+    test    ebp, HTTPASM_PART_BEGIN
+    jz      .behind
+    mov     rax, [r15 + xpart.declared]
+    mov     [rsp + HP3_LENGTH], rax
+    mov     edx, [r15 + completion.status]
+    mov     rcx, [r15 + completion.fields]
+    mov     r8d, [r15 + completion.field_count]
+    mov     rax, [r14 + h3stream.exchange + exchange.flow]
+    test    dword [rax + xflow.flags], XF_NO_CONTENT
+    jnz     .whole                          ; its client has all of it with the head, whatever its program still gives
+    test    ebp, HTTPASM_PART_END
+    jz      .head
+    cmp     dword [r15 + xpart.trailer_count], 0
+    jne     .head
+.whole:
+    ; All of it in one. (Its length is its content's, or what a HEAD's GET would have.)
+    mov     rax, [r15 + completion.loan]
+    mov     [rsp + HP3_LOAN], rax
+    mov     r9, [r15 + completion.body]
+    call    h3_answer
+    test    eax, eax
+    jnz     .no_head
+    mov     rdi, r15
+    call    free wrt ..plt
+.settle:
+    mov     rdi, r14
+    call    h3_settle
+    jmp     .out
+.head:
+    or      edx, H3A_HEAD
+    mov     qword [rsp + HP3_LOAN], 0
+    call    h3_answer
+    test    eax, eax
+    jnz     .no_head
+    mov     rax, [r15 + completion.body_length]
+    or      rax, [r15 + completion.loan]
+    jnz     .waits
+    test    ebp, HTTPASM_PART_END
+    jnz     .waits
+    mov     rdi, r15                        ; it brought nothing else
+    call    free wrt ..plt
+    jmp     .out
+.behind:
+    test    dword [r14 + h3stream.flags], H3Q_PARTS
+    jnz     .waits
+    ; (Its client has had all of it with the head. Now that the program has ended it as well the stream may go.)
+    mov     rdi, r15
+    mov     rsi, rbx
+    call    ha_part_dropped
+    jmp     .settle
+.waits:
+    mov     rcx, [r14 + h3stream.exchange + exchange.flow]
+    mov     qword [r15 + completion.next], 0
+    mov     rdx, [rcx + xflow.last]
+    mov     [rcx + xflow.last], r15
+    test    rdx, rdx
+    jz      .the_first
+    mov     [rdx + completion.next], r15
+    jmp     .go
+.the_first:
+    mov     [rcx + xflow.first], r15
+.go:
+    call    h3_parts_go
+.out:
+    add     rsp, HP3_FRAME
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    ret
+.no_head:
+    mov     rdi, r15
+    mov     rsi, rbx
+    call    ha_part_dropped
+    mov     esi, HTTPASM_H3_INTERNAL_ERROR
+    test    ebp, HTTPASM_PART_END
+    jz      .reset
+    mov     esi, 500
+    call    h3_error_response
+    jmp     .settle
+.breaks_off:
+    ; What waits does not leave any more. (The word itself lies in the flow, and goes with the stream.)
+    mov     rsi, [r15 + completion.body_length]
+    test    dword [r14 + h3stream.flags], H3Q_PUSHED
+    jz      .reset
+    test    dword [r14 + h3stream.flags], H3Q_ANSWERED
+    jnz     .reset
+    ; (RFC9114-7.2.3-3) A push stream that carried nothing yet names no push to the client: CANCEL_PUSH does.
+    or      dword [r14 + h3stream.flags], H3Q_ANSWERED
+    mov     rdi, r14
+    call    h3_push_cancel
+    jmp     .out
+.reset:                                     ; rsi = the code
+    or      dword [r14 + h3stream.flags], H3Q_ANSWERED
+    mov     rdx, rsi
+    mov     rdi, [r13 + qconn.quic]
+    mov     rsi, [r14 + h3stream.id]
+    call    httpasm_quic_stream_reset
+    mov     rdi, r13
+    call    ha_qd_pend
+    call    h3_request_stopped              ; (it is freed, or detached until the program's last word)
+    jmp     .out
+.nobody:
+    ; Detached: what the part brings goes nowhere, and with the last one the stream goes as well.
+    mov     rdi, r15
+    mov     rsi, rbx
+    call    ha_part_dropped
+    test    ebp, HTTPASM_PART_END
+    jz      .out
+    mov     rdi, r14
+    call    h3_free
+    test    dword [r13 + qconn.flags], QF_ZOMBIE
+    jz      .out
+    cmp     dword [r13 + qconn.deferred], 0
+    jne     .out
+    mov     rdi, r13
+    call    ha_qd_release
+    jmp     .out
+.ended:
+    ; The core ended the connection in this very turn, and its end, which is still to come in it, finds the stream on the list (ha_h3_end).
+    mov     rdi, r15
+    mov     rsi, rbx
+    call    ha_part_dropped
+    jmp     .out
+.end:
+
+; -----------------------------------------------------------------------------
+; h3_parts_go: the parts that wait of a stream's answer are written to it, as far as the core takes them: each one a DATA frame, and behind the last one the FIN, or the trailers with it.
+;   A part's content stays in the block that it came in, whose room in front of it has the frame's head: one write. Lent content is a write of its own behind that head. Small ones share a block, where there is no room for a
+; write each, or soon will not be (struc h3small). What is written stays until the client has it (h3_parts_acked); then there is room for the next ones, too.
+;   In: rbx = the worker, r12 = the state, r13 = the connection, r14 = the stream (H3Q_PARTS). Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers. The stream stays, whatever happens, but for trailers that cannot go:
+; those reset it, and it may be gone then.
+; -----------------------------------------------------------------------------
+PG_HEAD     equ 0       ; a DATA frame's head, made here first (16)
+PG_SIZE     equ 16      ; the octets of the part's content, or 0
+PG_OWN      equ 24      ; 1: the core reads them from the part's own block, or from where they were lent
+PG_FRAME    equ 40      ; two pushes and 40: rsp aligned for the calls
+align 16
+h3_parts_go:
+    push    rbp
+    push    r15
+    sub     rsp, PG_FRAME
+.part:
+    test    dword [r14 + h3stream.flags], H3Q_ANSWER_WAITING
+    jnz     .out                            ; its head waits for a segment, and all that is behind it
+    mov     rax, [r14 + h3stream.exchange + exchange.flow]
+    mov     r15, [rax + xflow.first]
+    test    r15, r15
+    jz      .out
+    ; ebp: 1 where the stream ends with this part's content.
+    xor     ebp, ebp
+    mov     [rsp + PG_OWN], rbp
+    mov     [rsp + PG_SIZE], rbp
+    test    dword [r15 + completion.part], HTTPASM_PART_END
+    jz      .end_known
+    cmp     dword [r15 + completion.lent], 0
+    jne     .ends_alone                     ; the last word itself, in the flow: nothing comes with it
+    cmp     dword [r15 + xpart.trailer_count], ebp
+    sete    bpl
+.end_known:
+    mov     rax, [r15 + completion.loan]
+    mov     rcx, [r15 + completion.body_length]
+    test    rax, rax
+    jz      .sized
+    mov     rcx, [rax + loan.left]
+.sized:
+    test    rcx, rcx
+    jz      .ends                           ; (trailers alone)
+    mov     [rsp + PG_SIZE], rcx
+    cmp     dword [r15 + completion.close], P3_LENT
+    je      .lent
+    lea     rdi, [rsp + PG_HEAD]
+    mov     esi, 16
+    xor     edx, edx                        ; HTTPASM_H3_FRAME_DATA
+    call    httpasm_h3_write_head           ; (2 to 9 octets)
+    cmp     qword [r15 + completion.loan], 0
+    jne     .own
+    call    .shared                         ; rdi = the block that it shares, or 0
+    test    rdi, rdi
+    jz      .own
+
+    ; Behind what is in there. (Where its last octets are the last that were written to the stream this is no write more, and always taken.)
+    mov     rcx, [rdi + h3small.posted + completion.length]
+    cmp     rcx, [r14 + h3stream.sent]
+    je      .room
+    push    rax
+    push    rdi                             ; (two pushes: aligned still)
+    mov     rdi, [r13 + qconn.quic]
+    mov     rsi, [r14 + h3stream.id]
+    call    ha_quic_unsent
+    pop     rdi
+    pop     rax
+    test    edx, edx
+    jz      .out                            ; (looked at before anything is copied for nothing)
+.room:
+    mov     rdx, [rdi + h3small.at]
+    movdqu  xmm0, [rsp + PG_HEAD]           ; (the block has 16 octets more than it says)
+    movdqu  [rdx], xmm0
+    lea     r8, [rdx + rax]
+    add     rax, [rsp + PG_SIZE]            ; the octets to write
+    mov     r9, rdi
+    mov     rdi, r8
+    mov     rsi, [r15 + completion.body]
+    mov     rcx, [rsp + PG_SIZE]
+    rep     movsb
+    mov     rcx, rax
+    push    r9
+    push    rax
+    call    .write                          ; rdx = where, rcx = how many
+    pop     rcx
+    pop     rdi
+    test    eax, eax
+    jnz     .out                            ; (the connection closes: its end frees them all)
+    add     [rdi + h3small.at], rcx
+    mov     rax, [r14 + h3stream.sent]
+    mov     [rdi + h3small.posted + completion.length], rax
+    jmp     .given
+
+.own:
+    mov     qword [rsp + PG_OWN], 1
+    mov     rdi, [r15 + completion.body]
+    sub     rdi, rax                        ; (PT_DATA octets of room are there)
+    mov     rdx, rdi
+    lea     rsi, [rsp + PG_HEAD]
+    mov     rcx, rax
+    rep     movsb
+    mov     rcx, rax
+    cmp     qword [r15 + completion.loan], 0
+    jne     .head_alone
+    add     rcx, [rsp + PG_SIZE]
+    call    .write
+    test    eax, eax
+    jnz     .out                            ; no segment is free: the next acknowledgment goes on
+    jmp     .given
+.head_alone:
+    push    rbp
+    push    rbp
+    xor     ebp, ebp                        ; (no FIN with it)
+    call    .write
+    pop     rbp
+    pop     rbp
+    test    eax, eax
+    jnz     .out
+    mov     dword [r15 + completion.close], P3_LENT
+.lent:
+    mov     qword [rsp + PG_OWN], 1
+    mov     rax, [r15 + completion.loan]
+    mov     rdx, [rax + loan.body]
+    mov     rcx, [rax + loan.left]
+    call    .write
+    test    eax, eax
+    jnz     .out
+.given:
+    mov     rax, [r14 + h3stream.exchange + exchange.flow]
+    mov     rcx, [rsp + PG_SIZE]
+    add     [rax + xflow.applied], rcx
+.ends:
+    ; The part leaves the queue; its block stays while the core reads from it.
+    mov     rcx, [r14 + h3stream.exchange + exchange.flow]
+    mov     rax, [r15 + completion.next]
+    mov     [rcx + xflow.first], rax
+    test    rax, rax
+    jnz     .unlisted
+    mov     [rcx + xflow.last], rax
+.unlisted:
+    test    ebp, ebp
+    jnz     .kept                           ; the FIN went with it
+    test    dword [r15 + completion.part], HTTPASM_PART_END
+    jz      .kept
+    mov     edx, H3A_TRAILERS
+    mov     rcx, [r15 + xpart.trailers]
+    mov     r8d, [r15 + xpart.trailer_count]
+    sub     rsp, 16                         ; two arguments: aligned still
+    xor     eax, eax
+    mov     [rsp], rax
+    mov     [rsp + 8], rax
+    call    h3_answer
+    add     rsp, 16
+    mov     ebp, eax
+.kept:
+    mov     rdi, r15
+    cmp     qword [rsp + PG_OWN], 0
+    je      .dropped
+    call    h3_keep
+    jmp     .block_over
+.dropped:
+    mov     rsi, rbx
+    call    ha_part_dropped
+.block_over:
+    test    ebp, ebp
+    jns     .part                           ; (behind the last one there is none)
+    ; No memory for the trailers, or more of them than this client takes: it must not take what it has for the whole answer.
+    mov     rdi, [r13 + qconn.quic]
+    mov     rsi, [r14 + h3stream.id]
+    mov     edx, HTTPASM_H3_INTERNAL_ERROR
+    call    httpasm_quic_stream_reset
+    mov     rdi, r13
+    call    ha_qd_pend
+    call    h3_request_stopped
+    jmp     .out
+.ends_alone:
+    ; The FIN by itself: that is no write that the core would have to keep, so only a connection that closes refuses it, and its end frees them all.
+    mov     ebp, 1
+    xor     edx, edx
+    xor     ecx, ecx
+    call    .write
+    test    eax, eax
+    jz      .ends
+.out:
+    add     rsp, PG_FRAME
+    pop     r15
+    pop     rbp
+    ret
+
+; .write: octets to the stream, and its end behind them where ebp says so. A local call. In: rdx = where they are, rcx = how many. Out: eax = 0, and they count as sent and owed for; or the core did not take them. Clobbers the
+; caller-saved registers.
+.write:
+    push    rcx                             ; (the call's return address and this: aligned)
+    mov     rdi, [r13 + qconn.quic]
+    mov     rsi, [r14 + h3stream.id]
+    mov     r8d, ebp
+    call    httpasm_quic_stream_write
+    pop     rcx
+    test    eax, eax
+    jnz     .refused
+    add     [r14 + h3stream.sent], rcx
+    push    rcx
+    mov     rsi, rcx
+    call    h3_owes
+    mov     rdi, r13
+    call    ha_qd_pend
+    pop     rcx
+    xor     eax, eax
+.refused:
+    ret
+
+; .shared: the block in which a copied part goes, where it is small and there is a reason to share one. A local call.
+;   In: r15 = the part, [PG_SIZE] = its octets, rax = those of its frame's head. Out: rdi = the block, with room for both, or 0: it stays in its own. Keeps rax.
+.shared:
+    mov     rcx, [rsp + 8 + PG_SIZE]
+    mov     rdi, [r14 + h3stream.small]
+    test    rdi, rdi
+    jz      .none_yet
+    mov     r8, [rdi + h3small.end]
+    sub     r8, [rdi + h3small.at]
+    lea     rdx, [rcx + rax]
+    cmp     rdx, r8
+    jbe     .shares
+.none_yet:
+    cmp     qword [r15 + completion.next], 0
+    je      .alone
+    cmp     rcx, H3_SMALL_CROWDED
+    ja      .by_itself
+    jmp     .make
+.alone:
+    cmp     rcx, H3_SMALL_PART
+    ja      .by_itself
+    mov     rdi, [r14 + h3stream.written]
+    mov     edx, H3_SMALL_BEHIND
+.behind:
+    test    rdi, rdi
+    jz      .shares                         ; (0: few are on their way)
+    mov     rdi, [rdi + completion.next]
+    dec     edx
+    jnz     .behind
+.make:
+    mov     rdx, [r14 + h3stream.exchange + exchange.flow]
+    mov     rdi, [rdx + xflow.posted]       ; (the program may add to it meanwhile)
+    sub     rdi, [rdx + xflow.applied]
+    add     rdi, H3_SMALL_HEADS
+    mov     ecx, H3_SMALL_LEAST
+    cmp     rdi, rcx
+    cmovb   rdi, rcx
+    mov     ecx, H3_SMALL_MOST
+    cmp     rdi, rcx
+    cmova   rdi, rcx
+    times -(H3_SMALL_CROWDED + H3_SMALL_HEADS > H3_SMALL_MOST) db 0     ; (so this part has room in it)
+    times -(H3_SMALL_PART + H3_SMALL_HEADS > H3_SMALL_LEAST) db 0
+    push    rax
+    push    rdi
+    sub     rsp, 8                          ; (the return address and these: aligned)
+    add     rdi, h3small_size + 16
+    call    malloc wrt ..plt
+    add     rsp, 8
+    pop     rcx
+    mov     rdi, rax
+    pop     rax
+    test    rdi, rdi
+    jz      .shares                         ; (0: without memory it stays in its own)
+    lea     rdx, [rdi + h3small_size]
+    mov     [rdi + h3small.at], rdx
+    add     rdx, rcx
+    mov     [rdi + h3small.end], rdx
+    xor     edx, edx
+    mov     [rdi + h3small.posted + completion.length], rdx
+    mov     [rdi + h3small.posted + completion.loan], rdx
+    mov     [rdi + h3small.posted + completion.lent], rdx
+    ; The one before it is full: it stays until the client has all that is in it.
+    mov     rdx, [r14 + h3stream.small]
+    mov     [r14 + h3stream.small], rdi
+    test    rdx, rdx
+    jz      .shares
+    push    rax
+    push    rdi
+    mov     rdi, rdx
+    call    h3_keep.listed                  ; (a leaf)
+    pop     rdi
+    pop     rax
+.shares:
+    ret
+.by_itself:
+    xor     edi, edi
+    ret
+
+; -----------------------------------------------------------------------------
+; h3_head_written: the head of an answer in parts was written. Its block is the first of those that stay until the client has what is in them.
+;   In: r14 = the stream (.answer the block), rsi = the octets written. A leaf: clobbers rax, rdi, rsi.
+; h3_keep: a block was written to the stream, to its last octet so far, and stays until the client has all of that (h3_parts_acked).
+;   In: r14 = the stream, rdi = the block (struct completion: .loan, .lent). A leaf: clobbers rax. Keeps rdx, rdi.
+; -----------------------------------------------------------------------------
+align 16
+h3_head_written:
+    mov     rdi, [r14 + h3stream.answer]
+    xor     eax, eax
+    mov     [r14 + h3stream.answer], rax
+    mov     [rdi + completion.loan], rax
+    mov     [rdi + completion.lent], rax
+    add     [r14 + h3stream.sent], rsi
+h3_keep:
+    mov     rax, [r14 + h3stream.sent]
+    mov     [rdi + completion.length], rax
+.listed:
+    mov     qword [rdi + completion.next], 0
+    mov     rax, [r14 + h3stream.written_last]
+    mov     [r14 + h3stream.written_last], rdi
+    test    rax, rax
+    jz      .the_first
+    mov     [rax + completion.next], rdi
+    ret
+.the_first:
+    mov     [r14 + h3stream.written], rdi
+    ret
+
+; -----------------------------------------------------------------------------
+; h3_parts_acked: the client has more of an answer in parts: the blocks that it has all of go, what was lent to them is the program's again, and there is room for more writes.
+;   In: rbx = the worker, r12 = the state, r13 = the connection, r14 = the stream (H3Q_PARTS; .acked as it is now). Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+h3_parts_acked:
+    sub     rsp, 8
+.block:
+    mov     rdi, [r14 + h3stream.written]
+    test    rdi, rdi
+    jz      .small
+    mov     rax, [r14 + h3stream.acked]
+    cmp     [rdi + completion.length], rax
+    ja      .small
+    mov     rax, [rdi + completion.next]
+    mov     [r14 + h3stream.written], rax
+    test    rax, rax
+    jnz     .unlisted
+    mov     [r14 + h3stream.written_last], rax
+.unlisted:
+    mov     rsi, rbx
+    call    ha_part_dropped
+    jmp     .block
+.small:
+    ; The block that small parts share is filled from its front again once the client has all that was in it: so parts that come no faster than the client takes them need one, however many there are.
+    mov     rdi, [r14 + h3stream.small]
+    test    rdi, rdi
+    jz      .go
+    mov     rax, [r14 + h3stream.acked]
+    cmp     [rdi + h3small.posted + completion.length], rax
+    ja      .go
+    lea     rax, [rdi + h3small_size]
+    mov     [rdi + h3small.at], rax
+.go:
+    test    dword [r14 + h3stream.flags], H3Q_ANSWER_WAITING
+    jz      .parts
+    call    h3_answer_flush
+.parts:
+    add     rsp, 8
+    jmp     h3_parts_go                     ; (a tail call)
+
+; -----------------------------------------------------------------------------
+; h3_owes: so many octets more of an answer in parts are its client's to take (ha_h3_expire). Where it had all that there was, its time begins now.
+;   In: r12 = the state, r13 = the connection, r14 = the stream, rsi = the octets. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+h3_owes:
+    mov     rax, [r14 + h3stream.length]
+    add     rsi, rax
+    mov     [r14 + h3stream.length], rsi
+    mov     rcx, [r14 + h3stream.acked]
+    cmp     rax, rcx
+    jne     .out
+    push    rbx                             ; (aligned for the call)
+    mov     [r14 + h3stream.shut_acked], rcx
+    mov     rax, [r12 + h3conn.taken]
+    mov     [r14 + h3stream.counted], rax
+    mov     rcx, [r13 + qconn.worker]
+    mov     rcx, [rcx + worker.quic]
+    mov     rax, [rcx + quicw.clients]
+    mov     [r14 + h3stream.since], rax
+    mov     rdx, [rcx + quicw.now]
+    mov     rbx, rdx
+    sub     rbx, rax
+    mov     [r14 + h3stream.shut_held], rbx
+    mov     rdi, [r13 + qconn.quic]
+    mov     rsi, [r14 + h3stream.id]
+    call    ha_quic_shut
+    mov     [r14 + h3stream.shut_before], rax
+    pop     rbx
+.out:
+    ret
+
+; -----------------------------------------------------------------------------
+; ha_h3_sent: the connection has sent what it may for now (quic_driver.asm, qd_send): how much of each answer in parts has left, for whoever makes it (httpasm_exchange_part's answer, HTTPASM_EVENT_ROOM). What the core has and
+; has not sent counts with the heads of its frames: a few octets more wait than do.
+;   In: rbx = the worker, r13 = the connection (its HTTP/3 state open). Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global ha_h3_sent:function hidden (ha_h3_sent.end - ha_h3_sent)
+align 16
+ha_h3_sent:
+    push    r14
+    push    r15
+    sub     rsp, 8                          ; two pushes and 8: aligned for the calls
+    mov     rax, [r13 + qconn.app]
+    mov     r14, [rax + h3conn.streams]
+.stream:
+    test    r14, r14
+    jz      .out
+    test    dword [r14 + h3stream.flags], H3Q_PARTS
+    jz      .next
+    mov     r15, [r14 + h3stream.exchange + exchange.flow]
+    mov     rax, [r15 + xflow.applied]
+    cmp     rax, [r15 + xflow.left]
+    je      .next                           ; all that the core was given has left already
+    mov     rdi, [r13 + qconn.quic]
+    mov     rsi, [r14 + h3stream.id]
+    call    ha_quic_unsent
+    mov     rcx, [r15 + xflow.applied]
+    sub     rcx, rax
+    mov     rdi, rbx
+    mov     rsi, r15
+    call    ha_flow_left
+.next:
+    mov     r14, [r14 + h3stream.next]
+    jmp     .stream
+.out:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    ret
 .end:
 
 ; =============================================================================
@@ -3874,6 +4598,11 @@ ha_h3_end:
     ; judge of the suite observes - the checked allocator sees double frees and bad pointers, not memory kept:
     ; mutation testing's EN2 of step 7c; DESIGN.md's open items say how a leak judge would see it.)
     or      dword [r14 + h3stream.flags], H3Q_CANCELLED
+    mov     rdi, r14
+    call    h3_parts_over                   ; what came of its answer goes nowhere,
+    mov     rdi, rbx
+    lea     rsi, [r14 + h3stream.exchange]
+    call    ha_exchange_gone                ; and whoever makes the rest hears of it
     jmp     .next_stream
 .free_stream:
     mov     rdi, r14
@@ -4067,7 +4796,7 @@ ha_h3_busy:
 ;   - An answer that waits at its own stream's limit is held back by that stream's reader alone, whatever else the client takes meanwhile. So for the time that it waits there it is judged by its
 ;     own octets as well, or a client could keep a hundred answers in our memory and read one. (That time is the core's, by the machine's clock. So what the worker was held up since the answer was
 ;     given goes off it, wherever in it that was: a client may have that much more, and never less.)
-;   - Streams that the program holds are the program's to finish.
+;   - Streams that the program holds are the program's to finish. So is an answer in parts for as long as its client has all that came of it: what it owes begins with the next part (h3_owes).
 ;   - A unidirectional stream says its type in the time of a head, or is not read.
 ;   - Where no stream is left the client has the time for its next request (ha_qd_idles). Behind that it is told (GOAWAY: RFC 9114 5.2, so that it knows that a request which crosses this was
 ;     not taken, and may send it again), and the connection closes once it knows, or HA_LINGER_MS later. The handshake's time is over first, and a stop has its own rules (ha_qd_settle).
@@ -4146,6 +4875,12 @@ ha_h3_expire:
 .whole:
     test    eax, H3Q_ANSWERED
     jz      .next                           ; the program has it, or its client is not let in yet
+    test    eax, H3Q_DEFERRED
+    jz      .owes
+    mov     rcx, [r14 + h3stream.length]
+    cmp     rcx, [r14 + h3stream.acked]
+    je      .next                           ; its client has all that there is, and the program makes the rest
+.owes:
     cmp     dword [rdi + server.answer_rate], HTTPASM_NO_LIMIT
     je      .next
     mov     rdx, [r12 + h3conn.taken]

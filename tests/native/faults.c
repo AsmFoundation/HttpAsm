@@ -93,6 +93,9 @@
  * And answers whose 256 KiB the servers send from this program's memory (2026-12-30: lend, httpasm_exchange_respond_borrowed), from a handler
  * and from another thread: in a pipeline over HTTP/1.1, over HTTP/2 past their windows, over HTTP/3, the first two over TLS as well, and from the ring, out of their order and
  * to a client that leaves. Whatever fails, each body that a server took is this program's again when that server is gone, told once (SCENARIO_LENT).
+ * And (2027-01-02) answers in parts (parts_steps, httpasm_exchange_part), given by a thread of their own over every version: with a head that outgrows the room beside its request, parts that are
+ * copied and lent, small and large, past the client's windows, and fields behind them; and answers that break off in the middle, or before they began. A part that is refused for memory took nothing
+ * and is given again; what the worker has no memory for ends that answer, and whoever makes it goes on to its end.
  * And nothing is ever written behind a block that the library asked for, one that could not grow least of all (GUARD).
  *
  *   1. Allocation failures. This program defines malloc, calloc and realloc (they interpose on
@@ -933,8 +936,8 @@ static void respond_later(httpasm_exchange *exchange, const httpasm_field *field
 static _Atomic long lent_taken, lent_over;
 
 /* LENT_LEAST: so many a run lends in which nothing fails, those aside whose client leaves: two over each of HTTP/1.1, HTTP/2 and HTTP/3, two over TLS, four
- * from the ring. A run that lends fewer would try nothing (main). */
-#define LENT_LEAST 12
+ * from the ring; and (2027-01-02) as parts of an answer two over each of the three, and two over TLS. A run that lends fewer would try nothing (main). */
+#define LENT_LEAST 20
 
 /* lent_done: done(): counts into its context, lent_over. */
 static void lent_done(void *context)
@@ -1035,6 +1038,130 @@ static int target_is(const httpasm_request *r, const char *path)
  * connection's 16 KiB output (HTTP/1.1), and past one HTTP/2 frame (CONTINUATION follows). */
 static uint8_t large_value[64000];
 
+/* part_give: (2027-01-02) a part of an answer (httpasm_exchange_part), given again where the first call was refused for memory: that took nothing, and the exchange is as it was (under defer_nomem
+ * it is the call's first allocation that fails, as with respond_later). What is lent is counted as lend counts it. Returns what the last call did. */
+static int64_t part_give(httpasm_exchange *exchange, const httpasm_answer_part *given)
+{
+    httpasm_answer_part part = *given;
+    int lent = (part.flags & HTTPASM_PART_LENT) != 0;
+    if (lent) {
+        part.done = lent_done;
+        part.context = &lent_over;
+    }
+    int64_t r = -ENOMEM;
+    for (int again = 0; again < 2 && r == -ENOMEM; again++) {
+        if (lent)
+            atomic_fetch_add(&lent_taken, 1);
+        fail_next_here = again ? 0 : defer_nomem;
+        r = httpasm_exchange_part(exchange, &part);
+        fail_next_here = 0;
+        if (lent && r < 0)
+            atomic_fetch_sub(&lent_taken, 1);
+        if (defer_nomem && (again ? r >= 0 : r == -ENOMEM))
+            atomic_fetch_add(&defer_counts[again], 1);
+    }
+    return r;
+}
+
+/* part_break: (2027-01-02) ends an exchange without the rest of its answer, or without any of it (httpasm_exchange_abort): asked again where there was no memory for that, which
+ * only an exchange can lack that has neither begun nor asked for an event. */
+static void part_break(httpasm_exchange *exchange)
+{
+    fail_next_here = defer_nomem;
+    int r = httpasm_exchange_abort(exchange, 2);
+    fail_next_here = 0;
+    if (r != -ENOMEM)
+        return;
+    if (defer_nomem)
+        atomic_fetch_add(&defer_counts[0], 1);
+    if (httpasm_exchange_abort(exchange, 2) == 0 && defer_nomem)
+        atomic_fetch_add(&defer_counts[1], 1);
+}
+
+/* /parts' content: its first part's octets, so many small ones, all of big_body lent, a copied one that waits behind that, a small one, and the last, lent as well. */
+#define PARTS_FIRST 5
+#define PARTS_SMALL 20
+#define PARTS_SMALL_COUNT 12
+#define PARTS_COPIED 30000
+#define PARTS_LAST 5000
+#define PARTS_LENGTH ((long)(PARTS_FIRST + PARTS_SMALL_COUNT * PARTS_SMALL + sizeof big_body + PARTS_COPIED + PARTS_SMALL + PARTS_LAST))
+
+/* parts_later: (2027-01-02) /parts' answer, from a thread of its own: everything that an answer in parts may have. Its head outgrows the room beside its request, and the fields behind its
+ * content a frame. It asks for events twice: before it begins, which makes what they need here, and behind the large part, so that the worker has one to tell once that has left. Returns NULL. */
+static void *parts_later(void *exchange)
+{
+    static const httpasm_field head = { (const uint8_t *)"x-large", large_value, 7, 5000, 0, 0, 0 };
+    static const httpasm_field behind[2] = { { (const uint8_t *)"x-status", (const uint8_t *)"0", 8, 1, 0, 0, 0 },
+                                             { (const uint8_t *)"x-large", large_value, 7, 20000, 0, 0, 0 } };
+    httpasm_answer_part part;
+    memset(&part, 0, sizeof part);
+    (void)httpasm_exchange_watch(exchange, HTTPASM_EVENT_GONE, 0, NULL);     /* (without memory for that nobody hears of anything, and the answer comes all the same) */
+    part.flags = HTTPASM_PART_BEGIN;
+    part.status = 200;
+    part.fields = &head;
+    part.field_count = 1;
+    part.length = HTTPASM_LENGTH_UNKNOWN;
+    part.octets = big_body;
+    part.size = PARTS_FIRST;
+    if (part_give(exchange, &part) < 0) {
+        respond_later(exchange, NULL, 0, (const uint8_t *)"none", 4);
+        return NULL;
+    }
+    part.flags = 0;
+    part.size = PARTS_SMALL;
+    for (int i = 0; i < PARTS_SMALL_COUNT; i++)
+        (void)part_give(exchange, &part);
+    part.flags = HTTPASM_PART_LENT;
+    part.size = sizeof big_body;
+    (void)part_give(exchange, &part);
+    (void)httpasm_exchange_watch(exchange, HTTPASM_EVENT_GONE | HTTPASM_EVENT_ROOM, 0, NULL);
+    part.flags = 0;
+    part.size = PARTS_COPIED;
+    (void)part_give(exchange, &part);
+    part.size = PARTS_SMALL;
+    (void)part_give(exchange, &part);
+    part.flags = HTTPASM_PART_END | HTTPASM_PART_LENT;
+    part.size = PARTS_LAST;
+    part.trailers = behind;
+    part.trailer_count = 2;
+    if (part_give(exchange, &part) < 0)
+        part_break(exchange);
+    return NULL;
+}
+
+/* parts_broken: (2027-01-02) /parts-broken's answer, from a thread of its own: it breaks off while what was lent to it is under way. Returns NULL. */
+static void *parts_broken(void *exchange)
+{
+    httpasm_answer_part part;
+    memset(&part, 0, sizeof part);
+    part.flags = HTTPASM_PART_BEGIN | HTTPASM_PART_LENT;
+    part.status = 200;
+    part.length = HTTPASM_LENGTH_UNKNOWN;
+    part.octets = big_body;
+    part.size = sizeof big_body;
+    (void)part_give(exchange, &part);
+    part_break(exchange);
+    return NULL;
+}
+
+/* parts_never: (2027-01-02) /parts-never's, which breaks off before it began. Returns NULL. */
+static void *parts_never(void *exchange)
+{
+    part_break(exchange);
+    return NULL;
+}
+
+/* parts_told: how many events the worker has told (parts_heard). */
+static _Atomic long parts_told;
+
+/* parts_heard: the event function of parts_steps' server, on its worker. context, event: nothing here. */
+static void parts_heard(void *context, void *event)
+{
+    (void)context;
+    (void)event;
+    atomic_fetch_add(&parts_told, 1);
+}
+
 /* (M5's merge of phase G, 2026-12-12) /huge's answer: 2 MiB, past the upstream client's mapping threshold (1 MiB): the
  * input that reads it grows once, straight to the message, into a mapping of its own (upstream.asm's input_grow; since
  * 2026-12-14 a Content-Length body's input is made its size at once), which the connection keeps for its next answer
@@ -1117,14 +1244,15 @@ static void local_right(const httpasm_exchange *exchange)
  * big_body (inline when no thread can be made: under injection pthread_create fails, and a
  * deferred exchange nobody answers would hold its connection until the stop); (2026-12-30) "/lent" and
  * "/lent-later" big_body as well, lent (without memory for that "/lent" is a 503); (2026-12-31) "/local" "ok", once the
- * program has asked which address the client speaks to (local_right); the online PKI's
+ * program has asked which address the client speaks to (local_right); (2027-01-02) "/parts", "/parts-broken" and "/parts-never" an answer in parts, whole or not (parts_later, parts_broken, parts_never); the online PKI's
  * routes (online_pki.h: its certificates, CRLs and responses); anything else "ok". */
 static void handler(void *context, httpasm_exchange *exchange)
 {
     (void)context;
     const httpasm_request *r = httpasm_exchange_request(exchange);
     void *(*later)(void *) = target_is(r, "/defer") ? answer_later : target_is(r, "/defer-big") ? answer_big_later
-                           : target_is(r, "/lent-later") ? lend_later : NULL;
+                           : target_is(r, "/lent-later") ? lend_later : target_is(r, "/parts") ? parts_later
+                           : target_is(r, "/parts-broken") ? parts_broken : target_is(r, "/parts-never") ? parts_never : NULL;
     size_t online_length = 0;
     const uint8_t *online_body = online_pki.port != 0 ? on_pki_route(&online_pki, r->target, r->target_length, &online_length) : NULL;
     if (online_body != NULL) {
@@ -1240,6 +1368,10 @@ static unsigned char h2_push[256];          /* (M4 step 8) the HTTP/2 connection
 static size_t h2_push_length;
 static unsigned char h2_lent[256];          /* (2026-12-30) the one whose two answers are lent */
 static size_t h2_lent_length;
+static unsigned char h2_parts[256];         /* (2027-01-02) the one whose answer comes in parts, */
+static size_t h2_parts_length;
+static unsigned char h2_broken[256];        /* and the one whose two break off */
+static size_t h2_broken_length;
 
 /* put_frame_into: appends an HTTP/2 frame (RFC 9113 4.1) to a message being built.
  *   message, length  the message and its length so far (advanced past the frame);
@@ -1383,6 +1515,23 @@ static void build_messages(void)
     put_frame_into(h2_lent, &h2_lent_length, 1, 0x05, 3, lent_later, sizeof lent_later); /* HEADERS, END_STREAM */
     put_frame_into(h2_lent, &h2_lent_length, 8, 0, 1, raise, sizeof raise);         /* WINDOW_UPDATE, stream 1 */
     put_frame_into(h2_lent, &h2_lent_length, 8, 0, 3, raise, sizeof raise);         /* WINDOW_UPDATE, stream 3 */
+
+    /* (2027-01-02) The one whose answer comes in parts: stream 1 GET /parts. The stream's window is its first one, so parts wait for it; then it has all that it needs. And the one whose answers break off:
+     * stream 1 GET /parts-broken, stream 3 GET /parts-never. */
+    memcpy(h2_parts, preface, sizeof preface - 1);
+    h2_parts_length = sizeof preface - 1;
+    put_frame_into(h2_parts, &h2_parts_length, 4, 0, 0, "", 0);                     /* SETTINGS */
+    put_frame_into(h2_parts, &h2_parts_length, 8, 0, 0, raise, sizeof raise);       /* WINDOW_UPDATE, the connection */
+    static const unsigned char parts[] = { 0x82, 0x86, 0x04, 6, '/', 'p', 'a', 'r', 't', 's', 0x41, 1, 'a' };
+    put_frame_into(h2_parts, &h2_parts_length, 1, 0x05, 1, parts, sizeof parts);    /* HEADERS, END_STREAM */
+    put_frame_into(h2_parts, &h2_parts_length, 8, 0, 1, raise, sizeof raise);       /* WINDOW_UPDATE, stream 1 */
+    memcpy(h2_broken, preface, sizeof preface - 1);
+    h2_broken_length = sizeof preface - 1;
+    put_frame_into(h2_broken, &h2_broken_length, 4, 0, 0, "", 0);                   /* SETTINGS */
+    static const unsigned char broken[] = { 0x82, 0x86, 0x04, 13, '/', 'p', 'a', 'r', 't', 's', '-', 'b', 'r', 'o', 'k', 'e', 'n', 0x41, 1, 'a' };
+    put_frame_into(h2_broken, &h2_broken_length, 1, 0x05, 1, broken, sizeof broken);    /* HEADERS, END_STREAM */
+    static const unsigned char never[] = { 0x82, 0x86, 0x04, 12, '/', 'p', 'a', 'r', 't', 's', '-', 'n', 'e', 'v', 'e', 'r', 0xbe };
+    put_frame_into(h2_broken, &h2_broken_length, 1, 0x05, 3, never, sizeof never);      /* HEADERS, END_STREAM */
 }
 
 /* ---- HTTPS (M2 step 5): the TLS layers under the same failures. */
@@ -4582,9 +4731,9 @@ static int https_steps(void)
     } else {
         /* the same four as in the clear: the records carry a 64 KB head, a 256 KiB body and a
          * 5 KB request head; the tickets that came are saved as sessions on the way; (C5) and a large content; (2026-12-30) and
-         * one that is lent, which the records are made of where it lies */
+         * one that is lent, which the records are made of where it lies; (2027-01-02) and one in parts, by a server that has nobody to tell of events */
         if (client_get(c, "/") != 0 || client_get(c, "/large-head") != 0 || client_get(c, "/big") != 0 || client_get_padded(c) != 0
-            || client_echo(c) != 0 || client_get(c, "/lent") != 0)
+            || client_echo(c) != 0 || client_get(c, "/lent") != 0 || client_get(c, "/parts") != 0)
             result = 8;
         uint8_t session[1024];
         (void)httpasm_client_session(c, session, sizeof session);
@@ -4883,8 +5032,11 @@ static int pipeline_ask(uint16_t port, int count)
  * Returns how many: fewer than the client sent where the worker had no memory to hand them over together, 0 where a failure kept the client out. */
 static int pipeline_take(httpasm_server *server, httpasm_exchange **taken)
 {
+    httpasm_ring_entry entries[4];
     for (int ms = 0; ms < 300; ms++) {
-        int n = httpasm_ring_take(server, 0, taken, 4, 0);
+        int n = httpasm_ring_take(server, 0, entries, 4, 0);
+        for (int i = 0; i < n; i++)
+            taken[i] = entries[i].exchange;     /* (nobody asks for events here) */
         if (n != 0)
             return n < 0 ? 0 : n;
         usleep(1000);
@@ -5241,13 +5393,67 @@ static int alone_steps(int answered)
     return judge_end(s, unasked, result);
 }
 
+/* parts_steps: (2027-01-02) a server with an event function, over TCP and QUIC, and the clients of its answers in parts: one that comes whole over each version, and two that break off. answered: as
+ * pipeline_steps has it. Returns 0; or 23 when the server could not be created or started, or an answer did not come as it should. */
+static int parts_steps(int answered)
+{
+    static const char whole[] = "GET /parts HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
+    static const char broken[] = "GET /parts-broken HTTP/1.1\r\nHost: a\r\n\r\n", never[] = "GET /parts-never HTTP/1.1\r\nHost: a\r\n\r\n";
+    static uint8_t got[PARTS_LENGTH + 16];
+    httpasm_server_options o;
+    memset(&o, 0, sizeof o);
+    o.handler = handler;
+    o.event = parts_heard;
+    o.workers = 1;
+    o.flags = scenario_flags;
+    o.address4 = htonl(INADDR_LOOPBACK);
+    o.quic = qp_server_config();
+    step_enter("a server with an event function: its create and start");
+    int error = 0, result = 0;
+    httpasm_server *s = httpasm_server_create(&o, &error);
+    if (s == NULL)
+        return 23;
+    if (httpasm_server_start(s) != 0) {
+        httpasm_server_destroy(s);
+        return 23;
+    }
+    uint16_t port = httpasm_server_port(s);
+
+    step_enter("HTTP/1.1 GET /parts: an answer in parts, copied and lent");
+    if (answered && exchange_raw(port, whole, sizeof whole - 1) <= PARTS_LENGTH)
+        result = 23;
+    step_enter("HTTP/1.1 GET /parts-broken and /parts-never: answers that break off");
+    if (answered) {
+        (void)exchange_raw(port, broken, sizeof broken - 1);
+        (void)exchange_raw(port, never, sizeof never - 1);
+    }
+    step_enter("HTTP/2 GET /parts past its window: an answer in parts, copied and lent, and fields behind it");
+    if (answered && exchange_raw(port, (const char *)h2_parts, h2_parts_length) <= PARTS_LENGTH)
+        result = 23;
+    step_enter("HTTP/2 GET /parts-broken and /parts-never: answers that break off");
+    if (answered)
+        (void)exchange_raw(port, (const char *)h2_broken, h2_broken_length);
+    step_enter("HTTP/3 GET /parts: an answer in parts, copied and lent, and fields behind it");
+    if (answered && qp_h3(0, port, "/parts", NULL, 0, got, sizeof got, QUIC_STEP_MS, NULL, 0) != PARTS_LENGTH)
+        result = 23;
+    step_enter("HTTP/3 GET /parts-broken and /parts-never: answers that break off");
+    for (int i = 0; answered && result == 0 && i < 2; i++) {
+        uint64_t reset = 0;
+        if (qp_h3(0, port, i == 0 ? "/parts-broken" : "/parts-never", NULL, 0, got, sizeof got, QUIC_STEP_MS, &reset, 0) != QP_RESET || reset != 2)
+            result = 23;
+    }
+    httpasm_server_stop(s);
+    httpasm_server_destroy(s);
+    return result;
+}
+
 /* scenario: both halves, cleartext then HTTPS (HTTPS first when scenario_https_first is set),
  * then the trust stores' step (first when scenario_trust_first is set), (C5) the cookie store's, (2026-12-28) the ring's and (2026-12-31) the one
- * version's, the judge's and that of HTTP/3 alone, from step 0. Returns 0
+ * version's, the judge's and that of HTTP/3 alone, and (2027-01-02) that of answers in parts, from step 0. Returns 0
  * when all went whole, else the first failure code (1-4, 12 and 13 the cleartext steps' - 12 the
  * fetches', 13 the online verification's -, 5-8 and 17 the HTTPS steps', 9-11 the trust and CRL
- * stores', 18 the cookie store's, 19 a server's with a ring, 20 one's of one version, 21 one's whose program judges, 22 one's that does so over HTTP/3 alone), as cleartext_steps,
- * https_steps, trust_steps, cookie_steps, pipeline_steps, one_version_steps, judge_steps and alone_steps report them - but
+ * stores', 18 the cookie store's, 19 a server's with a ring, 20 one's of one version, 21 one's whose program judges, 22 one's that does so over HTTP/3 alone, 23 one's whose answers come in parts), as cleartext_steps,
+ * https_steps, trust_steps, cookie_steps, pipeline_steps, one_version_steps, judge_steps, alone_steps and parts_steps report them - but
  * SCENARIO_PARTIAL from the last goes before what came before it, and (M5's client, C4e) SCENARIO_LEAK before all of them
  * when a block the library asked for is left (blocks_left prints which), and (C5) SCENARIO_KEPT, (2026-12-30) SCENARIO_LENT and (2026-12-31) SCENARIO_JUDGED behind that one. */
 static int scenario(void)
@@ -5268,6 +5474,7 @@ static int scenario(void)
     int versions = one_version_steps(answered && pipelines == 0 && lent_too == 0);
     int judged = judge_steps(answered && pipelines == 0 && lent_too == 0 && versions == 0);
     int alone = alone_steps(answered && pipelines == 0 && lent_too == 0 && versions == 0 && judged == 0);
+    int parts = parts_steps(answered && pipelines == 0 && lent_too == 0 && versions == 0 && judged == 0 && alone == 0);
     if (blocks_left() != 0)
         return SCENARIO_LEAK;
     if (atomic_load(&seal_kept) != 0)
@@ -5281,7 +5488,7 @@ static int scenario(void)
     if (cookies == SCENARIO_PARTIAL)
         return SCENARIO_PARTIAL;
     return first != 0 ? first : second != 0 ? second : trusted != 0 ? trusted : cookies != 0 ? cookies : pipelines != 0 ? pipelines : lent_too != 0 ? lent_too
-        : versions != 0 ? versions : judged != 0 ? judged : alone;
+        : versions != 0 ? versions : judged != 0 ? judged : alone != 0 ? alone : parts;
 }
 
 /* ---- 2. System calls: a seccomp filter failing one, with an errno. */
@@ -5309,7 +5516,7 @@ static int fail_syscall(int nr, int err)
  * 1-4: the cleartext step whose API reported the failure, 5-8: the HTTPS step's, 9-10: the trust
  * stores' load and load_system, 11: the CRL store's load, 12: a fetch, 13: an online
  * verification, 14: (M4 step 6b) a QUIC request, 15: (M4 step 9d) the HTTP/3 client's step, 16: (M5's merge of phase G)
- * the upstream client's step, 17: (M5's C1) the upstream client's TLS member's step, 18: (C5) the cookie store, 19: the server with a ring, 20: the one of one version, 21: the one whose program judges, 22: the one of HTTP/3 alone, 100: the filter could not be
+ * the upstream client's step, 17: (M5's C1) the upstream client's TLS member's step, 18: (C5) the cookie store, 19: the server with a ring, 20: the one of one version, 21: the one whose program judges, 22: the one of HTTP/3 alone, 23: the one whose answers come in parts, 100: the filter could not be
  * installed) - the evidence that the injected failures reach
  * the library
  * rather than passing unnoticed. SCENARIO_PARTIAL (99) is never counted: judge fails it. */

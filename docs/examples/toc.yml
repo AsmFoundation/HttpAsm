@@ -6,6 +6,8 @@
   href: client.md
 - name: Answering later
   href: defer.md
+- name: An answer in parts
+  href: parts.md
 - name: Rings
   href: rings.md
 - name: An HTTPS server

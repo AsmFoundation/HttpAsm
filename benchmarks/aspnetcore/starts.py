@@ -10,7 +10,8 @@ A SCENARIO is one of
   h1p     HTTP/1.1, 256 connections, 16 requests in flight on each;
   h2      HTTP/2, 64 connections, 32 streams on each;
 or PROTOCOL-OCTETS, an answer of so many octets with the connections and requests that ../server/cycles.py has for it (h1-4096, h2-65536), or PROTOCOLjson-N, a list of N messages in JSON of 28 octets each, with
-those that it has for as many octets (h2json-600). Each of these over TLS is called so with -tls behind it (h1-tls, h2-65536-tls), and
+those that it has for as many octets (h2json-600), or PROTOCOL@PATH, anything else that the app has, with the connections and requests of h1, h1p, h2 or h3 (h1@/later, h2@/events/10), or PROTOCOL-OCTETS@PATH, the same with those for so many octets (h2-1048576@/pieces/64: of the 2,048 answers
+that h2 has under way, no more than a few of that size would be whole within a turn). Each of these over TLS is called so with -tls behind it (h1-tls, h2-65536-tls), and
   h3, h3-OCTETS, h3json-N    over HTTP/3, with an h2load that speaks it (--h2load: ../h3/build.sh builds one): the first over 4 connections with 32 streams on each, for a request costs Kestrel least over few (on one core of a Xeon E5-2690 v2
                              about 200,000 cycles over 4, 250,000 over 16 and 480,000 over 64), the others with what h2's have;
   h1v-tls and h3v            a visit: a client connects, which is a whole handshake, asks for 128 octets and leaves, and the next one comes; over HTTP/1.1 at 64 places, over HTTP/3 at 32 (../server/h3client.c,
@@ -69,7 +70,7 @@ def loaded(scenario):
     """What h2load is told for a scenario.
 
     Args:
-        scenario: a name out of LOADS, PROTOCOL-OCTETS or PROTOCOLjson-N.
+        scenario: a name out of LOADS, PROTOCOL-OCTETS, PROTOCOLjson-N, PROTOCOL@PATH or PROTOCOL-OCTETS@PATH.
 
     Returns:
         Its arguments, or for h3v the number of places; the path that is asked for; and whether over HTTPS.
@@ -81,9 +82,14 @@ def loaded(scenario):
     secure = plain != scenario or scenario.startswith("h3")
     if scenario in LOADS or (plain in LOADS and not plain.startswith("h3")):
         return *LOADS[scenario if scenario in LOADS else plain], secure
+    protocol, _, path = plain.partition("@")
+    if path.startswith("/") and protocol in ("h1", "h1p", "h2", "h3"):
+        return LOADS[protocol][0], path, secure
+    if path.startswith("/") and protocol.partition("-")[0] in ("h1", "h1p", "h2", "h2s", "h3") and protocol.partition("-")[2].isdigit():
+        return load(protocol, 0)[0], path, secure
     protocol, _, size = plain.partition("-")
     if not size.isdigit() or protocol.removesuffix("json") not in ("h1", "h1p", "h2", "h2s", "h3") or (protocol.startswith("h3") and plain != scenario):
-        raise SystemExit(f"starts.py: {scenario} is no scenario: {', '.join(LOADS)}, PROTOCOL-OCTETS or PROTOCOLjson-N, and those of h1 and h2 with -tls")
+        raise SystemExit(f"starts.py: {scenario} is no scenario: {', '.join(LOADS)}, PROTOCOL-OCTETS, PROTOCOLjson-N, PROTOCOL@PATH or PROTOCOL-OCTETS@PATH, and those of h1 and h2 with -tls")
     if protocol.endswith("json"):
         return load(f"{protocol.removesuffix('json')}-{int(size) * 28}", 0)[0], f"/json/{size}", secure
     return *load(plain, 0)[:2], secure
@@ -151,7 +157,8 @@ def started(way, cpu, said, proof=None, scope=False):
         raise SystemExit(f"starts.py: {way}: a FOLDER:MODEL, with a model out of {', '.join(MODELS)}")
     one, two, three = free(), free(), free()
     # (As in aspnetcore.sh: calls are counted from the start, so that the JIT's second tier is there before the first turn; on one processor it would come seconds later.)
-    tells = {"DOTNET_TC_CallCountingDelayMs": "0", "DOTNET_NOLOGO": "1"}
+    # (And nobody watches the folder that this is started in for other settings: .NET does so by itself, with all folders below it, and has a thread for it that works as often as somebody writes there.)
+    tells = {"DOTNET_TC_CallCountingDelayMs": "0", "DOTNET_NOLOGO": "1", "DOTNET_hostBuilder__reloadConfigOnChange": "false"}
     command = ["dotnet", os.path.join(folder, "aspnetcore-bench.dll"), *MODELS[model].format(one, two).split(), *(["--https", str(three), *proof] if proof else [])]
     if scope:
         # (sudo hands no environment on: what .NET and its libraries go by is said once more.)

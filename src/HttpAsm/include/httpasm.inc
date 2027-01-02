@@ -47,7 +47,42 @@ endstruc
 HTTPASM_NO_LIMIT            equ 0xFFFFFFFF  ; in any of them but a grace, and in httpasm_h2_limits.ping_timeout_ms: for as long as it takes
 
 ; -----------------------------------------------------------------------------
-; httpasm_server_options (httpasm.h): 248 octets. Zero fields take their defaults.
+; httpasm_answer_part (httpasm.h): a part of an answer (72 octets).
+; -----------------------------------------------------------------------------
+struc httpasm_answer_part
+    .flags:             resd 1  ; HTTPASM_PART_*
+    .status:            resw 1  ; with BEGIN: 200 to 599
+    .reserved:          resw 1  ; 0
+    .fields:            resq 1  ; with BEGIN: httpasm_field[field_count], the head's
+    .field_count:       resd 1
+    .trailer_count:     resd 1
+    .trailers:          resq 1  ; with END: httpasm_field[trailer_count], behind the content
+    .length:            resq 1  ; with BEGIN: the content's octets, all parts' together, or HTTPASM_LENGTH_UNKNOWN
+    .octets:            resq 1  ; this part's content
+    .size:              resq 1  ; its octets
+    .done:              resq 1  ; with LENT: void (*)(void *context), once nothing reads .octets any more; 0: the uint32_t at .context becomes 1
+    .context:           resq 1
+endstruc
+
+HTTPASM_PART_BEGIN          equ 1       ; the first one: it has the head
+HTTPASM_PART_END            equ 2       ; the last one
+HTTPASM_PART_LENT           equ 4       ; its content is sent from where it lies
+HTTPASM_PART_FLAGS          equ 7       ; every flag known
+
+HTTPASM_EVENT_ROOM          equ 1       ; httpasm_exchange_watch: no more octets of the answer wait than the program said
+HTTPASM_EVENT_GONE          equ 2       ; the client takes no more of the answer
+HTTPASM_EVENT_LEFT          equ 4       ; the client has ended its side of the connection: it asks for nothing more, and may be gone
+HTTPASM_EVENTS              equ 7       ; every event known
+HTTPASM_EVENT_FAILED        equ 0x80000000      ; its answer alone: nobody waits
+
+; What httpasm_ring_take gives (16 octets).
+struc httpasm_ring_entry
+    .exchange:          resq 1  ; a request, or 0: an event,
+    .context:           resq 1  ; and this is what the program gave httpasm_exchange_watch
+endstruc
+
+; -----------------------------------------------------------------------------
+; httpasm_server_options (httpasm.h): 280 octets. Zero fields take their defaults.
 ; -----------------------------------------------------------------------------
 struc httpasm_server_options
     .handler:           resq 1  ; void (*)(void *context, httpasm_exchange *exchange)
@@ -94,6 +129,7 @@ struc httpasm_server_options
     .backlog:           resd 1  ; connections over TCP that may wait to be accepted, for each worker and family; default 4096
     .connection_refused: resq 1 ; void (*)(void *context, const httpasm_address *peer, uint32_t flags), for one that is sent away for want of a place; or 0
     .connection_refused_context: resq 1 ; its first argument
+    .event:             resq 1  ; (2027-01-02) with a handler: void (*)(void *context, void *event_context): something that httpasm_exchange_watch asked for has happened; or 0
 endstruc
 HTTPASM_REFUSED_QUIC        equ 1       ; .connection_refused's flags: the client came over QUIC
 
@@ -600,13 +636,16 @@ extern httpasm_server_stop          ; void (server)
 extern httpasm_server_destroy       ; void (server)
 extern httpasm_server_workers       ; uint32_t (server): the workers (one ring each under ring delivery)
 extern httpasm_server_connections_refused ; uint64_t (server): clients sent away for want of a place since create
-extern httpasm_ring_take            ; int (server, worker, exchanges, max, timeout_ms): ring delivery's taker
+extern httpasm_ring_take            ; int (server, worker, httpasm_ring_entry *, max, timeout_ms): ring delivery's taker
 extern httpasm_exchange_request     ; const httpasm_request * (exchange)
 extern httpasm_exchange_body        ; const uint8_t * (exchange, size_t *length)
 extern httpasm_exchange_trailers    ; const httpasm_field * (exchange, uint32_t *count)
 extern httpasm_exchange_defer       ; int (exchange)
 extern httpasm_exchange_respond     ; int (exchange, status, fields, count, body, length)
 extern httpasm_exchange_respond_borrowed    ; int (exchange, status, fields, count, body, length, done, context): the body lent until done(context)
+extern httpasm_exchange_part        ; int64_t (exchange, const httpasm_answer_part *): a part of an answer; the octets that have not left yet
+extern httpasm_exchange_abort       ; int (exchange, uint64_t error): it ends here, its answer whole or not
+extern httpasm_exchange_watch       ; uint32_t (exchange, events, size_t room, void *context): told once of each
 extern httpasm_exchange_refuse      ; int (exchange, status, retry_after): 4xx/5xx (HTTP/1.1), REFUSED_STREAM (HTTP/2)
 extern httpasm_exchange_push        ; httpasm_exchange * (exchange, promised): server push (M4 step 8), or 0
 extern httpasm_exchange_tls         ; const httpasm_tls13_connection * (exchange): HTTPS's state, or 0

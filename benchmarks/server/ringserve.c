@@ -44,7 +44,7 @@ static int lends;                                           /* --lend */
 static void *take(void *argument)
 {
     uint32_t worker = (uint32_t)(uintptr_t)argument;
-    httpasm_exchange *taken[BATCH];
+    httpasm_ring_entry taken[BATCH];
     httpasm_field type = { .name = (const uint8_t *)"content-type", .value = (const uint8_t *)"text/plain", .name_length = 12, .value_length = 10 };
     if (taker_cpu >= 0) {
         cpu_set_t set;
@@ -59,7 +59,7 @@ static void *take(void *argument)
         if (n < 0)
             return NULL;
         for (int i = 0; i < n; i++) {
-            const httpasm_request *request = httpasm_exchange_request(taken[i]);
+            const httpasm_request *request = httpasm_exchange_request(taken[i].exchange);      /* (nobody asked for events) */
             size_t length = 0;
             if (request->target_length <= 7 || memcmp(request->target, "/bytes/", 7) != 0)
                 length = 13;                                /* anything else: as long as "Hello, World!" */
@@ -69,9 +69,9 @@ static void *take(void *argument)
             if (length > CONTENT)
                 length = CONTENT;
             if (lends)
-                httpasm_exchange_respond_borrowed(taken[i], 200, &type, 1, content, length, NULL, NULL);    /* (nobody to tell: the content is there for good) */
+                httpasm_exchange_respond_borrowed(taken[i].exchange, 200, &type, 1, content, length, NULL, NULL);    /* (nobody to tell: the content is there for good) */
             else
-                httpasm_exchange_respond(taken[i], 200, &type, 1, content, length);
+                httpasm_exchange_respond(taken[i].exchange, 200, &type, 1, content, length);
         }
     }
 }

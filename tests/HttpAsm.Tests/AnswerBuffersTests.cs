@@ -232,11 +232,18 @@ public sealed unsafe class AnswerBuffersTests
         public override int LentBuffers => 0;
 
         /// <inheritdoc/>
+        public override int WordsOut => 0;
+
+        /// <inheritdoc/>
         public override void LookLater() => Asked++;
 
         /// <inheritdoc/>
         /// <exception cref="NotSupportedException">Always: it has no server.</exception>
         public override void OnRequest(nint exchange) => throw new NotSupportedException();
+
+        /// <inheritdoc/>
+        /// <exception cref="NotSupportedException">Always: it has no server.</exception>
+        public override void OnEvent(nint word) => throw new NotSupportedException();
 
         /// <inheritdoc/>
         /// <exception cref="NotSupportedException">Always: it has no server.</exception>

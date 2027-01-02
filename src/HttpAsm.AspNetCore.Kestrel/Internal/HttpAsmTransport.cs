@@ -179,7 +179,11 @@ internal sealed class HttpAsmTransport(HttpAsmServerOptions options, ILogger log
                 tls = new TlsEndpoint(watched.Name, watched.Https!, protocols, watched.HidesHttp3, Quic, logger);
             // Clients are sent away where the app has a limit, and over QUIC where a worker's own is reached (QuicConfiguration.Connections). Nobody need look at the count of any other.
             RefusedConnections? refused = options.Limits.MaxConcurrentConnections is null && (protocols & HttpProtocols.Http3) == 0 ? null : new RefusedConnections(() => watched.Name, connections);
-            NativeServer server = NativeServer.Start(Dispatchers!(), options, Sockets, protocols, tls, four, six, port, refused, logger);
+            Dispatcher dispatcher = Dispatchers!();
+#pragma warning disable CA2252 // (Marked as a preview since .NET 6, as all of QUIC was then: KestrelSettings.)
+            dispatcher.LetsWait(NativeServer.MostWaiting(options.Limits.MaxResponseBufferSize, Sockets.MaxWriteBufferSize), NativeServer.MostWaiting(options.Limits.MaxResponseBufferSize, Quic.MaxWriteBufferSize));
+#pragma warning restore CA2252
+            NativeServer server = NativeServer.Start(dispatcher, options, Sockets, protocols, tls, four, six, port, refused, logger);
             lock (_servers)
                 _servers.Add(server);
             return server;

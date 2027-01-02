@@ -90,6 +90,7 @@ extern ha_udp_receive                       ; (rbx = worker, edi = socket, esi =
 extern ha_hq_completion                     ; (rbx = worker, rdi = completion): a QUIC exchange's answer
 extern ha_hq_drop                           ; (rdi = completion): one that came after the stop
 extern ha_h3_completion                     ; (M4 step 7c) HTTP/3's (EK_H3): the same two, through h3.asm
+extern ha_h3_part                           ; (rbx = worker, rdi = a part of an answer over HTTP/3, which is its own)
 extern ha_h3_drop
 
 section .text
@@ -224,6 +225,12 @@ httpasm_server_create:
     cmp     ecx, 1
     jne     .fail
 .delivery_checked:
+    ; (2027-01-02) Who hears of events is the handler's: a ring gives them itself, and without requests there are none.
+    cmp     qword [r12 + httpasm_server_options.event], 0
+    je      .event_checked
+    cmp     qword [r12 + httpasm_server_options.handler], 0
+    je      .fail
+.event_checked:
     ; A full ring's answer: 0 (503) or a client or server error the caller picked (429, ...).
     ; Anything else would tell the client the request succeeded or moved, unanswered.
     movzx   ecx, word [r12 + httpasm_server_options.refusal_status]
@@ -386,6 +393,8 @@ httpasm_server_create:
     mov     [rbx + server.handler], rax
     mov     rax, [r12 + httpasm_server_options.context]
     mov     [rbx + server.context], rax
+    mov     rax, [r12 + httpasm_server_options.event]
+    mov     [rbx + server.event], rax
     mov     rax, [r12 + httpasm_server_options.max_body]
     mov     rcx, HA_DEFAULT_MAX_BODY
     test    rax, rax
@@ -1255,7 +1264,10 @@ free_server:
     imul    rcx, r13, worker_size
     mov     rdi, [r12 + rcx + worker.h2_out]
     call    free wrt ..plt
-    ; Ring delivery's list and ring (0 under handler delivery, or not made yet).
+    ; The events that nobody took (flows_forget), then ring delivery's list and ring (0 under handler delivery, or not made yet).
+    imul    rdi, r13, worker_size
+    add     rdi, r12
+    call    flows_forget
     imul    rcx, r13, worker_size
     mov     rdi, [r12 + rcx + worker.batch]
     call    free wrt ..plt
@@ -1302,6 +1314,7 @@ free_server:
 ; neither counted nor detached, and be written to a zombie whose HTTP/2 state is gone (HTTP/3's
 ; would count a zombie's owed answers down past its last and free it early).
 ;   What was lent to these answers is over, and their programs hear of it here, on this thread: each worker's when its answers are gone.
+;   (2027-01-02) A part of an answer that is not its last goes nowhere (ha_part_dropped); the last one is its exchange's answer here as a whole one is, and what the exchange had beside (exchange.flow) goes with that.
 ;   In: rdi = server (stopped). Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 align 16
@@ -1353,6 +1366,12 @@ drain_queues:
     je      .judged_quic
     cmp     dword [r15 + completion.kind], EK_H3
     jne     .tcp
+    mov     eax, [r15 + completion.part]
+    test    eax, eax
+    jz      .h3_answered
+    test    eax, HTTPASM_PART_END
+    jz      .part
+.h3_answered:
     mov     rdi, r15
     call    ha_h3_drop
     jmp     .free_completion
@@ -1391,6 +1410,12 @@ drain_queues:
     call    ha_hq_drop
     jmp     .free_completion
 .tcp:
+    mov     eax, [r15 + completion.part]
+    test    eax, eax
+    jz      .tcp_answered
+    test    eax, HTTPASM_PART_END
+    jz      .part
+.tcp_answered:
     mov     rdi, [r15 + completion.conn]
     mov     [rsp], rdi                      ; (the connection, across the stream's call)
     dec     dword [rdi + conn.deferred]     ; one answer fewer owed on it
@@ -1417,6 +1442,12 @@ drain_queues:
     jne     .completion                     ; its exchange's room: gone already
     mov     rdi, r15
     call    free wrt ..plt
+    jmp     .completion
+.part:
+    mov     rdi, r15
+    imul    rsi, r13, worker_size
+    add     rsi, r12
+    call    ha_part_dropped                 ; (which frees it)
     jmp     .completion
 .next_worker:
     imul    rdi, r13, worker_size
@@ -1909,6 +1940,107 @@ ha_deliver:
     ret
 
 ; -----------------------------------------------------------------------------
+; flows_tell: (2027-01-02) programs hear of what happened in the turn that they wait for (httpasm_exchange_watch, ha_flow_raise). Under ring delivery each event goes into the worker's ring, as requests do. What
+;   that has no room for stays in the list, and is tried again a millisecond later at the latest (worker_main): an event is never refused, for whoever waits for one would wait for good. With a handler the options'
+;   event function is called, here, where nothing is half done: whatever it does with an exchange is posted.
+;   In: rbx = worker (.flows not 0). Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+flows_tell:
+    push    r12
+    push    r13
+    push    r14                             ; three pushes: aligned for the calls
+    mov     r12, [rbx + worker.flows]
+    mov     qword [rbx + worker.flows], 0   ; (taken whole: what the functions called here bring comes the next time)
+    mov     r13, [rbx + worker.server]
+    mov     r14, [rbx + worker.ring]
+    test    r14, r14
+    jz      .told_here
+    mov     rax, [r14 + ring.tail]          ; this thread alone writes it
+    mov     rdx, [r14 + ring.mask]
+    mov     rsi, [r14 + ring.head]
+    lea     rsi, [rsi + rdx + 1]            ; the tail of a full ring
+.slot:
+    cmp     rax, rsi
+    je      .published
+    mov     rcx, rax
+    and     rcx, rdx
+    lea     r8, [r12 + 1]                   ; (an exchange's address is even)
+    mov     r12, [r12 + xflow.next]
+    mov     [r14 + ring.slots + rcx * 8], r8
+    inc     rax
+    test    r12, r12
+    jnz     .slot
+.published:
+    mov     [rbx + worker.flows], r12       ; what had no room
+    xchg    [r14 + ring.tail], rax          ; (ha_deliver says what the barrier is for)
+    cmp     dword [r14 + ring.sleeping], 0
+    je      .out
+    lock inc dword [r14 + ring.signal]
+    lea     rdi, [r14 + ring.signal]
+    mov     esi, FUTEX_WAKE_PRIVATE
+    mov     edx, 1
+    mov     eax, SYS_futex
+    syscall
+.out:
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+.told_here:
+    mov     rdi, r12
+    mov     r12, [r12 + xflow.next]
+    call    ha_flow_told
+    test    eax, eax
+    jz      .next
+    mov     rdi, [r13 + server.context]
+    mov     rsi, rdx
+    call    [r13 + server.event]
+.next:
+    test    r12, r12
+    jnz     .told_here
+    jmp     .out
+
+; -----------------------------------------------------------------------------
+; flows_forget: the events that a worker's program never took go with the server: those of exchanges that are over hold the last of these.
+;   In: rdi = worker (its thread gone, and nobody in httpasm_ring_take; its ring may not have been made). Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+flows_forget:
+    push    rbx
+    push    r12
+    push    r13                             ; three pushes: aligned for the calls
+    mov     rbx, [rdi + worker.flows]
+    mov     r12, [rdi + worker.ring]
+.listed:
+    test    rbx, rbx
+    jz      .ring
+    mov     rdi, rbx
+    mov     rbx, [rbx + xflow.next]
+    call    ha_flow_told
+    jmp     .listed
+.ring:
+    test    r12, r12
+    jz      .out
+    mov     r13, [r12 + ring.head]
+.slot:
+    cmp     r13, [r12 + ring.tail]
+    je      .out
+    mov     rcx, r13
+    and     rcx, [r12 + ring.mask]
+    mov     rdi, [r12 + ring.slots + rcx * 8]
+    inc     r13
+    btr     rdi, 0
+    jnc     .slot                           ; (a request: its connection's)
+    call    ha_flow_told
+    jmp     .slot
+.out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
 ; deliver_refuse: refuses a request its worker's ring had no room for, the way its version
 ; refuses (httpasm_exchange_refuse): HTTP/1.1 answers the options' refusal_status (503 by
 ; default) with their Retry-After; HTTP/2 resets the stream with REFUSED_STREAM. The exchange is
@@ -1927,12 +2059,15 @@ deliver_refuse:
     jmp     httpasm_exchange_refuse         ; a tail call
 
 ; -----------------------------------------------------------------------------
-; int httpasm_ring_take(httpasm_server *server, uint32_t worker, httpasm_exchange **out,
+; int httpasm_ring_take(httpasm_server *server, uint32_t worker, httpasm_ring_entry *out,
 ;                       uint32_t max, int32_t timeout_ms)
-;   Ring delivery: up to max exchanges from the worker's ring into out, waiting while it is
-;   empty - timeout_ms milliseconds, 0 not at all, below 0 until one comes. Returns how many it
+;   Ring delivery: up to max entries from the worker's ring into out, waiting while it is
+;   empty - timeout_ms milliseconds, 0 not at all, below 0 until one comes. Each is a request, or
+;   (2027-01-02) an event that its program asked for (httpasm_exchange_watch): then .exchange is 0. Returns how many it
 ;   took, 0 when the time ran out, -ECANCELED once the server stopped and the ring is empty, or
 ;   -EINVAL (no ring delivery, a worker past the count, no out, max 0). One thread per ring.
+;   An event whose exchange has ended since is nobody's: it is passed over, and what it lay in freed (ha_flow_told).
+;   What the ring had no room for as its worker ended (worker.flows) comes behind the rest of it: the worker is no more, and so its list is the taker's.
 ;   No wake is lost: the taker announces its sleep (an xchg: a full barrier), reads the futex
 ;   word, and looks at .tail and .closed once more before waiting on the word as read. If that
 ;   look misses a publish, the publish's xchg came after it, so its look at .sleeping saw the
@@ -1941,11 +2076,13 @@ deliver_refuse:
 ;   The deadline is CLOCK_MONOTONIC_COARSE's (a few milliseconds coarse); a wake for nothing
 ;   (a signal, a stale publish's) waits again for what is left of it.
 ;   (2027-01-02) .closed is read before .tail, each time. Its worker publishes for the last time before the ring is closed, so who finds it closed and then empty has had everything. The other way
-;   round a request could come between the two looks, and a taker that the kernel stopped just there said "stopped, and the ring is empty" of a ring that had it: nobody ever answered that one (tests/native/takers).
+;   round an entry could come between the two looks, and a taker that the kernel stopped just there said "stopped, and the ring is empty" of a ring that had it: nobody ever answered that request, or heard of that event (tests/native/takers).
 ; -----------------------------------------------------------------------------
 RT_TIMESPEC equ 0       ; struct timespec: what is left of the wait (16)
 RT_DEADLINE equ 16      ; the deadline, monotonic milliseconds
-RT_FRAME    equ 24      ; six pushes and 24: rsp aligned for monotonic_ms
+RT_END      equ 24      ; the position behind the last entry that is taken now
+RT_WORKER   equ 32
+RT_FRAME    equ 40      ; six pushes and 40: rsp aligned for the calls
 
 global httpasm_ring_take:function (httpasm_ring_take.end - httpasm_ring_take)
 align 16
@@ -1974,6 +2111,7 @@ httpasm_ring_take:
     mov     ebp, r8d                        ; timeout_ms
     imul    rax, rsi, worker_size
     add     rax, [rdi + server.workers]
+    mov     [rsp + RT_WORKER], rax
     mov     rbx, [rax + worker.ring]
     test    ebp, ebp
     jle     .look                           ; no wait, or no deadline
@@ -1985,7 +2123,7 @@ httpasm_ring_take:
     mov     r14, [rbx + ring.head]          ; this thread alone writes it
     mov     ecx, [rbx + ring.closed]        ; (first: see above)
     mov     rax, [rbx + ring.tail]
-    sub     rax, r14                        ; the exchanges waiting
+    sub     rax, r14                        ; the entries waiting
     jnz     .take
     test    ecx, ecx
     jnz     .cancelled                      ; stopped, and everything taken
@@ -2028,27 +2166,66 @@ httpasm_ring_take:
 .take:
     mov     ecx, r13d
     cmp     rax, rcx
-    jbe     .count
-    mov     rax, rcx                        ; no more than max
-.count:
-    mov     rdx, [rbx + ring.mask]
-    xor     ecx, ecx
+    cmova   rax, rcx                        ; no more than max
+    add     rax, r14
+    mov     [rsp + RT_END], rax
+    mov     r15, r12                        ; where the next entry goes
 .copy:
-    lea     r8, [r14 + rcx]
-    and     r8, rdx
-    mov     r9, [rbx + ring.slots + r8*8]
-    mov     [r12 + rcx*8], r9
-    inc     rcx
-    cmp     rcx, rax
+    mov     rcx, r14
+    and     rcx, [rbx + ring.mask]
+    mov     rax, [rbx + ring.slots + rcx * 8]
+    inc     r14
+    xor     edx, edx
+    test    al, 1
+    jnz     .event
+.give:
+    mov     [r15 + httpasm_ring_entry.exchange], rax
+    mov     [r15 + httpasm_ring_entry.context], rdx
+    add     r15, httpasm_ring_entry_size
+.given:
+    cmp     r14, [rsp + RT_END]
     jb      .copy
     ; The slots are free again: a plain store, which x86 keeps after the loads above, so the
     ; worker cannot fill a slot before it was read.
-    add     r14, rax
     mov     [rbx + ring.head], r14
-    jmp     .out                            ; eax: how many (at most 65536)
+    mov     rax, r15
+    sub     rax, r12
+    jz      .look                           ; events alone, and nobody's any more: as if nothing had come
+    shr     eax, 4                          ; how many (at most 65536)
+    times -(httpasm_ring_entry_size != 16) db 0
+    jmp     .out
+.event:
+    lea     rdi, [rax - 1]
+    call    ha_flow_told
+    test    eax, eax
+    mov     eax, 0
+    jnz     .give
+    jmp     .given
 .awake_cancelled:
     mov     dword [rbx + ring.sleeping], 0
 .cancelled:
+    ; Stopped, and everything taken but for the events that its worker found no room for.
+    mov     rbx, [rsp + RT_WORKER]
+    mov     r15, r12
+.left_over:
+    mov     rdi, [rbx + worker.flows]
+    test    rdi, rdi
+    jz      .all_told
+    mov     rax, [rdi + xflow.next]
+    mov     [rbx + worker.flows], rax
+    call    ha_flow_told
+    test    eax, eax
+    jz      .left_over
+    mov     qword [r15 + httpasm_ring_entry.exchange], 0
+    mov     [r15 + httpasm_ring_entry.context], rdx
+    add     r15, httpasm_ring_entry_size
+    dec     r13d
+    jnz     .left_over
+.all_told:
+    mov     rax, r15
+    sub     rax, r12
+    shr     eax, 4
+    jnz     .out
     mov     eax, -ECANCELED
     jmp     .out
 .timed_out:
@@ -2799,6 +2976,8 @@ read_ready:
     test    esi, EPOLLRDHUP
     jz      .held
     or      dword [r13 + conn.flags], C_FIN_SEEN
+    mov     rdi, r13
+    call    ha_exchanges_left               ; (2027-01-02) whoever works on its requests may want to know: most clients that do this are gone
 .held:
     mov     rdi, r13
     call    ha_set_interest
@@ -3015,9 +3194,14 @@ handle_completions:
     jmp     .reversed
 .h3:
     mov     rdi, r15
+    cmp     dword [r15 + completion.part], 0
+    jne     .h3_part
     call    ha_h3_completion                ; (likewise)
     mov     rdi, r15
     call    free wrt ..plt
+    jmp     .reversed
+.h3_part:
+    call    ha_h3_part                      ; (which frees it, or keeps it until the client has it)
     jmp     .reversed
 .promise:
     ; (M4 step 8) An HTTP/2 promise posted from another thread (httpasm_exchange_push after a
@@ -3078,6 +3262,7 @@ handle_completions:
 ;   The connection is not driven here: nothing of the answer goes, and no pipelined request is handled, before the caller drives it.
 ;   handle_completions does so once for all the answers of its batch, and an upstream done() is followed by its drive, so that no
 ;   handler runs nested inside another's callback.
+;   A part of an answer goes to parts.asm (ha_part_taken).
 ;   In: rdi = the completion, which nobody may read any more afterwards: it is freed here, unless it was lent (completion.lent). Out: eax = 0,
 ;   or 1: it answers a pipelined request whose turn has not come (ha_ahead_answered), its connection keeps it, and there is nothing new to
 ;   send. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
@@ -3085,6 +3270,8 @@ handle_completions:
 global ha_completion_apply:function hidden (ha_completion_apply.end - ha_completion_apply)
 align 16
 ha_completion_apply:
+    cmp     dword [rdi + completion.part], 0
+    jne     ha_part_taken                   ; (a tail call: it keeps to this contract)
     push    rbx
     push    r12
     push    r13
@@ -3478,8 +3665,12 @@ worker_main:
     call    arm_listener
 
 .wait:
-    ; The turn is over, and nothing half done: programs hear of the content that they lent and that nothing reads any more (loan.asm). (Whatever they
+    ; The turn is over, and nothing half done: programs hear of what they wait for (flows_tell), and of the content that they lent and that nothing reads any more (loan.asm). (Whatever they
     ; answer in done() is posted, and .announce finds it.)
+    cmp     qword [rbx + worker.flows], 0
+    je      .flows_told
+    call    flows_tell
+.flows_told:
     cmp     qword [rbx + worker.loans_over], 0
     je      .loans_told
     mov     rdi, rbx
@@ -3575,6 +3766,13 @@ worker_main:
 .take_grace:
     mov     rdx, rax
 .timeout_set:
+    ; Events that the ring had no room for: its taker is behind, and they are tried again soon.
+    cmp     qword [rbx + worker.flows], 0
+    je      .timeout_known
+    mov     eax, 1
+    cmp     rdx, rax
+    cmova   rdx, rax                        ; (unsigned: none, -1, is later than any)
+.timeout_known:
     cmp     rdx, 0x7FFFFFFF
     jbe     .timeout_ok
     cmp     rdx, -1
@@ -4116,8 +4314,12 @@ worker_main:
     call    ha_conn_reap
     mov     rdi, rbx
     call    ha_buffers_free                 ; the last connections' among them
+    cmp     qword [rbx + worker.flows], 0
+    je      .last_told
+    call    flows_tell                      ; whoever waits hears that nobody is there any more (what a full ring has no room for its taker finds: httpasm_ring_take)
+.last_told:
     mov     rdi, rbx
-    call    ha_loans_tell                   ; and what was lent to them
+    call    ha_loans_tell                   ; and of what was lent to them
     xor     eax, eax
     add     rsp, 8
     pop     r15

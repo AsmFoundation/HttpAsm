@@ -115,6 +115,23 @@ a mebibyte of it, and then the worker's other connections come first.
 Which bodies are copied all the same is a matter of measurements, not of taste ([when a copy is cheaper](../../benchmarks/http.md#answers-from-the-programs-memory)). A loan costs a `sendmsg` with two parts instead of one,
 and a body that nothing may follow before it has left. Where a client pipelines, or a ring's program answers several of its requests at once, one send takes all of the answers if they are copied.
 
+## Answers in parts
+
+An answer that leaves while it is made (`httpasm_exchange_part`, not in 0.1.0-prerelease2) goes the way of one that is given later, once for each part. The thread that gives a part makes it ready as far as it can alone. Over HTTP/1.1 that is all
+of it: the head, and a chunk around each part of a content whose length nobody has told. Over HTTP/2 and HTTP/3 the worker compresses the head and makes the frames, for those hang on what else the connection sends. Then the part goes onto the
+worker's stack, which keeps the order in which the parts were given, and the worker puts it behind those before it.
+
+What the client does not take yet waits: over HTTP/1.1 in the connection's output, over HTTP/2 and HTTP/3 in the part's own memory, from which the frames are sent without another copy, and [lent](#lent-answers) content where it lies. Over HTTP/2 and HTTP/3 the
+connection's other requests go on meanwhile.
+
+**How much waits is a difference of two numbers.** One says how much the program gave, and its thread alone writes it. The other says how much has left, and the worker alone writes that. So `httpasm_exchange_part` tells it without asking anybody, and no lock is held.
+
+**An event says "look again", and nothing else.** A program that waits for room, or wants to know when its client goes, leaves a mark in the exchange's block of 208 octets, and looks whether it is so already. The worker writes what has happened, and then looks whether there is a mark.
+One of the two sees the other however their threads run, so nobody waits for good, and nobody has to look every few milliseconds. The worker tells the events of a turn as it ends, with nothing half done: by the options' function, or through the ring. A ring that is full refuses requests and never an
+event: that one waits until there is a place. And one that comes late finds a program that looks, and sees what is so by then.
+
+A whole answer has nothing of this, no block and no mark. What it costs is measured [beside one in parts](../../benchmarks/aspnetcore.md).
+
 ## Stopping
 
 `httpasm_server_stop` sets the server's stop flag and wakes every worker:

@@ -69,12 +69,27 @@ internal abstract unsafe class Dispatcher
         MapsIPv4 = IPAddress.Any.Equals(four) && IPAddress.IPv6Any.Equals(six);
     }
 
+    /// <summary>How many octets of an answer may wait for its client before the app's writes wait with them, over TCP (<see cref="NativeServer.MostWaiting"/>): Kestrel's 64 KiB until somebody says otherwise; <see cref="long.MaxValue"/>: all that the app writes.</summary>
+    public long MostWaiting { get; private set; } = 65_536;
+
+    /// <summary>The same over HTTP/3.</summary>
+    public long MostWaitingOverQuic { get; private set; } = 65_536;
+
+    /// <summary>Says how much of an answer may wait. Called before the server starts.</summary>
+    /// <param name="overTcp">Over HTTP/1.1 and HTTP/2.</param>
+    /// <param name="overQuic">Over HTTP/3.</param>
+    public void LetsWait(long overTcp, long overQuic) => (MostWaiting, MostWaitingOverQuic) = (overTcp, overQuic);
+
     /// <summary>
     /// Inlined: takes one request from the worker that read it and runs it there. Runs on the worker,
     /// inside the library's handler: this is the only place an exchange can be deferred.
     /// </summary>
     /// <param name="exchange">The exchange the handler was given.</param>
     public abstract void OnRequest(nint exchange);
+
+    /// <summary>Something has happened to a request that asked to hear of it (<see cref="Native.ExchangeWatch"/>). On a worker, as its turn ends, or on its ring's taker: every connection of the worker's waits meanwhile, so nothing of the app's runs here.</summary>
+    /// <param name="word">The request's word. It may come when that is over.</param>
+    public abstract void OnEvent(nint word);
 
     /// <summary>Requests received whose end is not over (counted always: the server waits on it before freeing). Exact once
     /// the server has stopped and its takers are joined, never too few before.</summary>
@@ -115,6 +130,9 @@ internal abstract unsafe class Dispatcher
 
     /// <summary>How many buffers of larger answers the library has, or had when somebody last looked: 0 within a second or two of the last such answer. For tests.</summary>
     public abstract int LentBuffers { get; }
+
+    /// <summary>How many requests the library may tell something of: 0 once all are over. For tests.</summary>
+    public abstract int WordsOut { get; }
 }
 
 /// <summary>
@@ -141,6 +159,8 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     internal readonly ContextCallback Starts = static state => Unsafe.As<RequestContext<TContext>>(state!).Start();
     /// <summary>The same for what goes on behind the app's task.</summary>
     internal readonly ContextCallback Finishes = static state => Unsafe.As<RequestContext<TContext>>(state!).FinishPending();
+    /// <summary>The same for what goes on behind OnStarting callbacks that were awaited when the app was done.</summary>
+    internal readonly ContextCallback Answers = static state => Unsafe.As<RequestContext<TContext>>(state!).AnswerPending();
     /// <summary>The same for what goes on behind an OnCompleted callback that was awaited.</summary>
     internal readonly ContextCallback Completes = static state => Unsafe.As<RequestContext<TContext>>(state!).CompletePending();
     /// <summary>The admission limit, or int.MaxValue for none.</summary>
@@ -198,6 +218,22 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
             _takerRuns = !options.OffloadToThreadPool;
         }
         _look = FlowlessTimer.Create(static state => Unsafe.As<Dispatcher<TContext>>(state!).Look(), this);
+    }
+
+    /// <inheritdoc/>
+    public override void OnEvent(nint word) => Lane.Here?.Words.Find(word)?.Hears(word);
+
+    /// <inheritdoc/>
+    public override int WordsOut
+    {
+        get
+        {
+            int all = 0;
+            lock (_lanes)
+                foreach (Lane lane in _lanes)
+                    all += lane.Words.Out;
+            return all;
+        }
     }
 
     /// <inheritdoc/>
@@ -314,7 +350,7 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
 
     /// <summary>
     /// One ring's taker, for the server's life: takes the worker's requests as they are published
-    /// (waiting in the kernel while the ring is empty) and runs or queues each. Ends when the take
+    /// (waiting in the kernel while the ring is empty) and runs or queues each, and hears what has happened to others (<see cref="OnEvent"/>). Ends when the take
     /// says the server stopped and the ring is empty (-ECANCELED; any negative answer ends it, and
     /// -EINVAL cannot come: the arguments are the server's own).
     /// </summary>
@@ -324,7 +360,7 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
     {
         // Requests run here (unless offloaded) inside the thread's clean context, as on a worker.
         Lane lane = Open(onWorker: false);
-        nint* taken = stackalloc nint[TakeMax];
+        HttpAsmRingEntry* taken = stackalloc HttpAsmRingEntry[TakeMax];
         while (true)
         {
             int count = Native.RingTake(server, worker, taken, TakeMax, -1);
@@ -332,15 +368,20 @@ internal sealed unsafe class Dispatcher<TContext> : Dispatcher where TContext : 
                 return;
             for (int i = 0; i < count; i++)
             {
+                if (taken[i].Exchange == 0)
+                {
+                    OnEvent(taken[i].Context);
+                    continue;
+                }
                 try
                 {
-                    Admit(taken[i], lane, _takerRuns);
+                    Admit(taken[i].Exchange, lane, _takerRuns);
                 }
                 catch (Exception e)
                 {
                     // The taker must outlive any one request: a 500 for this one, and on to the next.
                     Logger.LogError(e, "Taking a request from the ring failed.");
-                    Native.ExchangeRespond(taken[i], 500, null, 0, null, 0);
+                    Native.ExchangeRespond(taken[i].Exchange, 500, null, 0, null, 0);
                 }
             }
         }

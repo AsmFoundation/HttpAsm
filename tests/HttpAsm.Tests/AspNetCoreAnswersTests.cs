@@ -1322,6 +1322,7 @@ public sealed class AspNetCoreAnswersTests
     private static async Task<Host> StartAsync(string model, Action<WebApplication> map)
     {
         WebApplicationBuilder builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions());
+        AspNetCoreApp.NobodyLooks(builder);         // (each test's answers are whole, however slow the machine is)
         Use(builder, model, workers: 1);
         WebApplication app = builder.Build();
         map(app);
@@ -1375,7 +1376,10 @@ public sealed class AspNetCoreAnswersTests
                     options.Listen(IPAddress.Loopback, 0, listen => listen.Protocols = HttpProtocols.Http2);
                 });
             else
+            {
+                AspNetCoreApp.NobodyLooks(builder); // (as elsewhere here: whether an answer comes whole does not hang on the machine's speed)
                 Use(builder, model, workers: 2);
+            }
             served._app = builder.Build();
             served._app.Run(served.Answer);
             await served._app.StartAsync(Ct);

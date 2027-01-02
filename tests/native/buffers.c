@@ -2418,7 +2418,7 @@ static void cut_short(int uring)
     struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(httpasm_server_port(ringed)), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
     struct timeval patience = { .tv_sec = PATIENCE };
     int fds[CLIENTS];
-    httpasm_exchange *taken[CLIENTS][TOGETHER];
+    httpasm_ring_entry taken[CLIENTS][TOGETHER];
     for (int i = 0; i < CLIENTS; i++) {
         fds[i] = socket(AF_INET, SOCK_STREAM, 0);
         if (fds[i] < 0 || setsockopt(fds[i], SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof patience) != 0 || connect(fds[i], (struct sockaddr *)&to, sizeof to) != 0
@@ -2437,7 +2437,7 @@ static void cut_short(int uring)
         refused = 0;
         left_alone = 0;
         refusing = 1;                           /* the larger buffer that the worker needs for this answer */
-        if (httpasm_exchange_respond(taken[i][0], 200, NULL, 0, answers[0], 30000) != 0)
+        if (httpasm_exchange_respond(taken[i][0].exchange, 200, NULL, 0, answers[0], 30000) != 0)
             broken("the first answer was not taken");
         char octet;
         ssize_t came = recv(fds[i], &octet, 1, 0);
@@ -2447,7 +2447,7 @@ static void cut_short(int uring)
 
     pause_ms(LINGER / 4);
     for (int k = TOGETHER - 1; k > 0; k--)      /* one with a block of its own, and one that lies beside its request */
-        if (httpasm_exchange_respond(taken[0][k], 200, NULL, 0, answers[0], k == 1 ? 100 : 30000) != 0)
+        if (httpasm_exchange_respond(taken[0][k].exchange, 200, NULL, 0, answers[0], k == 1 ? 100 : 30000) != 0)
             broken("answer %d, which goes nowhere, was not taken", k + 1);
     while (send(fds[0], "x", 1, MSG_NOSIGNAL) == 1) {   /* (thrown away while the connection lingers, refused once it is gone) */
         if (now() - since > PATIENCE * 1000 / 2)
@@ -2463,7 +2463,7 @@ static void cut_short(int uring)
     if (p.revents & POLLERR)
         broken("a connection's end became a reset: what its client had sent was left unread");
     for (int k = TOGETHER - 1; k > 0; k--)
-        if (httpasm_exchange_respond(taken[1][k], 200, NULL, 0, answers[0], k == 1 ? 100 : 30000) != 0)
+        if (httpasm_exchange_respond(taken[1][k].exchange, 200, NULL, 0, answers[0], k == 1 ? 100 : 30000) != 0)
             broken("answer %d to a client that is gone was not taken", k + 1);
     for (int i = 0; i < CLIENTS; i++)
         close(fds[i]);

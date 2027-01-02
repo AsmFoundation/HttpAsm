@@ -142,6 +142,82 @@ public sealed class AspNetCoreHeadersTests
         Assert.True(many > 20, $"{many} answers had more names than the list takes");
     }
 
+    /// <summary>What an app may do with its answer's headers, by name, and whether that is a change. (There are three of them: x-a, x-b and the length, 7.)</summary>
+    private static readonly Dictionary<string, (bool IsChange, Action<IHeaderDictionary> Does)> s_uses = new()
+    {
+        ["each of them"] = (false, static headers => Assert.Equal(3, headers.Sum(static _ => 1))),
+        ["each of them, without their type"] = (false, static headers => Assert.Equal(3, ((System.Collections.IEnumerable)headers).Cast<object>().Count())),
+        ["their names"] = (false, static headers => Assert.Contains("x-a", headers.Keys)),
+        ["their values"] = (false, static headers => Assert.Contains("1", headers.Values)),
+        ["whether there is a pair"] = (false, static headers => Assert.Contains(new KeyValuePair<string, StringValues>("x-a", "1"), headers)),
+        ["a copy"] = (false, static headers => headers.CopyTo(new KeyValuePair<string, StringValues>[3], 0)),
+        ["a name's value"] = (false, static headers => Assert.Equal("1", headers["X-A"])),
+        ["a name's value, as any dictionary has it"] = (false, static headers => Assert.Equal("1", ((IDictionary<string, StringValues>)headers)["x-a"])),
+        ["a value that there may be"] = (false, static headers => Assert.True(headers.TryGetValue("x-b", out _) && !headers.TryGetValue("x-c", out _))),
+        ["whether there is a name"] = (false, static headers => Assert.True(headers.ContainsKey("x-b") && !headers.ContainsKey("x-c"))),
+        ["how many, and the length"] = (false, static headers => Assert.Equal((3, 7L), (headers.Count, headers.ContentLength))),
+        ["another value"] = (true, static headers => headers["x-a"] = "2"),
+        ["another value, as any dictionary has it"] = (true, static headers => ((IDictionary<string, StringValues>)headers)["x-a"] = "2"),
+        ["an empty value"] = (true, static headers => headers["x-a"] = default),
+        ["a new name"] = (true, static headers => headers["x-c"] = "3"),
+        ["a new name, added"] = (true, static headers => ((IDictionary<string, StringValues>)headers).Add("x-c", "3")),
+        ["a new pair"] = (true, static headers => headers.Add(new KeyValuePair<string, StringValues>("x-c", "3"))),
+        ["one more value"] = (true, static headers => headers.Append("x-a", "2")),
+        ["another length"] = (true, static headers => headers.ContentLength = 8),
+        ["no length"] = (true, static headers => headers.ContentLength = null),
+        ["a name less"] = (true, static headers => headers.Remove("x-a")),
+        ["a pair less"] = (true, static headers => headers.Remove(new KeyValuePair<string, StringValues>("x-a", "1"))),
+        ["none at all"] = (true, static headers => headers.Clear()),
+    };
+
+    /// <summary>
+    /// Once an answer has started, one thread may be writing it, from the lists of its headers, while its app goes on on another: nothing that the app does with them then, whether it reads them or tries a change, touches what the first one has in its hands, or changes what is written next. (Until 2027-01-02
+    /// whatever needed the framework's dictionary emptied the lists, and a client could get an answer without its fields.)
+    /// </summary>
+    /// <param name="takenOver">Whether that dictionary had the headers before the answer started.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NothingTouchesTheHeadersThatAreWritten(bool takenOver)
+    {
+        foreach ((string use, (bool isChange, Action<IHeaderDictionary> does)) in s_uses)
+        {
+            var headers = new ResponseHeaders { ["x-a"] = "1", ["x-b"] = "2", ContentLength = 7 };
+            if (takenOver)
+                Assert.Equal(3, headers.Keys.Count);
+            headers.IsReadOnly = true;
+            headers.All(out ReadOnlySpan<string> names, out ReadOnlySpan<StringValues> values);
+            string stood = Written(names, values);
+            for (int twice = 0; twice < 2; twice++)     // (the second time finds whatever the first had to make)
+            {
+                bool refused = false;
+                try
+                {
+                    does(headers);
+                }
+                catch (InvalidOperationException)
+                {
+                    refused = true;
+                }
+                headers.All(out ReadOnlySpan<string> namesThen, out ReadOnlySpan<StringValues> valuesThen);
+                Assert.Equal((use, stood, stood, isChange), (use, Written(names, values), Written(namesThen, valuesThen), refused));
+            }
+            headers.Reset();
+            Assert.Empty(headers);
+            headers["x-d"] = "4";
+            headers.All(out names, out values);
+            Assert.Equal("x-d=4", Written(names, values));
+        }
+
+        static string Written(ReadOnlySpan<string> names, ReadOnlySpan<StringValues> values)
+        {
+            var lines = new List<string>();
+            for (int i = 0; i < names.Length; i++)
+                lines.Add($"{names[i]}={values[i]}");
+            return string.Join("; ", lines);
+        }
+    }
+
     /// <summary>
     /// An empty value is a value: a field that a client sent empty is there, and one that the app sets empty is sent, before
     /// and after the framework's dictionary has taken over. That this is Kestrel's rule is what <see
@@ -448,9 +524,11 @@ public sealed class AspNetCoreHeadersTests
         var context = new RequestContext<object>(new Dispatcher<object>(new Nothing(), new HttpAsmServerOptions { ExecutionModel = HttpAsmExecutionModel.Inlined }, NullLogger.Instance));
         IFeatureCollection collection = new AppHttpContext<object>(context);
         FeatureCollection own = Own();
-        // Every interface of the features that the three classes implement is one that is found.
+        // Every interface of the features that the three classes implement is one that is found. (But the two for the fields behind an answer's content and for a stream's reset: this request is no HTTP/2's. AspNetCoreSettingsTests.ARequestHasKestrelsFeaturesOrTheyAreMissedByName finds it.)
         Assert.Equal(new[] { typeof(AppHttpContext<object>), typeof(AppHttpRequest<object>), typeof(AppHttpResponse<object>) }.SelectMany(type => type.GetInterfaces())
-            .Where(type => type.Name.EndsWith("Feature", StringComparison.Ordinal)).Select(type => type.ToString()).Order(), own.Select(pair => pair.Key.ToString()).Order());
+            .Where(type => type.Name.EndsWith("Feature", StringComparison.Ordinal) && type != typeof(IHttpResponseTrailersFeature) && type != typeof(IHttpResetFeature)).Select(type => type.ToString()).Order(), own.Select(pair => pair.Key.ToString()).Order());
+        Assert.Null(collection.Get<IHttpResponseTrailersFeature>());
+        Assert.Null(collection.Get<IHttpResetFeature>());
 
         // (Beside two that nobody has and one that the framework has, seventeen that are the app's own, whatever they are: so the list of them has to grow, twice.)
         Type[] types = [.. own.Select(pair => pair.Key), typeof(IHttpUpgradeFeature), typeof(IItemsFeature), typeof(IFeatureCollection),

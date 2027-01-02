@@ -55,8 +55,14 @@ public sealed class AspNetCoreContextTests
         var told = new ConcurrentDictionary<(int Seed, bool Ours), string>();
         var made = new ConcurrentDictionary<string, int>();
         (int seed, bool ours) = (0, true);              // (which request it is: there is one at a time)
-        // (The app has a limit of its own for forms, and every other form is over it.)
-        await using WebApplication app = await StartAsync("ring", services => services.Configure<FormOptions>(options => options.ValueCountLimit = 3), app => app.Run(async context =>
+        using var over = new SemaphoreSlim(0);          // (an app that has completed its answer goes on, and its client has it by then)
+        // (The app has a limit of its own for forms, and every other form is over it. Some of its answers are flushed and then end short of the length that they said: those come whole, with a 500, as long as
+        // nothing has left before, and a busy machine may take longer over such an app than its server waits.)
+        await using WebApplication app = await StartAsync("ring", services =>
+        {
+            services.Configure<FormOptions>(options => options.ValueCountLimit = 3);
+            AspNetCoreApp.NobodyLooks(services);
+        }, app => app.Run(async context =>
         {
             HttpContext under = ours ? context : new DefaultHttpContext(context.Features)
             {
@@ -78,6 +84,7 @@ public sealed class AspNetCoreContextTests
                 use.Tell();
             }
             told[(seed, ours)] = log.ToString();
+            over.Release();
             // (Whatever is left of that, replaced features among it, is nothing that the next request finds: that one is served by the same thread with the same context, and tells all it has at first.)
         }));
         for (seed = 1; seed <= Requests; seed++)
@@ -88,7 +95,9 @@ public sealed class AspNetCoreContextTests
                 ours = which;
                 using var connection = new RawConnection(PortOf(app));
                 connection.Send(request);
-                connection.ReadResponse();
+                bool isAnswered = IsAnswered(connection);
+                Assert.True(await over.WaitAsync(10_000, Ct), $"request {seed}: the app did not end");
+                Assert.True(isAnswered || told[(seed, which)].Contains(" Abort: null\n", StringComparison.Ordinal), $"request {seed} has no answer, and its app never aborted it");
             }
             Assert.Equal(told[(seed, false)], told[(seed, true)]);
         }
@@ -97,6 +106,22 @@ public sealed class AspNetCoreContextTests
         Assert.Empty(never);
         string[] refused = [.. made.Keys.Where(name => name.EndsWith(" refused", StringComparison.Ordinal)).Order(StringComparer.Ordinal)];
         Assert.True(refused.Length >= 20, $"only {refused.Length} were ever refused: {string.Join(", ", refused)}");
+    }
+
+    /// <summary>Reads the answer.</summary>
+    /// <param name="connection">The client's connection.</param>
+    /// <returns>Whether there was one. False: the connection was reset before it was whole.</returns>
+    private static bool IsAnswered(RawConnection connection)
+    {
+        try
+        {
+            connection.ReadResponse();
+            return true;
+        }
+        catch (System.Net.Sockets.SocketException e) when (e.SocketErrorCode == System.Net.Sockets.SocketError.ConnectionReset)
+        {
+            return false;
+        }
     }
 
     /// <summary>One request, as the calls use it.</summary>
@@ -278,7 +303,15 @@ public sealed class AspNetCoreContextTests
         ("Items", use => use.Context.Items = new Dictionary<object, object?> { ["own"] = 3 }),
         ("RequestServices", use => use.Context.RequestServices = use.Pick(new ServiceCollection().BuildServiceProvider(), null)!),
         ("RequestAborted", use => use.Context.RequestAborted = use.Pick(new CancellationToken(true), default)),
-        ("Abort", use => { use.Context.Abort(); return null; }),
+        ("Abort", use =>
+        {
+            CancellationToken token = use.Context.RequestAborted;
+            use.Context.Abort();
+            // (It fires on a thread of the pool, in a moment: whoever reads it right behind this may find either.)
+            if (token.CanBeCanceled)
+                token.WaitHandle.WaitOne(5_000);
+            return null;
+        }),
         ("TraceIdentifier", use => use.Context.TraceIdentifier = use.Pick("changed", "")),
         ("Session", use => use.Context.Session = use.Pick<ISession>(new Visit("one"), new Visit("two"))),
         ("Connection", use =>

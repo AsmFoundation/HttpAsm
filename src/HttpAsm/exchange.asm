@@ -498,7 +498,7 @@ ha_respond_loan:
     sub     rsi, rcx
     jbe     .no_room                        ; the body alone is longer
     mov     r13, [rbx + exchange.room]      ; the completion (the fields are in the record)
-    mov     dword [r13 + completion.lent], 1
+    mov     qword [r13 + completion.lent], 1    ; (.part, its upper half, 0: a whole answer, here and wherever one is made)
     lea     rdi, [r13 + completion_size]
     mov     rdx, rsp
     call    httpasm_h1_write_response
@@ -520,7 +520,7 @@ ha_respond_loan:
     test    rax, rax
     jz      .no_memory
 .allocated:
-    mov     [rax + completion.lent], ecx
+    mov     [rax + completion.lent], rcx
     mov     r13, rax                        ; the completion (the fields are in the record)
     lea     rdi, [r13 + completion_size]
     mov     rsi, r12
@@ -570,6 +570,7 @@ ha_respond_loan:
     ; Post it: push onto the worker's lock-free stack, then ring the worker if it sleeps (the
     ; locked push orders the flag's load after it: ha_notify_worker says why that loses no wake).
     mov     rdi, [rax + conn.worker]
+    NO_MORE_EVENTS rbx
 .push:
     mov     rax, [rdi + worker.queue]
     mov     [r13 + completion.next], rax
@@ -662,7 +663,7 @@ ha_respond_loan:
     test    rax, rax
     jz      .no_memory
 .h2_allocated:
-    mov     [rax + completion.lent], ecx
+    mov     [rax + completion.lent], rcx
     mov     [rsp + httpasm_response_size], rax      ; the completion (the date slot is unused here)
     mov     rdx, rax
     mov     rax, [rbx + exchange.conn]
@@ -725,6 +726,7 @@ ha_respond_loan:
     jne     .apply                          ; (or apply it: inside an upstream done())
     mov     rax, [rbx + exchange.conn]
     mov     rdi, [rax + conn.worker]
+    NO_MORE_EVENTS rbx
 .h2_push:
     mov     rax, [rdi + worker.queue]
     mov     [r13 + completion.next], rax
@@ -1030,10 +1032,11 @@ httpasm_exchange_refuse:
     mov     [rax + completion.close], ecx
     mov     [rax + completion.status], ecx
     mov     [rax + completion.field_count], ecx
-    mov     [rax + completion.lent], ecx
+    mov     [rax + completion.lent], rcx
     mov     [rax + completion.loan], rcx
     mov     rdx, rax
     mov     rdi, [rsp + XR_WORKER]
+    NO_MORE_EVENTS rbx
 .push:
     ; Posted as every answer is: onto the worker's lock-free stack, ringing it only if it sleeps.
     mov     rax, [rdi + worker.queue]
