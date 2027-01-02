@@ -9,7 +9,7 @@ namespace HttpAsm.Tests;
 public sealed partial class TimeLimitsTests
 {
     /// <summary>
-    /// Waits until the server has ended a connection, and reads nothing of it: who reads an answer takes it. What is sent there meanwhile is not read either, for the socket is full, and once it is refused there is no connection any more.
+    /// Waits until the server has ended a connection, and reads nothing of it: who reads an answer takes it. What is sent there meanwhile asks for nothing (<see cref="LoanWire.Nudge"/>), and once it is refused there is no connection any more.
     /// </summary>
     /// <param name="client">The connection. What it sent last may have a content behind it, of more octets than come here.</param>
     /// <param name="ms">How long to wait.</param>
@@ -21,7 +21,7 @@ public sealed partial class TimeLimitsTests
         {
             while (Environment.TickCount64 - began < ms)
             {
-                client.Send("x");
+                client.Nudge();
                 Pause.AtLeast(10);
             }
 

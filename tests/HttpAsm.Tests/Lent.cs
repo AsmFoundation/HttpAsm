@@ -686,6 +686,9 @@ internal sealed class LoanWire : IDisposable
     /// <summary>What lies between TLS and the socket; null in the clear.</summary>
     private readonly RecordStream? records;
 
+    /// <summary>Whether it speaks HTTP/2.</summary>
+    private readonly bool speaksFrames;
+
     /// <summary>Octets that came and were not taken yet: from <see cref="start"/> to <see cref="end"/>.</summary>
     private byte[] buffer = new byte[1 << 16];
 
@@ -728,6 +731,7 @@ internal sealed class LoanWire : IDisposable
             stream = ssl;
         }
 
+        speaksFrames = http2;
         if (http2)
         {
             byte[] first = new byte[6];
@@ -794,6 +798,22 @@ internal sealed class LoanWire : IDisposable
     /// <param name="id">The stream.</param>
     /// <param name="path">The path.</param>
     public void Ask(int id, string path) => stream.Write(Request(id, path));
+
+    /// <summary>Sends something that asks for nothing, for who wants to know whether the connection is there still: a letter over HTTP/1.1, and over HTTP/2 an empty frame of a type that nobody knows, which has to be passed over (RFC 9113 5.5).</summary>
+    /// <remarks>It is read, perhaps: an HTTP/2 connection is while content that was lent is on its way over it. (Until 2027-01-02 it was letters there too. Nine of them are a frame that is too long, so the server gave the connection up in the middle of the answer: less was left
+    /// to take, and the time for that was shorter.)</remarks>
+    /// <exception cref="IOException">There is no connection any more.</exception>
+    public void Nudge()
+    {
+        if (speaksFrames)
+        {
+            SendFrame(0xFE, 0, 0, []);
+        }
+        else
+        {
+            Send("x");
+        }
+    }
 
     /// <summary>Sends text as Latin-1.</summary>
     /// <param name="text">The text.</param>
