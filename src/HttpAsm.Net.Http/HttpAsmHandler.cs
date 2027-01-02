@@ -214,7 +214,7 @@ public sealed class HttpAsmHandler : HttpMessageHandler
                 return _stages;
             if (!Native.IsSupported)
                 throw new PlatformNotSupportedException(
-                    $"HttpAsmHandler runs on Linux x64 only (libhttpasm.so); this is {RuntimeInformation.OSDescription} on {RuntimeInformation.ProcessArchitecture}: use SocketsHttpHandler here.");
+                    "HttpAsmHandler runs on Linux x64 only (libhttpasm.so); " + Native.Elsewhere("use SocketsHttpHandler here", "use new HttpClient() here, whose requests the browser sends"));
             Native.CheckLayouts();
             // (C5) The proxy and its credentials are read once, as .NET's handler reads them, and before the engine is made: a program's own proxy may
             // throw here, and an engine that nobody was given would never be disposed. The system's proxy is the one it has now.

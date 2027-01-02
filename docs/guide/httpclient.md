@@ -7,7 +7,7 @@ answers a server or a proxy that asks who is there. Compressed answers come deco
 
 > [!NOTE]
 > **Linux x64 only:** elsewhere the first request throws `PlatformNotSupportedException`, though building the handler works
-> everywhere; `HttpAsmHandler.IsSupported` says it beforehand. What `SocketsHttpHandler` has and this handler has not yet - client certificates, `ConnectCallback`, WebSockets, metrics and
+> everywhere; `HttpAsmHandler.IsSupported` says it beforehand, and the exception names what to use there: .NET's handler, or in a browser app `new HttpClient()`. What `SocketsHttpHandler` has and this handler has not yet - client certificates, `ConnectCallback`, WebSockets, metrics and
 > traces among it - is [listed](httpclient-moving.md#what-is-not-there-yet).
 
 ## Using it

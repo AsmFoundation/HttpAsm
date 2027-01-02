@@ -10,6 +10,11 @@ is recorded in docs/DESIGN.md, its decision log first.
 
 ## [Unreleased]
 
+### Fixed: a browser application is told what works there (2027-01-02)
+
+The library runs on Linux x64 alone, and elsewhere `HttpAsmHandler` and `HttpAsmCookies` say so by a `PlatformNotSupportedException` that names what to use instead. In a browser (Blazor WebAssembly) they named `SocketsHttpHandler`, which throws the same exception there. Now they name `new HttpClient()`,
+whose requests the browser sends.
+
 ## [0.1.0-prerelease2] - 2027-01-02
 
 The ASP.NET Core server speaks HTTPS and HTTP/3, listens where Kestrel would and goes by its limits, and what it cannot do yet it refuses as it starts. Four faults that are about security are mended, all of them in 0.1.0-prerelease1: update if you have it. [The release's notes](docs/releases/RELEASE_0.1.0-prerelease2.md) have all of this in short,

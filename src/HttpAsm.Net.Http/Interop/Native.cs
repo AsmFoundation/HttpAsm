@@ -1106,6 +1106,15 @@ internal static unsafe partial class Native
     /// <summary>Whether this process may call the library at all: Linux on x64, the only build there is.</summary>
     internal static bool IsSupported => OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture == Architecture.X64;
 
+    /// <summary>The end of a message for a process that the library does not run in: where that process is, and what to use there instead. A browser is told something
+    /// else than every other system, for .NET has no <see cref="SocketsHttpHandler"/> in one: it throws the same exception there, and until 2027-01-02 our messages sent people to it.</summary>
+    /// <param name="instead">What to use on a system that has sockets, as the end of a sentence: "use SocketsHttpHandler here".</param>
+    /// <param name="inBrowser">What to use in a browser, in the same way. It has to be something that works over the browser's own fetch, as .NET's default handler does.</param>
+    /// <returns>The message's end, with its full stop.</returns>
+    internal static string Elsewhere(string instead, string inBrowser) => OperatingSystem.IsBrowser()
+        ? $"this is a browser: {inBrowser}."
+        : $"this is {RuntimeInformation.OSDescription} on {RuntimeInformation.ProcessArchitecture}: {instead}.";
+
     /// <summary>Refuses a library whose ABI version or structures differ from these mirrors. Called once, before a
     /// handler's first native call; a mismatch would otherwise be read as garbage.</summary>
     /// <exception cref="InvalidOperationException">The library's ABI version, or one mirrored structure's size, is

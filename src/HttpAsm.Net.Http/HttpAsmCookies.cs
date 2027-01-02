@@ -526,7 +526,8 @@ public sealed class HttpAsmCookies : IEnumerable<HttpAsmCookie>
 
         if (!Native.IsSupported)
         {
-            throw new PlatformNotSupportedException($"HttpAsm's cookies are kept on Linux x64 only (libhttpasm.so); this is {RuntimeInformation.OSDescription} on {RuntimeInformation.ProcessArchitecture}: use SocketsHttpHandler and its CookieContainer here.");
+            throw new PlatformNotSupportedException(
+                "HttpAsm's cookies are kept on Linux x64 only (libhttpasm.so); " + Native.Elsewhere("use SocketsHttpHandler and its CookieContainer here", "use new HttpClient() here, for which the browser keeps the cookies"));
         }
 
         Native.CheckLayouts();                                          // (a store may be used without any handler)
