@@ -29,22 +29,25 @@
   </PropertyGroup>
 
   <!--
-    A package's library has no static symbol table. The names of NASM's labels, half a million, are seven eighths of a Release build's
+    A package's library has the names of its functions, and no others (debug.cs, "names"). The names of NASM's labels, half a million, are seven eighths of a Release build's
     file (24 of 28 MB), and every source's path is among them, so no two checkouts would give the same file. Without them one commit gives
     one file, wherever it is built. A Release build keeps them for profilers and debuggers, and serves as the symbols of a packed library
     too: its code and data are the same octets at the same addresses (tests/packages/run.sh compares them).
 
     dotnet pack sets _IsPacking, which the .NET SDK's own targets read; HttpAsmStrip=true asks for the same by hand. The stripped library
-    has a folder of its own because a link does not run again for an argument that changed: one built before, symbols and all, would
+    has a folder of its own because a link does not run again for what is done behind it: one built before, every name and all, would
     be packed.
   -->
   <PropertyGroup>
     <HttpAsmStrip Condition="'$(HttpAsmStrip)' == '' and '$(_IsPacking)' == 'true'">true</HttpAsmStrip>
     <BaseOutputPath Condition="'$(HttpAsmStrip)' == 'true'">bin/stripped/</BaseOutputPath>
+    <!-- What runs debug.cs, here and below: the dotnet that runs this build, or the path's where a build does not say which (an IDE's). -->
+    <_HttpAsmDotnet>$(DOTNET_HOST_PATH)</_HttpAsmDotnet>
+    <_HttpAsmDotnet Condition="'$(_HttpAsmDotnet)' == ''">dotnet</_HttpAsmDotnet>
   </PropertyGroup>
-  <ItemGroup Condition="'$(HttpAsmStrip)' == 'true'">
-    <LinkerArg Include="-s" />
-  </ItemGroup>
+  <Target Name="HttpAsmKeepNames" AfterTargets="AsmLink" Condition="'$(HttpAsmStrip)' == 'true'">
+    <Exec Command="&quot;$(_HttpAsmDotnet)&quot; run --file debug.cs -- names &quot;$(TargetPath.Replace('\', '/'))&quot;" />
+  </Target>
 
   <ItemGroup>
     <!-- Its objects are linked in, so nothing that packs this project should depend on it. -->
@@ -54,6 +57,40 @@
   <ItemGroup>
     <LinkerArg Include="-z defs" />
   </ItemGroup>
+
+  <!--
+    How to walk the stack out of every instruction of the library (.eh_frame, which a C compiler writes by itself and NASM does not): gdb's backtrace, perf's call graphs and a crash's report go through our functions
+    with it, and end there without. debug.cs reads it from the machine code, so the library is linked twice: first the objects alone, as something to read, and then with the object file that came of it. That adds the
+    section and its index, 150 KB that nobody reads before something asks, and not one instruction. (tests/native/unwind steps through the library and holds the table to what happens.) The arguments of the second link,
+    which debug.cs writes too, have the build id in them: made of the code and the data alone, it is the same for every build of one source, with line numbers (Debug) and without, so that each is the other's symbols.
+
+    The first link borrows the SDK's own argument lists (the names with an underscore). Should a version of the SDK call them something else, this target fails; nothing would go out without the table unnoticed
+    (tests/packages/check.py looks for it). Coverage and Fuzz have none: their code is instrumented, with a toolchain named by the build, and no debugger is ever asked about it.
+  -->
+  <PropertyGroup>
+    <HttpAsmStacks Condition="'$(HttpAsmStacks)' == '' and '$(AsmToolchain)' != 'System'">true</HttpAsmStacks>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(HttpAsmStacks)' == 'true'">
+    <LinkerArg Include="&quot;@$(IntermediateOutputPath.Replace('\', '/'))stacks.rsp&quot;" />
+  </ItemGroup>
+  <Target Name="HttpAsmWriteStacks" BeforeTargets="AsmLink" Condition="'$(HttpAsmStacks)' == 'true'"
+          Inputs="@(_AsmObject);@(_AsmLinkInput);debug.cs;$(MSBuildProjectFullPath)" Outputs="$(IntermediateOutputPath)stacks.o;$(IntermediateOutputPath)stacks.rsp">
+    <PropertyGroup>
+      <_HttpAsmFirstLink>$(IntermediateOutputPath.Replace('\', '/'))stacks.so</_HttpAsmFirstLink>
+    </PropertyGroup>
+    <Exec Command="$(_AsmLinker) -shared -soname $(TargetFileName) -Bsymbolic -o &quot;$(_HttpAsmFirstLink)&quot; $(_AsmObjectArguments) $(_AsmLinkInputArguments) $(_AsmLibcArguments) $(_AsmExportsFileArgument)" />
+    <Exec Command="&quot;$(_HttpAsmDotnet)&quot; run --file debug.cs -- stacks &quot;$(_HttpAsmFirstLink)&quot; &quot;$(IntermediateOutputPath.Replace('\', '/'))stacks.o&quot; &quot;$(IntermediateOutputPath.Replace('\', '/'))stacks.rsp&quot;" />
+    <Delete Files="$(_HttpAsmFirstLink)" />
+    <!-- So that the library is linked again when only the program that makes the table has changed. (Its path is on the command line already, as a LinkerArg.) -->
+    <ItemGroup>
+      <_AsmLinkInput Include="$(IntermediateOutputPath)stacks.o" />
+    </ItemGroup>
+  </Target>
+
+  <!-- What httpasm_version() says (abi.asm): the version that the packages have, and so does a library from a checkout that is ahead of them. -->
+  <PropertyGroup>
+    <DefineConstants>$(DefineConstants);HTTPASM_VERSION=$(Version)</DefineConstants>
+  </PropertyGroup>
 
   <ItemGroup>
     <!-- What a NASM program that references this library may %include: httpasm.inc (here), and

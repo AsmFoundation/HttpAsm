@@ -67,6 +67,8 @@
 #             call (seccomp's user notification) while the connection closes and its descriptor's number becomes another client's
 #   takers    tests/native/takers.c: whoever takes from a ring as its server stops, made to stand before each of its instructions in turn
 #             while requests are published and the server stops: it gets them all, and then hears of the stop
+#   unwind.so  tests/native/unwind.c: no program, but what steps through the library in the others (LD_PRELOAD) and looks whether a debugger could walk the stack
+#             out of each of its instructions; tests/native/unwind.sh runs some of them with it. For a library that has a table for that: Coverage's has none
 #   serve     tests/interop/serve.c (M2 step 6): httpasm-serve, the server as a program for
 #             tlsfuzzer, interop with curl and browsers, and the benchmarks (built here so the
 #             C ABI it uses is compiled with every build of these programs)
@@ -101,6 +103,14 @@ for source in tests/native/tiers.c tests/native/fallback.c tests/native/signals.
     -L "$lib" -l:libhttpasm.so -Wl,-rpath,"$lib" "${now[@]}" -lpthread -ldl \
     -o "$out/$program"
 done
+# unwind_names.h has a NAME(...) for each name that the library exports: the program's calls come to unwind.so first, by these. (The sections are read whole: "readelf | grep -q" ends readelf by a signal now and then, which
+# pipefail takes for a library without a table.)
+rm -f "$out/unwind.so"
+sections="$(readelf -SW "$lib/libhttpasm.so")"
+case "$sections" in *.eh_frame_hdr*)
+  nm -D --defined-only "$lib/libhttpasm.so" | awk '$2 == "T" { sub(/@.*/, "", $3); print "NAME(" $3 ")" }' | sort -u > "$out/unwind_names.h"
+  cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -fPIC -shared -I "$out" "$here/tests/native/unwind.c" -ldl -lpthread -o "$out/unwind.so"
+esac
 nokeylog="$here/src/HttpAsm/bin/NoKeyLog/libc/linux-x64"
 if [ -f "$nokeylog/libhttpasm.so" ]; then
   cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror \

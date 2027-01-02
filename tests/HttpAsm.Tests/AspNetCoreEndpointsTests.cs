@@ -974,7 +974,8 @@ public sealed class AspNetCoreEndpointsTests
             else
             {
                 Assert.Equal(protocols == HttpProtocols.Http1AndHttp2 ? [] : ["Warning: HTTP/3 is not enabled for [::]:0. HTTP/3 requires TLS. Connections to this endpoint will use HTTP/1.1 and HTTP/2."], warnings);
-                Assert.Equal([$"Information: Served by HttpAsm: SinglethreadDecoupled, {Environment.ProcessorCount} workers for each endpoint"], journal.Of("HttpAsm.AspNetCore.Kestrel"));
+                // (The version is the one that the packages have, and the level what this process runs at, which HTTPASM_CPU may have lowered.)
+                Assert.Equal([$"Information: Served by HttpAsm {VersionTests.OfThePackages} (x86-64-{VersionTests.Level()}): SinglethreadDecoupled, {Environment.ProcessorCount} workers for each endpoint"], journal.Of("HttpAsm.AspNetCore.Kestrel"));
                 using var client = H2Connection.From(IPAddress.Loopback, port);
                 client.SendRequest(1);
                 Assert.Contains("HTTP/2", Encoding.UTF8.GetString(client.ReadResponse(1).Body));

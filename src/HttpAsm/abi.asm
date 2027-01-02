@@ -21,6 +21,30 @@ httpasm_abi_version:
 .end:
 
 ; -----------------------------------------------------------------------------
+; const char *httpasm_version(void)
+;   The library's version as its package has it, "0.1.0-prerelease2", closed by a zero: for a log, a report of a fault, a --version. Before the word itself stands
+;   "HttpAsm ", so that "strings libhttpasm.so | grep '^HttpAsm [0-9]'" tells which one a file is without loading it.
+;   Out: rax. Clobbers nothing else.
+; -----------------------------------------------------------------------------
+%ifndef HTTPASM_VERSION
+  %error "HTTPASM_VERSION is not defined: HttpAsm.asmproj hands it over"
+%endif
+%defstr HA_VERSION HTTPASM_VERSION
+
+global httpasm_version:function (httpasm_version.end - httpasm_version)
+align 16
+httpasm_version:
+    lea     rax, [rel s_version]
+    ret
+.end:
+
+section .rodata
+    db      "HttpAsm "
+s_version:
+    db      HA_VERSION, 0
+section .text
+
+; -----------------------------------------------------------------------------
 ; uint32_t httpasm_struct_size(uint32_t which)
 ;   The size the library uses for one of its structures, so a binding (the .NET tests' copies,
 ;   a C program's header) can check its layout matches: 1 httpasm_field, 2 httpasm_request,

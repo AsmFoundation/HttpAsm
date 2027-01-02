@@ -48,6 +48,8 @@ route before they are written (see [Generated tables](../proof/generated.md)).
   instruction that enters the kernel. The library is a `libc` project: it creates threads and coexists with
   the processes that load it.
 - **Linux x64 only**, until the protocols are complete: the runtime identifier is `linux-x64`.
+- **The library is linked twice.** `src/HttpAsm/debug.cs` follows every way through the first one's machine code and writes what it did to the stack as a table (`.eh_frame`), with which the second link ends: so debuggers and profilers go
+  through the library ([Debugging and profiling](../guide/debugging.md)). Code that it cannot follow stops the build, by name and place: a stack pointer that two ways to one instruction leave at two heights, say, or a register that is not given back.
 - **Every NASM warning and every C# warning is an error.** NASM reports `file(line): error`, which MSBuild
   counts and IDEs link to.
 - **One more configuration, `H1Only`,** builds the same sources without HTTP/2's detection and dispatch,

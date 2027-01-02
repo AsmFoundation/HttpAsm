@@ -15,6 +15,9 @@
  * work in memory the caller provides, and what a parser fills points into the caller's own buffer: it is
  * valid while that buffer is. A server, a client, an upstream, a proxy and a store that is loaded or made
  * here take what they own from malloc, and each has a function that gives it back.
+ *
+ * Callbacks: each of them leaves by returning. An exception of C++'s, or a longjmp, goes through the library's functions
+ * to whoever in the program called them, and they notice nothing: a lock stays taken, and a connection half served.
  */
 #ifndef HTTPASM_H
 #define HTTPASM_H
@@ -483,6 +486,12 @@ typedef struct httpasm_hpack_output {
  * and any of them may break the ABI, so there the check tells a prerelease from a release and not one
  * prerelease from another: take the header and the library from one package. */
 uint32_t httpasm_abi_version(void);
+
+/* (2027-01-02) The version of the loaded library, as its package has it: "0.1.0-prerelease2". For a log and for a report of a fault, and never for a decision: what a
+ * version can do its functions say. The text is the library's, and stays for as long as that is loaded. What version a file is, without loading it:
+ *     strings libhttpasm.so | grep '^HttpAsm [0-9]'
+ * A library that somebody built from the sources says the version that these have, which the next package's may be. */
+const char *httpasm_version(void);
 
 /* The size of one of the ABI's structures, for bindings to check their copies: 1 httpasm_field,
  * 2 httpasm_request, 3 httpasm_h1_limits, 4 httpasm_response, 5 httpasm_response_head,

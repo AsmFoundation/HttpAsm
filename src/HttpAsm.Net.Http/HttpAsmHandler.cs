@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
@@ -48,6 +49,7 @@ namespace HttpAsm.Net.Http;
 /// (C4h) a handler with its workers' threads and its connections, a response with its connection or its stream -, and holds all of that until then.
 /// </para>
 /// </remarks>
+[DebuggerDisplay("{DebuggerToString(),nq}")]
 public sealed class HttpAsmHandler : HttpMessageHandler
 {
     /// <summary>The options, copied at construction.</summary>
@@ -101,6 +103,17 @@ public sealed class HttpAsmHandler : HttpMessageHandler
 
     /// <summary>(C5) The engine, for the tests: whether it has ended, and what it keeps. Null until the first request.</summary>
     internal IClientEngine? Engine => _engine;
+
+    /// <summary>What a debugger shows of the handler: which engine carries its requests, and for how many places it keeps connections (an origin, as it is reached: another version or another proxy is another place). It asks nobody and waits for
+    /// nobody, for a debugger calls it while every other thread of the process stands still, one that holds the gate among them.</summary>
+    /// <returns>One line.</returns>
+    private string DebuggerToString() => this switch
+    {
+        { _disposed: true } => "disposed",
+        { _engine: null } => $"{_options.Engine}, no request yet",
+        { _engine.Pools.CountForADebugger: 1 } => $"{_options.Engine}, 1 place",
+        _ => $"{_options.Engine}, {_engine.Pools.CountForADebugger} places",
+    };
 
     /// <summary>(C5) The handler's resolver, for the tests: that it has its time from the options.</summary>
     internal HostResolver Names => _names;

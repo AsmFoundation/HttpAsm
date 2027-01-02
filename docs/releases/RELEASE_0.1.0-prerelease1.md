@@ -1,5 +1,7 @@
 # HttpAsm 0.1.0-prerelease1 - HTTP/1.1, HTTP/2 and HTTP/3 in Assembly
 
+**There is a newer version: take [0.1.0-prerelease2](https://github.com/AsmFoundation/HttpAsm/releases/tag/v0.1.0-prerelease2).** This one serves an ASP.NET Core application that asks for HTTPS in the clear, without a word, and three more of its faults are about security. All four are mended there.
+
 Five weeks and a thousand commits after its first line, HttpAsm has its first release: HTTP/1.1, HTTP/2 and HTTP/3 in x86-64 assembly, with QUIC, TLS and cryptography of its own.
 It is a part of the AsmFoundation: free, open source infrastructure software written in assembly, for any platform, container or programming language. I want it measured, not argued, so every figure below names its run, and the runs that we lose are on the same page.
 Change one line in your `HttpClient` and it runs on HttpAsm. This is a prerelease. The client is the part to try hard, the ASP.NET Core server is in its first phase. Break them, and tell me how.

@@ -10,6 +10,24 @@ is recorded in docs/DESIGN.md, its decision log first.
 
 ## [Unreleased]
 
+### Added: debuggers and profilers go through the library (2027-01-02)
+
+gdb walks the stack out of any instruction of `libhttpasm.so` to whoever called, in a core file as well, and so do perf's call graphs; until now a stack ended in the library. And the package's library names its functions, 2,712 of them, where it had no name but those that it exports.
+[Debugging and profiling](docs/guide/debugging.md) has the commands.
+
+- The library has the table for that which a C compiler writes (`.eh_frame`), read from the finished machine code. The file is 259 KB larger with both, 3.62 MB, and nobody reads them until a tool asks; no instruction has changed.
+- Every build of one source has the same build id, whatever it says of itself beside the code. So a Debug build of a version's tag has the line numbers of that version's package, and a debugger finds it by the id.
+
+**What a program in C++ has to look at:** exceptions go by the same table. One that leaves a callback passes through the library to a `catch` around the program's own call, with the library's locks taken, where it ended the program before. No callback may throw, or leave by `longjmp`.
+
+### Added: the library says its version (2027-01-02)
+
+`httpasm_version()` is the version as the package has it, "0.1.0-prerelease2", and `strings libhttpasm.so | grep '^HttpAsm [0-9]'` tells it of a file. The ASP.NET Core server writes it in the line with which it starts, with the level of x86-64 that the library runs at: `Served by HttpAsm 0.1.0-prerelease2 (x86-64-v3): SinglethreadDecoupled, 16 workers for each endpoint`.
+
+### Added: a debugger of .NET shows what an `HttpAsmHandler` is (2027-01-02)
+
+Among a method's variables it says which engine carries its requests and for how many places it keeps connections, instead of its type's name.
+
 ### Added: each worker's thread has a name of its own (2027-01-02)
 
 `top -H`, `ps -L`, perf's reports by thread and a debugger's list of threads show which of a process' threads are the library's, and what each of them does: `HttpAsm srv 0` is a server's first worker, `HttpAsm cli 0` the first of a client's engine, `HttpAsmHandler`'s as

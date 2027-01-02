@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Reflection;
+using System.Text.RegularExpressions;
 using HttpAsm.Net.Http;
 
 namespace HttpAsm.Tests;
@@ -41,6 +43,31 @@ public sealed class HttpClientOptionsTests
         }
         closes.Release();
     });
+
+    /// <summary>A debugger shows of a handler what it does, and not its type's name: which engine carries its requests, and for how many places it keeps connections. What is asked is what a debugger asks: the expression of the
+    /// attribute, whose method has to be there.</summary>
+    /// <param name="engine">The engine.</param>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task TellsADebuggerWhatItDoes(HttpAsmClientEngine engine)
+    {
+        Platform.RequireLinuxX64();
+        var method = Regex.Match(typeof(HttpAsmHandler).GetCustomAttribute<DebuggerDisplayAttribute>()!.Value, @"^\{(\w+)\(\),nq\}$").Groups[1].Value;
+        using var closes = new SemaphoreSlim(0);
+        using RawUpstream one = KeepAlive(closes, []), other = KeepAlive(closes, []);
+        var handler = new HttpAsmHandler(new HttpAsmClientOptions { Engine = engine, Workers = 1 });
+        string Shown() => (string)typeof(HttpAsmHandler).GetMethod(method, BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(handler, null)!;
+        using (var client = new HttpClient(handler))
+        {
+            Assert.Equal($"{engine}, no request yet", Shown());
+            await client.GetStringAsync($"http://127.0.0.1:{one.Port}/", TestContext.Current.CancellationToken);
+            Assert.Equal($"{engine}, 1 place", Shown());
+            await client.GetStringAsync($"http://127.0.0.1:{other.Port}/", TestContext.Current.CancellationToken);
+            Assert.Equal($"{engine}, 2 places", Shown());
+        }
+        Assert.Equal("disposed", Shown());
+    }
 
     /// <summary>A connection idle past the idle timeout is closed by the client (the upstream reads its end), and the
     /// next request dials a new one.</summary>

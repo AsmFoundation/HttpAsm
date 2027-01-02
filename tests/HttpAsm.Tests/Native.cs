@@ -43,6 +43,11 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_abi_version")]
     internal static partial uint AbiVersion();
 
+    /// <summary>const char *httpasm_version(void).</summary>
+    /// <returns>The loaded library's version, as ASCII closed by a zero; the library's own memory.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_version")]
+    internal static partial byte* Version();
+
     /// <summary>void httpasm_sha256_init(httpasm_sha256_ctx *h).</summary>
     /// <param name="h">The running hash to start (or start over).</param>
     [LibraryImport(Library, EntryPoint = "httpasm_sha256_init")]

@@ -2,7 +2,7 @@
 
 The library
 
-**In this section:** [`httpasm_abi_version`](#httpasm_abi_version) · [`httpasm_struct_size`](#httpasm_struct_size)
+**In this section:** [`httpasm_abi_version`](#httpasm_abi_version) · [`httpasm_version`](#httpasm_version) · [`httpasm_struct_size`](#httpasm_struct_size)
 
 > [!NOTE]
 > The declarations and their comments below are `httpasm.h`'s own. A label such as `(M4 step 6a)` names the
@@ -18,6 +18,18 @@ The library
  * and any of them may break the ABI, so there the check tells a prerelease from a release and not one
  * prerelease from another: take the header and the library from one package. */
 uint32_t httpasm_abi_version(void);
+```
+
+<a id="httpasm_version"></a>
+
+### `httpasm_version`
+
+```c
+/* (2027-01-02) The version of the loaded library, as its package has it: "0.1.0-prerelease2". For a log and for a report of a fault, and never for a decision: what a
+ * version can do its functions say. The text is the library's, and stays for as long as that is loaded. What version a file is, without loading it:
+ *     strings libhttpasm.so | grep '^HttpAsm [0-9]'
+ * A library that somebody built from the sources says the version that these have, which the next package's may be. */
+const char *httpasm_version(void);
 ```
 
 <a id="httpasm_struct_size"></a>

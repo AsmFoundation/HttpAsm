@@ -469,6 +469,23 @@ internal static unsafe partial class Native
     [SuppressGCTransition]
     internal static partial uint AbiVersionOfLibrary();
 
+    /// <summary>The loaded library's version, as its package has it.</summary>
+    /// <returns>ASCII closed by a zero, in the library's own memory.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_version")]
+    [SuppressGCTransition]
+    private static partial byte* VersionOfLibrary();
+
+    /// <summary>What the library uses of the processor.</summary>
+    /// <returns>HTTPASM_CPU_*: the levels of x86-64 from v2 to v4 in its lowest three bits, each with those below it, and single extensions above.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_cpu_features")]
+    [SuppressGCTransition]
+    private static partial ulong CpuFeatures();
+
+    /// <summary>What runs, for the log: the loaded library's version, and the level of x86-64 that it runs at ("v3"), which the processor, the system and HTTPASM_CPU decide. Most questions about a server's speed begin with these two.</summary>
+    /// <returns>Both.</returns>
+    internal static (string Version, string Level) Describe() =>
+        (Marshal.PtrToStringUTF8((nint)VersionOfLibrary()) ?? "", (CpuFeatures() & 7) switch { 7 => "v4", 3 => "v3", 1 => "v2", _ => "v1" });
+
     /// <summary>The size of one of the ABI's structures, to check these mirrors against.</summary>
     /// <param name="which">The structure's id.</param>
     /// <returns>Its size in octets, or 0 for an unknown id.</returns>

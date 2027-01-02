@@ -31,5 +31,7 @@
   href: footguns.md
 - name: Troubleshooting
   href: troubleshooting.md
+- name: Debugging and profiling
+  href: debugging.md
 - name: Glossary
   href: glossary.md

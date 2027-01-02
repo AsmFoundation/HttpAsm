@@ -317,6 +317,13 @@ run_native() {
   on_linux "$linux_env set -e; b=$bin; bash '$repo/tests/native/build.sh' $config \$b >/dev/null; \$b/fallback; \$b/signals; \
     $floods_env \$b/floods; $floods_env HTTPASM_TEST_IO=uring \$b/floods; \$b/dates; HTTPASM_TEST_IO=uring \$b/dates; \
     \$b/forks; HTTPASM_TEST_IO=uring \$b/forks; \$b/random; \$b/stack; \$b/keylog on; \$b/keylog-off off; \$b/resolve; \$b/deadline; \$b/cancel; \$b/registers; \$b/residue; \$b/leftovers; \$b/leftovers uring; \$b/cookies; \$b/claims; \$b/claims uring; \$b/edges; \$b/cuts; \$b/buffers; \$b/relay; \$b/untold; \$b/standstill; \$b/whose; \$b/takers; \$b/cpu; \$b/tiers" || code=$?
+  # (2027-01-02) The table by which a debugger and a profiler walk the stack out of the library (src/HttpAsm/debug.cs makes it): held once to what the code says, and once to
+  # what happens, by stepping through the library in some of these programs. Coverage's library, whose code is another, has none.
+  if [ "$config" != Coverage ]; then
+    echo "run-linux.sh: the library's stacks: src/HttpAsm/debug.cs check, and tests/native/unwind.sh" >&2
+    dotnet run --file "$here/src/HttpAsm/debug.cs" -- check "$here/src/HttpAsm/bin/$config/libc/linux-x64/libhttpasm.so" || { c=$?; [ "$code" -ne 0 ] || code=$c; }
+    on_linux "$linux_env bash '$repo/tests/native/unwind.sh' \"$bin\"" || { c=$?; [ "$code" -ne 0 ] || code=$c; }
+  fi
   # The CPU detection on CPUs this machine is not: tests/native/cpu under SDE's models, each
   # with the x86-64 level it must reach exactly, from SSE3-only (p4p) to AVX-512 with SHA512
   # (future), the AVX-512-less hybrids (adl, arl) included; then under the synthetic CPUs of

@@ -7,8 +7,8 @@ A file more is a fault as a file less: it would be there for good too.
 
 "linked" asks the symbols for their sources' addresses at GitHub, which only a clone from there writes into them: what is pushed has them.
 
-LIBRARY is a Release build's libhttpasm.so, which the tests ran on. The packed one has no symbols, and is otherwise the same: every section
-that a process maps has the same octets at the same address, the build id aside, which is computed of the whole file.
+LIBRARY is a Release build's libhttpasm.so, which the tests ran on. The packed one has the names of its functions alone (src/HttpAsm/debug.cs), and is otherwise the
+same: every section that a process maps has the same octets at the same address, the build id among them, so that a debugger takes the other one for its symbols.
 
 Exit status: 0; 1 with a line for each fault; 2 for a wrong call.
 """
@@ -116,34 +116,83 @@ def exported(parts: dict[str, tuple[int, int, bytes]]) -> set[str]:
     return out
 
 
-def library(where: str, data: bytes, built: Path | None) -> None:
+def declared(header: str) -> set[str]:
+    """The functions that httpasm.h declares.
+
+    Args:
+        header: Its text.
+
+    Returns:
+        Their names. (A callback's type is none: its name stands in parentheses of its own.)
+    """
+    return set(re.findall(r"\b(httpasm_\w+)\s*\(", re.sub(r"/\*.*?\*/", " ", header, flags=re.S)))
+
+
+def functions(parts: dict[str, tuple[int, int, bytes]], isPacked: bool) -> tuple[dict[str, int], int]:
+    """The functions that a library's table of symbols names.
+
+    Args:
+        parts: Its sections.
+        isPacked: Whether each symbol has to be a function's, as in a package. Else the labels of the code without a dot are functions, which is how NASM's sources name them.
+
+    Returns:
+        From a function's name to its address; and how many symbols are something else, where there may be none.
+    """
+    names, table = parts[".strtab"][2], parts[".symtab"][2]
+    _, begin, text = parts[".text"]
+    out, others = {}, 0
+    for i in range(24, len(table), 24):
+        at, info, _, section, value, size = struct.unpack_from("<IBBHQQ", table, i)
+        name = names[at:names.index(b"\0", at)].decode()
+        # (a constant's value may be any number, an address of the code too: it has no section, SHN_ABS)
+        isCode = section not in (0, 0xFFF1) and begin <= value < begin + len(text)
+        if isPacked and not (info & 15 == 2 and isCode and size and name and "." not in name):
+            others += 1
+        elif isCode and name and "." not in name and info & 15 in (0, 2):
+            out[name] = value
+    return out, others
+
+
+def library(where: str, data: bytes, version: str, header: str, built: Path | None) -> None:
     """Holds the packed libhttpasm.so to what a package may carry.
 
     Args:
         where: The package, for the faults.
         data: The library.
+        version: The version it has to say it is.
+        header: The text of the package's httpasm.h.
         built: A Release build's, or None to leave the comparison out.
     """
     parts = sections(data)
-    left = [name for name in parts if name in (".symtab", ".strtab") or name.startswith(".debug")]
+    left = [name for name in parts if name.startswith(".debug")]
     if left:
         fault(f"{where}: libhttpasm.so has {', '.join(left)}: it was not linked for a package (HttpAsmStrip in src/HttpAsm/HttpAsm.asmproj)")
+    for name, without in ((".symtab", "a profiler and a debugger show addresses where its functions have names"), (".eh_frame", "a debugger's stack ends in it"), (".eh_frame_hdr", "nobody finds the table of its stacks")):
+        if name not in parts:
+            fault(f"{where}: libhttpasm.so has no {name}: {without} (src/HttpAsm/debug.cs)")
+            return
+    named, others = functions(parts, True)
+    if others:
+        fault(f"{where}: libhttpasm.so has {others} symbols that are no functions' names: it was not linked for a package (HttpAsmStrip in src/HttpAsm/HttpAsm.asmproj)")
     if needed(parts) != ["libc.so.6"]:
         fault(f"{where}: libhttpasm.so needs {needed(parts)}, where it may need the C library alone")
-    strangers = sorted(name for name in exported(parts) if not name.startswith("httpasm_"))
-    if strangers:
-        fault(f"{where}: libhttpasm.so exports {strangers[:5]}")
+    if (own := exported(parts)) != (promised := declared(header)):
+        fault(f"{where}: libhttpasm.so exports {sorted(own - promised)[:5]}, which httpasm.h does not declare, and not {sorted(promised - own)[:5]}, which it does")
+    if f"HttpAsm {version}\0".encode() not in data:
+        fault(f"{where}: libhttpasm.so does not say that it is {version}: {re.findall(rb'HttpAsm [0-9][ -~]*', data)} (httpasm_version in src/HttpAsm/abi.asm)")
     if FOLDER.search(data):
         fault(f"{where}: libhttpasm.so names a folder of the machine it was built on: {FOLDER.search(data).group()}")
     if built is None:
         return
     other = sections(built.read_bytes())
-    mapped = {name for name, (flags, _, _) in list(parts.items()) + list(other.items()) if flags & 2} - {".note.gnu.build-id"}
+    mapped = {name for name, (flags, _, _) in list(parts.items()) + list(other.items()) if flags & 2}
     for name in sorted(mapped):
         if parts.get(name) != other.get(name):
             fault(f"{where}: libhttpasm.so's {name} is not that of {built}, which the tests ran on")
     if ".symtab" not in other:
         fault(f"{built} has no symbols: it cannot serve as the packed library's, and is no Release build of this tree")
+    elif named != functions(other, False)[0]:
+        fault(f"{where}: libhttpasm.so's {len(named)} functions are not the {len(functions(other, False)[0])} of {built}")
 
 
 def package(folder: Path, name: str, version: str, commit: str, built: Path | None) -> None:
@@ -209,7 +258,8 @@ def package(folder: Path, name: str, version: str, commit: str, built: Path | No
         if others:
             fault(f"{path.name}: its README.md names the version {sorted(others)}")
         if "runtimes/linux-x64/native/libhttpasm.so" in files:
-            library(path.name, archive.read("runtimes/linux-x64/native/libhttpasm.so"), built)
+            header = archive.read("include/httpasm.h").decode("utf-8") if "include/httpasm.h" in files else ""
+            library(path.name, archive.read("runtimes/linux-x64/native/libhttpasm.so"), version, header, built)
         for assembly in (entry for entry in files if entry.endswith(".dll")):
             named = FOLDER.search(archive.read(assembly))
             if named:

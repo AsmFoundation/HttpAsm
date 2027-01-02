@@ -152,6 +152,7 @@ struc httpasm_client_response
 endstruc
 
 extern httpasm_abi_version          ; uint32_t (void)
+extern httpasm_version              ; const char * (void): "0.1.0-prerelease2", closed by a zero
 extern httpasm_struct_size          ; uint32_t (uint32_t which)
 extern httpasm_cpu_found            ; uint64_t (void): HTTPASM_CPU_* bits the CPU and OS offer
 extern httpasm_cpu_features         ; uint64_t (void): the bits the library uses

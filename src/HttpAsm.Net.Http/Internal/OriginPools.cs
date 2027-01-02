@@ -155,6 +155,19 @@ internal sealed class OriginPools : Shared
     /// <summary>How many there are. For the tests: it stops every request for as long as it counts.</summary>
     internal int Count => _pools.Count;
 
+    /// <summary>How many there are as well, for a debugger: it asks while every other thread of the process stands still, one that holds a lock of the table among them, and <see cref="Count"/> waits for all of these locks.</summary>
+    /// <remarks>It goes through the table, which takes no lock, and as long as there are places. Pools that come and go meanwhile may be in it or not.</remarks>
+    internal int CountForADebugger
+    {
+        get
+        {
+            int count = 0;
+            foreach (var _ in _pools)
+                count++;
+            return count;
+        }
+    }
+
     /// <summary>Whether it is going to look by itself. For the tests: a timer that never rests shows in nothing else but what it costs.</summary>
     internal bool IsTimed
     {

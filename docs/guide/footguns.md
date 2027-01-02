@@ -32,6 +32,7 @@
   earlier, another answer's octets leave in its place. And what the server calls then runs on a worker, where nothing may block
   ([Large answers](server.md#large-answers)).
 - **Push before answering the exchange,** or the client may already have asked for the resource.
+- **No exception may leave a callback,** and no `longjmp`: the library keeps its locks then, and nobody tells it ([Callbacks return](debugging.md#callbacks-return)).
 
 ## TLS
 

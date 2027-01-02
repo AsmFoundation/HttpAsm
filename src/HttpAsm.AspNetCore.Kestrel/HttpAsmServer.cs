@@ -120,7 +120,8 @@ public sealed class HttpAsmServer : IServer
         {
             throw _transport.Refusal;               // (which Kestrel may have made a failure to listen of)
         }
-        _logger.LogInformation("Served by HttpAsm: {Model}, {Workers} workers for each endpoint", _options.ExecutionModel, _options.Workers > 0 ? _options.Workers : Environment.ProcessorCount);
+        (string version, string level) = Native.Describe();
+        _logger.LogInformation("Served by HttpAsm {Version} (x86-64-{Level}): {Model}, {Workers} workers for each endpoint", version, level, _options.ExecutionModel, _options.Workers > 0 ? _options.Workers : Environment.ProcessorCount);
     }
 
     /// <summary>Refuses to start where the app has set something that would not count.</summary>
